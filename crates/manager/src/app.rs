@@ -38,8 +38,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Image, ImageFormat,
-    Task, WeakEntity, Window, size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity, Image,
+    ImageFormat, Task, WeakEntity, Window, size,
 };
 use mcsm_core::{
     APP_NAME, Error,
@@ -48,6 +48,7 @@ use mcsm_core::{
     model::ServerConfig,
     net_agent::NetState,
     ping::Players,
+    reach::{Astray, Held as PortHeld},
     run::{ConsoleLine, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -181,6 +182,10 @@ pub enum Notification {
     BackupFailed,
     /// A start left some of the contents as they were.
     ContentLeft,
+    /// A start found that friends have an old address.
+    AddressMoved,
+    /// A start found that this PC has another address at home.
+    HomeMoved,
 }
 
 /// What the model needs of Windows.
@@ -241,6 +246,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         restart_after_crash,
         backups_limit_gb,
         asked_outside,
+        look_at_address,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -268,6 +274,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *asked_outside != before.asked_outside {
         onto.asked_outside = *asked_outside;
+    }
+    if *look_at_address != before.look_at_address {
+        onto.look_at_address = *look_at_address;
     }
 }
 
@@ -371,6 +380,16 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
+    /// Others have ports that the server opens. Yes starts it all the same.
+    PortsHeld { id: String, held: Vec<PortHeld> },
+    /// A start found that friends have an address that is not the home's any
+    /// more. Yes copies the one to give them now.
+    AddressMoved {
+        id: String,
+        address: String,
+        /// Of a server with a domain: why it does not lead there.
+        astray: Option<Astray>,
+    },
     /// A server did not start after its contents were to change. Yes does what
     /// `way` says.
     NotStarted {
@@ -603,6 +622,7 @@ impl AppModel {
         self.follow_updates(cx);
         self.follow_schedules(cx);
         self.follow_told(cx);
+        self.follow_address_news(cx);
         self.follow_backups(cx);
         self.follow_content(cx);
 
@@ -1265,6 +1285,16 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
+            Question::PortsHeld { id, .. } => {
+                if yes {
+                    self.start(&id, false, cx);
+                }
+            }
+            Question::AddressMoved { address, .. } => {
+                if yes {
+                    cx.write_to_clipboard(ClipboardItem::new_string(address));
+                }
+            }
             Question::NotStarted { id, way, .. } => {
                 if yes {
                     match way {
@@ -2287,14 +2317,24 @@ impl AppModel {
         notices: Vec<Notice>,
         cx: &mut Context<Self>,
     ) {
-        if self.window.is_some() || !self.desktop.has_tray() {
-            self.fail(title, notices, cx);
-            return;
-        }
         let question = Question::Failed {
             title: title.to_string(),
             notices,
         };
+        self.tell_question(notification, question, cx);
+    }
+
+    /// [`AppModel::tell`] with a window of its own kind.
+    fn tell_question(
+        &mut self,
+        notification: Notification,
+        question: Question,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window.is_some() || !self.desktop.has_tray() {
+            self.ask(question, cx);
+            return;
+        }
         if !self.questions.iter().any(|(_, asked)| *asked == question) {
             let number = self.number();
             self.questions.push_back((number, question));

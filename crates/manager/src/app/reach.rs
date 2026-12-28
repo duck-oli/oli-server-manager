@@ -5,16 +5,27 @@
 //! another one was chosen or the page was left is dropped. The wait the site
 //! asks for is held to through all of that. Addresses, domains and ports go to
 //! no log.
+//!
+//! And what a start of a server has to do with the connection: before one by
+//! hand, the ports that others have; after any, what is news of the address.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use gpui_kit::{Context, Task};
-use mcsm_core::{Error, reach::NotAllowed, run::RunState};
+use mcsm_core::{
+    Error,
+    reach::{News, NotAllowed},
+    run::RunState,
+};
+use tokio::sync::broadcast::error::RecvError;
 
-use super::{AppModel, Page};
+use super::{AppModel, Notification, Page, Question};
 use crate::{
-    backend::ConnectionChange,
-    messages::{explain, kind_of},
+    backend::{AddressNews, ConnectionChange},
+    messages::{Notice, explain, kind_of},
 };
 
 /// What `--demo` has the page of the connection do once, for a picture of it.
@@ -69,6 +80,8 @@ pub(super) struct ReachState {
     waiting: HashMap<String, Waiting>,
     /// The server for which Windows asks the user now. One at a time.
     allowing: Option<String>,
+    /// The servers whose ports are looked at before they are started.
+    looking: HashSet<String>,
     /// Counts what was changed of what is shown.
     changes: u64,
     told: Option<(String, Told)>,
@@ -76,6 +89,87 @@ pub(super) struct ReachState {
 }
 
 impl AppModel {
+    /// Starts a server for a press of [켜기]. If something else has a port of
+    /// its, that is asked about first. A schedule and a restart ask nothing.
+    pub fn press_start(&mut self, server: &str, cx: &mut Context<Self>) {
+        let asked = self.questions.iter().any(
+            |(_, question)| matches!(question, Question::PortsHeld { id, .. } if id == server),
+        );
+        // Two presses ask once.
+        if self.quitting() || asked || !self.reach.looking.insert(server.to_string()) {
+            return;
+        }
+        let held = self.backend.ports_held(server);
+        let server = server.to_string();
+        cx.spawn(async move |this, cx| {
+            let held = held.await;
+            let _ = this.update(cx, |model, cx| {
+                model.reach.looking.remove(&server);
+                // A schedule can have been faster, and the server can be gone.
+                let off = model.status_of(&server).is_some_and(|state| state.is_off());
+                if model.quitting() || !off {
+                    return;
+                }
+                if held.is_empty() {
+                    model.start(&server, false, cx);
+                } else {
+                    model.ask(Question::PortsHeld { id: server, held }, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Tells the user what the starts of servers find of their addresses, from
+    /// now on.
+    pub(super) fn follow_address_news(&mut self, cx: &mut Context<Self>) {
+        let mut news = self.backend.address_news();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let news = match news.recv().await {
+                    Ok(news) => news,
+                    // What was lost is shown by the page of the connection.
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                };
+                let told = this.update(cx, |model, cx| model.address_news(news, cx));
+                if told.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn address_news(&mut self, AddressNews { server, news }: AddressNews, cx: &mut Context<Self>) {
+        // What is kept has changed: the page and the header read anew.
+        self.reach.changes += 1;
+        self.read_address(cx);
+        if self.quitting() {
+            return;
+        }
+        match news {
+            News::Moved { address, astray } => {
+                // An address that was told before is no use any more.
+                self.questions.retain(|(_, question)| {
+                    !matches!(question, Question::AddressMoved { id, .. } if *id == server)
+                });
+                let question = Question::AddressMoved {
+                    id: server,
+                    address,
+                    astray,
+                };
+                self.tell_question(Notification::AddressMoved, question, cx);
+            }
+            // Of this PC and not of one server: said once, however many start.
+            News::Home => {
+                let notice = Notice::new("공유기의 포트포워딩도 고쳐야 합니다", "");
+                let title = "이 PC의 주소가 바뀌었습니다";
+                self.tell(Notification::HomeMoved, title, vec![notice], cx);
+            }
+        }
+    }
+
     /// Whether what was asked of the run `run` of a server is still of what the
     /// user looks at.
     fn is_looked_at(&self, server: &str, run: Option<u64>) -> bool {

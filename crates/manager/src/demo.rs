@@ -42,7 +42,7 @@ use mcsm_core::{
         Step as ScheduleStep, TimeOfDay, When,
     },
     provider::{Build, Channel, GameVersion},
-    reach::Found as FoundOutside,
+    reach::{Found as FoundOutside, Held},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
     store::{AppSettings, CloseBehavior},
@@ -52,9 +52,9 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{
-        Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreSeen, FilesApi, Fut, KeptIn,
-        NoAddress, ParentFolder, ScheduleChange, ServerChanges, ServerEntry, Settings, WayBack,
-        apply_schedule_change,
+        AddressNews, Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreSeen, FilesApi,
+        Fut, KeptIn, NoAddress, ParentFolder, ScheduleChange, ServerChanges, ServerEntry, Settings,
+        WayBack, apply_schedule_change,
     },
     messages::explain,
     open::{OpenError, Place},
@@ -79,6 +79,8 @@ pub enum Call {
     ChangeConnection(String, ConnectionChange),
     /// The last says whether rules that block the Java are switched off.
     Allow(String, bool),
+    /// Who has the ports of the server is looked at, before it is started.
+    PortsHeld(String),
     /// The server and what was asked to become of its contents.
     ChangeContent(String, Vec<String>),
     TakeBackContent(String),
@@ -525,6 +527,7 @@ pub struct DemoBackend {
     trees: files::Shared,
     running_schedules: watch::Sender<Vec<Running>>,
     told: broadcast::Sender<Told>,
+    address_news: broadcast::Sender<AddressNews>,
     backup_jobs: watch::Sender<Vec<BackupJob>>,
     failed_backups: Mutex<FailedBackups>,
     refuses_starts: AtomicBool,
@@ -738,12 +741,14 @@ impl DemoBackend {
                 restart_after_crash: false,
                 backups_limit_gb: None,
                 asked_outside: false,
+                look_at_address: true,
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
             trees: files::Shared::default(),
             running_schedules: watch::Sender::new(Vec::new()),
             told: broadcast::Sender::new(16),
+            address_news: broadcast::Sender::new(16),
             backup_jobs: watch::Sender::new(Vec::new()),
             failed_backups: Mutex::default(),
             refuses_starts: AtomicBool::new(false),
@@ -2839,6 +2844,14 @@ impl Backend for DemoBackend {
             other => outside.map_or(other, Ok),
         };
         past(gate, address)
+    }
+
+    fn address_news(&self) -> broadcast::Receiver<AddressNews> {
+        self.address_news.subscribe()
+    }
+
+    fn ports_held(&self, id: &str) -> Fut<Vec<Held>> {
+        reach::ports_held(self, id)
     }
 
     fn connection(&self, id: &str) -> Fut<Result<Connection>> {

@@ -60,8 +60,8 @@ use mcsm_core::{
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
     provider::{Build, GameVersion},
     reach::{
-        self, Answer, Found as FoundOutside, Kept, NotAllowed, Outside, OwnPort, Port, PortKey,
-        ServerSays, Wall, firewall,
+        self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
+        OwnPort, Port, PortKey, ServerSays, Started, Wall, firewall,
     },
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
@@ -345,6 +345,13 @@ pub struct Connection {
     pub wall: Option<Wall>,
 }
 
+/// What the start of a server found that the user is to be told of its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressNews {
+    pub server: String,
+    pub news: News,
+}
+
 /// What the user changes of what is kept of a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionChange {
@@ -379,6 +386,11 @@ pub trait Backend: 'static {
         over_block: bool,
         owner: Option<isize>,
     ) -> Fut<Result<()>>;
+    /// What the starts of servers found of their addresses, from now on.
+    fn address_news(&self) -> broadcast::Receiver<AddressNews>;
+    /// The ports of a server that is off which something else has: asked before
+    /// it is started by hand. Nothing where it cannot be told.
+    fn ports_held(&self, id: &str) -> Fut<Vec<Held>>;
 
     /// Who is there, who was there and who is on a list of the server.
     fn people(&self, id: &str) -> Fut<Result<People>>;
@@ -776,13 +788,9 @@ fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Con
     })
 }
 
-/// The names and ports of the servers that run, but `id`.
-fn ports_of_the_running(
-    ctx: &CoreCtx,
-    supervisor: &Supervisor,
-    id: &str,
-) -> Vec<(String, Vec<Port>)> {
-    let running = ctx
+/// The servers that run, but `id`.
+fn running_but(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Vec<Server> {
+    let others = ctx
         .store
         .servers()
         .into_iter()
@@ -790,14 +798,56 @@ fn ports_of_the_running(
             Listed::Ok(server) if server.config.id != id => Some(server),
             _ => None,
         });
-    running
+    others
         .filter(|other| !supervisor.state(&other.config.id).borrow().state.is_off())
+        .collect()
+}
+
+/// The names and ports of the servers that run, but `id`.
+fn ports_of_the_running(
+    ctx: &CoreCtx,
+    supervisor: &Supervisor,
+    id: &str,
+) -> Vec<(String, Vec<Port>)> {
+    running_but(ctx, supervisor, id)
+        .iter()
         .map(|other| {
             let kept = ctx.reach.get(&other.config.id);
-            let ports = ports_of(&other, &kept, supervisor);
+            let ports = ports_of(other, &kept, supervisor);
             (other.config.name.clone(), ports)
         })
         .collect()
+}
+
+/// The ports of a server that is off which a server that runs or another program
+/// has. Files and Windows are asked: not for the thread that draws.
+fn held_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Vec<Held>> {
+    let server = server_of(&ctx.store, id)?;
+    let kept = ctx.reach.get(id);
+    let ports = ports_of(&server, &kept, supervisor);
+    // The address it is told to listen at.
+    let at = |id: &str| supervisor.listening(id).ok().and_then(|(_, at)| at);
+    let others: Vec<reach::Other> = running_but(ctx, supervisor, id)
+        .iter()
+        .map(|other| {
+            let kept = ctx.reach.get(&other.config.id);
+            reach::Other {
+                name: other.config.name.clone(),
+                ports: ports_of(other, &kept, supervisor),
+                at: at(&other.config.id),
+            }
+        })
+        .collect();
+    Ok(reach::held(&ports, at(id), &others))
+}
+
+/// Whom a look at the address asks.
+fn outside_of(ctx: &CoreCtx) -> Outside {
+    let outside = Outside::new(ctx.http.clone());
+    // No test asks the real service: one that is to be answered says who.
+    #[cfg(test)]
+    let outside = outside.with_sources("http://127.0.0.1:9", "http://127.0.0.1:9");
+    outside
 }
 
 /// What a check asks about.
@@ -1093,6 +1143,8 @@ impl CoreBackend {
             noting: Mutex::default(),
             unmet: Mutex::default(),
             in_hand: watch::Sender::new(0),
+            lookout: Mutex::new(Arc::new(Lookout::new(outside_of(&ctx)))),
+            address_news: broadcast::Sender::new(16),
             #[cfg(test)]
             stand_ins: Mutex::default(),
             #[cfg(test)]
@@ -1153,6 +1205,12 @@ impl CoreBackend {
             #[cfg(test)]
             held: Mutex::default(),
         }
+    }
+
+    /// Replaces whom the looks at the address ask, for tests.
+    #[cfg(test)]
+    fn looks_with(&self, outside: Outside) {
+        *locked(&self.joined.lookout) = Arc::new(Lookout::new(outside));
     }
 
     #[cfg(test)]
@@ -1286,6 +1344,7 @@ impl Backend for CoreBackend {
             restart_after_crash: false,
             backups_limit_gb: None,
             asked_outside: false,
+            look_at_address: true,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
@@ -1368,6 +1427,19 @@ impl Backend for CoreBackend {
             let kept = ctx.reach.get(&id);
             let ports = ports_of(&server, &kept, &supervisor);
             firewall::allow(&java, &ports, over_block, owner)
+        })
+    }
+
+    fn address_news(&self) -> broadcast::Receiver<AddressNews> {
+        self.joined.address_news.subscribe()
+    }
+
+    fn ports_held(&self, id: &str) -> Fut<Vec<Held>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        // What cannot be read is no reason to ask.
+        blocking(&self.runtime, Vec::new, move || {
+            held_of(&ctx, &supervisor, &id).unwrap_or_default()
         })
     }
 
@@ -2728,6 +2800,10 @@ struct Joined {
     unmet: Mutex<HashSet<String>>,
     /// How much is done with the backups or was asked for and has not begun.
     in_hand: watch::Sender<usize>,
+    /// Looks at the address as servers are started.
+    lookout: Mutex<Arc<Lookout>>,
+    /// What those looks found, for the window.
+    address_news: broadcast::Sender<AddressNews>,
     /// What a test says of the state of a server, in place of what runs it.
     #[cfg(test)]
     stand_ins: Mutex<HashMap<String, watch::Receiver<RunSnapshot>>>,
@@ -3121,9 +3197,43 @@ impl Joined {
     fn follow(&self, id: &str) {
         let states = self.state_of(id);
         if let Some(seen) = self.followed_by(id) {
+            // Read here, so that a run that begins right after is one to look at.
+            let last = states.borrow().last_run;
+            let looked = states.clone();
+            self.runtime
+                .spawn(look_at_runs(self.me.clone(), id.to_string(), looked, last));
             self.runtime
                 .spawn(see_to_ends(self.me.clone(), id.to_string(), states, seen));
         }
+    }
+
+    /// Looks once at the address for the run `run` of a server, which has just
+    /// begun. The start does not wait for it.
+    async fn look_at_address(&self, id: &str, run: u64) {
+        let (supervisor, of) = (self.supervisor.clone(), id.to_string());
+        let found = tokio::task::spawn_blocking(move || {
+            let port = supervisor.listening(&of).ok().map(|(port, _)| port);
+            // With 0 Windows picks one at each start, which says nothing here.
+            let port = port.filter(|port| *port > 0).unwrap_or(25565);
+            (port, lan_ip())
+        });
+        let Ok((port, lan)) = found.await else {
+            return;
+        };
+        let lookout = locked(&self.lookout).clone();
+        let states = self.state_of(id);
+        let goes_on = move || states.borrow().run == Some(run);
+        let (news, server) = (self.address_news.clone(), id.to_string());
+        let tell = |found| {
+            // Nobody listens once the window's side is gone.
+            let _ = news.send(AddressNews {
+                server: server.clone(),
+                news: found,
+            });
+        };
+        let (reach, store) = (&self.ctx.reach, &self.ctx.store);
+        let started = Started { id, port, lan };
+        lookout.look(reach, store, started, goes_on, tell).await;
     }
 
     /// Notes that someone looks at how the runs of a server end from now on, who
@@ -3447,6 +3557,36 @@ impl Joined {
 }
 
 /// Sees to the end of each run of a server, and tells which was the last.
+/// Has the address looked at for every run of a server that begins after the
+/// run `last`: by hand, by a schedule, by a restart or after a crash. Ends with
+/// the backend.
+async fn look_at_runs(
+    joined: Weak<Joined>,
+    id: String,
+    mut states: watch::Receiver<RunSnapshot>,
+    mut last: Option<u64>,
+) {
+    loop {
+        let begun = {
+            let now = states.borrow_and_update();
+            now.run.filter(|_| now.state.is_ours())
+        };
+        if let Some(run) = begun
+            && last != Some(run)
+        {
+            last = Some(run);
+            let Some(joined) = joined.upgrade() else {
+                return;
+            };
+            let id = id.clone();
+            tokio::spawn(async move { joined.look_at_address(&id, run).await });
+        }
+        if states.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn see_to_ends(
     joined: Weak<Joined>,
     id: String,
@@ -3769,13 +3909,14 @@ impl FilesApi for CoreFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcsm_core::reach::{Answer, Checked, Proto};
+    use mcsm_core::reach::{Answer, Checked, Holder, Proto};
     use mcsm_core::{
         backup::Work,
         jobs::JobState,
         run::{Problem, RunState},
         store::{CloseBehavior, Pace},
     };
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
         let temp = tempfile::tempdir().unwrap();
@@ -6131,5 +6272,136 @@ mod tests {
         server_with(&backend, &temp.path().join("a"), "");
         let allowed = gpui_kit::block_on(backend.allow_in_firewall("a", false, None));
         assert!(matches!(allowed, Err(Error::Firewall(_))), "{allowed:?}");
+    }
+
+    // The look at the address when a server starts, and the ports before it
+
+    const OLD_HOME: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 35);
+
+    /// The server "a" at port 25570, checked when the home had `OLD_HOME`, and
+    /// an ipify on this computer that answers another address after `delay`.
+    fn checked_before(
+        temp: &tempfile::TempDir,
+        runtime: &tokio::runtime::Runtime,
+        backend: &CoreBackend,
+        delay: Duration,
+    ) -> MockServer {
+        server_with(backend, &temp.path().join("a"), "server-port=25570\n");
+        home_was_old(backend);
+        let server = runtime.block_on(MockServer::start());
+        let answer = ResponseTemplate::new(200)
+            .set_body_string("93.184.216.34")
+            .set_delay(delay);
+        runtime.block_on(
+            Mock::given(method("GET"))
+                .respond_with(answer)
+                .mount(&server),
+        );
+        let http = backend.ctx.http.clone();
+        backend.looks_with(Outside::new(http).with_sources(&server.uri(), &server.uri()));
+        server
+    }
+
+    fn home_was_old(backend: &CoreBackend) {
+        let (store, reach) = (&backend.ctx.store, &backend.ctx.reach);
+        reach
+            .change(store, "a", |kept| kept.outside = Some(OLD_HOME))
+            .unwrap();
+    }
+
+    fn requests(runtime: &tokio::runtime::Runtime, server: &MockServer) -> usize {
+        let asked = runtime.block_on(server.received_requests());
+        asked.unwrap_or_default().len()
+    }
+
+    #[test]
+    fn a_run_that_begins_looks_at_the_address_and_tells_what_is_new() {
+        let (temp, runtime, backend) = core();
+        let ipify = checked_before(&temp, &runtime, &backend, Duration::ZERO);
+        let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let mut news = backend.address_news();
+        let mut next = || {
+            let next = async { tokio::time::timeout(PATIENCE, news.recv()).await };
+            runtime.block_on(next).unwrap().unwrap()
+        };
+        let told = AddressNews {
+            server: "a".to_string(),
+            news: News::Moved {
+                address: "93.184.216.34:25570".to_string(),
+                astray: None,
+            },
+        };
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Starting { since }, 1));
+        assert_eq!(next(), told);
+        assert_eq!(requests(&runtime, &ipify), 1);
+
+        // Another state of the same run is no start.
+        home_was_old(&backend);
+        states.send_replace(snapshot(RunState::Running { since }, 1));
+        std::thread::sleep(Duration::from_millis(300));
+        let kept = backend.ctx.reach.get("a");
+        assert_eq!(kept.outside, Some(OLD_HOME), "not looked at again");
+        states.send_replace(snapshot(RunState::Stopped, 1));
+        states.send_replace(snapshot(RunState::Starting { since }, 2));
+        assert_eq!(next(), told);
+    }
+
+    #[test]
+    fn what_is_found_for_a_run_that_is_over_is_dropped() {
+        let (temp, runtime, backend) = core();
+        let delay = Duration::from_millis(600);
+        let ipify = checked_before(&temp, &runtime, &backend, delay);
+        let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let mut news = backend.address_news();
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Starting { since }, 1));
+        until("ipify is asked", || requests(&runtime, &ipify) == 1);
+        states.send_replace(snapshot(RunState::Stopped, 1));
+        std::thread::sleep(delay + Duration::from_millis(500));
+        assert!(news.try_recv().is_err());
+        assert_eq!(backend.ctx.reach.get("a").outside, Some(OLD_HOME));
+    }
+
+    #[test]
+    fn a_start_that_is_refused_looks_at_nothing() {
+        let (temp, runtime, backend) = core();
+        let ipify = checked_before(&temp, &runtime, &backend, Duration::ZERO);
+        // No one agreed to the EULA, and there is nothing to start.
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(started.is_err(), "{started:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(requests(&runtime, &ipify), 0);
+    }
+
+    #[test]
+    fn the_ports_another_program_has_are_told_before_a_start() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        // This test is the program that has them, on this computer only.
+        let game = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let voice = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let game = game.local_addr().unwrap().port();
+        let number = voice.local_addr().unwrap().port();
+        server_with(&backend, &dir, &format!("server-port={game}\n"));
+        let settings = dir.join("plugins/voicechat/voicechat-server.properties");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, format!("port={number}\n")).unwrap();
+
+        let found = gpui_kit::block_on(backend.ports_held("a"));
+        let mine = std::env::current_exe().unwrap();
+        let mine = mine.file_name().unwrap().to_string_lossy().into_owned();
+        // The port of the game is what the start itself refuses.
+        let expected = Held {
+            number,
+            proto: Proto::Udp,
+            by: Holder::Program(Some(mine)),
+        };
+        assert_eq!(found, [expected]);
+        assert_eq!(gpui_kit::block_on(backend.ports_held("x")), []);
     }
 }

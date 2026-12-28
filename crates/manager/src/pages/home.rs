@@ -693,7 +693,7 @@ impl HomePage {
             cx.stop_propagation();
             action_model.update(cx, |model, cx| {
                 if is_start {
-                    model.start(&action_server_id, false, cx);
+                    model.press_start(&action_server_id, cx);
                 } else if is_force {
                     model.ask_left(&action_server_id, cx);
                 } else {

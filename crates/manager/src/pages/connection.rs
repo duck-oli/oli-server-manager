@@ -35,6 +35,7 @@ use crate::{
     shell::line,
 };
 use state::Now;
+pub(crate) use state::words_of_astray;
 use windows::open_router;
 
 pub const TITLE: &str = "연결";

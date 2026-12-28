@@ -2,6 +2,7 @@
 //! of the ones that belong to servers.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -16,7 +17,8 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -25,8 +27,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetExitCodeProcess, GetProcessTimes, INFINITE,
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
@@ -246,7 +248,7 @@ fn parents() -> HashMap<u32, u32> {
 }
 
 /// Where something listens for TCP, with the process that does.
-fn listeners() -> Vec<(SocketAddr, u32)> {
+pub(crate) fn listeners() -> Vec<(SocketAddr, u32)> {
     const V4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
     const V6: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
     // The rows are made of numbers of four bytes: here are the places of the
@@ -271,22 +273,57 @@ fn listeners() -> Vec<(SocketAddr, u32)> {
 /// The table of listeners, each row as `N` numbers. Empty if Windows does not give
 /// it.
 fn listener_rows<const N: usize>(family: u16) -> Vec<[u32; N]> {
-    let mut table: Vec<u32> = vec![0; 1024];
-    // It can grow between two calls.
-    for _ in 0..10 {
-        let mut size = (table.len() * 4) as u32;
+    table_rows(|table, size| {
         // SAFETY: the table is as large as `size` says, and both outlive the call.
-        let result = unsafe {
+        unsafe {
             GetExtendedTcpTable(
-                table.as_mut_ptr().cast(),
-                &mut size,
+                table,
+                size,
                 0,
                 u32::from(family),
                 TCP_TABLE_OWNER_PID_LISTENER,
                 0,
             )
-        };
-        match result {
+        }
+    })
+}
+
+/// Where something takes UDP packets, with the process that does.
+pub(crate) fn udp_sockets() -> Vec<(SocketAddr, u32)> {
+    const V4: usize = size_of::<MIB_UDPROW_OWNER_PID>() / 4;
+    const V6: usize = size_of::<MIB_UDP6ROW_OWNER_PID>() / 4;
+    // As with `listeners`.
+    let v4 = udp_rows::<V4>(AF_INET).into_iter().map(|row| {
+        let ip = Ipv4Addr::from(row[0].to_ne_bytes());
+        (IpAddr::from(ip), row[1], row[2])
+    });
+    let v6 = udp_rows::<V6>(AF_INET6).into_iter().map(|row| {
+        let mut ip = [0; 16];
+        for (bytes, number) in ip.chunks_mut(4).zip(row) {
+            bytes.copy_from_slice(&number.to_ne_bytes());
+        }
+        (IpAddr::from(ip), row[5], row[6])
+    });
+    v4.chain(v6)
+        .map(|(ip, port, pid)| ((ip, u16::from_be(port as u16)).into(), pid))
+        .collect()
+}
+
+fn udp_rows<const N: usize>(family: u16) -> Vec<[u32; N]> {
+    table_rows(|table, size| {
+        // SAFETY: the table is as large as `size` says, and both outlive the call.
+        unsafe { GetExtendedUdpTable(table, size, 0, u32::from(family), UDP_TABLE_OWNER_PID, 0) }
+    })
+}
+
+/// The rows of a table of Windows, which `read` fills: it is told the room there
+/// is in bytes, and says what there would have to be.
+fn table_rows<const N: usize>(read: impl Fn(*mut c_void, *mut u32) -> u32) -> Vec<[u32; N]> {
+    let mut table: Vec<u32> = vec![0; 1024];
+    // It can grow between two calls.
+    for _ in 0..10 {
+        let mut size = (table.len() * 4) as u32;
+        match read(table.as_mut_ptr().cast(), &mut size) {
             NO_ERROR => {
                 // The number of rows comes first.
                 let (rows, _) = table[1..].as_chunks::<N>();
@@ -300,6 +337,29 @@ fn listener_rows<const N: usize>(family: u16) -> Vec<[u32; N]> {
         }
     }
     Vec::new()
+}
+
+/// The name of the file a process runs, without the folders above it. `None` if
+/// Windows does not tell, as of its own processes.
+pub(crate) fn program_name(pid: u32) -> Option<String> {
+    let process = Process::open(pid, false).ok()??;
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: the handle is open, and `length` says how much room `path` has.
+    let done = unsafe {
+        QueryFullProcessImageNameW(
+            process.handle.as_raw_handle(),
+            PROCESS_NAME_WIN32,
+            path.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    if done == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(path.get(..length as usize)?);
+    let name = Path::new(&path).file_name()?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 /// A time as Windows counts, for the rest of the app. Nothing of it is lost.

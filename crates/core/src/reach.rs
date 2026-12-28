@@ -4,9 +4,11 @@
 
 pub mod firewall;
 mod found;
+mod held;
 mod outside;
 mod ports;
 mod says;
+mod start;
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -21,9 +23,11 @@ use serde_json::Value;
 
 pub use firewall::{NotAllowed, Wall};
 pub use found::{Astray, Found};
+pub use held::{Held, Holder, Other, held};
 pub use outside::{Answer, Checked, Outside, split_domain};
 pub use ports::{Port, What, bedrock_ping, gateway, ports, taken};
 pub use says::ServerSays;
+pub use start::{Lookout, News, Started};
 
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_up_to, write_json};
@@ -92,6 +96,9 @@ pub struct Kept {
     /// last told any more: the look at a start of the server notes it, and a
     /// check that learns the address takes it back.
     pub moved: Option<SystemTime>,
+    /// The other address of this PC at home the user was told of at a start of
+    /// the server, so that it is told once.
+    pub told_home: Option<Ipv4Addr>,
 }
 
 impl Kept {
@@ -135,6 +142,7 @@ impl fmt::Debug for Kept {
             .field("astray", &self.astray)
             .field("shut_here", &self.shut_here)
             .field("moved", &self.moved)
+            .field("told_home", &self.told_home.is_some())
             .finish()
     }
 }

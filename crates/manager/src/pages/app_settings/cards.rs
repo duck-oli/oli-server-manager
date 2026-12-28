@@ -24,6 +24,7 @@ use crate::{
 
 const REVIVE: &str = "비정상 종료되면 다시 켜기";
 const WITH_WINDOWS: &str = "Windows를 켤 때 구동기도 켜기";
+const LOOK: &str = "켤 때 접속 주소 확인";
 const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작합니다";
 
 const LIMIT: &str = "모든 서버의 백업 용량 제한";
@@ -453,6 +454,14 @@ impl AppSettingsPage {
                 });
             },
         );
+        let page = cx.entity().downgrade();
+        let look = switch("look-at-address", LOOK, settings.look_at_address).on_change(
+            move |on, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.change(move |settings| settings.look_at_address = on, cx);
+                });
+            },
+        );
         let state = &self.with_windows;
         let page = cx.entity().downgrade();
         let with_windows = switch("start-with-windows", WITH_WINDOWS, state.on == Some(true))
@@ -471,6 +480,7 @@ impl AppSettingsPage {
                 Some(div().child(note)),
                 with_windows,
             ))
+            .child(setting_row(LOOK, None::<Div>, look))
     }
 }
 

@@ -43,6 +43,10 @@
 //! `-anyone` and `-allowing` how it looks then, and `--demo reach-ask`,
 //! `-guide`, `-domain`, `-add`, `-menu`, `-web` and `-block` its windows and
 //! menu.
+//! `--demo reach-news`, `-news-domain` and `-news-home` show what a start found
+//! of the address, `--demo reach-taken` the question before a start whose ports
+//! are taken, and `--demo reach-switch` the switch of that look in the app's
+//! settings.
 //! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
@@ -97,7 +101,7 @@ use mcsm_core::{
     paths::Paths,
     people::lists::List,
     places::{self, Kind},
-    reach::{Answer, Wall, firewall},
+    reach::{Answer, Astray, Held, Holder, News, Proto, Wall, firewall},
     run::RunState,
 };
 use mcsm_manager::{
@@ -157,6 +161,9 @@ impl Desktop for Windows {
             Notification::ContentLeft => {
                 "콘텐츠 일부를 바꾸지 않았습니다. 구동기를 열어 확인해 주세요."
             }
+            // No address: Windows keeps a notice after the app.
+            Notification::AddressMoved => "접속 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
+            Notification::HomeMoved => "이 PC의 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -315,7 +322,11 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     );
     let folder = matches!(variant, "folder" | "saved");
     let total = matches!(variant, "total" | "total-question");
-    let settings = total || matches!(variant, "update" | "places" | "moving" | "kept-cores");
+    let settings = total
+        || matches!(
+            variant,
+            "update" | "places" | "moving" | "kept-cores" | "reach-switch"
+        );
     let core = variant.starts_with("core");
     let content = variant.starts_with("content");
     let content_demo = match variant {
@@ -324,7 +335,11 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-menu" => Some(ContentDemo::Menu),
         _ => None,
     };
-    let reach = variant.starts_with("reach");
+    // Those of a start that are seen elsewhere than on that page.
+    let taken = variant == "reach-taken";
+    let look_switch = variant == "reach-switch";
+    let reach = variant.starts_with("reach") && !taken && !look_switch;
+    let news = address_news_demo(variant);
     let connection_demo = match variant {
         "reach-ask" => Some(ReachDemo::Ask),
         "reach-guide" => Some(ReachDemo::Guide),
@@ -388,6 +403,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let pointed = variant == "pointed";
     let performance = pace.is_some() || pointed || variant == "started";
     let read = backend.clone();
+    let spoken = backend.clone();
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if performance {
             model.update(cx, |model, cx| model.open(Page::Performance, cx));
@@ -476,6 +492,21 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                 model.open(Page::Connection, cx);
             });
         }
+        if taken || news.is_some() {
+            let (model, backend) = (model.clone(), spoken.clone());
+            // Once the lists are read.
+            cx.spawn(async move |cx| {
+                let short = Duration::from_millis(500);
+                cx.background_executor().timer(short).await;
+                match news {
+                    Some(news) => backend.tell_address("oak", news),
+                    None => cx.update(|cx| {
+                        model.update(cx, |model, cx| model.press_start("oak", cx));
+                    }),
+                }
+            })
+            .detach();
+        }
         if schedule {
             model.update(cx, |model, cx| {
                 if let Some(demo) = schedule_demo {
@@ -545,6 +576,20 @@ fn point_at_the_cpu_curve(model: &Entity<AppModel>, cx: &mut App) {
     .detach();
 }
 
+/// What a `--demo reach-news*` variant says a start found.
+fn address_news_demo(variant: &str) -> Option<News> {
+    let moved = |astray| News::Moved {
+        address: "203.0.113.9".to_string(),
+        astray,
+    };
+    match variant {
+        "reach-news" => Some(moved(None)),
+        "reach-news-domain" => Some(moved(Some(Astray::Elsewhere))),
+        "reach-news-home" => Some(News::Home),
+        _ => None,
+    }
+}
+
 /// The server of a `--demo reach*` variant.
 fn reach_demo(variant: &str) -> DemoBackend {
     let backend = DemoBackend::reach_mockup();
@@ -573,6 +618,39 @@ fn reach_demo(variant: &str) -> DemoBackend {
         "reach-moved" => {
             backend.found_before("oak", Answer::Open, moment);
             backend.change_kept("oak", |kept| kept.moved = Some(SystemTime::now()));
+        }
+        "reach-news" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.change_kept("oak", |kept| {
+                kept.outside = Some([203, 0, 113, 9].into());
+                kept.moved = Some(SystemTime::now());
+            });
+        }
+        "reach-news-domain" => {
+            backend.change_kept("oak", |kept| {
+                kept.set_domain(Some(("play.example.com".to_string(), None)));
+            });
+            backend.found_before("oak", Answer::Open, moment);
+            backend.change_kept("oak", |kept| {
+                kept.astray = Some(Astray::Elsewhere);
+                kept.moved = Some(SystemTime::now());
+            });
+        }
+        "reach-news-home" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.set_lan("oak", Some([192, 168, 0, 24].into()));
+        }
+        "reach-taken" => {
+            backend.set_state("oak", RunState::Stopped);
+            let held = |number, proto, by| Held { number, proto, by };
+            let program = Holder::Program(Some("example.exe".to_string()));
+            backend.set_held(
+                "oak",
+                vec![
+                    held(19132, Proto::Udp, Holder::Server("야생 서버".to_string())),
+                    held(8100, Proto::Tcp, program),
+                ],
+            );
         }
         "reach-unknown" => backend.found_before("oak", Answer::Unknown, moment),
         "reach-cached" => {

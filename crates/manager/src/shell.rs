@@ -14,7 +14,13 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{APP_NAME, model::ServerKind, places::Kind, run::RunState};
+use mcsm_core::{
+    APP_NAME,
+    model::ServerKind,
+    places::Kind,
+    reach::{Held, Holder, Proto},
+    run::RunState,
+};
 use mcsm_ui::{
     Badge, BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item,
     nav_menu, status_dot,
@@ -28,7 +34,7 @@ use crate::{
     app::{AppModel, Content, Instead, Page, Question, ServerItem},
     downloads,
     eula::{self, eula_dialog},
-    pages::{Pages, settings, subject},
+    pages::{Pages, connection::words_of_astray, settings, subject},
     rail::RailState,
     win,
 };
@@ -382,6 +388,26 @@ impl Shell {
                     BtnStyle::Primary,
                 )),
             ),
+            Question::PortsHeld { id, held } => (
+                format!("'{}' · 그래도 켤까요?", model.name_of(id)),
+                held.iter().map(said_of_held).collect(),
+                "취소",
+                Some(("그래도 켜기", BtnStyle::Primary)),
+            ),
+            Question::AddressMoved {
+                id,
+                address,
+                astray,
+            } => (
+                format!("'{}' · 접속 주소가 바뀌었습니다", model.name_of(id)),
+                astray
+                    .map(|astray| words_of_astray(astray).to_string())
+                    .into_iter()
+                    .chain([address.clone()])
+                    .collect(),
+                "닫기",
+                Some(("복사", BtnStyle::Primary)),
+            ),
             // With the dialog of its own, whose yes only a press gives.
             Question::Eula { id, .. } => {
                 let refused = answer.clone();
@@ -648,7 +674,7 @@ impl Shell {
                         .icon(IconName::Power)
                         .disabled(state == RunState::Unknown)
                         .on_click(move |_, _, cx| {
-                            power.update(cx, |model, cx| model.start(&power_id, false, cx));
+                            power.update(cx, |model, cx| model.press_start(&power_id, cx));
                         })
                 } else if matches!(state, RunState::Left { .. }) {
                     // There is no way to tell it to stop: the question comes back.
@@ -931,4 +957,20 @@ impl Render for Shell {
                 this.children(downloads::list(self, window, cx))
             })
     }
+}
+
+/// A port that something else has, as it is said before a start.
+fn said_of_held(held: &Held) -> String {
+    let kind = match held.proto {
+        Proto::Tcp => "TCP",
+        Proto::Udp => "UDP",
+    };
+    let who = match &held.by {
+        Holder::Server(name) | Holder::Program(Some(name)) => {
+            let name = format!("'{name}'");
+            format!("{name}{}", subject(&name))
+        }
+        Holder::Program(None) => "다른 프로그램이".to_string(),
+    };
+    format!("{}({kind}) 포트를 {who} 쓰고 있습니다.", held.number)
 }

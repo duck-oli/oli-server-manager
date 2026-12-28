@@ -11,13 +11,14 @@ use std::{
 use mcsm_core::{
     Error, Result,
     reach::{
-        Answer, Checked, Found, Kept, NotAllowed, Port, PortKey, Proto, ServerSays, Wall, What,
+        Answer, Checked, Found, Held, Kept, News, NotAllowed, Port, PortKey, Proto, ServerSays,
+        Wall, What,
     },
 };
 use tokio::sync::watch;
 
 use super::{Call, DemoBackend, Inner, past, ready};
-use crate::backend::{Connection, ConnectionChange, Fut};
+use crate::backend::{AddressNews, Connection, ConnectionChange, Fut};
 
 /// The address of the home in the mockup, which is one for examples.
 pub const DEMO_OUTSIDE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
@@ -31,6 +32,9 @@ pub(super) struct DemoReach {
     finds: Option<Found>,
     held_checks: Option<watch::Sender<bool>>,
     held_allows: Option<watch::Sender<bool>>,
+    /// What others have of the ports of each server.
+    held: HashMap<String, Vec<Held>>,
+    held_looks: Option<watch::Sender<bool>>,
     /// What the next call of the firewall answers.
     allow_error: Option<Error>,
     reads: usize,
@@ -246,7 +250,41 @@ pub(super) fn allow(demo: &DemoBackend, id: &str, over_block: bool) -> Fut<Resul
     past(gate, done)
 }
 
+pub(super) fn ports_held(demo: &DemoBackend, id: &str) -> Fut<Vec<Held>> {
+    demo.call(Call::PortsHeld(id.to_string()));
+    let inner = demo.lock();
+    let held = inner.reach.held.get(id).cloned().unwrap_or_default();
+    let gate = inner
+        .reach
+        .held_looks
+        .as_ref()
+        .map(watch::Sender::subscribe);
+    past(gate, held)
+}
+
 impl DemoBackend {
+    /// What others have of the ports of a server, as asked before a start.
+    pub fn set_held(&self, id: &str, held: Vec<Held>) {
+        self.lock().reach.held.insert(id.to_string(), held);
+    }
+
+    pub fn hold_held(&self) {
+        self.lock().reach.held_looks = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_held(&self) {
+        if let Some(held) = self.lock().reach.held_looks.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// What a start of a server found of its address.
+    pub fn tell_address(&self, id: &str, news: News) {
+        let server = id.to_string();
+        // Nobody listens before the app is up.
+        let _ = self.address_news.send(AddressNews { server, news });
+    }
+
     fn change_known(&self, id: &str, change: impl FnOnce(&mut Known)) {
         let mut inner = self.lock();
         let known = inner.reach.known.entry(id.to_string()).or_default();

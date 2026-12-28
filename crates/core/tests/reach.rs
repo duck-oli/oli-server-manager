@@ -4,6 +4,7 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcsm_core::Error;
@@ -11,8 +12,8 @@ use mcsm_core::http::Http;
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::reach::{
-    Answer, Astray, Checked, Found, Kept, Outside, OwnPort, PortKey, Proto, Reach, ServerSays,
-    ports, split_domain,
+    Answer, Astray, Checked, Found, Kept, Lookout, News, Outside, OwnPort, PortKey, Proto, Reach,
+    ServerSays, Started, ports, split_domain,
 };
 use mcsm_core::store::Store;
 use serde_json::{Value, json};
@@ -1444,4 +1445,367 @@ fn the_switches_are_read_as_the_game_reads_them() {
         (says.answers, says.online_mode, says.whitelist_on),
         (true, false, Some(false))
     );
+}
+
+// The look at a start of a server
+
+/// What friends were last told, and another address of the public internet.
+const OLD: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 35);
+const NEW: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 10);
+const OTHER_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 24);
+
+struct Starts {
+    server: MockServer,
+    lookout: Lookout,
+    reach: Arc<Reach>,
+    store: Arc<Store>,
+    paths: Paths,
+    _dirs: (TempDir, TempDir),
+}
+
+/// Where the domains of these tests point.
+fn points(domain: &str) -> Option<Vec<Ipv4Addr>> {
+    match domain {
+        "here.example.com" => Some(vec![NEW]),
+        "there.example.com" => Some(vec![OLD]),
+        _ => None,
+    }
+}
+
+impl Starts {
+    /// The servers `a` and `b`, and an ipify that answers `NEW` after `delay`.
+    async fn after(delay: Duration) -> Starts {
+        let starts = Starts::silent().await;
+        starts.answers(NEW, delay).await;
+        starts
+    }
+
+    async fn new() -> Starts {
+        Starts::after(Duration::ZERO).await
+    }
+
+    async fn silent() -> Starts {
+        let (server, outside, dir) = services().await;
+        let (reach, store, paths, more) = kept();
+        Starts {
+            server,
+            lookout: Lookout::new(outside.with_names(points)),
+            reach,
+            store: Arc::new(store),
+            paths,
+            _dirs: (dir, more),
+        }
+    }
+
+    async fn answers(&self, address: Ipv4Addr, delay: Duration) {
+        let answer = ResponseTemplate::new(200)
+            .set_body_string(address.to_string())
+            .set_delay(delay);
+        answer_at(&self.server, "/", answer).await;
+    }
+
+    /// A server that was checked when the home had `outside`, and friends could
+    /// connect while this PC had `LAN`.
+    fn checked(&self, id: &str, outside: Ipv4Addr) {
+        self.change(id, |kept| {
+            kept.outside = Some(outside);
+            kept.inside = Some(LAN);
+            kept.asked_port = Some(25565);
+            kept.last = Some(Checked {
+                at: UNIX_EPOCH + seconds(1_798_000_000),
+                java: Answer::Open,
+                bedrock: None,
+                again_in: None,
+            });
+        });
+    }
+
+    fn change(&self, id: &str, change: impl FnOnce(&mut Kept)) {
+        self.reach.change(&self.store, id, change).unwrap();
+    }
+
+    async fn look_at(&self, id: &str, port: u16, lan: Ipv4Addr) -> Vec<News> {
+        self.look_while(id, port, lan, || true).await
+    }
+
+    async fn look(&self, id: &str) -> Vec<News> {
+        self.look_at(id, 25565, LAN).await
+    }
+
+    async fn look_while(
+        &self,
+        id: &str,
+        port: u16,
+        lan: Ipv4Addr,
+        goes_on: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> Vec<News> {
+        let mut told = Vec::new();
+        let started = Started {
+            id,
+            port,
+            lan: Some(lan),
+        };
+        let tell = |news| told.push(news);
+        self.lookout
+            .look(&self.reach, &self.store, started, goes_on, tell)
+            .await;
+        told
+    }
+
+    /// What was asked, of whom.
+    async fn asked(&self) -> Vec<String> {
+        let requests = asked(&self.server).await;
+        requests
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect()
+    }
+
+    fn switch_off(&self) {
+        let mut settings = self.store.settings();
+        settings.look_at_address = false;
+        self.store.save_settings(&settings).unwrap();
+    }
+}
+
+fn moved(address: &str, astray: Option<Astray>) -> News {
+    News::Moved {
+        address: address.to_string(),
+        astray,
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_was_never_checked_asks_nobody_at_a_start() {
+    let starts = Starts::new().await;
+    assert_eq!(starts.look("a").await, []);
+    // Nor one of which only a domain or a port is kept.
+    starts.change("a", |kept| {
+        kept.set_domain(Some(("there.example.com".into(), None)))
+    });
+    assert_eq!(starts.look("a").await, []);
+    assert_eq!(starts.asked().await, Vec::<String>::new());
+    assert!(!record(&starts.paths, "b").exists());
+    assert_eq!(starts.look("b").await, []);
+    assert!(
+        !record(&starts.paths, "b").exists(),
+        "nothing is written of it"
+    );
+}
+
+#[tokio::test]
+async fn with_the_switch_off_a_start_asks_nobody() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    starts.switch_off();
+    let before = starts.reach.get("a");
+    assert_eq!(starts.look("a").await, []);
+    assert_eq!(starts.asked().await, Vec::<String>::new());
+    assert_eq!(starts.reach.get("a"), before);
+}
+
+#[tokio::test]
+async fn a_new_address_at_a_start_is_kept_and_told_once() {
+    let starts = Starts::new().await;
+    let starts = Starts {
+        lookout: starts.lookout.with_together(Duration::ZERO),
+        ..starts
+    };
+    starts.checked("a", OLD);
+    let before = SystemTime::now();
+    assert_eq!(starts.look("a").await, [moved("93.184.216.34", None)]);
+    let kept = starts.reach.get("a");
+    assert_eq!(kept.outside, Some(NEW));
+    assert!(kept.moved.is_some_and(|at| at >= before - seconds(1)));
+    // What the last check found stays.
+    assert_eq!(kept.last.map(|last| last.java), Some(Answer::Open));
+    assert_eq!(starts.look("a").await, []);
+    // Only ipify was asked, never the site that says whether it can be reached.
+    assert_eq!(starts.asked().await, ["/", "/"]);
+}
+
+#[tokio::test]
+async fn an_address_that_is_the_same_says_nothing() {
+    let starts = Starts::new().await;
+    starts.checked("a", NEW);
+    let before = starts.reach.get("a");
+    assert_eq!(starts.look("a").await, []);
+    assert_eq!(starts.asked().await, ["/"]);
+    assert_eq!(starts.reach.get("a"), before);
+}
+
+#[tokio::test]
+async fn the_new_address_is_written_with_its_port_as_the_page_writes_it() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    let told = starts.look_at("a", 25570, LAN).await;
+    assert_eq!(told, [moved("93.184.216.34:25570", None)]);
+    let kept = starts.reach.get("a");
+    assert_eq!(kept.address(25570).as_deref(), Some("93.184.216.34:25570"));
+}
+
+#[tokio::test]
+async fn no_answer_at_a_start_changes_nothing_and_the_next_start_asks_again() {
+    let starts = Starts::silent().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&starts.server)
+        .await;
+    starts.answers(NEW, Duration::ZERO).await;
+    starts.checked("a", OLD);
+    let before = starts.reach.get("a");
+    assert_eq!(starts.look("a").await, []);
+    assert_eq!(starts.reach.get("a"), before);
+    assert_eq!(starts.look("a").await, [moved("93.184.216.34", None)]);
+}
+
+#[tokio::test]
+async fn servers_that_start_together_ask_once() {
+    let starts = Starts::after(Duration::from_millis(200)).await;
+    starts.checked("a", OLD);
+    starts.checked("b", OLD);
+    let (a, b) = tokio::join!(starts.look("a"), starts.look_at("b", 25570, LAN));
+    assert_eq!(a, [moved("93.184.216.34", None)]);
+    assert_eq!(b, [moved("93.184.216.34:25570", None)]);
+    assert_eq!(starts.asked().await, ["/"]);
+}
+
+#[tokio::test]
+async fn one_started_right_after_takes_the_same_answer() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    starts.checked("b", OLD);
+    starts.look("a").await;
+    assert_eq!(starts.look("b").await, [moved("93.184.216.34", None)]);
+    assert_eq!(starts.asked().await, ["/"]);
+}
+
+#[tokio::test]
+async fn a_domain_that_leads_to_the_new_address_is_not_told_of() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    starts.change("a", |kept| {
+        kept.domain = Some("here.example.com".into());
+        kept.astray = Some(Astray::Elsewhere);
+    });
+    assert_eq!(starts.look("a").await, []);
+    let kept = starts.reach.get("a");
+    // The page would say that friends need a new address beside the old domain.
+    assert_eq!(
+        (kept.outside, kept.moved, kept.astray),
+        (Some(NEW), None, None)
+    );
+}
+
+#[tokio::test]
+async fn a_domain_that_does_not_lead_to_the_new_address_is_told_of() {
+    for (domain, astray) in [
+        ("there.example.com", Astray::Elsewhere),
+        ("gone.example.com", Astray::Unfound),
+    ] {
+        let starts = Starts::new().await;
+        starts.checked("a", OLD);
+        starts.change("a", |kept| {
+            kept.domain = Some(domain.into());
+            kept.domain_port = Some(25570);
+        });
+        let told = starts.look("a").await;
+        assert_eq!(
+            told,
+            [moved("93.184.216.34:25570", Some(astray))],
+            "{domain}"
+        );
+        let kept = starts.reach.get("a");
+        assert_eq!((kept.outside, kept.astray), (Some(NEW), Some(astray)));
+        assert!(kept.moved.is_some());
+        assert_eq!(starts.asked().await, ["/"]);
+    }
+}
+
+#[tokio::test]
+async fn a_late_answer_is_dropped_when_something_changed_meanwhile() {
+    let late = Duration::from_millis(300);
+    // What is kept, the run, the switch and the server itself.
+    for what in ["domain", "run", "switch", "server"] {
+        let starts = Starts::after(late).await;
+        starts.checked("a", OLD);
+        let on = Arc::new(AtomicBool::new(true));
+        let goes_on = {
+            let on = on.clone();
+            move || on.load(Ordering::SeqCst)
+        };
+        let meanwhile = async {
+            tokio::time::sleep(late / 3).await;
+            match what {
+                "domain" => starts.change("a", |kept| {
+                    kept.set_domain(Some(("there.example.com".into(), None)));
+                }),
+                "run" => on.store(false, Ordering::SeqCst),
+                "switch" => starts.switch_off(),
+                _ => starts.store.forget("a").unwrap(),
+            }
+        };
+        let (told, ()) = tokio::join!(starts.look_while("a", 25565, LAN, goes_on), meanwhile);
+        assert_eq!(told, [], "{what}");
+        let kept = starts.reach.get("a");
+        assert_eq!(kept.moved, None, "{what}");
+        assert_ne!(kept.outside, Some(NEW), "{what}");
+        assert_eq!(record(&starts.paths, "a").exists(), what != "server");
+    }
+}
+
+#[tokio::test]
+async fn another_address_of_this_pc_is_told_once_without_asking_anyone() {
+    let starts = Starts::new().await;
+    starts.checked("a", NEW);
+    starts.switch_off();
+    assert_eq!(starts.look("a").await, []);
+    let at = |lan| starts.look_at("a", 25565, lan);
+    assert_eq!(at(OTHER_LAN).await, [News::Home]);
+    assert_eq!(at(OTHER_LAN).await, []);
+    // Back where the router sends friends, and away again.
+    assert_eq!(at(LAN).await, []);
+    assert_eq!(at(OTHER_LAN).await, [News::Home]);
+    assert_eq!(starts.asked().await, Vec::<String>::new());
+    // Friends never connected: there is nothing the router was told of.
+    starts.change("b", |kept| kept.outside = Some(NEW));
+    assert_eq!(starts.look_at("b", 25565, OTHER_LAN).await, []);
+}
+
+#[tokio::test]
+async fn another_address_of_this_pc_does_not_wait_for_the_one_outside() {
+    let starts = Starts::silent().await;
+    starts.checked("a", OLD);
+    let both = starts.look_at("a", 25565, OTHER_LAN).await;
+    assert_eq!(both, [News::Home], "without an answer of ipify");
+    starts.answers(NEW, Duration::ZERO).await;
+    // Told already: only the address outside is news now.
+    let told = starts.look_at("a", 25565, OTHER_LAN).await;
+    assert_eq!(told, [moved("93.184.216.34", None)]);
+}
+
+#[test]
+fn the_debug_text_of_what_is_told_names_no_address() {
+    let told = moved("93.184.216.34:25570", Some(Astray::Elsewhere));
+    let text = format!("{told:?}");
+    assert!(
+        !text.contains("93.184") && !text.contains("25570"),
+        "{text}"
+    );
+    assert!(text.contains("Elsewhere"), "{text}");
+}
+
+#[test]
+fn the_look_at_a_start_is_on_for_settings_from_before_there_was_its_switch() {
+    let (_reach, store, paths, _dir) = kept();
+    store.save_settings(&store.settings()).unwrap();
+    drop(store);
+    let file = paths.state.join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let removed = settings.as_object_mut().unwrap().remove("look_at_address");
+    assert_eq!(removed, Some(json!(true)));
+    std::fs::write(&file, settings.to_string()).unwrap();
+    assert!(Store::open(&paths).unwrap().settings().look_at_address);
 }

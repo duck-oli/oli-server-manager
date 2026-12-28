@@ -27,6 +27,14 @@ pub(super) const ONLY_HERE: &str = "server-ip 때문에 이 PC에서만 접속�
 pub(super) const HOME_MOVED: &str =
     "이 PC의 주소가 바뀌었습니다. 공유기의 포트포워딩도 고쳐야 합니다";
 
+/// What is said of a domain that does not lead here.
+pub(crate) fn words_of_astray(astray: Astray) -> &'static str {
+    match astray {
+        Astray::Elsewhere => "도메인이 다른 주소를 가리킵니다",
+        Astray::Unfound => "도메인의 주소를 찾지 못했습니다",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Headline {
     Checking,
@@ -139,10 +147,7 @@ impl Now<'_> {
         if self.checking || kept.domain.is_none() || self.checked().is_none() {
             return None;
         }
-        kept.astray.map(|astray| match astray {
-            Astray::Elsewhere => "도메인이 다른 주소를 가리킵니다",
-            Astray::Unfound => "도메인의 주소를 찾지 못했습니다",
-        })
+        kept.astray.map(words_of_astray)
     }
 
     /// Whether this PC has another address at home than when friends could last

@@ -2,14 +2,23 @@
 //! which a check becomes the address to give and the words about it.
 
 use std::net::Ipv4Addr;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 use crate::reach::outside::KEPT_THERE;
-use crate::reach::{Answer, Checked, Kept, OwnPort, PortKey};
+use crate::reach::{Answer, Checked, Kept, News, OwnPort, PortKey};
 
 /// The port of the game, which an address does not say.
 const GAME_PORT: u16 = 25565;
+
+/// An address as friends type it: the port only where it is not that of the game.
+fn written(host: String, port: u16) -> String {
+    match port {
+        GAME_PORT => host,
+        port => format!("{host}:{port}"),
+    }
+}
 
 /// Why a domain does not lead to the home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,9 +100,49 @@ impl Kept {
             Some(domain) => domain.clone(),
             None => self.outside?.to_string(),
         };
-        Some(match self.asked_port(server_port) {
-            GAME_PORT => host,
-            port => format!("{host}:{port}"),
+        Some(written(host, self.asked_port(server_port)))
+    }
+
+    /// Takes note of the address of this PC at home as the server is started.
+    /// Whether the user is to be told that the router leads elsewhere, which is
+    /// once for each address.
+    pub(super) fn started_at_home(&mut self, lan: Option<Ipv4Addr>) -> bool {
+        // Without a network there is nothing to compare.
+        let Some(lan) = lan else {
+            return false;
+        };
+        if !self.moved_at_home(Some(lan)) {
+            // Back where the router sends friends: to go again is news again.
+            self.told_home = None;
+            return false;
+        }
+        self.told_home.replace(lan) != Some(lan)
+    }
+
+    /// Takes note of the address of the home as a start of the server learned
+    /// it, and gives what the user is to be told of it. `astray` is why the
+    /// domain does not lead there.
+    pub(super) fn started_outside(
+        &mut self,
+        home: Ipv4Addr,
+        astray: Option<Astray>,
+        server_port: u16,
+        now: SystemTime,
+    ) -> Option<News> {
+        if self.outside.is_none_or(|before| before == home) {
+            return None;
+        }
+        self.outside = Some(home);
+        self.astray = astray;
+        // Friends go on using a domain that leads here.
+        if self.domain.is_some() && astray.is_none() {
+            self.moved = None;
+            return None;
+        }
+        self.moved = Some(now);
+        Some(News::Moved {
+            address: written(home.to_string(), self.asked_port(server_port)),
+            astray,
         })
     }
 
