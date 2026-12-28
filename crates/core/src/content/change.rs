@@ -875,6 +875,9 @@ impl Contents {
                         known.slug = Some(put.slug.clone());
                         known.title = Some(put.title.clone());
                         known.icon = put.icon.clone();
+                        if let Some(terrain) = put.terrain {
+                            (known.terrain, known.terrain_told) = (terrain, true);
+                        }
                         let thing = Thing {
                             path: file.name.clone(),
                             sha512: Some(file.sha512),

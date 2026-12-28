@@ -411,6 +411,10 @@ pub(crate) struct Known {
     /// Modrinth says that its project makes terrain.
     #[serde(default)]
     pub(crate) terrain: bool,
+    /// Modrinth's categories of its project were noted, so that `terrain` says
+    /// something. Not of what an earlier version of the app put in.
+    #[serde(default, deserialize_with = "if_understood")]
+    pub(crate) terrain_told: bool,
     /// The file that was in its place before, which is kept for a while.
     #[serde(default, deserialize_with = "if_understood")]
     pub(crate) before: Option<Before>,

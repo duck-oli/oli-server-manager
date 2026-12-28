@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use mcsm_core::catalog::Catalog;
 use mcsm_core::config::{self, ConfigFile, Format, Value, discover};
+use mcsm_core::content::modrinth::Modrinth;
 use mcsm_core::http::{Fetch, Http};
 use mcsm_core::import::{Folder, inspect};
 use mcsm_core::install::{InstallRequest, Progress, install};
@@ -63,6 +64,10 @@ mod stage2;
 /// The trials of kept cores, the change of a core and the copy of a server.
 #[path = "live/stage25.rs"]
 mod stage25;
+
+/// The trials of mods, plugins, data packs and modpacks.
+#[path = "live/stage3.rs"]
+mod stage3;
 
 /// How long a server may take to get ready, which can include making a world.
 const START_LIMIT: Duration = Duration::from_secs(5 * 60);
@@ -172,6 +177,18 @@ impl World {
     /// `open`, with a cache of its own if none is given: that is where cores are
     /// kept.
     fn open_sharing(name: &str, root: PathBuf, plain: bool, cache: Option<PathBuf>) -> World {
+        World::open_asking(name, root, plain, cache, None)
+    }
+
+    /// `open_sharing` for an app that asks Modrinth through `ask`. Without one
+    /// it cannot reach Modrinth at all.
+    fn open_asking(
+        name: &str,
+        root: PathBuf,
+        plain: bool,
+        cache: Option<PathBuf>,
+        ask: Option<Arc<dyn Fetch>>,
+    ) -> World {
         let common = Common::get();
         let local = root.join(if plain { "data" } else { "내 자료" });
         let mut paths = Paths::with_roots(&root.join("우리 집"), &local);
@@ -189,15 +206,16 @@ impl World {
             provider(kind, loader)
         });
         let store = Arc::new(Store::open(&paths).unwrap());
+        let modrinth = match ask {
+            Some(ask) => Modrinth::new(ask),
+            None => Modrinth::at(http.clone(), "http://127.0.0.1:1".into()),
+        };
         let ctx = CoreCtx {
             contents: mcsm_core::content::Contents::new(
                 &paths,
                 store.clone(),
                 http.clone(),
-                mcsm_core::content::modrinth::Modrinth::at(
-                    http.clone(),
-                    "http://127.0.0.1:1".into(),
-                ),
+                modrinth,
             ),
             store,
             java: common.java.clone(),
@@ -603,6 +621,19 @@ async fn live_sharing<F>(
 ) where
     F: Future<Output = ()> + Send + 'static,
 {
+    live_asking(name, plain, cache, None, body).await;
+}
+
+/// `live_sharing` for an app that asks Modrinth through `ask`.
+async fn live_asking<F>(
+    name: &str,
+    plain: bool,
+    cache: Option<PathBuf>,
+    ask: Option<Arc<dyn Fetch>>,
+    body: impl FnOnce(Arc<World>) -> F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
     accepted();
     // However many threads the tests have.
     static TWO: Semaphore = Semaphore::const_new(2);
@@ -611,7 +642,7 @@ async fn live_sharing<F>(
     let root = common.dir.join(name);
     let _ = std::fs::remove_file(common.dir.join("results").join(format!("{name}.txt")));
     assert!(!root.exists(), "{} is left", root.display());
-    let world = Arc::new(World::open_sharing(name, root.clone(), plain, cache));
+    let world = Arc::new(World::open_asking(name, root.clone(), plain, cache, ask));
     let ended = tokio::spawn(body(world.clone())).await;
     let left = world.clean_up().await;
     drop(world);

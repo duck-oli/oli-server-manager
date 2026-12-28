@@ -4315,6 +4315,7 @@ mod updating {
             slug: "later".to_string(),
             version,
             icon: None,
+            terrain: None,
             over: None,
         });
         let contents = world.ctx.contents.clone();

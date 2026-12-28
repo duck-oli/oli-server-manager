@@ -301,6 +301,7 @@ fn choice(
         title,
         slug: project.to_string(),
         icon: None,
+        terrain: None,
         over,
     };
     match (there, version) {
