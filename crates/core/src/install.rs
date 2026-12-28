@@ -1,6 +1,7 @@
 //! Installing a server: everything is made in a folder of its own beside the
 //! other servers, which gets its name only once the server is whole.
 
+mod core;
 mod journal;
 mod log4j;
 pub(crate) mod private;
@@ -35,11 +36,14 @@ use crate::provider::{
     InstallPlan, LaunchDetect, Method, Provider, bad_answer, default_build, provider,
 };
 use crate::run::listed_port;
-use crate::store::{Store, write_atomic, write_config, write_json};
+use crate::store::{Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
 use workshop::{Site, Workshop};
 
+pub(crate) use self::core::{CoreWant, Ready, forget_core, note_core};
+#[cfg(test)]
+pub(crate) use self::core::{core_into, noted_core};
 pub(crate) use journal::{HOLDER, noted};
 pub use log4j::{Log4jFix, log4j_fix, may_have_log4j_hole};
 pub(crate) use log4j::{log4j_option, write_log4j_file};
@@ -142,28 +146,6 @@ impl From<&CoreCtx> for Tools {
     }
 }
 
-/// Which core is to be had.
-pub(crate) struct CoreWant {
-    pub kind: ServerKind,
-    pub loader: Option<ArclightLoader>,
-    pub game: String,
-    /// `None` takes the provider's default.
-    pub build: Option<String>,
-    pub java: JavaChoice,
-}
-
-/// A core that is in its folder.
-#[derive(Debug)]
-pub(crate) struct Ready {
-    pub launch: LaunchSpec,
-    pub java_major: u32,
-    /// The Java that runs the server.
-    pub java: PathBuf,
-    pub build: String,
-    /// What the app put into the folder.
-    pub list: CoreList,
-}
-
 /// `Ready`, with what only an install asks about.
 struct Gathered {
     ready: Ready,
@@ -171,74 +153,6 @@ struct Gathered {
     unlisted: Option<Error>,
     /// Where the settings are from, if the server has listed them by now.
     listed: Option<SettingsSource>,
-}
-
-/// Puts the core into `dir`: the one that is kept is copied, else it is
-/// downloaded, made and kept. Neither a `server.json` nor the EULA is written.
-/// `tx` has to be read while this runs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "changing the core of a server uses it")
-)]
-pub(crate) async fn core_into(
-    tools: &Tools,
-    p: &dyn Provider,
-    want: &CoreWant,
-    dir: &Stage,
-    tx: &UnboundedSender<Progress>,
-    cancel: &CancellationToken,
-) -> Result<Ready> {
-    let making = Making {
-        tools,
-        want,
-        tx,
-        cancel,
-    };
-    let gathered = making.gather(p, dir, None).await?;
-    match gathered.unlisted {
-        // Without the list nothing could be moved out of `dir`.
-        Some(error) => Err(error),
-        None => Ok(gathered.ready),
-    }
-}
-
-/// Where the list of the core the app put into a server is noted.
-fn note_file(state: &Path, id: &str) -> Result<PathBuf> {
-    // An id is read from a `server.json`, which anyone can write.
-    if !is_file_name(id) {
-        return Err(Error::BadName(id.to_string()));
-    }
-    Ok(state.join("cores").join(format!("{id}.json")))
-}
-
-/// Notes what the app put into a server as its core: `state/cores/<id>.json`.
-pub(crate) fn note_core(state: &Path, id: &str, list: &CoreList) -> Result<()> {
-    let file = note_file(state, id)?;
-    let folder = state.join("cores");
-    std::fs::create_dir_all(&folder).map_err(|source| file_error(&folder, source))?;
-    write_json(&file, list)
-}
-
-/// What the app put into a server as its core, if that is noted and can be read.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "changing the core of a server uses it")
-)]
-pub(crate) fn noted_core(state: &Path, id: &str) -> Option<CoreList> {
-    let body = std::fs::read(note_file(state, id).ok()?).ok()?;
-    serde_json::from_slice(&body).ok().filter(cores::sound)
-}
-
-/// Removes that note, for a server that is in the list no more.
-pub(crate) fn forget_core(state: &Path, id: &str) {
-    let Ok(file) = note_file(state, id) else {
-        return;
-    };
-    if let Err(error) = std::fs::remove_file(file)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(server = id, kind = ?error.kind(), "the note of a core stays");
-    }
 }
 
 /// Installs a server and lists it. Failing, being cancelled or being dropped
