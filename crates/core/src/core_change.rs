@@ -440,6 +440,7 @@ impl Backups {
         if is_unfinished(&self.ctx.paths.state, id, &server.dir) {
             return Err(Error::RestoreUnfinished(id.clone()));
         }
+        way_back(server, None)?;
         let level = self.level_of(server)?;
         let versions = self.ctx.catalog.versions(ServerKind::Vanilla, None).items;
         match world_moves(&server.dir, &level, server.config.kind, to, &versions)? {
@@ -938,6 +939,8 @@ fn exchanged(
         let contents = home.full_contents(&made.info.id)?;
         (held_in(&*contents), mark_of(&*contents))
     };
+    // The way back is this very backup: it has to hold what starts the server.
+    way_back(server, Some(&held))?;
     job.check()?;
     let state = &this.ctx.paths.state;
 
@@ -997,6 +1000,43 @@ fn exchanged(
     // it lies now: until here something could still write to it.
     let came = || is_whole(&root, &ready.list, &stays);
     begun.checking(came).run(units, files, &may_go, &on_step)
+}
+
+/// Fails unless the change of the core of `server` can be taken back: what
+/// the server is started from now has to be in the backup that is made for the
+/// change, or putting that back would leave a server that does not start, and
+/// is refused only once the server is stopped for it. A backup holds plain
+/// files, and follows no link. Asked of the folder before anything is done,
+/// and of what the backup `held` once it is made.
+fn way_back(server: &Server, held: Option<&crate::backup::restore::Held>) -> Result<()> {
+    let refused = |file: &str| Error::CoreChangeRefused(Why::NoWayBack(file.to_string()));
+    let files = launch_files(&server.config.launch);
+    if files.is_empty() {
+        return Err(refused(SERVER_FILE));
+    }
+    let root = resolved(&server.dir)?;
+    for file in files {
+        // Java reads a name that starts so as something else.
+        let place = world_path(file).filter(|_| !file.starts_with(['-', '@']));
+        let place = place.ok_or_else(|| refused(file))?;
+        let is_held = match held {
+            Some(held) => {
+                let is_it = |(at, file): (&String, &Option<_>)| {
+                    file.is_some() && at.eq_ignore_ascii_case(&place)
+                };
+                held.iter().any(is_it)
+            }
+            None => {
+                let found = spot(&root, &place).ok().filter(|found| found.is_there);
+                let found = found.and_then(|found| found_at(&root, &found.at).ok());
+                found.is_some_and(|found| found.is_file() && !is_link(&found))
+            }
+        };
+        if !is_held {
+            return Err(refused(&place));
+        }
+    }
+    Ok(())
 }
 
 /// Fails unless every file of the core `list` is in the server folder `root`

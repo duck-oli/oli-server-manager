@@ -518,6 +518,7 @@ fn every_error() -> Vec<Error> {
         Error::CoreChangeRefused(Why::NotTried),
         Error::CoreChangeRefused(Why::InTheWay("world/DIM-1".into())),
         Error::CoreChangeRefused(Why::FolderInTheWay("server.jar".into())),
+        Error::CoreChangeRefused(Why::NoWayBack("server.jar".into())),
         Error::CoreChangeRefused(Why::UnknownVersion),
         Error::CoreUnsettled("oak".into()),
         Error::CoreDamaged,

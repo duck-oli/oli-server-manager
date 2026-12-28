@@ -1459,6 +1459,52 @@ async fn a_server_of_another_program_or_in_another_job_is_refused() {
 }
 
 #[tokio::test]
+async fn a_server_whose_start_file_no_backup_would_hold_is_not_changed() {
+    let no_way_back = |refused: &Error, at: &str| matches!(refused, Error::CoreChangeRefused(Why::NoWayBack(file)) if file == at);
+    // The jar is gone: the backup of before the change could not bring back
+    // a server that starts, so the change could not be taken back.
+    let world = World::new();
+    let dir = world.add("gone");
+    fs::remove_file(dir.join("server.jar")).unwrap();
+    // It is started through a link in its folder, which no backup follows.
+    let linked = world.add("linked");
+    let elsewhere = tempfile::tempdir().unwrap();
+    write(elsewhere.path(), "server.jar", b"the old jar");
+    junction(&linked.join("bin"), elsewhere.path());
+    let through = |config: &mut ServerConfig| {
+        config.launch = LaunchSpec::Jar {
+            file: "bin/server.jar".to_string(),
+        }
+    };
+    world.place.ctx.store.change("linked", through).unwrap();
+
+    for (id, at) in [("gone", "server.jar"), ("linked", "bin/server.jar")] {
+        let before = all_in(&world.place.dir(id));
+        let backups = world.backups();
+        let asked = backups.can_change_core(id, &wish(ServerKind::Purpur)).await;
+        assert!(
+            matches!(&asked, CanChange::No(error) if no_way_back(error, at)),
+            "{id}: {asked:?}"
+        );
+        let seen = mcsm_core::core_change::Seen::stand_in(0);
+        let refused = backups.change_core(id, wish(ServerKind::Purpur), seen, true);
+        let refused = refused.await.unwrap_err();
+        assert!(
+            no_way_back(&refused, at) || matches!(refused, Error::Changing(_)),
+            "{id}: {refused:?}"
+        );
+        assert_eq!(
+            differing(&all_in(&world.place.dir(id)), &before),
+            Vec::<String>::new()
+        );
+        assert!(
+            world.listed(id).await.is_empty(),
+            "nothing was backed up for it"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_folder_where_a_file_of_the_new_core_comes_refuses_the_change() {
     let world = World::new();
     // The world itself has the name of the file that starts the new core.

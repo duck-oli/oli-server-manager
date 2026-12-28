@@ -73,6 +73,10 @@ pub enum Why {
     InTheWay(String),
     /// A folder is at this place, where a file of the new core comes.
     FolderInTheWay(String),
+    /// The server is started from this file, which no backup would hold: it
+    /// is not there, or is a link or behind one. The change could not be taken
+    /// back.
+    NoWayBack(String),
     /// The list of versions does not tell whether the world is from before 26.1:
     /// it lacks the version, or that is one of 26.1 before its release.
     UnknownVersion,
