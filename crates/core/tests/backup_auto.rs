@@ -395,6 +395,36 @@ fn the_one_made_while_a_list_cannot_be_read_still_has_the_highest_number() {
 }
 
 #[test]
+fn each_one_made_while_lists_cannot_be_read_is_above_the_one_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", &noise(1, PIECE));
+    world.back_up(&home, day(0));
+    let second = world.back_up(&home, day(1)).info.id;
+    // The last one cannot be read when the next is made, and then neither of
+    // the two when the one after it is.
+    let hide = |id: &str| {
+        let list = list_file(&home, id);
+        let whole = fs::read(&list).unwrap();
+        fs::write(&list, b"").unwrap();
+        (list, whole)
+    };
+    let hidden = hide(&second);
+    let third = world.back_up(&home, day(2)).info.id;
+    let also_hidden = hide(&third);
+    let fourth = world.back_up(&home, day(3)).info.id;
+    for (list, whole) in [hidden, also_hidden] {
+        fs::write(list, whole).unwrap();
+    }
+
+    let all = home.weigh_readable().unwrap();
+    let number = |id: &str| all.iter().find(|one| one.id == id).unwrap().number;
+    assert!(number(&third) > number(&second));
+    assert!(number(&fourth) > number(&third));
+}
+
+#[test]
 fn pieces_stay_while_the_lists_are_gone() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());

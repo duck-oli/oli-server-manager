@@ -272,9 +272,10 @@ struct Lists {
     bytes: u64,
 }
 
-/// How far above the highest number that can be read a list is numbered while
-/// another cannot be read: more than the backups a server gets between two
-/// moments at which all of them can be read.
+/// How far above the highest number that can be read a list is numbered for
+/// each list that cannot be read: more than the backups a server gets between
+/// two moments at which all of them can be read. For each, as one of them may
+/// itself have been numbered by such a leap while another could not be read.
 const NUMBER_LEAP: u64 = 1_000_000;
 
 /// What a file among the lists is, by its name.
@@ -378,7 +379,7 @@ impl Home {
         // A list that cannot be read now may have a number that none of the
         // others has. This one is made after it all the same, and has to be
         // above it once it can be read again.
-        let step = if unreadable > 0 { NUMBER_LEAP } else { 1 };
+        let step = NUMBER_LEAP.saturating_mul(unreadable as u64).max(1);
         let number = numbers.max().unwrap_or(0).saturating_add(step);
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
         let reader = Reader {
