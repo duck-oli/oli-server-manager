@@ -407,15 +407,16 @@ impl Schedules {
                 let before = state.borrow().last_run;
                 let starts = turn.resting(self.start_turn());
                 let waited = async {
+                    // However short it was on.
+                    let ran = state.wait_for(|now| is_on(&now.state) || now.last_run != before);
                     tokio::select! {
                         biased;
-                        () = until(state, is_on), if action == Power::Start => None,
+                        _ = ran, if action == Power::Start => None,
                         starts = starts => Some(starts),
                     }
                 };
                 let Some(starts) = run.unless_stopped(waited).await? else {
-                    // Someone else started it, so it is done.
-                    return self.is_wanted(run, index).await;
+                    return self.started_by_others(run, index, state).await;
                 };
                 let lease = self.lease(starts, id);
                 // Much can have been changed while it waited.
@@ -426,19 +427,33 @@ impl Schedules {
                     }
                     Power::Restart if !now.state.is_off() => {
                         self.turn_off(run, index, true).await?;
-                        match lease.is_over() {
+                        if !lease.is_over() {
+                            lease
+                        } else {
                             // It stopped for so long that others start by now.
-                            true => {
-                                let starts = run.unless_stopped(self.start_turn()).await?;
-                                self.lease(starts, id)
-                            }
-                            false => lease,
+                            // The server is off meanwhile, and as with a start
+                            // someone else can be faster.
+                            let ran_since = |later: &RunSnapshot| later.last_run != now.last_run;
+                            let waited = async {
+                                tokio::select! {
+                                    biased;
+                                    _ = state.wait_for(ran_since) => None,
+                                    starts = self.start_turn() => Some(starts),
+                                }
+                            };
+                            // A turn that came too late goes on here, before
+                            // anything else is waited for.
+                            let starts = run.unless_stopped(waited).await?;
+                            let starts = starts.filter(|_| !ran_since(&state.borrow()));
+                            let Some(starts) = starts else {
+                                return self.started_by_others(run, index, state).await;
+                            };
+                            self.lease(starts, id)
                         }
                     }
-                    // It was on meanwhile, and whoever ended that did not want
-                    // it to run.
                     Power::Start if now.last_run != before => {
-                        return self.is_wanted(run, index).await;
+                        drop(lease);
+                        return self.started_by_others(run, index, state).await;
                     }
                     _ => lease,
                 };
@@ -447,21 +462,55 @@ impl Schedules {
         }
     }
 
+    /// Ends a start that waited while someone else started the server: it is
+    /// done, unless that one ends it again and so does not want it to run.
+    async fn started_by_others(
+        &self,
+        run: &Run,
+        index: usize,
+        state: &mut watch::Receiver<RunSnapshot>,
+    ) -> Going {
+        if !is_on(&state.borrow().state) {
+            return Err(RunResult::Stopped);
+        }
+        self.settle(run, state).await?;
+        if !is_on(&state.borrow().state) {
+            return Err(RunResult::Stopped);
+        }
+        self.is_wanted(run, index).await
+    }
+
     /// Waits for a server that someone else is switching, before it is started.
     async fn settle(&self, run: &Run, state: &mut watch::Receiver<RunSnapshot>) -> Going {
-        let now = state.borrow().state.clone();
-        if matches!(now, RunState::Starting { .. }) {
-            let settled = |now: &RunState| !matches!(now, RunState::Starting { .. });
-            run.unless_stopped(until(state, settled)).await?;
-            // Whoever ended it did not want it to run.
-            if !is_on(&state.borrow().state) {
-                return Err(RunResult::Stopped);
+        loop {
+            let RunSnapshot {
+                state: now,
+                last_run,
+                ..
+            } = state.borrow().clone();
+            match now {
+                RunState::Starting { .. } => {
+                    let settled = |now: &RunState| !matches!(now, RunState::Starting { .. });
+                    run.unless_stopped(until(state, settled)).await?;
+                    // Whoever ended it did not want it to run.
+                    return match is_on(&state.borrow().state) {
+                        true => Ok(()),
+                        false => Err(RunResult::Stopped),
+                    };
+                }
+                RunState::Stopping { .. } => {
+                    // It can be started again before anyone sees it off: then
+                    // it is looked at what becomes of that run.
+                    let ended =
+                        state.wait_for(|now| now.state.is_off() || now.last_run != last_run);
+                    let _ = run.unless_stopped(ended).await?;
+                    if state.borrow().state.is_off() {
+                        return Ok(());
+                    }
+                }
+                _ => return Ok(()),
             }
         }
-        if matches!(now, RunState::Stopping { .. }) {
-            run.unless_stopped(until(state, RunState::is_off)).await?;
-        }
-        Ok(())
     }
 
     async fn turn_off(&self, run: &Run, index: usize, starts_again: bool) -> Going {
