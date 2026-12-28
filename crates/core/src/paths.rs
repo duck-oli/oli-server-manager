@@ -14,6 +14,8 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::GUID;
 
 use crate::places::Chosen;
+#[cfg(test)]
+use crate::rights::Elevation;
 use crate::{APP_ID, Error, Result};
 
 /// Longest folder name made from a server name, in characters. Server folders
@@ -58,6 +60,9 @@ pub struct Paths {
     /// so that no setting and no command line reaches it.
     #[cfg(test)]
     pub(crate) stand_in: Option<PathBuf>,
+    /// How setup runs on that PC: with administrator rights or without.
+    #[cfg(test)]
+    pub(crate) elevation: Elevation,
 }
 
 /// Trashing a server takes its whole folder along, so these cannot be one.
@@ -148,6 +153,8 @@ impl Paths {
             },
             #[cfg(test)]
             stand_in: None,
+            #[cfg(test)]
+            elevation: Elevation::AsUsual,
         }
     }
 }

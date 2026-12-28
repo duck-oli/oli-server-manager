@@ -13,7 +13,9 @@
 //! - `--setup write <answer> <program> <servers> <java> <cache>`
 //!
 //! In the last three an empty place stays as it is. `check` and `write` end with 3 if
-//! the one folder takes an administrator.
+//! the one folder takes an administrator. So does a new or empty folder right among
+//! the programs for setup that was started as one: what it can write to itself, the
+//! app may not.
 //! - `--remove-data check|now <answer> [downloads] [records]`
 
 use std::{
@@ -26,7 +28,7 @@ use std::{
 use mcsm_core::{
     APP_ID, Error,
     paths::Paths,
-    places::{self, Refused, Removal, Spots},
+    places::{self, Refused, Removal, Spot, Spots},
     rights::{self, Use},
 };
 
@@ -46,12 +48,17 @@ const NEEDS: i32 = 3;
 
 /// The exit code, if the arguments are for this.
 pub fn answer(args: impl Iterator<Item = OsString>) -> Option<i32> {
-    answer_with(args, Paths::detect)
+    answer_with(args, Paths::detect, places::check)
 }
+
+/// What looks at the places for setup: `places::check`, or what a test says in its
+/// place, as no test can have a folder that takes rights.
+type Check = fn(&Paths, &Spots, &Spots) -> mcsm_core::Result<()>;
 
 fn answer_with(
     args: impl Iterator<Item = OsString>,
     detect: impl FnOnce() -> mcsm_core::Result<Paths>,
+    check: Check,
 ) -> Option<i32> {
     let args: Vec<OsString> = args.collect();
     let (first, rest) = args.split_first()?;
@@ -82,7 +89,7 @@ fn answer_with(
         return Some(REFUSED);
     };
     let (code, said) = coded(match detect().map_err(Stop::from) {
-        Ok(base) => work(&base, how, rest),
+        Ok(base) => work(&base, how, rest, check),
         Err(stop) => Err(stop),
     });
     // With the mark by which the installer knows UTF-8.
@@ -107,9 +114,13 @@ enum Stop {
 
 impl From<Error> for Stop {
     fn from(error: Error) -> Stop {
-        let notice = explain(&error);
-        Stop::Refused(format!("{} {}", notice.what, notice.fix))
+        Stop::Refused(words(&error))
     }
+}
+
+fn words(error: &Error) -> String {
+    let notice = explain(error);
+    format!("{} {}", notice.what, notice.fix)
 }
 
 type Said = Result<String, Stop>;
@@ -117,20 +128,22 @@ type Said = Result<String, Stop>;
 /// What setup is told of the places. Only the one folder is one that Windows is
 /// asked for: what another takes rights for is refused.
 fn told(result: mcsm_core::Result<()>, one: Option<&Path>) -> Said {
-    match result {
-        Ok(()) => Ok(String::new()),
-        Err(error) => {
-            let asked = matches!(
-                &error,
-                Error::NeedsRights { folder, .. } if Some(folder.as_path()) == one
-            );
-            let stop = Stop::from(error);
-            Err(match stop {
-                Stop::Refused(why) if asked => Stop::Needs(why),
-                stop => stop,
-            })
-        }
+    let Err(error) = result else {
+        return Ok(String::new());
+    };
+    let Error::NeedsRights { folder, what } = &error else {
+        return Err(error.into());
+    };
+    if Some(folder.as_path()) != one {
+        // Windows is not asked for this one, so nobody has said no to it.
+        let spot = match what {
+            Use::Java => Spot::Java,
+            Use::Cache => Spot::Cache,
+            _ => Spot::Program,
+        };
+        return Err(Error::BadPlace(Refused::Locked(spot)).into());
     }
+    Err(Stop::Needs(words(&error)))
 }
 
 /// Has the one folder given, if that is what `check` misses, and checks again.
@@ -162,12 +175,12 @@ fn coded(said: Said) -> (i32, String) {
     }
 }
 
-fn set_up(base: &Paths, how: &str, args: &[OsString]) -> Said {
-    set_up_as(APP_ID, base, how, args)
+fn set_up(base: &Paths, how: &str, args: &[OsString], check: Check) -> Said {
+    set_up_as(APP_ID, base, how, args, check)
 }
 
 /// `set_up`, where the app that must not run is `app`.
-fn set_up_as(app: &str, base: &Paths, how: &str, args: &[OsString]) -> Said {
+fn set_up_as(app: &str, base: &Paths, how: &str, args: &[OsString], check: Check) -> Said {
     let args: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     let spots = |program: &Path, rest: &[PathBuf]| match rest {
         [servers, java, cache] => Ok(Spots {
@@ -194,7 +207,7 @@ fn set_up_as(app: &str, base: &Paths, how: &str, args: &[OsString]) -> Said {
             let mut present = Spots::present(base);
             present.program = Some(before.clone());
             let wanted = spots(program, rest)?.keeping(&present);
-            let check = || places::check(base, &present, &wanted);
+            let check = || check(base, &present, &wanted);
             let one = program.parent();
             if how == "check" {
                 told(check(), one)
@@ -212,7 +225,7 @@ fn set_up_as(app: &str, base: &Paths, how: &str, args: &[OsString]) -> Said {
     }
 }
 
-fn remove_data(base: &Paths, how: &str, args: &[OsString]) -> Said {
+fn remove_data(base: &Paths, how: &str, args: &[OsString], _: Check) -> Said {
     let mut what = Removal::default();
     for arg in args {
         match arg.to_str() {
@@ -314,10 +327,14 @@ mod tests {
             "oli".into(),
         ];
         assert_eq!(
-            answer_with(folder.into_iter(), || {
-                assert!(file.is_file());
-                Ok(paths)
-            }),
+            answer_with(
+                folder.into_iter(),
+                || {
+                    assert!(file.is_file());
+                    Ok(paths)
+                },
+                places::check
+            ),
             Some(DONE)
         );
         let setup = [
@@ -330,7 +347,11 @@ mod tests {
             "cache".into(),
         ];
         assert_eq!(
-            answer_with(setup.into_iter(), || panic!("profile accessed")),
+            answer_with(
+                setup.into_iter(),
+                || panic!("profile accessed"),
+                places::check
+            ),
             Some(REFUSED)
         );
         let missing = home.path().join("missing").join("answer");
@@ -341,7 +362,11 @@ mod tests {
             "records".into(),
         ];
         assert_eq!(
-            answer_with(remove.into_iter(), || panic!("profile accessed")),
+            answer_with(
+                remove.into_iter(),
+                || panic!("profile accessed"),
+                places::check
+            ),
             Some(REFUSED)
         );
     }
@@ -380,7 +405,13 @@ mod tests {
     fn write(app: &str, base: &Paths, root: &Path, places: [&str; 3]) -> Said {
         let program = root.join("app").display().to_string();
         let [servers, java, cache] = places;
-        set_up_as(app, base, "write", &args(&[&program, servers, java, cache]))
+        set_up_as(
+            app,
+            base,
+            "write",
+            &args(&[&program, servers, java, cache]),
+            places::check,
+        )
     }
 
     fn app_of(test: &str) -> String {
@@ -473,9 +504,9 @@ mod tests {
         let (program, servers) = (at("프로그램"), at("내 서버"));
         let places = [servers.as_str(), &at("자바 a"), &at("캐시 b")];
         let all = args(&[&program, &program, places[0], places[1], places[2]]);
-        set_up(&base, "check", &all).unwrap();
+        set_up(&base, "check", &all, places::check).unwrap();
         let inside = args(&[&program, &at("내 서버/a"), places[0], places[1], places[2]]);
-        let Err(Stop::Refused(why)) = set_up(&base, "check", &inside) else {
+        let Err(Stop::Refused(why)) = set_up(&base, "check", &inside, places::check) else {
             panic!("the app is in the folder of the servers");
         };
         assert!(
@@ -485,7 +516,7 @@ mod tests {
         // Nothing was made or written by that.
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         assert!(matches!(
-            set_up(&base, "check", &all[1..]),
+            set_up(&base, "check", &all[1..], places::check),
             Err(Stop::Refused(_))
         ));
     }
@@ -504,7 +535,7 @@ mod tests {
         ];
         let paths = base(root.path());
         assert_eq!(
-            answer_with(command.into_iter(), || Ok(paths.clone())),
+            answer_with(command.into_iter(), || Ok(paths.clone()), places::check),
             Some(DONE)
         );
         let said = std::fs::read_to_string(&file).unwrap();
@@ -518,7 +549,7 @@ mod tests {
         ];
         assert_eq!(lines, four);
         assert!(matches!(
-            set_up(&paths, "folder", &args(&["games", "oli"])),
+            set_up(&paths, "folder", &args(&["games", "oli"]), places::check),
             Err(Stop::Refused(_))
         ));
     }
@@ -529,6 +560,10 @@ mod tests {
                             다시 시도하거나 다른 폴더를 고르세요.";
     const NEVER: &str = "Windows가 쓰는 폴더입니다. 다른 폴더를 고르세요.";
     const NOT_TAKEN: &str = "이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요.";
+
+    /// What is said of a folder of the program that was not asked about.
+    const LOCKED: &str = "구동기 위치에 쓸 수 없거나 관리자 권한이 필요합니다. \
+                          다른 폴더를 고르세요.";
 
     fn needs(folder: &str) -> mcsm_core::Result<()> {
         Err(Error::NeedsRights {
@@ -547,9 +582,10 @@ mod tests {
         assert_eq!(told(Ok(()), one), Ok(String::new()));
         let wanted = Err(Stop::Needs(DECLINED.to_string()));
         assert_eq!(told(needs(ONE), one), wanted);
-        // Windows is asked for the one folder the user chose and for no other.
-        assert_eq!(told(needs(r"D:\java"), one), refused(DECLINED));
-        assert_eq!(told(needs(ONE), None), refused(DECLINED));
+        // Windows is asked for the one folder the user chose and for no other,
+        // and of no other it is said that the user said no.
+        assert_eq!(told(needs(r"D:\java"), one), refused(LOCKED));
+        assert_eq!(told(needs(ONE), None), refused(LOCKED));
         let never = Err(Error::NoRights(Never::System));
         assert_eq!(told(never, one), refused(NEVER));
     }
@@ -584,7 +620,42 @@ mod tests {
         assert_eq!(allow(|| Ok(()), one, never), Ok(String::new()));
         let system = || Err(Error::NoRights(Never::System));
         assert_eq!(allow(system, one, never), refused(NEVER));
-        assert_eq!(allow(|| needs(r"D:\java"), one, never), refused(DECLINED));
+        assert_eq!(allow(|| needs(r"D:\java"), one, never), refused(LOCKED));
+    }
+
+    #[test]
+    fn check_ends_with_a_code_of_its_own_where_the_one_folder_takes_rights() {
+        fn one_takes_rights(_: &Paths, _: &Spots, wanted: &Spots) -> mcsm_core::Result<()> {
+            let program = wanted.program.as_deref().unwrap();
+            needs(program.parent().unwrap().to_str().unwrap())
+        }
+        let root = tempfile::tempdir().unwrap();
+        let paths = base(root.path());
+        let file = root.path().join("answer");
+        let at = |name: &str| root.path().join(name).into_os_string();
+        let command = [
+            "--setup".into(),
+            "check".into(),
+            file.clone().into_os_string(),
+            "".into(),
+            at(r"one\app"),
+            at(r"one\servers"),
+            at("one"),
+            at("one"),
+        ];
+        let code = answer_with(command.into_iter(), || Ok(paths), one_takes_rights);
+        assert_eq!(code, Some(3));
+        let said = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(said, format!("\u{feff}{DECLINED}"));
+    }
+
+    /// The one text setup cannot have from the exe: after `allow` it asks what it
+    /// asked before, whose words for a folder that takes rights are of a no.
+    #[test]
+    fn setup_says_given_and_not_writable_in_the_words_of_the_app() {
+        let setup = include_str!("../../../tools/installer.iss");
+        assert!(setup.contains(&format!("'{NOT_TAKEN}'")));
+        assert_eq!(refused(NOT_TAKEN), Err(Stop::from(Error::RightsNotTaken)));
     }
 
     #[test]
@@ -614,7 +685,7 @@ mod tests {
                 "".into(),
             ];
             // Nothing takes rights here, so Windows is not asked.
-            let code = answer_with(command.into_iter(), || Ok(paths.clone()));
+            let code = answer_with(command.into_iter(), || Ok(paths.clone()), places::check);
             assert_eq!(code, Some(DONE), "{how}");
         }
         let short = ["--setup", "allow", "answer", "a", "b", "c", "d"];
@@ -627,9 +698,9 @@ mod tests {
         let base = base(root.path());
         std::fs::create_dir_all(&base.java).unwrap();
         for wrong in [&["all"][..], &["downloads", "servers"]] {
-            assert!(remove_data(&base, "now", &args(wrong)).is_err());
+            assert!(remove_data(&base, "now", &args(wrong), places::check).is_err());
         }
-        assert!(remove_data(&base, "later", &args(&["downloads"])).is_err());
+        assert!(remove_data(&base, "later", &args(&["downloads"]), places::check).is_err());
         assert!(base.java.exists());
     }
 

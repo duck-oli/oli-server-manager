@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -29,9 +29,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::{
-    ACL, EqualSid, GetSecurityDescriptorOwner, IsWellKnownSid, LookupAccountNameW, PSID,
-    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SidTypeUser, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    ACL, EqualSid, GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid,
+    LookupAccountNameW, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SidTypeUser,
+    TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -49,7 +49,9 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_UserProfiles,
     FOLDERID_Windows,
@@ -57,7 +59,7 @@ use windows_sys::Win32::UI::Shell::{
 
 use super::list::{Kept, MODIFY, list_of, same_list, with_entry, write};
 use super::policy::{self, Inside, MAKING, Pc, Seen};
-use super::{Never, Use};
+use super::{Elevation, Never, Use};
 use crate::Error;
 use crate::elevated::place::{is_plain_path, on_local_drive};
 use crate::elevated::wide;
@@ -193,6 +195,55 @@ fn session_user() -> Option<String> {
         check(ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut text)).ok()?;
         Some(taken_text(text))
     }
+}
+
+/// Whether this process has administrator rights, and whose they are then.
+pub(super) fn elevation() -> Elevation {
+    if !has_administrator_rights() {
+        Elevation::AsUsual
+    } else if session_user().is_some_and(|logged_on| Some(logged_on) == own_sid()) {
+        Elevation::Elevated
+    } else {
+        Elevation::ByAnother
+    }
+}
+
+fn has_administrator_rights() -> bool {
+    let mut token = null_mut();
+    // SAFETY: the handle of this process needs no closing, and `token` outlives
+    // the call.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    // SAFETY: the handle is new and belongs to no one else.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut size = 0;
+    // SAFETY: `elevation` has the size that is given.
+    let told = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    };
+    told != 0 && elevation.TokenIsElevated != 0
+}
+
+/// Whether the folder has the entry that the run writes for the user of this
+/// process: it has been given, and is theirs also without administrator rights.
+pub(super) fn is_given(folder: &Path) -> bool {
+    let has = || -> Option<bool> {
+        let sid = Sid::parse(&own_sid()?)?;
+        let folder = open_as_itself(folder, READ_CONTROL).ok()?;
+        let kept = Kept::of(&folder).ok()?;
+        let (list, _) = list_of(kept.get()).ok()?;
+        // Nothing to add: the very entry is there.
+        Some(with_entry(list, sid.0).ok()?.is_none())
+    };
+    has() == Some(true)
 }
 
 /// What Windows says about the PC, for a folder at `path`. `None` if a part of it

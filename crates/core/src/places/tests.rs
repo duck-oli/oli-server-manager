@@ -5,7 +5,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::install::private::tests::{access_of, folder_with, is_as_new, junction};
 use crate::rights::testing::{self, Locked};
-use crate::rights::{Never, Use};
+use crate::rights::{Elevation, Never, Use};
 
 struct Home {
     root: TempDir,
@@ -1992,4 +1992,189 @@ fn in_a_folder_that_was_given_the_app_is_updated_and_the_folder_removed() {
     assert!(!one.exists());
     // What the folder above lets the user do is nothing.
     assert!(std::fs::create_dir(&one).is_err());
+}
+
+/// The records stay, so nothing but the program counts as new: the one folder is
+/// gone all the same and has to be given again.
+#[test]
+fn installed_again_after_a_removal_the_one_folder_takes_rights_again() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let one = drive.join("Program Files").join("oli");
+    let (_, wanted) = setup_of(&home, &one);
+    take(&home.base, &wanted).unwrap();
+    let downloads = Removal {
+        downloads: true,
+        records: false,
+    };
+    assert!(remove(&home.base, downloads).unwrap());
+    std::fs::remove_dir_all(&one).unwrap();
+    let _locked = Locked::new(&drive);
+
+    let (present, wanted) = setup_of(&home, &one);
+    assert_eq!(
+        (&present.servers, &present.java, &present.cache),
+        (&wanted.servers, &wanted.java, &wanted.cache)
+    );
+    let told = check(&home.base, &present, &wanted);
+    assert!(
+        matches!(
+            &told,
+            Err(Error::NeedsRights { folder, what: Use::Program }) if *folder == one
+        ),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_denied_program_folder_is_refused_also_where_no_other_place_is_new() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let other = drive.join("Program Files").join("Other");
+    let _locked = Locked::new(&drive);
+    let present = Spots {
+        program: Some(PathBuf::new()),
+        ..home.spots()
+    };
+    let wanted = Spots {
+        program: Some(other.join("app")),
+        ..present.clone()
+    };
+    let told = check(&home.base, &present, &wanted);
+    assert!(
+        matches!(told, Err(Error::NoRights(Never::OthersFiles))),
+        "{told:?}"
+    );
+}
+
+/// Only the folder right among the programs is given, so what lies deeper is
+/// refused before anyone is asked, not after.
+#[test]
+fn a_one_folder_deeper_among_the_programs_is_refused_before_rights_are_asked_for() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let programs = drive.join("Program Files");
+    let one = programs.join(r"oli\games");
+    std::fs::create_dir(programs.join("oli")).unwrap();
+    {
+        let _locked = Locked::new(&drive);
+        let _given = Locked::to(&programs.join("oli"), "(OI)(CI)M");
+        // As after a prompt had been agreed to: still not taken.
+        assert_eq!(
+            refused(setup_check(&home, &one)),
+            Refused::Locked(Spot::Program)
+        );
+    }
+    std::fs::remove_dir(programs.join("oli")).unwrap();
+    let _locked = Locked::new(&drive);
+    let told = setup_check(&home, &one);
+    assert!(
+        matches!(told, Err(Error::NoRights(Never::Deeper))),
+        "{told:?}"
+    );
+}
+
+/// Right below a drive the upper one of two folders is given, and the one below
+/// it is made in it: asked for before, taken afterwards.
+#[test]
+fn a_one_folder_two_levels_below_a_drive_takes_rights_and_then_is_taken() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let one = drive.join(r"oli\games");
+    std::fs::create_dir(drive.join("oli")).unwrap();
+    {
+        let _locked = Locked::new(&drive);
+        let _given = Locked::to(&drive.join("oli"), "(OI)(CI)M");
+        setup_check(&home, &one).unwrap();
+    }
+    std::fs::remove_dir(drive.join("oli")).unwrap();
+    let _locked = Locked::new(&drive);
+    let told = setup_check(&home, &one);
+    assert!(
+        matches!(&told, Err(Error::NeedsRights { folder, .. }) if *folder == one),
+        "{told:?}"
+    );
+}
+
+/// The installer has Windows asked for the one folder alone, and not before all
+/// else will do.
+#[test]
+fn what_another_folder_takes_rights_for_is_refused_and_nothing_is_asked() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let programs = drive.join("Program Files");
+    let writable = home.place("one");
+    let _locked = Locked::new(&drive);
+    for one in [programs.join("oli"), writable] {
+        let (present, mut wanted) = setup_of(&home, &one);
+        wanted.java = drive.join("empty");
+        let told = check(&home.base, &present, &wanted);
+        assert!(
+            matches!(&told, Err(Error::BadPlace(Refused::Locked(Spot::Java)))),
+            "{}: {told:?}",
+            one.display()
+        );
+        // What is never given keeps its own words.
+        wanted.java = programs.join("Other").join("java");
+        let told = check(&home.base, &present, &wanted);
+        assert!(
+            matches!(told, Err(Error::NoRights(Never::Deeper))),
+            "{told:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_place_elsewhere_is_not_told_with_what_is_wrong_with_the_one_folder() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let _locked = Locked::new(&drive);
+    // The one folder has another program's files, and is not among the protected.
+    let (present, mut wanted) = setup_of(&home, &drive.join("brought"));
+    wanted.java = drive.join("Windows");
+    assert_eq!(
+        refused(check(&home.base, &present, &wanted)),
+        Refused::Locked(Spot::Java)
+    );
+}
+
+#[test]
+fn setup_with_administrator_rights_has_a_new_folder_among_the_programs_given() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let programs = drive.join("Program Files");
+    home.base.elevation = Elevation::Elevated;
+    // All of it can be written to, as by an administrator.
+    for one in [programs.join("oli"), programs.join("empty")] {
+        let told = setup_check(&home, &one);
+        assert!(
+            matches!(
+                &told,
+                Err(Error::NeedsRights { folder, what: Use::Program }) if *folder == one
+            ),
+            "{told:?}"
+        );
+    }
+    let one = programs.join("oli");
+    testing::give(&drive, &one);
+    setup_check(&home, &one).unwrap();
+    let (_, wanted) = setup_of(&home, &one);
+    take(&home.base, &wanted).unwrap();
+    // Theirs by name, whoever makes them.
+    assert!(is_as_new(&one.join("java")));
+    assert!(is_as_new(&one.join("cache")));
+    setup_check(&home, &one).unwrap();
+
+    // An installation that is there, and a folder right below a drive.
+    lay_program(&programs.join("held"));
+    setup_check(&home, &programs.join("held")).unwrap();
+    setup_check(&home, &drive.join("oli")).unwrap();
+
+    // Who is logged on would not be who the folder is for.
+    home.base.elevation = Elevation::ByAnother;
+    let told = setup_check(&home, &programs.join("new"));
+    assert!(matches!(told, Err(Error::RightsNotTaken)), "{told:?}");
+
+    home.base.elevation = Elevation::AsUsual;
+    setup_check(&home, &programs.join("new")).unwrap();
 }

@@ -26,6 +26,7 @@ use crate::store::{
     MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related,
     read_up_to, stage, write_atomic_if,
 };
+use crate::update::EXE;
 use crate::{CoreCtx, Error, Result};
 
 // A server pack is read with the same care, and by the same marks.
@@ -466,7 +467,11 @@ pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> R
         .iter()
         .map(PathBuf::as_path)
         .chain([paths.servers.as_path(), servers_dir]);
+    // The app's own folder for servers is one of its places also where it lies
+    // among the programs, which are Windows' own.
+    let own = is_in_apps_servers(paths, servers_dir, dir);
     let trees = paths.protected.trees.iter().map(PathBuf::as_path);
+    let trees = trees.filter(|tree| !(own && dir.starts_with(tree)));
     let mut others: Vec<&Path> = folders.collect();
     let first_tree = others.len();
     others.extend(trees);
@@ -483,6 +488,35 @@ pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> R
         return Err(Error::UnsuitableFolder(dir.to_path_buf()));
     }
     Ok(())
+}
+
+/// Whether `dir`, a resolved path, lies in the folder for new servers, and that
+/// one right in the app's one folder among the programs.
+fn is_in_apps_servers(paths: &Paths, servers_dir: &Path, dir: &Path) -> bool {
+    let (Some(one), Some(name)) = (servers_dir.parent(), servers_dir.file_name()) else {
+        return false;
+    };
+    // The one folder of the installer, and not the folder of its program.
+    if !rights::is_right_among_programs(paths, one)
+        || !one.join("app").join(EXE).is_file()
+        || name.eq_ignore_ascii_case("app")
+    {
+        return false;
+    }
+    // By where it really is: a link in the folder for servers, or in its place,
+    // leads to another program's.
+    let Ok(one) = std::fs::canonicalize(one) else {
+        return false;
+    };
+    let one = simplified(one);
+    let Ok(below) = dir.strip_prefix(&one) else {
+        return false;
+    };
+    let mut below = below.components();
+    below
+        .next()
+        .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case(name))
+        && below.next().is_some()
 }
 
 /// The bytes of the `server.json` in `dir`, `None` without one. One that is a
@@ -795,7 +829,10 @@ mod tests {
     /// The tools of an app under `root`, which has a Java 8 of Adoptium's. No
     /// version is known to the provider.
     fn tools(root: &Path) -> Tools {
-        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        tools_of(Paths::with_roots(&root.join("home"), &root.join("local")))
+    }
+
+    fn tools_of(paths: Paths) -> Tools {
         let java = paths.java.join("adoptium-8-jre").join("bin");
         std::fs::create_dir_all(&java).unwrap();
         std::fs::write(java.join("java.exe"), "").unwrap();
@@ -889,6 +926,89 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin").join("server.jar"), "").unwrap();
         std::fs::write(dir.join(EULA_FILE), "eula=false\n").unwrap();
+    }
+
+    fn saved_server() -> ServerConfig {
+        ServerConfig {
+            schema: 1,
+            id: "saved".to_string(),
+            name: "a".to_string(),
+            kind: ServerKind::Vanilla,
+            loader: None,
+            game: "1.12.2".to_string(),
+            build: "1.12.2".to_string(),
+            java: JavaChoice::Auto,
+            java_major: 8,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "bin/server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: false,
+        }
+    }
+
+    /// The installer's one folder among the programs, which are Windows' own: what
+    /// the app's folder for servers holds there is a server, and nothing else is.
+    #[test]
+    fn a_server_in_the_apps_own_folder_for_servers_is_one_also_among_the_programs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+        let drive = crate::rights::testing::stand_in(root.path(), &mut paths);
+        let programs = drive.join("Program Files");
+        paths.protected.trees.push(programs.clone());
+        let one = programs.join("oli");
+        let servers = one.join("servers");
+        std::fs::create_dir_all(one.join("app")).unwrap();
+        std::fs::write(one.join("app").join(crate::update::EXE), "").unwrap();
+        let tools = tools_of(paths);
+        let servers_are_in = |dir: &Path| {
+            let mut settings = tools.store.settings();
+            settings.servers_dir = dir.to_path_buf();
+            tools.store.save_settings(&settings).unwrap();
+        };
+        servers_are_in(&servers);
+        let inspected = |dir: &Path| inspect(&tools.paths, &tools.store, dir);
+
+        let listed = servers.join("oak");
+        server_folder(&listed);
+        crate::store::write_config(&listed, &saved_server()).unwrap();
+        inspected(&listed).unwrap();
+        tools
+            .store
+            .relist(&listed, &Seen::of(&listed).unwrap())
+            .unwrap();
+        let brought = servers.join("birch");
+        server_folder(&brought);
+        std::fs::write(brought.join(PROPERTIES_FILE), "").unwrap();
+        inspected(&brought).unwrap();
+
+        // Nowhere else among the programs.
+        let refused = |dir: &Path| {
+            let told = inspected(dir).map(drop);
+            assert!(
+                matches!(told, Err(Error::UnsuitableFolder(_))),
+                "{}: {told:?}",
+                dir.display()
+            );
+        };
+        let beside = one.join("mine");
+        server_folder(&beside);
+        let theirs = programs.join(r"Other\data");
+        server_folder(&theirs);
+        for dir in [&servers, &one, &one.join("app"), &beside, &theirs] {
+            refused(dir);
+        }
+        // Nor through a link that leads out of the folder for servers.
+        let link = servers.join("linked");
+        crate::install::private::tests::junction(&link, &theirs);
+        refused(&link);
+        // A folder for servers that is not in the app's one folder lets nothing in.
+        servers_are_in(&programs.join("Other"));
+        refused(&theirs);
+        servers_are_in(&one);
+        refused(&beside);
     }
 
     /// Writes a `run.json` that says a server, which is this test, runs in `dir`.

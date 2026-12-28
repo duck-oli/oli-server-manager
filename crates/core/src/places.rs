@@ -28,7 +28,7 @@ use crate::files::handles::{
 use crate::http::long_path;
 use crate::install::private;
 use crate::paths::{Paths, simplified};
-use crate::rights::{self, Need, Use};
+use crate::rights::{self, Need, Never, Use};
 use crate::run::Records;
 use crate::store::{
     AppSettings, Listed, NewFolders, RUN_FILE, Relation, SETTINGS_FILE, Store, find_related,
@@ -1191,7 +1191,9 @@ pub fn in_one_folder(folder: &Path, name: &str) -> Result<Spots> {
 ///
 /// The one folder of the installer is the one the program's folder is in. Where it
 /// lies right among the programs or right below a drive, the places in it are taken
-/// as Java and the cache are, and it is the folder an administrator can give.
+/// as Java and the cache are, and it is the folder an administrator can give. A new
+/// or empty one among the programs takes that also where this process has
+/// administrator rights itself, see `rights::check_elevated`.
 pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
     let refuse = |why| Err(Error::BadPlace(why));
     // Each with the folder that is really used, and whether it is another one.
@@ -1236,6 +1238,8 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
     // The one folder of the installer.
     let one = wanted.program.as_deref().and_then(Path::parent);
     let is_one = |folder: &Path| one.is_some_and(|one| same_name(one, folder));
+    // As the installer wrote it, however a place in it was resolved since.
+    let one_if = |named: &Path| one.filter(|one| same_name(one, named));
     // Where a place is to go and Windows denies it.
     let mut denied = Vec::new();
     for (spot, path, _) in spots.iter().filter(|(.., other)| *other) {
@@ -1246,8 +1250,12 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         // user chose, which is the one an administrator can give. So it is for the
         // program and the servers in the one folder of the installer.
         let given = match spot {
-            Spot::Java => path.parent().map(|parent| (parent, Use::Java)),
-            Spot::Cache => path.parent().map(|parent| (parent, Use::Cache)),
+            Spot::Java => path
+                .parent()
+                .map(|parent| (one_if(&wanted.java).unwrap_or(parent), Use::Java)),
+            Spot::Cache => path
+                .parent()
+                .map(|parent| (one_if(&wanted.cache).unwrap_or(parent), Use::Cache)),
             Spot::Program | Spot::Servers => path
                 .parent()
                 .filter(|parent| is_one(parent))
@@ -1264,8 +1272,8 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
                 let ours = match what {
                     // Only right among the programs, and only the app's own.
                     Use::Program => {
-                        rights::is_right_among_programs(base, parent) && is_apps_folder(parent)
-                            || rights::is_denied(parent, what)
+                        rights::is_right_among_programs(base, parent)
+                            && (is_apps_folder(parent) || rights::is_denied(parent, what))
                     }
                     _ => is_nobody_elses(parent) || rights::is_denied(parent, what),
                 };
@@ -1274,10 +1282,16 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         {
             // Of a one folder that is never given, the words of that say better why.
             // Asked without trying anything in a folder of Windows.
-            if let Some(one) = one
-                && let Need::Never(why) = rights::need(base, one, Use::Program)
+            if let Some((parent, _)) = given
+                && is_one(parent)
             {
-                return Err(Error::NoRights(why));
+                match rights::need(base, parent, Use::Program) {
+                    Need::Never(why) => return Err(Error::NoRights(why)),
+                    // What could be given is a folder on the way to it: it lies
+                    // deeper among the programs than what is given.
+                    Need::Rights => return Err(Error::NoRights(Never::Deeper)),
+                    Need::Nothing => {}
+                }
             }
             return refuse(Refused::Locked(*spot));
         }
@@ -1330,10 +1344,9 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         }
     }
 
-    if moved.is_empty() {
-        return Ok(());
-    }
-    if let Some(server) = running(base)? {
+    if !moved.is_empty()
+        && let Some(server) = running(base)?
+    {
         return refuse(Refused::Runs(server));
     }
     for kind in moved {
@@ -1355,12 +1368,25 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         }
     }
     // Last, so that Windows is not asked about a folder that is refused anyway.
+    // The installer has it asked about its one folder alone: what another takes
+    // rights for is refused, before anyone is asked anything.
+    if one.is_some()
+        && let Some((spot, folder, what)) = denied.iter().find(|(_, folder, _)| !is_one(folder))
+    {
+        if let Err(never @ Error::NoRights(_)) = rights::check(base, folder, *what) {
+            return Err(never);
+        }
+        return refuse(Refused::Locked(*spot));
+    }
     if let Some((spot, folder, what)) = denied.first() {
         rights::check(base, folder, *what)?;
         // Not a matter of rights, such as on a share.
         return refuse(Refused::Locked(*spot));
     }
-    Ok(())
+    match one {
+        Some(one) => rights::check_elevated(base, one),
+        None => Ok(()),
+    }
 }
 
 /// Takes the places the user chose in the installer, with what is in those of before.

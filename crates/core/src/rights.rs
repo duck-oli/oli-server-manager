@@ -163,6 +163,18 @@ pub enum Need {
     Never(Never),
 }
 
+/// How this process runs, which setup has to know: see [`check_elevated`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Elevation {
+    /// As the app is started: without administrator rights.
+    #[default]
+    AsUsual,
+    /// With them, as the account that is logged on.
+    Elevated,
+    /// With those of another account than the one that is logged on.
+    ByAnother,
+}
+
 /// Where a folder is and what of it is there.
 struct Spot {
     /// The folder that would be given, by the names it really has: the folder
@@ -343,6 +355,46 @@ pub(crate) fn is_right_among_programs(paths: &Paths, folder: &Path) -> bool {
     })
 }
 
+/// For setup that runs with administrator rights, which can write where the app
+/// cannot as it is started later. So a folder right among the programs that is new
+/// or empty, and has not been given to the user, takes rights all the same:
+/// `Error::NeedsRights`, and [`allow`] gives it, without a question of Windows.
+///
+/// Where the rights are those of another account than the one that is logged on,
+/// the folder would be for the wrong one: `Error::RightsNotTaken`.
+pub(crate) fn check_elevated(paths: &Paths, folder: &Path) -> Result<()> {
+    let elevation = elevation(paths);
+    let empty = || match std::fs::read_dir(folder) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    };
+    if elevation == Elevation::AsUsual
+        || !is_right_among_programs(paths, folder)
+        || !empty()
+        || grant::is_given(folder)
+    {
+        return Ok(());
+    }
+    if elevation == Elevation::ByAnother {
+        Err(Error::RightsNotTaken)
+    } else {
+        Err(Error::NeedsRights {
+            folder: folder.to_path_buf(),
+            what: Use::Program,
+        })
+    }
+}
+
+/// How this process runs. A test says it of its own PC.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn elevation(paths: &Paths) -> Elevation {
+    #[cfg(test)]
+    if paths.stand_in.is_some() {
+        return paths.elevation;
+    }
+    grant::elevation()
+}
+
 /// Makes the folder `folder`, where none is. Right below a drive it is made as
 /// [`make_private`] makes one: every account of the PC could change it otherwise.
 pub(crate) fn make_folder(paths: &Paths, folder: &Path) -> std::io::Result<()> {
@@ -375,7 +427,7 @@ fn need_on(folder: &Path, what: Use, pc: impl Fn(&Path) -> Option<Pc>) -> Need {
             Need::Never(Never::NotThisPc)
         };
     };
-    match seen(&spot, what, pc) {
+    match seen(&spot, what, pc, true) {
         Ok(None) => Need::Nothing,
         Ok(Some(_)) => Need::Rights,
         Err(why) => Need::Never(why),
@@ -383,8 +435,14 @@ fn need_on(folder: &Path, what: Use, pc: impl Fn(&Path) -> Option<Pc>) -> Need {
 }
 
 /// What the app sees of the folder that would be given, if it takes rights to
-/// use it; `None` if it takes none.
-fn seen(spot: &Spot, what: Use, pc: impl Fn(&Path) -> Option<Pc>) -> Result<Option<Seen>, Never> {
+/// use it; `None` if it takes none. `writable_counts` is not so where this
+/// process can write only because it has administrator rights.
+fn seen(
+    spot: &Spot,
+    what: Use,
+    pc: impl Fn(&Path) -> Option<Pc>,
+    writable_counts: bool,
+) -> Result<Option<Seen>, Never> {
     let sid = grant::own_sid();
     let asked = pc(&spot.target).zip(sid.as_deref()).map(|(pc, sid)| {
         let ask = Ask {
@@ -400,7 +458,7 @@ fn seen(spot: &Spot, what: Use, pc: impl Fn(&Path) -> Option<Pc>) -> Result<Opti
     if let Some(Err(Stop::Never(why @ (Never::Drive | Never::System)))) = place {
         return Err(why);
     }
-    if spot.is_writable() {
+    if writable_counts && spot.is_writable() {
         return Ok(None);
     }
     if spot.linked {
@@ -449,9 +507,33 @@ fn writable_elsewhere(folder: &Path) -> bool {
 /// the run made new, with nothing in it, is removed again by the app, which tries
 /// that once. If the run itself could not take back what it had begun, that is
 /// `Error::RightsNotPutBack`.
-pub fn allow(_paths: &Paths, folder: &Path, what: Use) -> Result<()> {
+pub fn allow(paths: &Paths, folder: &Path, what: Use) -> Result<()> {
+    allow_with(paths, folder, what, grant::this_pc, |line| {
+        elevated::run(line, WAIT)
+    })
+}
+
+/// [`allow`], on the PC that `pc` tells of and with what `run` starts: the tests
+/// have their own, and start nothing.
+fn allow_with(
+    paths: &Paths,
+    folder: &Path,
+    what: Use,
+    pc: impl Fn(&Path) -> Option<Pc>,
+    run: impl FnOnce(&str) -> Ended,
+) -> Result<()> {
     let spot = Spot::of(folder).ok_or(Error::NoRights(Never::NotThisPc))?;
-    let saw = match seen(&spot, what, grant::this_pc) {
+    // With administrator rights the folder of the installer can be written to
+    // although it has to be given, see `check_elevated`.
+    let writable_counts = match what {
+        Use::Program => match check_elevated(paths, folder) {
+            Ok(()) => true,
+            Err(Error::NeedsRights { .. }) => false,
+            Err(error) => return Err(error),
+        },
+        _ => true,
+    };
+    let saw = match seen(&spot, what, pc, writable_counts) {
         Ok(None) => return Ok(()),
         Ok(Some(saw)) => saw,
         Err(why) => return Err(Error::NoRights(why)),
@@ -459,7 +541,7 @@ pub fn allow(_paths: &Paths, folder: &Path, what: Use) -> Result<()> {
     let target = spot.target.to_str().ok_or(Error::RightsNotTaken)?;
     // The user who asks, also when another one agrees as the administrator.
     let sid = grant::own_sid().ok_or(Error::RightsNotTaken)?;
-    came_to(elevated::run(&command_line(what, &sid, saw, target), WAIT))?;
+    came_to(run(&command_line(what, &sid, saw, target)))?;
     settled(&spot.target, saw)
 }
 
@@ -612,6 +694,34 @@ pub(crate) mod testing {
         let drive = drive(temp);
         paths.stand_in = Some(drive.clone());
         drive
+    }
+
+    /// What Windows would say of that PC to a run that gives: a test has no
+    /// rights, so a new folder is made with the user in it from the start.
+    pub(super) fn giving_pc(drive: &Path) -> Pc {
+        let me = grant::own_sid().unwrap();
+        Pc {
+            making: format!("O:{me}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"),
+            ..pc(drive)
+        }
+    }
+
+    /// Gives `folder` on that drive, as the run with rights does.
+    pub(crate) fn give(drive: &Path, folder: &Path) {
+        let me = grant::own_sid().unwrap();
+        let ask = grant::Ask {
+            path: folder,
+            what: super::Use::Program,
+            sid: &me,
+            seen: None,
+        };
+        let pc = giving_pc(drive);
+        let seen = grant::look(&ask, &pc).unwrap();
+        let ask = grant::Ask {
+            seen: Some(seen),
+            ..ask
+        };
+        grant::give(&ask, &pc, &|| false, &mut |_, _| true).unwrap();
     }
 
     /// What Windows would say of the PC with that drive.
@@ -961,6 +1071,42 @@ mod tests {
         }
         assert_eq!(need(&at("empty"), Use::Import), Need::Rights);
         assert!(!at("oli").exists() && !at(r"Program Files\oli").exists());
+    }
+
+    #[test]
+    fn with_administrator_rights_a_new_folder_among_the_programs_is_given_all_the_same() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
+        let drive = testing::stand_in(temp.path(), &mut paths);
+        paths.elevation = Elevation::Elevated;
+        let programs = drive.join("Program Files");
+        let allow = |paths: &Paths, folder: &Path, run: &dyn Fn(&str) -> Ended| {
+            allow_with(paths, folder, Use::Program, |_| Some(pc_of(&drive)), run)
+        };
+        // As the run that is started does it.
+        let gives = |line: &str| {
+            let code = answer_with(&taken_apart(line), |ask| {
+                let pc = testing::giving_pc(&drive);
+                grant::give(ask, &pc, &|| false, &mut |_, _| true)
+            });
+            Ended::Code(code.unwrap())
+        };
+        let never = |line: &str| -> Ended { panic!("started with {line}") };
+        // All of it can be written to, which says nothing of the app as usual.
+        for one in [programs.join("oli"), programs.join("empty")] {
+            assert!(matches!(
+                check_elevated(&paths, &one),
+                Err(Error::NeedsRights { folder, what: Use::Program }) if folder == one
+            ));
+            allow(&paths, &one, &gives).unwrap();
+            assert!(check_elevated(&paths, &one).is_ok(), "{}", one.display());
+            // Given: nothing is started a second time.
+            allow(&paths, &one, &never).unwrap();
+        }
+        // As the app is started, what can be written to needs nothing.
+        paths.elevation = Elevation::AsUsual;
+        allow(&paths, &programs.join("new"), &never).unwrap();
+        assert!(!programs.join("new").exists());
     }
 
     #[test]

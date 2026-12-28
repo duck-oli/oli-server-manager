@@ -9,7 +9,9 @@
 ;
 ; Setup runs without an administrator. Where the one folder takes one, the exe has
 ; Windows ask and gives the user that folder, and all goes on as before. Without
-; windows nothing is asked, and setup fails.
+; windows nothing is asked, and setup fails. Started as an administrator, a new
+; folder among the programs is given to the user the same way, with no question to
+; show: the app as it is started later could not write there otherwise.
 ;
 ; What is asked of the exe here (which places are in use, which will do, what may be
 ; removed) is in `crates/manager/src/installer.rs`. To try it out beside the real one,
@@ -307,7 +309,16 @@ begin
   begin
     Code := AskSetup('allow', Quoted(ProgramBefore) + Chosen(), Said);
     if Code = 0 then
+    begin
       Code := AskSetup(What, Args, Said);
+      { Allowed, and still not to be written to: the words of the exe would be of a no.
+        These are the ones `messages.rs` has for it. }
+      if Code = NeedsRights then
+      begin
+        Result := '이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요.';
+        exit;
+      end;
+    end;
   end;
   if Code = 0 then
     Result := ''
@@ -531,6 +542,29 @@ begin
   until False;
 end;
 
+{ Whether a link to another folder is at `Path`, such as a junction the user made. }
+function IsLink(Path: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Found) then
+  try
+    { FILE_ATTRIBUTE_REPARSE_POINT }
+    Result := (Found.Attributes and $400) <> 0;
+  finally
+    FindClose(Found);
+  end;
+end;
+
+{ Removes the folder if nothing is in it. A link is the user's and stays: RemoveDir
+  would take it also where what it leads to is full. }
+procedure RemoveEmpty(Path: String);
+begin
+  if not IsLink(Path) then
+    RemoveDir(Path);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Said: TArrayOfString;
@@ -540,18 +574,20 @@ begin
     if AskRemoval('now', Said) <> 0 then
       MsgBox(Joined(Said), mbInformation, MB_OK);
   { The one folder goes if nothing is left in it, and before that the folders the app
-    made there. Only an empty folder can be removed so, and servers, worlds and the
-    files of others stay. Among the programs the folder above lets nothing be removed:
-    what the user was given of the one folder is enough for itself. }
+    made there. Only an empty folder is removed so, and servers, worlds, links and the
+    files of others stay; nothing is removed behind a link named `servers`. Among the
+    programs the folder above lets nothing be removed: what the user was given of the
+    one folder is enough for itself. }
   if (CurUninstallStep = usPostUninstall) and (OneFolder <> '')
     and (CompareText(ExtractFileDir(ExpandConstant('{app}')), OneFolder) = 0)
   then
   begin
-    RemoveDir(ExpandConstant('{app}'));
-    RemoveDir(AddBackslash(OneFolder) + 'servers\_backups');
-    RemoveDir(AddBackslash(OneFolder) + 'servers');
-    RemoveDir(AddBackslash(OneFolder) + 'java');
-    RemoveDir(AddBackslash(OneFolder) + 'cache');
-    RemoveDir(OneFolder);
+    RemoveEmpty(ExpandConstant('{app}'));
+    if not IsLink(AddBackslash(OneFolder) + 'servers') then
+      RemoveEmpty(AddBackslash(OneFolder) + 'servers\_backups');
+    RemoveEmpty(AddBackslash(OneFolder) + 'servers');
+    RemoveEmpty(AddBackslash(OneFolder) + 'java');
+    RemoveEmpty(AddBackslash(OneFolder) + 'cache');
+    RemoveEmpty(OneFolder);
   end;
 end;
