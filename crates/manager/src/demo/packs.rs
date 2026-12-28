@@ -11,6 +11,7 @@ use std::{
 
 use mcsm_core::{
     Error, Result,
+    backup::{BackupJob, Stage, Work},
     catalog::Cached,
     content::{
         Item, Kind, Sha512,
@@ -18,6 +19,7 @@ use mcsm_core::{
     },
     files::{TextEncoding, TextFile},
     install::Step,
+    jobs::JobState,
     model::{LaunchSpec, ServerKind},
     packs::{PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
     provider::GameVersion,
@@ -46,8 +48,17 @@ pub(super) struct DemoPacks {
     read: Option<Result<Read>>,
     held_looks: Option<Vec<watch::Sender<bool>>>,
     held_updates: Option<watch::Sender<bool>>,
+    held_newer: Option<watch::Sender<bool>>,
+    held_about: Option<watch::Sender<bool>>,
+    held_kept_reads: Option<watch::Sender<bool>>,
     /// What the next update answers, in place of the demo's own.
     update: Option<Result<PackChanged>>,
+    /// The game version an update leaves the server with.
+    update_game: Option<String>,
+    /// What the next way back fails with.
+    undo_error: Option<Error>,
+    /// The servers whose packs were asked for a newer version.
+    newer_asks: Vec<String>,
     searches: Vec<Query>,
     looks: Vec<Source>,
     requests: Vec<PackRequest>,
@@ -319,11 +330,19 @@ fn apply_update(
     {
         packs.newer.remove(id);
     }
-    let mut kept = changed.settings_kept.clone();
-    kept.extend(changed.mods_kept.iter().cloned());
-    kept.sort();
-    if !kept.is_empty() {
-        packs.kept.insert(id.to_string(), kept);
+    // What earlier updates set aside stays.
+    let set_aside = changed.settings_kept.iter().chain(&changed.mods_kept);
+    let set_aside: Vec<String> = set_aside.cloned().collect();
+    if !set_aside.is_empty() {
+        let kept = packs.kept.entry(id.to_string()).or_default();
+        kept.extend(set_aside);
+        kept.sort();
+        kept.dedup();
+    }
+    if let Some(game) = inner.packs.update_game.take()
+        && let Some(server) = inner.servers.iter_mut().find(|s| s.config.id == id)
+    {
+        server.config.game = game;
     }
     inner.content.tell();
     drop(inner);
@@ -442,6 +461,59 @@ impl DemoBackend {
         }
     }
 
+    /// Another server of a pack, like the demo's own.
+    pub fn set_pack_server(&self, id: &str) {
+        let packs = &mut self.lock().packs;
+        if let Some(about) = packs.about.get(COBBLE).cloned() {
+            packs.about.insert(id.to_string(), about);
+        }
+    }
+
+    /// Every server whose pack was asked for a newer version, in that order.
+    pub fn pack_newer_asks(&self) -> Vec<String> {
+        self.lock().packs.newer_asks.clone()
+    }
+
+    pub fn hold_pack_newer(&self) {
+        self.lock().packs.held_newer = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_pack_newer(&self) {
+        if let Some(held) = self.lock().packs.held_newer.take() {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn hold_pack_about(&self) {
+        self.lock().packs.held_about = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_pack_about(&self) {
+        if let Some(held) = self.lock().packs.held_about.take() {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn hold_kept_reads(&self) {
+        self.lock().packs.held_kept_reads = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_kept_reads(&self) {
+        if let Some(held) = self.lock().packs.held_kept_reads.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// The game version the next update leaves the server with.
+    pub fn set_pack_update_game(&self, game: &str) {
+        self.lock().packs.update_game = Some(game.to_string());
+    }
+
+    /// The next way back fails, as a restore that is on the list of backups.
+    pub fn set_pack_undo_error(&self, error: Error) {
+        self.lock().packs.undo_error = Some(error);
+    }
+
     /// What an update set aside, for `--demo pack-settings`.
     pub fn set_pack_kept(&self, id: &str, places: &[&str]) {
         let places = places.iter().map(|place| place.to_string()).collect();
@@ -507,12 +579,19 @@ impl DemoBackend {
         id
     }
 
-    pub(super) fn about_of(&self, id: &str) -> Option<PackAbout> {
-        self.lock().packs.about.get(id).cloned()
+    pub(super) fn about_of(&self, id: &str) -> Fut<Option<PackAbout>> {
+        let packs = &self.lock().packs;
+        let about = packs.about.get(id).cloned();
+        let gate = packs.held_about.as_ref().map(watch::Sender::subscribe);
+        later(gate, move || about)
     }
 
-    pub(super) fn newer_of(&self, id: &str) -> Option<Version> {
-        self.lock().packs.newer.get(id).cloned()
+    pub(super) fn newer_of(&self, id: &str) -> Fut<Result<Option<Version>>> {
+        let packs = &mut self.lock().packs;
+        packs.newer_asks.push(id.to_string());
+        let newer = packs.newer.get(id).cloned();
+        let gate = packs.held_newer.as_ref().map(watch::Sender::subscribe);
+        later(gate, move || Ok(newer))
     }
 
     pub(super) fn updated(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
@@ -548,6 +627,10 @@ impl DemoBackend {
         let mut inner = self.lock();
         let packs = &mut inner.packs;
         packs.undos.push((id.to_string(), may_stop));
+        if let Some(error) = packs.undo_error.take() {
+            drop(inner);
+            return Err(self.failed_restore(id, error));
+        }
         packs.undo.remove(id);
         let number = undo.number.clone().unwrap_or_default();
         if let Some(about) = packs.about.get_mut(id)
@@ -561,6 +644,11 @@ impl DemoBackend {
             if newest.number != number {
                 packs.newer.insert(id.to_string(), newest);
             }
+        }
+        if let Some(game) = inner.packs.update_game.take()
+            && let Some(server) = inner.servers.iter_mut().find(|s| s.config.id == id)
+        {
+            server.config.game = game;
         }
         inner.content.tell();
         drop(inner);
@@ -580,15 +668,44 @@ impl DemoBackend {
         Ok(())
     }
 
-    pub(super) fn kept_text(&self, id: &str, name: &str) -> Result<TextFile> {
-        if !self.kept_of(id).iter().any(|kept| kept == name) {
-            return Err(Error::BadName(name.to_string()));
-        }
-        Ok(TextFile {
-            text: MINE.to_string(),
-            encoding: TextEncoding::Utf8,
-            crlf: false,
-            digest: hash(MINE),
-        })
+    pub(super) fn kept_text(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        let listed = self.kept_of(id).iter().any(|kept| kept == name);
+        let text = match listed {
+            true => Ok(TextFile {
+                text: MINE.to_string(),
+                encoding: TextEncoding::Utf8,
+                crlf: false,
+                digest: hash(MINE),
+            }),
+            false => Err(Error::BadName(name.to_string())),
+        };
+        let held = self
+            .lock()
+            .packs
+            .held_kept_reads
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        later(held, move || text)
+    }
+
+    /// A restore that failed is on the list of backups, as the core has it.
+    /// What the call answers says the same.
+    fn failed_restore(&self, id: &str, error: Error) -> Error {
+        let mut jobs = self.backup_jobs_now();
+        let answer = match &error {
+            Error::ContentWaits(of) => Error::ContentWaits(of.clone()),
+            _ => Error::Busy(id.to_string()),
+        };
+        jobs.push(BackupJob {
+            id: 9_000 + jobs.len() as u64,
+            server_id: id.to_string(),
+            work: Work::Restore,
+            stage: Stage::Swapping,
+            done: 0,
+            total: None,
+            state: JobState::Failed(Arc::new(error)),
+        });
+        self.set_backup_jobs(jobs);
+        answer
     }
 }

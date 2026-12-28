@@ -3269,11 +3269,11 @@ impl Backend for DemoBackend {
     }
 
     fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>> {
-        ready(self.about_of(id))
+        self.about_of(id)
     }
 
     fn newer_pack(&self, id: &str) -> Fut<Result<Option<Version>>> {
-        ready(Ok(self.newer_of(id)))
+        self.newer_of(id)
     }
 
     fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
@@ -3297,7 +3297,7 @@ impl Backend for DemoBackend {
     }
 
     fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
-        ready(self.kept_text(id, name))
+        self.kept_text(id, name)
     }
 
     fn choose_content(

@@ -553,6 +553,8 @@ pub mod size {
     pub const PACK_PAD_X: Pixels = px(6.);
     pub const PACK_INSIDE: Pixels = px(236.);
     pub const PACK_KEPT_ROW: Pixels = px(44.);
+    /// As much of the list of kept files as is shown without scrolling.
+    pub const PACK_KEPT_LIST: Pixels = px(264.);
     pub const HOME_STATE: Pixels = px(156.);
     pub const HOME_PLAYERS: Pixels = px(74.);
     pub const HOME_MEMORY: Pixels = px(84.);

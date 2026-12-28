@@ -3,7 +3,11 @@
 //! the way back, and the keyboard. Against a backend that only remembers what
 //! it was asked.
 
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _,
@@ -11,7 +15,9 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
+    Error,
     content::{ItemId, Kind, Looked, modrinth::What},
+    jobs::JobState,
     model::{ArclightLoader, ServerKind},
     packs::{Inside, Pack, PackChanged, Read, Source},
     run::RunState,
@@ -19,7 +25,7 @@ use mcsm_core::{
 use mcsm_manager::{
     AppModel, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
-    open_main_window,
+    explain, open_main_window,
 };
 use mcsm_ui::tokens::motion;
 
@@ -212,6 +218,62 @@ impl Run {
         });
         cx.run_until_parked();
     }
+}
+
+impl Run {
+    /// Asks for a server of the pack that is chosen, and says yes to the EULA.
+    fn make(&self, cx: &mut TestAppContext) {
+        self.click(cx, "서버 만들기");
+        self.answer(cx, "동의하고 만들기");
+    }
+
+    /// Back to the form that adds a server.
+    fn to_form(&self, cx: &mut TestAppContext) {
+        self.step(cx, |window, cx| window.click("add-server", cx));
+    }
+
+    fn update(&self, cx: &mut TestAppContext, button: &str) {
+        self.click(cx, "Cobblemon 업데이트");
+        self.answer(cx, button);
+    }
+
+    fn open_kept(&self, cx: &mut TestAppContext) {
+        self.click(cx, "모드팩 메뉴");
+        self.click(cx, "보관한 내 파일");
+    }
+
+    fn game(&self, cx: &mut TestAppContext, id: &str) -> String {
+        cx.read(|cx| {
+            let servers = self.model.read(cx).servers();
+            let server = servers.iter().find(|server| server.id == id).unwrap();
+            server.view().unwrap().config.game.clone()
+        })
+    }
+
+    fn wait(&self, cx: &mut TestAppContext, time: Duration) {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    }
+}
+
+fn running() -> RunState {
+    RunState::Running {
+        since: SystemTime::now(),
+    }
+}
+
+fn job_of(backend: &DemoBackend) -> u64 {
+    backend.jobs_now().last().expect("a job").id
+}
+
+fn dropped(backend: &DemoBackend) -> bool {
+    let drop = Call::DropContentWaiting(COBBLE.into());
+    backend.calls().contains(&drop)
+}
+
+fn forgot(backend: &DemoBackend) -> bool {
+    let forget = Call::ForgetKept(COBBLE.into());
+    backend.calls().contains(&forget)
 }
 
 fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
@@ -631,7 +693,7 @@ fn what_updates_set_aside_stays_until_the_user_removes_it(cx: &mut TestAppContex
 
     run.click(cx, "모드팩 메뉴");
     run.click(cx, "보관한 내 파일");
-    assert!(run.shows(cx, "새것으로 바뀐 설정 파일"));
+    assert!(run.shows(cx, "config/cobblemon/main.json"));
     assert!(
         run.backend
             .calls()
@@ -639,12 +701,8 @@ fn what_updates_set_aside_stays_until_the_user_removes_it(cx: &mut TestAppContex
             .all(|call| !matches!(call, Call::ForgetKept(_)))
     );
     run.answer(cx, "휴지통으로 보내기");
-    let forgot = Call::ForgetKept(COBBLE.into());
-    assert!(
-        run.backend.calls().contains(&forgot),
-        "{:?}",
-        run.backend.calls()
-    );
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(forgot(&run.backend), "{:?}", run.backend.calls());
     run.click(cx, "모드팩 메뉴");
     assert!(!run.has(cx, "보관한 내 파일"));
 }
@@ -721,4 +779,480 @@ fn a_server_pack_that_brings_plugins_too_is_offered_the_loader_of_its_mods(
         Some((ServerKind::Arclight, "1.21.1".to_string()))
     );
     assert_eq!(request.loader, Some(ArclightLoader::NeoForge));
+}
+
+#[gpui_kit::test]
+fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["config/old.toml", "mods/mine.jar.disabled"]);
+    let run = contents(cx, backend);
+
+    run.open_kept(cx);
+    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    assert!(run.shows(cx, "mine.jar.disabled"));
+    assert!(
+        !run.has(cx, "mods/mine.jar.disabled 내 파일 보기"),
+        "a mod is not a text to read"
+    );
+    assert!(!run.shows(cx, "새것으로 바뀐 설정 파일"), "not all are");
+    // 확인 is where the mockup has it, and what deletes stands apart.
+    let (ok, bin) = run.step(cx, |window, _| {
+        let ok = window.find_by_label("확인").bounds();
+        (ok, window.find_by_label("휴지통으로 보내기").bounds())
+    });
+    assert!(bin.right() < ok.left(), "{bin:?} {ok:?}");
+
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 2개를 휴지통으로 보낼까요?"));
+    assert!(!forgot(&run.backend));
+    run.answer(cx, "취소");
+    assert!(!forgot(&run.backend));
+
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(forgot(&run.backend));
+}
+
+#[gpui_kit::test]
+fn the_menu_lists_every_kept_file_and_the_card_those_of_the_update(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["config/old.toml"]);
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+
+    run.click(cx, "바뀐 설정 파일 보기");
+    assert!(run.has(cx, "config/cobblemon/main.json 내 파일 보기"));
+    assert!(!run.has(cx, "config/old.toml 내 파일 보기"));
+    run.press(cx, "escape");
+
+    run.open_kept(cx);
+    assert!(run.has(cx, "config/cobblemon/main.json 내 파일 보기"));
+    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 2개를 휴지통으로 보낼까요?"));
+}
+
+#[gpui_kit::test]
+fn a_long_list_of_kept_files_leaves_the_buttons_on_the_screen(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    let places: Vec<String> = (0..60).map(|at| format!("config/{at:02}.toml")).collect();
+    let places: Vec<&str> = places.iter().map(String::as_str).collect();
+    backend.set_pack_kept(COBBLE, &places);
+    let run = contents(cx, backend);
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(600.)));
+    cx.run_until_parked();
+
+    run.open_kept(cx);
+    let ok = run.step(cx, |window, _| window.find_by_label("확인").bounds());
+    assert!(ok.bottom() <= px(600.), "{ok:?}");
+}
+
+#[gpui_kit::test]
+fn a_second_press_leads_to_the_server_that_is_being_made(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon 고르기");
+    run.make(cx);
+    assert!(run.shows(cx, "서버를 만들고 있습니다"));
+    run.to_form(cx);
+    assert!(run.shows(cx, "Fabric 1.21.1, 모드 36개"), "still chosen");
+    run.make(cx);
+    assert_eq!(run.backend.pack_requests().len(), 1);
+    assert!(run.shows(cx, "서버를 만들고 있습니다"));
+}
+
+#[gpui_kit::test]
+fn what_was_chosen_comes_back_after_a_server_that_failed(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon 고르기");
+    run.choose(cx, "모드팩 버전", "1.8.3");
+    run.make(cx);
+    let job = job_of(&run.backend);
+    // Another pack is looked at while it goes on.
+    run.to_form(cx);
+    run.click(cx, "목록으로");
+    run.click(cx, "Factory Days 고르기");
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+
+    assert!(run.shows(cx, "만들지 못했습니다"));
+    run.click(cx, "자세히 보기");
+    run.click(cx, "고쳐서 다시 만들기");
+    assert!(run.shows(cx, "Fabric 1.21.1, 모드 36개"));
+    assert_eq!(run.value(cx, "이름"), "Cobblemon");
+    run.make(cx);
+    let asked = run.backend.pack_requests().pop().unwrap();
+    let Source::Modrinth { version, .. } = &asked.source else {
+        panic!("{:?}", asked.source);
+    };
+    assert_eq!(version.number, "1.8.3");
+}
+
+#[gpui_kit::test]
+fn what_was_chosen_comes_back_after_a_server_that_was_called_off(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon 고르기");
+    run.make(cx);
+    let job = job_of(&run.backend);
+    run.to_form(cx);
+    run.click(cx, "목록으로");
+    run.backend
+        .update_job(job, |job| job.state = JobState::Cancelled);
+    cx.run_until_parked();
+
+    cx.update(|cx| run.model.update(cx, |model, cx| model.watch_job(job, cx)));
+    cx.run_until_parked();
+    run.click(cx, "고쳐서 다시 만들기");
+    assert!(run.shows(cx, "Fabric 1.21.1, 모드 36개"));
+}
+
+#[gpui_kit::test]
+fn a_server_that_came_to_be_clears_only_the_form_it_was_made_of(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon 고르기");
+    run.make(cx);
+    let job = job_of(&run.backend);
+    run.to_form(cx);
+    run.click(cx, "목록으로");
+    run.click(cx, "Factory Days 고르기");
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+    run.to_form(cx);
+    assert!(run.shows(cx, "Forge 1.20.1, 모드 203개"), "it is another");
+
+    run.make(cx);
+    run.backend.finish_job(job_of(&run.backend), Vec::new());
+    cx.run_until_parked();
+    run.to_form(cx);
+    assert!(run.has(cx, "Cobblemon 고르기"), "the list again");
+}
+
+#[gpui_kit::test]
+fn a_server_that_is_tried_again_still_clears_its_form(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon 고르기");
+    run.make(cx);
+    run.backend.fail_job(job_of(&run.backend), Error::Offline);
+    cx.run_until_parked();
+    run.click(cx, "다시 시도");
+    run.backend.finish_job(job_of(&run.backend), Vec::new());
+    cx.run_until_parked();
+    run.to_form(cx);
+    assert!(run.has(cx, "Cobblemon 고르기"), "the list again");
+}
+
+#[gpui_kit::test]
+fn a_pack_is_asked_about_at_most_every_five_minutes(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    assert_eq!(run.backend.pack_newer_asks(), [COBBLE]);
+    let again = |run: &Run, cx: &mut TestAppContext| {
+        run.select(cx, "lab");
+        run.select(cx, COBBLE);
+        run.click(cx, "콘텐츠");
+    };
+    again(&run, cx);
+    run.wait(cx, Duration::from_secs(4 * 60));
+    again(&run, cx);
+    assert_eq!(run.backend.pack_newer_asks(), [COBBLE]);
+    run.wait(cx, Duration::from_secs(61));
+    again(&run, cx);
+    assert_eq!(run.backend.pack_newer_asks(), [COBBLE, COBBLE]);
+}
+
+#[gpui_kit::test]
+fn packs_are_asked_about_one_after_the_other(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_server("lab");
+    backend.hold_pack_newer();
+    let run = contents(cx, backend);
+    run.select(cx, "lab");
+    run.click(cx, "콘텐츠");
+    assert_eq!(run.backend.pack_newer_asks().len(), 1);
+    run.backend.release_pack_newer();
+    cx.run_until_parked();
+    let asked = run.backend.pack_newer_asks();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_ne!(asked[0], asked[1]);
+}
+
+#[gpui_kit::test]
+fn no_pack_is_asked_about_while_a_server_starts(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    let since = SystemTime::now();
+    backend.set_state("lab", RunState::Starting { since });
+    let run = contents(cx, backend);
+    assert!(run.backend.pack_newer_asks().is_empty());
+    run.backend.set_state("lab", running());
+    run.wait(cx, Duration::from_secs(2));
+    assert_eq!(run.backend.pack_newer_asks(), [COBBLE]);
+}
+
+#[gpui_kit::test]
+fn an_update_and_the_way_back_ask_about_the_pack_at_once(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    assert_eq!(run.backend.pack_newer_asks().len(), 2);
+    run.click(cx, "모드팩 메뉴");
+    run.click(cx, "1.8.4로 되돌리기");
+    run.answer(cx, "되돌리기");
+    assert_eq!(run.backend.pack_newer_asks().len(), 3);
+    // What is kept is another matter.
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert_eq!(run.backend.pack_newer_asks().len(), 3);
+}
+
+#[gpui_kit::test]
+fn the_server_is_read_again_after_an_update_and_after_the_way_back(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_update_game("1.21.4");
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+    assert_eq!(run.game(cx, COBBLE), "1.21.4");
+
+    run.backend.set_pack_update_game("1.21.1");
+    run.click(cx, "모드팩 메뉴");
+    run.click(cx, "1.8.4로 되돌리기");
+    run.answer(cx, "되돌리기");
+    assert_eq!(run.game(cx, COBBLE), "1.21.1");
+}
+
+#[gpui_kit::test]
+fn a_way_back_that_fails_is_said_in_one_window(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    run.backend.set_pack_undo_error(Error::Offline);
+    run.click(cx, "모드팩 메뉴");
+    run.click(cx, "1.8.4로 되돌리기");
+    run.answer(cx, "되돌리기");
+
+    run.answer(cx, "닫기");
+    // The window of the app has a button of the same name.
+    let another = run.step(cx, |window, _| {
+        let found = window.find_all_by_label("닫기");
+        found
+            .into_iter()
+            .any(|found| format!("{:?}", found.path()).contains("dialog-"))
+    });
+    assert!(!another, "it was said once");
+}
+
+#[gpui_kit::test]
+fn a_way_back_the_core_refuses_for_what_waits_asks_in_one_window(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    run.backend
+        .set_pack_undo_error(Error::ContentWaits(COBBLE.to_string()));
+    run.click(cx, "모드팩 메뉴");
+    run.click(cx, "1.8.4로 되돌리기");
+    run.answer(cx, "되돌리기");
+
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."));
+    run.answer(cx, "버리고 되돌리기");
+    assert!(dropped(&run.backend));
+    assert_eq!(run.backend.pack_undos().len(), 2);
+    assert!(!run.shows(cx, "되살리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn nothing_is_begun_while_the_app_ends(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon 업데이트");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.session_ending(cx)));
+    cx.run_until_parked();
+    run.answer(cx, "끄고 업데이트");
+    assert!(run.backend.pack_updates().is_empty());
+}
+
+#[gpui_kit::test]
+fn what_waits_is_dropped_before_an_update_only_if_the_user_says_so(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Lithium 켜기");
+    let question = "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다.";
+
+    run.update(cx, "끄고 업데이트");
+    assert!(run.shows(cx, question));
+    assert!(run.backend.pack_updates().is_empty());
+    run.answer(cx, "취소");
+    assert!(run.backend.pack_updates().is_empty());
+    assert!(!dropped(&run.backend));
+
+    run.update(cx, "끄고 업데이트");
+    run.answer(cx, "버리고 업데이트");
+    assert!(dropped(&run.backend));
+    assert_eq!(run.backend.pack_updates().len(), 1);
+}
+
+#[gpui_kit::test]
+fn what_waits_is_asked_about_before_the_way_back_too(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    run.backend.set_state(COBBLE, running());
+    cx.run_until_parked();
+    run.click(cx, "Lithium 켜기");
+
+    run.click(cx, "모드팩 메뉴");
+    run.click(cx, "1.8.4로 되돌리기");
+    run.answer(cx, "끄고 되돌리기");
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다."));
+    assert!(run.backend.pack_undos().is_empty());
+    run.answer(cx, "버리고 되돌리기");
+    assert!(dropped(&run.backend));
+    assert_eq!(run.backend.pack_undos(), [(COBBLE.to_string(), true)]);
+}
+
+#[gpui_kit::test]
+fn an_update_the_core_refuses_for_what_waits_offers_to_drop_it(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_state(COBBLE, RunState::Stopped);
+    backend.set_pack_update(Err(Error::ContentWaits(COBBLE.to_string())));
+    let run = contents(cx, backend);
+
+    run.update(cx, "업데이트");
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."));
+    run.answer(cx, "버리고 업데이트");
+    assert!(dropped(&run.backend));
+    assert_eq!(run.backend.pack_updates().len(), 2);
+    assert!(run.shows(cx, "업데이트했습니다"));
+}
+
+#[test]
+fn where_nothing_offers_to_drop_what_waits_the_server_is_to_be_started() {
+    let said = explain(&Error::ContentWaits(COBBLE.to_string()));
+    assert_eq!(said.fix, "서버를 한 번 켠 뒤 다시 하세요.");
+}
+
+#[gpui_kit::test]
+fn a_server_that_runs_outside_the_app_is_not_updated(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    let left = RunState::Left {
+        since: SystemTime::now(),
+    };
+    run.backend.set_state(COBBLE, left.clone());
+    cx.run_until_parked();
+    assert!(run.disabled(cx, "Cobblemon 업데이트"));
+    run.click(cx, "모드팩 메뉴");
+    assert!(run.disabled(cx, "버전 고르기"));
+    run.press(cx, "escape");
+
+    run.backend.set_state(COBBLE, RunState::Stopped);
+    cx.run_until_parked();
+    run.update(cx, "업데이트");
+    run.backend.set_state(COBBLE, left);
+    cx.run_until_parked();
+    run.click(cx, "모드팩 메뉴");
+    assert!(run.disabled(cx, "1.8.4로 되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_server_is_not_updated_while_it_is_not_known_whether_it_is_on(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_state(COBBLE, RunState::Unknown);
+    let run = contents(cx, backend);
+    assert!(run.disabled(cx, "Cobblemon 업데이트"));
+}
+
+#[gpui_kit::test]
+fn a_pack_whose_file_could_not_be_read_offers_its_other_versions(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_read(Err(Error::Offline));
+    let run = finding(cx, backend);
+    run.click(cx, "Cobblemon 고르기");
+    assert!(!run.has(cx, "서버 만들기"));
+    assert!(run.has(cx, "모드팩 버전"));
+    run.choose(cx, "모드팩 버전", "1.8.3");
+    assert!(run.has(cx, "서버 만들기"));
+}
+
+#[gpui_kit::test]
+fn the_mods_of_the_pack_are_left_alone_while_it_is_updated(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.hold_pack_updates();
+    let run = contents(cx, backend);
+    run.click(cx, "모드팩에 든 모드");
+    run.update(cx, "끄고 업데이트");
+
+    run.click(cx, "Fabric API 메뉴");
+    assert!(run.disabled(cx, "빼기"));
+    run.press(cx, "escape");
+    run.tab_to(cx, "모드팩에 든 모드 목록");
+    run.press(cx, "down");
+    run.press(cx, "space");
+    let changed = run
+        .backend
+        .calls()
+        .iter()
+        .any(|call| matches!(call, Call::ChangeContent(..)));
+    assert!(!changed, "{:?}", run.backend.calls());
+}
+
+#[gpui_kit::test]
+fn the_row_that_opens_the_pack_names_what_is_in_it(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_server("oak");
+    backend.set_in_pack("oak");
+    let run = launch(cx, backend);
+    run.select(cx, "oak");
+    run.click(cx, "콘텐츠");
+    assert!(run.has(cx, "모드팩에 든 플러그인"));
+}
+
+#[gpui_kit::test]
+fn a_pack_server_is_not_said_to_have_no_mods_before_its_pack_is_read(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_in_pack(COBBLE);
+    backend.hold_pack_about();
+    let run = contents(cx, backend);
+    assert!(!run.shows(cx, "모드가 없습니다"));
+    run.backend.release_pack_about();
+    cx.run_until_parked();
+    assert!(run.has(cx, "모드팩에 든 모드"));
+}
+
+#[gpui_kit::test]
+fn back_to_the_list_the_keyboard_is_at_the_search(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon 고르기");
+    run.click(cx, "목록으로");
+    assert!(run.focused(cx, "모드팩 이름으로 찾기"));
+}
+
+#[gpui_kit::test]
+fn a_kept_file_that_is_read_after_the_page_was_left_opens_nothing(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.hold_kept_reads();
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+    run.click(cx, "바뀐 설정 파일 보기");
+    run.click(cx, "config/cobblemon/main.json 내 파일 보기");
+    assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Files);
+    run.click(cx, "콘텐츠");
+    run.backend.release_kept_reads();
+    cx.run_until_parked();
+    run.click(cx, "파일");
+    assert!(!run.has(cx, "파일 닫기"));
+}
+
+#[gpui_kit::test]
+fn a_file_picked_after_the_user_turned_elsewhere_is_left(cx: &mut TestAppContext) {
+    let answer = |cx: &mut TestAppContext| {
+        cx.simulate_path_prompt_response(|_: &PathPromptOptions| {
+            Some(vec![PathBuf::from("D:\\packs\\late.mrpack")])
+        });
+        cx.run_until_parked();
+    };
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "파일로 만들기");
+    run.click(cx, "Factory Days 고르기");
+    answer(cx);
+    assert!(run.shows(cx, "Forge 1.20.1, 모드 203개"));
+    run.click(cx, "목록으로");
+
+    run.click(cx, "파일로 만들기");
+    run.click(cx, "새로 만들기");
+    answer(cx);
+    run.click(cx, "모드팩");
+    assert!(run.has(cx, "Cobblemon 고르기"), "nothing was chosen");
 }

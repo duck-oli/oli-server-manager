@@ -24,8 +24,8 @@ pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
 pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
-pub use packs::PackDemo;
 pub(crate) use packs::ServerPack;
+pub use packs::{PackChange, PackDemo};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -372,6 +372,15 @@ pub enum Question {
         title: String,
         notices: Vec<Notice>,
         way: Instead,
+    },
+    /// Changes of the contents wait, and the pack of the server is about to be
+    /// changed. Yes gives them up and goes on.
+    PackWaits {
+        id: String,
+        /// How many, or 0 where only the core knows of it.
+        count: usize,
+        change: PackChange,
+        may_stop: bool,
     },
 }
 
@@ -1256,6 +1265,16 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
+            Question::PackWaits {
+                id,
+                change,
+                may_stop,
+                ..
+            } => {
+                if yes {
+                    self.drop_and_change(&id, change, may_stop, cx);
+                }
+            }
             Question::NotStarted { id, way, .. } => {
                 if yes {
                     match way {
@@ -2049,6 +2068,7 @@ impl AppModel {
             .collect();
         // What was kept about a job goes with it from the list.
         self.add.update(cx, |form, _| form.keep_only(&jobs));
+        self.pack_form.update(cx, |form, _| form.keep_only(&jobs));
         for gone in &self.jobs {
             if !jobs.iter().any(|job| job.id == gone.id) {
                 self.seen.remove(&gone.id);
@@ -2061,6 +2081,7 @@ impl AppModel {
         for job in &self.jobs {
             if !matches!(job.state, JobState::Active) {
                 self.add.update(cx, |form, _| form.ended(job.id));
+                self.pack_form.update(cx, |form, _| form.ended(job.id));
             }
         }
         for job in &made {

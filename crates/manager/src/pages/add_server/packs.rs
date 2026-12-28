@@ -26,7 +26,7 @@ use mcsm_ui::{
 
 use super::{
     AddServerPage, LOADERS, NO_PICKER, description, forge_support, label, loader_name, mode_row,
-    narrow, row_of, value, warning, wide, wide_label,
+    narrow, progress, row_of, value, warning, wide, wide_label,
 };
 use crate::{
     app::{Look, Narrow, PackForm, kinds_for, numbers},
@@ -265,6 +265,7 @@ impl AddServerPage {
             prompt: None,
         });
         let form = self.model.read(cx).pack_form().clone();
+        let asked = form.read(cx).asked();
         cx.spawn_in(window, async move |page, cx| {
             let paths = paths.await;
             let _ = page.update(cx, |page, cx| {
@@ -274,7 +275,10 @@ impl AddServerPage {
                 view.no_picker = false;
                 match paths {
                     Ok(Ok(Some(mut paths))) => {
-                        if let Some(file) = paths.pop() {
+                        // The user turned elsewhere while the dialog was open.
+                        let read = form.read(cx);
+                        let waited_for = read.asked() == asked && read.is_front();
+                        if waited_for && let Some(file) = paths.pop() {
                             form.update(cx, |form, cx| form.choose_file(file, cx));
                         }
                     }
@@ -310,6 +314,9 @@ impl AddServerPage {
                 view.back.focus(window, cx);
                 view.scroll = ScrollHandle::new();
                 view.memory = None;
+            } else {
+                view.search
+                    .update(cx, |search, cx| search.focus(window, cx));
             }
         }
         if chosen {
@@ -320,6 +327,7 @@ impl AddServerPage {
     }
 
     fn finding_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let failed = progress::failed_note(self, cx);
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
@@ -406,6 +414,7 @@ impl AddServerPage {
             .flex()
             .flex_col()
             .child(top)
+            .children(failed)
             .children(note)
             .child(body)
             .into_any_element()
@@ -447,6 +456,7 @@ impl AddServerPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.fill_pack(form, window, cx);
+        let failed = progress::failed_note(self, cx);
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
@@ -579,14 +589,16 @@ impl AddServerPage {
                     button("pack-make", "서버 만들기", BtnStyle::Primary)
                         .disabled(!can)
                         .on_click(move |_, window, cx| {
-                            let Some(request) = form.read(cx).request() else {
+                            let read = form.read(cx);
+                            let Some((request, draft)) = read.request().zip(read.chosen().cloned())
+                            else {
                                 return;
                             };
                             // A second press before the dialog is drawn finds it open.
                             if window.has_active_dialog(cx) {
                                 return;
                             }
-                            let asked = RefCell::new(Some(request));
+                            let asked = RefCell::new(Some((request, draft)));
                             let (form, model) = (form.clone(), model.clone());
                             let cancelled = model.clone();
                             eula_dialog()
@@ -596,11 +608,12 @@ impl AddServerPage {
                                         return;
                                     }
                                     // Taken out, so that it is asked for once.
-                                    let Some(mut request) = asked.borrow_mut().take() else {
+                                    let Some((mut request, draft)) = asked.borrow_mut().take()
+                                    else {
                                         return;
                                     };
                                     request.eula_accepted = true;
-                                    let job = form.update(cx, |form, _| form.make(request));
+                                    let job = form.update(cx, |form, _| form.make(request, draft));
                                     model.update(cx, |model, cx| model.watch_job(job, cx));
                                 })
                                 .open(window, cx);
@@ -619,6 +632,7 @@ impl AddServerPage {
             .flex()
             .flex_col()
             .child(header)
+            .children(failed)
             .child(head)
             .children(rows)
             .children(make)
@@ -636,7 +650,7 @@ impl AddServerPage {
         };
         let mut rows = Vec::new();
         // The version can be chosen also while another is read.
-        if !chosen.versions.is_empty() && !matches!(chosen.look, Look::Failed(_) | Look::NoMods) {
+        if !chosen.versions.is_empty() {
             let options = labels(&chosen.versions);
             let to = form.clone();
             let control = narrow().child(

@@ -834,7 +834,9 @@ impl ContentPage {
             return;
         };
         let page = cx.entity().downgrade();
-        let busy = self.busy().is_some().then_some("바꾸는 중입니다");
+        // What came with the pack is left alone while that is exchanged.
+        let exchanged = item.in_pack && self.pack_doing(cx).is_some();
+        let busy = (self.busy().is_some() || exchanged).then_some("바꾸는 중입니다");
         let mut menu = context_menu(item.name.clone());
         // Not for one that already waits to be changed.
         // What a pack brought changes its version with the pack.
@@ -1430,7 +1432,8 @@ impl ContentPage {
         let count = items.len();
         if count == 0 {
             // With a pack above, the empty list of the user's own says itself.
-            if self.pack_on(kind, cx).is_some() {
+            // What is in the pack says that there are some, before it is read.
+            if self.pack_on(kind, cx).is_some() || !self.pack.of(kind).is_empty() {
                 return div().into_any_element();
             }
             let name = text::kind_name(kind);

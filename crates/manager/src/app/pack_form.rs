@@ -1,12 +1,13 @@
 //! What is chosen for a server that is to be made of a modpack. It lives as
 //! long as the app, so that nothing is lost when the page is left.
 
-use std::{path::PathBuf, rc::Rc};
+use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui_kit::{AppContext as _, Context, Entity, Task};
 use mcsm_core::{
     Error,
     content::modrinth::{Channel, Found, Version},
+    jobs::JobView,
     model::{ArclightLoader, JavaChoice, ServerKind},
     packs::{Pack, PackRequest, Read, Source, memory_for},
 };
@@ -22,6 +23,7 @@ use crate::{
 };
 
 /// What a pack that was chosen turned out to be.
+#[derive(Clone)]
 pub(crate) enum Look {
     Looking,
     Failed(Notice),
@@ -32,6 +34,7 @@ pub(crate) enum Look {
 }
 
 /// A pack that a server is to be made of.
+#[derive(Clone)]
 pub(crate) struct Chosen {
     /// What Modrinth calls it, or the name of the file without its ending.
     pub(crate) title: String,
@@ -68,6 +71,16 @@ pub(crate) struct Narrow {
     pub(crate) game: Option<String>,
 }
 
+/// What was chosen for a server that is being made, by its job: with it the
+/// server can be asked for again after it failed or was called off.
+struct Record {
+    /// Another press that asks for the same leads to this job.
+    asked: PackRequest,
+    draft: Chosen,
+    /// The job ended: the same may be asked for anew.
+    over: bool,
+}
+
 pub(crate) struct PackForm {
     backend: Rc<dyn Backend>,
     /// "모드팩" is the way of adding a server that is in front.
@@ -78,8 +91,7 @@ pub(crate) struct PackForm {
     asked: u64,
     /// What is under way for the latest one. Dropping it gives it up.
     looking: Option<Task<()>>,
-    /// The job of the server that is being made of the chosen pack.
-    job: Option<u64>,
+    records: HashMap<u64, Record>,
     /// In MB, once Windows was asked.
     memory_total: Option<u32>,
     _catalog: Task<()>,
@@ -185,7 +197,7 @@ impl PackForm {
             chosen: None,
             asked: 0,
             looking: None,
-            job: None,
+            records: HashMap::new(),
             memory_total: None,
             _catalog: catalog,
         }
@@ -210,6 +222,11 @@ impl PackForm {
         self.memory_total
     }
 
+    /// Counts what was chosen: a new number says that something else was.
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked
+    }
+
     /// Back to finding.
     pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
         self.asked += 1;
@@ -218,29 +235,61 @@ impl PackForm {
         cx.notify();
     }
 
-    /// The server of the job `id` was made: the choice is done with.
+    /// The job ended: what it asked for may be asked for anew.
+    pub(super) fn ended(&mut self, id: u64) {
+        if let Some(record) = self.records.get_mut(&id) {
+            record.over = true;
+        }
+    }
+
+    /// The server of the job `id` was made. The choice is done with, unless it
+    /// is another by now.
     pub(crate) fn made(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.job == Some(id) {
-            self.job = None;
+        let Some(record) = self.records.remove(&id) else {
+            return;
+        };
+        let mut current = self.request();
+        if let Some(current) = &mut current {
+            current.eula_accepted = true;
+        }
+        if current.as_ref() == Some(&record.asked) {
             self.leave(cx);
         }
     }
 
-    /// Whether the job `id` is making a server of the chosen pack.
-    pub(crate) fn makes(&self, id: u64) -> bool {
-        self.job == Some(id)
+    /// The job was tried again: what was asked for belongs to the new one.
+    pub(super) fn retried(&mut self, id: u64, again: u64) {
+        if let Some(mut record) = self.records.remove(&id) {
+            record.over = false;
+            self.records.insert(again, record);
+        }
     }
 
-    pub(super) fn retried(&mut self, id: u64, again: u64) {
-        if self.makes(id) {
-            self.job = Some(again);
-        }
+    /// What was kept about a job goes with it from the list.
+    pub(super) fn keep_only(&mut self, jobs: &[JobView]) {
+        self.records
+            .retain(|id, _| jobs.iter().any(|job| job.id == *id));
+    }
+
+    pub(crate) fn can_restore(&self, id: u64) -> bool {
+        self.records.contains_key(&id)
+    }
+
+    /// Puts what was chosen for the job `id` back.
+    pub(crate) fn restore(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(record) = self.records.get(&id) else {
+            return;
+        };
+        self.chosen = Some(record.draft.clone());
+        self.asked += 1;
+        self.looking = None;
+        self.front = true;
+        cx.notify();
     }
 
     fn begin(&mut self, title: String, project: Option<String>, file: Option<PathBuf>) -> u64 {
         self.asked += 1;
         self.looking = None;
-        self.job = None;
         self.chosen = Some(Chosen {
             title,
             project,
@@ -528,10 +577,23 @@ impl PackForm {
         })
     }
 
-    /// Asks for the server, with the user's own yes in the request.
-    pub(crate) fn make(&mut self, request: PackRequest) -> u64 {
-        let job = self.backend.make_pack(request);
-        self.job = Some(job);
+    /// Asks for the server, with the user's own yes in the request, unless one
+    /// that is being made was asked for in the same words.
+    pub(crate) fn make(&mut self, request: PackRequest, draft: Chosen) -> u64 {
+        let under_way = self
+            .records
+            .iter()
+            .find(|(_, record)| !record.over && record.asked == request);
+        if let Some((job, _)) = under_way {
+            return *job;
+        }
+        let job = self.backend.make_pack(request.clone());
+        let record = Record {
+            asked: request,
+            draft,
+            over: false,
+        };
+        self.records.insert(job, record);
         job
     }
 }

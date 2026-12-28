@@ -109,7 +109,7 @@ fn told_core(config: &ServerConfig) -> String {
 /// Why nothing can be done with the core of a server now: it is read for a
 /// copy, which the core of the app refuses a change beside, or this app
 /// cannot stop a server that is on, or may be.
-fn unheld(model: &AppModel, id: &str) -> Option<&'static str> {
+pub(crate) fn unheld(model: &AppModel, id: &str) -> Option<&'static str> {
     if model.is_copied(id) {
         return Some(COPYING);
     }

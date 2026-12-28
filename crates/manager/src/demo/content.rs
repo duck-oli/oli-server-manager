@@ -309,6 +309,16 @@ impl DemoBackend {
         content.tell();
     }
 
+    /// What the server has, as if all of it had come with its pack.
+    pub fn set_in_pack(&self, id: &str) {
+        let content = &mut self.lock().content;
+        if let Some(folder) = content.folders.get_mut(id) {
+            let items = folder.items.iter_mut();
+            items.for_each(|(_, item)| item.in_pack = true);
+        }
+        content.tell();
+    }
+
     /// Modrinth cannot be reached from now on, or can be again.
     pub fn set_content_offline(&self, offline: bool) {
         self.lock().content.offline = offline;

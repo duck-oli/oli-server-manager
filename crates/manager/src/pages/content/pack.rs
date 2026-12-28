@@ -6,26 +6,28 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
-    Window, base::ElementExt as _, component::WindowExt as _, div, point, uniform_list,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Role, ScrollHandle, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    UniformListScrollHandle, Window, base::ElementExt as _, component::WindowExt as _, div, point,
+    prelude::FluentBuilder as _, uniform_list,
 };
 use mcsm_core::{
     content::{Item, ItemId, Kind, modrinth::Version},
     packs::{PackChanged, PackUndo, kept_name},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, context_menu, dialog, icon_button, keyed_focus, menu_entry,
+    BtnStyle, IconName, button, card, context_menu, dialog, icon_button, keyboard_scroll,
+    keyed_focus, menu_entry,
     tokens::{StyledText as _, color, motion, radius, size, text as style},
     with_scrollbar,
 };
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
 use crate::{
-    app::{PackDemo, ServerPack, numbers},
+    app::{PackChange, PackDemo, ServerPack, numbers},
     downloads::backup_doing,
     messages::{explain, kind_of},
-    pages::toward,
+    pages::{settings::unheld, toward},
     shell::line,
 };
 
@@ -108,10 +110,16 @@ struct Kept {
     others: Vec<(&'static str, String)>,
 }
 
-fn kept_window(pack: &ServerPack) -> Kept {
-    let is_jar = |place: &str| place.to_ascii_lowercase().ends_with(".jar");
+/// What the last update set aside, or with `all` everything that was kept and
+/// is still there.
+fn kept_window(pack: &ServerPack, all: bool) -> Kept {
+    // A mod that was off has the ending of one, too.
+    let is_jar = |place: &str| {
+        let place = place.to_ascii_lowercase();
+        place.ends_with(".jar") || place.ends_with(".jar.disabled")
+    };
     match &pack.changed {
-        Some(changed) => {
+        Some(changed) if !all => {
             let files = changed
                 .settings_kept
                 .iter()
@@ -121,8 +129,7 @@ fn kept_window(pack: &ServerPack) -> Kept {
             others.retain(|(id, _)| *id != "pack-settings");
             Kept { files, others }
         }
-        // Everything that was kept and is still there.
-        None => {
+        _ => {
             let settings = pack.kept.iter().filter(|name| !is_jar(name));
             let files = settings.map(|name| (name.clone(), name.clone())).collect();
             let jars: Vec<String> = pack.kept.iter().filter(|n| is_jar(n)).cloned().collect();
@@ -161,7 +168,7 @@ impl ContentPage {
                     (PackDemo::Update, Some(to)) => page.ask_update(to, window, cx),
                     (PackDemo::Settings, Some(to)) => {
                         page.model.update(cx, |model, cx| {
-                            model.update_pack(&server, to, false, cx);
+                            model.change_pack(&server, PackChange::Update(to), false, cx);
                         });
                     }
                     _ => {}
@@ -170,7 +177,7 @@ impl ContentPage {
             });
             if demo == PackDemo::Settings {
                 cx.background_executor().timer(pause).await;
-                let _ = page.update_in(cx, |page, window, cx| page.show_kept(window, cx));
+                let _ = page.update_in(cx, |page, window, cx| page.show_kept(false, window, cx));
             }
         })
         .detach();
@@ -254,7 +261,7 @@ impl ContentPage {
                 .name("바뀐 설정 파일 보기")
                 .compact()
                 .on_click(move |_, window, cx| {
-                    let _ = page.update(cx, |page, cx| page.show_kept(window, cx));
+                    let _ = page.update(cx, |page, cx| page.show_kept(false, window, cx));
                 })
         };
         card()
@@ -317,12 +324,17 @@ impl ContentPage {
             .next()
             .map_or_else(String::new, |first| first.to_uppercase().collect())
             .into();
+        let held = self
+            .server
+            .as_ref()
+            .and_then(|server| unheld(self.model.read(cx), server));
         let update = newer.filter(|_| doing.is_none()).map(|newer| {
             let page = page.clone();
             button("pack-update", "업데이트", BtnStyle::Secondary)
                 .name(format!("{name} 업데이트"))
                 .compact()
-                .disabled(busy)
+                .disabled(busy || held.is_some())
+                .when_some(held, |this, why| this.reason(why))
                 .on_click(move |_, window, cx| {
                     let _ = page.update(cx, |page, cx| {
                         page.ask_update(newer.clone(), window, cx);
@@ -335,7 +347,8 @@ impl ContentPage {
                 true => IconName::ChevronUp,
                 false => IconName::ChevronDown,
             };
-            icon_button("pack-open", icon, "모드팩에 든 모드")
+            let label = format!("모드팩에 든 {}", text::kind_name(kind));
+            icon_button("pack-open", icon, &label)
                 .small()
                 .expanded(open)
                 .on_click(move |_, _, cx| {
@@ -518,7 +531,9 @@ impl ContentPage {
             cx.notify();
         } else {
             match key {
-                "space" if self.busy().is_none() => self.toggle(item, window, cx),
+                "space" if self.busy().is_none() && self.pack_doing(cx).is_none() => {
+                    self.toggle(item, window, cx)
+                }
                 "enter" => self.open_menu(item, None, window, cx),
                 _ if menu => self.open_menu(item, None, window, cx),
                 _ => return,
@@ -546,6 +561,7 @@ impl ContentPage {
         );
         let busy =
             (self.pack_doing(cx).is_some() || self.busy().is_some()).then_some("바꾸는 중입니다");
+        let busy = busy.or_else(|| unheld(self.model.read(cx), &server));
         let page = cx.entity().downgrade();
         let mut menu = context_menu(about.name.clone());
         let project = about.project.clone();
@@ -590,7 +606,7 @@ impl ContentPage {
                 "보관한 내 파일",
                 IconName::FileText,
                 move |window, cx| {
-                    let _ = page.update(cx, |page, cx| page.show_kept(window, cx));
+                    let _ = page.update(cx, |page, cx| page.show_kept(true, window, cx));
                 },
             ));
         }
@@ -618,7 +634,7 @@ impl ContentPage {
                 true => "끄고 업데이트",
                 false => "업데이트",
             };
-            (label.into(), true)
+            (label.into(), unheld(model.read(cx), &of).is_none())
         };
         let model = self.model.clone();
         dialog(title)
@@ -630,7 +646,8 @@ impl ContentPage {
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
                     let may_stop = model.is_on(&server);
-                    model.update_pack(&server, to.clone(), may_stop, cx);
+                    let change = PackChange::Update(to.clone());
+                    model.change_pack(&server, change, may_stop, cx);
                 });
                 true
             })
@@ -649,7 +666,7 @@ impl ContentPage {
                 true => "끄고 되돌리기",
                 false => "되돌리기",
             };
-            (label.into(), true)
+            (label.into(), unheld(model.read(cx), &of).is_none())
         };
         let model = self.model.clone();
         dialog(title)
@@ -662,7 +679,8 @@ impl ContentPage {
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
                     let may_stop = model.is_on(&server);
-                    model.undo_pack(&server, undo.clone(), may_stop, cx);
+                    let change = PackChange::Undo(undo.clone());
+                    model.change_pack(&server, change, may_stop, cx);
                 });
                 true
             })
@@ -746,28 +764,35 @@ impl ContentPage {
         cx.notify();
     }
 
-    /// The window of what updates set aside of the user's own.
-    fn show_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The window of what updates set aside of the user's own: of the last one,
+    /// or with `all` everything that is kept.
+    fn show_kept(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
         let Some(pack) = self.model.read(cx).server_pack(&server) else {
             return;
         };
-        let kept = kept_window(pack);
+        let kept = kept_window(pack, all);
+        let has_kept = !pack.kept.is_empty();
+        let title = match all {
+            true => "보관한 내 파일",
+            false => "새것으로 바뀐 설정 파일",
+        };
         let (model, of) = (self.model.clone(), server.clone());
-        let see = move || {
-            let (model, of) = (model.clone(), of.clone());
-            move |_: &mut Window, cx: &mut App| {
+        let see = move |_: &mut Window, cx: &mut App| {
+            // The card of the last update is done with once it was looked at.
+            if !all {
                 model.update(cx, |model, cx| model.seen_pack_changes(&of, cx));
             }
         };
-        let (model, of) = (self.model.clone(), server.clone());
         let files = Rc::new(kept.files);
         let others = Rc::new(kept.others);
         let body_model = self.model.clone();
-        let mut asked = dialog("새것으로 바뀐 설정 파일")
-            .body(move |window, cx| {
+        let of = server.clone();
+        let (scroll, focus) = (ScrollHandle::new(), cx.focus_handle());
+        let mut asked = dialog(title)
+            .body(move |window, _| {
                 let rows = files.iter().enumerate().map(|(ix, (place, name))| {
                     let (model, of, name) = (body_model.clone(), of.clone(), name.clone());
                     let open = button(
@@ -783,6 +808,7 @@ impl ContentPage {
                     });
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(size::CONTENT_GAP)
                         .min_h(size::PACK_KEPT_ROW)
@@ -796,36 +822,69 @@ impl ContentPage {
                         )
                         .child(open)
                 });
-                let _ = (window, cx);
-                div()
+                let list = div()
+                    .id("pack-kept-list")
+                    .test_support()
+                    .max_h(size::PACK_KEPT_LIST)
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .flex()
                     .flex_col()
                     .children(rows)
                     .children(others.iter().map(|(id, said)| {
                         div()
+                            .flex_none()
                             .py(size::PACK_PAD_Y)
                             .text_color(color::DIM)
                             .child(line(*id, said.clone()))
-                    }))
+                    }));
+                let list = keyboard_scroll(
+                    list,
+                    "보관한 파일 목록",
+                    radius::CONTROL,
+                    &scroll,
+                    &focus,
+                    window,
+                );
+                with_scrollbar(list, "pack-kept-bar", &scroll, Pixels::ZERO)
             })
             .cancel_label("확인")
-            .on_cancel(see());
-        if !self
-            .model
-            .read(cx)
-            .server_pack(&server)
-            .is_none_or(|pack| pack.kept.is_empty())
-        {
-            let model = model.clone();
-            asked = asked.action(
+            .cancel_style(BtnStyle::Primary)
+            .on_cancel(see);
+        if has_kept {
+            let page = cx.entity().downgrade();
+            asked = asked.aside(
                 "휴지통으로 보내기",
                 BtnStyle::Secondary,
-                move |_, cx| {
-                    model.update(cx, |model, cx| model.forget_kept(&server, cx));
+                move |window, cx| {
+                    let (page, server) = (page.clone(), server.clone());
+                    // Once this window has gone.
+                    window.defer(cx, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| page.ask_forget(server, window, cx));
+                    });
                     true
                 },
             );
         }
         asked.open(window, cx);
+    }
+
+    /// Asks before every kept file goes to the Recycle Bin, and says how many.
+    fn ask_forget(&mut self, server: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pack) = self.model.read(cx).server_pack(&server) else {
+            return;
+        };
+        let count = pack.kept.len();
+        let model = self.model.clone();
+        dialog(format!("보관한 내 파일 {count}개를 휴지통으로 보낼까요?"))
+            .careful_action(
+                "휴지통으로 보내기",
+                BtnStyle::Danger,
+                move |_, cx| {
+                    model.update(cx, |model, cx| model.forget_kept(&server, cx));
+                    true
+                },
+            )
+            .open(window, cx);
     }
 }

@@ -22,6 +22,8 @@ use crate::{
 /// The kept file that is shown.
 pub(super) struct Mine {
     name: String,
+    /// Tells this asking from any later one.
+    number: u64,
     /// `None` until it is read.
     state: Option<Entity<EditorState>>,
 }
@@ -53,13 +55,21 @@ impl FilesPage {
         self.opening += 1;
         let number = self.opening;
         let read = self.model.read(cx).backend().read_kept(&server, &name);
-        self.mine = Some(Mine { name, state: None });
+        self.mine = Some(Mine {
+            name,
+            number,
+            state: None,
+        });
         let done = move |page: &mut Self,
                          read: mcsm_core::Result<TextFile>,
                          window: &mut Window,
                          cx: &mut Context<Self>| {
-            // Not where the user has gone in the meantime.
-            if page.opening != number {
+            if page.mine.as_ref().is_none_or(|mine| mine.number != number) {
+                return;
+            }
+            // Not where the user has gone in the meantime: nothing of it is left.
+            if !page.in_place(cx) {
+                page.mine = None;
                 return;
             }
             let Some(mine) = &mut page.mine else {
