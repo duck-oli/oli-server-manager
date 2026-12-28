@@ -312,12 +312,17 @@ impl ContentPage {
         let Some(server) = self.server.clone() else {
             return;
         };
+        // As it is now: the yes is for these folders, whatever the list has by
+        // the time it comes.
+        let Some(world) = self.worlds.world(&name).cloned() else {
+            return;
+        };
         let page = cx.entity().downgrade();
         dialog(format!("'{name}' 월드를 삭제할까요?"))
             .careful_action("삭제", BtnStyle::Primary, move |window, cx| {
                 let _ = page.update(cx, |page, cx| {
                     if page.server.as_ref() == Some(&server) {
-                        page.trash_world(name.clone(), window, cx);
+                        page.trash_world(world.clone(), window, cx);
                     }
                 });
                 true
@@ -325,13 +330,14 @@ impl ContentPage {
             .open(window, cx);
     }
 
-    fn trash_world(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn trash_world(&mut self, world: World, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
+        let name = world.name.clone();
         let trashed = self
             .model
-            .update(cx, |model, cx| model.trash_world(&server, &name, cx));
+            .update(cx, |model, cx| model.trash_world(&server, world, cx));
         cx.spawn_in(window, async move |page, cx| {
             let trashed = trashed.await;
             let _ = page.update_in(cx, |page, window, cx| {

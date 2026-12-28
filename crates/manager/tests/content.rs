@@ -17,6 +17,7 @@ use mcsm_core::{
     content::{
         Edit, From, Item, ItemId, Kind, Left, Looked, Told, Why,
         modrinth::{Found, Query, Sort},
+        worlds::FolderId,
     },
     core_change::{CoreWish, Seen, Why as WorldWhy},
     model::ServerKind,
@@ -3210,4 +3211,26 @@ fn a_file_from_curseforge_is_put_in_with_the_keyboard_alone(cx: &mut TestAppCont
     assert_eq!(run.changes(), [["put a.jar"]]);
     // The button went with its card: the focus is not lost with it.
     assert!(run.focused(cx, "CurseForge 열기"));
+}
+
+/// The yes is for the folders that were there when it was asked, also if the
+/// list has been read since.
+#[gpui_kit::test]
+fn a_world_that_became_another_while_asked_is_not_deleted(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.worlds_tab(cx);
+    run.click(cx, "하늘섬 메뉴");
+    run.click(cx, "삭제");
+    // Another world by the same name, and the page reads it.
+    let listed = || gpui_kit::block_on(run.backend.worlds(OAK)).unwrap();
+    let mut others = listed();
+    others[1].ids = vec![FolderId::stand_in(u64::MAX)];
+    let sized = others.into_iter().map(|world| (world, 1 << 20));
+    run.backend.set_worlds(OAK, sized.collect());
+    run.backend.tell_contents_changed();
+    cx.run_until_parked();
+    run.answer(cx, "삭제");
+
+    assert_eq!(listed().len(), 2, "nothing is deleted");
+    assert!(run.shows(cx, "월드를 삭제하지 못했습니다"));
 }

@@ -14,7 +14,10 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    content::{ChangeId, Left, Why, worlds::PutWorld},
+    content::{
+        ChangeId, Left, Why,
+        worlds::{PutWorld, World},
+    },
     files::RelPath,
     run::RunState,
 };
@@ -381,13 +384,13 @@ impl AppModel {
     pub(crate) fn trash_world(
         &mut self,
         server: &str,
-        name: &str,
+        world: World,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         if self.quitting() {
             return Task::ready(false);
         }
-        let trashed = self.backend.trash_world(server, name);
+        let trashed = self.backend.trash_world(server, world);
         let server = server.to_string();
         cx.spawn(async move |this, cx| {
             let trashed = trashed.await;

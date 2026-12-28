@@ -525,14 +525,20 @@ impl ServerFiles {
     }
 
     /// [`ServerFiles::trash`] without its guards, for one who has seen to it
-    /// that the server uses none of these.
-    pub(crate) fn trash_checked(&self, paths: &[RelPath]) -> Result<()> {
+    /// that the server uses none of these. Each comes with what it was when the
+    /// user was asked: [`Error::Changed`] if something else is there by now.
+    pub(crate) fn trash_checked(&self, paths: &[(RelPath, Identity)]) -> Result<()> {
         let entered = self.enter()?;
         let mut chosen = Vec::with_capacity(paths.len());
-        for at in paths {
+        for (at, seen) in paths {
             let place = self.place(at)?;
             place.existing()?;
             let stamp = stamp(&place.path)?;
+            if stamp.id != *seen {
+                return Err(Error::Changed {
+                    name: at.name().to_string(),
+                });
+            }
             chosen.push(Chosen {
                 key: place.key,
                 at,

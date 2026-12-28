@@ -7,6 +7,7 @@
 //! is trusted.
 
 mod source;
+mod started;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -23,13 +24,14 @@ use crate::backup::world::{loads_programs, path_of, resolved};
 use crate::backup::{Backups, Cause, Work};
 use crate::config::{level_name, load, save_changes, world_path};
 use crate::core_change::{DATA_FILES, Lands, Move, Verdict, Why, world_moves};
-use crate::files::handles::{failed, hold, is_sharing_violation, move_new};
+use crate::files::handles::{Identity, failed, hold, identity, is_sharing_violation, move_new};
 use crate::files::{RelPath, Staging};
 use crate::level::{LevelVersion, level_version};
 use crate::model::{Server, ServerKind};
 use crate::paths::dir_name;
 use crate::{Error, Result};
 use source::Source;
+use started::StartedFrom;
 
 use super::OnBytes;
 
@@ -50,6 +52,18 @@ const STAGED: &str = "world";
 /// What is to stay free beside what is put in.
 const SPARE: u64 = 256 * 1024 * 1024;
 
+/// Which folder one is, whatever it is called by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderId(Identity);
+
+impl FolderId {
+    /// One with a number of one's own, for what stands in for the folders.
+    #[doc(hidden)]
+    pub fn stand_in(number: u64) -> FolderId {
+        FolderId((0, number, 0))
+    }
+}
+
 /// A world of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct World {
@@ -57,6 +71,8 @@ pub struct World {
     /// The folders right in the server folder that are this world: its own, and
     /// those of the Nether and the End beside it.
     pub folders: Vec<String>,
+    /// Which folders these are, one for each.
+    pub ids: Vec<FolderId>,
     /// Whether the settings have the server open it.
     pub in_use: bool,
     /// When its `level.dat` was written last.
@@ -87,13 +103,15 @@ pub struct PutWorld {
 }
 
 /// The worlds right in the server folder, the one in use first. A folder is one
-/// if it has a `level.dat`; links, what the app puts together and the folders a
-/// server loads programs from are none. The Nether and the End beside a world
-/// are part of it where they are made as the games make them.
+/// if it has a `level.dat`; links, what the app puts together, the folders a
+/// server loads programs from and those that hold what it is started from are
+/// none. The Nether and the End beside a world are part of it where they are made
+/// as the games make them.
 pub fn worlds(server: &Server) -> Result<Vec<World>> {
     let root = resolved(&server.dir)?;
     let level = level_name(&load(&server.dir)?).to_string();
     let opened = opened(&server.dir, &[level])?;
+    let started = StartedFrom::of(server, &root)?;
     let unread = |error| failed(&root, error);
     // By their names in small letters, as Windows takes a name in any.
     let mut folders = BTreeMap::new();
@@ -106,7 +124,7 @@ pub fn worlds(server: &Server) -> Result<Vec<World>> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !is_own(&name) && !loads_programs(&name) {
+        if !is_own(&name) && !loads_programs(&name) && !started.is_in(&root.join(&name)) {
             folders.insert(name.to_lowercase(), name);
         }
     }
@@ -131,10 +149,15 @@ pub fn worlds(server: &Server) -> Result<Vec<World>> {
             }
         }
         let level = root.join(name).join(LEVEL_FILE);
+        let ids = parts
+            .iter()
+            .map(|part| identity(&root.join(part)).map(FolderId))
+            .collect::<Result<Vec<_>>>()?;
         let in_use = parts.iter().any(|part| overlaps(&root.join(part), &opened));
         found.push(World {
             name: name.clone(),
             folders: parts,
+            ids,
             in_use,
             last_played: std::fs::metadata(&level)
                 .and_then(|meta| meta.modified())
@@ -252,15 +275,15 @@ impl Backups {
         Ok(())
     }
 
-    /// Moves the world `name` of the server `id` to the Recycle Bin, with what
+    /// Moves the world `seen` of the server `id` to the Recycle Bin, with what
     /// is beside it. Not the one the settings name, nor one that is open:
     /// [`Error::WorldInUse`].
-    pub async fn trash_world(self: &Arc<Self>, id: &str, name: &str) -> Result<()> {
+    pub async fn trash_world(self: &Arc<Self>, id: &str, seen: &World) -> Result<()> {
         let turn = self.turn(id).await;
-        let (this, id, name) = (self.clone(), id.to_string(), name.to_string());
+        let (this, id, seen) = (self.clone(), id.to_string(), seen.clone());
         blocking(move || {
             let _turn = turn;
-            let trashed = trash_now(&this, &id, &name);
+            let trashed = trash_now(&this, &id, &seen);
             this.has_changed();
             trashed
         })
@@ -436,10 +459,17 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
 }
 
 /// See [`Backups::trash_world`]. The caller has the turn of the server.
-fn trash_now(this: &Backups, id: &str, name: &str) -> Result<()> {
+fn trash_now(this: &Backups, id: &str, seen: &World) -> Result<()> {
     // Which also keeps the server from being started meanwhile.
     this.ctx.store.with_server_to_write(id, |server| {
-        let world = listed(server, name)?;
+        // Looked at anew: what the server is started from may be in one by now.
+        let world = listed(server, &seen.name)?;
+        // The yes was for the folders that were there when it was asked.
+        if world.ids != seen.ids {
+            return Err(Error::Changed {
+                name: seen.name.clone(),
+            });
+        }
         let mut named = vec![level_name(&load(&server.dir)?).to_string()];
         named.extend(this.supervisor.world(id));
         let opened = opened(&server.dir, &named)?;
@@ -450,7 +480,8 @@ fn trash_now(this: &Backups, id: &str, name: &str) -> Result<()> {
                 return Err(Error::WorldInUse);
             }
         }
-        let folders = world.folders.iter().map(|folder| RelPath::parse(folder));
+        let folders = world.folders.iter().zip(&seen.ids);
+        let folders = folders.map(|(folder, id)| Ok((RelPath::parse(folder)?, id.0)));
         let folders = folders.collect::<Result<Vec<_>>>()?;
         let mut files = this.ctx.store.files(server, this.supervisor.in_use(server));
         if let Some(bin) = &this.options.bin {

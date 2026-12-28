@@ -315,7 +315,7 @@ fn has_under(jar: &Jar, prefix: &str) -> bool {
 }
 
 /// The main attributes of a manifest, with its folded lines put together.
-fn manifest(text: &str) -> HashMap<String, String> {
+pub(crate) fn manifest(text: &str) -> HashMap<String, String> {
     let text = text.replace("\r\n", "\n").replace("\n ", "");
     text.lines()
         .take_while(|line| !line.is_empty())

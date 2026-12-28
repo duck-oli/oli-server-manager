@@ -3571,8 +3571,8 @@ impl Backend for DemoBackend {
         self.world_used(id, name, may_stop)
     }
 
-    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
-        self.world_trashed(id, name)
+    fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>> {
+        self.world_trashed(id, &world)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

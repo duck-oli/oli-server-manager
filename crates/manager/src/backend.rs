@@ -744,8 +744,8 @@ pub trait Backend: 'static {
     ) -> Fut<Result<PutWorld>>;
     /// `may_stop`: the server is stopped for it if it runs.
     fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>>;
-    /// To the Recycle Bin.
-    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>>;
+    /// To the Recycle Bin, if the folders of `world` are those still.
+    fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -2782,9 +2782,9 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
-        let (id, name) = (id.to_string(), name.to_string());
-        self.with_backups(move |backups| async move { backups.trash_world(&id, &name).await })
+    fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>> {
+        let id = id.to_string();
+        self.with_backups(move |backups| async move { backups.trash_world(&id, &world).await })
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

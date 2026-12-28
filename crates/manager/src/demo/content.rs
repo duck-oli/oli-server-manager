@@ -553,6 +553,11 @@ impl DemoBackend {
         })
     }
 
+    /// As if something had changed them that was not asked for here.
+    pub fn tell_contents_changed(&self) {
+        self.lock().content.tell();
+    }
+
     pub(super) fn changed_by(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
         let gate = {
             let inner = self.lock();
