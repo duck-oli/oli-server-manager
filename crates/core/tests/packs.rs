@@ -524,7 +524,13 @@ fn what_a_pack_may_not_bring_is_left_out() {
         "server.properties",
         "world/level.dat",
     ];
-    let folders = ["libraries/a/b.jar", "libraries/c.jar", "versions/1/a.jar"];
+    let folders = [
+        "libraries/a/b.jar",
+        "libraries/c.jar",
+        "versions/1/a.jar",
+        "start.jar/a/level.dat",
+        "start.jar/b",
+    ];
     let entries: Vec<(String, &[u8])> = refused
         .iter()
         .chain(&kept)
@@ -552,7 +558,7 @@ fn what_a_pack_may_not_bring_is_left_out() {
     assert_eq!(inside, kept);
     let mut left_out: Vec<&str> = refused.to_vec();
     // A whole folder is named once.
-    left_out.extend(["libraries", "versions"]);
+    left_out.extend(["libraries", "start.jar", "versions"]);
     left_out.sort();
     assert_eq!(found.left_out, left_out);
     assert_eq!(found.mods, 1);
@@ -625,25 +631,6 @@ fn a_server_pack_is_known_by_its_files_or_asked_about() {
     let bare = asked(&zip_of(&[("mods/a.jar", b"x")]));
     assert_eq!(places(&bare).1, ["mods/a.jar"]);
     assert_eq!((bare.game.as_str(), bare.build), ("", None));
-    // The server of Mojang alone says the game and no loader.
-    let vanilla = jar(
-        "net.minecraft.bundler.Main",
-        &[
-            (
-                "META-INF/versions.list",
-                "0\t1.21.1\t1.21.1/server-1.21.1.jar",
-            ),
-            ("version.json", r#"{"id":"1.21.1"}"#),
-        ],
-    );
-    let alone = asked(&zip_of(&[
-        ("server.jar", vanilla.as_slice()),
-        ("mods/a.jar", b"x"),
-    ]));
-    assert_eq!(
-        (alone.kind, alone.game.as_str()),
-        (ServerKind::Vanilla, "1.21.1")
-    );
     // A loader without a game version is asked about too.
     let quilt = jar(
         "org.quiltmc.loader.impl.launch.server.QuiltServerLauncher",
@@ -651,16 +638,6 @@ fn a_server_pack_is_known_by_its_files_or_asked_about() {
     );
     let unsaid = asked(&zip_of(&[("quilt-server-launch.jar", quilt)]));
     assert_eq!((unsaid.kind, unsaid.game.as_str()), (ServerKind::Quilt, ""));
-    // An installer is not run, and says nothing that is taken.
-    let installer = jar(
-        "net.minecraftforge.installer.SimpleInstaller",
-        &[("install_profile.json", "{}")],
-    );
-    let unmade = asked(&zip_of(&[
-        ("forge-1.20.1-47.2.0-installer.jar", installer.as_slice()),
-        ("mods/a.jar", b"x"),
-    ]));
-    assert_eq!(unmade.kind, ServerKind::Vanilla);
 }
 
 #[test]
@@ -684,4 +661,352 @@ fn a_pack_without_its_mods_is_told_apart() {
     // As is one whose `manifest.json` is of something else.
     let other = zip_of(&[("manifest.json", &br#"{"name":"a"}"#[..]), ("a.txt", b"x")]);
     assert!(matches!(read(&other).unwrap(), Read::AskKind(_)));
+}
+
+/// The server of Mojang of this version.
+fn vanilla(game: &str) -> Vec<u8> {
+    let list = format!("0\t{game}\t{game}/server-{game}.jar");
+    jar(
+        "net.minecraft.bundler.Main",
+        &[
+            ("META-INF/versions.list", list.as_str()),
+            ("version.json", &format!(r#"{{"id":"{game}"}}"#)),
+        ],
+    )
+}
+
+/// What a server pack of these files is read as.
+fn server_pack(files: &[(&str, &[u8])]) -> Read {
+    let mut all = vec![("mods/a.jar", &b"x"[..])];
+    all.extend_from_slice(files);
+    read(&zip_of(&all)).unwrap()
+}
+
+/// Checks that nobody is asked about a server pack of these files.
+fn told(files: &[(&str, &[u8])], kind: ServerKind, game: &str, build: Option<&str>) {
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    let Read::Pack(pack) = server_pack(files) else {
+        panic!("{names:?} is asked about: {:?}", server_pack(files));
+    };
+    assert_eq!(
+        (pack.kind, pack.game.as_str(), pack.build.as_deref()),
+        (kind, game, build),
+        "{names:?}"
+    );
+}
+
+/// Checks that the user is asked, with this kind and version to begin with.
+fn not_told(files: &[(&str, &[u8])], kind: ServerKind, game: &str) {
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    let Read::AskKind(pack) = server_pack(files) else {
+        panic!("{names:?} is not asked about: {:?}", server_pack(files));
+    };
+    assert_eq!(
+        (pack.kind, pack.game.as_str(), pack.build),
+        (kind, game, None),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn downloads_and_what_is_inside_are_counted_together() {
+    let downloads: Vec<Value> = (0..50_000)
+        .map(|n| file_from(&format!("a/{n}"), &["https://github.com/a"]))
+        .collect();
+    let listed = index(downloads);
+    let inside: Vec<String> = (0..50_001).map(|n| format!("overrides/b/{n}")).collect();
+    let of = |count: usize| {
+        let entries: Vec<(&str, &[u8])> = inside[..count]
+            .iter()
+            .map(|name| (name.as_str(), &b""[..]))
+            .collect();
+        mrpack(&listed, &entries)
+    };
+
+    let found = pack(&of(50_000));
+    assert_eq!(found.downloads.len() + found.inside.len(), 100_000);
+    let result = read(&of(50_001));
+    assert!(matches!(result, Err(Error::BadPack)), "{result:?}");
+}
+
+#[test]
+fn a_file_that_is_called_mrpack_needs_its_list() {
+    let read_as = |name: &str, bytes: &[u8]| {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        packs::read(&path)
+    };
+    let listed = index(Vec::new()).to_string();
+    let without = [
+        zip_of(&[("mods/a.jar", b"x")]),
+        zip_of(&[("pack/modrinth.index.json", listed.as_bytes())]),
+        zip_of(&[("Modrinth.Index.json", listed.as_bytes())]),
+    ];
+    for bytes in &without {
+        for name in ["a.mrpack", "a.MrPack"] {
+            let result = read_as(name, bytes);
+            assert!(matches!(result, Err(Error::BadPack)), "{name}: {result:?}");
+        }
+    }
+    let whole = mrpack(&index(Vec::new()), &[]);
+    assert!(matches!(read_as("a.MRPACK", &whole), Ok(Read::Pack(_))));
+}
+
+#[test]
+fn a_server_that_the_detector_knows_is_not_asked_about() {
+    let game = r#"{"id":"1.21.1"}"#;
+    let server = vanilla("1.21.1");
+    told(
+        &[("server.jar", server.as_slice())],
+        ServerKind::Vanilla,
+        "1.21.1",
+        Some("1.21.1"),
+    );
+    for (fork, kind) in [("paper", ServerKind::Paper), ("purpur", ServerKind::Purpur)] {
+        let list = format!("0\t1.21.1\t1.21.1/{fork}-1.21.1.jar");
+        let clip = jar(
+            "io.papermc.paperclip.Main",
+            &[
+                ("META-INF/versions.list", list.as_str()),
+                ("version.json", game),
+            ],
+        );
+        let name = format!("{fork}-1.21.1-100.jar");
+        told(&[(&name, clip.as_slice())], kind, "1.21.1", Some("100"));
+    }
+    let spigot = jar(
+        "org.bukkit.craftbukkit.bootstrap.Main",
+        &[
+            ("META-INF/versions.list", "0\tx\tspigot-1.21.1-R0.1.jar"),
+            ("version.json", game),
+        ],
+    );
+    told(
+        &[("spigot.jar", spigot.as_slice())],
+        ServerKind::Spigot,
+        "1.21.1",
+        Some("1.21.1"),
+    );
+
+    // Before 1.18 the forks look alike, and what the server wrote tells them apart.
+    let old = jar(
+        "io.papermc.paperclip.Paperclip",
+        &[("patch.properties", "version=1.16.5")],
+    );
+    for (wrote, kind) in [
+        ("paper.yml", ServerKind::Paper),
+        ("config/paper-global.yml", ServerKind::Paper),
+        ("purpur.yml", ServerKind::Purpur),
+    ] {
+        told(
+            &[("server.jar", old.as_slice()), (wrote, b"a: 1")],
+            kind,
+            "1.16.5",
+            None,
+        );
+    }
+    // Nothing tells which fork it is.
+    not_told(
+        &[("server.jar", old.as_slice())],
+        ServerKind::Vanilla,
+        "1.16.5",
+    );
+
+    // Arclight needs to be told its mod loader.
+    let manifest = "Main-Class: io.izzel.arclight.server.Launcher\r\n\
+        Implementation-Version: arclight-1.21.1-1.0.0\r\n";
+    let arclight = zip_of(&[
+        ("META-INF/MANIFEST.MF", manifest),
+        ("META-INF/services/net.neoforged.a", "a"),
+    ]);
+    not_told(
+        &[("arclight.jar", arclight.as_slice())],
+        ServerKind::Arclight,
+        "1.21.1",
+    );
+}
+
+/// What an installer is: nothing of it is looked at but its name.
+fn installer() -> Vec<u8> {
+    jar(
+        "net.minecraftforge.installer.SimpleInstaller",
+        &[("install_profile.json", "{}")],
+    )
+}
+
+#[test]
+fn an_installer_says_by_its_name_what_it_makes() {
+    let made = installer();
+    for (name, kind, game, build) in [
+        (
+            "forge-1.20.1-47.2.0-installer.jar",
+            ServerKind::Forge,
+            "1.20.1",
+            "47.2.0",
+        ),
+        (
+            "forge-1.7.10-10.13.4.1614-1.7.10-installer.jar",
+            ServerKind::Forge,
+            "1.7.10",
+            "10.13.4.1614",
+        ),
+        (
+            "neoforge-21.1.93-installer.jar",
+            ServerKind::NeoForge,
+            "1.21.1",
+            "21.1.93",
+        ),
+        (
+            "NeoForge-21.4.0-beta-Installer.JAR",
+            ServerKind::NeoForge,
+            "1.21.4",
+            "21.4.0-beta",
+        ),
+        (
+            "fabric-server-mc.1.20.1-loader.0.15.0-launcher.1.0.1.jar",
+            ServerKind::Fabric,
+            "1.20.1",
+            "0.15.0",
+        ),
+    ] {
+        told(&[(name, made.as_slice())], kind, game, Some(build));
+    }
+    let Read::Pack(found) = server_pack(&[("neoforge-21.1.93-installer.jar", &made)]) else {
+        panic!();
+    };
+    assert_eq!(places(&found).1, ["mods/a.jar"]);
+    assert_eq!(found.left_out, ["neoforge-21.1.93-installer.jar"]);
+
+    // A name that does not say all of it only says which loader may be asked for.
+    for (name, kind) in [
+        ("forge-installer.jar", ServerKind::Forge),
+        ("forge-abc-def-installer.jar", ServerKind::Forge),
+        ("forge-1.20.1-installer.jar", ServerKind::Forge),
+        ("neoforge-installer.jar", ServerKind::NeoForge),
+        ("neoforge-snapshot-installer.jar", ServerKind::NeoForge),
+        ("fabric-installer-1.0.1.jar", ServerKind::Fabric),
+        ("quilt-installer.jar", ServerKind::Quilt),
+    ] {
+        not_told(&[(name, made.as_slice())], kind, "");
+        // The server of Mojang beside it is not what the pack is for.
+        let server = vanilla("1.21.1");
+        not_told(
+            &[(name, made.as_slice()), ("server.jar", &server)],
+            kind,
+            "1.21.1",
+        );
+    }
+    not_told(
+        &[("BuildTools.jar", made.as_slice())],
+        ServerKind::Vanilla,
+        "",
+    );
+}
+
+#[test]
+fn the_variables_of_a_server_pack_say_what_it_is_for() {
+    let quoted = b"\xEF\xBB\xBF# A comment\r\n\
+        minecraft_version=\"1.20.1\"\r\n\
+        ModLoader=Forge\r\n\
+        MODLOADER_VERSION='47.2.0'\r\n\
+        JAVA=\"java\"\r\n";
+    told(
+        &[("variables.txt", quoted)],
+        ServerKind::Forge,
+        "1.20.1",
+        Some("47.2.0"),
+    );
+    let variables = |loader: &str, game: &str, build: &str| {
+        format!("MINECRAFT_VERSION={game}\nMODLOADER={loader}\nMODLOADER_VERSION={build}\n")
+            .into_bytes()
+    };
+    for (loader, kind) in [
+        ("NeoForge", ServerKind::NeoForge),
+        ("fabric", ServerKind::Fabric),
+        ("QUILT", ServerKind::Quilt),
+    ] {
+        told(
+            &[("variables.txt", &variables(loader, "1.21.1", "1.2.3"))],
+            kind,
+            "1.21.1",
+            Some("1.2.3"),
+        );
+    }
+    // Not all of it.
+    let server = vanilla("1.20.1");
+    for text in [
+        variables("Forge", "1.20.1", ""),
+        variables("Forge", "../1", "47.2.0"),
+        b"MODLOADER=Forge\n".to_vec(),
+    ] {
+        not_told(
+            &[("variables.txt", &text), ("server.jar", &server)],
+            ServerKind::Forge,
+            "1.20.1",
+        );
+    }
+    // A loader the app has not.
+    not_told(
+        &[("variables.txt", &variables("LegacyFabric", "1.12.2", "1"))],
+        ServerKind::Vanilla,
+        "",
+    );
+    // A file of this name that says nothing of this.
+    told(
+        &[("variables.txt", b"A=1\n"), ("server.jar", &server)],
+        ServerKind::Vanilla,
+        "1.20.1",
+        Some("1.20.1"),
+    );
+}
+
+#[test]
+fn two_that_say_different_things_of_a_server_pack_are_asked_about() {
+    let made = installer();
+    let forge = "forge-1.20.1-47.2.0-installer.jar";
+    let same = b"MINECRAFT_VERSION=1.20.1\nMODLOADER=Forge\nMODLOADER_VERSION=47.2.0\n";
+    let server = vanilla("1.20.1");
+    told(
+        &[
+            (forge, &made),
+            ("variables.txt", same),
+            ("server.jar", &server),
+        ],
+        ServerKind::Forge,
+        "1.20.1",
+        Some("47.2.0"),
+    );
+
+    let later = b"MINECRAFT_VERSION=1.20.1\nMODLOADER=Forge\nMODLOADER_VERSION=47.3.0\n";
+    not_told(
+        &[(forge, &made), ("variables.txt", later)],
+        ServerKind::Forge,
+        "1.20.1",
+    );
+    not_told(
+        &[(forge, &made), ("neoforge-21.1.93-installer.jar", &made)],
+        ServerKind::Forge,
+        "1.20.1",
+    );
+    let newer = vanilla("1.21.1");
+    not_told(
+        &[(forge, &made), ("server.jar", &newer)],
+        ServerKind::Forge,
+        "1.20.1",
+    );
+    // What is installed, and an installer of another build beside it.
+    let args = b"--launchTarget neoforgeserver";
+    let installed = "libraries/net/neoforged/neoforge/21.1.93/win_args.txt";
+    told(
+        &[(installed, args), ("neoforge-21.1.93-installer.jar", &made)],
+        ServerKind::NeoForge,
+        "1.21.1",
+        Some("21.1.93"),
+    );
+    not_told(
+        &[(installed, args), ("neoforge-21.1.94-installer.jar", &made)],
+        ServerKind::NeoForge,
+        "1.21.1",
+    );
 }

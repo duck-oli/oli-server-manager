@@ -5,8 +5,8 @@
 //!
 //! The format: <https://support.modrinth.com/en/articles/8802351>
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -17,13 +17,12 @@ use super::archive::{
     Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, list, open, put,
     read_entry,
 };
+use super::tell::tell;
 use super::{Inside, Pack, PackFile, Read};
 use crate::backup::world::loads_programs;
 use crate::config::properties::Properties;
 use crate::config::world_path;
 use crate::content::{OnBytes, Sha512};
-use crate::http::write_error_to_error;
-use crate::import::told;
 use crate::java::windows_name;
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
@@ -56,10 +55,6 @@ const MAX_INDEX: u64 = 16 << 20;
 const MAX_SETTINGS: u64 = 1 << 20;
 const MAX_VERSION: usize = 64;
 const MAX_NAME: usize = 100;
-/// The most that is unpacked of the jars of a server pack to tell its loader, and
-/// the longest script or file of arguments that is.
-const MAX_LOOKED: u64 = 512 << 20;
-const MAX_SCRIPT: u64 = 1 << 20;
 
 /// Reads the modpack in `file` without writing anything of it into a server.
 ///
@@ -69,8 +64,13 @@ pub fn read(file: &Path) -> Result<Read> {
     let listed = list(&mut zip)?;
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
     let stem = shown(&stem).unwrap_or_default();
+    // One that is called so and has no list is damaged, not a server pack.
+    let mrpack = file
+        .extension()
+        .is_some_and(|ending| ending.eq_ignore_ascii_case("mrpack"));
     match listed.iter().find(|one| !one.folder && one.name == INDEX) {
         Some(index) => of_modrinth(&mut zip, &listed, index, stem).map(Read::Pack),
+        None if mrpack => Err(Error::BadPack),
         None => of_server(&mut zip, &listed, stem),
     }
 }
@@ -93,6 +93,11 @@ pub(crate) fn unpack(
         .iter()
         .fold(0u64, |sum, one| sum.saturating_add(one.size));
     let mut done = 0;
+    let downloads = pack.downloads.iter().map(|one| &one.at);
+    let files: HashSet<PathBuf> = downloads
+        .chain(pack.inside.iter().map(|one| &one.at))
+        .map(|at| windows_name(Path::new(at)))
+        .collect();
     for one in &pack.inside {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -112,7 +117,7 @@ pub(crate) fn unpack(
         let to = into.join(&one.at);
         let written = if is_settings(&one.at) {
             let bytes = read_entry(&mut zip, one.entry, one.size, MAX_SETTINGS)?;
-            put(&to, &made_safe(&bytes)).map(|()| {
+            put(&to, &made_safe(&bytes, &files)).map(|()| {
                 done += one.size;
                 on(done, Some(total));
             })
@@ -177,14 +182,15 @@ pub(crate) fn is_refused(at: &str) -> bool {
         || first.starts_with(".MCSM-")
         // A server cannot start with a folder in the place of its settings.
         || (below.is_some() && first == "SERVER.PROPERTIES")
-        || (below.is_none() && ending(first).is_some_and(|ending| ending == "JAR"))
+        // Also a folder of such a name, which is where a jar would go.
+        || ending(first).is_some_and(|ending| ending == "JAR")
         || ending(last).is_some_and(|ending| ENDINGS.contains(&&*ending))
         || upper.as_bytes().windows(2).any(short)
 }
 
 /// Whether `key` of a `server.properties` may be as the pack has it. Ports, remote
 /// control and who may do what are for the user and the app to say.
-fn may_set(key: &str, value: &str) -> bool {
+fn may_set(key: &str, value: &str, files: &HashSet<PathBuf>) -> bool {
     // A byte order mark that is not the first thing in the file is not skipped, and
     // may become the first thing.
     let key = key.trim_start_matches('\u{feff}');
@@ -202,18 +208,35 @@ fn may_set(key: &str, value: &str) -> bool {
         "server-ip" => false,
         // It sends what players say to whoever it names.
         "text-filtering-config" => false,
-        // The server makes its world wherever this says.
-        "level-name" => {
-            value.is_empty() || world_path(value).is_some_and(|at| !loads_programs(&at))
-        }
+        "level-name" => may_be_world(value, files),
         _ => !(key.starts_with("rcon.") || key.starts_with("management-")),
     }
 }
 
+/// Whether the server may make its world where `level-name` says: below its
+/// folder, where it loads no programs from, and where neither the pack, whose
+/// `files` these are, nor the app puts something that is no world.
+fn may_be_world(value: &str, files: &HashSet<PathBuf>) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    let Some(at) = world_path(value) else {
+        return false;
+    };
+    // The place itself and every folder it is in.
+    let ends = at.match_indices('/').map(|(end, _)| end).chain([at.len()]);
+    !loads_programs(&at)
+        && ends.map(|end| &at[..end]).all(|part| {
+            !is_refused(part)
+                && !is_settings(part)
+                && !files.contains(&windows_name(Path::new(part)))
+        })
+}
+
 /// A `server.properties` with only what a pack may set.
-fn made_safe(bytes: &[u8]) -> Vec<u8> {
+fn made_safe(bytes: &[u8], files: &HashSet<PathBuf>) -> Vec<u8> {
     let mut properties = Properties::parse(bytes);
-    properties.retain(may_set);
+    properties.retain(|key, value| may_set(key, value, files));
     properties.to_bytes()
 }
 
@@ -256,9 +279,14 @@ impl Gathered {
 
     fn leave(&mut self, at: &str) {
         let first = at.split('/').next().unwrap_or(at);
-        let whole = ["libraries", "versions", ".fabric", ".quilt"]
-            .iter()
-            .any(|folder| first.eq_ignore_ascii_case(folder));
+        let jar = first.len() < at.len()
+            && Path::new(first)
+                .extension()
+                .is_some_and(|ending| ending.eq_ignore_ascii_case("jar"));
+        let whole = jar
+            || ["libraries", "versions", ".fabric", ".quilt"]
+                .iter()
+                .any(|folder| first.eq_ignore_ascii_case(folder));
         let named = if whole { first } else { at };
         self.left_out.insert(named.to_string());
     }
@@ -295,7 +323,7 @@ impl Gathered {
             .map(|file| file.size)
             .chain(inside.iter().map(|file| file.size));
         let bytes = sizes.fold(0u64, u64::saturating_add);
-        if bytes > MAX_TOTAL {
+        if bytes > MAX_TOTAL || downloads.len() + inside.len() > MAX_ENTRIES {
             return Err(Error::BadPack);
         }
         let places = downloads
@@ -479,92 +507,6 @@ fn is_of_curseforge(zip: &mut Zip, manifest: &Listed) -> Result<bool> {
     Ok(json.is_some_and(|json| json["manifestType"] == "minecraftModpack"))
 }
 
-/// What server a server pack is for.
-struct Told {
-    kind: ServerKind,
-    game: String,
-    build: Option<String>,
-    /// Whether it is a mod loader with its game version, so that nobody is asked.
-    sure: bool,
-}
-
-/// What `import` tells of a server folder, asked of the files of the pack that it
-/// reads, which are unpacked on the side for that.
-fn tell(zip: &mut Zip, files: &[(&str, &Listed)]) -> Result<Told> {
-    let side = tempfile::tempdir().map_err(|error| write_error_to_error(error.kind()))?;
-    let mut jars = MAX_LOOKED;
-    for &(at, entry) in files {
-        let parts: Vec<&str> = at.split('/').collect();
-        let wanted = match parts[..] {
-            [name] => {
-                let jar = Path::new(name)
-                    .extension()
-                    .is_some_and(|ending| ending.eq_ignore_ascii_case("jar"));
-                let script = name.eq_ignore_ascii_case("run.bat")
-                    || name.eq_ignore_ascii_case("user_jvm_args.txt");
-                if jar && entry.size <= jars {
-                    jars -= entry.size;
-                    true
-                } else {
-                    script && entry.size <= MAX_SCRIPT
-                }
-            }
-            [
-                "libraries",
-                "net",
-                "neoforged" | "minecraftforge",
-                _,
-                _,
-                "win_args.txt",
-            ] => entry.size <= MAX_SCRIPT,
-            _ => false,
-        };
-        if !wanted {
-            continue;
-        }
-        check_place(at)?;
-        let to = side.path().join(at);
-        extract(zip, entry.index, entry.size, &to, &mut |_| Ok(()))?;
-    }
-
-    let found = told(side.path());
-    let usable = |text: &Option<String>| text.as_deref().and_then(version);
-    // Arclight needs to be told its mod loader, and brings Forge and such along.
-    let arclight = found
-        .iter()
-        .any(|(kind, ..)| *kind == Some(ServerKind::Arclight));
-    let loader = found
-        .iter()
-        .find_map(|(kind, game, build)| {
-            let kind = kind.filter(|kind| LOADERS.iter().any(|(_, loader)| loader == kind))?;
-            Some((kind, usable(game), usable(build)))
-        })
-        .filter(|_| !arclight);
-    Ok(match loader {
-        Some((kind, Some(game), build)) => Told {
-            kind,
-            game,
-            build,
-            sure: true,
-        },
-        Some((kind, None, _)) => Told {
-            kind,
-            game: String::new(),
-            build: None,
-            sure: false,
-        },
-        None => Told {
-            kind: ServerKind::Vanilla,
-            game: found
-                .iter()
-                .find_map(|(_, game, _)| usable(game))
-                .unwrap_or_default(),
-            build: None,
-            sure: false,
-        },
-    })
-}
-
 /// A name or a version as it can be shown.
 fn shown(text: &str) -> Option<String> {
     let text: String = text
@@ -577,7 +519,7 @@ fn shown(text: &str) -> Option<String> {
 }
 
 /// A version of the game or of a loader, which goes into addresses and file names.
-fn version(text: &str) -> Option<String> {
+pub(super) fn version(text: &str) -> Option<String> {
     let usable = text.len() <= MAX_VERSION
         && is_file_name(text)
         && text
@@ -612,11 +554,19 @@ mod tests {
     /// An `.mrpack` in a file, with these in it beside its list, and what was read
     /// of it.
     fn saved(entries: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf, Pack) {
+        saved_listing(json!([]), entries)
+    }
+
+    /// As `saved`, with these files in the list.
+    fn saved_listing(
+        files: Value,
+        entries: &[(&str, &[u8])],
+    ) -> (tempfile::TempDir, PathBuf, Pack) {
         let index = json!({
             "formatVersion": 1,
             "game": "minecraft",
             "name": "a",
-            "files": [],
+            "files": files,
             "dependencies": { "minecraft": "1.21.1", "forge": "52.0.1" },
         })
         .to_string();
@@ -690,17 +640,66 @@ mod tests {
     }
 
     #[test]
+    fn a_world_is_not_named_where_the_server_has_something_else() {
+        let listed = json!([{
+            "path": "notes.txt",
+            "hashes": { "sha512": Sha512([1; 64]).hex() },
+            "downloads": ["https://github.com/a"],
+            "fileSize": 1,
+        }]);
+        for (world, kept) in [
+            ("world", true),
+            ("Sky", true),
+            ("Sky/more", true),
+            ("maps/a", true),
+            // What the pack brings as a file.
+            ("mymap", false),
+            ("MyMap", false),
+            ("mymap/region", false),
+            ("notes.txt", false),
+            ("Sky/level.dat", false),
+            // What the server or the app has there.
+            ("server.properties", false),
+            ("Server.Properties/a", false),
+            ("eula.txt", false),
+            ("ops.json/a", false),
+            ("a.jar", false),
+            ("a.jar/world", false),
+            ("maps/a.bat", false),
+            ("libraries/a", false),
+        ] {
+            let settings = format!("motd=a\nlevel-name={world}\n");
+            let (folder, path, pack) = saved_listing(
+                listed.clone(),
+                &[
+                    ("overrides/server.properties", settings.as_bytes()),
+                    ("overrides/mymap", b"x"),
+                    ("overrides/Sky/level.dat", b"x"),
+                ],
+            );
+            let into = folder.path().join("into");
+
+            unpacked(&path, &pack, &into).0.unwrap();
+
+            let written = std::fs::read_to_string(into.join("server.properties")).unwrap();
+            let expected = if kept { &*settings } else { "motd=a\n" };
+            assert_eq!(written, expected, "{world}");
+        }
+    }
+
+    #[test]
     fn a_world_is_named_only_where_it_stays_in_the_folder() {
+        let none = HashSet::new();
         for kept in ["", "world", "Sky Block", "maps/a"] {
-            assert!(may_set("level-name", kept), "{kept}");
+            assert!(may_set("level-name", kept, &none), "{kept}");
         }
         for taken in [
             "..", "../a", r"..\a", "C:/a", "/a", "mods", "config/a", "con",
         ] {
-            assert!(!may_set("level-name", taken), "{taken}");
+            assert!(!may_set("level-name", taken, &none), "{taken}");
         }
-        assert!(!may_set("\u{feff}enable-rcon", "true"));
-        assert!(may_set("motd", "a"));
+        assert!(!may_set("\u{feff}enable-rcon", "true", &none));
+        assert!(may_set("motd", "a", &none));
     }
 
     #[test]

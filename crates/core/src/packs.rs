@@ -2,6 +2,7 @@
 
 mod archive;
 pub mod read;
+mod tell;
 
 use std::path::PathBuf;
 
@@ -69,8 +70,9 @@ pub enum Read {
     /// A modpack of CurseForge that names its mods by numbers instead of holding
     /// them.
     NoMods,
-    /// A server pack that does not say what server it is for, so the user is asked.
-    /// `kind` is Vanilla where no mod loader was found, `game` empty where no
-    /// version was, and `build` is `None`.
+    /// A server pack that does not say what server it is for, or says two things,
+    /// or is for Arclight, whose mod loader is to be chosen. So the user is asked.
+    /// `kind` is what to begin with, Vanilla where nothing was told, `game` is
+    /// empty where no version was, and `build` is `None`.
     AskKind(Pack),
 }
