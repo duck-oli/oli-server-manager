@@ -154,7 +154,7 @@ fn fitting<T: DeserializeOwned>(list: Vec<Value>) -> Vec<T> {
 
 /// `fitting`, where a list of which nothing fits is a `BadAnswer`. An empty list
 /// stays empty: what that means is for the caller to say.
-pub(crate) fn entries<T: DeserializeOwned>(url: &str, list: Vec<Value>) -> Result<Vec<T>> {
+fn entries<T: DeserializeOwned>(url: &str, list: Vec<Value>) -> Result<Vec<T>> {
     let listed = list.len();
     let entries = fitting(list);
     if listed > 0 && entries.is_empty() {
@@ -207,7 +207,7 @@ fn version_key(version: &str) -> (Vec<u32>, bool, String, u32) {
 }
 
 /// Whether a version or build id can be put into an address as it is.
-fn is_url_segment(id: &str) -> bool {
+pub(crate) fn is_url_segment(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('.')
         && id

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::{Fit, Kind, Sha512};
 use crate::http::Fetch;
 use crate::paths::is_file_name;
-use crate::provider::{bad_answer, entries};
+use crate::provider::{bad_answer, is_url_segment};
 use crate::schedule::Local;
 use crate::{Error, Result};
 
@@ -225,17 +225,16 @@ impl Modrinth {
         }
         let url = self.address(&["search"], &pairs)?;
         let answer: SearchAnswer = self.get(&url).await?;
-        let hits = entries::<RawHit>(&url, answer.hits)?;
         Ok(Page {
-            hits: hits.into_iter().filter_map(|hit| self.found(hit)).collect(),
+            hits: usable(&url, answer.hits, |hit| self.found(shaped(hit)?))?,
             total: answer.total_hits,
         })
     }
 
     /// The versions of a project that fit, newest first.
     pub async fn versions(&self, project: &str, fit: &Fit) -> Result<Vec<Version>> {
-        // These would name another address than that of a project.
-        if matches!(project, "" | "." | "..") {
+        // Anything else could name another address than that of a project.
+        if !is_slug(project) {
             return Err(Error::BadName(project.to_string()));
         }
         let pairs = [
@@ -293,8 +292,8 @@ impl Modrinth {
         let mut all = Vec::new();
         for ids in ids.chunks(IDS) {
             let url = self.address(&["projects"], &[("ids", json!(ids).to_string())])?;
-            let projects = entries::<RawProject>(&url, self.get(&url).await?)?;
-            all.extend(projects.into_iter().filter_map(|raw| self.project(raw)));
+            let listed: Vec<Value> = self.get(&url).await?;
+            all.extend(usable(&url, listed, |row| self.project(shaped(row)?))?);
         }
         Ok(all)
     }
@@ -320,11 +319,9 @@ impl Modrinth {
 
     /// The versions of the list that is the whole answer at `url`.
     async fn version_list(&self, url: &str) -> Result<Vec<Version>> {
-        let listed = entries::<RawVersion>(url, self.get(url).await?)?;
-        Ok(listed
-            .into_iter()
-            .filter_map(|raw| self.version(raw))
-            .collect())
+        let mut listed: Vec<Value> = self.get(url).await?;
+        listed.retain(|row| !of_unknown_channel(row));
+        usable(url, listed, |row| self.version(shaped(row)?))
     }
 
     /// Asks `path` about the files, so many at a time. `narrowed` holds what else
@@ -342,15 +339,13 @@ impl Modrinth {
             body["hashes"] = files.iter().map(Sha512::hex).collect();
             body["algorithm"] = "sha512".into();
             let answer = self.fetch.post_json(&url, &body).await.map_err(busy)?;
-            let found: HashMap<String, Value> =
+            let mut found: HashMap<String, Value> =
                 serde_json::from_slice(&answer).map_err(|error| bad_answer(&url, error))?;
-            // Each with its hash, to be read entry by entry as a list is.
-            let rows = found.into_iter().map(|(hash, row)| json!([hash, row]));
-            let rows = entries::<(String, RawVersion)>(&url, rows.collect())?;
-            all.extend(
-                rows.into_iter()
-                    .filter_map(|(hash, raw)| Some((Sha512::from_hex(&hash)?, self.version(raw)?))),
-            );
+            found.retain(|_, row| !of_unknown_channel(row));
+            all.extend(usable(&url, found, |(hash, row)| {
+                let hash = Sha512::from_hex(&hash).filter(|hash| files.contains(hash))?;
+                Some((hash, self.version(shaped(row)?)?))
+            })?);
         }
         Ok(all)
     }
@@ -376,7 +371,7 @@ impl Modrinth {
 
     fn project(&self, raw: RawProject) -> Option<Project> {
         let mut categories = raw.categories;
-        categories.extend(raw.additional_categories);
+        categories.extend(raw.additional_categories.unwrap_or_default());
         Some(Project {
             slug: slug(raw.slug, &raw.id),
             id: Some(raw.id).filter(|id| is_id(id))?,
@@ -389,12 +384,7 @@ impl Modrinth {
     /// `None` for a version the app cannot take as it is: a kind it does not
     /// know, or a file that is not to be downloaded or kept.
     fn version(&self, raw: RawVersion) -> Option<Version> {
-        let channel = match raw.version_type.as_str() {
-            "release" => Channel::Release,
-            "beta" => Channel::Beta,
-            "alpha" => Channel::Alpha,
-            _ => return None,
-        };
+        let channel = channel(&raw.version_type)?;
         if !(is_id(&raw.id) && is_id(&raw.project_id)) {
             return None;
         }
@@ -412,7 +402,12 @@ impl Modrinth {
             games: raw.game_versions,
             loaders: raw.loaders,
             environment: raw.environment,
-            needs: raw.dependencies.into_iter().filter_map(need).collect(),
+            needs: raw
+                .dependencies
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(need)
+                .collect(),
             files: files?,
         })
     }
@@ -439,6 +434,48 @@ fn busy(error: Error) -> Error {
         Error::HttpStatus(429) => Error::TooManyRequests,
         other => other,
     }
+}
+
+/// What `read` makes of the entries of a list in the answer at `url`. An entry
+/// it makes nothing of is left out, but a list of which that is all of them is a
+/// `BadAnswer`, as with the providers: it must not pass for an empty one.
+fn usable<E, T>(
+    url: &str,
+    list: impl IntoIterator<Item = E>,
+    read: impl FnMut(E) -> Option<T>,
+) -> Result<Vec<T>> {
+    let mut listed = false;
+    let usable: Vec<T> = list
+        .into_iter()
+        .inspect(|_| listed = true)
+        .filter_map(read)
+        .collect();
+    if listed && usable.is_empty() {
+        return Err(bad_answer(url, "no usable entries"));
+    }
+    Ok(usable)
+}
+
+/// An entry that has the shape of `T`.
+fn shaped<T: DeserializeOwned>(entry: Value) -> Option<T> {
+    serde_json::from_value(entry).ok()
+}
+
+/// `None` for a kind of version the app does not know.
+fn channel(version_type: &str) -> Option<Channel> {
+    match version_type {
+        "release" => Some(Channel::Release),
+        "beta" => Some(Channel::Beta),
+        "alpha" => Some(Channel::Alpha),
+        _ => None,
+    }
+}
+
+/// A version the app leaves out for its kind alone, which is no fault of the
+/// answer it is in.
+fn of_unknown_channel(row: &Value) -> bool {
+    let word = row.get("version_type").and_then(Value::as_str);
+    word.is_some_and(|word| channel(word).is_none())
 }
 
 /// Every facet has to hold, one of the values in it.
@@ -493,14 +530,14 @@ fn is_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Whether `name` can stand for a project in an address, as an id or a slug.
+fn is_slug(name: &str) -> bool {
+    name.len() <= 64 && is_url_segment(name)
+}
+
 /// The name in a project's address. Where it is not fit for one, the id does.
 fn slug(slug: String, id: &str) -> String {
-    let fit = !slug.starts_with('.')
-        && !slug.is_empty()
-        && slug
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-    if fit { slug } else { id.to_string() }
+    if is_slug(&slug) { slug } else { id.to_string() }
 }
 
 /// The moment a date of Modrinth's says, such as `2026-12-04T14:24:17.891673Z`
@@ -510,7 +547,11 @@ fn moment(text: &str) -> Option<SystemTime> {
     let clock = rest.get(..8)?;
     let zone = rest.get(8..)?;
     let zone = match zone.strip_prefix('.') {
-        Some(fraction) => fraction.trim_start_matches(|c: char| c.is_ascii_digit()),
+        Some(fraction) => {
+            let after = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+            // A dot with no digits is no fraction.
+            (after.len() < fraction.len()).then_some(after)?
+        }
         None => zone,
     };
     let number = |part: &str, digits: usize| {
@@ -524,7 +565,9 @@ fn moment(text: &str) -> Option<SystemTime> {
         _ => {
             let (sign, offset) = zone.split_at_checked(1)?;
             let (hours, minutes) = offset.split_once(':')?;
-            let seconds = i64::from(number(hours, 2)?) * 3600 + i64::from(number(minutes, 2)?) * 60;
+            let hours = number(hours, 2).filter(|hours| *hours <= 23)?;
+            let minutes = number(minutes, 2).filter(|minutes| *minutes <= 59)?;
+            let seconds = i64::from(hours) * 3600 + i64::from(minutes) * 60;
             match sign {
                 "+" => seconds,
                 "-" => -seconds,
@@ -544,13 +587,18 @@ fn moment(text: &str) -> Option<SystemTime> {
         minute: u8::try_from(next(&mut clock, 2)?).ok()?,
         second: u8::try_from(next(&mut clock, 2)?).ok()?,
     };
+    // A date has three parts.
+    if date.next().is_some() {
+        return None;
+    }
     let seconds = u64::try_from(local.since_epoch()? - ahead).ok()?;
     Some(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
-/// `None` for a way of needing that the app does not know.
+/// `None` for a way of needing that the app does not know, or one that names
+/// something by what is no id.
 fn need(entry: Value) -> Option<Need> {
-    let raw: RawNeed = serde_json::from_value(entry).ok()?;
+    let raw: RawNeed = shaped(entry)?;
     let how = match raw.dependency_type.as_str() {
         "required" => How::Required,
         "optional" => How::Optional,
@@ -558,9 +606,15 @@ fn need(entry: Value) -> Option<Need> {
         "embedded" => How::Embedded,
         _ => return None,
     };
+    // Without it the need would say more than it did: any version of the project,
+    // or nothing at all.
+    let broken = |id: &Option<String>| id.as_deref().is_some_and(|id| !is_id(id));
+    if broken(&raw.project_id) || broken(&raw.version_id) {
+        return None;
+    }
     Some(Need {
-        project: raw.project_id.filter(|id| is_id(id)),
-        version: raw.version_id.filter(|id| is_id(id)),
+        project: raw.project_id,
+        version: raw.version_id,
         how,
     })
 }
@@ -593,8 +647,7 @@ struct RawProject {
     title: String,
     icon_url: Option<String>,
     categories: Vec<String>,
-    #[serde(default)]
-    additional_categories: Vec<String>,
+    additional_categories: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -607,7 +660,7 @@ struct RawVersion {
     game_versions: Vec<String>,
     loaders: Vec<String>,
     environment: Option<String>,
-    dependencies: Vec<Value>,
+    dependencies: Option<Vec<Value>>,
     files: Vec<RawFile>,
 }
 
