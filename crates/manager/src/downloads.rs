@@ -24,7 +24,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{AppModel, WorldPut},
+    app::{AppModel, WAITS, Wanted, WorldPut},
     messages::{explain, explain_warning},
     shell::{Shell, line},
 };
@@ -307,6 +307,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
         .justify_between()
         .gap(size::DOWNLOAD_GAP);
     let model = shell.model().clone();
+    let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
     let element = match &job.state {
         JobState::Active => {
             let fraction = job
@@ -375,6 +376,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                 .small()
                 .on_raised()
                 .name(format!("{title} 다시 시도"))
+                .turns(waits, WAITS)
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.retry_job(id, cx));
                 }),

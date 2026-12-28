@@ -769,7 +769,10 @@ impl AppModel {
     /// as starting.
     pub fn status(&self, item: &ServerItem) -> Option<RunState> {
         let state = &item.view()?.state;
-        Some(if state.is_off() && self.starting.contains_key(&item.id) {
+        // While Windows is asked for a start nothing is being started: the
+        // button that was pressed stays where it is, and turns.
+        let starts = self.starting.contains_key(&item.id) && !self.asks_start(&item.id);
+        Some(if state.is_off() && starts {
             RunState::Starting {
                 since: SystemTime::now(),
             }

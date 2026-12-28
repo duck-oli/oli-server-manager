@@ -946,6 +946,28 @@ fn a_start_refused_for_rights_goes_on_once_they_are_given(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn the_start_button_turns_while_windows_is_asked(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup().with_server(OAK, NAME));
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    run.backend
+        .fail_next_start(StartError::Other(needs_backups()));
+    run.backend.hold_rights();
+    run.click(cx, "켜기");
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert!(run.has(cx, WAITS));
+    assert!(run.disabled(cx, "켜기"));
+    // The line of the server on the home page has a button of its own.
+    run.show_page(cx, Page::Home);
+    let line = format!("{NAME} 켜기");
+    assert!(run.has(cx, WAITS));
+    assert!(run.disabled(cx, &line));
+    run.backend.release_rights();
+    cx.run_until_parked();
+    assert!(!run.has(cx, WAITS));
+}
+
+#[gpui_kit::test]
 fn a_retry_of_a_job_that_failed_for_rights_asks_and_the_failed_one_goes(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
@@ -965,8 +987,13 @@ fn a_retry_of_a_job_that_failed_for_rights_asks_and_the_failed_one_goes(cx: &mut
         run.backend.prompts().is_empty(),
         "a job asks nothing by itself"
     );
+    run.backend.hold_rights();
     run.click(cx, "다시 시도");
     assert_eq!(run.backend.prompts().len(), 1);
+    assert!(run.has(cx, WAITS));
+    assert!(run.disabled(cx, "다시 시도"));
+    run.backend.release_rights();
+    cx.run_until_parked();
     assert_eq!(run.count(|call| matches!(call, Call::RetryJob(_))), 1);
     let listed = cx.read(|cx| {
         let model = run.model.read(cx);
@@ -976,4 +1003,29 @@ fn a_retry_of_a_job_that_failed_for_rights_asks_and_the_failed_one_goes(cx: &mut
         !listed.contains(&job),
         "the one that failed for that is gone"
     );
+}
+
+#[gpui_kit::test]
+fn a_retry_among_the_downloads_turns_while_windows_is_asked(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.need_rights(r"D:\servers", Use::Servers);
+    run.backend.fail_job(
+        job,
+        Error::NeedsRights {
+            folder: r"D:\servers".into(),
+            what: Use::Servers,
+        },
+    );
+    run.show_page(cx, Page::Home);
+    run.backend.hold_rights();
+    run.click(cx, "다운로드");
+    let retry = "겨울 서버 다시 시도";
+    run.click(cx, retry);
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert!(run.has(cx, WAITS));
+    assert!(run.disabled(cx, retry));
 }

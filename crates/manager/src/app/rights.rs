@@ -84,6 +84,11 @@ impl AppModel {
         self.rights.asking.as_ref() == Some(wanted)
     }
 
+    /// Whether Windows is asked for the start of this server.
+    pub(super) fn asks_start(&self, id: &str) -> bool {
+        matches!(&self.rights.asking, Some(Wanted::Start(of)) if of == id)
+    }
+
     /// Has `work` done, and where it takes rights for a folder, has Windows
     /// asked for them and does it once more: see [`Self::allowed_then`].
     ///

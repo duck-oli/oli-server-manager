@@ -31,7 +31,10 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Instead, PackChange, Page, Question, ServerItem, one_address},
+    app::{
+        AppModel, Content, Instead, PackChange, Page, Question, ServerItem, WAITS, Wanted,
+        one_address,
+    },
     downloads,
     eula::{self, eula_dialog},
     pages::{Pages, connection::words_of_astray, settings, subject},
@@ -706,10 +709,15 @@ impl Shell {
                 let idle = state.is_off() || state == RunState::Unknown;
                 let stopping = matches!(state, RunState::Stopping { .. });
                 let running = matches!(state, RunState::Running { .. });
+                let waits = self
+                    .model
+                    .read(cx)
+                    .asks_rights(&Wanted::Start(power_id.clone()));
                 let power_button = if idle {
                     button("power", "켜기", BtnStyle::Primary)
                         .icon(IconName::Power)
                         .disabled(state == RunState::Unknown)
+                        .turns(waits, WAITS)
                         .on_click(move |_, _, cx| {
                             power.update(cx, |model, cx| model.press_start(&power_id, cx));
                         })

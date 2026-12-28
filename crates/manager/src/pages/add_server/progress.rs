@@ -19,7 +19,7 @@ use mcsm_ui::{
 
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
 use crate::{
-    app::Page,
+    app::{Page, WAITS, Wanted},
     downloads::{can_cancel, doing},
     messages::{explain, explain_warning},
     pages::object,
@@ -213,10 +213,13 @@ pub(super) fn view(
                     .child(value("job-fix", notice.fix).text_color(color::DIM));
             }
             let model = page.model.clone();
+            let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
             actions = actions.child(
-                button("job-retry", "다시 시도", BtnStyle::Secondary).on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| model.retry_job(id, cx));
-                }),
+                button("job-retry", "다시 시도", BtnStyle::Secondary)
+                    .turns(waits, WAITS)
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |model, cx| model.retry_job(id, cx));
+                    }),
             );
             if can_restore {
                 let (form, model) = (page.form.clone(), page.model.clone());
