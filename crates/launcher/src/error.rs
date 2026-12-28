@@ -18,8 +18,9 @@ pub enum Error {
     /// is left alone.
     #[error("{0} is not a list of installations that can be changed")]
     StrangeProfiles(&'static str),
-    /// A list of installations, or a folder on the way to our version, is a link:
-    /// what is written there would go elsewhere, or take its place.
+    /// A list of installations, or something on the way to our version or to the files
+    /// of a loader, is a link: what is written there would go elsewhere, or take its
+    /// place.
     #[error("{0} is a link")]
     Linked(&'static str),
     /// Neither a version of the game nor a loader that was made ready, or the file
@@ -35,9 +36,10 @@ pub enum Error {
     /// This build of Forge can only be set up by hand, in a window of its own.
     #[error("this build of the loader cannot be set up")]
     LoaderTooOld,
-    /// A file the loader needs is in the folder of the official launcher with other
-    /// contents, and what is there is not written over. It names that file alone.
-    #[error("{0} is there with other contents")]
+    /// The version file of a loader is in the folder of the official launcher, cannot
+    /// be used and is not one the app laid, or something other than a file is where a
+    /// file of the loader goes. It names that one alone, and nothing of it is touched.
+    #[error("{0} is there and cannot be used")]
     LoaderDiffers(String),
     /// What the publisher of a loader gave is not what such a thing is.
     #[error("the loader is not what it should be: {0}")]

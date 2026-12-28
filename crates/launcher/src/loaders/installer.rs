@@ -3,7 +3,7 @@
 //! a new folder of its own that stands for the user's folders to it, and what it
 //! leaves is looked at before any of it goes further.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,9 @@ use tempfile::TempDir;
 
 use super::lay::{Made, MadeLibrary};
 use super::version::{Library, MAX_VERSION, VersionFile, has_sha1, maven_path};
+use super::whole::{no_link, version_path};
 use super::{Job, blocking, failed};
+use crate::start::{Id, is_gone, started};
 use crate::{Error, Result};
 
 /// What begins the names of the folders installers run in.
@@ -31,29 +33,34 @@ const TARGET: &str = "mc";
 const FORGE_MAVEN: &str = "https://maven.minecraftforge.net/";
 
 /// The folder an installer runs in, removed when this is let go, unless a program of
-/// it may still work there: then the next install removes it.
+/// it may still work there: then an install of a later app removes it. Its name tells
+/// which process it is of.
 pub(super) struct Work {
     dir: Option<TempDir>,
     stragglers: Stragglers,
 }
 
 impl Work {
-    /// Only one loader is made at a time, so what is found of earlier ones was left
-    /// by an app that was ended.
+    /// Also removes what apps that are gone have left. What may be in use stays: the
+    /// folder of another app that runs, and of this one a folder that a program of its
+    /// installer may still write to.
     fn new(tmp: &Path) -> Result<Work> {
         std::fs::create_dir_all(tmp).map_err(failed(tmp))?;
         for entry in std::fs::read_dir(tmp).map_err(failed(tmp))?.flatten() {
-            let ours = entry.file_name().to_string_lossy().starts_with(WORK);
+            let owner = owner(&entry.file_name().to_string_lossy());
             // The entry's own type: a link is no folder.
-            if ours
+            if owner.is_some_and(is_gone)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
                 && std::fs::remove_dir_all(entry.path()).is_err()
             {
                 tracing::warn!("cannot remove what an installer left");
             }
         }
+        let number = std::process::id();
+        // Zero for a start that is not told.
+        let began = started(number).unwrap_or(0);
         let dir = tempfile::Builder::new()
-            .prefix(WORK)
+            .prefix(&format!("{WORK}{number:x}-{began:x}-"))
             .tempdir_in(tmp)
             .map_err(failed(tmp))?;
         Ok(Work {
@@ -76,6 +83,18 @@ impl Drop for Work {
             let _ = dir.keep();
         }
     }
+}
+
+/// The process whose folder has this name, if the name tells.
+fn owner(name: &str) -> Option<Id> {
+    let mut parts = name.strip_prefix(WORK)?.splitn(3, '-');
+    let number = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let began = u64::from_str_radix(parts.next()?, 16).ok()?;
+    parts.next()?;
+    Some(Id {
+        number,
+        started: (began != 0).then_some(began),
+    })
 }
 
 /// What an installer says of itself in `install_profile.json`.
@@ -178,6 +197,7 @@ pub(super) async fn make(
 /// makes of it.
 async fn lend_game(job: &Job, target: &Path, game: &str) -> Result<()> {
     let file = Path::new("versions").join(game).join(format!("{game}.jar"));
+    no_link(&job.minecraft, &file)?;
     let theirs = job.minecraft.join(&file);
     if !theirs.is_file() {
         return Ok(());
@@ -239,23 +259,16 @@ fn look(target: &Path, profile: &Profile, id: String, game: String) -> Result<Ma
     }
     let files = files_in(&libraries)?;
 
-    let path = folder.join(format!("{id}.json"));
+    let path = target.join(version_path(&id));
     if !std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_file()) {
         return Err(Error::BadLoader("the installer left no version"));
     }
     let text = mcsm_core::store::read_up_to(&path, MAX_VERSION).map_err(failed(&path))?;
     let version: VersionFile = serde_json::from_slice(&text)
         .map_err(|_| Error::BadLoader("its version file cannot be read"))?;
-    if version.id != id || version.inherits_from != game {
-        return Err(Error::BadLoader("its version file is of another version"));
-    }
+    version.check(&id, &game)?;
 
-    // What the game does not start without, or starts wrong with.
-    let mut matters = HashSet::new();
-    for library in version.libraries.iter().filter(|it| it.rules.is_none()) {
-        let Some(listed) = library.file()? else {
-            continue;
-        };
+    for listed in version.named(true)? {
         let at = libraries.join(&listed.path);
         if !at.is_file() {
             return Err(Error::BadLoader("a file it names is not there"));
@@ -263,7 +276,6 @@ fn look(target: &Path, profile: &Profile, id: String, game: String) -> Result<Ma
         if !listed.is_at(&at) {
             return Err(mismatch(&at));
         }
-        matters.insert(listed.path);
     }
     for library in &profile.libraries {
         if let Some(listed) = library.file()? {
@@ -274,11 +286,10 @@ fn look(target: &Path, profile: &Profile, id: String, game: String) -> Result<Ma
         }
     }
     // The patched game, which not every version file names.
-    if let Some(path) = data_file(profile, "PATCHED")? {
-        if !libraries.join(&path).is_file() {
-            return Err(Error::BadLoader("the game was not patched"));
-        }
-        matters.insert(path);
+    if let Some(path) = data_file(profile, "PATCHED")?
+        && !libraries.join(&path).is_file()
+    {
+        return Err(Error::BadLoader("the game was not patched"));
     }
     // No step of Forge's for 1.20.1 looks at the hash it names for that.
     for (key, value) in &profile.data {
@@ -289,11 +300,8 @@ fn look(target: &Path, profile: &Profile, id: String, game: String) -> Result<Ma
             continue;
         };
         let at = libraries.join(&path);
-        if at.is_file() {
-            if !has_sha1(&at, value.client.trim_matches('\'')) {
-                return Err(mismatch(&at));
-            }
-            matters.insert(path);
+        if at.is_file() && !has_sha1(&at, value.client.trim_matches('\'')) {
+            return Err(mismatch(&at));
         }
     }
 
@@ -301,7 +309,6 @@ fn look(target: &Path, profile: &Profile, id: String, game: String) -> Result<Ma
         .into_iter()
         .map(|path| MadeLibrary {
             from: libraries.join(&path),
-            matters: matters.contains(&path),
             path,
         })
         .collect();

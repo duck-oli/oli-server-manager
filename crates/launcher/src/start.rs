@@ -21,6 +21,7 @@ mod profiles;
 
 pub use official::Official;
 pub use pc::{Id, Installed, Pc, Running, ThisPc};
+pub(crate) use pc::{is_gone, started};
 
 /// How much of the end of a log is looked through for the end of the game.
 const TAIL: u64 = 64 * 1024;

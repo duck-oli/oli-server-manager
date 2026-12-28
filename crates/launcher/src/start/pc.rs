@@ -11,7 +11,8 @@ use std::ptr;
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, INVALID_HANDLE_VALUE, UNICODE_STRING,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
 use windows_sys::Win32::System::Com::{
@@ -29,9 +30,9 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, IsWow64Process, OpenProcess, PEB, PROCESS_BASIC_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-    QueryFullProcessImageNameW,
+    GetExitCodeProcess, GetProcessTimes, IsWow64Process, OpenProcess, PEB,
+    PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -413,7 +414,7 @@ fn read_into<T: Copy>(process: &OwnedHandle, at: usize, into: &mut [T]) -> bool 
 }
 
 /// When a process was started, as Windows counts.
-fn started(pid: u32) -> Option<u64> {
+pub(crate) fn started(pid: u32) -> Option<u64> {
     // SAFETY: takes no pointers.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
@@ -421,12 +422,37 @@ fn started(pid: u32) -> Option<u64> {
     }
     // SAFETY: the handle is new and belongs to no one else.
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    started_of(&process)
+}
+
+fn started_of(process: &OwnedHandle) -> Option<u64> {
     let mut times = [FILETIME::default(); 4];
     let [started, ended, kernel, user] = &mut times;
     // SAFETY: the process is open, and the times outlive the call.
     let done = unsafe { GetProcessTimes(process.as_raw_handle(), started, ended, kernel, user) };
     let [started, ..] = times;
     (done != 0).then(|| u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime))
+}
+
+/// Whether the process that was `id` is surely gone: none has its number, it has
+/// ended, or the number is another's by now. What Windows does not tell is not taken
+/// for gone.
+pub(crate) fn is_gone(id: Id) -> bool {
+    // SAFETY: takes no pointers.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id.number) };
+    if process.is_null() {
+        // What it says of a number that no process has.
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: the handle is new and belongs to no one else.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut code = 0;
+    // SAFETY: the process is open, and `code` outlives the call.
+    let told = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) };
+    if told != 0 && code != STILL_ACTIVE as u32 {
+        return true;
+    }
+    matches!((id.started, started_of(&process)), (Some(then), Some(now)) if then != now)
 }
 
 fn session(pid: u32) -> Option<u32> {

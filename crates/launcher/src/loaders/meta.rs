@@ -4,7 +4,7 @@
 use mcsm_core::http::Fetch;
 use mcsm_link::LoaderKind;
 
-use super::version::{MAX_VERSION, VersionFile, maven_path};
+use super::version::{MAX_VERSION, VersionFile};
 use crate::{Error, Result};
 
 const FABRIC: &str = "https://meta.fabricmc.net/v2/versions/loader";
@@ -42,12 +42,9 @@ fn check(file: &[u8], id: &str, game: &str, mavens: &[&str]) -> Result<()> {
         return Err(unreadable());
     }
     let file: VersionFile = serde_json::from_slice(file).map_err(|_| unreadable())?;
-    if file.id != id || file.inherits_from != game {
-        return Err(Error::BadLoader("its version file is of another version"));
-    }
+    file.check(id, game)?;
     let of_the_makers = file.libraries.iter().all(|library| {
         library.downloads.is_none()
-            && maven_path(&library.name).is_ok()
             && library
                 .url
                 .as_deref()

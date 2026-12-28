@@ -1,13 +1,15 @@
 //! The mod loaders of the client, made ready without a window: what the official
 //! launcher needs of one is laid into its folder, as the loader's own installer
-//! would. That is the loader's version folder and the libraries that are missing
-//! there; what is there already is never written over. The version file goes last, so
-//! that a break leaves no half loader that looks whole.
+//! would. That is the loader's version folder and its libraries. Nothing there is
+//! written over: a file that is broken is put aside, and one that is as it should be
+//! stays. The version file goes last, so that a break leaves no half loader that
+//! looks whole.
 //!
 //! Fabric and Quilt hand out that file themselves, and the official launcher fetches
 //! what it names. NeoForge and Forge have an installer, which is run in a folder of
 //! its own, and what it leaves there is looked at before any of it is moved.
 
+use std::cmp::Reverse;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -17,13 +19,13 @@ use mcsm_core::http::{Artifact, Fetch, Http};
 use mcsm_core::install::{Progress, Step};
 use mcsm_core::java::{JavaNeed, JavaStore, resolve};
 use mcsm_core::model::{JavaChoice, JavaVendor, ServerKind};
-use mcsm_core::provider::{Build, Channel, provider};
+use mcsm_core::provider::{Build, Channel, provider, version_key};
 use mcsm_link::{Loader, LoaderKind, is_file_name, is_url_segment};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use self::lay::{Made, lay};
-use self::version::is_whole;
+use self::whole::is_whole;
 use crate::{Error, Result};
 
 mod installer;
@@ -32,12 +34,13 @@ mod meta;
 #[cfg(test)]
 mod tests;
 mod version;
+mod whole;
 
 /// One at a time: they write into one folder, and clear the folders that installers
 /// left.
 static TURN: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
-/// How many versions of a loader without a file are passed over for an older one.
-const TRIES: usize = 10;
+/// How many of the newest versions of a loader are asked for their file.
+const TRIES: usize = 30;
 
 /// What making a loader ready works with.
 pub struct Job {
@@ -45,9 +48,12 @@ pub struct Job {
     pub minecraft: PathBuf,
     /// A folder of the app's own, for what is only needed while a loader is made.
     pub tmp: PathBuf,
+    /// A folder of the app's own, where is noted what a finished run has checked.
+    pub notes: PathBuf,
     pub outside: Arc<dyn Outside>,
     /// The steps, the bytes of each, and what an installer prints. It has to be read
-    /// while this works, as it holds what was not received.
+    /// while this works, as it holds what was not received. The lines an installer
+    /// prints hold paths with the user's name: for the screen, never for a log.
     pub tx: UnboundedSender<Progress>,
     pub cancel: CancellationToken,
 }
@@ -114,11 +120,12 @@ pub async fn ready(game: &str, loader: &Loader, job: &Job) -> Result<LoaderVersi
         // Not by `stoppable`: it is left only between two files, and keeps its turn
         // until then.
         Found::Made(made, version) => {
-            let (minecraft, cancel) = (job.minecraft.clone(), job.cancel.clone());
+            let (minecraft, notes) = (job.minecraft.clone(), job.notes.clone());
+            let cancel = job.cancel.clone();
             job.tell(Progress::Step(Step::Finish));
             blocking(move || {
                 let _turn = turn;
-                lay(made, version, &minecraft, &cancel)
+                lay(made, version, &minecraft, &notes, &cancel)
             })
             .await
         }
@@ -144,8 +151,9 @@ async fn find(game: &str, loader: &Loader, job: &Job) -> Result<Found> {
     for version in versions {
         let id = id_of(kind, game, &version);
         let whole = {
-            let (minecraft, id, game) = (job.minecraft.clone(), id.clone(), game.to_owned());
-            blocking(move || is_whole(&minecraft, &id, &game, !meta)).await
+            let (minecraft, notes) = (job.minecraft.clone(), job.notes.clone());
+            let (id, game) = (id.clone(), game.to_owned());
+            blocking(move || is_whole(&minecraft, &notes, &id, &game, !meta)).await?
         };
         if whole {
             return Ok(Found::Whole(LoaderVersion { id, version }));
@@ -173,8 +181,8 @@ async fn find(game: &str, loader: &Loader, job: &Job) -> Result<Found> {
     })
 }
 
-/// The versions of a loader to try for `game`, the best first: the finished ones,
-/// newest first, then the others.
+/// The versions of a loader to try for `game`, the best first: of the newest, the
+/// finished ones, newest first, then the others.
 async fn newest(kind: LoaderKind, game: &str, job: &Job) -> Result<Vec<String>> {
     let server = match kind {
         LoaderKind::Fabric => ServerKind::Fabric,
@@ -182,16 +190,21 @@ async fn newest(kind: LoaderKind, game: &str, job: &Job) -> Result<Vec<String>> 
         LoaderKind::Forge => ServerKind::Forge,
         LoaderKind::NeoForge => ServerKind::NeoForge,
     };
-    let builds = provider(server, None).builds(&*job.outside, game).await?;
+    let mut builds = provider(server, None).builds(&*job.outside, game).await?;
+    builds.retain(|build| is_plain(&build.id));
+    // Each of these is asked for its file. Sorted here, as Fabric's list is in the
+    // order its service gives it.
+    if matches!(kind, LoaderKind::Fabric | LoaderKind::Quilt) {
+        builds.sort_by_cached_key(|build| Reverse(version_key(&build.id)));
+        builds.truncate(TRIES);
+    }
     let (finished, trials): (Vec<Build>, Vec<Build>) = builds
         .into_iter()
-        .filter(|build| is_plain(&build.id))
         .partition(|build| build.channel == Channel::Stable);
     Ok(finished
         .into_iter()
         .chain(trials)
         .map(|build| build.id)
-        .take(TRIES)
         .collect())
 }
 

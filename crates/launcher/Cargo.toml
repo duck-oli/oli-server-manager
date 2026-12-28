@@ -13,6 +13,8 @@ mcsm-link = { path = "../link" }
 # Tells where in a text a value stands, so that all around it stays as it is.
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
+# The hashes of what a run has checked.
+sha1.workspace = true
 # The folder a loader is made in.
 tempfile.workspace = true
 thiserror.workspace = true
@@ -24,5 +26,4 @@ windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Sto
 zip.workspace = true
 
 [dev-dependencies]
-sha1.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

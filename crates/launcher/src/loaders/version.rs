@@ -1,10 +1,10 @@
 //! What is read of a loader's version file, and of the list an installer carries.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use mcsm_core::http::Hash;
-use mcsm_core::store::read_up_to;
 use mcsm_link::is_file_name;
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,6 +20,7 @@ pub(super) struct VersionFile {
     pub id: String,
     /// The version of the game it is built on.
     pub inherits_from: String,
+    main_class: Option<String>,
     #[serde(default)]
     pub libraries: Vec<Library>,
 }
@@ -37,6 +38,9 @@ pub(super) struct Library {
 #[derive(Deserialize)]
 pub(super) struct Downloads {
     artifact: Option<Artifact>,
+    /// The files of one system each, of a library with code of its own for it.
+    #[serde(default)]
+    classifiers: HashMap<String, Artifact>,
 }
 
 #[derive(Deserialize)]
@@ -46,12 +50,59 @@ struct Artifact {
     size: Option<u64>,
 }
 
+impl VersionFile {
+    /// Whether it can be the file of `id` for `game`: a version with a main class and
+    /// libraries, none of which leads out of `libraries`, also those that are only
+    /// for some systems.
+    pub fn check(&self, id: &str, game: &str) -> Result<()> {
+        if self.id != id || self.inherits_from != game {
+            return Err(Error::BadLoader("its version file is of another version"));
+        }
+        let starts = self.main_class.as_ref().is_some_and(|it| !it.is_empty());
+        if !starts || self.libraries.is_empty() {
+            return Err(Error::BadLoader(
+                "its version file has no main class or no libraries",
+            ));
+        }
+        for library in &self.libraries {
+            maven_path(&library.name)?;
+            if let Some(downloads) = &library.downloads {
+                for file in downloads
+                    .artifact
+                    .iter()
+                    .chain(downloads.classifiers.values())
+                {
+                    inside(file.path.split('/'))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The file of `text`, if it can be that of `id` for `game`.
+    pub fn usable(text: &[u8], id: &str, game: &str) -> Option<VersionFile> {
+        let file: VersionFile = serde_json::from_slice(text).ok()?;
+        file.check(id, game).ok()?;
+        Some(file)
+    }
+
+    /// The files its libraries name, but those that are only for some systems. With
+    /// `all` not set, also but those the official launcher can fetch by itself.
+    pub fn named(&self, all: bool) -> Result<Vec<Listed>> {
+        self.libraries
+            .iter()
+            .filter(|library| library.rules.is_none() && (all || library.url.is_none()))
+            .filter_map(|library| library.file().transpose())
+            .collect()
+    }
+}
+
 /// A file that a list of libraries names, and what is said of it.
 pub(super) struct Listed {
     /// From `libraries`.
     pub path: PathBuf,
-    sha1: Option<String>,
-    size: Option<u64>,
+    pub sha1: Option<String>,
+    pub size: Option<u64>,
 }
 
 impl Library {
@@ -100,7 +151,7 @@ pub(super) fn has_sha1(file: &Path, sha1: &str) -> bool {
 }
 
 /// The way these names lead, each one a file or a folder of its own.
-fn inside<'a>(names: impl Iterator<Item = &'a str>) -> Result<PathBuf> {
+pub(super) fn inside<'a>(names: impl Iterator<Item = &'a str>) -> Result<PathBuf> {
     let mut path = PathBuf::new();
     for name in names {
         if !is_file_name(name) {
@@ -125,32 +176,4 @@ pub(super) fn maven_path(name: &str) -> Result<PathBuf> {
     let classifier = classifier.map(|it| format!("-{it}")).unwrap_or_default();
     let file = format!("{artifact}-{version}{classifier}.{extension}");
     inside(group.split('.').chain([artifact, version, &file]))
-}
-
-/// Whether the version `id` in the folder of the launcher is whole: its file is that
-/// of this game, and the libraries it names are there. With `all` not set, one the
-/// launcher can fetch by itself is left to it.
-pub(super) fn is_whole(minecraft: &Path, id: &str, game: &str, all: bool) -> bool {
-    let path = minecraft
-        .join("versions")
-        .join(id)
-        .join(format!("{id}.json"));
-    let file = read_up_to(&path, MAX_VERSION)
-        .ok()
-        .and_then(|text| serde_json::from_slice::<VersionFile>(&text).ok());
-    let Some(file) = file else {
-        return false;
-    };
-    let libraries = minecraft.join("libraries");
-    file.id == id
-        && file.inherits_from == game
-        && file
-            .libraries
-            .iter()
-            .filter(|library| library.rules.is_none() && (all || library.url.is_none()))
-            .all(|library| match library.file() {
-                Ok(Some(listed)) => listed.is_at(&libraries.join(&listed.path)),
-                Ok(None) => true,
-                Err(_) => false,
-            })
 }

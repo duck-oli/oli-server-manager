@@ -145,12 +145,17 @@ impl Pc {
         self.root.path().join("tmp")
     }
 
+    fn notes(&self) -> PathBuf {
+        self.root.path().join("notes")
+    }
+
     fn job(&mut self) -> Job {
         let (tx, rx) = unbounded_channel();
         self._progress.push(rx);
         Job {
             minecraft: self.minecraft(),
             tmp: self.tmp(),
+            notes: self.notes(),
             outside: self.fake.clone(),
             tx,
             cancel: self.cancel.clone(),
@@ -389,6 +394,11 @@ async fn a_forge_install_is_laid_into_the_folder_of_the_launcher() {
     let args = pc.read("libraries/args.txt");
     let args: Vec<&str> = args.lines().collect();
     assert!(Path::new(args[0]).starts_with(&tmp), "{args:?}");
+    let folder = Path::new(args[0]).file_name().unwrap().to_str().unwrap();
+    assert!(
+        folder.starts_with(&owned_by(std::process::id())),
+        "{folder}"
+    );
     assert!(args.contains(&"-Djava.awt.headless=true"), "{args:?}");
     assert!(args.contains(&"-Duser.home=home"), "{args:?}");
     let at = args
@@ -423,7 +433,13 @@ async fn neoforge_is_told_its_own_option_and_a_finished_one_is_the_newest() {
     );
     mojang(&pc, "26.4.1", 25);
     let id = "neoforge-26.4.1.8";
-    let version = json!({"id": id, "inheritsFrom": "26.4.1", "libraries": []}).to_string();
+    let version = json!({
+        "id": id,
+        "inheritsFrom": "26.4.1",
+        "mainClass": "a.Main",
+        "libraries": [library("a:lib:1", "a/lib/1/lib-1.jar", "lib")],
+    })
+    .to_string();
     let profile = json!({
         "spec": 1,
         "version": id,
@@ -436,6 +452,7 @@ async fn neoforge_is_told_its_own_option_and_a_finished_one_is_the_newest() {
         &profile,
         &[
             write(patched, "game"),
+            write(LIB, "lib"),
             write(&format!("versions/{id}/{id}.json"), &version),
             "args=mc/libraries/args.txt".to_owned(),
         ],
@@ -590,41 +607,178 @@ async fn stopping_ends_the_installer_and_all_it_started_and_leaves_nothing() {
     assert_eq!(pc.left_in_tmp(), [""; 0]);
 }
 
-#[tokio::test]
-async fn what_is_in_the_folder_is_not_written_over_and_told_if_it_matters() {
-    let mut pc = Pc::with_java();
-    forge(&pc, &profile(), &work());
-    // What the game starts from: told.
-    pc.put(CLIENT, "theirs");
+/// A file of the run that nothing but the note of the app names.
+const SRG: &str = "libraries/a/srg/1/srg-1.jar";
 
-    let failed = pc.ready("26.4.1", LoaderKind::Forge, None).await;
-
-    assert!(
-        matches!(&failed, Err(Error::LoaderDiffers(file)) if file == "forge-26.4.1-68.0.2-client.jar"),
-        "{failed:?}"
-    );
-    assert_eq!(pc.read(CLIENT), "theirs");
-    assert!(!pc.minecraft().join("versions").exists());
-
-    // What only the installer itself used: left as it is, and no harm.
-    std::fs::remove_file(pc.minecraft().join(CLIENT)).unwrap();
-    pc.put("libraries/a/other/1/other-1.jar", "theirs");
+fn with_srg() -> Vec<String> {
     let mut orders = work();
-    orders.push(write("libraries/a/other/1/other-1.jar", "ours"));
-    forge(&pc, &profile(), &orders);
+    orders.push(write(SRG, "mapped"));
+    orders
+}
 
-    pc.ready("26.4.1", LoaderKind::Forge, None).await.unwrap();
+fn version_path() -> String {
+    format!("versions/{ID}/{ID}.json")
+}
 
-    assert_eq!(pc.read("libraries/a/other/1/other-1.jar"), "theirs");
-    assert_eq!(pc.read(CLIENT), "patched");
+/// A link to the folder `target` at `at`.
+fn junction(at: &Path, target: &Path) {
+    // `mklink` takes a `/` for the start of a switch.
+    let at: PathBuf = at.components().collect();
+    let at = at.as_path();
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(at)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
 }
 
 #[tokio::test]
-async fn a_version_file_that_is_there_and_is_not_usable_stays_and_is_told() {
+async fn a_file_that_does_not_fit_is_put_aside_and_the_right_one_laid() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &with_srg());
+    // One the version file names, and one only the installer made.
+    pc.put(CLIENT, "theirs");
+    pc.put(SRG, "theirs");
+    pc.put("libraries/a/own/1/own-1.jar", "mine");
+
+    pc.ready("26.4.1", LoaderKind::Forge, None).await.unwrap();
+
+    for (file, ours) in [(CLIENT, "patched"), (SRG, "mapped")] {
+        assert_eq!(pc.read(file), ours);
+        assert_eq!(pc.read(&format!("{file}.oli-aside")), "theirs");
+    }
+    // What the loader has nothing to do with is nobody's business.
+    assert_eq!(pc.read("libraries/a/own/1/own-1.jar"), "mine");
+}
+
+#[tokio::test]
+async fn what_fits_its_own_version_file_is_not_broken() {
     let mut pc = Pc::with_java();
     forge(&pc, &profile(), &work());
-    let file = format!("versions/{ID}/{ID}.json");
-    pc.put(&file, "theirs");
+    // Another build of the same version, with a library of its own, whose game is
+    // gone.
+    let mut theirs: Value = serde_json::from_str(&version_file()).unwrap();
+    theirs["libraries"][0] = library("a:lib:1", "a/lib/1/lib-1.jar", "their lib");
+    pc.put(&version_path(), &theirs.to_string());
+    pc.put(LIB, "their lib");
+
+    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2"))
+        .await
+        .unwrap();
+
+    assert_eq!(pc.read(LIB), "their lib");
+    assert_eq!(pc.read(CLIENT), "patched");
+    assert_eq!(pc.read(&version_path()), theirs.to_string());
+}
+
+#[tokio::test]
+async fn a_file_of_a_finished_run_that_is_gone_or_changed_makes_the_loader_anew() {
+    let fetched = |pc: &Pc| pc.fake.asked().iter().any(|url| url.ends_with(".jar"));
+    // Named by nobody, by the installer alone, and by the version file.
+    for (file, contents) in [(SRG, "mapped"), (TOOL, "tool"), (CLIENT, "patched")] {
+        let mut pc = Pc::with_java();
+        forge(&pc, &profile(), &with_srg());
+        let forge = LoaderKind::Forge;
+        pc.ready("26.4.1", forge, Some("68.0.2")).await.unwrap();
+        pc.fake.asked();
+
+        std::fs::remove_file(pc.minecraft().join(file)).unwrap();
+        pc.ready("26.4.1", forge, Some("68.0.2")).await.unwrap();
+        assert!(fetched(&pc), "{file}");
+        assert_eq!(pc.read(file), contents);
+
+        // Of the same length.
+        let changed = contents.to_uppercase();
+        pc.put(file, &changed);
+        pc.ready("26.4.1", forge, Some("68.0.2")).await.unwrap();
+        assert!(fetched(&pc), "{file}");
+        assert_eq!(pc.read(file), contents);
+        assert_eq!(pc.read(&format!("{file}.oli-aside")), changed);
+
+        pc.ready("26.4.1", forge, Some("68.0.2")).await.unwrap();
+        assert_eq!(pc.fake.asked(), [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_fits_the_note_is_not_broken_by_another_run() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &with_srg());
+    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2"))
+        .await
+        .unwrap();
+    // Not every step of an installer gives the same bytes twice.
+    let mut orders = work();
+    orders.push(write(SRG, "packed otherwise"));
+    forge(&pc, &profile(), &orders);
+    std::fs::remove_file(pc.minecraft().join(LIB)).unwrap();
+
+    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2"))
+        .await
+        .unwrap();
+
+    assert_eq!(pc.read(SRG), "mapped");
+    assert!(!pc.minecraft().join(format!("{SRG}.oli-aside")).exists());
+    // And the note is of what is there.
+    pc.fake.asked();
+    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2"))
+        .await
+        .unwrap();
+    assert_eq!(pc.fake.asked(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_loader_that_somebody_else_made_is_whole_by_its_version_file() {
+    let mut pc = Pc::new();
+    pc.put(&version_path(), &version_file());
+    pc.put(LIB, "lib");
+    pc.put(CLIENT, "patched");
+
+    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2"))
+        .await
+        .unwrap();
+
+    assert_eq!(pc.fake.asked(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_version_file_of_ours_that_cannot_be_read_is_replaced() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    let fabric_id = "fabric-loader-0.20.1-26.4.1";
+    let fabric = meta_file(fabric_id, "26.4.1", "https://maven.fabricmc.net/");
+    pc.fake.page(
+        format!("{FABRIC}/loader/26.4.1/0.20.1/profile/json"),
+        fabric.clone(),
+    );
+    for (kind, version, path, ours) in [
+        (LoaderKind::Forge, "68.0.2", version_path(), version_file()),
+        (
+            LoaderKind::Fabric,
+            "0.20.1",
+            format!("versions/{fabric_id}/{fabric_id}.json"),
+            fabric,
+        ),
+    ] {
+        pc.ready("26.4.1", kind, Some(version)).await.unwrap();
+        pc.put(&path, "cut of");
+
+        pc.ready("26.4.1", kind, Some(version)).await.unwrap();
+
+        assert_eq!(pc.read(&path), ours);
+        assert_eq!(pc.read(&format!("{path}.oli-aside")), "cut of");
+    }
+}
+
+#[tokio::test]
+async fn a_version_file_of_another_that_cannot_be_read_is_told_and_nothing_is_touched() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    pc.put(&version_path(), "theirs");
+    pc.put(LIB, "their lib");
 
     let failed = pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2")).await;
 
@@ -632,7 +786,173 @@ async fn a_version_file_that_is_there_and_is_not_usable_stays_and_is_told() {
         matches!(&failed, Err(Error::LoaderDiffers(name)) if *name == format!("{ID}.json")),
         "{failed:?}"
     );
-    assert_eq!(pc.read(&file), "theirs");
+    assert_eq!(pc.files(), [LIB.to_owned(), version_path()]);
+    assert_eq!(pc.read(&version_path()), "theirs");
+    assert_eq!(pc.read(LIB), "their lib");
+    // Nothing is even made of it.
+    assert!(pc.fake.majors.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_link_on_the_way_is_refused_before_anything_is_laid() {
+    let version = format!("versions/{ID}");
+    for linked in [
+        "libraries",
+        "libraries/a/lib",
+        "versions",
+        &version,
+        // Where the game is that would be lent.
+        "versions/26.4.1",
+    ] {
+        let mut pc = Pc::with_java();
+        forge(&pc, &profile(), &work());
+        let elsewhere = pc.root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("26.4.1.jar"), "vanilla").unwrap();
+        junction(&pc.minecraft().join(linked), &elsewhere);
+
+        let failed = pc.ready("26.4.1", LoaderKind::Forge, None).await;
+
+        assert!(
+            matches!(failed, Err(Error::Linked(_))),
+            "{linked}: {failed:?}"
+        );
+        assert_eq!(files(&elsewhere), ["26.4.1.jar"], "{linked}");
+        for file in [LIB, TOOL, CLIENT, &version_path()] {
+            assert!(!pc.minecraft().join(file).exists(), "{linked}: {file}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_link_on_the_way_is_refused_in_the_look_whether_a_loader_is_whole() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2"))
+        .await
+        .unwrap();
+    pc.fake.asked();
+    // The same files, by way of a link.
+    let elsewhere = pc.root.path().join("elsewhere");
+    let library = pc.minecraft().join("libraries/a/lib");
+    std::fs::rename(&library, &elsewhere).unwrap();
+    junction(&library, &elsewhere);
+
+    let failed = pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2")).await;
+
+    assert!(matches!(failed, Err(Error::Linked(_))), "{failed:?}");
+    assert_eq!(pc.fake.asked(), [""; 0]);
+}
+
+#[test]
+fn what_is_published_never_takes_the_place_of_what_came_first() {
+    let root = tempfile::tempdir().unwrap();
+    let to = root.path().join("a.json");
+    let theirs = || std::fs::write(&to, "theirs").unwrap();
+
+    let mut first = theirs;
+    let ours = |file: &mut std::fs::File| file.write_all(b"ours");
+    let published = super::lay::publish_new(&to, &ours, &mut first).unwrap();
+
+    assert!(!published);
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "theirs");
+    // Nothing of the try is left.
+    assert_eq!(files(root.path()), ["a.json"]);
+    let other = root.path().join("b.json");
+    assert!(super::lay::publish_new(&other, &ours, &mut || {}).unwrap());
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "ours");
+}
+
+/// What the name of the folder of a run of this process begins with.
+fn owned_by(process: u32) -> String {
+    let started = crate::start::started(process).unwrap();
+    format!("loader-{process:x}-{started:x}-")
+}
+
+#[tokio::test]
+async fn only_the_folders_of_apps_that_are_gone_are_removed() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    let own = std::process::id();
+    let started = crate::start::started(own).unwrap();
+    let mut ended = std::process::Command::new("cmd")
+        .args(["/C", "exit"])
+        .spawn()
+        .unwrap();
+    let of_the_ended = format!("{}c", owned_by(ended.id()));
+    ended.wait().unwrap();
+    drop(ended);
+    let of_the_running = format!("{}a", owned_by(own));
+    // The number is this one's, and the start another's: the number was given again.
+    let of_the_number_before = format!("loader-{own:x}-{:x}-b", started - 1);
+    for name in [
+        of_the_running.as_str(),
+        &of_the_number_before,
+        &of_the_ended,
+        "loader-unowned",
+        "other",
+    ] {
+        let folder = pc.tmp().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("file"), "").unwrap();
+    }
+
+    pc.ready("26.4.1", LoaderKind::Forge, None).await.unwrap();
+
+    let mut left = pc.left_in_tmp();
+    left.sort();
+    assert_eq!(left, [of_the_running.as_str(), "loader-unowned", "other"]);
+}
+
+#[tokio::test]
+async fn a_version_file_that_is_none_of_a_loader_is_refused() {
+    let change = |change: fn(&mut Value)| {
+        let mut file: Value = serde_json::from_str(&version_file()).unwrap();
+        change(&mut file);
+        file
+    };
+    let cases = [
+        change(|file| {
+            file.as_object_mut().unwrap().remove("mainClass");
+        }),
+        change(|file| file["mainClass"] = "".into()),
+        change(|file| file["libraries"] = json!([])),
+        // Also where the launcher takes them only for some systems.
+        change(|file| {
+            file["libraries"].as_array_mut().unwrap().push(json!({
+                "name": "a:only:1",
+                "rules": [],
+                "downloads": {"artifact": {"path": "../only.jar"}},
+            }));
+        }),
+        change(|file| {
+            file["libraries"].as_array_mut().unwrap().push(json!({
+                "name": "..:..:..",
+                "rules": [],
+            }));
+        }),
+        change(|file| {
+            file["libraries"].as_array_mut().unwrap().push(json!({
+                "name": "a:natives:1",
+                "natives": {"windows": "natives-windows"},
+                "downloads": {"classifiers": {"natives-windows": {"path": "a/../../n.jar"}}},
+            }));
+        }),
+    ];
+    let mut pc = Pc::with_java();
+    for file in cases {
+        let mut orders = work();
+        orders.push(write(&version_path(), &file.to_string()));
+        forge(&pc, &profile(), &orders);
+
+        let failed = pc.ready("26.4.1", LoaderKind::Forge, None).await;
+
+        assert!(
+            matches!(failed, Err(Error::BadLoader(_))),
+            "{file}: {failed:?}"
+        );
+        assert_eq!(pc.files(), [""; 0]);
+    }
 }
 
 #[tokio::test]
@@ -823,6 +1143,50 @@ async fn the_next_quilt_whose_file_answers_is_the_newest() {
 }
 
 #[tokio::test]
+async fn the_newest_of_fabric_is_found_in_a_list_in_no_order() {
+    let mut pc = Pc::new();
+    meta_lists(&pc, FABRIC, &["0.19.0", "0.20.1", "0.20.0"]);
+    for version in ["0.19.0", "0.20.1", "0.20.0"] {
+        let id = format!("fabric-loader-{version}-26.4.1");
+        pc.fake.page(
+            format!("{FABRIC}/loader/26.4.1/{version}/profile/json"),
+            meta_file(&id, "26.4.1", "https://maven.fabricmc.net/"),
+        );
+    }
+
+    let made = pc.ready("26.4.1", LoaderKind::Fabric, None).await.unwrap();
+
+    assert_eq!(made.version, "0.20.1");
+}
+
+#[tokio::test]
+async fn the_newest_thirty_of_a_list_are_asked_for_their_file() {
+    // Of 31, in no order: 0.1.31 is the newest, 0.1.2 the thirtieth.
+    let versions: Vec<String> = (0..31).map(|n| format!("0.1.{}", n * 7 % 31 + 1)).collect();
+    let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
+    for (with_a_file, found) in [("0.1.2", true), ("0.1.1", false)] {
+        let mut pc = Pc::new();
+        meta_lists(&pc, QUILT, &versions);
+        let id = format!("quilt-loader-{with_a_file}-26.4.1");
+        pc.fake.page(
+            format!("{QUILT}/loader/26.4.1/{with_a_file}/profile/json"),
+            meta_file(
+                &id,
+                "26.4.1",
+                "https://maven.quiltmc.org/repository/release/",
+            ),
+        );
+
+        let made = pc.ready("26.4.1", LoaderKind::Quilt, None).await;
+
+        assert_eq!(made.is_ok(), found, "{with_a_file}: {made:?}");
+        let asked = pc.fake.asked();
+        let asked = asked.iter().filter(|url| url.ends_with("/json")).count();
+        assert_eq!(asked, 30);
+    }
+}
+
+#[tokio::test]
 async fn a_named_loader_without_a_file_is_an_unknown_one() {
     let mut pc = Pc::new();
 
@@ -855,6 +1219,8 @@ async fn a_file_that_leads_elsewhere_is_not_written() {
         meta_file(id, "26.4.1", "http://maven.fabricmc.net/"),
         meta_file(id, "26.4.1", good).replace("a:loader:1.0+b", "..:..:.."),
         downloads.to_string(),
+        meta_file(id, "26.4.1", good).replace("\"mainClass\": \"a.Main\", ", ""),
+        json!({"id": id, "inheritsFrom": "26.4.1", "mainClass": "a.Main"}).to_string(),
         "not json".to_owned(),
     ] {
         pc.fake.page(
@@ -880,16 +1246,7 @@ fn a_link_in_what_an_installer_leaves_is_refused() {
     std::fs::write(elsewhere.join("theirs.jar"), "theirs").unwrap();
     let left = root.path().join("libraries");
     std::fs::create_dir(&left).unwrap();
-    let junction = |at: &Path| {
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(at)
-            .arg(&elsewhere)
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
-    };
-    junction(&left.join("linked"));
+    junction(&left.join("linked"), &elsewhere);
 
     assert!(matches!(
         super::installer::files_in(&left),
@@ -897,7 +1254,7 @@ fn a_link_in_what_an_installer_leaves_is_refused() {
     ));
     // Also the folder itself.
     let linked = root.path().join("linked");
-    junction(&linked);
+    junction(&linked, &elsewhere);
     assert!(matches!(
         super::installer::files_in(&linked),
         Err(Error::BadLoader(_))
@@ -927,16 +1284,18 @@ async fn the_newest_of_the_four_real_loaders_are_made_ready() {
     std::fs::write(&theirs, "not the game").unwrap();
     let mut seen = BTreeMap::new();
     // The ones with an installer first, where most can go wrong.
-    for kind in [
-        LoaderKind::NeoForge,
-        LoaderKind::Forge,
-        LoaderKind::Fabric,
-        LoaderKind::Quilt,
+    for (game, kind) in [
+        (game, LoaderKind::NeoForge),
+        (game, LoaderKind::Forge),
+        ("1.20.1", LoaderKind::Forge),
+        (game, LoaderKind::Fabric),
+        (game, LoaderKind::Quilt),
     ] {
         let (tx, mut rx) = unbounded_channel();
         let job = Job {
             minecraft: root.path().join(".minecraft"),
             tmp: paths.tmp.clone(),
+            notes: paths.state.join("loaders"),
             outside: outside.clone(),
             tx,
             cancel: CancellationToken::new(),
@@ -975,6 +1334,7 @@ async fn the_newest_of_the_four_real_loaders_are_made_ready() {
         let job = Job {
             minecraft: root.path().join(".minecraft"),
             tmp: paths.tmp.clone(),
+            notes: paths.state.join("loaders"),
             outside: outside.clone(),
             tx,
             cancel: CancellationToken::new(),
