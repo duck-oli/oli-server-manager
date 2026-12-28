@@ -690,6 +690,22 @@ fn the_settings_of_one_open_in_the_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_folder_asked_for_opens_after_the_files_page_was_left(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_content_settings("LuckPerms", "plugins", Some("LuckPerms"));
+    let run = shown(cx, backend);
+    run.click(cx, "파일");
+    run.click(cx, "logs");
+    run.click(cx, "콘텐츠");
+    run.click(cx, "LuckPerms 메뉴");
+    run.click(cx, "설정 파일 열기");
+    assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Files);
+    // What the demo has in `plugins`.
+    assert!(run.has(cx, "EssentialsX.jar"));
+    assert!(!run.has(cx, "latest.log"));
+}
+
+#[gpui_kit::test]
 fn updates_are_looked_for_after_the_start_at_the_tab_and_every_six_hours(cx: &mut TestAppContext) {
     let backend = DemoBackend::content_mockup();
     backend.set_state(
