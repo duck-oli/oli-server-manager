@@ -3,6 +3,7 @@
 pub(crate) mod handle;
 mod public;
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,19 @@ const MAX_REDIRECTS: usize = 10;
 pub(crate) const MAX_ANSWER: u64 = 64 << 20;
 /// The largest file that is downloaded if its publisher does not say its size.
 const MAX_FILE: u64 = 2 << 30;
+
+/// Puts what was written to a file on the disk.
+pub(crate) type Settle = dyn Fn(&File) -> io::Result<()> + Send + Sync;
+
+/// How a downloaded file is put on the disk. Tests replace it.
+#[derive(Clone)]
+pub(crate) struct Settling(pub(crate) Arc<Settle>);
+
+impl fmt::Debug for Settling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Settling")
+    }
+}
 
 /// What the rest of the core needs for small requests, so tests can fake it.
 #[async_trait]
@@ -103,6 +117,7 @@ pub struct Http {
     max_file: u64,
     /// Set when a name was not looked up for where it leads. Only of `for_public`.
     refused: Option<Arc<AtomicBool>>,
+    pub(crate) settle: Settling,
 }
 
 impl Http {
@@ -123,6 +138,7 @@ impl Http {
             max_answer: MAX_ANSWER,
             max_file: MAX_FILE,
             refused: None,
+            settle: Settling(Arc::new(File::sync_all)),
         })
     }
 
@@ -173,6 +189,16 @@ impl Http {
             .run_until_cancelled(attempts)
             .await
             .unwrap_or(Err(Error::Cancelled))?;
+        // The name is in the journal of the file system at once, the bytes may
+        // be only in memory: they go to the disk before it is given. Off the
+        // threads of the network, which go on with other files meanwhile. A
+        // call that is dropped here drops the part there, which removes it.
+        let settle = self.settle.clone();
+        let settling = tokio::task::spawn_blocking(move || ((settle.0)(&part.file), part));
+        let (settled, part) = settling
+            .await
+            .map_err(|error| write_error(dest, a.size, io::Error::other(error)))?;
+        settled.map_err(|source| write_error(dest, a.size, source))?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -443,6 +469,11 @@ impl Drop for Part {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
 
     #[test]
@@ -458,6 +489,48 @@ mod tests {
         let http = Http::new(&paths).unwrap();
         assert_eq!(http.max_answer, 64 * 1024 * 1024);
         assert_eq!(http.max_file, 2 * 1024 * 1024 * 1024);
+    }
+
+    /// The name is in the journal of the file system at once, the bytes may be
+    /// only in memory: a PC that loses its power would be left with a file of
+    /// the right length that holds nothing.
+    #[tokio::test]
+    async fn a_download_is_on_the_disk_before_it_gets_its_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"the jar"))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("a.jar");
+        let artifact = Artifact {
+            url: server.uri(),
+            file_name: "a.jar".to_string(),
+            hash: None,
+            size: None,
+        };
+        let mut http = Http::new(&Paths::with_roots(temp.path(), temp.path())).unwrap();
+        let cancel = CancellationToken::new();
+        // Whether it had its name already, and how much of it there was.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (told, named) = (seen.clone(), dest.clone());
+        http.settle = Settling(Arc::new(move |file: &File| {
+            let length = file.metadata()?.len();
+            told.lock().unwrap().push((named.exists(), length));
+            Ok(())
+        }));
+        let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+        download.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(false, 7)]);
+
+        // What cannot be put there gets no name.
+        std::fs::remove_file(&dest).unwrap();
+        let refused = |_: &File| Err(io::ErrorKind::PermissionDenied.into());
+        http.settle = Settling(Arc::new(refused));
+        let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+        let result = download.await;
+        assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+        assert!(!dest.exists() && !part_name(&dest).exists());
     }
 
     #[test]
