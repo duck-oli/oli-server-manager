@@ -8,6 +8,13 @@ mod jvm;
 mod names;
 mod words;
 
+// The helpers of the tests beside `src` serve those within too.
+#[cfg(test)]
+extern crate self as mcsm_link;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[cfg(feature = "net")]
 mod carry;
 #[cfg(feature = "net")]

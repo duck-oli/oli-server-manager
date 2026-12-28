@@ -105,6 +105,34 @@ fn the_table_of_addresses_has_an_end() {
 }
 
 #[test]
+fn cutting_all_forgets_the_addresses_that_do_not_stay() {
+    let (house, _kept) = house(MAX_KEPT);
+    let one = sit(&house, id(1_000_000), 1).unwrap();
+    let two = sit(&house, id(2_000_000), 2).unwrap();
+    assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT + 2);
+    house.cut_all();
+    assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT);
+    drop((one, two));
+    assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT);
+}
+
+#[test]
+fn a_store_gives_each_address_once_and_not_more_than_are_kept() {
+    let same = Ipv4Addr::new(127, 3, 0, 3);
+    let mut kept = HashMap::from([(id(3), same), (id(4), same)]);
+    let house = House::new(Arc::new(Kept(Mutex::new(kept.clone()))));
+    // Always the same of the two.
+    let rooms = house.rooms.lock().unwrap();
+    assert_eq!(rooms.addresses, HashMap::from([(id(3), same)]));
+    drop(rooms);
+    for number in 10..2 * MAX_KEPT as u32 {
+        kept.insert(id(number), address_of(id(number), &HashMap::new()));
+    }
+    let house = House::new(Arc::new(Kept(Mutex::new(kept))));
+    assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT);
+}
+
+#[test]
 fn an_address_that_no_friend_has_is_not_taken_from_the_store() {
     let kept = HashMap::from([
         (id(1), Ipv4Addr::new(127, 0, 0, 1)),
@@ -120,7 +148,7 @@ fn an_address_that_no_friend_has_is_not_taken_from_the_store() {
 #[test]
 fn what_a_server_listens_on_says_where_friends_come_from() {
     let friend = Ipv4Addr::new(127, 5, 6, 7);
-    let of = |ip: &str| Reachable::new(ip.parse().ok(), vec![]);
+    let of = |ip: &str| Reachable::new(1, ip.parse().ok(), vec![]);
     for (server_ip, at, source, bans) in [
         ("", "127.0.0.1", "127.5.6.7", true),
         ("0.0.0.0", "127.0.0.1", "127.5.6.7", true),
@@ -132,7 +160,7 @@ fn what_a_server_listens_on_says_where_friends_come_from() {
     ] {
         let way = of(server_ip);
         assert_eq!(way.at.to_string(), at);
-        assert_eq!(way.source(friend).to_string(), source);
+        assert_eq!(super::source(way.at, friend).to_string(), source);
         assert_eq!(way.bans_by_address(), bans, "{server_ip}");
     }
 }

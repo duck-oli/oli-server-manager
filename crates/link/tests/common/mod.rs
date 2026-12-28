@@ -7,13 +7,17 @@ use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use mcsm_link::{
     Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Port, Proto, Reachable, Secret,
@@ -69,6 +73,13 @@ pub struct TestDoor {
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
     pub kept: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
+    /// A port is named once, and is gone when it is asked again.
+    pub once: AtomicBool,
+    /// Each look for a file waits for a word from here, if there is one.
+    pub hold: Mutex<Option<Arc<Mutex<mpsc::Receiver<()>>>>>,
+    /// How many look for a file, and how many did at most.
+    pub looking: AtomicUsize,
+    pub most: AtomicUsize,
 }
 
 impl TestDoor {
@@ -80,6 +91,10 @@ impl TestDoor {
             files: Mutex::default(),
             reach: Mutex::default(),
             kept: Mutex::default(),
+            once: AtomicBool::new(false),
+            hold: Mutex::default(),
+            looking: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
         })
     }
 
@@ -88,7 +103,7 @@ impl TestDoor {
         let door = TestDoor::new();
         door.told
             .send_replace(told(vec![card("one", ports.clone())]));
-        let reachable = Reachable::new(None, ports);
+        let reachable = Reachable::new(1, None, ports);
         door.reach.lock().unwrap().insert("one".into(), reachable);
         door
     }
@@ -113,12 +128,24 @@ impl Door for TestDoor {
     }
 
     fn bytes(&self, sha512: [u8; 64]) -> Option<fs::File> {
+        let now = self.looking.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(hold) = hold {
+            hold.lock().unwrap().recv().ok();
+        }
+        self.looking.fetch_sub(1, Ordering::SeqCst);
         let path = self.files.lock().unwrap().get(&sha512).cloned()?;
         fs::File::open(path).ok()
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {
-        self.reach.lock().unwrap().get(id).cloned()
+        let mut reach = self.reach.lock().unwrap();
+        let reachable = reach.get(id).cloned();
+        if self.once.load(Ordering::SeqCst) {
+            reach.remove(id);
+        }
+        reachable
     }
 
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {
@@ -189,13 +216,8 @@ pub struct Stranger {
 
 impl Stranger {
     pub async fn connect(host: &Host) -> Stranger {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .bind()
-            .await
-            .unwrap();
+        let net = Net::Here { host: 0 };
+        let endpoint = net.raw(&Key::generate()).await.unwrap();
         let at = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port()));
         let id = EndpointId::from_bytes(&host_key().id()).unwrap();
         let address = EndpointAddr::new(id).with_ip_addr(at);

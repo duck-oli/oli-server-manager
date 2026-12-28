@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::pending,
     io,
     net::{Ipv4Addr, SocketAddr},
     os::windows::io::AsRawSocket,
@@ -11,6 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use iroh::endpoint::{Connection, RecvStream};
 use socket2::{Domain, SockRef, Socket, Type};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -38,7 +40,8 @@ const MAX_FLOWS: usize = 16;
 /// How many connections there are to one port. Those of a game and what looks at the
 /// server's state are a few.
 const MAX_CONNECTIONS: usize = 32;
-/// After this without a datagram, either way, a flow ends.
+/// After this without a datagram of the program's a flow ends, whatever comes for it:
+/// it may be gone, and its port another program's.
 const QUIET: Duration = Duration::from_secs(60);
 /// How long a flow that was refused is not asked for again.
 const REFUSED: Duration = Duration::from_secs(1);
@@ -49,8 +52,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Taken {
     pub port: Port,
-    /// The file name of the program, if Windows tells it. For the screen, not for
-    /// the log.
+    /// The file name of the program. `None` if Windows does not tell it, or not even
+    /// whether there is one. For the screen, not for the log.
     pub by: Option<String>,
 }
 
@@ -68,12 +71,23 @@ impl Carried {
         servers: watch::Receiver<Option<Told>>,
         line: watch::Receiver<Option<Line>>,
     ) -> NetResult<Carried> {
+        Carried::open_until(id, servers, line, QUIET)
+    }
+
+    /// `quiet` is how long a flow lives without anything from the program.
+    pub(crate) fn open_until(
+        id: &str,
+        servers: watch::Receiver<Option<Told>>,
+        line: watch::Receiver<Option<Line>>,
+        quiet: Duration,
+    ) -> NetResult<Carried> {
         let ports = ports_of(&servers, id).ok_or(NetError::NotThere)?;
         let game = game_of(&ports).ok_or(NetError::NotThere)?;
         let way = Arc::new(Way {
             id: id.to_string(),
             servers,
             line,
+            quiet,
         });
         // Any number does for the game, which is told it.
         let listener = TcpListener::from_std(bind(Type::STREAM, 0)?.into())?;
@@ -86,10 +100,18 @@ impl Carried {
             if port == game {
                 continue;
             }
-            if let Some(owner) = owner::of(port) {
-                let by = owner.program();
-                taken.push(Taken { port, by });
-                continue;
+            match owner::of(port) {
+                Ok(None) => {}
+                Ok(Some(owner)) => {
+                    let by = owner.program();
+                    taken.push(Taken { port, by });
+                    continue;
+                }
+                // It could be taken away from another program.
+                Err(owner::Unknown) => {
+                    taken.push(Taken { port, by: None });
+                    continue;
+                }
             }
             let opened = match port.proto {
                 Proto::Tcp => bind(Type::STREAM, port.number)
@@ -168,6 +190,7 @@ struct Way {
     id: String,
     servers: watch::Receiver<Option<Told>>,
     line: watch::Receiver<Option<Line>>,
+    quiet: Duration,
 }
 
 impl Way {
@@ -175,7 +198,7 @@ impl Way {
         self.line.borrow().clone().ok_or(NetError::Away)
     }
 
-    async fn game(&self, extra: Option<u16>) -> NetResult<Stream> {
+    async fn game(&self, extra: Option<u16>) -> NetResult<(Line, Stream)> {
         // The game's port can have changed since.
         let ports = || ports_of(&self.servers, &self.id);
         let port = extra.or_else(|| Some(game_of(&ports()?)?.number));
@@ -183,7 +206,9 @@ impl Way {
             id: self.id.clone(),
             port: port.ok_or(NetError::NotThere)?,
         };
-        self.line()?.ask(&ask).await
+        let line = self.line()?;
+        let stream = line.ask(&ask).await?;
+        Ok((line, stream))
     }
 }
 
@@ -209,20 +234,23 @@ async fn listen(way: Arc<Way>, listener: TcpListener, extra: Option<u16>) {
         }
         let way = way.clone();
         connections.spawn(async move {
-            if let Ok(stream) = way.game(extra).await {
-                pipe(tcp, stream).await;
+            if let Ok((line, stream)) = way.game(extra).await {
+                pipe(tcp, stream, &line.connection).await;
             }
         });
     }
 }
 
-/// Carries both ways until both have ended, each by itself. When one breaks off, all
-/// of it does: the TCP connection is reset, and so the one at the other end.
-pub(crate) async fn pipe(mut tcp: TcpStream, mut stream: Stream) {
+/// Carries both ways until both have ended, each by itself. When one breaks off, or
+/// the connection or the other end is gone, all of it does: the TCP connection is
+/// reset, and so the one at the other end. Only where its end was sent already Windows
+/// sends no reset; there the next that is written to it brings one.
+pub(crate) async fn pipe(mut tcp: TcpStream, mut stream: Stream, connection: &Connection) {
     // A game sends little at a time and waits for the answer.
     tcp.set_nodelay(true).ok();
     // So that it is reset wherever this stops, also from outside.
     tcp.set_zero_linger().ok();
+    let stopped = stream.send.stopped();
     let (mut from, mut to) = tcp.split();
     let (send, recv) = (&mut stream.send, &mut stream.recv);
     let out = async {
@@ -237,14 +265,37 @@ pub(crate) async fn pipe(mut tcp: TcpStream, mut stream: Stream) {
     };
     let back = async {
         while let Some(chunk) = recv.read_chunk(CHUNK).await.map_err(drop)? {
-            to.write_all(&chunk).await.map_err(drop)?;
+            // Where nobody reads, the write tells nothing of a reset.
+            tokio::select! {
+                wrote = to.write_all(&chunk) => wrote.map_err(drop)?,
+                () = broken(recv) => return Err(()),
+            }
         }
         to.shutdown().await.map_err(drop)
     };
-    if tokio::try_join!(out, back).is_ok() {
+    // Either way can wait for this PC's side alone, so these are looked at besides.
+    let gone = async {
+        // That all was read there is not the end.
+        if matches!(stopped.await, Ok(None)) {
+            pending::<()>().await;
+        }
+    };
+    let whole = tokio::select! {
+        both = async { tokio::try_join!(out, back) } => both.is_ok(),
+        _ = connection.closed() => false,
+        () = gone => false,
+    };
+    if whole {
         // What is still on its way arrives.
         SockRef::from(&tcp).set_linger(None).ok();
         stream.end();
+    }
+}
+
+/// Until the other end breaks the stream off.
+async fn broken(recv: &mut RecvStream) {
+    if matches!(recv.received_reset().await, Ok(None)) {
+        pending::<()>().await;
     }
 }
 
@@ -283,10 +334,10 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
             read = read_datagram_from(&socket) => read,
         };
         if let Some(inlet) = flows.get(&from) {
-            inlet.put(datagram);
+            inlet.put(Instant::now(), datagram);
         } else if flows.len() < MAX_FLOWS {
             let (inlet, outlet) = udp::queue();
-            inlet.put(datagram);
+            inlet.put(Instant::now(), datagram);
             flows.insert(from, inlet);
             tasks.spawn(flow(way.clone(), socket.clone(), from, port, outlet));
         }
@@ -306,7 +357,7 @@ async fn flow(
     }
 }
 
-/// Until it has been quiet, or the other end breaks off.
+/// Until the program has been quiet, or the other end breaks off.
 async fn go(
     way: &Way,
     socket: &UdpSocket,
@@ -332,13 +383,15 @@ async fn go(
     let mut last = Instant::now();
     loop {
         tokio::select! {
-            Some(datagram) = outlet.next() => flow.send(&datagram),
+            Some(datagram) = outlet.next() => {
+                flow.send(&datagram);
+                last = Instant::now();
+            }
             Some(datagram) = flow.next() => {
                 socket.send_to(&datagram, program).await.ok();
             }
-            () = sleep_until(last + QUIET) => return Ok(()),
+            () = sleep_until(last + way.quiet) => return Ok(()),
             _ = stream.recv.read(&mut open) => return Err(NetError::NotThere),
         }
-        last = Instant::now();
     }
 }

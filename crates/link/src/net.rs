@@ -34,8 +34,16 @@ const _: () = assert!(HOST_STREAM_WINDOW * MAX_STREAMS <= WINDOW);
 /// What one is given who has not shown the secret: room for it and one ask.
 const STRANGER_WINDOW: u32 = 4 << 10;
 const STRANGER_STREAMS: u32 = 1;
-/// What waits for a slow line. More would only be older once it is sent.
-const SEND_WINDOW: u64 = 1 << 20;
+/// What a connection has on its way at most, sent or not. Where it is full, nothing
+/// can be written, however urgent.
+const SEND_WINDOW: u64 = 2 << 20;
+/// So one file has only this part of it on its way, and a friend so many files at a
+/// time. The other half is the game's.
+pub(crate) const FILE_ON_WAY: usize = 256 << 10;
+pub(crate) const FILES: usize = 4;
+const _: () = assert!((FILE_ON_WAY * FILES) as u64 * 2 <= SEND_WINDOW);
+/// The friend says with one byte that so much of a file was read.
+pub(crate) const FILE_READ: usize = 32 << 10;
 /// Two of the largest datagrams. When more wait, the oldest are thrown away.
 const DATAGRAM_BUFFER: usize = 128 << 10;
 
@@ -114,7 +122,18 @@ pub(crate) enum Side {
 }
 
 impl Net {
+    /// The friend's end by itself, for a test that speaks as a stranger would.
+    #[doc(hidden)]
+    pub async fn raw(&self, key: &Key) -> NetResult<Endpoint> {
+        self.endpoint(key, Side::Friend).await
+    }
+
     pub(crate) async fn endpoint(&self, key: &Key, side: Side) -> NetResult<Endpoint> {
+        let builder = self.builder(key, side)?;
+        builder.bind().await.map_err(|_| NetError::NoNet)
+    }
+
+    fn builder(&self, key: &Key, side: Side) -> NetResult<Builder> {
         let builder = Endpoint::builder(presets::Minimal)
             .secret_key(key.0.clone())
             .transport_config(transport(side))
@@ -131,7 +150,7 @@ impl Net {
             Side::Host => builder.alpns(vec![ALPN.to_vec()]),
             Side::Friend => builder,
         };
-        let builder = match self {
+        Ok(match self {
             Net::Real { relay } => real(builder, relay.as_ref(), side),
             Net::Here { host } => {
                 let port = if side == Side::Host { *host } else { 0 };
@@ -140,8 +159,7 @@ impl Net {
                     .bind_addr((Ipv4Addr::LOCALHOST, port))
                     .map_err(|_| NetError::NoNet)?
             }
-        };
-        builder.bind().await.map_err(|_| NetError::NoNet)
+        })
     }
 }
 
@@ -256,4 +274,90 @@ const LOUD: [&str; 7] = [
 /// ```
 pub fn may_log(target: &str) -> bool {
     !LOUD.iter().any(|name| target.starts_with(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::LONG;
+    use tokio::time::timeout;
+
+    #[test]
+    fn iroh_is_given_the_limits() {
+        // What is set is only to be seen this way.
+        let host = format!("{:?}", transport(Side::Host));
+        let friend = format!("{:?}", transport(Side::Friend));
+        for (settings, streams, window, each) in [
+            (host, 1, 4 << 10, 128 << 10),
+            (friend, 0, 16 << 20, 1 << 20),
+        ] {
+            for said in [
+                "max_idle_timeout: Some(10000)".to_string(),
+                format!("max_concurrent_bidi_streams: {streams},"),
+                "max_concurrent_uni_streams: 0,".to_string(),
+                format!(" receive_window: {window},"),
+                format!("stream_receive_window: {each},"),
+                format!(" send_window: {},", 2 << 20),
+                format!("datagram_receive_buffer_size: Some({})", 128 << 10),
+                format!("datagram_send_buffer_size: {},", 128 << 10),
+            ] {
+                assert!(settings.contains(&said), "{said}: {settings}");
+            }
+        }
+        // And a friend who is in.
+        assert_eq!((MAX_STREAMS, WINDOW), (100, 16 << 20));
+    }
+
+    #[test]
+    fn the_router_is_asked_for_nothing() {
+        let key = Key::new([1; 32]);
+        for net in [Net::Real { relay: None }, Net::Here { host: 0 }] {
+            for side in [Side::Host, Side::Friend] {
+                let builder = format!("{:?}", net.builder(&key, side).ok().unwrap());
+                assert!(builder.contains("portmapper_config: Disabled"), "{builder}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_friend_does_not_read_ends_at_the_window() {
+        let here = Net::Here { host: 0 };
+        let host = here.endpoint(&Key::new([1; 32]), Side::Host).await.ok();
+        let host = host.unwrap();
+        let friend = here.endpoint(&Key::new([2; 32]), Side::Friend).await.ok();
+        let friend = friend.unwrap();
+        let address = iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (here, there) = tokio::join!(friend.connect(address, ALPN), async {
+            host.accept().await.unwrap().await.unwrap()
+        });
+        let here = here.unwrap();
+        there.set_max_concurrent_bi_streams(MAX_STREAMS.into());
+        there.set_receive_window(WINDOW.into());
+        let mut streams = Vec::new();
+        for _ in 0..20 {
+            let (mut send, recv) = here.open_bi().await.unwrap();
+            send.write_all(b"x").await.unwrap();
+            streams.push((send, recv, there.accept_bi().await.unwrap().0));
+        }
+        // Each of them has room for more than its part of the whole.
+        let piece = vec![0; 64 << 10];
+        let mut sent = 0;
+        let pause = Duration::from_millis(200);
+        for (_, _, send) in &mut streams {
+            while let Ok(wrote) = timeout(pause, send.write(&piece)).await {
+                sent += wrote.unwrap();
+            }
+        }
+        assert_eq!(sent, WINDOW as usize);
+        // What is read makes room again, for a stream that had none. That is said once
+        // it is an eighth of the whole.
+        for (_, recv, _) in &mut streams[..3] {
+            recv.read_exact(&mut vec![0; 1 << 20]).await.unwrap();
+        }
+        let last = &mut streams[19].2;
+        timeout(LONG, last.write_all(&piece))
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

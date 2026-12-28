@@ -7,7 +7,7 @@
 //! of six bytes: the flow, the datagram's number, which part, and of how many.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -25,6 +25,9 @@ const MAX_AGE: Duration = Duration::from_millis(500);
 const QUEUE: usize = 64;
 /// How many of a friend's are held of which parts are missing.
 const MAX_PARTIAL: usize = 16;
+/// For how long the number of a flow that ended is not given to another. What was
+/// sent to the old one has arrived by then, or never does.
+const APART: Duration = Duration::from_secs(5);
 
 /// One that waits, since when.
 type Waiting = (Instant, Bytes);
@@ -39,8 +42,8 @@ pub(crate) fn queue() -> (Inlet, Outlet) {
 pub(crate) struct Inlet(mpsc::Sender<Waiting>);
 
 impl Inlet {
-    pub fn put(&self, datagram: Bytes) {
-        self.0.try_send((Instant::now(), datagram)).ok();
+    pub fn put(&self, since: Instant, datagram: Bytes) {
+        self.0.try_send((since, datagram)).ok();
     }
 
     /// Whether nobody takes from it any more.
@@ -73,6 +76,49 @@ pub(crate) struct Datagrams {
 struct Flows {
     open: HashMap<u16, Inlet>,
     last: u16,
+    partial: Partial,
+    /// The numbers of flows that ended, the oldest first, and the same to look up.
+    ended: VecDeque<(Instant, u16)>,
+    resting: HashSet<u16>,
+}
+
+impl Flows {
+    /// `None` if there is one of this number, or was within `APART`.
+    fn open(&mut self, number: u16, now: Instant) -> Option<Outlet> {
+        while let Some((since, old)) = self.ended.front()
+            && now - *since >= APART
+        {
+            self.resting.remove(old);
+            self.ended.pop_front();
+        }
+        if self.open.contains_key(&number) || self.resting.contains(&number) {
+            return None;
+        }
+        let (inlet, outlet) = queue();
+        self.open.insert(number, inlet);
+        Some(outlet)
+    }
+
+    fn close(&mut self, number: u16, now: Instant) {
+        self.open.remove(&number);
+        self.partial.0.retain(|one| one.flow != number);
+        self.ended.push_back((now, number));
+        self.resting.insert(number);
+    }
+
+    /// Hands on a datagram of which this was the last part.
+    fn take(&mut self, datagram: Bytes, now: Instant) {
+        let Some(part) = Part::read(datagram) else {
+            return;
+        };
+        // Nothing is held for a flow there is not.
+        let Some(inlet) = self.open.get(&part.flow) else {
+            return;
+        };
+        if let Some((since, whole)) = self.partial.add(part, now) {
+            inlet.put(since, whole);
+        }
+    }
 }
 
 impl Datagrams {
@@ -85,29 +131,15 @@ impl Datagrams {
 
     /// Hands on what comes, until the connection ends.
     pub async fn run(&self) {
-        let mut partial = Partial::default();
         while let Ok(datagram) = self.connection.read_datagram().await {
-            let Some(part) = Part::read(datagram) else {
-                continue;
-            };
-            // Nothing is held for a flow there is not.
-            let Some(inlet) = self.flows.lock().unwrap().open.get(&part.flow).cloned() else {
-                continue;
-            };
-            if let Some(whole) = partial.add(part, Instant::now()) {
-                inlet.put(whole);
-            }
+            self.flows.lock().unwrap().take(datagram, Instant::now());
         }
     }
 
-    /// The flow of a number the friend gave. `None` if there is one.
+    /// The flow of a number the friend gave. `None` if that is in use, or was a
+    /// moment ago.
     pub fn open(self: &Arc<Self>, number: u16) -> Option<Flow> {
-        let mut flows = self.flows.lock().unwrap();
-        if flows.open.contains_key(&number) {
-            return None;
-        }
-        let (inlet, outlet) = queue();
-        flows.open.insert(number, inlet);
+        let outlet = self.flows.lock().unwrap().open(number, Instant::now())?;
         Some(Flow {
             all: self.clone(),
             number,
@@ -160,7 +192,8 @@ impl Flow {
 
 impl Drop for Flow {
     fn drop(&mut self) {
-        self.all.flows.lock().unwrap().open.remove(&self.number);
+        let mut flows = self.all.flows.lock().unwrap();
+        flows.close(self.number, Instant::now());
     }
 }
 
@@ -229,10 +262,10 @@ struct Incomplete {
 }
 
 impl Partial {
-    /// The whole datagram, if this was the last part of it.
-    fn add(&mut self, part: Part, now: Instant) -> Option<Bytes> {
+    /// The whole datagram, if this was the last part of it, and since when it waits.
+    fn add(&mut self, part: Part, now: Instant) -> Option<Waiting> {
         if part.count == 1 {
-            return (part.bytes.len() <= MAX_DATAGRAM).then_some(part.bytes);
+            return (part.bytes.len() <= MAX_DATAGRAM).then_some((now, part.bytes));
         }
         self.0.retain(|one| now - one.since <= MAX_AGE);
         let same = |one: &Incomplete| (one.flow, one.number) == (part.flow, part.number);
@@ -273,7 +306,7 @@ impl Partial {
             .iter()
             .flatten()
             .for_each(|part| whole.put_slice(part));
-        Some(whole.freeze())
+        Some((one.since, whole.freeze()))
     }
 }
 
@@ -316,7 +349,7 @@ mod tests {
             assert!(whole.is_none());
             whole = partial.add(part, now);
         }
-        assert!(whole.unwrap() == sent);
+        assert!(whole.unwrap().1 == sent);
         assert!(partial.0.is_empty());
     }
 
@@ -376,21 +409,54 @@ mod tests {
     async fn a_queue_has_an_end_and_what_is_old_is_thrown_away() {
         let (inlet, mut outlet) = queue();
         for at in 0..100 {
-            inlet.put(Bytes::copy_from_slice(&[at]));
+            inlet.put(Instant::now(), Bytes::copy_from_slice(&[at]));
         }
         for at in 0..QUEUE as u8 {
             assert_eq!(outlet.next().await.unwrap()[0], at);
         }
-        inlet.put(Bytes::from_static(b"old"));
+        inlet.put(Instant::now(), Bytes::from_static(b"old"));
         tokio::time::advance(MAX_AGE).await;
-        inlet.put(Bytes::from_static(b"new"));
+        inlet.put(Instant::now(), Bytes::from_static(b"new"));
         assert_eq!(outlet.next().await.unwrap(), "old");
-        inlet.put(Bytes::from_static(b"older"));
+        inlet.put(Instant::now(), Bytes::from_static(b"older"));
         tokio::time::advance(MAX_AGE + Duration::from_millis(1)).await;
-        inlet.put(Bytes::from_static(b"newer"));
+        inlet.put(Instant::now(), Bytes::from_static(b"newer"));
         drop(inlet);
         // "new" and "older" are gone.
         assert_eq!(outlet.next().await.unwrap(), "newer");
         assert!(outlet.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parts_wait_from_the_first_on() {
+        let mut flows = Flows::default();
+        let mut outlet = flows.open(1, Instant::now()).unwrap();
+        for (number, pause, comes) in [(1, 400, false), (2, 100, true)] {
+            let parts = split(1, number, &[number as u8; 20], 16);
+            flows.take(parts[0].clone(), Instant::now());
+            tokio::time::advance(Duration::from_millis(pause)).await;
+            flows.take(parts[1].clone(), Instant::now());
+            tokio::time::advance(Duration::from_millis(200)).await;
+            let next = tokio::time::timeout(Duration::from_millis(1), outlet.next()).await;
+            assert_eq!(next.is_ok(), comes, "{number}");
+        }
+    }
+
+    #[test]
+    fn a_number_and_its_parts_are_of_one_opening() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut flows = Flows::default();
+        let _first = flows.open(1, at(0)).unwrap();
+        flows.take(split(1, 1, &[0; 20], 16).remove(0), at(0));
+        assert_eq!(flows.partial.0.len(), 1);
+        flows.close(1, at(100));
+        assert!(flows.partial.0.is_empty());
+        // What is still on its way would come to the next one.
+        assert!(flows.open(1, at(101)).is_none());
+        assert!(flows.open(1, at(5000)).is_none());
+        assert!(flows.open(2, at(5000)).is_some());
+        assert!(flows.open(1, at(5200)).is_some());
+        assert!(flows.open(1, at(5200)).is_none());
     }
 }

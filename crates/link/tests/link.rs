@@ -37,8 +37,7 @@ async fn echo() -> (u16, mpsc::UnboundedReceiver<IpAddr>) {
 }
 
 async fn echo_udp() -> (u16, mpsc::UnboundedReceiver<IpAddr>) {
-    // As a voice mod does, at every address.
-    let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = socket.local_addr().unwrap().port();
     let (came, comes) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -110,14 +109,18 @@ async fn one_who_says_nothing_is_put_out_after_five_seconds() {
     let door = TestDoor::new();
     let host = open(&door).await;
     let wrong = Stranger::connect(&host).await;
-    let _wrong = wrong.say(&[0; 32]).await;
+    let _wrong = wrong.say(&[0; 60]).await;
     let silent = Stranger::connect(&host).await;
     let began = Instant::now();
     // Not even all of the secret, and no second stream to say more on.
     let _open = silent.say(&first(&door)[..31]).await;
     let second = timeout(Duration::from_secs(1), silent.connection.open_bi());
     assert!(second.await.is_err());
+    // The secret alone is not enough either.
+    let half = Stranger::connect(&host).await;
+    let _half = half.say(&first(&door)[..32]).await;
     let out = silent.thrown_out().await;
+    assert_eq!(out, half.thrown_out().await);
     assert!(began.elapsed() > Duration::from_secs(4), "{began:?}");
     assert!(began.elapsed() < Duration::from_secs(8), "{began:?}");
     assert_eq!(out, wrong.thrown_out().await);
@@ -146,7 +149,7 @@ async fn the_house_holds_sixty_four() {
     let door = TestDoor::new();
     let host = open(&door).await;
     let wrong = Stranger::connect(&host).await;
-    let _wrong = wrong.say(&[0; 32]).await;
+    let _wrong = wrong.say(&[0; 60]).await;
     let wrong = wrong.thrown_out().await;
 
     let mut inside = vec![];
@@ -307,7 +310,11 @@ async fn a_server_at_another_address_is_reached_only_if_it_is_this_pc() {
     let host = open(&door).await;
     let stranger = Stranger::inside(&host, &door).await;
     // Kept for examples, and nobody's.
-    let far = Reachable::new(Some("192.0.2.1".parse().unwrap()), vec![tcp(80), udp(80)]);
+    let far = Reachable::new(
+        1,
+        Some("192.0.2.1".parse().unwrap()),
+        vec![tcp(80), udp(80)],
+    );
     assert!(!far.bans_by_address());
     door.reach.lock().unwrap().insert("one".into(), far);
     let ask = Ask::Game {
@@ -328,7 +335,7 @@ async fn a_server_at_another_address_is_reached_only_if_it_is_this_pc() {
     // The new family has one address here only, for all friends.
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let new = Reachable::new(Some("::1".parse().unwrap()), vec![tcp(port)]);
+    let new = Reachable::new(1, Some("::1".parse().unwrap()), vec![tcp(port)]);
     assert!(!new.bans_by_address());
     door.reach.lock().unwrap().insert("one".into(), new);
     let ask = Ask::Game {
@@ -389,8 +396,8 @@ async fn a_half_close_and_a_reset_arrive_as_such() {
 async fn a_datagram_larger_than_the_path_arrives_whole() {
     let (port, _) = echo().await;
     let (voice, mut comes) = echo_udp().await;
-    // At the friend the same number: here the server has it already, at every
-    // address, as when both are one PC.
+    // At the friend the same number: here the server has it already, as when both are
+    // one PC.
     let door = TestDoor::with(vec![tcp(port), udp(voice)]);
     let host = open(&door).await;
     let friend = join(2, &door, &host).await;
@@ -471,7 +478,7 @@ async fn the_voice_of_two_programs_goes_through_and_comes_back_to_each() {
     let voice = server.local_addr().unwrap().port();
     let ports = vec![tcp(1), udp(voice)];
     let door = TestDoor::with(ports.clone());
-    let at = Reachable::new(Some("127.0.0.2".parse().unwrap()), ports);
+    let at = Reachable::new(1, Some("127.0.0.2".parse().unwrap()), ports);
     assert!(at.bans_by_address());
     door.reach.lock().unwrap().insert("one".into(), at);
     let host = open(&door).await;
@@ -807,11 +814,7 @@ async fn nothing_is_left_of_what_has_ended() {
     friend.close().await;
     let at = host.port();
     host.close().await;
-    // iroh lets go of its socket in a task of its own, right after.
-    wait("the port is still held", || {
-        std::net::UdpSocket::bind(("127.0.0.1", at)).is_ok()
-    })
-    .await;
+    assert!(std::net::UdpSocket::bind(("127.0.0.1", at)).is_ok());
     assert_eq!(Arc::strong_count(&door), 1);
     drop(game);
     wait("a task is still there", || {
@@ -819,6 +822,294 @@ async fn nothing_is_left_of_what_has_ended() {
         now.num_alive_tasks() <= before
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_first_ask_that_is_none_gets_no_seat() {
+    let door = TestDoor::new();
+    let host = open(&door).await;
+    let wrong = Stranger::connect(&host).await;
+    let _wrong = wrong.say(&[0; 60]).await;
+    let wrong = wrong.thrown_out().await;
+    let mut friends = host.friends();
+    friends.mark_unchanged();
+    for ask in [
+        &b"\0\0\0\x02{}"[..],
+        b"\xff\xff\xff\xff",
+        b"\0\0\0\x0f{\"ask\":\"dance\"}",
+    ] {
+        let stranger = Stranger::connect(&host).await;
+        let bytes = [&door.secret().bytes()[..], ask].concat();
+        let (_send, _recv) = stranger.say(&bytes).await;
+        assert_eq!(stranger.thrown_out().await, wrong);
+    }
+    assert!(!friends.has_changed().unwrap());
+}
+
+fn game(port: u16) -> Vec<u8> {
+    let id = "one".into();
+    Ask::Game { id, port }.frame().unwrap()
+}
+
+fn flow(port: u16, number: u16) -> Vec<u8> {
+    let id = "one".into();
+    let mut bytes = Ask::Udp { id, port }.frame().unwrap();
+    bytes.extend(number.to_be_bytes());
+    bytes
+}
+
+#[tokio::test]
+async fn what_is_carried_ends_with_the_run_of_the_server() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (voice, _voices) = echo_udp().await;
+    let ports = vec![tcp(port), udp(voice), tcp(1)];
+    let door = TestDoor::with(ports.clone());
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let reach = |run, ports| {
+        let reachable = Reachable::new(run, None, ports);
+        door.reach.lock().unwrap().insert("one".into(), reachable);
+    };
+    let (mut send, mut recv) = stranger.say(&game(port)).await;
+    let (mut served, _) = server.accept().await.unwrap();
+    let (_flow, mut datagrams) = stranger.say(&flow(voice, 1)).await;
+    datagrams.read_exact(&mut [0; 1]).await.unwrap();
+
+    // That another port is taken away is nothing to these.
+    reach(1, ports[..2].to_vec());
+    sleep(Duration::from_millis(1500)).await;
+    send.write_all(b"x").await.unwrap();
+    served.read_exact(&mut [0; 1]).await.unwrap();
+    served.write_all(b"y").await.unwrap();
+    recv.read_exact(&mut [0; 1]).await.unwrap();
+
+    // The same ports, but the server was started again.
+    reach(2, ports[..2].to_vec());
+    let began = Instant::now();
+    assert_eq!(end_of(&mut served).await, ErrorKind::ConnectionReset);
+    assert!(recv.read(&mut [0; 1]).await.is_err());
+    assert!(datagrams.read(&mut [0; 1]).await.is_err());
+    assert!(began.elapsed() < Duration::from_secs(2));
+
+    // One port is taken away from a server that goes on.
+    let (_send, mut recv) = stranger.say(&game(port)).await;
+    let (mut served, _) = server.accept().await.unwrap();
+    reach(2, vec![udp(voice)]);
+    assert_eq!(end_of(&mut served).await, ErrorKind::ConnectionReset);
+    assert!(recv.read(&mut [0; 1]).await.is_err());
+
+    // It stopped while it was gone to.
+    reach(3, ports);
+    door.once.store(true, std::sync::atomic::Ordering::SeqCst);
+    let began = Instant::now();
+    let (_send, mut recv) = stranger.say(&game(port)).await;
+    assert!(
+        timeout(LONG, recv.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(began.elapsed() < Duration::from_millis(800));
+}
+
+/// Whether the other end was reset by itself, and not only once it was written to.
+async fn is_reset(stream: &mut TcpStream) {
+    sleep(Duration::from_secs(1)).await;
+    let wrote = stream.write_all(b"x").await;
+    assert!(wrote.is_err(), "it is not reset");
+}
+
+#[tokio::test]
+async fn a_lost_line_resets_a_game_whatever_state_it_is_in() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let door = TestDoor::with(vec![tcp(server.local_addr().unwrap().port())]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let carried = friend.carry("one").await.unwrap();
+    let tasks = || {
+        let now = tokio::runtime::Handle::current().metrics();
+        now.num_alive_tasks()
+    };
+    sleep(Duration::from_millis(300)).await;
+    let before = tasks();
+
+    // The server has said all, and the game has not.
+    let mut half = local(carried.port()).await;
+    half.write_all(b"x").await.unwrap();
+    let (mut served_half, _) = server.accept().await.unwrap();
+    served_half.shutdown().await.unwrap();
+    assert_eq!(half.read(&mut [0; 1]).await.unwrap(), 0);
+
+    // The game does not read, and the server sends on.
+    let mut stalled = local(carried.port()).await;
+    stalled.write_all(b"x").await.unwrap();
+    let (mut served, _) = server.accept().await.unwrap();
+    let flood = async { while served.write_all(&[0; 65536]).await.is_ok() {} };
+    assert!(timeout(Duration::from_secs(1), flood).await.is_err());
+
+    let at = host.port();
+    host.close().await;
+    let _host = open_at(&door, at).await;
+    is_reset(&mut stalled).await;
+    // Windows sends no reset where an end was sent before. But nothing holds this one
+    // any more, and what the game writes goes nowhere.
+    until(&friend, Linked::Direct).await;
+    wait("a game is still held", || tasks() <= before).await;
+    half.write_all(b"x").await.ok();
+    is_reset(&mut half).await;
+}
+
+#[tokio::test]
+async fn a_peer_that_goes_resets_a_server_that_does_not_read() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let door = TestDoor::with(vec![tcp(port)]);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let (mut send, mut recv) = stranger.say(&game(port)).await;
+    let (mut served, _) = server.accept().await.unwrap();
+    // It has said all, and does not read.
+    served.shutdown().await.unwrap();
+    assert!(recv.read(&mut [0; 1]).await.unwrap().is_none());
+    let flood = async { while send.write_all(&[0; 65536]).await.is_ok() {} };
+    assert!(timeout(Duration::from_secs(1), flood).await.is_err());
+    send.reset(1u32.into()).unwrap();
+    sleep(Duration::from_millis(500)).await;
+    // Without having read any of it. What was sent before is gone too.
+    let read = timeout(Duration::from_secs(1), served.read(&mut [0; 1])).await;
+    let end = read.expect("it waits on").expect_err("it goes on");
+    assert_eq!(end.kind(), ErrorKind::ConnectionReset);
+}
+
+#[tokio::test]
+async fn files_leave_room_on_the_way() {
+    const FILE: usize = 3 << 20;
+    let door = TestDoor::new();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("mod"), noise(FILE)).unwrap();
+    door.list([5; 64], folder.path().join("mod"));
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let ask = Ask::Bytes {
+        sha512: [5; 64],
+        from: 0,
+    };
+    let ask = ask.frame().unwrap();
+    /// What comes until nothing does for a while.
+    async fn drain(recv: &mut iroh::endpoint::RecvStream) -> usize {
+        let mut read = 0;
+        let pause = Duration::from_millis(500);
+        while let Ok(Ok(Some(chunk))) = timeout(pause, recv.read_chunk(65536)).await {
+            read += chunk.len();
+        }
+        read
+    }
+    // Nobody plays. It is read, but not said to be: so it is still on its way as far
+    // as the manager knows.
+    let mut files = vec![];
+    for _ in 0..4 {
+        files.push(stranger.say(&ask).await);
+    }
+    for (_, recv) in &mut files {
+        assert_eq!(drain(recv).await, 1 + (256 << 10));
+    }
+    // A fifth waits until one of them ends.
+    let (_fifth, mut recv) = stranger.say(&ask).await;
+    assert_eq!(drain(&mut recv).await, 0);
+    // Each byte says that 32 KB were read.
+    files[0].0.write_all(&[1; 3]).await.unwrap();
+    assert_eq!(drain(&mut files[0].1).await, 3 * (32 << 10));
+    files.remove(0);
+    assert_eq!(drain(&mut recv).await, 1 + (256 << 10));
+}
+
+#[tokio::test]
+async fn looking_for_files_is_limited_and_waited_for() {
+    let door = TestDoor::new();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("mod"), b"12345").unwrap();
+    door.list([5; 64], folder.path().join("mod"));
+    let (go, goes) = std::sync::mpsc::channel();
+    *door.hold.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(goes)));
+    let host = open(&door).await;
+    let ask = Ask::Bytes {
+        sha512: [5; 64],
+        from: 0,
+    };
+    let ask = ask.frame().unwrap();
+    let mut strangers = vec![];
+    for _ in 0..3 {
+        let stranger = Stranger::inside(&host, &door).await;
+        let mut files = vec![];
+        for _ in 0..4 {
+            files.push(stranger.say(&ask).await);
+        }
+        strangers.push((stranger, files));
+    }
+    sleep(Duration::from_millis(300)).await;
+    let looking = || door.looking.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(looking(), 4);
+    // Everybody is gone, and those that look are not forgotten.
+    host.cut_all();
+    let mut close = std::pin::pin!(host.close());
+    let early = timeout(Duration::from_millis(500), &mut close).await;
+    assert!(early.is_err(), "{} still look", looking());
+    drop(go);
+    timeout(LONG, close).await.unwrap();
+    assert_eq!(looking(), 0);
+    assert_eq!(door.most.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(Arc::strong_count(&door), 1);
+}
+
+#[tokio::test]
+async fn the_number_of_a_flow_is_not_used_again_at_once() {
+    let (voice, _voices) = echo_udp().await;
+    let door = TestDoor::with(vec![udp(voice)]);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let (mut send, mut recv) = stranger.say(&flow(voice, 7)).await;
+    recv.read_exact(&mut [0; 1]).await.unwrap();
+    send.finish().unwrap();
+    assert!(
+        timeout(LONG, recv.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let began = Instant::now();
+    loop {
+        let (_send, mut recv) = stranger.say(&flow(voice, 7)).await;
+        if timeout(LONG, recv.read_exact(&mut [0; 1]))
+            .await
+            .unwrap()
+            .is_ok()
+        {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let after = began.elapsed();
+    assert!(after > Duration::from_secs(4), "{after:?}");
+    assert!(after < Duration::from_secs(8), "{after:?}");
+}
+
+/// The router is not asked for a port: what could do so is not in the program.
+#[test]
+fn nothing_that_maps_ports_is_compiled_in() {
+    let tree = std::process::Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["tree", "--package", "mcsm-link", "--features", "net"])
+        .args(["--edges", "normal", "--target", "x86_64-pc-windows-msvc"])
+        .args(["--prefix", "none", "--format", "{p}"])
+        .args(["--offline", "--locked"])
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    assert!(tree.contains("iroh v1.7.0"), "{tree}");
+    for name in ["portmapper", "igd"] {
+        assert!(!tree.contains(name), "{name}");
+    }
 }
 
 /// `MCSM_LINK_SERVER=127.0.0.1:25565 cargo test -p mcsm-link --test link -- --ignored`
@@ -830,7 +1121,7 @@ async fn a_real_server_answers_through_the_connection() {
         .parse()
         .unwrap();
     let door = TestDoor::with(vec![tcp(server.port())]);
-    let at = Reachable::new(Some(server.ip()), vec![tcp(server.port())]);
+    let at = Reachable::new(1, Some(server.ip()), vec![tcp(server.port())]);
     door.reach.lock().unwrap().insert("one".into(), at);
     let host = open(&door).await;
     let friend = join(2, &door, &host).await;
