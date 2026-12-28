@@ -44,7 +44,7 @@ const SPARE: u64 = 256 << 20;
 pub(super) const CORE: u64 = 512 << 20;
 const CHUNK: usize = 64 * 1024;
 /// What an error calls the file of a pack that Modrinth has.
-const PACK_NAME: &str = "modpack";
+pub(super) const PACK_NAME: &str = "modpack";
 /// From how many mods on a server begins with more memory, and with how much.
 const MANY_MODS: usize = 100;
 const MEMORY_FOR_MANY: u32 = 6144;
@@ -642,11 +642,7 @@ fn lay_settings(
 
 /// What settings say, key by key.
 pub(super) fn said_in(settings: &Properties) -> BTreeMap<String, String> {
-    let said = settings.keys().map(|key| {
-        let value = settings.get(key).unwrap_or_default();
-        (key.to_string(), value.to_string())
-    });
-    said.collect()
+    settings.said()
 }
 
 /// The places of a server's folder that are the core's, whatever it has there:
@@ -740,7 +736,11 @@ pub(super) fn copy_in(
 
 /// The SHA-512 of all that the open file `source` holds, which is at `path`.
 /// A cancel stops it.
-fn sha512_of(source: &mut File, path: &Path, cancel: &CancellationToken) -> Result<Sha512> {
+pub(super) fn sha512_of(
+    source: &mut File,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Sha512> {
     let unread = |error| file_error(path, error);
     source.rewind().map_err(unread)?;
     let mut digest = sha2::Sha512::new();

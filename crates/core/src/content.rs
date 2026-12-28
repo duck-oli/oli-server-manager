@@ -308,14 +308,17 @@ impl Record {
         record
     }
 
-    /// Notes the mod or plugin whose place is `at` while it is on as the
-    /// file at `file`, which has this hash. Nothing of what is no such jar.
+    /// Notes the mod or plugin that the list names `at`, which is its place
+    /// while it is on or, beside one of that name that is on, its own, as
+    /// the file at `file`, which has this hash. Nothing of what is no such
+    /// jar.
     pub(crate) fn know_jar(&mut self, at: &str, file: &Path, sha512: Sha512) {
         let id = at.split_once('/').and_then(|(folder, name)| {
             let folder = ["mods", "plugins"]
                 .into_iter()
                 .find(|known| folder.eq_ignore_ascii_case(known))?;
-            let is_jar = !name.contains('/') && list::ends_in(name, ".jar");
+            let on = name.strip_suffix(list::OFF).unwrap_or(name);
+            let is_jar = !name.contains('/') && list::ends_in(on, ".jar");
             is_jar.then(|| format!("{folder}/{name}"))
         });
         let meta = std::fs::symlink_metadata(file).ok();

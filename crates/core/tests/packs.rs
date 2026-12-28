@@ -2584,8 +2584,9 @@ mod updating {
     use mcsm_core::http::{Artifact, Http};
     use mcsm_core::java::JavaStore;
     use mcsm_core::jobs::{JobState, Jobs};
+    use mcsm_core::model::ArclightLoader;
     use mcsm_core::model::ServerConfig;
-    use mcsm_core::packs::{PackChanged, Source, forget_kept_settings, kept_settings};
+    use mcsm_core::packs::{PackChanged, PackRequest, Source, forget_kept_settings, kept_settings};
     use mcsm_core::paths::Paths;
     use mcsm_core::plans::PlanStore;
     use mcsm_core::provider::{InstallPlan, Method, Provider};
@@ -2756,7 +2757,11 @@ mod updating {
         }
 
         async fn make_of(&self, source: Source) -> (String, PathBuf) {
-            let job = self.ctx.jobs.start_pack(self.ctx.clone(), request(source));
+            self.make_as(request(source)).await
+        }
+
+        async fn make_as(&self, request: PackRequest) -> (String, PathBuf) {
+            let job = self.ctx.jobs.start_pack(self.ctx.clone(), request);
             let mut watch = self.ctx.jobs.watch();
             let of = |jobs: &[mcsm_core::jobs::JobView]| {
                 jobs.iter().find(|one| one.id == job).cloned().unwrap()
@@ -3479,6 +3484,280 @@ mod updating {
     fn names_beside(dir: &Path) -> Vec<String> {
         let beside = dir.parent().unwrap().join(".installing");
         super::making::names(&beside)
+    }
+
+    /// The version of a pack that Modrinth has, with its file where the test
+    /// serves it.
+    async fn version_of(world: &World, id: &str, pack: &[u8]) -> Source {
+        let response = ResponseTemplate::new(200).set_body_bytes(pack.to_vec());
+        world.serve(&format!("/files/{id}.mrpack"), response).await;
+        let file = VersionFile {
+            name: format!("Cobble {id}.mrpack"),
+            url: format!("{}/files/{id}.mrpack", world.server.uri()),
+            sha512: sha512(pack),
+            size: pack.len() as u64,
+        };
+        let version = Version {
+            id: id.to_string(),
+            project: "PROJECT".to_string(),
+            number: id.to_lowercase(),
+            channel: Channel::Release,
+            published: SystemTime::UNIX_EPOCH,
+            games: Vec::new(),
+            loaders: Vec::new(),
+            environment: None,
+            needs: Vec::new(),
+            files: vec![file],
+        };
+        Source::Modrinth {
+            project: "PROJECT".to_string(),
+            version,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pack_cannot_be_changed_while_it_is_unpacked() {
+        for of_modrinth in [false, true] {
+            let world = World::new().await;
+            let pack = |number: &str, a_mod: Value, config: &'static [u8]| {
+                let inside = [("overrides/config/a.toml", config)];
+                mrpack(&index_of(number, vec![a_mod]), &inside)
+            };
+            let one = pack(
+                "1.0.0",
+                world.hosted("mods/a-1.jar", b"a one").await,
+                b"of one",
+            );
+            // A file of the new pack takes a while: the pack is read by then.
+            let slow = format!("/{}", served_at("mods/a-2.jar", b"a two"));
+            let response = ResponseTemplate::new(200)
+                .set_body_bytes(b"a two".to_vec())
+                .set_delay(Duration::from_millis(1500));
+            world.serve(&slow, response).await;
+            let two = pack("2.0.0", said_of("mods/a-2.jar", b"a two"), b"of two");
+            // Another pack of the same names.
+            let other = pack("2.0.0", said_of("mods/a-2.jar", b"b two"), b"of another");
+            let (id, dir, to, file) = match of_modrinth {
+                false => {
+                    let (id, dir) = world.make(&one).await;
+                    let to = world.file("Cobble 2.mrpack", &two);
+                    (id, dir, to, world.root.join("packs/Cobble 2.mrpack"))
+                }
+                true => {
+                    let (id, dir) = world.make_of(version_of(&world, "ONE", &one).await).await;
+                    let to = version_of(&world, "TWO", &two).await;
+                    let kept = world.paths.cache.join("content");
+                    (id, dir, to, kept.join(sha512(&two).hex()))
+                }
+            };
+
+            let (backups, server) = (world.backups.clone(), id.clone());
+            let updating =
+                tokio::spawn(async move { backups.update_pack(&server, to, true).await });
+            let asked_for_the_mod = async {
+                loop {
+                    let requests = world.server.received_requests().await.unwrap();
+                    if requests.iter().any(|request| request.url.path() == slow) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(PATIENCE, asked_for_the_mod)
+                .await
+                .unwrap();
+            let written = std::fs::write(&file, &other);
+            let moved = std::fs::rename(&file, file.with_extension("away"));
+            let removed = std::fs::remove_file(&file);
+
+            assert!(written.is_err(), "{of_modrinth}: written over");
+            assert!(moved.is_err(), "{of_modrinth}: moved away");
+            assert!(removed.is_err(), "{of_modrinth}: removed");
+            updating.await.unwrap().unwrap();
+            assert_eq!(read(&dir, "mods/a-2.jar"), "a two", "{of_modrinth}");
+            assert_eq!(read(&dir, "config/a.toml"), "of two", "{of_modrinth}");
+            // And it is let go once the pack is there.
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_app_writes_beside_its_files_is_not_taken_at_an_update() {
+        let world = World::new().await;
+        let one = mrpack(
+            &index_of("1.0.0", Vec::new()),
+            &[("overrides/config/a.toml", b"of one")],
+        );
+        let (id, dir) = world.make(&one).await;
+        write(&dir, "config/a.toml.bak", b"my backup");
+        write(&dir, "config/.mcsm-part", b"mine");
+        // As a version of the app from before noted a pack that had such a
+        // file.
+        let file = world.paths.state.join("content").join(format!("{id}.json"));
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        record["pack"]["files"]["config/a.toml.bak"] = json!(sha512(b"my backup").hex());
+        std::fs::write(&file, record.to_string()).unwrap();
+        let world = World::open(&world.root).await;
+
+        let entries: [(&str, &[u8]); 4] = [
+            ("overrides/config/a.toml", b"of two"),
+            ("overrides/config/a.toml.bak", b"a backup"),
+            ("overrides/config/.mcsm-part", b"a part"),
+            ("overrides/server.properties.bak", b"motd=A backup\n"),
+        ];
+        let two = mrpack(&index_of("2.0.0", Vec::new()), &entries);
+        let changed = world.update(&id, &two).await.unwrap();
+
+        assert_eq!(changed, PackChanged::default());
+        assert_eq!(read(&dir, "config/a.toml"), "of two");
+        assert_eq!(read(&dir, "config/a.toml.bak"), "my backup");
+        assert_eq!(read(&dir, "config/.mcsm-part"), "mine");
+        assert!(!dir.join("server.properties.bak").exists());
+        let noted = world.noted(&id)["files"].clone();
+        let places: Vec<&String> = noted.as_object().unwrap().keys().collect();
+        assert_eq!(places, ["config/a.toml"]);
+    }
+
+    #[tokio::test]
+    async fn a_mod_that_the_pack_brings_off_is_the_packs_and_twins_stay_two() {
+        let world = World::new().await;
+        let one = mrpack(
+            &index_of(
+                "1.0.0",
+                vec![
+                    world.hosted("mods/off.jar.disabled", b"off one").await,
+                    world.hosted("mods/twin.jar", b"twin on one").await,
+                    world.hosted("mods/twin.jar.disabled", b"twin off").await,
+                    world
+                        .hosted("mods/turned.jar.disabled", b"turned one")
+                        .await,
+                    world.hosted("mods/wakes.jar.disabled", b"wakes one").await,
+                ],
+            ),
+            &[],
+        );
+        let (id, dir) = world.make(&one).await;
+        // The user turns one of them on.
+        let turned = dir.join("mods/turned.jar.disabled");
+        std::fs::rename(&turned, dir.join("mods/turned.jar")).unwrap();
+        let listed = async || {
+            let items = world.ctx.contents.list(&id, Kind::Mod).await.unwrap();
+            let told = |item: &mcsm_core::content::Item| (item.file.clone(), item.on, item.in_pack);
+            let mut told: Vec<_> = items.iter().map(told).collect();
+            told.sort();
+            told
+        };
+        let is = |file: &str, on: bool| (file.to_string(), on, true);
+
+        // Each in a new version, but the twin that is off; and one is on by
+        // now.
+        let two = mrpack(
+            &index_of(
+                "2.0.0",
+                vec![
+                    world.hosted("mods/off.jar.disabled", b"off two").await,
+                    world.hosted("mods/twin.jar", b"twin on two").await,
+                    world.hosted("mods/twin.jar.disabled", b"twin off").await,
+                    world
+                        .hosted("mods/turned.jar.disabled", b"turned two")
+                        .await,
+                    world.hosted("mods/wakes.jar", b"wakes two").await,
+                ],
+            ),
+            &[],
+        );
+        let changed = world.update(&id, &two).await.unwrap();
+
+        assert_eq!(changed, PackChanged::default());
+        assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
+        let now = files_in(&dir, &["mods"]);
+        let expected = state_of(&[
+            ("mods/off.jar.disabled", "off two"),
+            // What the user turned on stays on.
+            ("mods/turned.jar", "turned two"),
+            ("mods/twin.jar", "twin on two"),
+            ("mods/twin.jar.disabled", "twin off"),
+            ("mods/wakes.jar", "wakes two"),
+        ]);
+        assert_eq!(now, expected);
+        assert_eq!(
+            listed().await,
+            [
+                is("off.jar.disabled", false),
+                is("turned.jar", true),
+                is("twin.jar", true),
+                is("twin.jar.disabled", false),
+                is("wakes.jar", true),
+            ]
+        );
+        assert_eq!(
+            world.noted(&id)["files"]["mods/off.jar.disabled"],
+            sha512(b"off two").hex()
+        );
+
+        // Both twins in a new version: each comes for its own.
+        let three = mrpack(
+            &index_of(
+                "3.0.0",
+                vec![
+                    world.hosted("mods/twin.jar", b"twin on three").await,
+                    world
+                        .hosted("mods/twin.jar.disabled", b"twin off three")
+                        .await,
+                ],
+            ),
+            &[],
+        );
+        let changed = world.update(&id, &three).await.unwrap();
+        assert_eq!(changed, PackChanged::default());
+        let expected = state_of(&[
+            ("mods/twin.jar", "twin on three"),
+            ("mods/twin.jar.disabled", "twin off three"),
+        ]);
+        assert_eq!(files_in(&dir, &["mods"]), expected);
+        assert_eq!(
+            listed().await,
+            [is("twin.jar", true), is("twin.jar.disabled", false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn arclight_is_updated_with_the_mod_loader_it_has_and_not_without_one() {
+        let world = World::new().await;
+        let pack = |a_mod: &str| zip_of(&[("mods/a.jar", a_mod), ("plugins/b.jar", "a plugin")]);
+        let made = PackRequest {
+            kind: Some((ServerKind::Arclight, "1.21.1".to_string())),
+            loader: Some(ArclightLoader::NeoForge),
+            ..request(world.file("Server pack.zip", &pack("a one")))
+        };
+        let (id, dir) = world.make_as(made).await;
+        assert_eq!(world.config(&id).loader, Some(ArclightLoader::NeoForge));
+
+        let to = world.file("Server pack 2.zip", &pack("a two"));
+        world.backups.update_pack(&id, to, true).await.unwrap();
+        assert_eq!(read(&dir, "mods/a.jar"), "a two");
+        let now = world.config(&id);
+        assert_eq!(
+            (now.kind, now.loader),
+            (ServerKind::Arclight, Some(ArclightLoader::NeoForge))
+        );
+
+        // A server whose loader is not known gets no pack: nothing is asked
+        // for, backed up or changed.
+        let file = dir.join("server.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(config.as_object_mut().unwrap().remove("loader").is_some());
+        std::fs::write(&file, config.to_string()).unwrap();
+        let world = World::open(&world.root).await;
+        assert_eq!(world.config(&id).loader, None);
+        let backed_up = before_pack(&world, &id).await;
+
+        let to = world.file("Server pack 3.zip", &pack("a three"));
+        let refused = world.backups.update_pack(&id, to, true).await;
+
+        assert!(matches!(refused, Err(Error::MissingLoader)), "{refused:?}");
+        assert_eq!(read(&dir, "mods/a.jar"), "a two");
+        assert_eq!(before_pack(&world, &id).await, backed_up);
     }
 
     #[tokio::test]

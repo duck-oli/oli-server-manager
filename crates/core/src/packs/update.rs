@@ -25,10 +25,12 @@ use std::time::SystemTime;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use super::archive::check_place;
-use super::make::{AT_ONCE, CORE, check_free, copy_in, drive_of, said_in};
-use super::read::{allowed, is_refused, is_settings, read_as, unpack};
-use super::{Pack, PackFile, PackNote, Read, Source, read};
+use super::archive::{check_place, hold, open_file};
+use super::make::{
+    AT_ONCE, CORE, PACK_NAME, check_free, copy_in, drive_of, said_in, sha512_of as sha512_in,
+};
+use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from};
+use super::{Pack, PackFile, PackNote, Read, Source};
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{
     held_in, mark_of, recover_one, refuse_running, stopped, swap_in, told, unchanged,
@@ -472,7 +474,7 @@ async fn fetch(
     let id = looked.config.id.clone();
 
     // The file of the pack: the user's, or Modrinth's in the cache.
-    let (file, stem) = match &to {
+    let (file, cached) = match &to {
         Source::File(file) => (file.clone(), None),
         Source::Modrinth { version, .. } => {
             let file = version.main_file().ok_or(Error::BadPack)?;
@@ -490,27 +492,50 @@ async fn fetch(
             let kept = contents
                 .cached(
                     &file.url,
-                    "modpack",
+                    PACK_NAME,
                     file.sha512,
                     file.size,
                     &|_, _| {},
                     &cancel,
                 )
                 .await?;
-            let stem = Path::new(&file.name).file_stem().unwrap_or_default();
-            (kept, Some(stem.to_string_lossy().into_owned()))
+            // In the cache it is named by its hash.
+            (kept, Some((file.name.clone(), file.sha512, file.size)))
         }
     };
-    let found = blocking({
-        let file = file.clone();
-        move || match stem {
-            // In the cache it is named by its hash.
-            Some(stem) => read_as(&file, &stem, true),
-            None => read(&file),
+    // From here to the end of the unpacking it is the one open file: nobody
+    // writes to it, puts another in its place or deletes it meanwhile.
+    let read = blocking({
+        let cancel = cancel.clone();
+        move || {
+            let mut held = hold(&file)?;
+            let (name, mrpack) = match cached {
+                None => {
+                    let ending = file.extension();
+                    let mrpack = ending.is_some_and(|ending| ending.eq_ignore_ascii_case("mrpack"));
+                    (file.clone(), mrpack)
+                }
+                Some((name, sha512, size)) => {
+                    // The cache is a folder that others can write to: what
+                    // counts is the hash of the file that is held.
+                    let length = held.metadata().map_err(|error| failed(&file, error))?;
+                    if length.len() != size || sha512_in(&mut held, &file, &cancel)? != sha512 {
+                        return Err(Error::HashMismatch {
+                            file: PACK_NAME.to_string(),
+                        });
+                    }
+                    (PathBuf::from(name), true)
+                }
+            };
+            let mut zip = open_file(held, &file)?;
+            let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+            let found = read_zip(&mut zip, &stem, mrpack)?;
+            Ok((found, zip))
         }
     });
+    let (found, mut zip) = read.await?;
     let config = &looked.config;
-    let pack = match found.await? {
+    let pack = match found {
         Read::Pack(pack) => pack,
         // What it is for was said when the server was made of it.
         Read::AskKind(pack) => Pack {
@@ -526,6 +551,11 @@ async fn fetch(
         loader: config.loader.filter(|_| pack.kind == config.kind),
         game: pack.game.clone(),
     };
+    // Which mods Arclight loads is the user's to say, and was said for the
+    // server: no pack tells it.
+    if wish.kind == ServerKind::Arclight && wish.loader.is_none() {
+        return Err(Error::MissingLoader);
+    }
     let names_other = (wish.kind, &wish.game) != (config.kind, &config.game)
         || pack
             .build
@@ -685,7 +715,9 @@ async fn fetch(
     let unpacked = blocking({
         let (stage, cancel, on) = (stage.clone(), cancel.clone(), count.of_one(u64::MAX));
         move || {
-            unpack(&file, &inside, stage.dir(), Arc::new(on), &cancel)?;
+            unpack_from(&mut zip, &inside, stage.dir(), Arc::new(on), &cancel)?;
+            // All of it is had: the file of the pack is let go.
+            drop(zip);
             let mut hashes = BTreeMap::new();
             let mut said = BTreeMap::new();
             for one in &inside.inside {
@@ -1089,6 +1121,17 @@ fn jar_at(at: &str) -> Option<(&'static str, &str)> {
     is_jar.then_some((folder, name))
 }
 
+/// The folder, the name while it is on and whether it is on, of the jar at
+/// `at`, if a file there is a mod or a plugin.
+fn jar_slot(at: &str) -> Option<(&'static str, &str, bool)> {
+    let from = at.len().checked_sub(OFF.len());
+    let on = from.and_then(|from| at.get(from..).filter(|end| end.eq_ignore_ascii_case(OFF)));
+    match (on, from) {
+        (Some(_), Some(from)) => jar_at(&at[..from]).map(|(folder, name)| (folder, name, false)),
+        _ => jar_at(at).map(|(folder, name)| (folder, name, true)),
+    }
+}
+
 /// What a place of the server folder is exchanged for, by the place in small
 /// letters.
 #[derive(Default)]
@@ -1167,31 +1210,48 @@ impl Laying<'_> {
         // Mods and plugins: those of the pack are exchanged for those of the
         // new one, and what is the user's own stays unless the pack brings it.
         let mut disk = self.jars(&before)?;
-        let noted: HashMap<String, Sha512> = old
+        // By the place while it is on and whether the pack had it on: a pack
+        // can bring a jar off, and one of a name both on and off.
+        let slot = |jar: &Jar, on: bool| (jar.key(), on);
+        let noted: HashMap<(String, bool), Sha512> = old
             .files
             .iter()
-            .filter(|(at, _)| jar_at(at).is_some())
-            .map(|(at, sha512)| (at.to_lowercase(), *sha512))
+            .filter_map(|(at, sha512)| {
+                let (folder, name, on) = jar_slot(at)?;
+                Some(((format!("{folder}/{name}").to_lowercase(), on), *sha512))
+            })
             .collect();
+        // How the old pack had the jar, if it is the pack's: as it is now, or
+        // as it was before the user turned it.
+        let noted_as = |jar: &Jar| {
+            let ways = [jar.on, !jar.on].into_iter();
+            ways.into_iter()
+                .find(|on| noted.get(&slot(jar, *on)) == Some(&jar.sha512))
+        };
         for jar in &mut disk {
             // What the old pack said of its own file.
-            if jar.project.is_none() && noted.get(&jar.key()) == Some(&jar.sha512) {
+            if let Some(on) = noted_as(jar).filter(|_| jar.project.is_none()) {
+                let is_it = |at: &str| {
+                    jar_slot(at).is_some_and(|(folder, name, was_on)| {
+                        was_on == on && format!("{folder}/{name}").to_lowercase() == jar.key()
+                    })
+                };
                 let mut said = old.projects.iter();
-                let said = said.find(|(at, _)| at.to_lowercase() == jar.key());
+                let said = said.find(|(at, _)| is_it(at));
                 jar.project = said.map(|(_, project)| project.clone());
             }
         }
-        let is_packs = |jar: &Jar| noted.get(&jar.key()) == Some(&jar.sha512);
+        let is_packs = |jar: &Jar| noted_as(jar).is_some();
         let mut new_jars: Vec<(String, Jar)> = Vec::new();
         for (at, sha512) in &had.files {
-            let Some((folder, name)) = jar_at(at).filter(|_| !is_left(at)) else {
+            let Some((folder, name, on)) = jar_slot(at).filter(|_| !is_left(at)) else {
                 continue;
             };
             let said = facts_of(&path_of(had.stage.dir(), at)).unwrap_or_default();
             let jar = Jar {
                 folder,
                 name: name.to_string(),
-                on: true,
+                on,
                 sha512: *sha512,
                 id: said.id,
                 loaders: said.loaders,
@@ -1206,28 +1266,42 @@ impl Laying<'_> {
             is_packs(jar) && same.any(|(_, new)| new.sha512 == jar.sha512)
         };
         let mut gone: HashSet<usize> = HashSet::new();
-        let mut were_off: Vec<&Jar> = Vec::new();
+        let mut packs_gone: Vec<usize> = Vec::new();
         for (at, jar) in disk.iter().enumerate() {
             if is_packs(jar) && !stays(jar) {
                 places.goes(&self.spelled(&jar.place(jar.on))?);
                 after.forget_jar(&jar.place(true), &jar.sha512);
                 gone.insert(at);
-                if !jar.on {
-                    were_off.push(jar);
-                }
+                packs_gone.push(at);
             }
         }
+        // Each file that is there is the one of one file of the new pack.
+        let mut taken: HashSet<usize> = HashSet::new();
         for (from, new) in &new_jars {
-            let is_there = |jar: &Jar| jar.key() == new.key() && jar.sha512 == new.sha512;
-            if disk
-                .iter()
-                .any(|jar| is_there(jar) && (stays(jar) || !is_packs(jar)))
-            {
-                // The very file under its name, the pack's or the user's.
+            let there = disk.iter().enumerate().find(|(at, jar)| {
+                let is_it = jar.key() == new.key() && jar.sha512 == new.sha512;
+                is_it && !gone.contains(at) && !taken.contains(at)
+            });
+            if let Some((at, _)) = there {
+                // The very file under its name, the pack's or the user's, on
+                // or off as it is.
+                taken.insert(at);
                 continue;
             }
-            // What was turned off stays off, whichever version of it comes.
-            let mut on = !were_off.iter().any(|jar| jar.is_same(new));
+            // Those of the old pack it comes for. Where the pack had a name
+            // both on and off, the one it had the same way.
+            let of_old = packs_gone.iter().map(|at| &disk[*at]);
+            let before: Vec<&Jar> = of_old.filter(|jar| jar.is_same(new)).collect();
+            let twin = |jar: &&Jar| jar.key() == new.key() && noted_as(jar) == Some(new.on);
+            let twins: Vec<&Jar> = before.iter().copied().filter(twin).collect();
+            let before = if twins.is_empty() { before } else { twins };
+            // What the user turned stays as they have it, whichever version
+            // of it comes. All else is as the new pack has it.
+            let mut turned = before.iter().filter(|jar| noted_as(jar) != Some(jar.on));
+            let mut on = match turned.next() {
+                Some(first) => first.on && turned.all(|jar| jar.on),
+                None => new.on,
+            };
             for (at, jar) in disk.iter().enumerate() {
                 if is_packs(jar) || gone.contains(&at) || !jar.is_same(new) {
                     continue;
@@ -1241,15 +1315,35 @@ impl Laying<'_> {
                 gone.insert(at);
                 on &= jar.on;
             }
+            let comes_to = |places: &Places, to: &str| {
+                let unit = places.units.get(&to.to_lowercase());
+                unit.is_some_and(|(_, _, comes)| comes.is_some())
+            };
+            // Another file of the pack has that place: then it is as the pack
+            // has it.
+            if comes_to(&places, &new.place(on)) {
+                on = new.on;
+            }
             let to = new.place(on);
             let found = spot(root, &to)?;
-            if found.is_there && !places.units.contains_key(&found.at.to_lowercase()) {
+            let is_free = !found.is_there
+                || places
+                    .units
+                    .get(&found.at.to_lowercase())
+                    .is_some_and(|(_, goes, comes)| *goes && comes.is_none());
+            if !is_free {
                 // Something that is no jar of anyone's is in its place.
                 return Err(Error::Exists { name: found.at });
             }
             self.bring(&mut came, from, &to, &new.sha512)?;
             places.comes(&found.at, &to);
-            after.know_jar(&new.place(true), &path_of(self.new, &to), new.sha512);
+            // Noted as the list names it: by its place while it is on, or by
+            // its own where the pack has one of that name on as well.
+            let has_twin = new_jars
+                .iter()
+                .any(|(at, other)| at != from && other.key() == new.key() && other.on != new.on);
+            let id = new.place(on || !has_twin);
+            after.know_jar(&id, &path_of(self.new, &to), new.sha512);
         }
         // Mods of the user's own for another loader than the server has now
         // would keep it from starting.
@@ -1304,7 +1398,7 @@ impl Laying<'_> {
             let (was, new) = (noted.get(key), comes.get(key));
             // As the new pack spells it, else as it was noted.
             let at = new.or(was).map_or(key, |(at, _)| *at);
-            if jar_at(at).is_some() || is_left(at) || check_place(at).is_err() {
+            if jar_slot(at).is_some() || is_left(at) || check_place(at).is_err() {
                 continue;
             }
             self.job.check()?;
@@ -1496,24 +1590,38 @@ impl Laying<'_> {
         };
         let before = read_whole(&self.root.join(PROPERTIES_FILE), MAX_SETTINGS)?;
         let mut settings = Properties::parse(before.as_deref().unwrap_or_default());
-        let mut changes = false;
-        for (key, value) in &self.had.said {
-            let was = was_said.get(key);
-            // The world stays the one it is.
-            if key == LEVEL_NAME || was == Some(value) {
-                continue;
-            }
-            if settings.get(key) == was.map(String::as_str) {
-                settings.set(key, value);
-                changes = true;
-            }
-        }
+        let goes_on = || self.job.check().is_ok();
+        let Some(changes) = lay_changed(&mut settings, was_said, &self.had.said, goes_on) else {
+            self.job.check()?;
+            return Err(Error::Cancelled);
+        };
         Ok(changes.then(|| Rewritten {
             name: PROPERTIES_FILE.to_string(),
             before,
             after: settings.to_bytes(),
         }))
     }
+}
+
+/// Sets in `settings` what the pack `says` now of every key that it changed
+/// since it `was_said` and that the user left as the pack had it. Goes through
+/// each of them once, however many keys they have. Whether any was set, or
+/// `None` once `goes_on` says no.
+fn lay_changed(
+    settings: &mut Properties,
+    was_said: &BTreeMap<String, String>,
+    says: &BTreeMap<String, String>,
+    goes_on: impl Fn() -> bool,
+) -> Option<bool> {
+    let has = settings.said();
+    let mut over = says.clone();
+    over.retain(|key, value| {
+        let was = was_said.get(key);
+        // The world stays the one it is.
+        key != LEVEL_NAME && was != Some(&*value) && has.get(key) == was
+    });
+    let laid = settings.lay_over(&Properties::of(&over), |_, _| true, goes_on);
+    laid.then_some(!over.is_empty())
 }
 
 /// The files of the user's own that are set aside for an update.
@@ -1676,6 +1784,47 @@ mod tests {
         );
         assert_eq!(of("https://github.com/data/a/versions/x/a.jar"), None);
         assert_eq!(of("https://cdn.modrinth.com/data/a/a.jar"), None);
+    }
+
+    #[test]
+    fn a_jar_that_is_off_is_told_with_its_name_while_it_is_on() {
+        assert_eq!(jar_slot("mods/a.jar"), Some(("mods", "a.jar", true)));
+        let off = Some(("mods", "a.jar", false));
+        assert_eq!(jar_slot("Mods/a.jar.DISABLED"), off);
+        assert_eq!(jar_slot("mods/a.toml.disabled"), None);
+        assert_eq!(jar_slot("mods/.disabled"), None);
+        assert_eq!(jar_slot("config/a.jar.disabled"), None);
+    }
+
+    #[test]
+    fn many_settings_are_laid_in_one_go_and_a_cancel_stops_it() {
+        let many = |value: &str| -> BTreeMap<String, String> {
+            let keys = (0..60_000).map(|number| format!("key-{number}"));
+            keys.map(|key| (key, value.to_string())).collect()
+        };
+        let (was, says) = (many("one"), many("two"));
+        let mut text = Vec::new();
+        for (key, value) in &was {
+            text.extend_from_slice(format!("{key}={value}\n").as_bytes());
+        }
+        let mut settings = Properties::parse(&text);
+        let started = std::time::Instant::now();
+
+        assert_eq!(lay_changed(&mut settings, &was, &says, || true), Some(true));
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(settings.said(), says);
+        assert_eq!(lay_changed(&mut settings, &says, &was, || false), None);
+        // Nothing of it changed since, or the user changed it.
+        assert_eq!(
+            lay_changed(&mut settings, &says, &says, || true),
+            Some(false)
+        );
+        assert_eq!(
+            lay_changed(&mut settings, &was, &many("three"), || true),
+            Some(false)
+        );
+        assert_eq!(settings.said(), says);
     }
 
     #[test]
