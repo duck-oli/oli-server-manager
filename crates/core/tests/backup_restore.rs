@@ -1079,6 +1079,170 @@ async fn a_folder_that_cannot_be_opened_keeps_its_record() {
     assert!(!file.exists());
 }
 
+/// The server `a` with files and folders that a whole backup holds, all of them
+/// changed since. Returns its folder, the backup and how the folder is now.
+async fn changed_since_whole(world: &World) -> (PathBuf, BackupInfo, Snapshot) {
+    let dir = world.add("a");
+    write(&dir, "a.yml", b"then");
+    write(&dir, "plugins/a.jar", b"plugin");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "zz.txt", b"then");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    write(&dir, "a.yml", b"now");
+    write(&dir, "plugins/b.jar", b"another");
+    write(&dir, "server.jar", b"another jar");
+    write(&dir, "server.properties", b"motd=now\n");
+    write(&dir, "world/level.dat", b"played on");
+    write(&dir, "zz.txt", b"now");
+    let before = all_in(&dir);
+    (dir, backup, before)
+}
+
+#[tokio::test]
+async fn a_whole_restore_that_is_broken_off_is_taken_back() {
+    // After the first file, in the middle, and after the last file: files that
+    // were there take the place of those that go, under the same name.
+    let mut ends = 0;
+    for nth in 2.. {
+        let world = World::new();
+        let (dir, backup, before) = changed_since_whole(&world).await;
+        let mut exchanged = 0;
+        world.on_step(move |step| {
+            exchanged += usize::from(step == Step::Swapping);
+            assert!(exchanged < nth, "the program ends here");
+        });
+        let backups = world.backups();
+        let ended = backups.restore("a", Tab::Manual, &backup.id, What::Whole, true);
+        if ended.await.is_ok() {
+            break;
+        }
+        world.on_step(|_| {});
+        ends += 1;
+
+        let recovered = backups.recover();
+        assert!(
+            matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+            "{nth}: {recovered:?}"
+        );
+        assert_same(&all_in(&dir), &before);
+        assert!(!world.place.record("a").exists(), "{nth}");
+    }
+    // The two files and the folder before `world`, and the file after it.
+    assert!(ends >= 5, "{ends}");
+}
+
+/// The server `a`, whose world has a link in it and was played on since its
+/// backup. The link stays, so what else is in the world is exchanged name by
+/// name: files among it, each in the place of one that goes. Returns its folder,
+/// the backup and how the folder is now.
+async fn with_a_link_in_the_world(world: &World) -> (PathBuf, BackupInfo, Snapshot) {
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world/region/r.0.0.mca", b"region");
+    write(&dir, "world/uid.dat", b"uid");
+    let elsewhere = world.dir.path().join("elsewhere");
+    write(&elsewhere, "map.png", b"theirs");
+    junction(&dir.join("world/maps"), &elsewhere);
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+    write(&dir, "world/region/r.0.0.mca", b"played on there");
+    write(&dir, "world/uid.dat", b"another");
+    let before = all_in(&dir);
+    (dir, backup, before)
+}
+
+#[tokio::test]
+async fn a_file_written_late_in_a_world_with_a_link_survives() {
+    let world = World::new();
+    let (dir, backup, _) = with_a_link_in_the_world(&world).await;
+    // The last of its files is written when the first is exchanged already.
+    let (late, mut seen) = (dir.join("world/uid.dat"), 0);
+    world.on_step(move |step| {
+        seen += usize::from(step == Step::Swapping);
+        if step == Step::Swapping && seen == 2 {
+            fs::write(&late, b"written late").unwrap();
+        }
+    });
+    let backups = world.backups();
+    let failed = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
+    let failed = failed.await;
+    assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
+    let read = |name: &str| fs::read(dir.join(name)).unwrap();
+    assert_eq!(read("world/uid.dat"), b"written late");
+    assert_eq!(read("world/level.dat"), b"played on");
+    assert!(!world.place.record("a").exists());
+}
+
+#[tokio::test]
+async fn a_world_with_a_link_in_it_is_taken_back_file_by_file() {
+    let mut ends = 0;
+    for nth in 2.. {
+        let world = World::new();
+        let (dir, backup, before) = with_a_link_in_the_world(&world).await;
+
+        let mut exchanged = 0;
+        world.on_step(move |step| {
+            exchanged += usize::from(step == Step::Swapping);
+            assert!(exchanged < nth, "the program ends here");
+        });
+        let backups = world.backups();
+        let ended = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
+        if ended.await.is_ok() {
+            break;
+        }
+        world.on_step(|_| {});
+        ends += 1;
+
+        // A file put by hand where one came is not taken for it.
+        let came = dir.join("world/level.dat");
+        let aside = dir.join("level.dat-aside");
+        fs::rename(&came, &aside).unwrap();
+        fs::write(&came, b"theirs").unwrap();
+        let left = all_in(&dir);
+        assert_unfinished(&backups.recover());
+        assert_same(&all_in(&dir), &left);
+        fs::remove_file(&came).unwrap();
+        fs::rename(&aside, &came).unwrap();
+
+        let recovered = backups.recover();
+        assert!(
+            matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+            "{nth}: {recovered:?}"
+        );
+        assert_same(&all_in(&dir), &before);
+        assert!(!world.place.record("a").exists(), "{nth}");
+    }
+    assert_eq!(ends, 2);
+}
+
+#[tokio::test]
+async fn a_whole_restore_that_fails_late_is_taken_back_at_once() {
+    let world = World::new();
+    let (dir, backup, before) = changed_since_whole(&world).await;
+    // Once all is backed up, a file of the world is taken: the files before it
+    // are exchanged by then.
+    let holding: Arc<Mutex<Vec<File>>> = Arc::default();
+    let (taken, file) = (holding.clone(), dir.join("world/level.dat"));
+    world.on_step(move |step| {
+        let mut taken = taken.lock().unwrap();
+        if step == Step::Swapping && taken.is_empty() {
+            taken.push(held(&file));
+        }
+    });
+    let backups = world.backups();
+    let failed = backups.restore("a", Tab::Manual, &backup.id, What::Whole, true);
+    let failed = failed.await;
+    assert!(
+        matches!(&failed, Err(Error::InUse { name }) if name == "world"),
+        "{failed:?}"
+    );
+    holding.lock().unwrap().clear();
+    world.on_step(|_| {});
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+    assert!(backups.recover().is_empty());
+}
+
 /// Fails unless `recover` tells that the server `a` cannot be made whole.
 #[track_caller]
 fn assert_unfinished(recovered: &[(String, mcsm_core::Result<()>)]) {

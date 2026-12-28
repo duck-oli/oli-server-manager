@@ -34,8 +34,8 @@ use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
 use crate::files::handles::{
-    Identity, erase, failed, hold, identity, is_link, keeps_id_on_rename, locate, long_name,
-    move_new, open_plain, stamp_of,
+    Identity, Stamp, erase, failed, hold, is_link, keeps_id_on_rename, locate, long_name, move_new,
+    open_plain, stamp, stamp_of,
 };
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::http::long_path;
@@ -135,8 +135,8 @@ struct Unit {
     /// Where what takes its place is in `new`, spelled as the backup has it. It
     /// gets the last of these names.
     comes: Option<String>,
-    /// Which file or folder that is, as moving it leaves it: only that very one
-    /// is moved out of the way again.
+    /// Which file or folder that is, by what moving it leaves alone, see
+    /// `thing_at`: only that very one is moved out of the way again.
     #[serde(default)]
     came: Option<Identity>,
 }
@@ -1240,12 +1240,20 @@ fn plan(
     Ok(units)
 }
 
-/// Which file or folder is at `path`, as moving it within its drive leaves it.
+/// Which file or folder is at `path`, by what moving it within its drive leaves
+/// alone. On NTFS that is its number, which is not given again as it was. When it
+/// was made is not: a file that gets a name which another gave up just before
+/// gets the time of that one with it. Elsewhere what is moved gets another
+/// number, so there a file is known by its size and when it was last written,
+/// and a folder by when it was made.
 fn thing_at(path: &Path) -> Result<Identity> {
-    let (volume, number, made) = identity(path)?;
-    // FAT gives what is moved another number.
-    let number = if keeps_id_on_rename(path) { number } else { 0 };
-    Ok((volume, number, made))
+    let Stamp { id, file } = stamp(path)?;
+    let (volume, number, made) = id;
+    Ok(match file {
+        _ if keeps_id_on_rename(path) => (volume, number, 0),
+        Some((size, written)) => (volume, size, written),
+        None => (volume, 0, made),
+    })
 }
 
 /// Whether what is in the place of `unit` is the very thing that came there.

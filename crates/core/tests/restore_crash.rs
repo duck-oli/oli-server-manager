@@ -24,6 +24,8 @@ const WHERE: &str = "MCSM_TEST_CRASH_DIR";
 /// What the child does, at which moment it ends and at which time that comes.
 const WHEN: &str = "MCSM_TEST_CRASH_AT";
 const BACKUP: &str = "MCSM_TEST_CRASH_BACKUP";
+/// Whether the child puts back all of the server.
+const WHOLE: &str = "MCSM_TEST_CRASH_WHOLE";
 /// How the child ends, unlike a test that passes or fails.
 const ENDED: u32 = 77;
 /// What the app makes in the folder of a server while it puts a backup back.
@@ -48,6 +50,9 @@ type End = (Task, Moment, u32);
 /// Three worlds are exchanged or taken away, which is five times that something
 /// is moved.
 const MOVES: u32 = 5;
+/// Of the whole server it is the plugins, two files and two worlds that are
+/// exchanged, and one world that is taken away.
+const WHOLE_MOVES: u32 = 11;
 /// How many things of `.mcsm-restore` go, one after the other, once that is done.
 const CLEARED: u32 = 7;
 
@@ -106,31 +111,55 @@ fn child() {
         place.backups.recover();
     } else {
         let backup = std::env::var(BACKUP).unwrap();
-        let restoring = place
-            .backups
-            .restore("a", Tab::Auto, &backup, What::World, true);
+        let (tab, what) = kind(std::env::var_os(WHOLE).is_some());
+        let restoring = place.backups.restore("a", tab, &backup, what, true);
         Runtime::new().unwrap().block_on(restoring).unwrap();
     }
     panic!("the moment never came");
 }
 
+/// Where a backup of the worlds, or of the whole server, is and what is put back
+/// of it.
+fn kind(whole: bool) -> (Tab, What) {
+    match whole {
+        true => (Tab::Manual, What::Whole),
+        false => (Tab::Auto, What::World),
+    }
+}
+
 /// A server with a backup of two worlds, which then were played on, beside a
-/// third that came later. Returns the backup and how the folder was at it.
-fn played_on(root: &Path) -> (String, Snapshot) {
+/// third that came later. If the backup is of the `whole` server, its files and
+/// plugins were changed since too. Returns the backup and how the folder was at
+/// it.
+fn played_on(root: &Path, whole: bool) -> (String, Snapshot) {
     let place = Place::open(root, |_| {});
     let dir = place.add(&config());
     write(&dir, "server.jar", b"the jar");
+    write(&dir, "server.properties", b"motd=then\n");
     write(&dir, "plugins/a.jar", b"plugin");
     write(&dir, "world/level.dat", &noise(1, 3000));
     write(&dir, "world/region/r.0.0.mca", &noise(2, 600_000));
     write(&dir, "world/playerdata/steve.dat", b"steve");
     write(&dir, "world_nether/level.dat", b"nether");
     write(&dir, "world_nether/DIM-1/region/r.0.0.mca", &noise(3, 9000));
-    let made = place.backups.auto("a", Cause::Manual);
-    let Auto::Made(backup) = Runtime::new().unwrap().block_on(made).unwrap() else {
-        panic!("nobody was there");
+    let runtime = Runtime::new().unwrap();
+    let backup = if whole {
+        let made = runtime.block_on(place.backups.manual("a", ""));
+        made.unwrap().info.id
+    } else {
+        let made = place.backups.auto("a", Cause::Manual);
+        let Auto::Made(backup) = runtime.block_on(made).unwrap() else {
+            panic!("nobody was there");
+        };
+        backup.id
     };
     let then = all_in(&dir);
+    if whole {
+        // Files that were there and come again, each under the name it has.
+        write(&dir, "server.jar", b"another jar");
+        write(&dir, "server.properties", b"motd=now\n");
+        write(&dir, "plugins/b.jar", b"another");
+    }
 
     write(&dir, "world/level.dat", &noise(4, 3000));
     write(&dir, "world/region/r.0.0.mca", &noise(5, 500_000));
@@ -139,18 +168,43 @@ fn played_on(root: &Path) -> (String, Snapshot) {
     write(&dir, "world_nether/level.dat", b"played on");
     write(&dir, "world_the_end/level.dat", b"the end");
     write(&dir, "world_the_end/DIM1/region/r.0.0.mca", &noise(7, 9000));
-    (backup.id, then)
+    (backup, then)
 }
 
+/// Fails unless the folders hold the same. The `server.json` is written anew when
+/// all of a server is put back, and when that is taken back: of it only what it
+/// says is compared.
 #[track_caller]
 fn assert_same(now: &Snapshot, expected: &Snapshot, name: &str) {
-    assert_eq!(differences(now, expected), Vec::<String>::new(), "{name}");
+    let timeless = |all: &Snapshot| {
+        let mut all = all.clone();
+        if let Some(Some((bytes, time))) = all.get_mut("server.json") {
+            let says: std::collections::BTreeMap<String, serde_json::Value> =
+                serde_json::from_slice(bytes).unwrap();
+            *bytes = serde_json::to_vec(&says).unwrap();
+            *time = std::time::UNIX_EPOCH;
+        }
+        all
+    };
+    let differing = differences(&timeless(now), &timeless(expected));
+    assert_eq!(differing, Vec::<String>::new(), "{name}");
 }
 
 #[test]
 fn whenever_it_ends_the_server_is_as_before_or_as_the_backup() {
     use Left::{AsBefore, AsTheBackup};
     use Task::{Recover, Restore};
+    let mut whole: Vec<(Vec<End>, Left)> = vec![
+        (vec![(Restore, Moment::Unmarked, 1)], AsBefore),
+        (vec![(Restore, Moment::Marked, 1)], AsTheBackup),
+    ];
+    // After the first file, in the middle, after the last one, and while each
+    // of them is taken back.
+    for number in 1..=WHOLE_MOVES {
+        whole.push((vec![(Restore, Moment::Moved, number)], AsBefore));
+        let taken_back = (Recover, Moment::MovedBack, number.div_ceil(2));
+        whole.push((vec![(Restore, Moment::Moved, number), taken_back], AsBefore));
+    }
     let mut ends: Vec<(Vec<End>, Left)> = vec![
         (vec![(Restore, Moment::Begun, 1)], AsBefore),
         // Its mark is made and empty, and so is later the file that settles.
@@ -197,25 +251,31 @@ fn whenever_it_ends_the_server_is_as_before_or_as_the_backup() {
             scope.spawn(|| {
                 loop {
                     let at = next.fetch_add(1, Ordering::SeqCst) as usize;
-                    let Some((ends, left)) = ends.get(at) else {
+                    let (of_worlds, of_all) = (ends.get(at), at.checked_sub(ends.len()));
+                    let of_all = of_all.and_then(|at| whole.get(at));
+                    let Some((ends, left)) = of_worlds.or(of_all) else {
                         break;
                     };
-                    ends_at(ends, *left);
+                    ends_at(ends, *left, of_worlds.is_none());
                 }
             });
         }
     });
 }
 
-fn ends_at(ends: &[End], left: Left) {
-    let name = format!("{ends:?}");
+fn ends_at(ends: &[End], left: Left, whole: bool) {
+    let name = format!("{ends:?}, whole: {whole}");
     let root = tempfile::tempdir().unwrap();
-    let (backup, then) = played_on(root.path());
+    let (backup, then) = played_on(root.path(), whole);
     let dir = root.path().join("home/MinecraftServers/a");
     let before = all_in(&dir);
 
     for (task, moment, count) in ends {
-        let ended = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        if whole {
+            child.env(WHOLE, "1");
+        }
+        let ended = child
             .args(["--exact", "child", "--ignored"])
             .env(WHERE, root.path())
             .env(WHEN, format!("{task:?} {moment:?} {count}"))
@@ -262,9 +322,8 @@ fn ends_at(ends: &[End], left: Left) {
     assert!(place.backups.recover().is_empty(), "{name}");
 
     // And from there the backup goes back whole.
-    let restoring = place
-        .backups
-        .restore("a", Tab::Auto, &backup, What::World, true);
+    let (tab, what) = kind(whole);
+    let restoring = place.backups.restore("a", tab, &backup, what, true);
     runtime.block_on(restoring).unwrap();
     assert_same(&all_in(&dir), &then, &name);
 }
