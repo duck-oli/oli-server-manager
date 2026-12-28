@@ -188,7 +188,9 @@ struct Seen {
     sleeps: u64,
     /// The run of the server that a step of ours ended.
     ended: Option<u64>,
-    /// How often the user had told the server to stop when this step began.
+    /// How often the user had told the server to stop when the run began. Once it is
+    /// more, the run neither ends nor starts the server: whatever that is by then is
+    /// the later word of the user.
     stops: u64,
 }
 
@@ -267,7 +269,7 @@ impl Schedules {
         let mut seen = Seen {
             sleeps: run.sleeps,
             ended: None,
-            stops: 0,
+            stops: self.hands.stops(&run.server),
         };
         let mut state = self.hands.state(&run.server);
         let mut result = RunResult::Done;
@@ -276,9 +278,6 @@ impl Schedules {
             let place = first
                 .take()
                 .unwrap_or_else(|| run.lane.place(self.number(), Kind::of(step)));
-            // Whoever stops the server from here on is obeyed, whatever this step still
-            // waits for.
-            seen.stops = self.hands.stops(&run.server);
             let turn = run.unless_stopped(place.turn()).await?;
             // This is so for a moment only, when the app starts.
             run.unless_stopped(until(&mut state, |now| *now != RunState::Unknown))
@@ -287,8 +286,12 @@ impl Schedules {
             match step {
                 Step::Say { text } => self.send(run, index, &now, &format!("say {text}"))?,
                 Step::Command { text } => {
+                    let ends = matches!(text.trim(), "stop" | "/stop");
+                    if ends {
+                        self.is_last_word(run, seen)?;
+                    }
                     self.send(run, index, &now, text)?;
-                    if matches!(text.trim(), "stop" | "/stop") {
+                    if ends {
                         seen.ended = now.run.or(seen.ended);
                     }
                 }
@@ -408,7 +411,12 @@ impl Schedules {
                 Err(ended_by(index, &Error::RunsElsewhere(id.clone())))
             }
             Power::Stop if now.is_off() => Ok(()),
-            Power::Stop => self.turn_off(run, index, false).await,
+            Power::Stop => {
+                if is_on(&now) {
+                    self.is_last_word(run, seen)?;
+                }
+                self.turn_off(run, index, false).await
+            }
             Power::Restart | Power::Start => {
                 if action == Power::Start {
                     self.settle(run, state).await?;
@@ -443,6 +451,7 @@ impl Schedules {
                         return Err(ended_by(index, &Error::RunsElsewhere(id.clone())));
                     }
                     Power::Restart if !now.state.is_off() => {
+                        self.is_last_word(run, seen)?;
                         _restarting = Some(Restarting(&*self.hands, id));
                         self.turn_off(run, index, true).await?;
                         if !lease.is_over() {
@@ -477,6 +486,15 @@ impl Schedules {
                 };
                 self.turn_on(run, index, state, seen.stops).await
             }
+        }
+    }
+
+    /// `Err` if the user has told the server to stop since the run began. One that is on
+    /// all the same was started after that, or is about to be stopped.
+    fn is_last_word(&self, run: &Run, seen: Seen) -> Going {
+        match self.hands.stops(&run.server) == seen.stops {
+            true => Ok(()),
+            false => Err(RunResult::Stopped),
         }
     }
 

@@ -99,6 +99,8 @@ impl Schedules {
         }
         let _lease = self.lease(starts, id);
         match self.hands.start_after_crash(id, crashed, stops).await {
+            // The run of now may be one the user has started since: it is looked at anew.
+            Ok(()) if self.hands.stops(id) != stops => None,
             // It can crash again before anyone looks.
             Ok(()) => state.borrow().last_run.map(|run| (run, stops)),
             // By the user, somewhere else in the app.
