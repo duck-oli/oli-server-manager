@@ -37,6 +37,7 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
+    content::{Contents, modrinth::Modrinth},
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
@@ -323,6 +324,11 @@ pub trait Backend: 'static {
     /// Whether any start is let in from now on, whoever asks for it. If not, those
     /// under way are given up. For the end of the app, from when it is decided.
     fn take_starts(&self, takes: bool);
+    /// `take_starts(false)` for an end of the app that is not decided yet: only
+    /// if nothing is `in_the_way`, which is asked while no start gets past.
+    /// Gives whether starts are taken no more. If they still are, none was
+    /// given up for the asking.
+    fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     /// This is for when Windows ends: none is backed up as it stops, which is
     /// made up for at the next start of the app.
@@ -671,8 +677,15 @@ fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
 
 fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
     let http = Arc::new(Http::new(paths)?);
+    let store = Arc::new(Store::open(paths)?);
     Ok(CoreCtx {
-        store: Arc::new(Store::open(paths)?),
+        contents: Contents::new(
+            paths,
+            store.clone(),
+            http.clone(),
+            Modrinth::new(http.clone()),
+        ),
+        store,
         java: Arc::new(JavaStore::new(paths)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),
@@ -1101,6 +1114,20 @@ impl Backend for CoreBackend {
         }
     }
 
+    fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool {
+        {
+            // Held while it is looked: a start that comes meanwhile waits for
+            // the answer, and one that waits for its turn hears of nothing.
+            let mut closing = locked(&self.joined.closing);
+            if in_the_way() {
+                return false;
+            }
+            *closing = true;
+        }
+        self.take_starts(false);
+        true
+    }
+
     fn stop_all(&self, limit: Duration) -> Fut<()> {
         // First of all no start is taken any more, whoever asks for it: one
         // that is asked for from now on sees this, and one that is under way
@@ -1359,10 +1386,12 @@ impl Backend for CoreBackend {
     fn forget(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
+        let contents = self.ctx.contents.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
             open_anew(&files, &id);
+            contents.forget(&id);
             Ok(())
         })
     }
@@ -1370,10 +1399,12 @@ impl Backend for CoreBackend {
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
+        let contents = self.ctx.contents.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.trash(&id)?;
             open_anew(&files, &id);
+            contents.forget(&id);
             Ok(())
         })
     }
@@ -4098,6 +4129,43 @@ mod tests {
         let started = gpui_kit::block_on(backend.start("a", false));
         assert!(
             matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+    }
+
+    /// As when a new version of the app is about to take its place, and then
+    /// something is in the way after all.
+    #[test]
+    fn an_end_of_the_app_that_is_not_taken_gives_up_no_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        // One that waits for a backup.
+        let backing_up = backend.back_up("a", String::new());
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let joined = backend.joined.clone();
+        let waiting = runtime.spawn(async move { Hands::start(&*joined, "a", 0).await });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+
+        assert!(!backend.end_starts_unless(&mut || true));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it still waits for the backup");
+        go_on.send(()).unwrap();
+        gpui_kit::block_on(backing_up).unwrap();
+        // It gets as far as any start of this server: it is not given up.
+        let started = runtime.block_on(waiting).unwrap();
+        assert!(
+            matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+
+        // With nothing in the way it is as when the app ends.
+        assert!(backend.end_starts_unless(&mut || false));
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(
+            matches!(started, Err(StartError::Other(Error::Cancelled))),
             "{started:?}"
         );
     }

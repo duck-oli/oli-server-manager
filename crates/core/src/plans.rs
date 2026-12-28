@@ -339,6 +339,19 @@ impl PlanStore {
         Ok(plans)
     }
 
+    /// Removes what is written down under `id`, if anything: of a server that
+    /// was never listed.
+    pub(crate) fn forget(&self, id: &str) -> Result<()> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = self.file(id)?;
+        match std::fs::remove_file(&file) {
+            Err(source) if source.kind() != ErrorKind::NotFound => {
+                Err(Error::Io { path: file, source })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Changes the record of the server and gives what it is then. Nothing is
     /// written if `change` fails or leaves what cannot pass the check. `change`
     /// must not change a record itself: it would wait for itself.

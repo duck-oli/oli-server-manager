@@ -1573,3 +1573,33 @@ fn the_records_stay_while_a_restore_is_unfinished() {
     assert!(remove(&home.base, records(true)).unwrap());
     assert!(!home.base.state.exists());
 }
+
+/// Whether a restore is unfinished is not known while its records cannot be
+/// listed: then they stay, as they do for one that is.
+#[test]
+fn the_records_stay_while_they_cannot_be_listed() {
+    let home = Home::new();
+    // Something else of that name: what is in it cannot be asked.
+    let folder = home.base.state.join("restoring");
+    std::fs::create_dir_all(&home.base.state).unwrap();
+    std::fs::write(&folder, "").unwrap();
+    std::fs::write(home.base.state.join("servers.json"), "[]").unwrap();
+    let records = Removal {
+        downloads: false,
+        records: true,
+    };
+    let unfinished = |result: Result<()>| {
+        assert!(
+            matches!(&result, Err(Error::RestoreUnfinished(_))),
+            "{result:?}"
+        );
+    };
+    unfinished(check_removal(&home.base, records));
+    unfinished(remove(&home.base, records).map(drop));
+    assert!(home.base.state.join("servers.json").is_file());
+
+    // Without the folder there is none.
+    std::fs::remove_file(&folder).unwrap();
+    assert!(remove(&home.base, records).unwrap());
+    assert!(!home.base.state.exists());
+}

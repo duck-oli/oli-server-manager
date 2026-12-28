@@ -123,9 +123,16 @@ fn core(paths: &Paths) -> CoreCtx {
     let http = Arc::new(Http::new(paths).unwrap());
     // The Java is there, so nobody is asked for one.
     let nowhere = "http://127.0.0.1:1";
+    let store = Arc::new(Store::open(paths).unwrap());
     CoreCtx {
         paths: paths.clone(),
-        store: Arc::new(Store::open(paths).unwrap()),
+        contents: mcsm_core::content::Contents::new(
+            paths,
+            store.clone(),
+            http.clone(),
+            mcsm_core::content::modrinth::Modrinth::at(http.clone(), "http://127.0.0.1:1".into()),
+        ),
+        store,
         java: Arc::new(JavaStore::new(paths).with_sources(nowhere, nowhere)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),
@@ -392,6 +399,19 @@ fn set(lists: &[&[&str]]) -> BTreeSet<String> {
 fn saves(dir: &Path) -> Vec<String> {
     let text = fs::read_to_string(dir.join("saves.txt")).unwrap_or_default();
     text.lines().map(String::from).collect()
+}
+
+/// The same once it holds `lines` lines: a fake server writes down what it
+/// was told a moment after the copy that told it has ended.
+async fn saves_of(dir: &Path, lines: usize) -> Vec<String> {
+    let start = Instant::now();
+    loop {
+        let told = saves(dir);
+        if told.len() >= lines || start.elapsed() > PATIENCE {
+            return told;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A file that no other program can open until this is dropped.
@@ -822,7 +842,8 @@ async fn a_running_server_pauses_and_saves_again_however_it_ends() {
 
     // To its end.
     let (made, job) = world.copy("a", ALL).await;
-    assert_eq!(saves(&dir), ["save-off", "save-all flush", "save-on"]);
+    let told = saves_of(&dir, 3).await;
+    assert_eq!(told, ["save-off", "save-all flush", "save-on"]);
     let half = |name: &str| fs::read_to_string(made.dir.join("world").join(name)).unwrap();
     assert_eq!(half("level.dat"), half("region.mca"), "it saved meanwhile");
     assert_eq!(warnings(&job), []);
@@ -834,8 +855,9 @@ async fn a_running_server_pauses_and_saves_again_however_it_ends() {
     let error = world.fail(world.request("a", ALL)).await;
     assert!(matches!(*error, Error::InUse { .. }), "{error:?}");
     drop(held);
-    assert_eq!(saves(&dir).len(), 6);
-    assert_eq!(saves(&dir)[3..], ["save-off", "save-all flush", "save-on"]);
+    let told = saves_of(&dir, 6).await;
+    assert_eq!(told.len(), 6, "{told:?}");
+    assert_eq!(told[3..], ["save-off", "save-all flush", "save-on"]);
     world.assert_no_mark();
 
     // Cancelled.
@@ -847,7 +869,8 @@ async fn a_running_server_pauses_and_saves_again_however_it_ends() {
     gate.open();
     let job = world.ended(job).await;
     assert!(matches!(job.state, JobState::Cancelled), "{:?}", job.state);
-    assert_eq!(saves(&dir)[6..], ["save-off", "save-all flush", "save-on"]);
+    let told = saves_of(&dir, 9).await;
+    assert_eq!(told[6..], ["save-off", "save-all flush", "save-on"]);
     world.assert_no_mark();
 
     world.assert_nothing_left(&["a", &made.config.id]);
@@ -873,7 +896,8 @@ async fn a_locked_plugin_file_is_counted_and_a_locked_region_fails() {
     let error = world.fail(world.request("a", ALL)).await;
     drop(held);
     assert!(matches!(*error, Error::InUse { .. }), "{error:?}");
-    assert_eq!(saves(&dir).last().map(String::as_str), Some("save-on"));
+    let told = saves_of(&dir, 6).await;
+    assert_eq!(told.last().map(String::as_str), Some("save-on"));
     world.assert_nothing_left(&["a", &made.config.id]);
 
     // What is not asked for is not in the way.
@@ -1176,22 +1200,17 @@ async fn a_copy_without_its_whole_core_fails() {
         matches!(&*error, Error::InUse { name } if name == "a.jar"),
         "{error:?}"
     );
-    assert_eq!(saves(&dir).last().map(String::as_str), Some("save-on"));
+    let told = saves_of(&dir, 3).await;
+    assert_eq!(told.last().map(String::as_str), Some("save-on"));
     world.assert_nothing_left(&["a", "b", "c"]);
 }
 
 #[tokio::test]
-async fn what_the_jvm_options_name_goes_along_and_what_is_not_there_is_not_missed() {
+async fn what_the_jvm_options_name_goes_along() {
     let world = World::new();
-    let dir = world.add_with(
-        "a",
-        "-Xss1m @flags/mine.txt @\"more flags.txt\" @gone.txt",
-        "",
-    );
+    let dir = world.add_with("a", "-Xss1m @flags/mine.txt @\"more flags.txt\"", "");
     write(&dir, "flags/mine.txt", "-Dmine=1");
     write(&dir, "more flags.txt", "-Dmore=1");
-    // What the server itself lacks is no reason to fail.
-    fs::remove_file(dir.join("server.jar")).unwrap();
     // A link to what never goes along is not told of.
     let elsewhere = world.paths.servers.parent().unwrap().join("elsewhere");
     fs::remove_dir_all(dir.join("logs")).unwrap();
@@ -1200,8 +1219,120 @@ async fn what_the_jvm_options_name_goes_along_and_what_is_not_there_is_not_misse
 
     let (made, job) = world.copy("a", NONE).await;
 
-    let mut expected = set(&[&ALWAYS, &["flags/mine.txt", "more flags.txt"]]);
-    expected.remove("server.jar");
+    let expected = set(&[&ALWAYS, &["flags/mine.txt", "more flags.txt"]]);
     assert_eq!(names(&made.dir), expected);
     assert_eq!(warnings(&job), []);
+}
+
+#[tokio::test]
+async fn a_server_that_lacks_what_it_is_started_from_is_not_copied() {
+    let world = World::new();
+    // The jar is gone, or a file of arguments that Java is told to read: the
+    // copy would be listed and would not start.
+    let gone = world.add("jar");
+    fs::remove_file(gone.join("server.jar")).unwrap();
+    world.add_with("arguments", "@gone.txt", "");
+    for id in ["jar", "arguments"] {
+        let error = world.fail(world.request(id, ALL)).await;
+        let is_missing = matches!(&*error, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+        assert!(is_missing, "{id}: {error:?}");
+    }
+    world.assert_nothing_left(&["jar", "arguments"]);
+}
+
+#[tokio::test]
+async fn a_link_that_holds_settings_is_counted_for_a_copy_of_the_settings() {
+    let world = World::new();
+    let dir = world.add("a");
+    let elsewhere = world.paths.servers.parent().unwrap().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::rename(dir.join("config"), elsewhere.join("config of a")).unwrap();
+    junction(&dir.join("config"), &elsewhere.join("config of a"));
+    let pick = CopyPick {
+        settings: true,
+        ..NONE
+    };
+    let (made, job) = world.copy("a", pick).await;
+    // The settings of Paper behind it did not come along, and that is told.
+    assert!(!made.dir.join("config").exists());
+    assert_eq!(warnings(&job), [InstallWarning::LinksLeftOut(1)]);
+    // Nothing of what was asked for is behind it.
+    let (_, job) = world.copy("a", NONE).await;
+    assert_eq!(warnings(&job), []);
+}
+
+#[tokio::test]
+async fn a_copy_opens_the_world_it_holds() {
+    let world = World::new();
+    let dir = world.add("a");
+    world.run("a").await;
+    // Set for the next start, while it runs with the world it was started with.
+    let port = settings(&dir).get("server-port").unwrap().to_string();
+    let next = format!("server-ip=127.0.0.1\nserver-port={port}\nlevel-name=next\n");
+    write(&dir, "server.properties", &next);
+
+    let (made, _) = world.copy("a", ALL).await;
+    assert!(made.dir.join("world/level.dat").is_file());
+    assert_eq!(settings(&made.dir).get("level-name"), Some("world"));
+
+    // Its data packs wait where the copy makes its world.
+    let pick = CopyPick {
+        world: false,
+        ..ALL
+    };
+    let (made, _) = world.copy("a", pick).await;
+    assert!(made.dir.join("world/datapacks/pack.zip").is_file());
+    assert_eq!(settings(&made.dir).get("level-name"), Some("world"));
+
+    // With neither, nothing of the copy is of that world: the name that is
+    // set stays as it is in the settings.
+    let pick = CopyPick {
+        settings: true,
+        ..NONE
+    };
+    let (made, _) = world.copy("a", pick).await;
+    assert_eq!(settings(&made.dir).get("level-name"), Some("next"));
+    world.supervisor.stop("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn the_plans_of_a_copy_are_written_down_before_it_is_listed() {
+    let world = World::new();
+    world.add("a");
+    let record = world.paths.state.join("plans");
+    let written = || match fs::read_dir(&record) {
+        Ok(found) => found.count(),
+        Err(_) => 0,
+    };
+    assert_eq!(written(), 0);
+
+    // They cannot be written down: there is no copy without its plans.
+    fs::write(&record, "").unwrap();
+    let error = world.fail(world.request("a", NONE)).await;
+    assert!(
+        matches!(&*error, Error::Io { .. } | Error::DiskFull { .. }),
+        "{error:?}"
+    );
+    world.assert_nothing_left(&["a"]);
+    fs::remove_file(&record).unwrap();
+
+    // The copy cannot be listed, as the list cannot be written: its plans,
+    // which were written down by then, go again.
+    let list = lock(&world.paths.state.join("servers.json"));
+    let error = world.fail(world.request("a", NONE)).await;
+    drop(list);
+    assert!(!matches!(&*error, Error::Cancelled), "{error:?}");
+    // What the locked list keeps from being tidied goes at the next start.
+    assert_eq!(world.ctx.store.ids(), ["a"]);
+    assert_eq!(written(), 0, "no plans of a server that is not there");
+
+    // Listed, it has them: an end of the app right after the listing, or
+    // right before it, leaves a copy with its plans or no copy.
+    let (made, job) = world.copy("a", NONE).await;
+    assert_eq!(warnings(&job), []);
+    assert!(record.join(format!("{}.json", made.config.id)).is_file());
+    let plans = world.ctx.plans.get(&made.config.id).unwrap();
+    assert_eq!(plans, Plans::for_new_server());
+    // Nothing of them is in its folder.
+    assert!(!names(&made.dir).iter().any(|name| name.contains("plans")));
 }

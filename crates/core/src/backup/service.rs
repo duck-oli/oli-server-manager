@@ -2231,7 +2231,7 @@ fn again(error: &Error) -> Error {
             reason,
         },
         Error::NoWorldInBackup => Error::NoWorldInBackup,
-        Error::WorldOfOtherKind => Error::WorldOfOtherKind,
+        Error::WorldOfOtherKind(instead) => Error::WorldOfOtherKind(*instead),
         Error::RestoreUnfinished(id) => Error::RestoreUnfinished(id.clone()),
         Error::CommandsWaiting(id) => Error::CommandsWaiting(id.clone()),
         Error::ConsoleClosed(id) => Error::ConsoleClosed(id.clone()),
@@ -2282,9 +2282,16 @@ mod tests {
     fn one_server(root: &Path) -> Arc<Backups> {
         let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
         let http = Arc::new(Http::new(&paths).unwrap());
+        let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
             paths: paths.clone(),
-            store: Arc::new(Store::open(&paths).unwrap()),
+            contents: crate::content::Contents::new(
+                &paths,
+                store.clone(),
+                http.clone(),
+                crate::content::modrinth::Modrinth::at(http.clone(), "http://127.0.0.1:1".into()),
+            ),
+            store,
             java: Arc::new(JavaStore::new(&paths)),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),

@@ -147,9 +147,19 @@ impl World {
             &format!("{}/all.json", server.uri()),
             &format!("{}/adoptium", server.uri()),
         );
+        let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
             paths: paths.clone(),
-            store: Arc::new(Store::open(&paths).unwrap()),
+            contents: mcsm_core::content::Contents::new(
+                &paths,
+                store.clone(),
+                http.clone(),
+                mcsm_core::content::modrinth::Modrinth::at(
+                    http.clone(),
+                    "http://127.0.0.1:1".into(),
+                ),
+            ),
+            store,
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new().with_providers(|_, _| Box::new(Unreachable))),
@@ -2434,10 +2444,26 @@ async fn of_a_first_run_that_broke_off_only_what_was_there_before_it_is_kept() {
         let (result, _) = world.install(&fake, req.clone()).await;
 
         let server = result.unwrap();
-        // What is in this server's folder is all noted as its core.
+        // What a run that did not end with 0 unpacked may be half there: it
+        // goes neither into the store nor into the server, which unpacks it
+        // anew at its first start. What is in the folder is noted as its core.
+        let whole = orders == unpack;
+        let noted: &[&str] = match whole {
+            true => &["libraries/a.jar", "server.jar"],
+            false => &["server.jar"],
+        };
+        assert_eq!(noted_files(&world, &server), noted, "{orders}");
         assert_eq!(
-            noted_files(&world, &server),
-            ["libraries/a.jar", "server.jar"],
+            server.dir.join("libraries/a.jar").exists(),
+            whole,
+            "{orders}"
+        );
+        // The list it made is its own all the same.
+        let listed = orders.contains("server.properties");
+        let settings = std::fs::read_to_string(server.dir.join("server.properties"));
+        assert_eq!(
+            settings.unwrap_or_default().contains("a=1"),
+            listed,
             "{orders}"
         );
         assert_eq!(names(&kept_file(&world, "")), kept, "{orders}");

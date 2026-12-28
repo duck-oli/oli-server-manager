@@ -372,7 +372,7 @@ impl Making<'_> {
         };
         let published = plan.as_ref().ok().and_then(published);
         let kept = match self.tools.cores.has(&key, published.as_deref()) {
-            true => self.copy_kept(&key, stage).await?,
+            true => self.copy_kept(&key, published.clone(), stage).await?,
             false => None,
         };
         match kept {
@@ -494,7 +494,12 @@ impl Making<'_> {
 
     /// Copies the kept core into the stage. `None`, with the folder as it was,
     /// if that cannot be done: then it is to be downloaded.
-    async fn copy_kept(&self, key: &CoreKey, stage: &Stage) -> Result<Option<CoreList>> {
+    async fn copy_kept(
+        &self,
+        key: &CoreKey,
+        published: Option<String>,
+        stage: &Stage,
+    ) -> Result<Option<CoreList>> {
         self.step(Step::Kept);
         let dir = stage.dir();
         let before = entries(dir)?;
@@ -502,8 +507,9 @@ impl Making<'_> {
         let stop = self.cancel.child_token();
         let _given_up = stop.clone().drop_guard();
         let (cores, key, to) = (self.tools.cores.clone(), key.clone(), dir.to_path_buf());
-        let copying =
-            tokio::task::spawn_blocking(move || cores.copy_into(&key, &to, &|_, _| {}, &stop));
+        let copying = tokio::task::spawn_blocking(move || {
+            cores.copy_as(&key, published.as_deref(), &to, &|_, _| {}, &stop)
+        });
         match copying.await {
             Ok(Ok(list)) => return Ok(Some(list)),
             Ok(Err(Error::Cancelled)) => return Err(Error::Cancelled),
@@ -915,7 +921,9 @@ fn published(plan: &InstallPlan) -> Option<String> {
             sha256.as_ref().map(|sha256| format!("{rev} {sha256}"))
         }
         Method::RunJar | Method::Installer { .. } => match &plan.artifact.hash {
-            Some(Hash::Md5(hex) | Hash::Sha1(hex) | Hash::Sha256(hex)) => Some(hex.clone()),
+            Some(Hash::Md5(hex) | Hash::Sha1(hex) | Hash::Sha256(hex) | Hash::Sha512(hex)) => {
+                Some(hex.clone())
+            }
             None => None,
         },
     }

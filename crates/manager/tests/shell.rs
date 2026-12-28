@@ -15,7 +15,7 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
-    Error,
+    Error, Instead,
     backup::place::BadPlace,
     config::ParseError,
     core_change::Why,
@@ -392,6 +392,7 @@ fn every_error() -> Vec<Error> {
         },
         Error::Offline,
         Error::HttpStatus(503),
+        Error::TooManyRequests,
         Error::Request(format!("bad URL {SECRET}")),
         Error::HashMismatch {
             file: "server.jar".into(),
@@ -510,12 +511,15 @@ fn every_error() -> Vec<Error> {
         Error::NotSaved(name()),
         Error::SavingMayBeOff(name()),
         Error::NoWorldInBackup,
-        Error::WorldOfOtherKind,
+        Error::WorldOfOtherKind(Instead::Whole),
+        Error::WorldOfOtherKind(Instead::UndoFirst),
+        Error::WorldOfOtherKind(Instead::Export),
         Error::RestoreUnfinished(name()),
         Error::CoreChangeRefused(Why::SpigotWorld),
         Error::CoreChangeRefused(Why::NotTried),
         Error::CoreChangeRefused(Why::InTheWay("world/DIM-1".into())),
         Error::CoreChangeRefused(Why::FolderInTheWay("server.jar".into())),
+        Error::CoreChangeRefused(Why::NoWayBack("server.jar".into())),
         Error::CoreChangeRefused(Why::UnknownVersion),
         Error::CoreUnsettled("oak".into()),
         Error::CoreDamaged,

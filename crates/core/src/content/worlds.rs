@@ -31,9 +31,7 @@ use crate::paths::dir_name;
 use crate::{Error, Result};
 use source::Source;
 
-/// Is told the bytes that are done and, if it can be told, all there are, from
-/// any thread.
-pub type OnBytes = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+use super::OnBytes;
 
 const LEVEL_FILE: &str = "level.dat";
 /// The game holds a lock on this file in a world that is open.

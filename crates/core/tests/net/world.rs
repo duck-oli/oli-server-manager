@@ -121,9 +121,19 @@ impl World {
         let http = Arc::new(Http::new(&paths).unwrap());
         // No one is asked for a Java that is there.
         let java = JavaStore::new(&paths).with_sources("http://127.0.0.1:9/", "http://127.0.0.1:9");
+        let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
             paths: paths.clone(),
-            store: Arc::new(Store::open(&paths).unwrap()),
+            contents: mcsm_core::content::Contents::new(
+                &paths,
+                store.clone(),
+                http.clone(),
+                mcsm_core::content::modrinth::Modrinth::at(
+                    http.clone(),
+                    "http://127.0.0.1:1".into(),
+                ),
+            ),
+            store,
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
