@@ -54,6 +54,7 @@ use mcsm_core::{
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
+    people::{self, Account, Found, Names, People, lists, live},
     places::{self, Kind, Spots, can_write},
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
     provider::{Build, GameVersion},
@@ -299,11 +300,43 @@ pub trait FilesApi: Send + Sync {
 /// takes back.
 pub use mcsm_core::core_change::Seen as CoreSeen;
 
+/// How a change of the lists of players is taken back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WayBack {
+    Lists(lists::Undo),
+    /// Of the demo, which touches no files: the change that takes it back.
+    Demo(lists::Edit),
+}
+
+/// What came of changing the lists of a server, or of sending a player away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// It is as asked. No way back where there is none now: a running server
+    /// whose commands cannot bring back what was there.
+    Done(Option<WayBack>),
+    /// The server did not take it. `said` are the first lines its console had,
+    /// and none where nothing was sent to it.
+    NotTaken { said: Vec<String> },
+}
+
 pub trait Backend: 'static {
     /// Every listed server, also those that cannot be read.
     fn servers(&self) -> Fut<Vec<ServerEntry>>;
     fn settings(&self) -> Fut<AppSettings>;
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
+
+    /// Who is there, who was there and who is on a list of the server.
+    fn people(&self, id: &str) -> Fut<Result<People>>;
+    /// By command while the server runs, in its files while it is off.
+    fn edit_people(&self, id: &str, edit: lists::Edit) -> Fut<Result<Changed>>;
+    fn undo_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>>;
+    /// Sends away someone who is connected to a running server.
+    fn kick(&self, id: &str, name: String, reason: Option<String>) -> Fut<Result<Changed>>;
+    /// Bans a player and the address they are connected from, of a running
+    /// server.
+    fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>>;
+    /// Whom a name stands for on the server.
+    fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>>;
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
@@ -741,6 +774,21 @@ fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
     })
 }
 
+/// The way back of a change that was made: `by_command` of a running server,
+/// which not every change has.
+fn way_back(back: Option<lists::Undo>, by_command: bool) -> Option<WayBack> {
+    let back = back.filter(|back| !by_command || back.can_be_told());
+    back.map(WayBack::Lists)
+}
+
+/// What a running server told of a change.
+fn changed(told: live::Told) -> Changed {
+    match told {
+        live::Told::Done(back) => Changed::Done(way_back(back, true)),
+        live::Told::NotTaken { said } => Changed::NotTaken { said },
+    }
+}
+
 /// Every listed server, as the screens see it.
 fn list(store: &Store) -> Vec<ServerEntry> {
     store
@@ -1065,6 +1113,110 @@ impl Backend for CoreBackend {
             store.save_settings(&settings)?;
             supervisor.set_pace(settings.look_pace);
             Ok(())
+        })
+    }
+
+    fn people(&self, id: &str) -> Fut<Result<People>> {
+        let (store, supervisor) = (self.ctx.store.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        let task = self.runtime.spawn(async move {
+            let (is_on, run) = {
+                let now = supervisor.state(&id);
+                let now = now.borrow();
+                let is_on = matches!(
+                    now.state,
+                    RunState::Running { .. } | RunState::Stopping { .. }
+                );
+                (is_on, now.run)
+            };
+            // Those of this run: what is read of a process comes later than its
+            // state, and can still be of the one before.
+            let online = match is_on {
+                true => {
+                    let overview = supervisor.overview(&id);
+                    let overview = overview.borrow();
+                    let names = (overview.run == run).then(|| overview.players.names.clone());
+                    names.unwrap_or_default()
+                }
+                false => Vec::new(),
+            };
+            tokio::task::spawn_blocking(move || {
+                let dir =
+                    listed_dir(&store, &id).ok_or_else(|| Error::UnknownServer(id.clone()))?;
+                people::people(&dir, &online)
+            })
+            .await
+            .unwrap_or_else(|_| Err(broke_off()))
+        });
+        Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off())) })
+    }
+
+    fn edit_people(&self, id: &str, edit: lists::Edit) -> Fut<Result<Changed>> {
+        let (joined, id) = (self.joined.clone(), id.to_string());
+        task(&self.runtime, async move {
+            // Not while a restore that was cut off is being put right.
+            joined.until_ready().await;
+            let supervisor = joined.supervisor.clone();
+            if !supervisor.state(&id).borrow().state.is_off() {
+                let told = supervisor.tell_lists(&id, &edit).await?;
+                return Ok(changed(told));
+            }
+            tokio::task::spawn_blocking(move || {
+                let back = supervisor.edit_lists(&id, &edit)?;
+                Ok(Changed::Done(way_back(back, false)))
+            })
+            .await
+            .unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn undo_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>> {
+        let WayBack::Lists(back) = way else {
+            // Only the demo makes another one.
+            return Box::pin(async { Err(Error::Cancelled) });
+        };
+        let (joined, id) = (self.joined.clone(), id.to_string());
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            let supervisor = joined.supervisor.clone();
+            if !supervisor.state(&id).borrow().state.is_off() {
+                let told = supervisor.tell_undo(&id, &back).await?;
+                return Ok(changed(told));
+            }
+            tokio::task::spawn_blocking(move || {
+                supervisor.undo_lists(&id, &back)?;
+                Ok(Changed::Done(None))
+            })
+            .await
+            .unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn kick(&self, id: &str, name: String, reason: Option<String>) -> Fut<Result<Changed>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        task(&self.runtime, async move {
+            let told = supervisor.kick(&id, &name, reason.as_deref()).await?;
+            Ok(changed(told))
+        })
+    }
+
+    fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        task(&self.runtime, async move {
+            let told = supervisor.ban_with_ip(&id, &who, reason.as_deref()).await?;
+            Ok(changed(told))
+        })
+    }
+
+    fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        let names = Names::new(self.ctx.http.clone());
+        task(&self.runtime, async move {
+            let dir = tokio::task::spawn_blocking(move || {
+                listed_dir(&store, &id).ok_or(Error::UnknownServer(id))
+            });
+            let dir = dir.await.unwrap_or_else(|_| Err(broke_off()))?;
+            names.find(&dir, &name).await
         })
     }
 
@@ -3612,6 +3764,73 @@ mod tests {
     }
 
     /// Lists a server that cannot start: nothing of it is there.
+    /// A server that is off, with an operator of level 2.
+    fn with_an_operator(backend: &CoreBackend, dir: &Path) -> Account {
+        add(backend, dir, "a");
+        let who = Account {
+            name: "jeb_".to_string(),
+            uuid: mcsm_core::people::offline_uuid("jeb_"),
+        };
+        std::fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
+        let ops = format!(
+            r#"[{{"uuid":"{}","name":"jeb_","level":2,"bypassesPlayerLimit":false}}]"#,
+            who.uuid
+        );
+        std::fs::write(dir.join("ops.json"), ops).unwrap();
+        who
+    }
+
+    fn level_of(backend: &CoreBackend, name: &str) -> Option<u8> {
+        let people = gpui_kit::block_on(backend.people("a")).unwrap();
+        let person = people.persons.iter().find(|person| person.name == name);
+        person.and_then(|person| person.op)
+    }
+
+    #[test]
+    fn the_players_of_a_server_that_is_off_are_read_and_changed_in_its_files() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("home").join("MinecraftServers").join("a");
+        let who = with_an_operator(&backend, &dir);
+        assert_eq!(level_of(&backend, "jeb_"), Some(2));
+
+        let done = gpui_kit::block_on(backend.edit_people("a", lists::Edit::Deop(who.clone())));
+        let Ok(Changed::Done(Some(way))) = done else {
+            panic!("{done:?}");
+        };
+        assert_eq!(level_of(&backend, "jeb_"), None);
+        // A command of a running server could not bring the level back.
+        let undone = gpui_kit::block_on(backend.undo_people("a", way));
+        assert_eq!(undone.unwrap(), Changed::Done(None));
+        assert_eq!(level_of(&backend, "jeb_"), Some(2));
+
+        let found = gpui_kit::block_on(backend.find_player("a", "jeb_".to_string()));
+        assert_eq!(found.unwrap(), Found::Account(who));
+        let kicked = gpui_kit::block_on(backend.kick("a", "jeb_".to_string(), None));
+        assert!(matches!(kicked, Err(Error::NotRunning(_))), "{kicked:?}");
+    }
+
+    #[test]
+    fn a_running_server_offers_no_way_back_that_its_commands_cannot_go() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("home").join("MinecraftServers").join("a");
+        let who = with_an_operator(&backend, &dir);
+        let back = lists::edit(&dir, &lists::Edit::Deop(who.clone()), SystemTime::now());
+        let back = back.unwrap().unwrap();
+        // `op` gives the level of the server, not the 2 that was there.
+        assert_eq!(way_back(Some(back.clone()), true), None);
+        assert_eq!(
+            way_back(Some(back.clone()), false),
+            Some(WayBack::Lists(back))
+        );
+
+        let allowed = lists::edit(&dir, &lists::Edit::Allow(who), SystemTime::now());
+        let allowed = allowed.unwrap().unwrap();
+        assert_eq!(
+            way_back(Some(allowed.clone()), true),
+            Some(WayBack::Lists(allowed))
+        );
+    }
+
     fn add(backend: &CoreBackend, dir: &Path, id: &str) {
         let config: ServerConfig = serde_json::from_value(serde_json::json!({
             "schema": 1, "id": id, "name": id, "kind": "paper", "loader": null,

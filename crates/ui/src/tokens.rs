@@ -506,6 +506,17 @@ pub mod size {
     pub const CONTENT_TABS_BELOW: Pixels = px(14.);
     /// Between a button and the menu it opens.
     pub const CONTENT_MENU_GAP: Pixels = px(4.);
+
+    /// A line of the page of players, its face and what stands in it.
+    pub const USER_ROW: Pixels = px(52.);
+    pub const USER_ROW_PAD_X: Pixels = px(10.);
+    pub const USER_ROW_GAP: Pixels = px(14.);
+    pub const USER_FACE: Pixels = px(32.);
+    pub const USER_BADGE_GAP: Pixels = px(6.);
+    pub const USER_BADGE_PAD_X: Pixels = px(8.);
+    pub const USER_BADGE_PAD_Y: Pixels = px(2.);
+    /// The field that looks for a player.
+    pub const USERS_SEARCH: Pixels = px(190.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
     pub const HOME_STATE: Pixels = px(156.);

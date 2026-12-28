@@ -18,6 +18,7 @@ pub mod files;
 pub mod home;
 pub mod memory;
 pub mod overview;
+pub mod people;
 pub mod performance;
 pub mod schedule;
 pub mod settings;
@@ -85,6 +86,7 @@ fn particle(word: &str, forms: [&'static str; 3]) -> &'static str {
 pub struct Pages {
     overview: Entity<overview::OverviewPage>,
     performance: Entity<performance::PerformancePage>,
+    people: Entity<people::PeoplePage>,
     files: Entity<files::FilesPage>,
     content: Entity<content::ContentPage>,
     settings: Entity<settings::SettingsPage>,
@@ -100,6 +102,7 @@ impl Pages {
         Pages {
             overview: cx.new(|cx| overview::OverviewPage::new(model.clone(), window, cx)),
             performance: cx.new(|cx| performance::PerformancePage::new(model.clone(), window, cx)),
+            people: cx.new(|cx| people::PeoplePage::new(model.clone(), window, cx)),
             files: cx.new(|cx| files::FilesPage::new(model.clone(), window, cx)),
             content: cx.new(|cx| content::ContentPage::new(model.clone(), window, cx)),
             settings: cx.new(|cx| settings::SettingsPage::new(model.clone(), window, cx)),
@@ -116,6 +119,7 @@ impl Pages {
         match page {
             Page::Overview => overview::TITLE,
             Page::Performance => performance::TITLE,
+            Page::Users => people::TITLE,
             Page::Files => files::TITLE,
             Page::Content => content::TITLE,
             Page::Settings => settings::TITLE,
@@ -145,6 +149,7 @@ impl Pages {
         match page {
             Page::Overview => self.overview.clone().into_any_element(),
             Page::Performance => self.performance.clone().into_any_element(),
+            Page::Users => self.people.clone().into_any_element(),
             Page::Files => self.files.clone().into_any_element(),
             Page::Content => self.content.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),

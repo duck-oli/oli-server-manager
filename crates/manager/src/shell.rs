@@ -34,9 +34,10 @@ use crate::{
 };
 
 /// The pages of the menu, in order.
-const MENU: [(Page, IconName); 5] = [
+const MENU: [(Page, IconName); 6] = [
     (Page::Overview, IconName::LayoutDashboard),
     (Page::Performance, IconName::Activity),
+    (Page::Users, IconName::Users),
     (Page::Files, IconName::Folder),
     (Page::Content, IconName::Package),
     (Page::Settings, IconName::SlidersHorizontal),
@@ -354,6 +355,8 @@ impl Shell {
                 notices
                     .iter()
                     .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    // Words of a server come without what to do about them.
+                    .filter(|line| !line.is_empty())
                     .collect(),
                 "닫기",
                 None,

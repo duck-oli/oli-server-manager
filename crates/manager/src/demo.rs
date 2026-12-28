@@ -34,6 +34,7 @@ use mcsm_core::{
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
+    people::{Account, Found as FoundPlayer, People, lists},
     ping::Players,
     places::Kind,
     plans::{
@@ -50,8 +51,8 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{
-        Backend, BrokenWhy, CoreSeen, FilesApi, Fut, KeptIn, NoAddress, ParentFolder,
-        ScheduleChange, ServerChanges, ServerEntry, Settings, apply_schedule_change,
+        Backend, BrokenWhy, Changed, CoreSeen, FilesApi, Fut, KeptIn, NoAddress, ParentFolder,
+        ScheduleChange, ServerChanges, ServerEntry, Settings, WayBack, apply_schedule_change,
     },
     messages::explain,
     open::{OpenError, Place},
@@ -60,6 +61,7 @@ use crate::{
 mod config;
 mod content;
 mod files;
+mod people;
 
 pub use config::ConfigCall;
 pub use files::FileCall;
@@ -139,6 +141,12 @@ pub enum Call {
     EmptyCores,
     // Copies, by the server that is copied.
     Copy(String),
+    // The players of a server
+    EditPeople(String, lists::Edit),
+    UndoPeople(String, WayBack),
+    Kick(String, String),
+    BanWithIp(String, String),
+    FindPlayer(String, String),
 }
 
 struct DemoServer {
@@ -231,6 +239,7 @@ struct Inner {
     cards: DemoCards,
     copying: DemoCopying,
     content: content::DemoContent,
+    people: people::DemoPeople,
 }
 
 #[derive(Default)]
@@ -2332,6 +2341,31 @@ impl Backend for DemoBackend {
             *kept.lock().unwrap_or_else(PoisonError::into_inner) = settings;
             Ok(())
         })
+    }
+
+    fn people(&self, id: &str) -> Fut<Result<People>> {
+        self.people_of(id)
+    }
+
+    fn edit_people(&self, id: &str, edit: lists::Edit) -> Fut<Result<Changed>> {
+        self.change_people(id, edit)
+    }
+
+    fn undo_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>> {
+        self.take_back_people(id, way)
+    }
+
+    fn kick(&self, id: &str, name: String, _: Option<String>) -> Fut<Result<Changed>> {
+        self.send_player_away(id, &name)
+    }
+
+    fn ban_with_ip(&self, id: &str, who: Account, _: Option<String>) -> Fut<Result<Changed>> {
+        self.call(Call::BanWithIp(id.to_string(), who.name));
+        ready(Ok(Changed::Done(None)))
+    }
+
+    fn find_player(&self, id: &str, name: String) -> Fut<Result<FoundPlayer>> {
+        self.player_named(id, &name)
     }
 
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {

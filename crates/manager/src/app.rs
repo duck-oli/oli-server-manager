@@ -12,6 +12,7 @@ mod copy;
 use copy::Waited;
 mod core_change;
 mod layout;
+mod people;
 mod places;
 pub(crate) mod schedule;
 mod update;
@@ -20,6 +21,8 @@ pub use backup::BackupDemo;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
+pub use people::PeopleDemo;
+pub(crate) use people::{Act, Doing, Line, Said};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -79,6 +82,8 @@ pub enum Page {
     #[default]
     Overview,
     Performance,
+    /// The players of the server.
+    Users,
     Files,
     /// The mods, plugins and data packs of the server.
     Content,
@@ -471,6 +476,7 @@ pub struct AppModel {
     cores: core_change::CoreState,
     layout: layout::LayoutState,
     content: content::ContentState,
+    people: people::PeopleState,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -551,6 +557,7 @@ impl AppModel {
                 cores: core_change::CoreState::default(),
                 layout: layout::LayoutState::default(),
                 content: content::ContentState::default(),
+                people: people::PeopleState::default(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -1913,8 +1920,10 @@ impl AppModel {
                 let applied = this.update(cx, |model, cx| {
                     // Readings come as often as every second. What a page does not
                     // show, or shows already, is no reason to draw anything anew.
-                    let shows =
-                        matches!(model.page, Page::Overview | Page::Performance | Page::Home);
+                    let shows = matches!(
+                        model.page,
+                        Page::Overview | Page::Performance | Page::Users | Page::Home
+                    );
                     if let Some(view) = model.view_of(&of) {
                         let before = view.overview.clone();
                         view.told = now;

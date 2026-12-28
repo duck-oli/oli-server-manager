@@ -31,6 +31,12 @@
 //!
 //! In `--demo places` the user has Java and the cache kept elsewhere, with `--demo
 //! away` their drive is not there, and in `--demo moving` they are being moved.
+//! `--demo users` is the page of players, `--demo users-w` and `--demo users-ban`
+//! its tabs of the whitelist and the bans, `--demo users-menu` the menu of a
+//! line, `--demo users-notice` what is said after a change, `--demo users-busy`
+//! a change under way, `--demo users-overview` the menu on the overview, and
+//! `--demo users-off`, `-starting`, `-many` and `-unread` how the page looks
+//! then.
 //! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
@@ -83,12 +89,14 @@ use mcsm_core::{
     jobs::JobState,
     model::ServerKind,
     paths::Paths,
+    people::lists::List,
     places::{self, Kind},
     reach::firewall,
+    run::RunState,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, Page, ScheduleDemo, autostart,
+    Notification, Page, PeopleDemo, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -275,6 +283,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content" | "content-waiting" | "content-need" => DemoBackend::content_mockup(),
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
+        players if players.starts_with("users") => players_demo(players),
         _ => DemoBackend::mockup(),
     };
     let core_demo = core_demo(variant, &backend);
@@ -306,6 +315,16 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-waiting" => Some(ContentDemo::Updated),
         "content-need" => Some(ContentDemo::Need),
         "content-menu" => Some(ContentDemo::Menu),
+        _ => None,
+    };
+    let players = variant.starts_with("users");
+    let players_demo = match variant {
+        "users-w" => Some(PeopleDemo::Whitelist),
+        "users-ban" => Some(PeopleDemo::Banned),
+        "users-unread" => Some(PeopleDemo::Ops),
+        "users-menu" => Some(PeopleDemo::Menu),
+        "users-notice" | "users-busy" => Some(PeopleDemo::Deopped),
+        "users-overview" => Some(PeopleDemo::Overview),
         _ => None,
     };
     let schedule_demo = match variant {
@@ -412,6 +431,18 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                 model.open(Page::Content, cx);
             });
         }
+        if players {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = players_demo {
+                    model.set_people_demo(demo);
+                }
+                let page = match players_demo {
+                    Some(PeopleDemo::Overview) => Page::Overview,
+                    _ => Page::Users,
+                };
+                model.open(page, cx);
+            });
+        }
         if schedule {
             model.update(cx, |model, cx| {
                 if let Some(demo) = schedule_demo {
@@ -481,6 +512,24 @@ fn point_at_the_cpu_curve(model: &Entity<AppModel>, cx: &mut App) {
     .detach();
 }
 
+/// The server of a `--demo users*` variant.
+fn players_demo(variant: &str) -> DemoBackend {
+    let backend = DemoBackend::users_mockup();
+    match variant {
+        "users-off" => backend.set_state("oak", RunState::Stopped),
+        "users-starting" => {
+            let since = SystemTime::now();
+            backend.set_state("oak", RunState::Starting { since });
+        }
+        "users-many" => backend.add_many_players("oak", 30),
+        "users-unread" => backend.set_people_unread("oak", vec![List::Ops]),
+        // The change that is asked for never ends.
+        "users-busy" => backend.hold_people_changes(),
+        _ => {}
+    }
+    backend
+}
+
 /// What a `--demo core*` or `kept-cores` variant shows on top of the page, with
 /// what the backend says for it.
 fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
@@ -534,7 +583,7 @@ fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
         // A server that the app cannot stop, with the window over it.
         "core-left" | "core-dialog-left" => {
             let since = SystemTime::now();
-            backend.set_state("oak", mcsm_core::run::RunState::Left { since });
+            backend.set_state("oak", RunState::Left { since });
             (variant == "core-dialog-left").then_some(CoreDemo::Window(None, None))
         }
         _ => None,
