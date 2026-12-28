@@ -684,6 +684,7 @@ fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
         layout: Arc::new(LayoutStore::open(paths)),
         plans: Arc::new(PlanStore::open(paths)),
         cores: Cores::open(paths),
+        reach: mcsm_core::reach::Reach::open(paths),
         paths: paths.clone(),
         http,
     })

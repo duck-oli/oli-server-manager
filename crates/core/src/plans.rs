@@ -290,7 +290,7 @@ pub enum BadSchedule {
 }
 
 /// A time as whole seconds since 1970.
-mod unix_seconds {
+pub(crate) mod unix_seconds {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use serde::de::Error;

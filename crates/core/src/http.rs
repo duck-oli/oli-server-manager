@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use md5::Md5;
 use reqwest::Url;
+use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
 use sha1::Sha1;
 use sha2::Sha256;
@@ -249,13 +250,32 @@ impl Http {
 
     /// A small answer. One of more than `max` bytes is refused, without reading on.
     pub(crate) async fn small(&self, url: &str, max: usize) -> Result<Vec<u8>> {
+        Ok(self.small_with_headers(url, max).await?.1)
+    }
+
+    /// `small`, with the headers of the answer.
+    pub(crate) async fn small_with_headers(
+        &self,
+        url: &str,
+        max: usize,
+    ) -> Result<(HeaderMap, Vec<u8>)> {
         // As a whole: an answer that trickles in is none.
         let request = self.client.get(url).timeout(TIMEOUT);
-        self.body(url, request, max as u64).await
+        self.answer(url, request, max as u64).await
     }
 
     /// An answer of at most `max` bytes.
     async fn body(&self, url: &str, request: reqwest::RequestBuilder, max: u64) -> Result<Vec<u8>> {
+        Ok(self.answer(url, request, max).await?.1)
+    }
+
+    /// `body`, with the headers it came with.
+    async fn answer(
+        &self,
+        url: &str,
+        request: reqwest::RequestBuilder,
+        max: u64,
+    ) -> Result<(HeaderMap, Vec<u8>)> {
         let mut response = self.send(request).await?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(request_error)? {
@@ -264,7 +284,7 @@ impl Http {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(body)
+        Ok((std::mem::take(response.headers_mut()), body))
     }
 }
 

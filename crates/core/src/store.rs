@@ -28,6 +28,7 @@ use crate::import::Seen;
 use crate::install::{HOLDER, forget_core};
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
+use crate::reach::forget_reach;
 use crate::run::{DEFAULT_PORT, Records, can_start_in, listed_port};
 use crate::{Error, Result};
 
@@ -976,6 +977,7 @@ impl Store {
         // noted anew.
         let _ = forget_core(&self.paths.state, &removed.id);
         forget_undo(&self.paths.state, &removed.id);
+        forget_reach(&self.paths.state, &removed.id);
         Ok(())
     }
 

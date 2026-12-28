@@ -129,6 +129,7 @@ impl World {
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
             cores: mcsm_core::cores::Cores::open(&paths),
+            reach: mcsm_core::reach::Reach::open(&paths),
             http,
         };
         let exe = java_exe(&paths);

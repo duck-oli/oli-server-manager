@@ -1,0 +1,208 @@
+//! Friends from outside: what was found about the connection of each server,
+//! kept in the app's own folder, so that a folder got from someone else brings
+//! no address along. `outside` asks the two services.
+
+mod outside;
+
+use std::fmt;
+use std::io::ErrorKind;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+pub use outside::{Answer, Checked, Outside, split_domain};
+
+use crate::paths::{Paths, is_file_name};
+use crate::store::{read_up_to, write_json};
+use crate::{Error, Result};
+
+/// The folder of the records, below `state`.
+const FOLDER: &str = "connection";
+/// The largest record that is read.
+const MAX_RECORD: u64 = 1 << 20;
+
+/// What a port is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+/// A port the user added to those to open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnPort {
+    pub name: String,
+    pub number: u16,
+    pub proto: Proto,
+}
+
+/// What tells one port from another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PortKey {
+    pub number: u16,
+    pub proto: Proto,
+}
+
+/// What is kept for one server. The domain and the addresses are private: the
+/// `Debug` text leaves them out, and nothing else writes them anywhere.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kept {
+    /// The user's own domain or DDNS name, without a port.
+    pub domain: Option<String>,
+    /// The port that was written with the domain.
+    pub domain_port: Option<u16>,
+    pub extra: Vec<OwnPort>,
+    /// The ports that are not to be opened.
+    pub closed: Vec<PortKey>,
+    pub last: Option<Checked>,
+    /// The address of the home at the last look.
+    pub outside: Option<Ipv4Addr>,
+    /// The address of this PC at home when friends could last connect.
+    pub inside: Option<Ipv4Addr>,
+    /// How many checks in a row found the server not reachable.
+    pub fails: u8,
+}
+
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Kept")
+            .field("domain", &self.domain.is_some())
+            .field("domain_port", &self.domain_port)
+            .field("extra", &self.extra.len())
+            .field("closed", &self.closed)
+            .field("last", &self.last)
+            .field("outside", &self.outside.is_some())
+            .field("inside", &self.inside.is_some())
+            .field("fails", &self.fails)
+            .finish()
+    }
+}
+
+/// The records of all servers, `state\connection\<id>.json`.
+pub struct Reach {
+    dir: PathBuf,
+    /// Held from reading a record to writing it, so that no change is lost.
+    changing: Mutex<()>,
+}
+
+impl Reach {
+    pub fn open(paths: &Paths) -> Arc<Reach> {
+        Arc::new(Reach {
+            dir: paths.state.join(FOLDER),
+            changing: Mutex::new(()),
+        })
+    }
+
+    /// What is kept for the server: nothing, if it cannot be read now.
+    pub fn get(&self, id: &str) -> Kept {
+        let _changing = self.lock();
+        self.load(id).unwrap_or_default()
+    }
+
+    /// Changes the record of the server and gives what it is then. `change` must
+    /// not ask this for anything: it would wait for itself.
+    pub fn change(&self, id: &str, change: impl FnOnce(&mut Kept)) -> Result<Kept> {
+        let _changing = self.lock();
+        let before = self.load(id)?;
+        let mut kept = before.clone();
+        change(&mut kept);
+        if kept != before {
+            std::fs::create_dir_all(&self.dir).map_err(|source| failed(&self.dir, source))?;
+            write_json(&self.dir.join(name(id)?), &kept)?;
+        }
+        Ok(kept)
+    }
+
+    /// Removes what is kept for the server, if anything.
+    pub fn forget(&self, id: &str) -> Result<()> {
+        let _changing = self.lock();
+        remove(&self.dir, id)
+    }
+
+    /// The record as it is. One that cannot be understood is put aside, and
+    /// nothing is kept then. One that cannot be read is an error, so that the
+    /// next change is not written over it.
+    fn load(&self, id: &str) -> Result<Kept> {
+        let file = self.dir.join(name(id)?);
+        let bytes = match read_up_to(&file, MAX_RECORD) {
+            Ok(bytes) => Some(bytes),
+            Err(source) if source.kind() == ErrorKind::NotFound => return Ok(Kept::default()),
+            Err(source) if source.kind() == ErrorKind::FileTooLarge => None,
+            Err(source) => return Err(failed(&file, source)),
+        };
+        if let Some(kept) = bytes.and_then(|bytes| object(&bytes)) {
+            return Ok(kept);
+        }
+        std::fs::rename(&file, aside(&file)).map_err(|source| failed(&file, source))?;
+        // Not what the reader says: it can quote what is private.
+        tracing::warn!(
+            server = id,
+            "the record of a connection cannot be read and is put aside"
+        );
+        Ok(Kept::default())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        // Nothing is behind it that a panic could have left half done.
+        self.changing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a JSON object says. Serde alone would also take a list, by the order of
+/// the fields.
+fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let object = serde_json::from_slice(bytes).ok()?;
+    serde_json::from_value(serde_json::Value::Object(object)).ok()
+}
+
+/// Takes what is kept along with a server that leaves the list. A record that
+/// stays is only logged: the server is gone from the list by then.
+pub(crate) fn forget_reach(state: &Path, id: &str) {
+    if let Err(Error::Io { source, .. }) = remove(&state.join(FOLDER), id) {
+        tracing::warn!(server = id, kind = %source.kind(), "the record of a connection stays");
+    }
+}
+
+/// Removes the record of the server and the one that was put aside.
+fn remove(dir: &Path, id: &str) -> Result<()> {
+    let file = dir.join(name(id)?);
+    for file in [aside(&file), file] {
+        match std::fs::remove_file(&file) {
+            Err(source) if source.kind() != ErrorKind::NotFound => {
+                return Err(failed(&file, source));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn name(id: &str) -> Result<String> {
+    // The id of an added folder is whatever its `server.json` says.
+    if !is_file_name(id) {
+        return Err(Error::BadName(id.to_string()));
+    }
+    Ok(format!("{id}.json"))
+}
+
+/// Where a record goes that cannot be understood.
+fn aside(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".broken");
+    PathBuf::from(name)
+}
+
+fn failed(path: &Path, source: std::io::Error) -> Error {
+    match source.kind() {
+        ErrorKind::StorageFull => Error::DiskFull { need: None },
+        _ => Error::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+    }
+}

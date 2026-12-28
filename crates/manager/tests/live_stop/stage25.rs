@@ -348,6 +348,7 @@ async fn made_of(paths: &Paths, kind: ServerKind) -> (String, PathBuf, u16) {
         plans: Arc::new(PlanStore::open(paths)),
         paths: paths.clone(),
         cores: mcsm_core::cores::Cores::open(paths),
+        reach: mcsm_core::reach::Reach::open(paths),
         http: http.clone(),
     };
     let request = InstallRequest {

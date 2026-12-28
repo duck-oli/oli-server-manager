@@ -241,6 +241,7 @@ impl World {
             jobs: Arc::new(Jobs::new()),
             plans: Arc::new(PlanStore::open(&paths)),
             cores: mcsm_core::cores::Cores::open(&paths),
+            reach: mcsm_core::reach::Reach::open(&paths),
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             http,
         };

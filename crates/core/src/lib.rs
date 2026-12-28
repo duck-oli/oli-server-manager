@@ -33,6 +33,7 @@ pub mod ping;
 pub mod places;
 pub mod plans;
 pub mod provider;
+pub mod reach;
 pub mod run;
 pub mod schedule;
 pub mod store;
@@ -52,4 +53,5 @@ pub struct CoreCtx {
     pub layout: Arc<layout::LayoutStore>,
     pub plans: Arc<plans::PlanStore>,
     pub cores: Arc<cores::Cores>,
+    pub reach: Arc<reach::Reach>,
 }

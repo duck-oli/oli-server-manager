@@ -2248,6 +2248,7 @@ mod tests {
             layout: Arc::new(crate::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
             cores: crate::cores::Cores::open(&paths),
+            reach: crate::reach::Reach::open(&paths),
             http,
         };
         let config = ServerConfig {
