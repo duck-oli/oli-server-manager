@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::backup::world::{path_of, resolved};
-use crate::config::world_path;
+use crate::config::{level_name, load, world_path};
 use crate::files::handles::failed;
 use crate::level::{LevelVersion, level_version};
 use crate::model::ServerKind;
@@ -128,38 +128,102 @@ pub fn world_moves(
     versions: &[GameVersion],
 ) -> Result<Verdict> {
     let rule = rule(from, to);
-    if matches!(rule, Rule::Stays) {
-        return Ok(Verdict::Fine);
-    }
-    // Also where no world is yet: what such a server makes of one was not
-    // looked at either.
-    if matches!(rule, Rule::NeverTried) {
-        return Ok(Verdict::Refused(Why::NotTried));
+    if let Some(told) = whatever_the_world(rule) {
+        return Ok(told);
     }
     let world = world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
     let root = resolved(root)?;
-    let Some(level) = level_file(&root, &world)? else {
+    let level = level_of(&root, &world)?;
+    moves_of(&root, &world, rule, level.as_ref(), versions)
+}
+
+/// Of the kinds `to`, those that a server of the kind `from` in the folder `root`
+/// cannot be changed to, with why. The world is the one `running` names, that of
+/// a server that runs, or else the one its settings name, and it is looked at
+/// once for all of them. A kind for which it cannot be looked at is left out:
+/// that is told of when the change is asked about.
+pub fn refused_kinds(
+    root: &Path,
+    running: Option<String>,
+    from: ServerKind,
+    to: &[ServerKind],
+    versions: &[GameVersion],
+) -> Vec<(ServerKind, Why)> {
+    let looked = || {
+        let name = match running {
+            Some(name) => name,
+            None => level_name(&load(root).ok()?).to_string(),
+        };
+        let world = world_path(&name)?;
+        let root = resolved(root).ok()?;
+        let level = level_of(&root, &world).ok()?;
+        Some((root, world, level))
+    };
+    let looked = looked();
+    let refused = |to: ServerKind| {
+        let rule = rule(from, to);
+        let verdict = match whatever_the_world(rule) {
+            Some(told) => told,
+            None => {
+                let (root, world, level) = looked.as_ref()?;
+                moves_of(root, world, rule, level.as_ref(), versions).ok()?
+            }
+        };
+        match verdict {
+            Verdict::Refused(why) => Some((to, why)),
+            _ => None,
+        }
+    };
+    to.iter().copied().filter_map(refused).collect()
+}
+
+/// What is said of a change whatever the world is.
+fn whatever_the_world(rule: Rule) -> Option<Verdict> {
+    match rule {
+        Rule::Stays => Some(Verdict::Fine),
+        // Also where no world is yet: what such a server makes of one was not
+        // looked at either.
+        Rule::NeverTried => Some(Verdict::Refused(Why::NotTried)),
+        Rule::FromPaper | Rule::FromSpigot { .. } => None,
+    }
+}
+
+/// The version that the world `world` in `root` was saved by, which it may not
+/// name. `None` if there is no world.
+fn level_of(root: &Path, world: &str) -> Result<Option<Option<LevelVersion>>> {
+    let level = level_file(root, world)?;
+    level.map(|level| level_version(&level)).transpose()
+}
+
+/// [`world_moves`] of the world as it was looked at.
+fn moves_of(
+    root: &Path,
+    world: &str,
+    rule: Rule,
+    level: Option<&Option<LevelVersion>>,
+    versions: &[GameVersion],
+) -> Result<Verdict> {
+    let Some(version) = level else {
         return Ok(match rule {
             Rule::FromSpigot { open: false } => Verdict::Refused(Why::NotTried),
             _ => Verdict::Fine,
         });
     };
-    let version = level_version(&level)?;
     let Some(new_way) = since_26_1(version.as_ref(), versions) else {
         return Ok(Verdict::Refused(Why::UnknownVersion));
     };
     let places = match (rule, new_way) {
-        (Rule::FromPaper, true) => data_files(&world),
-        (Rule::FromPaper | Rule::FromSpigot { open: true }, false) => dimensions(&world),
+        (Rule::FromPaper, true) => data_files(world),
+        (Rule::FromPaper | Rule::FromSpigot { open: true }, false) => dimensions(world),
         (Rule::FromSpigot { .. }, true) => return Ok(Verdict::Refused(Why::SpigotWorld)),
         _ => return Ok(Verdict::Refused(Why::NotTried)),
     };
     let mut moves = Vec::new();
     for place in places {
-        if !matches!(found(&root, &place.from)?, Found::There) {
+        if !matches!(found(root, &place.from)?, Found::There) {
             continue;
         }
-        match found(&root, &place.to)? {
+        match found(root, &place.to)? {
             Found::Nothing => moves.push(place),
             Found::There => return Ok(Verdict::Refused(Why::InTheWay(place.to))),
             Found::FileAt(at) => return Ok(Verdict::Refused(Why::InTheWay(at))),
@@ -386,6 +450,32 @@ mod tests {
             folder.write(&at, b"x");
         }
         folder
+    }
+
+    #[test]
+    fn the_refused_kinds_of_a_server_are_found_for_the_world_it_has() {
+        use ServerKind::{Arclight, Paper, Spigot, Vanilla};
+        let folder = split("other", &fixtures::as_26_4_1());
+        folder.write("server.properties", b"level-name=other\n");
+        let to = [Vanilla, Paper, Spigot, Arclight];
+        let refused = |running: Option<&str>| {
+            let running = running.map(str::to_string);
+            refused_kinds(folder.0.path(), running, Spigot, &to, &versions())
+        };
+        // As the settings name it.
+        let as_each_alone: Vec<_> = to
+            .into_iter()
+            .filter_map(|to| match folder.verdict("other", Spigot, to) {
+                Verdict::Refused(why) => Some((to, why)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused(None), as_each_alone);
+        assert_eq!(refused(None)[0], (Vanilla, Why::SpigotWorld));
+        // A server that runs goes by the world it was started with: none yet.
+        let kinds: Vec<_> = refused(Some("new")).into_iter().map(|of| of.0).collect();
+        // And never its own kind, which is no change of it.
+        assert_eq!(kinds, [Paper, Arclight]);
     }
 
     #[test]

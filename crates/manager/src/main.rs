@@ -54,6 +54,7 @@ use std::{
     cell::Cell,
     rc::Rc,
     sync::{Arc, PoisonError},
+    time::SystemTime,
     time::{Duration, Instant},
 };
 
@@ -228,9 +229,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "core-dialog-java"
         | "core-dialog-refused"
         | "core-players"
+        | "core-dialog-left"
         | "core-changing"
         | "kept-cores" => DemoBackend::core_mockup(),
-        "core" | "core-undo" => DemoBackend::changed_core_mockup(),
+        "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
         _ => DemoBackend::mockup(),
     };
     let core_demo = core_demo(variant, &backend);
@@ -389,6 +391,12 @@ fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
         "kept-cores" => {
             backend.set_kept_cores(4, 640 * 1024 * 1024);
             Some(CoreDemo::Kept)
+        }
+        // A server that the app cannot stop, with the window over it.
+        "core-left" | "core-dialog-left" => {
+            let since = SystemTime::now();
+            backend.set_state("oak", mcsm_core::run::RunState::Left { since });
+            (variant == "core-dialog-left").then_some(CoreDemo::Window(None, None))
         }
         _ => None,
     }

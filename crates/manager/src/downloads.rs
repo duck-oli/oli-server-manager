@@ -101,6 +101,12 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
     format!("{server} {what}")
 }
 
+/// Whether it can be given up now. A change of a core only can while the new
+/// core is got: what follows goes to its end or back by itself.
+pub(crate) fn can_cancel(job: &BackupJob) -> bool {
+    job.work != Work::Core || job.stage == Stage::Fetching
+}
+
 /// How far that is.
 pub(crate) fn backup_doing(job: &BackupJob) -> String {
     let what = match (job.stage, job.work) {
@@ -152,7 +158,7 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
         .justify_between()
         .gap(size::DOWNLOAD_GAP)
         .child(text_block)
-        .child(
+        .children(can_cancel(job).then(|| {
             icon_button(
                 SharedString::from(format!("cancel-backup-{id}")),
                 IconName::X,
@@ -162,8 +168,8 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
             .on_raised()
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.cancel_backup(id, cx));
-            }),
-        )
+            })
+        }))
         .into_any_element()
         .pipe_bar(fraction.map(|f| (f, format!("{title} 진행"), u64::MAX - id)));
     div().py(size::DOWNLOAD_PAD).child(row).into_any_element()

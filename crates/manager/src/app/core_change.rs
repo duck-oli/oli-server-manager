@@ -107,10 +107,10 @@ impl AppModel {
             let ended = this.update(cx, |model, cx| {
                 model.cores.ops.remove(&id);
                 // The list says which core the server has now.
-                model.reload(cx);
+                let read = model.reread(cx);
                 cx.notify();
                 let Err(error) = done else {
-                    return CoreDone::Changed;
+                    return (CoreDone::Changed, read);
                 };
                 tracing::warn!(server = %id, kind = kind_of(&error), "cannot change the core");
                 let in_front = model.window.is_some()
@@ -118,21 +118,28 @@ impl AppModel {
                     && model.selected().is_some_and(|item| item.id == id);
                 match error {
                     Error::Cancelled => {}
-                    Error::Changing(_) if in_front => return CoreDone::Stale,
-                    error => {
-                        let title = format!("'{}'의 코어를 바꾸지 못했습니다", model.name_of(&id));
-                        model.tell(
-                            Notification::BackupFailed,
-                            &title,
-                            vec![explain(&error)],
-                            cx,
-                        );
-                    }
+                    Error::Changing(_) if in_front => return (CoreDone::Stale, read),
+                    error => model.tell_not_changed(&id, &error, cx),
                 }
-                CoreDone::Failed
+                (CoreDone::Failed, read)
             });
-            ended.unwrap_or(CoreDone::Failed)
+            let Ok((ended, read)) = ended else {
+                return CoreDone::Failed;
+            };
+            // The window that opens anew goes by the server as it is.
+            match ended {
+                CoreDone::Stale => read.await,
+                _ => read.detach(),
+            }
+            ended
         })
+    }
+
+    /// Tells that the core of a server was not changed.
+    pub(crate) fn tell_not_changed(&mut self, id: &str, error: &Error, cx: &mut Context<Self>) {
+        let title = format!("'{}'의 코어를 바꾸지 못했습니다", self.name_of(id));
+        let notices = vec![explain(error)];
+        self.tell(Notification::BackupFailed, &title, notices, cx);
     }
 
     /// Changes the core of a server back, as the user agreed to with `undo`.
@@ -162,11 +169,13 @@ impl AppModel {
                 let Err(error) = done else {
                     return CoreDone::Changed;
                 };
-                // A job that failed is told of with the other backups.
+                // A job that failed is told of with the other backups, but not
+                // one that found the server on.
                 let is_told = |job: &BackupJob| {
                     job.server_id == id
                         && job.work == Work::Restore
-                        && matches!(job.state, JobState::Failed(_))
+                        && matches!(&job.state, JobState::Failed(error)
+                            if !matches!(**error, Error::AlreadyRunning(_)))
                         && !before.contains(&job.id)
                 };
                 let told = model.backend.backup_jobs().borrow().iter().any(is_told);

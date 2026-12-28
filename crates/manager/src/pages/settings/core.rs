@@ -4,7 +4,10 @@
 //! The versions and builds are those of the page for adding a server, which
 //! the window keeps an [`AddForm`] of its own for.
 
-use std::time::SystemTime;
+use std::{
+    mem::{Discriminant, discriminant},
+    time::SystemTime,
+};
 
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
@@ -12,11 +15,13 @@ use gpui_kit::{
     component::WindowExt as _, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    backup::{Stage, Work},
+    Error,
+    backup::Work,
     core_change::{CanChange, Concern, CoreWish, Undo},
     jobs::JobState,
     model::{ArclightLoader, ServerConfig, ServerKind},
     provider::default_build,
+    run::RunState,
 };
 use mcsm_ui::{
     BtnStyle, Chip, IconName, Surface, button, choice_chips, dialog, moving_bar, progress_bar,
@@ -28,7 +33,7 @@ use super::{SettingsPage, remove::once, run::note};
 use crate::{
     app::{AppModel, CoreDemo, CoreDone, CoreOp},
     backend::CoreSeen,
-    downloads::backup_doing,
+    downloads::{backup_doing, can_cancel},
     messages::{Notice, explain},
     pages::{
         add_server::{
@@ -38,6 +43,7 @@ use crate::{
         backup::text::format_backup_time,
         subject, toward,
     },
+    server_menu::{CHECKING, LEFT},
     shell::{kind_name, line},
 };
 
@@ -64,6 +70,17 @@ pub(super) struct CoreRow {
     read_after: Option<(u64, bool)>,
 }
 
+impl CoreRow {
+    /// Forgets the server that was shown. The number of the readings goes on,
+    /// so that a late answer of an earlier visit is not taken for a new one.
+    pub(super) fn forget(&mut self) {
+        *self = CoreRow {
+            asked: self.asked,
+            ..CoreRow::default()
+        };
+    }
+}
+
 /// What the user agreed to in the window.
 #[derive(Clone)]
 struct Agreed {
@@ -87,8 +104,19 @@ fn told_core(config: &ServerConfig) -> String {
     }
 }
 
+/// Why this app cannot stop a server that is on, or may be.
+fn unheld(model: &AppModel, id: &str) -> Option<&'static str> {
+    match model.status_of(id) {
+        Some(RunState::Left { .. }) => Some(LEFT),
+        Some(RunState::Unknown) => Some(CHECKING),
+        _ => None,
+    }
+}
+
+/// Whether the server is on and can be stopped for a change.
 fn is_running(model: &AppModel, id: &str) -> bool {
-    model.status_of(id).is_some_and(|state| !state.is_off())
+    let on = model.status_of(id).is_some_and(|state| !state.is_off());
+    on && unheld(model, id).is_none()
 }
 
 /// "3명이 접속해 있습니다", if someone is on the server.
@@ -110,12 +138,13 @@ fn stops(
 ) -> impl Fn(&App) -> (SharedString, bool) + use<> {
     let (model, id) = (model.clone(), id.to_string());
     move |cx| {
-        let label = if is_running(model.read(cx), &id) {
+        let model = model.read(cx);
+        let label = if is_running(model, &id) {
             stopping
         } else {
             else_
         };
-        (label.into(), true)
+        (label.into(), unheld(model, &id).is_none())
     }
 }
 
@@ -171,7 +200,9 @@ impl SettingsPage {
         cx.spawn_in(window, async move |page, cx| {
             cx.background_executor().timer(later).await;
             let _ = page.update_in(cx, |page, window, cx| match demo {
-                CoreDemo::Window(kind, game) => page.open_core_window(kind, game, window, cx),
+                CoreDemo::Window(kind, game) => {
+                    page.open_core_window(kind, game, window, cx);
+                }
                 CoreDemo::Players => page.ask_players_of_demo(window, cx),
                 CoreDemo::Undo => page.open_undo(window, cx),
                 CoreDemo::Change => page.start_demo_change(window, cx),
@@ -236,17 +267,16 @@ impl SettingsPage {
         game: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Entity<CoreWindow>> {
         if window.has_active_dialog(cx) {
-            return;
+            return None;
         }
-        let Some((server, config)) = self.server.clone().zip(self.config(cx)) else {
-            return;
-        };
+        let (server, config) = self.server.clone().zip(self.config(cx))?;
         let model = self.model.clone();
         let view = cx.new(|cx| CoreWindow::new(model, server, config, kind, game, cx));
         let page = cx.entity().downgrade();
         let (state, chosen) = (view.clone(), view.clone());
+        let opened = view.clone();
         dialog(TITLE)
             .wide()
             .body(move |_, _| view.clone())
@@ -274,14 +304,40 @@ impl SettingsPage {
                 },
             )
             .open(window, cx);
+        Some(opened)
+    }
+
+    /// Opens the window again for a server that turned out to be another, with
+    /// what was chosen in it. Whether it could.
+    fn open_core_anew(
+        &mut self,
+        server: &str,
+        wish: CoreWish,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.front || self.server.as_deref() != Some(server) {
+            return false;
+        }
+        let opened = self.open_core_window(None, None, window, cx);
+        if let Some(opened) = &opened {
+            opened.update(cx, |window, cx| window.choose(wish, cx));
+        }
+        opened.is_some()
     }
 
     /// As a backup of one's own is asked about that goes over the limit.
     fn ask_exceeds(&mut self, agreed: Agreed, window: &mut Window, cx: &mut Context<Self>) {
         let page = cx.entity().downgrade();
         let button_ = stops(&self.model, &agreed.server, "끄고 바꾸기", "바꾸기");
+        let (model, of) = (self.model.clone(), agreed.server.clone());
         dialog(EXCEEDS_TITLE)
-            .text(WOULD_EXCEED)
+            .body(move |_, cx| {
+                let why = unheld(model.read(cx), &of);
+                let mut said = vec![("core-exceeds", WOULD_EXCEED.to_string())];
+                said.extend(why.map(|why| ("core-unheld", why.to_string())));
+                lines(said)
+            })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
                 let (page, agreed) = (page.clone(), agreed.clone());
                 window.defer(cx, move |window, cx| {
@@ -294,14 +350,25 @@ impl SettingsPage {
 
     /// Asks before those who are on the server are put off it.
     fn ask_players(&mut self, agreed: Agreed, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(players) = players_on(self.model.read(cx), &agreed.server) else {
+        if players_on(self.model.read(cx), &agreed.server).is_none() {
             self.start_change(agreed, window, cx);
             return;
-        };
+        }
         let page = cx.entity().downgrade();
+        let button_ = stops(&self.model, &agreed.server, "끄고 바꾸기", "바꾸기");
+        let (model, of) = (self.model.clone(), agreed.server.clone());
         dialog(PLAYERS_TITLE)
-            .text(players)
-            .careful_action("끄고 바꾸기", BtnStyle::Primary, move |window, cx| {
+            .body(move |_, cx| {
+                let model = model.read(cx);
+                let why = unheld(model, &of).map(str::to_string);
+                let said = why.or_else(|| players_on(model, &of));
+                lines(
+                    said.map(|said| ("core-players", said))
+                        .into_iter()
+                        .collect(),
+                )
+            })
+            .live_action(button_, BtnStyle::Primary, move |window, cx| {
                 let (page, agreed) = (page.clone(), agreed.clone());
                 window.defer(cx, move |window, cx| {
                     let _ = page.update(cx, |page, cx| page.start_change(agreed, window, cx));
@@ -317,20 +384,22 @@ impl SettingsPage {
         } = agreed;
         let game = &wish.game;
         let said = format!("{} {game}{} 바꿨습니다", kind_name(wish.kind), toward(game));
-        let done = self
-            .model
-            .update(cx, |model, cx| model.change_core(&server, wish, seen, cx));
+        let model = self.model.clone();
+        let asked = wish.clone();
+        let done = model.update(cx, |model, cx| model.change_core(&server, asked, seen, cx));
         cx.spawn_in(window, async move |page, cx| match done.await {
             CoreDone::Changed => {
                 let _ = cx.update(|window, cx| toast(said).show(window, cx));
             }
-            // Asked anew, with what the server is now.
+            // Asked anew, with what the server is now, or else told.
             CoreDone::Stale => {
-                let _ = page.update_in(cx, |page, window, cx| {
-                    if page.server.as_ref() == Some(&server) {
-                        page.open_core_window(None, None, window, cx);
-                    }
+                let opened = page.update_in(cx, |page, window, cx| {
+                    page.open_core_anew(&server, wish, window, cx)
                 });
+                if !opened.unwrap_or(false) {
+                    let error = Error::Changing(server.clone());
+                    model.update(cx, |model, cx| model.tell_not_changed(&server, &error, cx));
+                }
             }
             CoreDone::Failed => {}
         })
@@ -361,8 +430,11 @@ impl SettingsPage {
                     ("core-undo-back", back.clone()),
                     ("core-undo-first", BACKUP_NOW.to_string()),
                 ];
-                let players = players_on(model.read(cx), &of);
+                let model = model.read(cx);
+                let players = players_on(model, &of);
                 said.extend(players.map(|players| ("core-undo-players", players)));
+                let why = unheld(model, &of);
+                said.extend(why.map(|why| ("core-unheld", why.to_string())));
                 lines(said)
             })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
@@ -407,9 +479,8 @@ impl SettingsPage {
                 Some(fraction) => progress_bar(fraction, name),
                 None => moving_bar(name),
             };
-            // The core that is being got can be given up; what follows cannot.
             let cancel = job
-                .filter(|job| job.stage == Stage::Fetching)
+                .filter(|job| job.work == Work::Core && can_cancel(job))
                 .map(|job| job.id);
             let name = if undoing {
                 "코어 되돌리기 취소"
@@ -437,6 +508,7 @@ impl SettingsPage {
                 }));
             return (notes, control);
         }
+        let held = unheld(model, &id);
         let back = self.core.undo.as_ref().map(|undo| {
             let label = format!(
                 "{} {}{} 되돌리기",
@@ -446,15 +518,20 @@ impl SettingsPage {
             );
             button("undo-core", label, BtnStyle::Secondary)
                 .icon(IconName::Undo2)
-                .disabled(!undo.reachable)
-                .when(!undo.reachable, |this| this.reason(AWAY))
+                .disabled(held.is_some() || !undo.reachable)
+                .when_some(held.or((!undo.reachable).then_some(AWAY)), |this, why| {
+                    this.reason(why)
+                })
                 .on_click(cx.listener(|page, _, window, cx| page.ask_core(true, window, cx)))
         });
         if self.core.undo.as_ref().is_some_and(|undo| !undo.reachable) {
             notes.push(note("core-undo-away", AWAY).text_color(color::WAIT));
         }
+        notes.extend(held.map(|why| note("core-unheld", why).text_color(color::WAIT)));
         let change = button("change-core", "바꾸기", BtnStyle::Secondary)
             .name(CHANGE_NAME)
+            .disabled(held.is_some())
+            .when_some(held, |this, why| this.reason(why))
             .on_click(cx.listener(|page, _, window, cx| page.ask_core(false, window, cx)));
         let control = div()
             .flex()
@@ -478,19 +555,47 @@ enum Answer {
     No(Notice),
 }
 
+/// What of a server the window goes by beside what is chosen in it: not what
+/// it writes, what it uses or how far a job of it is.
+#[derive(PartialEq)]
+struct Facts {
+    config: Option<ServerConfig>,
+    state: Option<Discriminant<RunState>>,
+    /// The job of its backups that is under way.
+    job: Option<u64>,
+}
+
+fn facts(model: &AppModel, id: &str) -> Facts {
+    let item = model.servers().iter().find(|item| item.id == id);
+    let job = model.backup_job_of(id);
+    Facts {
+        config: item.and_then(|item| Some(item.view()?.config.clone())),
+        state: model.status_of(id).map(|state| discriminant(&state)),
+        job: job
+            .filter(|job| matches!(job.state, JobState::Active))
+            .map(|job| job.id),
+    }
+}
+
 /// What is chosen in the window, and what the core says of it.
 struct CoreWindow {
     model: Entity<AppModel>,
     server: String,
-    /// The server as it was when the window came.
+    /// The server as it is, as far as it was heard.
     now: ServerConfig,
+    facts: Facts,
     form: Entity<AddForm>,
-    /// The kinds that cannot be chosen at all, with why.
+    /// The kinds that cannot be chosen at all, with why, and the number of
+    /// the newest asking for them.
     refused: Vec<(ServerKind, SharedString)>,
+    refused_asked: u64,
     /// The wish that was asked about last, and the number of that asking.
     wish: Option<CoreWish>,
     asked: u64,
+    /// What is shown, and the number of the asking it answers: an older one
+    /// stays in sight while the server is asked about anew.
     answer: Answer,
+    answered: u64,
     _heard: [Subscription; 2],
 }
 
@@ -516,13 +621,78 @@ impl CoreWindow {
         });
         let heard = [
             cx.observe(&form, |window, _, cx| window.follow(cx)),
-            // Whether the server is on goes into the button.
-            cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.observe(&model, |window, _, cx| window.heed(cx)),
         ];
-        let refused = backend.refused_core_kinds(&server);
+        let facts = facts(model.read(cx), &server);
+        let mut window = CoreWindow {
+            model,
+            server,
+            now,
+            facts,
+            form,
+            refused: Vec::new(),
+            refused_asked: 0,
+            wish: None,
+            asked: 0,
+            answer: Answer::Asking,
+            answered: 0,
+            _heard: heard,
+        };
+        window.ask_refused(cx);
+        window.follow(cx);
+        window
+    }
+
+    /// Chooses what was chosen in the window before this one.
+    fn choose(&mut self, wish: CoreWish, cx: &mut Context<Self>) {
+        self.form.update(cx, |form, cx| {
+            form.set_kind(wish.kind, cx);
+            if let Some(loader) = wish.loader {
+                form.set_loader(loader, cx);
+            }
+            form.set_game(wish.game, cx);
+            if let Some(build) = wish.build {
+                form.set_build(build, cx);
+            }
+        });
+    }
+
+    /// Takes over how the server is by now, and asks anew if that is another.
+    fn heed(&mut self, cx: &mut Context<Self>) {
+        let facts = facts(self.model.read(cx), &self.server);
+        if facts != self.facts {
+            let was = &self.facts;
+            let kind = |facts: &Facts| facts.config.as_ref().map(|config| config.kind);
+            // What the world is like can be another after a run or a job.
+            let world = facts.state != was.state || facts.job != was.job;
+            let world = world || kind(&facts) != kind(was);
+            if let Some(config) = &facts.config {
+                self.now = config.clone();
+            }
+            self.facts = facts;
+            if world {
+                self.ask_refused(cx);
+            }
+            if let Some(wish) = self.wish.clone() {
+                self.asked += 1;
+                self.ask(wish, cx);
+            }
+        }
+        // Whether the server is on goes into the button.
+        cx.notify();
+    }
+
+    fn ask_refused(&mut self, cx: &mut Context<Self>) {
+        self.refused_asked += 1;
+        let asked = self.refused_asked;
+        let backend = self.model.read(cx).backend();
+        let refused = backend.refused_core_kinds(&self.server);
         cx.spawn(async move |window, cx| {
             let refused = refused.await;
             let _ = window.update(cx, |window, cx| {
+                if window.refused_asked != asked {
+                    return;
+                }
                 window.refused = refused
                     .into_iter()
                     .map(|(kind, why)| (kind, explain(&why).what.into()))
@@ -531,19 +701,6 @@ impl CoreWindow {
             });
         })
         .detach();
-        let mut window = CoreWindow {
-            model,
-            server,
-            now,
-            form,
-            refused: Vec::new(),
-            wish: None,
-            asked: 0,
-            answer: Answer::Asking,
-            _heard: heard,
-        };
-        window.follow(cx);
-        window
     }
 
     /// Takes over what is chosen by now, and asks about it if it is another
@@ -578,6 +735,7 @@ impl CoreWindow {
                 if window.asked != asked {
                     return;
                 }
+                window.answered = asked;
                 window.answer = match answer {
                     CanChange::Yes {
                         concerns,
@@ -631,6 +789,9 @@ impl CoreWindow {
         else {
             return None;
         };
+        if self.answered != self.asked || unheld(self.model.read(cx), &self.server).is_some() {
+            return None;
+        }
         let form = self.form.read(cx);
         // Without a list the newest is taken, if it cannot be read at all.
         let builds = match form.builds() {
@@ -796,7 +957,11 @@ impl CoreWindow {
     }
 
     /// What is to be known before it is pressed.
-    fn warnings(&self) -> Vec<Div> {
+    fn warnings(&self, cx: &App) -> Vec<Div> {
+        // Nothing else is of any use while the app cannot stop the server.
+        if let Some(why) = unheld(self.model.read(cx), &self.server) {
+            return vec![warning("core-unheld", why)];
+        }
         match &self.answer {
             Answer::Asking => Vec::new(),
             Answer::No(why) => vec![warning("core-refused", format!("{} {}", why.what, why.fix))],
@@ -907,7 +1072,7 @@ fn warning(id: &'static str, said: impl Into<SharedString>) -> Div {
 
 impl Render for CoreWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let warnings = self.warnings();
+        let warnings = self.warnings(cx);
         div()
             .id("core-window")
             .flex()

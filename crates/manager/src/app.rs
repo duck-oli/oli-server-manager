@@ -1583,6 +1583,11 @@ impl AppModel {
 
     /// Reads the list of servers again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reread(cx).detach();
+    }
+
+    /// As [`Self::reload`], for who goes on once the list is read.
+    pub(crate) fn reread(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.lists_asked += 1;
         let asked = self.lists_asked;
         let servers = self.backend.servers();
@@ -1595,7 +1600,6 @@ impl AppModel {
                 }
             });
         })
-        .detach();
     }
 
     fn apply_servers(&mut self, entries: Vec<ServerEntry>, cx: &mut Context<Self>) {

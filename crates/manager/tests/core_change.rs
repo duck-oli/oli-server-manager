@@ -4,6 +4,10 @@
 use std::{
     cell::Cell,
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -18,11 +22,11 @@ use mcsm_core::{
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, CoreWish, Undo, Why},
     jobs::JobState,
-    model::ServerKind,
+    model::{ArclightLoader, ServerKind},
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, CoreSeen, Desktop, Notification, Page,
+    AppModel, CoreSeen, Desktop, Notification, Page, Question,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -31,6 +35,11 @@ use serde_json::Value as Json;
 
 const OAK: &str = "oak";
 const CHANGE: &str = "서버의 코어 바꾸기";
+const UNDO: &str = "Vanilla 26.3으로 되돌리기";
+const LEFT: &str = "구동기 밖에서 켜져 있습니다";
+const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
+const NOT_CHANGED: &str = "'참나무 마을'의 코어를 바꾸지 못했습니다";
+const NOT_UNDONE: &str = "'참나무 마을'의 코어를 되돌리지 못했습니다";
 const BACKUP_FIRST: &str = "바꾸기 전에 서버 전체를 백업합니다.";
 const PLUGINS: &str = "Vanilla에서는 지금 쓰는 플러그인이 작동하지 않습니다. 파일은 그대로 둡니다.";
 const OLDER: &str = "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다.";
@@ -233,6 +242,41 @@ impl Run {
             _ => None,
         });
         changes.collect()
+    }
+
+    /// Whether the answer of the dialog in front cannot be pressed.
+    fn answer_off(&self, cx: &mut TestAppContext, label: &str) -> bool {
+        self.step(cx, |window, _| {
+            let found = window
+                .find_all_by_label(label)
+                .into_iter()
+                .find(|found| format!("{:?}", found.path()).contains("dialog-"))
+                .unwrap_or_else(|| panic!("no answer is called {label}"));
+            found.disabled() == Some(true)
+        })
+    }
+
+    /// The titles of all that went wrong and was told, each closed once read.
+    fn told(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let mut told = Vec::new();
+        cx.update(|cx| {
+            self.model.update(cx, |model, cx| {
+                while let Some((number, question)) = model.question() {
+                    if let Question::Failed { title, .. } = question {
+                        told.push(title.clone());
+                    }
+                    model.answer(number, false, cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+        told
+    }
+
+    /// The list of the servers is read again.
+    fn reload(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| self.model.update(cx, |model, cx| model.reload(cx)));
+        cx.run_until_parked();
     }
 
     fn asked(&self) -> usize {
@@ -680,4 +724,332 @@ fn a_change_of_the_core_holds_up_the_end_of_the_app(cx: &mut TestAppContext) {
     run.backend.set_backup_jobs(vec![core_job(Stage::Fetching)]);
     cx.run_until_parked();
     assert!(cx.read(|cx| run.model.read(cx).held_by_backups()));
+}
+
+#[gpui_kit::test]
+fn a_change_can_be_cancelled_elsewhere_only_while_the_core_is_got(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    let cancel = "참나무 마을 코어 바꾸기 취소";
+    run.backend.set_backup_jobs(vec![core_job(Stage::Saving)]);
+    cx.run_until_parked();
+
+    let list = run.names(cx);
+    let list = list.into_iter().find(|name| name.starts_with("다운로드"));
+    let list = list.expect("the button of the list of downloads");
+    run.click(cx, &list);
+    assert!(!run.has(cx, cancel), "in the list of downloads");
+    run.backend.set_backup_jobs(vec![core_job(Stage::Fetching)]);
+    cx.run_until_parked();
+    assert!(run.has(cx, cancel));
+    run.press(cx, "escape");
+
+    run.click(cx, "백업");
+    assert!(run.has(cx, "취소"));
+    run.backend.set_backup_jobs(vec![core_job(Stage::Saving)]);
+    cx.run_until_parked();
+    assert!(!run.has(cx, "취소"), "on the page of the backups");
+}
+
+#[gpui_kit::test]
+fn an_undo_that_cannot_stop_the_server_is_told_once(cx: &mut TestAppContext) {
+    for (error, title) in [
+        (Error::AlreadyRunning(OAK.to_string()), NOT_UNDONE),
+        // Told with the other backups, and not a second time.
+        (
+            Error::NoRoom {
+                need: 2 << 30,
+                free: 1 << 20,
+            },
+            "'참나무 마을'을 되살리지 못했습니다",
+        ),
+    ] {
+        let demo = DemoBackend::changed_core_mockup();
+        demo.set_state(OAK, RunState::Stopped);
+        let run = settings_of(cx, demo);
+        run.backend.hold_core_change();
+        let failed = match &error {
+            Error::AlreadyRunning(id) => Error::AlreadyRunning(id.clone()),
+            _ => Error::NoRoom {
+                need: 2 << 30,
+                free: 1 << 20,
+            },
+        };
+        run.backend.fail_next_backup(error);
+        run.click(cx, UNDO);
+        run.answer(cx, "되돌리기");
+        // As the core lists it: a job that failed.
+        run.backend.set_backup_jobs(vec![BackupJob {
+            work: Work::Restore,
+            state: JobState::Failed(Arc::new(failed)),
+            ..core_job(Stage::Waiting)
+        }]);
+        cx.run_until_parked();
+        run.backend.release_core_change();
+        cx.run_until_parked();
+        assert_eq!(run.told(cx), [title]);
+    }
+}
+
+#[gpui_kit::test]
+fn a_server_the_app_cannot_stop_is_not_offered_to_be_stopped(cx: &mut TestAppContext) {
+    let demo = DemoBackend::changed_core_mockup();
+    let run = settings_of(cx, demo);
+    run.backend.leave_running(OAK, SystemTime::now());
+    cx.run_until_parked();
+    assert!(run.disabled(cx, CHANGE));
+    assert!(run.disabled(cx, UNDO));
+    assert!(run.shows(cx, LEFT), "{:?}", run.names(cx));
+
+    run.backend.set_state(OAK, RunState::Unknown);
+    cx.run_until_parked();
+    assert!(run.disabled(cx, CHANGE));
+    assert!(run.shows(cx, CHECKING), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_server_that_is_left_while_the_window_is_open_turns_the_button_off(cx: &mut TestAppContext) {
+    let run = settings_of(cx, DemoBackend::core_mockup());
+    run.click(cx, CHANGE);
+    assert!(!run.answer_off(cx, "끄고 바꾸기"));
+
+    run.backend.leave_running(OAK, SystemTime::now());
+    cx.run_until_parked();
+    assert!(!run.has(cx, "끄고 바꾸기"));
+    assert!(run.answer_off(cx, "바꾸기"));
+    assert!(run.shows(cx, LEFT), "{:?}", run.names(cx));
+    run.answer(cx, "바꾸기");
+    assert!(run.changes().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_server_that_is_left_while_the_undo_is_asked_turns_the_button_off(cx: &mut TestAppContext) {
+    let run = settings_of(cx, DemoBackend::changed_core_mockup());
+    run.click(cx, UNDO);
+    assert!(!run.answer_off(cx, "끄고 되돌리기"));
+
+    run.backend.leave_running(OAK, SystemTime::now());
+    cx.run_until_parked();
+    assert!(!run.has(cx, "끄고 되돌리기"));
+    assert!(run.answer_off(cx, "되돌리기"));
+    assert!(run.shows(cx, LEFT), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_window_that_is_open_follows_the_state_of_the_server(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    let elsewhere = Arc::new(AtomicBool::new(false));
+    let now = elsewhere.clone();
+    run.backend.set_core_answers(move |_| {
+        if now.load(Ordering::SeqCst) {
+            CanChange::No(Error::RunsElsewhere(OAK.to_string()))
+        } else {
+            CanChange::Yes {
+                concerns: Vec::new(),
+                may_exceed: false,
+                seen: CoreSeen::stand_in(0),
+            }
+        }
+    });
+    run.click(cx, CHANGE);
+    run.click(cx, "Purpur");
+    assert!(!run.answer_off(cx, "바꾸기"));
+    let asked = run.asked();
+
+    elsewhere.store(true, Ordering::SeqCst);
+    let crashed = RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+    run.backend.set_state(OAK, crashed);
+    cx.run_until_parked();
+    assert_eq!(run.asked(), asked + 1);
+    assert!(run.answer_off(cx, "바꾸기"));
+    let why = mcsm_manager::explain(&Error::RunsElsewhere(OAK.to_string()));
+    assert!(run.shows(cx, &why.what), "{:?}", run.names(cx));
+    assert!(run.selected(cx, "Purpur"), "what was chosen stays");
+}
+
+#[gpui_kit::test]
+fn a_window_that_is_open_follows_the_config_of_the_server(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, CHANGE);
+    assert!(!run.answer_off(cx, "바꾸기"));
+
+    // It has the build by now that the window has chosen.
+    run.backend
+        .alter_config(OAK, |config| config.build = "95".to_string());
+    run.reload(cx);
+    assert_eq!(run.value(cx, "빌드"), "95 (최신, 지금)");
+    assert!(run.answer_off(cx, "바꾸기"));
+}
+
+#[gpui_kit::test]
+fn until_the_new_answer_the_button_is_off_and_the_rest_stays(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.set_core_answers(concerns_of);
+    run.click(cx, CHANGE);
+    run.click(cx, "Vanilla");
+    assert!(!run.answer_off(cx, "바꾸기"));
+
+    run.backend.hold_core_answers();
+    let asked = run.asked();
+    run.backend.set_state(OAK, RunState::Unknown);
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.backend
+        .alter_config(OAK, |config| config.memory_mb += 1024);
+    run.reload(cx);
+    assert!(run.asked() > asked);
+    assert!(run.answer_off(cx, "바꾸기"));
+    assert!(run.shows(cx, PLUGINS), "{:?}", run.names(cx));
+    assert!(run.selected(cx, "Vanilla"));
+
+    for _ in asked..run.asked() {
+        run.backend.release_core_answer(0);
+    }
+    cx.run_until_parked();
+    assert!(!run.answer_off(cx, "바꾸기"));
+}
+
+#[gpui_kit::test]
+fn nothing_is_asked_again_for_a_line_of_the_log_or_a_reading(cx: &mut TestAppContext) {
+    let run = settings_of(cx, DemoBackend::core_mockup());
+    run.click(cx, CHANGE);
+    let asked = run.asked();
+    run.backend
+        .push_line(OAK, mcsm_core::run::Level::Info, "Saved the game");
+    run.backend.set_overview(OAK, Default::default());
+    cx.run_until_parked();
+    assert_eq!(run.asked(), asked);
+
+    // A job of the server comes: that is another matter, how far it is not.
+    let manual = |done| BackupJob {
+        work: Work::Manual,
+        done,
+        total: Some(10),
+        ..core_job(Stage::Copying)
+    };
+    run.backend.set_backup_jobs(vec![manual(1)]);
+    cx.run_until_parked();
+    assert_eq!(run.asked(), asked + 1);
+    run.backend.set_backup_jobs(vec![manual(2)]);
+    cx.run_until_parked();
+    assert_eq!(run.asked(), asked + 1);
+}
+
+#[gpui_kit::test]
+fn the_kinds_that_are_refused_are_asked_again_as_the_server_is_another(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, CHANGE);
+    assert!(!run.disabled(cx, "Spigot"));
+    run.backend
+        .set_refused_kinds(vec![(ServerKind::Spigot, Why::NotTried)]);
+    run.backend.set_state(OAK, RunState::Unknown);
+    cx.run_until_parked();
+    assert!(run.disabled(cx, "Spigot"));
+}
+
+#[gpui_kit::test]
+fn a_window_that_opens_anew_has_the_config_that_was_read_anew(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, CHANGE);
+    // Another build than the server's own, chosen by hand.
+    run.choose(cx, "빌드", "94");
+    // It has that one by now, which nobody was told.
+    run.backend
+        .alter_config(OAK, |config| config.build = "94".to_string());
+    run.backend.outdate_core_answers();
+    run.backend.hold_list();
+    run.answer(cx, "바꾸기");
+    assert!(!run.has(cx, "코어 바꾸기"), "not before the list is read");
+
+    run.backend.release_list();
+    cx.run_until_parked();
+    assert!(run.has(cx, "코어 바꾸기"), "{:?}", run.names(cx));
+    assert_eq!(run.value(cx, "빌드"), "94 (지금)", "what was chosen stays");
+    assert!(run.answer_off(cx, "바꾸기"));
+}
+
+#[gpui_kit::test]
+fn a_window_that_cannot_open_anew_is_told(cx: &mut TestAppContext) {
+    // Another dialog is in the way.
+    let run = stopped(cx);
+    run.click(cx, CHANGE);
+    run.backend.hold_core_change();
+    run.backend.outdate_core_answers();
+    run.answer(cx, "바꾸기");
+    run.step(cx, |window, cx| mcsm_ui::dialog("다른 것").open(window, cx));
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    assert_eq!(run.told(cx), [NOT_CHANGED]);
+
+    // The page is left while the list is read.
+    let run = stopped(cx);
+    run.click(cx, CHANGE);
+    run.backend.outdate_core_answers();
+    run.backend.hold_list();
+    run.answer(cx, "바꾸기");
+    run.click(cx, "현황");
+    run.backend.release_list();
+    cx.run_until_parked();
+    assert_eq!(run.told(cx), [NOT_CHANGED]);
+}
+
+#[gpui_kit::test]
+fn a_late_answer_about_the_undo_of_an_earlier_visit_is_dropped(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    demo.hold_core_undos();
+    // Asked while there is nothing to go back to, and not answered yet.
+    let run = settings_of(cx, demo);
+    run.click(cx, "모드 실험실, 꺼짐");
+    run.backend.set_core_undo(OAK, Some(undo_to_vanilla(true)));
+    // Heard while the other server is shown.
+    cx.run_until_parked();
+    run.click(cx, "참나무 마을, 꺼짐");
+    while run.backend.release_newest_core_undo() {
+        cx.run_until_parked();
+    }
+    assert!(run.has(cx, UNDO), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn the_players_question_reads_who_is_on_live(cx: &mut TestAppContext) {
+    let run = settings_of(cx, DemoBackend::core_mockup());
+    run.click(cx, CHANGE);
+    run.answer(cx, "끄고 바꾸기");
+    assert!(
+        run.shows(cx, "4명이 접속해 있습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+
+    let mut overview = mcsm_core::metrics::Overview::default();
+    overview.players.online = 5;
+    run.backend.set_overview(OAK, overview);
+    cx.run_until_parked();
+    assert!(
+        run.shows(cx, "5명이 접속해 있습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+
+    // It is off by itself: there is nothing to stop.
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "명이 접속해 있습니다"));
+    assert!(!run.has(cx, "끄고 바꾸기"));
+}
+
+#[gpui_kit::test]
+fn an_arclight_loader_is_chosen_and_asked_with(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, CHANGE);
+    run.click(cx, "Arclight");
+    run.click(cx, "NeoForge 로더");
+    assert!(run.selected(cx, "NeoForge 로더"));
+    run.answer(cx, "바꾸기");
+    let changes = run.changes();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].0.kind, ServerKind::Arclight);
+    assert_eq!(changes[0].0.loader, Some(ArclightLoader::NeoForge));
 }

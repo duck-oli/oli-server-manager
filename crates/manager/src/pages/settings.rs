@@ -270,7 +270,7 @@ impl SettingsPage {
         self.notes.clear();
         self.failures.clear();
         self.removal = None;
-        self.core = core::CoreRow::default();
+        self.core.forget();
     }
 
     /// Looks for the settings files again and reads them.

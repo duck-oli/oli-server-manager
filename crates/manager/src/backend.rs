@@ -36,9 +36,8 @@ use mcsm_core::{
         place::BadPlace,
     },
     catalog::{Cached, Catalog},
-    config::load,
     config::{self, Change, ConfigFile, Document},
-    core_change::{CanChange, CoreWish, Undo as CoreUndo, Verdict, world_moves},
+    core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
@@ -1735,24 +1734,15 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, Vec::new, move || {
             let refused = store.with_server(&id, |server| {
                 // Of one that runs, the world it was started with.
-                let level = supervisor.world(&id).or_else(|| {
-                    let properties = load(&server.dir).ok()?;
-                    let name = properties.get("level-name");
-                    name.filter(|name| !name.is_empty()).map(str::to_string)
-                });
-                let level = level.unwrap_or_else(|| "world".to_string());
+                let running = supervisor.world(&id);
                 let versions = catalog.versions(ServerKind::Vanilla, None).items;
                 let from = server.config.kind;
-                let refused = KINDS.into_iter().filter(|to| *to != from).filter_map(|to| {
-                    // What cannot be looked at is told of when it is asked for.
-                    match world_moves(&server.dir, &level, from, to, &versions) {
-                        Ok(Verdict::Refused(why)) => Some((to, Error::CoreChangeRefused(why))),
-                        _ => None,
-                    }
-                });
-                Ok(refused.collect())
+                Ok(refused_kinds(&server.dir, running, from, &KINDS, &versions))
             });
-            refused.unwrap_or_default()
+            let refused = refused.unwrap_or_default().into_iter();
+            refused
+                .map(|(kind, why)| (kind, Error::CoreChangeRefused(why)))
+                .collect()
         })
     }
 

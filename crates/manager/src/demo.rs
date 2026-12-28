@@ -248,6 +248,8 @@ struct DemoBackups {
     held_core_answers: Option<VecDeque<watch::Sender<bool>>>,
     /// Holds back the end of a change and of an undo.
     held_core_change: Option<watch::Sender<bool>>,
+    /// The readings of an undo that are held back, oldest first, once they are.
+    held_core_undos: Option<VecDeque<watch::Sender<bool>>>,
     /// The kinds a world cannot be taken to.
     refused_kinds: Vec<(ServerKind, Why)>,
     /// How many cores are kept, and what they take.
@@ -1398,6 +1400,28 @@ impl DemoBackend {
         if let Some(gate) = self.lock().backups.held_core_change.take() {
             gate.send_replace(false);
         }
+    }
+
+    /// From now on a reading of what a core can be changed back to is not
+    /// answered until it is let go.
+    pub fn hold_core_undos(&self) {
+        self.lock().backups.held_core_undos = Some(VecDeque::new());
+    }
+
+    /// Lets go the newest reading that is held back, if one is.
+    pub fn release_newest_core_undo(&self) -> bool {
+        let mut inner = self.lock();
+        let held = inner.backups.held_core_undos.as_mut();
+        let Some(gate) = held.and_then(VecDeque::pop_back) else {
+            return false;
+        };
+        gate.send_replace(false);
+        true
+    }
+
+    /// Another config for a server, of which nobody is told.
+    pub fn alter_config(&self, id: &str, alter: impl FnOnce(&mut ServerConfig)) {
+        self.with_server_mut(id, |server| alter(&mut server.config));
     }
 
     /// The kinds that no server can be changed to, as if for its world.
@@ -2792,12 +2816,14 @@ impl Backend for DemoBackend {
     fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {
         self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen.clone()));
         let mut inner = self.lock();
+        let held = inner.backups.held_core_change.as_ref();
+        let gate = held.map(watch::Sender::subscribe);
         if let Some(error) = inner.backups.error.take() {
-            return ready(Err(error));
+            return past(gate, Err(error));
         }
         // Only the server that the user was told of.
         if seen != CoreSeen::stand_in(inner.backups.core_changes) {
-            return ready(Err(Error::Changing(id.to_string())));
+            return past(gate, Err(Error::Changing(id.to_string())));
         }
         inner.backups.core_changes += 1;
         let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) else {
@@ -2823,14 +2849,22 @@ impl Backend for DemoBackend {
     }
 
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
-        ready(self.lock().backups.undos.get(id).cloned())
+        let mut inner = self.lock();
+        let undo = inner.backups.undos.get(id).cloned();
+        let gate = inner.backups.held_core_undos.as_mut().map(|held| {
+            let gate = watch::Sender::new(true);
+            held.push_back(gate.clone());
+            gate.subscribe()
+        });
+        past(gate, undo)
     }
 
     fn undo_core(&self, id: &str, agreed: CoreUndo) -> Fut<Result<()>> {
         self.call(Call::UndoCore(id.to_string()));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
-            return ready(Err(error));
+            let held = inner.backups.held_core_change.as_ref();
+            return past(held.map(watch::Sender::subscribe), Err(error));
         }
         // Only what the user was told of.
         if inner.backups.undos.get(id) != Some(&agreed) {

@@ -204,6 +204,9 @@ impl AppSettingsPage {
     }
 
     fn empty_cores(&mut self, cx: &mut Context<Self>) {
+        if self.kept.emptying {
+            return;
+        }
         let emptied = self.model.read(cx).backend().empty_cores();
         self.kept.emptying = true;
         cx.notify();
@@ -650,5 +653,51 @@ impl Render for AppSettingsPage {
                     }),
             );
         with_scrollbar(cards, "app-settings-bar", &self.scroll, Pixels::ZERO).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+    use crate::{
+        Desktop, Notification,
+        demo::{Call, DemoBackend},
+    };
+
+    struct NoDesktop;
+
+    impl Desktop for NoDesktop {
+        fn quit(&self, _: &mut App) {}
+        fn notify(&self, _: Notification) {}
+        fn set_live(&self, _: usize) {}
+        fn has_tray(&self) -> bool {
+            true
+        }
+        fn minimize(&self, _: &mut Window) {}
+    }
+
+    /// Also where the button is pressed before it is drawn as dimmed.
+    #[gpui_kit::test]
+    fn the_kept_cores_are_not_emptied_twice_at_a_time(cx: &mut TestAppContext) {
+        cx.update(mcsm_ui::init);
+        let backend = Rc::new(DemoBackend::settings_mockup());
+        let model = cx.update(|cx| AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx));
+        let page = cx.add_window({
+            let model = model.clone();
+            |window, cx| AppSettingsPage::new(model, window, cx)
+        });
+        page.update(cx, |page, _, cx| {
+            page.empty_cores(cx);
+            page.empty_cores(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let calls = backend.calls().into_iter();
+        let emptied = calls.filter(|call| matches!(call, Call::EmptyCores));
+        assert_eq!(emptied.count(), 1);
     }
 }
