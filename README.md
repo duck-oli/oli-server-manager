@@ -10,17 +10,17 @@
 
 ## 지금 되는 것
 
-다섯 단계로 만들고 있고, 지금은 1단계입니다. 버전은 0.1.1입니다.
+다섯 단계로 만들고 있고, 지금은 2단계까지 만들었습니다. 버전은 0.2.0입니다.
 
 | 단계 | 내용 | 상태 |
 |---|---|---|
 | 1 | 서버 설치, 실행, 콘솔, 성능, 파일, 설정 | 만들었고 실제 서버로 확인함 |
-| 2 | 백업과 예약 | 만들었음 |
+| 2 | 백업과 예약 | 만들었고 실제 서버로 확인함 |
 | 3 | 모드, 플러그인, 리소스팩 찾아서 넣기 | 아직 없음 |
 | 4 | 집 밖에서 접속 | 아직 없음 |
 | 5 | 친구가 쓰는 런처(oli launcher) | 아직 없음 |
 
-실제 서버로 확인한 결과와 확인하지 못한 것은 [docs/verification/stage-1.md](docs/verification/stage-1.md)에 적습니다.
+실제 서버로 확인한 결과와 확인하지 못한 것은 [docs/verification/stage-1.md](docs/verification/stage-1.md)와 [docs/verification/stage-2.md](docs/verification/stage-2.md)에 적습니다.
 
 1단계에 들어 있는 것:
 
@@ -151,7 +151,7 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 | NeoForge (`maven.neoforged.net`) | NeoForge |
 | GitHub (`api.github.com`, `github.com`) | Arclight, 이 앱의 새 버전 |
 
-- 요청에는 앱 이름과 버전(`mc-server-manager/0.1.1`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
+- 요청에는 앱 이름과 버전(`mc-server-manager/0.2.0`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
 - 사용 기록을 모아 보내는 기능은 없습니다.
 - Fabric, Quilt, Forge, NeoForge의 설치 프로그램과 BuildTools, 그리고 켜진 서버는 각자 만든 곳의 프로그램입니다. 필요한 파일을 스스로 더 받거나 다른 곳에 연결할 수 있습니다.
 - Spigot을 만들 때 BuildTools는 `%USERPROFILE%\.m2`에 라이브러리를 약 170MB 받아 두고, `%USERPROFILE%\.config\jgit\config`에 설정 몇 줄을 적습니다. 앱은 이 둘을 지우지 않습니다. Maven이나 JGit을 쓰는 다른 프로그램이 없으면 지워도 됩니다. Spigot을 다시 만들면 또 생깁니다.
