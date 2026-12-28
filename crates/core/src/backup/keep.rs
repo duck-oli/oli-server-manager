@@ -19,6 +19,70 @@ pub struct Weighed {
     pub pieces: Vec<(PieceId, u64)>,
 }
 
+/// What the automatic backups of one server take, for a limit of the room: all
+/// that is needed of their pieces, which are too many to keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Weight {
+    /// What the pieces take that a backup uses.
+    pub bytes: u64,
+    /// The latest time one of them has.
+    pub latest: Option<SystemTime>,
+    /// Those that may go, the oldest first.
+    pub may_go: Vec<MayGo>,
+}
+
+/// A backup that may go for the room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MayGo {
+    pub id: String,
+    pub at: SystemTime,
+    /// What it frees once those before it are gone: the pieces that no later one
+    /// uses, and none that stays.
+    pub frees: u64,
+}
+
+impl Weight {
+    /// The backups to delete, the oldest first, until all take no more than
+    /// `limit` with the `other_bytes` that are not theirs, or none that may go is
+    /// left: what `over_limit` gives.
+    pub fn over(&self, other_bytes: u64, limit: u64) -> Vec<String> {
+        let mut total = other_bytes + self.bytes;
+        let mut gone = Vec::new();
+        for backup in &self.may_go {
+            if total <= limit {
+                break;
+            }
+            total -= backup.frees;
+            gone.push(backup.id.clone());
+        }
+        gone
+    }
+}
+
+/// What `over_total` gives, of servers that were weighed one after the other.
+pub fn over_all(all: &[(String, Weight)], other_bytes: u64, limit: u64) -> Vec<(String, String)> {
+    let weights = all.iter().map(|(_, weight)| weight.bytes);
+    let mut total = other_bytes + weights.sum::<u64>();
+    let mut may_go: Vec<(&String, &MayGo)> = all
+        .iter()
+        .flat_map(|(server, weight)| weight.may_go.iter().map(move |backup| (server, backup)))
+        .collect();
+    // Of those of one moment the id of the server decides, not the order they
+    // are given in: what is planned first is then also what goes first.
+    may_go.sort_by(|(of, a), (other, b)| {
+        (a.at, super::auto::order(&a.id), of).cmp(&(b.at, super::auto::order(&b.id), other))
+    });
+    let mut gone = Vec::new();
+    for (server, backup) in may_go {
+        if total <= limit {
+            break;
+        }
+        total -= backup.frees;
+        gone.push((server.clone(), backup.id.clone()));
+    }
+    gone
+}
+
 /// The backups made more than `days` before `now`, the oldest first. The newest
 /// stays however old it is.
 pub fn too_old(all: &[Weighed], now: SystemTime, days: u32) -> Vec<String> {
@@ -121,7 +185,7 @@ pub fn over_total(
 /// All but the kept ones and the one made last, the oldest first. The one with
 /// the highest number may be the last, and so may the one with the latest time:
 /// both stay.
-fn removable(all: &[Weighed]) -> Vec<&Weighed> {
+pub(super) fn removable(all: &[Weighed]) -> Vec<&Weighed> {
     let last = [
         all.iter().max_by_key(|backup| made(backup)),
         all.iter().max_by_key(|backup| latest(backup)),

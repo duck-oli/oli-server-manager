@@ -153,12 +153,18 @@ impl AppModel {
         }
     }
 
-    /// Something about the backups may be different: what a page has read of them
-    /// is read again, and it is looked whether a server may not be saving.
+    /// Something about the backups may be different: those on the screen are
+    /// read again, and it is looked whether a server may not be saving.
     fn backups_changed(&mut self, cx: &mut Context<Self>) {
-        let shown: Vec<String> = self.backups.overviews.keys().cloned().collect();
-        for id in shown {
-            self.load_backups(&id, cx);
+        // Reading them takes long with many backups of a large world. Those of
+        // the other servers are read when their page is opened, and are not
+        // kept until then.
+        let selected = self.selected().map(|item| item.id.clone());
+        let of_selected = |id: &String| Some(id) == selected.as_ref();
+        self.backups.overviews.retain(|id, _| of_selected(id));
+        self.backups.errors.retain(|id, _| of_selected(id));
+        if self.window.is_some() && self.page == Page::Backup {
+            self.load_selected_backups(cx);
         }
         let not_saving = self.backend.maybe_not_saving();
         cx.spawn(async move |this, cx| {

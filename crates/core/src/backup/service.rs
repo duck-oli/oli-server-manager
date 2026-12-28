@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::auto::{locked, name_of};
 use super::full::{self, FullMade, in_background, part_in};
-use super::keep::{Weighed, made, over_limit, over_total, too_old};
+use super::keep::{Weighed, Weight, made, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
@@ -407,7 +407,7 @@ impl Backups {
             };
             let home = this.open(&id, &dir)?;
             let now = SystemTime::now();
-            let (mut all, can_be_limited) = weighed(&home)?;
+            let mut all = home.weigh_readable()?;
             let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
                 return Ok(0);
             };
@@ -416,16 +416,19 @@ impl Backups {
                 at: now,
                 number: Some(newest.number.map_or(1, |number| number.saturating_add(1))),
                 kept: false,
-                pieces: newest.pieces.clone(),
+                pieces: Vec::new(),
             });
             let old: HashSet<String> = match plan.keep_days {
                 Some(days) => too_old(&all, now, days).into_iter().collect(),
                 None => HashSet::new(),
             };
-            all.retain(|backup| !old.contains(&backup.id));
+            // While a list cannot be read only the age counts, as in `tidy`.
             let too_much = match this.limit_of(&plan) {
-                Some(limit) if can_be_limited => over_limit(&all, beside_pieces(&home)?, limit),
-                _ => Vec::new(),
+                Some(limit) => match home.weight(&old, Some(now))? {
+                    Some(weight) => weight.over(beside_pieces(&home)?, limit),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
             };
             Ok(old.len() + too_much.len())
         })
@@ -828,13 +831,16 @@ impl Backups {
             }
         };
         if let Some(days) = plan.keep_days {
-            delete(too_old(&weighed(home)?.0, SystemTime::now(), days));
+            delete(too_old(&home.weigh_readable()?, SystemTime::now(), days));
         }
         home.sweep()?;
+        // The last one from before a restore stays, as with the limit of all
+        // servers: the world as it was then is only in that one. While a list
+        // cannot be read, deleting for the room frees nothing.
         if let Some(limit) = self.limit_of(&plan)
-            && let (all, true) = weighed(home)?
+            && let Some(weight) = home.weight(&HashSet::new(), None)?
         {
-            let too_much = over_limit(&all, beside_pieces(home)?, limit);
+            let too_much = weight.over(beside_pieces(home)?, limit);
             if !too_much.is_empty() {
                 delete(too_much);
                 home.sweep()?;
@@ -1117,15 +1123,17 @@ impl Backups {
         let Some(first) = limit() else {
             return 0;
         };
+        // Of each server only what its backups take and what each would free:
+        // their pieces are looked at for one server at a time.
         let mut all = Vec::new();
         let mut others = HashMap::new();
         for id in self.ctx.store.ids() {
-            if let Some((autos, other)) = self.counted(&id, |_, autos, other| (autos, other)) {
-                all.push((id.clone(), autos));
+            if let Some((weight, other)) = self.counted(&id, |_, weight, other| (weight, other)) {
+                all.push((id.clone(), weight));
                 others.insert(id, other);
             }
         }
-        let too_much = over_total(&all, others.values().sum(), first);
+        let too_much = over_all(&all, others.values().sum(), first);
         if !deletes {
             return too_much.len();
         }
@@ -1143,12 +1151,12 @@ impl Backups {
             };
             // Looked at again, now that nothing else changes it: what was seen
             // before may be gone, be kept or be its newest by now.
-            let deleted = self.counted(server, |home, autos, other| {
+            let deleted = self.counted(server, |home, weight, other| {
                 all.retain(|(id, _)| id != server);
-                all.push((server.clone(), autos));
+                all.push((server.clone(), weight.clone()));
                 others.insert(server.clone(), other);
-                let mut deleted = Vec::new();
-                for (of, backup) in over_total(&all, others.values().sum(), planned) {
+                let mut deleted = 0;
+                for (of, backup) in over_all(&all, others.values().sum(), planned) {
                     if &of != server {
                         continue;
                     }
@@ -1159,29 +1167,31 @@ impl Backups {
                     }
                     // One that cannot be deleted does not keep the others.
                     match home.delete_auto(&backup) {
-                        Ok(()) => deleted.push(backup),
+                        Ok(()) => deleted += 1,
                         Err(error) => {
                             tracing::warn!(server = %server, kind = kind(&error), "cannot delete a backup");
                         }
                     }
                 }
-                if !deleted.is_empty() {
-                    sweep(home);
+                if deleted == 0 {
+                    return (deleted, Some(weight));
                 }
-                deleted
+                sweep(home);
+                // What is left of it counts for the servers that follow.
+                (deleted, self.weight_of(home))
             });
+            all.retain(|(id, _)| id != server);
             match deleted {
-                Some(deleted) => {
-                    gone += deleted.len();
-                    for (id, autos) in &mut all {
-                        if id == server {
-                            autos.retain(|backup| !deleted.contains(&backup.id));
-                        }
-                    }
+                Some((deleted, Some(left))) => {
+                    gone += deleted;
+                    all.push((server.clone(), left));
                 }
                 // It is no longer counted, so less is over for those that follow.
+                Some((deleted, None)) => {
+                    gone += deleted;
+                    others.remove(server);
+                }
                 None => {
-                    all.retain(|(id, _)| id != server);
                     others.remove(server);
                 }
             }
@@ -1196,7 +1206,7 @@ impl Backups {
     /// its turn cannot be had at once, it has no backups, its folder is away, not
     /// all of its lists can be read, or a backup is put back into its folder,
     /// wherever that is now, and what was there may be only in these.
-    fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Vec<Weighed>, u64) -> T) -> Option<T> {
+    fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Weight, u64) -> T) -> Option<T> {
         let desk = self.desk(id);
         let _turn = desk.turn.try_lock().ok()?;
         let server = self.ctx.store.dir(id)?;
@@ -1207,16 +1217,22 @@ impl Backups {
         }
         let dir = self.ctx.plans.get(id).ok()?.backup.dir?;
         let home = self.open(id, &dir).ok()?;
-        let mut autos = home.weigh_for_total().ok()??;
+        let weight = self.weight_of(&home)?;
+        let other = beside_pieces(&home).ok()?;
+        Some(then(&home, weight, other))
+    }
+
+    /// The automatic backups of a server as the limit of all servers weighs
+    /// them. `None` while not all of its lists can be read.
+    fn weight_of(&self, home: &Home) -> Option<Weight> {
+        let mut weight = home.weight(&HashSet::new(), None).ok()??;
         // One from later than now says that the clock was set back. Then their
         // dates tell neither which is the newest nor which was made before the
         // last restore, so all are counted and none of them goes.
-        let now = SystemTime::now();
-        if autos.iter().any(|backup| backup.at > now) {
-            autos.iter_mut().for_each(|backup| backup.kept = true);
+        if weight.latest.is_some_and(|latest| latest > SystemTime::now()) {
+            weight.may_go.clear();
         }
-        let other = beside_pieces(&home).ok()?;
-        Some(then(&home, autos, other))
+        Some(weight)
     }
 }
 
@@ -1267,15 +1283,6 @@ fn sweep(home: &Home) {
     if let Err(error) = home.sweep() {
         tracing::warn!(kind = kind(&error), "cannot tidy the pieces of the backups");
     }
-}
-
-/// What `keep` decides by, and whether deleting for the room makes sense: while a
-/// list cannot be read it frees nothing, and only the age counts.
-fn weighed(home: &Home) -> Result<(Vec<Weighed>, bool)> {
-    if let Some(all) = home.weigh()? {
-        return Ok((all, true));
-    }
-    Ok((home.weigh_readable()?, false))
 }
 
 /// What the backups take beside the pieces of the automatic ones.

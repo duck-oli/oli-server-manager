@@ -224,6 +224,8 @@ struct DemoSchedules {
 #[derive(Default)]
 struct DemoBackups {
     overviews: HashMap<String, backup::Overview>,
+    /// How often those of each server were read.
+    read: HashMap<String, usize>,
     /// What the next thing asked of the backups answers.
     error: Option<Error>,
     recovered: Vec<(String, Result<()>)>,
@@ -282,6 +284,11 @@ impl DemoBackend {
 
     pub fn fail_autostart_reads(&self, fail: bool) {
         self.lock().cards.autostart_unreadable = fail;
+    }
+
+    /// How often the backups of a server were read.
+    pub fn backups_read(&self, id: &str) -> usize {
+        self.lock().backups.read.get(id).copied().unwrap_or(0)
     }
 
     /// Tells that something about the backups is different, as they do.
@@ -2668,6 +2675,7 @@ impl Backend for DemoBackend {
 
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>> {
         let mut inner = self.lock();
+        *inner.backups.read.entry(id.to_string()).or_default() += 1;
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
