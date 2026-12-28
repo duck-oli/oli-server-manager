@@ -899,14 +899,19 @@ fn seconds(time: SystemTime) -> i64 {
 }
 
 /// The SHA-512 of a file that is no link.
-pub(super) fn sha512_of(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
+fn sha512_of(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
     let opened = open_plain(file)?;
     sha512_as(&opened, &opened, size, modified)
 }
 
 /// The SHA-512 of what `from` reads of the opened file, if that is all of the
 /// file of this size and time, and it stays so while it is read.
-fn sha512_as(opened: &File, mut from: impl Read, size: u64, modified: i64) -> io::Result<Sha512> {
+pub(super) fn sha512_as(
+    opened: &File,
+    mut from: impl Read,
+    size: u64,
+    modified: i64,
+) -> io::Result<Sha512> {
     let check = || {
         let meta = opened.metadata()?;
         let plain = !is_link(&meta) && meta.is_file();

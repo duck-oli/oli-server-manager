@@ -383,6 +383,51 @@ async fn a_folder_that_is_deeper_than_any_pack_is_refused() {
 }
 
 #[tokio::test]
+async fn a_folder_that_is_no_data_pack_is_not_looked_through() {
+    let world = World::new(ServerKind::Vanilla, NOWHERE);
+    let elsewhere = world.dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    // Such as the documents of the user: what is deep in them is not looked at.
+    let documents = world.dir.path().join("documents");
+    fs::create_dir_all(documents.join("inner")).unwrap();
+    junction(&documents.join("inner").join("linked"), &elsewhere);
+    let refused = world.look(Own::Folder(documents)).await;
+    assert!(matches!(refused, Err(Error::NotContent)), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_folder_with_the_name_of_a_device_in_it_is_refused() {
+    let world = World::new(ServerKind::Vanilla, NOWHERE);
+    let pack = pack_folder(&world.dir.path().join("devices"));
+    // Only a path taken as it is written can make such a file.
+    let file = pack.canonicalize().unwrap().join("data").join("CON.json");
+    fs::write(&file, "{}").unwrap();
+    let refused = world.look(Own::Folder(pack)).await;
+    fs::remove_file(file).unwrap();
+    assert!(
+        matches!(&refused, Err(Error::BadName(name)) if name == "CON.json"),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn looking_through_a_folder_or_file_ends_with_a_cancel() {
+    let world = World::new(ServerKind::Vanilla, NOWHERE);
+    let elsewhere = world.dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    // Each would be refused for what is found if it were still looked through.
+    let pack = pack_folder(&world.dir.path().join("pack"));
+    junction(&pack.join("data").join("linked"), &elsewhere);
+    let file = world.chosen("broken.zip", b"no zip");
+    for own in [Own::Folder(pack), Own::File(file)] {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let refused = world.contents.look_at(ID, own, quiet(), cancel).await;
+        assert!(matches!(refused, Err(Error::Cancelled)), "{refused:?}");
+    }
+}
+
+#[tokio::test]
 async fn what_is_no_jar_or_zip_is_refused() {
     let world = World::new(ServerKind::Paper, NOWHERE);
     for (name, content) in [
@@ -476,6 +521,65 @@ async fn a_file_that_says_nothing_is_what_modrinth_says_it_is() {
 }
 
 #[tokio::test]
+async fn modrinth_adds_to_what_a_file_says_of_itself() {
+    let server = MockServer::start().await;
+    // A jar that carries a data pack and nothing of the plugin it is.
+    let carrying = data_pack();
+    let both = plugin("Both", "1");
+    let as_pack = fabric_mod("Packed", "1");
+    knows(
+        &server,
+        &[
+            (&carrying, version("proj1", "1", &["paper"], "server_only")),
+            (
+                &both,
+                version("proj2", "1", &["paper", "fabric"], "server_only"),
+            ),
+            (
+                &as_pack,
+                version("proj3", "1", &["datapack"], "server_only"),
+            ),
+        ],
+        Vec::new(),
+    )
+    .await;
+    let address = format!("{}/v2", server.uri());
+    let paper = World::new(ServerKind::Paper, &address);
+    let looked = paper.file("carrying.jar", &carrying).await;
+    assert_eq!((looked.kinds, looked.fits), (vec![Kind::Plugin], true));
+    // Of a zip, what Modrinth knows as a data pack is one.
+    let looked = paper.file("packed.zip", &as_pack).await;
+    assert_eq!((looked.kinds, looked.fits), (vec![Kind::DataPack], true));
+
+    let fabric = World::new(ServerKind::Fabric, &address);
+    let looked = fabric.file("both.jar", &both).await;
+    assert_eq!(
+        (looked.kinds, looked.fits),
+        (vec![Kind::Mod, Kind::Plugin], true)
+    );
+}
+
+#[tokio::test]
+async fn what_the_server_has_no_folder_for_does_not_fit() {
+    let world = World::new(ServerKind::Vanilla, NOWHERE);
+    let looked = world.file("mystery.jar", &nothing_said()).await;
+    assert_eq!((looked.kinds, looked.fits), (Vec::new(), false));
+    let looked = world.file("mystery.zip", &nothing_said()).await;
+    assert_eq!((looked.kinds, looked.fits), (Vec::new(), true));
+}
+
+#[tokio::test]
+async fn a_zip_that_is_a_mod_or_plugin_is_refused() {
+    // No server loads it: mods and plugins are read from jars only.
+    let world = World::new(ServerKind::Fabric, NOWHERE);
+    for content in [fabric_mod("A", "1"), plugin("A", "1")] {
+        let file = world.chosen("a.zip", &content);
+        let refused = world.look(Own::File(file)).await;
+        assert!(matches!(refused, Err(Error::NotContent)), "{refused:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_file_that_says_nothing_is_asked_about() {
     let world = World::new(ServerKind::Paper, NOWHERE);
     let looked = world.file("mystery.jar", &nothing_said()).await;
@@ -530,6 +634,63 @@ async fn a_file_of_the_same_project_is_found_whatever_it_is_called() {
     // Nothing has been recognised yet: looking does that itself.
     let looked = world.file("new.jar", &new).await;
     assert_eq!(looked.has.unwrap().as_str(), "plugins/old.jar");
+}
+
+#[tokio::test]
+async fn only_what_is_of_the_same_kind_is_replaced() {
+    let server = MockServer::start().await;
+    let pack = data_pack();
+    let mod_of_it = fabric_mod("Terra", "2");
+    let bare = nothing_said();
+    knows(
+        &server,
+        &[
+            (&pack, version("proj1", "1", &["datapack"], "server_only")),
+            (
+                &mod_of_it,
+                version("proj1", "2", &["fabric"], "server_only"),
+            ),
+            // Nothing tells what this one is.
+            (&bare, version("proj1", "3", &["minecraft"], "server_only")),
+        ],
+        Vec::new(),
+    )
+    .await;
+    let world = World::new(ServerKind::Fabric, &format!("{}/v2", server.uri()));
+    world.put("world/datapacks/terra.zip", &pack);
+    assert_eq!(world.file("terra.jar", &mod_of_it).await.has, None);
+    // A jar can only be a mod or plugin, and a zip only a data pack.
+    assert_eq!(world.file("terra-2.jar", &bare).await.has, None);
+    let looked = world.file("terra-2.zip", &bare).await;
+    assert_eq!(looked.has.unwrap().as_str(), "world/datapacks/terra.zip");
+    world.put("mods/terra.jar", &mod_of_it);
+    let looked = world.file("terra-3.jar", &bare).await;
+    assert_eq!(looked.has.unwrap().as_str(), "mods/terra.jar");
+}
+
+#[tokio::test]
+async fn of_two_kinds_the_first_one_that_is_on_would_be_replaced() {
+    // On Arclight with Forge the plugin in it runs, and the Fabric mod does not.
+    let fabric_and_plugin = zipped(&[
+        ("fabric.mod.json", r#"{"id":"both","name":"Both"}"#),
+        ("plugin.yml", "name: Both\n"),
+    ]);
+    let forge_and_plugin = zipped(&[
+        ("META-INF/mods.toml", "[[mods]]\nmodId = \"both\"\n"),
+        ("plugin.yml", "name: Both\n"),
+    ]);
+    let world = World::new(ServerKind::Arclight, NOWHERE);
+    let as_mod = world.put("mods/both.jar", &fabric_mod("Both", "1"));
+    world.put("plugins/both.jar", &plugin("Both", "1"));
+    let looked = world.file("new.jar", &fabric_and_plugin).await;
+    assert_eq!(looked.kinds, [Kind::Plugin, Kind::Mod]);
+    assert_eq!(looked.has.unwrap().as_str(), "plugins/both.jar");
+
+    // One that is on comes first, of whichever kind.
+    fs::rename(as_mod, world.server.join("mods/both.jar.disabled")).unwrap();
+    let looked = world.file("new.jar", &forge_and_plugin).await;
+    assert_eq!(looked.kinds, [Kind::Mod, Kind::Plugin]);
+    assert_eq!(looked.has.unwrap().as_str(), "plugins/both.jar");
 }
 
 #[tokio::test]
@@ -704,14 +865,14 @@ async fn a_download_that_is_refused_leaves_nothing() {
 #[tokio::test]
 async fn an_error_does_not_carry_the_address() {
     let world = World::new(ServerKind::Paper, NOWHERE);
-    // Nobody answers there, and it is not the host of the tests.
-    let refused = world
-        .look(Own::Url("https://secret-host.invalid/a.jar".to_string()))
-        .await
-        .unwrap_err();
+    // Nobody answers there.
+    let address = "http://127.0.0.1:1/secret-name.jar?key=hidden";
+    let refused = world.look(Own::Url(address.to_string())).await.unwrap_err();
     assert!(matches!(refused, Error::Offline), "{refused:?}");
     let told = format!("{refused} {refused:?}");
-    assert!(!told.contains("secret-host"), "{told}");
+    for part in ["127.0.0.1", "secret-name", "hidden"] {
+        assert!(!told.contains(part), "{told}");
+    }
 }
 
 #[tokio::test]

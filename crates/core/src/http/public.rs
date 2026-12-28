@@ -16,7 +16,7 @@ use crate::Result;
 
 impl Http {
     /// The same downloads, for one address of somebody else's. `trusted` is the
-    /// server of a test, as `https://host:port/`, which is neither https nor on
+    /// server of a test, as `http://host:port/`, which is neither https nor on
     /// the internet.
     ///
     /// No proxy is used: one would look the names up itself, past the check of
@@ -99,14 +99,25 @@ impl Resolve for Names {
         let refused = self.refused.clone();
         Box::pin(async move {
             let found = tokio::net::lookup_host((host, 0)).await?;
-            let public: Vec<SocketAddr> = found.filter(|at| is_public(at.ip())).collect();
+            let public = public_of(found, &refused);
             if public.is_empty() {
-                refused.store(true, Ordering::Release);
                 return Err("an address that is not asked".into());
             }
             Ok(Box::new(public.into_iter()) as Addrs)
         })
     }
+}
+
+/// What is asked of the addresses a name stands for. `refused` is set where it
+/// stands for some, and for none of the internet.
+fn public_of(found: impl Iterator<Item = SocketAddr>, refused: &AtomicBool) -> Vec<SocketAddr> {
+    let found: Vec<SocketAddr> = found.collect();
+    let none = found.is_empty();
+    let public: Vec<SocketAddr> = found.into_iter().filter(|at| is_public(at.ip())).collect();
+    if public.is_empty() && !none {
+        refused.store(true, Ordering::Release);
+    }
+    public
 }
 
 #[cfg(test)]
@@ -147,6 +158,20 @@ mod tests {
         ] {
             assert!(!is_public(address.parse().unwrap()), "{address}");
         }
+    }
+
+    #[test]
+    fn only_a_name_that_stands_for_something_else_is_refused() {
+        let asked = |addresses: &[&str]| {
+            let refused = AtomicBool::new(false);
+            let found = addresses.iter().map(|at| at.parse().unwrap());
+            let public = public_of(found, &refused);
+            (public.len(), refused.into_inner())
+        };
+        assert_eq!(asked(&["1.1.1.1:0", "127.0.0.1:0"]), (1, false));
+        assert_eq!(asked(&["127.0.0.1:0", "[::1]:0"]), (0, true));
+        // A name with no address at all is one that cannot be reached.
+        assert_eq!(asked(&[]), (0, false));
     }
 
     #[test]

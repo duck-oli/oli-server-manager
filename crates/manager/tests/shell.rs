@@ -590,6 +590,12 @@ fn a_folder_that_is_in_the_way_is_named() {
 }
 
 #[test]
+fn a_file_that_is_no_content_says_what_to_choose() {
+    let notice = explain(&Error::NotContent);
+    assert_eq!(notice.fix, "jar나 zip 파일, 데이터팩 폴더를 고르세요.");
+}
+
+#[test]
 fn every_error_has_what_and_fix() {
     let mut notices: Vec<_> = every_error().iter().map(explain).collect();
     notices.extend(every_error().iter().map(mcsm_manager::explain_copy));

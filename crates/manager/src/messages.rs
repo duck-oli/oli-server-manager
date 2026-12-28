@@ -378,7 +378,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::NotContent => n(
             "모드, 플러그인, 데이터팩이 아닙니다.",
-            "jar이나 zip 파일, 데이터팩 폴더를 고르세요.",
+            "jar나 zip 파일, 데이터팩 폴더를 고르세요.",
         ),
         Error::BadAddress => n(
             "받을 수 없는 주소입니다.",

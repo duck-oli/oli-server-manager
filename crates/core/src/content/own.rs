@@ -5,9 +5,8 @@
 //! An address is somebody else's text. Neither it nor a name taken from it goes
 //! to the log, so no error made of it carries them.
 
-use std::collections::HashSet;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use reqwest::Url;
@@ -16,13 +15,13 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use super::facts::{Facts, facts_of, facts_of_folder};
-use super::list::{any_fits, facts_for, known, scan, sha512_of, within, written};
+use super::list::{any_fits, facts_for, known, scan, sha512_as, within, written};
 use super::modrinth::Version;
 use super::{Contents, ItemId, Kind, OnBytes, Sha512, fit, lock, tab, tabs};
 use crate::files::handles::{is_link, open_plain};
 use crate::http::{Artifact, may_ask};
 use crate::model::Server;
-use crate::paths::{is_file_name, is_stored_name};
+use crate::paths::is_file_name;
 use crate::{Error, Result};
 
 /// How deep and through how much a data pack folder is looked. No pack comes
@@ -55,7 +54,8 @@ pub struct Looked {
     pub kinds: Vec<Kind>,
     /// The version of Modrinth's it is.
     pub known: Option<Version>,
-    /// What the server already has of the same project or mod.
+    /// What the server already has of the same project or mod, of a kind this
+    /// one can be.
     pub has: Option<ItemId>,
     /// False where it is told that it does not run in this server, which is
     /// asked about before it is put in.
@@ -118,30 +118,48 @@ impl Contents {
             }
         };
 
-        let (at, ending) = (from.clone(), name.clone());
+        let (at, called, stop) = (from.clone(), name.clone(), cancel.clone());
         let (facts, sha512) = self
             .blocking(move |_| match folder {
-                true => Ok((read_folder(&at)?, None)),
-                false => read_file(&at, &ending).map(|(facts, sha512)| (facts, Some(sha512))),
+                true => Ok((read_folder(&at, &stop)?, None)),
+                false => {
+                    let read = read_file(&at, &called, &stop);
+                    read.map(|(facts, sha512)| (facts, Some(sha512)))
+                }
             })
             .await?;
 
         let asked = cancel.run_until_cancelled(self.ask_about(id, sha512));
         let (known, title) = asked.await.ok_or(Error::Cancelled)?;
 
-        let kinds = kinds_of(&server, &name, folder, &facts, known.as_ref());
+        let zip = !folder && ends_in(name.as_bytes(), b".zip");
+        // The game reads data packs from zips and folders, and mods and plugins
+        // from jars.
+        let read_as: &[Kind] = match folder || zip {
+            true => &[Kind::DataPack],
+            false => &[Kind::Mod, Kind::Plugin],
+        };
+        let kinds = kinds_of(&server, read_as, &facts, known.as_ref());
+        // A zip that is a mod or plugin and no data pack: no server loads it.
+        if zip && kinds.is_empty() && !facts.kinds.is_empty() {
+            return Err(Error::NotContent);
+        }
         // Said of the version itself: for players only, it can keep a server
         // from starting.
         let players_only = known
             .as_ref()
             .is_some_and(|known| known.environment.as_deref() == Some("client_only"));
-        let fits = kinds.is_empty()
-            || (!players_only
-                && kinds
+        // Where no kind is told, the server has to have a folder it is read from.
+        let fits = !players_only
+            && match kinds.is_empty() {
+                true => read_as.iter().any(|kind| has_tab(&server, *kind)),
+                false => kinds
                     .iter()
-                    .any(|kind| runs(&server, *kind, &facts, known.as_ref())));
+                    .any(|kind| runs(&server, *kind, &facts, known.as_ref())),
+            };
 
-        let (of, what, is) = (id.to_string(), kinds.clone(), facts.clone());
+        let among = if kinds.is_empty() { read_as } else { &kinds };
+        let (of, what, is) = (id.to_string(), among.to_vec(), facts.clone());
         let project = known.as_ref().map(|known| known.project.clone());
         let has = self
             .blocking(move |contents| contents.already(&of, &what, &is, project.as_deref()))
@@ -248,8 +266,9 @@ impl Contents {
         (Some(known), title)
     }
 
-    /// What the server has of the same project, or of the same kind and the same
-    /// id. One that is on is named before one that is off.
+    /// What the server has, of one of these kinds, of the same project or id.
+    /// One that is on is named before one that is off, and else they count in
+    /// the order of the kinds.
     fn already(
         &self,
         id: &str,
@@ -258,10 +277,10 @@ impl Contents {
         project: Option<&str>,
     ) -> Result<Option<ItemId>> {
         let held = self.held(id);
-        let (server, found) = self.store.with_server(id, |server| {
+        let (server, mut found) = self.store.with_server(id, |server| {
             let mut found = Vec::new();
-            for kind in [Kind::Mod, Kind::Plugin, Kind::DataPack] {
-                if !tabs(server.config.kind).contains(&tab(kind)) {
+            for &kind in kinds {
+                if !has_tab(server, kind) {
                     continue;
                 }
                 match scan(&server.dir, kind) {
@@ -274,13 +293,12 @@ impl Contents {
             Ok((server.clone(), found))
         })?;
         let record = self.record(id, &mut lock(&held.memory)).clone();
+        // Keeps the order of the kinds among those that are on, and off.
+        found.sort_by_key(|(_, entry)| !entry.on);
         let same = found.iter().find(|(kind, entry)| {
             let noted = known(&record, entry).and_then(|known| known.project.as_deref());
             if project.is_some() && noted == project {
                 return true;
-            }
-            if !kinds.contains(kind) {
-                return false;
             }
             let there = facts_for(&held, &server.dir, entry);
             id_of(*kind, facts)
@@ -368,9 +386,29 @@ fn ends_in(name: &[u8], ending: &[u8]) -> bool {
     start.is_some_and(|start| name[start..].eq_ignore_ascii_case(ending))
 }
 
+/// Reads on until it is cancelled.
+struct UntilCancelled<'a, R>(R, &'a CancellationToken);
+
+impl<R: Read> Read for UntilCancelled<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.1.is_cancelled() {
+            // Not `Interrupted`, which is read again.
+            true => Err(io::Error::other("cancelled")),
+            false => self.0.read(buffer),
+        }
+    }
+}
+
+fn unless_cancelled(cancel: &CancellationToken) -> Result<()> {
+    match cancel.is_cancelled() {
+        true => Err(Error::Cancelled),
+        false => Ok(()),
+    }
+}
+
 /// What a jar or zip says of itself, and its hash. One that is no zip is refused:
 /// a server does not start with such a jar.
-fn read_file(file: &Path, name: &str) -> Result<(Facts, Sha512)> {
+fn read_file(file: &Path, name: &str, cancel: &CancellationToken) -> Result<(Facts, Sha512)> {
     let failed = |source: io::Error| Error::Io {
         path: file.to_path_buf(),
         source,
@@ -384,18 +422,22 @@ fn read_file(file: &Path, name: &str) -> Result<(Facts, Sha512)> {
     if !meta.is_file() {
         return Err(Error::NotContent);
     }
+    unless_cancelled(cancel)?;
     let opened = open_plain(file).map_err(failed)?;
     if ZipArchive::new(opened).is_err() {
         return Err(Error::NotContent);
     }
-    let sha512 = sha512_of(file, meta.len(), written(&meta)).map_err(failed)?;
-    Ok((facts_of(file)?, sha512))
+    let opened = open_plain(file).map_err(failed)?;
+    let read = UntilCancelled(&opened, cancel);
+    let sha512 = sha512_as(&opened, read, meta.len(), written(&meta));
+    unless_cancelled(cancel)?;
+    Ok((facts_of(file)?, sha512.map_err(failed)?))
 }
 
 /// What a folder says of itself, which has to be that it is a data pack. One
 /// with a link anywhere in it is refused: a copy of it would take what the link
 /// leads to.
-fn read_folder(dir: &Path) -> Result<Facts> {
+fn read_folder(dir: &Path, cancel: &CancellationToken) -> Result<Facts> {
     let meta = fs::symlink_metadata(dir).map_err(|source| Error::Io {
         path: dir.to_path_buf(),
         source,
@@ -409,16 +451,17 @@ fn read_folder(dir: &Path) -> Result<Facts> {
     if !meta.is_dir() {
         return Err(Error::NotContent);
     }
-    check_tree(dir)?;
+    // Asked first: a folder that is no pack can hold anything, and much of it.
     let facts = facts_of_folder(dir)?;
-    match facts.kinds.contains(&Kind::DataPack) {
-        true => Ok(facts),
-        false => Err(Error::NotContent),
+    if !facts.kinds.contains(&Kind::DataPack) {
+        return Err(Error::NotContent);
     }
+    check_tree(dir, cancel)?;
+    Ok(facts)
 }
 
 /// Looks through all of a folder for what cannot be taken along.
-fn check_tree(root: &Path) -> Result<()> {
+fn check_tree(root: &Path, cancel: &CancellationToken) -> Result<()> {
     let mut folders = vec![(root.to_path_buf(), 0)];
     let mut seen = 0;
     while let Some((dir, depth)) = folders.pop() {
@@ -427,6 +470,7 @@ fn check_tree(root: &Path) -> Result<()> {
             source,
         };
         for entry in fs::read_dir(&dir).map_err(failed)? {
+            unless_cancelled(cancel)?;
             let entry = entry.map_err(failed)?;
             seen += 1;
             if seen > MAX_ENTRIES {
@@ -440,7 +484,7 @@ fn check_tree(root: &Path) -> Result<()> {
                     name: name.to_string_lossy().into_owned(),
                 });
             }
-            if !name.to_str().is_some_and(is_stored_name) {
+            if !name.to_str().is_some_and(is_file_name) {
                 return Err(Error::BadName(name.to_string_lossy().into_owned()));
             }
             if meta.is_dir() {
@@ -454,35 +498,24 @@ fn check_tree(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What the file can be. What it says itself counts, then what Modrinth says of
-/// it, and the game reads data packs from zips and mods and plugins from jars.
+/// What the file can be of what the game would read it as: what it says itself,
+/// and what the loaders of its Modrinth version add.
 fn kinds_of(
     server: &Server,
-    name: &str,
-    folder: bool,
+    read_as: &[Kind],
     facts: &Facts,
     known: Option<&Version>,
 ) -> Vec<Kind> {
-    if folder {
-        return vec![Kind::DataPack];
+    let loaders = known.map_or(&[][..], |known| &known.loaders);
+    let added = loaders.iter().filter_map(|loader| kind_of_loader(loader));
+    let mut kinds = Vec::new();
+    for kind in facts.kinds.iter().copied().chain(added) {
+        if read_as.contains(&kind) && !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
     }
-    let mut kinds = facts.kinds.clone();
-    if kinds.is_empty() {
-        let loaders = known.map_or(&[][..], |known| &known.loaders);
-        let mut seen = HashSet::new();
-        kinds = loaders
-            .iter()
-            .filter_map(|loader| kind_of_loader(loader))
-            .filter(|kind| seen.insert(*kind))
-            .collect();
-    }
-    let zip = ends_in(name.as_bytes(), b".zip");
-    kinds.retain(|kind| (*kind == Kind::DataPack) == zip);
     // The one the server runs first, then one it has a tab for.
-    kinds.sort_by_key(|kind| {
-        let tab = tabs(server.config.kind).contains(&tab(*kind));
-        (!runs(server, *kind, facts, known), !tab)
-    });
+    kinds.sort_by_key(|kind| (!runs(server, *kind, facts, known), !has_tab(server, *kind)));
     kinds
 }
 
@@ -495,11 +528,15 @@ fn kind_of_loader(loader: &str) -> Option<Kind> {
     }
 }
 
+fn has_tab(server: &Server, kind: Kind) -> bool {
+    tabs(server.config.kind).contains(&tab(kind))
+}
+
 /// Whether, as far as is told, the server runs it as this kind: the same rule by
 /// which the list marks what does not fit.
 fn runs(server: &Server, kind: Kind, facts: &Facts, known: Option<&Version>) -> bool {
     let config = &server.config;
-    if !tabs(config.kind).contains(&tab(kind)) {
+    if !has_tab(server, kind) {
         return false;
     }
     let Some(fit) = fit(config.kind, config.loader, &config.game, kind) else {
@@ -511,5 +548,20 @@ fn runs(server: &Server, kind: Kind, facts: &Facts, known: Option<&Version>) -> 
             game && any_fits(&known.loaders, &fit)
         }
         None => any_fits(&facts.loaders, &fit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reading_ends_once_it_is_cancelled() {
+        let cancel = CancellationToken::new();
+        let mut file = UntilCancelled(&[1u8, 2, 3, 4][..], &cancel);
+        let mut buffer = [0; 2];
+        assert_eq!(file.read(&mut buffer).unwrap(), 2);
+        cancel.cancel();
+        assert!(file.read(&mut buffer).is_err());
     }
 }
