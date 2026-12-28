@@ -11,7 +11,7 @@ mod when;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -119,6 +119,8 @@ pub struct Schedules {
     /// who has this one never waits for that.
     starts: Arc<tokio::sync::Mutex<()>>,
     running: watch::Sender<Vec<Running>>,
+    /// How many starts after a crash are still to come or under way.
+    reviving: AtomicUsize,
     told: broadcast::Sender<Told>,
 }
 
@@ -238,6 +240,7 @@ impl Schedules {
             numbers: AtomicU64::new(0),
             starts: Arc::default(),
             running: watch::Sender::new(Vec::new()),
+            reviving: AtomicUsize::new(0),
             told: broadcast::Sender::new(TOLD),
         })
     }

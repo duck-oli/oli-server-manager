@@ -222,6 +222,8 @@ struct DemoSchedules {
     /// What is said of whether one is due soon and whether the app has to stay.
     due: bool,
     keep_app: bool,
+    /// Whether a server that crashed is still to be started again.
+    reviving: bool,
 }
 
 #[derive(Default)]
@@ -1303,6 +1305,10 @@ impl DemoBackend {
     /// Whether a schedule is due soon.
     pub fn set_schedule_due(&self, due: bool) {
         self.lock().schedules.due = due;
+    }
+
+    pub fn set_reviving(&self, reviving: bool) {
+        self.lock().schedules.reviving = reviving;
     }
 
     /// Whether the app has to stay for the schedules.
@@ -2694,6 +2700,10 @@ impl Backend for DemoBackend {
 
     fn schedule_due(&self, _: Duration) -> bool {
         self.lock().schedules.due
+    }
+
+    fn is_reviving(&self) -> bool {
+        self.lock().schedules.reviving
     }
 
     fn schedules_keep_app(&self) -> bool {

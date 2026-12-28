@@ -427,6 +427,8 @@ pub trait Backend: 'static {
     fn schedules_told(&self) -> broadcast::Receiver<Told>;
     /// Whether a schedule is due before this much time has gone by. Never waits.
     fn schedule_due(&self, within: Duration) -> bool;
+    /// Whether a server that crashed is still to be started again. Never waits.
+    fn is_reviving(&self) -> bool;
     /// Whether the app has to stay for the schedules although no server is on.
     /// Never waits.
     fn schedules_keep_app(&self) -> bool;
@@ -1524,6 +1526,10 @@ impl Backend for CoreBackend {
         let outlook = locked(&self.outlook);
         let mut due = outlook.due.values().flat_map(HashMap::values);
         due.any(|due| *due <= end)
+    }
+
+    fn is_reviving(&self) -> bool {
+        self.schedules.is_reviving()
     }
 
     fn schedules_keep_app(&self) -> bool {

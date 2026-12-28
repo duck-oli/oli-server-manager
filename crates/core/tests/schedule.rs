@@ -1542,14 +1542,18 @@ async fn a_crash_of_a_run_of_the_user_is_answered_whatever_was_stopped_before() 
     w.hands.turn_on("a");
     settle().await;
     w.hold("start a");
+    assert!(!w.schedules.is_reviving());
     w.hands.crash("a");
     settle().await;
+    assert!(w.schedules.is_reviving(), "it is still to come");
     w.pass(10).await;
     assert_eq!(w.calls(), ["start a"]);
+    assert!(w.schedules.is_reviving(), "it is under way");
     // The user stops it and starts it before that start is over.
     w.hands.told_to_stop("a");
     w.hands.turn_on("a");
     w.let_go("start a").await;
+    assert!(!w.schedules.is_reviving());
     w.hands.crash("a");
     settle().await;
     w.pass(10).await;
