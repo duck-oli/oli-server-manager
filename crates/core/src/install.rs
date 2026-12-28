@@ -82,6 +82,8 @@ pub enum Step {
     Settings,
     /// The files of the server that is copied are read.
     Copy,
+    /// The files of a modpack are downloaded and unpacked.
+    Pack,
     Finish,
 }
 
@@ -90,7 +92,7 @@ pub enum Progress {
     Step(Step),
     /// Of everything there is to download. `done` never goes back, and `total`
     /// stays the same once it is known. It is `None` again when the downloads are
-    /// over.
+    /// over. The files of a modpack are counted anew after those of its server.
     Bytes {
         done: u64,
         total: Option<u64>,
@@ -195,28 +197,24 @@ pub(crate) async fn install_from(
     tx: UnboundedSender<Progress>,
     cancel: CancellationToken,
 ) -> Result<Server> {
-    let want = CoreWant {
-        kind: req.kind,
-        loader: req.loader,
-        game: req.game.clone(),
-        build: req.build.clone(),
-        java: req.java.clone(),
-    };
-    let install = Install {
-        making: Making {
-            tools,
-            want: &want,
-            tx: &tx,
-            cancel: &cancel,
-        },
-        req: &req,
-    };
+    let want = CoreWant::of(&req);
+    let install = Install::new(tools, &req, &want, &tx, &cancel);
     install.run(p).await
 }
 
-struct Install<'a> {
+/// Making one server: its core and its settings in a stage, and then, once all
+/// else that goes into it is there, the server of it.
+pub(crate) struct Install<'a> {
     making: Making<'a>,
     req: &'a InstallRequest,
+}
+
+/// A server whose core and settings are in its stage. It is not one yet: it
+/// has no `server.json` and no EULA.
+pub(crate) struct Begun {
+    config: ServerConfig,
+    /// What the app put into the stage as the core.
+    pub(crate) core: CoreList,
 }
 
 /// What having a core takes.
@@ -235,7 +233,25 @@ struct Javas {
     server: PathBuf,
 }
 
-impl Install<'_> {
+impl<'a> Install<'a> {
+    pub(crate) fn new(
+        tools: &'a Tools,
+        req: &'a InstallRequest,
+        want: &'a CoreWant,
+        tx: &'a UnboundedSender<Progress>,
+        cancel: &'a CancellationToken,
+    ) -> Install<'a> {
+        Install {
+            making: Making {
+                tools,
+                want,
+                tx,
+                cancel,
+            },
+            req,
+        }
+    }
+
     async fn run(&self, p: &dyn Provider) -> Result<Server> {
         if !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
@@ -263,8 +279,7 @@ impl Install<'_> {
                 // caller that lets go now would not learn of the server that is
                 // listed.
                 drop(stage);
-                self.note(&server.config.id, &core);
-                self.plan_backups(&server.config.id);
+                self.settle(&server.config.id, &core);
                 Ok(server)
             }
             Err(error) => {
@@ -272,6 +287,13 @@ impl Install<'_> {
                 Err(error)
             }
         }
+    }
+
+    /// What is written down of a server once it is listed: its core, and how it
+    /// is backed up. Nothing is waited for.
+    pub(crate) fn settle(&self, id: &str, core: &CoreList) {
+        self.note(id, core);
+        self.plan_backups(id);
     }
 
     /// Changing the core later takes away what was put in here. The server is
@@ -299,6 +321,13 @@ impl Install<'_> {
     }
 
     async fn work(&self, p: &dyn Provider, stage: &Stage) -> Result<(Server, CoreList)> {
+        let begun = self.begin(p, stage).await?;
+        self.finish(stage, begun, |_| Ok(())).await
+    }
+
+    /// Has the core in the stage, and the settings the server lists. Whoever
+    /// calls this stops it when it is cancelled, and removes the stage.
+    pub(crate) async fn begin(&self, p: &dyn Provider, stage: &Stage) -> Result<Begun> {
         let making = &self.making;
         let tools = making.tools;
         let gathered = making.gather(p, stage, Some(&self.req.name)).await?;
@@ -318,6 +347,24 @@ impl Install<'_> {
             }
         };
         config.settings_ready = source != SettingsSource::NotYet;
+        Ok(Begun {
+            config,
+            core: core.list,
+        })
+    }
+
+    /// Makes a server of what is in the stage, and lists it. `noted` is called
+    /// with what the server is, once all of it is written and before it can be
+    /// seen: what is written down there is of a server that may not come to be.
+    pub(crate) async fn finish(
+        &self,
+        stage: &Stage,
+        begun: Begun,
+        noted: impl FnOnce(&ServerConfig) -> Result<()>,
+    ) -> Result<(Server, CoreList)> {
+        let making = &self.making;
+        let tools = making.tools;
+        let Begun { config, core } = begun;
         // Held to the end of this, by which the server is listed with it.
         let port = tools.store.free_port();
         write_port(stage.dir(), &config.id, port.port());
@@ -328,10 +375,11 @@ impl Install<'_> {
         // Only reached with the user's own yes.
         write_atomic(&eula, b"eula=true\n")?;
         write_config(stage.dir(), &config)?;
+        noted(&config)?;
         let server = stage
             .publish(&tools.store, &self.req.name, making.cancel)
             .await?;
-        Ok((server, core.list))
+        Ok((server, core))
     }
 }
 

@@ -1,15 +1,21 @@
 //! Modpacks: what one is, and what of it a server gets. Strangers make them.
 
 mod archive;
+mod make;
 pub mod read;
 mod tell;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 
 use crate::content::Sha512;
 use crate::content::modrinth::Version;
 use crate::model::ServerKind;
 
+pub use make::{PackRequest, memory_for};
+pub(crate) use make::{PackTools, make_from};
 pub use read::read;
 
 /// Where a modpack is had from.
@@ -76,4 +82,25 @@ pub enum Read {
     /// `kind` is what to begin with, Vanilla where nothing was told, `game` is
     /// empty where no version was, and `build` is `None`.
     AskKind(Pack),
+}
+
+/// What is noted of the modpack a server was made of, in the record of its
+/// contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PackNote {
+    /// Modrinth's project and version, for a pack that was taken from there.
+    pub project: Option<String>,
+    pub slug: Option<String>,
+    pub name: String,
+    pub version: Option<String>,
+    /// The version as the pack or Modrinth names it.
+    pub number: Option<String>,
+    /// Every file that came with the pack, by its place below the server folder,
+    /// as it was when the server was made. `server.properties` is as the app
+    /// wrote it then, with what the pack may say of it.
+    pub files: BTreeMap<String, Sha512>,
+    /// Where the pack has a file in a place of the core. The core's own is there,
+    /// or none.
+    #[serde(default)]
+    pub of_core: Vec<String>,
 }

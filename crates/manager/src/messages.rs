@@ -244,6 +244,18 @@ pub fn explain(e: &Error) -> Notice {
             "이 모드팩 파일은 쓸 수 없습니다.",
             "파일을 다시 받거나 다른 모드팩을 고르세요.",
         ),
+        Error::PackWithoutMods => n(
+            "이 파일에는 모드가 들어 있지 않습니다.",
+            "서버용 묶음(Server Pack)을 받아 주세요.",
+        ),
+        Error::PackKindUnknown => n(
+            "이 모드팩이 어떤 서버용인지 알 수 없습니다.",
+            "서버 종류와 버전을 고르세요.",
+        ),
+        Error::BuildGone => n(
+            "모드팩이 정한 빌드를 이제 받을 수 없습니다.",
+            "다른 모드팩 버전을 고르세요.",
+        ),
         Error::BadName(_) => n(
             "Windows에서 쓸 수 없는 이름입니다.",
             "다른 이름을 적으세요.",

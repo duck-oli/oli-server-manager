@@ -60,14 +60,21 @@ const MAX_NAME: usize = 100;
 ///
 /// [`Error::BadPack`] for one that is damaged or holds what must not come in.
 pub fn read(file: &Path) -> Result<Read> {
-    let mut zip = open(file)?;
-    let listed = list(&mut zip)?;
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-    let stem = shown(&stem).unwrap_or_default();
     // One that is called so and has no list is damaged, not a server pack.
     let mrpack = file
         .extension()
         .is_some_and(|ending| ending.eq_ignore_ascii_case("mrpack"));
+    read_as(file, &stem, mrpack)
+}
+
+/// `read` of a file that is kept under another name than it has: `stem` is what
+/// it is called without its ending, and `mrpack` whether it has to be an
+/// `.mrpack`.
+pub(super) fn read_as(file: &Path, stem: &str, mrpack: bool) -> Result<Read> {
+    let mut zip = open(file)?;
+    let listed = list(&mut zip)?;
+    let stem = shown(stem).unwrap_or_default();
     match listed.iter().find(|one| !one.folder && one.name == INDEX) {
         Some(index) => of_modrinth(&mut zip, &listed, index, stem).map(Read::Pack),
         None if mrpack => Err(Error::BadPack),
@@ -79,7 +86,6 @@ pub fn read(file: &Path) -> Result<Read> {
 /// there, so that is a folder of the app's own making and no server in use.
 /// `server.properties` is written without what would let the maker of the pack in.
 /// A call that does not succeed leaves what it has written.
-#[cfg_attr(not(test), expect(dead_code, reason = "for making a server of a pack"))]
 pub(crate) fn unpack(
     file: &Path,
     pack: &Pack,
@@ -240,7 +246,7 @@ fn made_safe(bytes: &[u8], files: &HashSet<PathBuf>) -> Vec<u8> {
     properties.to_bytes()
 }
 
-fn is_settings(at: &str) -> bool {
+pub(super) fn is_settings(at: &str) -> bool {
     windows_name(Path::new(at)) == windows_name(Path::new(SETTINGS))
 }
 
@@ -551,7 +557,7 @@ pub(super) fn version(text: &str) -> Option<String> {
 }
 
 /// The address as it is asked for, if a file of a pack may be taken from it.
-fn allowed(url: &str) -> Option<String> {
+pub(super) fn allowed(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
     let allowed = url.scheme() == "https"
         && url.host_str().is_some_and(|host| HOSTS.contains(&host))

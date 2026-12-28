@@ -377,6 +377,18 @@ pub enum Error {
     /// into a server. All of it is refused.
     #[error("the modpack cannot be used")]
     BadPack,
+    /// A modpack of CurseForge that names its mods by numbers instead of holding
+    /// them: no server can be made of it.
+    #[error("the modpack holds no mods")]
+    PackWithoutMods,
+    /// A server pack that does not say what server it is for, made without the
+    /// user having said it.
+    #[error("the modpack does not say what server it is for")]
+    PackKindUnknown,
+    /// The publisher has no more the very build a modpack is made for. No other
+    /// is taken in its place.
+    #[error("the build the modpack is made for is gone")]
+    BuildGone,
 }
 
 impl Error {
@@ -483,6 +495,9 @@ impl Error {
             Error::WorldInUse => "world in use",
             Error::BadArchive(_) => "bad archive",
             Error::BadPack => "bad pack",
+            Error::PackWithoutMods => "pack without mods",
+            Error::PackKindUnknown => "pack kind unknown",
+            Error::BuildGone => "build gone",
         }
     }
 }
