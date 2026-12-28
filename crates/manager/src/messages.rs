@@ -790,6 +790,7 @@ pub fn explain_run_failure(kind: &str) -> &'static str {
         "BackupUnsettled" => "백업 저장 확인 못 함",
         "NotSaved" => "월드 저장 확인 못 함",
         "SavingMayBeOff" => "월드 저장이 꺼져 있을 수 있음",
+        "RestoreUnfinished" => "되살리기가 끝나지 않음",
         "EulaNotAccepted" => "EULA 미동의",
         "PortBusy" | "PortUsedBy" => "포트 사용 중",
         "LowMemory" => "메모리 부족",

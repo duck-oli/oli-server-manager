@@ -242,8 +242,8 @@ impl AppModel {
         self.schedules.demo
     }
 
-    /// Tells the user of the runs that fail and of the servers that crash again
-    /// and again, from now on.
+    /// Tells the user of the runs that fail and of the servers that stay off after a
+    /// crash, from now on.
     pub(super) fn follow_told(&mut self, cx: &mut Context<Self>) {
         let mut told = self.backend.schedules_told();
         cx.spawn(async move |this, cx| {
@@ -274,6 +274,17 @@ impl AppModel {
                     "서버 기록을 확인한 뒤 직접 켜세요.",
                 );
                 self.tell(Notification::CrashLoop, &title, vec![notice], cx);
+                return;
+            }
+            Told::NotRevived { server_id, kind } => {
+                let title = format!("'{}' 서버를 다시 켜지 못했습니다", self.name_of(&server_id));
+                let why = match kind.as_str() {
+                    // It was started, and ended before players could join.
+                    "NotRunning" => "켜는 중 비정상 종료",
+                    kind => explain_run_failure(kind),
+                };
+                let notice = Notice::new(why, "확인한 뒤 직접 켜세요.");
+                self.tell(Notification::NotRevived, &title, vec![notice], cx);
                 return;
             }
             Told::Failed {

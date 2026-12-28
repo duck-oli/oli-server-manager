@@ -157,6 +157,8 @@ pub enum Notification {
     ScheduleFailed,
     /// A server crashed so often that it is not started again.
     CrashLoop,
+    /// A server that crashed could not be started again.
+    NotRevived,
     /// A backup failed, or something else about the backups needs the user.
     BackupFailed,
 }

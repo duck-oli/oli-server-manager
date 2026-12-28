@@ -202,6 +202,8 @@ struct FakeHands {
     /// What does not come to its end for now, by its name in `calls`.
     held: Mutex<HashSet<String>>,
     failing: Mutex<HashSet<String>>,
+    /// What comes of the next start after a crash, if it fails.
+    not_revived: Mutex<Option<StartError>>,
     panicking: Mutex<HashSet<String>>,
     /// Starts that show the server as starting before they are over, as the
     /// real one does. It stays so if no one waits for them any more.
@@ -300,6 +302,15 @@ impl Hands for FakeHands {
         Ok(())
     }
 
+    async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError> {
+        assert_eq!(self.state(id).borrow().last_run, Some(crashed));
+        if let Some(error) = self.not_revived.lock().unwrap().take() {
+            self.call(format!("start {id}"));
+            return Err(error);
+        }
+        self.start(id).await
+    }
+
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
         let call = format!("stop {id}");
         self.call(match starts_again {
@@ -371,6 +382,7 @@ impl World {
             calls: Mutex::default(),
             held: Mutex::default(),
             failing: Mutex::default(),
+            not_revived: Mutex::default(),
             panicking: Mutex::default(),
             launching: Mutex::default(),
             before_off: Mutex::default(),
@@ -1270,6 +1282,39 @@ async fn a_crash_is_not_answered_against_the_user() {
     w.pass(11 * 60).await;
     assert_eq!(w.calls(), [""; 0]);
     assert_eq!(w.told(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_after_a_crash_that_fails_is_told_with_its_kind() {
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    let (need_mb, free_mb) = (2, 1);
+    let low = Problem::LowMemory { need_mb, free_mb };
+    let crashed_again = Error::NotRunning("a".to_string());
+    let unfinished = Error::RestoreUnfinished("a".to_string());
+    let by_others = Error::AlreadyRunning("a".to_string());
+    for (error, told) in [
+        (StartError::Problems(vec![low]), Some("LowMemory")),
+        (crashed_again.into(), Some("NotRunning")),
+        (unfinished.into(), Some("RestoreUnfinished")),
+        // The user was there and wanted something else.
+        (Error::Cancelled.into(), None),
+        (by_others.into(), None),
+    ] {
+        w.pass(11 * 60).await;
+        w.hands.turn_on("a");
+        settle().await;
+        *w.hands.not_revived.lock().unwrap() = Some(error);
+        w.hands.crash("a");
+        settle().await;
+        w.pass(10).await;
+        assert_eq!(w.calls(), ["start a"]);
+        let told = told.map(|kind| Told::NotRevived {
+            server_id: "a".to_string(),
+            kind: kind.to_string(),
+        });
+        assert_eq!(w.told(), Vec::from_iter(told));
+    }
 }
 
 /// Starts the server at six, also if it is off.

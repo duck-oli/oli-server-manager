@@ -1983,6 +1983,28 @@ impl Joined {
             .is_some_and(|ended| Some(ended.run) == last && ended.ignore_low_memory)
     }
 
+    /// Starts a server for whoever is not there to see it. Returns once players can
+    /// join, or it is over.
+    async fn start_unseen(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
+        let stops = self.hears_stops(id);
+        let before = self.state_of(id).borrow().last_run;
+        let start = self.start_when_free(id, ignore_low_memory);
+        unless_stopped(stops, start, self.supervisor.stop(id)).await?;
+        // Until players can join, or it is over.
+        let mut state = self.state_of(id);
+        let settled = state
+            .wait_for(|now| {
+                now.last_run > before && !matches!(now.state, RunState::Starting { .. })
+            })
+            .await;
+        match settled.map(|now| now.state.clone()) {
+            Ok(RunState::Running { .. }) => Ok(()),
+            Ok(RunState::Crashed { .. }) => Err(Error::NotRunning(id.to_string()).into()),
+            // Someone told it to stop.
+            _ => Err(Error::Cancelled.into()),
+        }
+    }
+
     /// Stops a server to leave it off. Returns once it has ended and, if it is
     /// backed up when it stops, that is done too: whoever ends the app after
     /// this does not cut the backup off.
@@ -2212,24 +2234,12 @@ impl Hands for Joined {
     }
 
     async fn start(&self, id: &str) -> Result<(), StartError> {
-        let stops = self.hears_stops(id);
-        let before = self.state_of(id).borrow().last_run;
-        let ignore_low_memory = self.accepted_before(id);
-        let start = self.start_when_free(id, ignore_low_memory);
-        unless_stopped(stops, start, self.supervisor.stop(id)).await?;
-        // Until players can join, or it is over.
-        let mut state = self.state_of(id);
-        let settled = state
-            .wait_for(|now| {
-                now.last_run > before && !matches!(now.state, RunState::Starting { .. })
-            })
-            .await;
-        match settled.map(|now| now.state.clone()) {
-            Ok(RunState::Running { .. }) => Ok(()),
-            Ok(RunState::Crashed { .. }) => Err(Error::NotRunning(id.to_string()).into()),
-            // Someone told it to stop.
-            _ => Err(Error::Cancelled.into()),
-        }
+        self.start_unseen(id, self.accepted_before(id)).await
+    }
+
+    async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError> {
+        let accepted = self.supervisor.ignored_low_memory(id, crashed);
+        self.start_unseen(id, accepted).await
     }
 
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
@@ -3444,6 +3454,62 @@ mod tests {
             last_run: Some(run),
             killed: false,
         }
+    }
+
+    /// Lists a server whose "Java" is a tool of Windows that fails at once, and that
+    /// needs more memory than any PC has.
+    fn add_that_crashes(backend: &CoreBackend, dir: &Path, id: &str) {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let tool = windows.join("System32").join("where.exe");
+        let config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "schema": 1, "id": id, "name": id, "kind": "paper", "loader": null,
+            "game": "26.4.1", "build": "1", "java": { "custom": { "path": tool } },
+            "java_major": 25, "memory_mb": 1_000_000_000, "jvm_args": "",
+            "launch": { "jar": { "file": "s.jar" } }, "color": 0
+        }))
+        .unwrap();
+        backend.ctx.store.add(dir, &config).unwrap();
+        std::fs::write(dir.join("s.jar"), "").unwrap();
+        std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        let settings = "server-ip=127.0.0.1\nserver-port=0\n";
+        std::fs::write(dir.join("server.properties"), settings).unwrap();
+    }
+
+    #[test]
+    fn low_memory_is_accepted_again_only_for_the_start_after_that_crash() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_that_crashes(&backend, &temp.path().join("a"), "a");
+        let too_little = |started: Result<(), StartError>| {
+            assert!(
+                matches!(&started, Err(StartError::Problems(problems))
+                    if matches!(problems[..], [Problem::LowMemory { .. }])),
+                "{started:?}"
+            );
+        };
+        let state = backend.state("a");
+        let has_crashed = |run: u64| {
+            until("it has crashed", || {
+                let now = state.borrow();
+                now.last_run == Some(run) && matches!(now.state, RunState::Crashed { .. })
+            });
+        };
+        let hands: &dyn Hands = &*backend.joined;
+
+        gpui_kit::block_on(backend.start("a", true)).unwrap();
+        let first = state.borrow().last_run.unwrap();
+        has_crashed(first);
+        // A schedule asks anew, and so does the user.
+        too_little(runtime.block_on(hands.start("a")));
+        too_little(gpui_kit::block_on(backend.start("a", false)));
+        let started = runtime.block_on(hands.start_after_crash("a", first));
+        assert!(
+            matches!(started, Err(StartError::Other(Error::NotRunning(_)))),
+            "it was started, and crashed again: {started:?}"
+        );
+        has_crashed(first + 1);
+        too_little(runtime.block_on(hands.start_after_crash("a", first)));
     }
 
     #[test]

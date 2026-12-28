@@ -172,6 +172,8 @@ pub(super) struct Slot {
     /// Woken when the phase or the state changes.
     changed: Condvar,
     state: watch::Sender<RunSnapshot>,
+    /// The latest run, if it was started in spite of too little memory.
+    low_memory_run: Mutex<Option<u64>>,
     pub(super) console: Console,
     pub(super) meter: Meter,
 }
@@ -187,6 +189,7 @@ impl Slot {
                 state,
                 ..RunSnapshot::STOPPED
             }),
+            low_memory_run: Mutex::default(),
             console: Console::new(),
             meter: Meter::new(),
         }
@@ -221,6 +224,11 @@ impl Slot {
     /// Whether it was started in spite of too little memory.
     pub(super) fn ignores_low_memory(&self) -> bool {
         matches!(&*self.lock(), Phase::Live(live) if live.ignore_low_memory)
+    }
+
+    /// The same of the latest run, also after it has ended, if that is `run`.
+    pub(super) fn ignored_low_memory(&self, run: u64) -> bool {
+        *lock(&self.low_memory_run) == Some(run)
     }
 
     /// Tells the server to stop, or gives up starting it, and waits until it has
@@ -778,6 +786,7 @@ impl Preparation {
         let owner = process.clone();
         // Before anything it prints is read.
         let run = slot.meter.begin(&process, dir, settings, net);
+        *lock(&slot.low_memory_run) = ignore_low_memory.then_some(run);
         // The threads are there and wait, so none of these can be refused.
         let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));

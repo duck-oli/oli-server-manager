@@ -1425,6 +1425,34 @@ async fn low_memory_can_be_overridden() {
 }
 
 #[tokio::test]
+async fn that_low_memory_was_accepted_is_known_of_the_run_that_crashed() {
+    let world = World::new().await;
+    let dir = world.add("a", "");
+    let accepted = |run| world.supervisor.ignored_low_memory("a", run);
+    let last_run = || world.supervisor.state("a").borrow().last_run.unwrap();
+    let crash = async || {
+        world.supervisor.send("a", "exit 3").unwrap();
+        let crashed = |state: &RunState| matches!(state, RunState::Crashed { .. });
+        world.until("a", crashed).await;
+        last_run()
+    };
+    world.run("a").await;
+    let first = crash().await;
+    assert!(!accepted(first), "nothing was asked");
+
+    world.supervisor.start("a", true).await.unwrap();
+    let running = |state: &RunState| matches!(state, RunState::Running { .. });
+    world.until("a", running).await;
+    let second = crash().await;
+    assert!(accepted(second));
+    assert!(!accepted(first));
+
+    world.run("a").await;
+    assert!(!accepted(second) && !accepted(last_run()), "it is over");
+    assert_eq!(runs(&dir).len(), 3);
+}
+
+#[tokio::test]
 async fn every_problem_is_told_at_once() {
     let world = World::new().await;
     let missing = world.dir.path().join("no java").join("java.exe");

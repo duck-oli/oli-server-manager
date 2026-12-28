@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::run::{Kind, Lane, start_kind};
 use super::{Schedules, Told};
-use crate::run::{RunSnapshot, RunState};
+use crate::Error;
+use crate::run::{RunSnapshot, RunState, StartError};
 
 /// How long after a crash the server is started.
 const PAUSE: Duration = Duration::from_secs(10);
@@ -38,7 +39,10 @@ impl Schedules {
             let now = state.borrow_and_update().clone();
             up = match now.state {
                 RunState::Running { .. } => now.run,
-                RunState::Crashed { .. } if up.is_some() && up == now.last_run => {
+                RunState::Crashed { .. }
+                    if let Some(crashed) = up
+                        && now.last_run == up =>
+                {
                     let at = self.clock.now();
                     crashes.retain(|crash| is_near(*crash, at));
                     crashes.push_back(at);
@@ -51,7 +55,7 @@ impl Schedules {
                         });
                         None
                     } else {
-                        up = self.revive(id, lane, &mut state).await;
+                        up = self.revive(id, crashed, lane, &mut state).await;
                         continue;
                     }
                 }
@@ -68,6 +72,7 @@ impl Schedules {
     async fn revive(
         &self,
         id: &str,
+        crashed: u64,
         lane: &Arc<Lane>,
         state: &mut watch::Receiver<RunSnapshot>,
     ) -> Option<u64> {
@@ -88,12 +93,18 @@ impl Schedules {
             return None;
         }
         let _lease = self.lease(starts, id);
-        match self.hands.start(id).await {
+        match self.hands.start_after_crash(id, crashed).await {
             // It can crash again before anyone looks.
             Ok(()) => state.borrow().last_run,
+            // By the user, somewhere else in the app.
+            Err(StartError::Other(Error::Cancelled | Error::AlreadyRunning(_))) => None,
             Err(error) => {
                 let kind = start_kind(&error);
                 tracing::warn!(server = %id, kind, "not started after a crash");
+                self.tell(Told::NotRevived {
+                    server_id: id.to_string(),
+                    kind,
+                });
                 None
             }
         }

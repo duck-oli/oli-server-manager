@@ -384,6 +384,12 @@ impl Supervisor {
         self.slot(id).ignores_low_memory()
     }
 
+    /// The same of the latest run a server had, also after it has ended, if that is
+    /// `run`: for whoever starts it again after a crash.
+    pub fn ignored_low_memory(&self, id: &str, run: u64) -> bool {
+        self.slot(id).ignored_low_memory(run)
+    }
+
     /// Ends a server at once, without letting it save. Its state changes as soon as
     /// the process is gone.
     pub fn kill(&self, id: &str) -> Result<()> {

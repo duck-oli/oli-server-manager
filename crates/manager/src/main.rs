@@ -105,6 +105,9 @@ impl Desktop for Windows {
             Notification::CrashLoop => {
                 "서버가 계속 비정상 종료됩니다. 구동기를 열어 확인해 주세요."
             }
+            Notification::NotRevived => {
+                "꺼진 서버를 다시 켜지 못했습니다. 구동기를 열어 확인해 주세요."
+            }
             Notification::BackupFailed => "백업에 문제가 생겼습니다. 구동기를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
