@@ -89,6 +89,7 @@
 |---|---|---|
 | Vanilla, Fabric, Quilt, Forge, NeoForge | 이 다섯 사이 | 없음 |
 | 위의 다섯 | Paper, Purpur | 없음. 처음 켤 때 스스로 바꾼다 |
+| 위의 다섯 (월드가 26.1 전, `<월드>_nether`나 `<월드>_the_end` 폴더가 이미 있음) | Paper, Purpur | 그 폴더에 `DIM-1`/`DIM1`이 없으면 `<월드>/DIM-1`을 `<월드>_nether/DIM-1`로, `<월드>/DIM1`을 `<월드>_the_end/DIM1`로 옮긴다. 폴더가 이미 있으면 서버가 스스로 옮기지 못하고 새로 시작한다(2026-12-28에 1.20.1로 확인). 폴더가 없는 쪽은 서버에 맡긴다 |
 | Paper, Purpur (월드가 26.1 이상) | 위의 다섯 | `<월드>/dimensions/minecraft/overworld/data/minecraft/`의 `game_rules.dat`, `scheduled_events.dat`, `wandering_trader.dat`, `weather.dat`, `world_gen_settings.dat`를 `<월드>/data/minecraft/`로 옮긴다 |
 | Paper, Purpur, Spigot (월드가 26.1 전) | 위의 다섯 | `<월드>_nether/DIM-1`을 `<월드>/DIM-1`로, `<월드>_the_end/DIM1`을 `<월드>/DIM1`로 옮긴다 |
 | Spigot (월드가 26.1 이상) | 다른 종류 | 고를 수 없다. Paper의 안내에 바로 옮길 수 없다고 적혀 있다 |

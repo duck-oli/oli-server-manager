@@ -1219,10 +1219,13 @@ fn planned(
     let mut units: Vec<Unit> = units.into_values().collect();
     for one in moves {
         // As the disk spells them, as far as they are there.
-        units.push(Unit::moved(
-            &spelled(root, &one.from)?,
-            &spelled(root, &one.to)?,
-        ));
+        let (from, to) = (spelled(root, &one.from)?, spelled(root, &one.to)?);
+        units.push(match one.over {
+            // What is there goes aside, and is deleted in the end as what
+            // goes of the old core is: only as the backup has it.
+            true => Unit::moved_over(&from, &to),
+            false => Unit::moved(&from, &to),
+        });
     }
     Ok(Plan { units, stays })
 }

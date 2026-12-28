@@ -1022,7 +1022,7 @@ async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_se
 }
 
 #[tokio::test]
-async fn an_older_nether_of_the_server_is_not_read_in_place_of_the_one_that_came() {
+async fn a_nether_goes_back_to_paper_by_a_second_change_and_with_worlds_from_between() {
     let world = World::new();
     world.keep(ServerKind::Vanilla, &NEW);
     world.keep(ServerKind::Paper, &NEW);
@@ -1033,23 +1033,34 @@ async fn an_older_nether_of_the_server_is_not_read_in_place_of_the_one_that_came
     world.change("a", ServerKind::Vanilla).await.unwrap();
     let auto = worlds_backed_up(&world, "a").await;
 
-    // Back to Paper by another change, which then has a Nether of its own.
+    // Back to Paper by another change. Its folder for the Nether is still
+    // there, into which Paper takes none by itself: it would begin one anew.
     world.change("a", ServerKind::Paper).await.unwrap();
+    let now = all_in(&dir);
+    let nether = bytes_of(&now, "world_nether/DIM-1/region/r.0.0.mca");
+    assert_eq!(nether.as_deref(), Some(&b"the nether"[..]));
+    assert!(!now.contains_key("world/DIM-1"), "{:?}", now.keys());
+    // What else Paper has in that folder stays.
+    assert_eq!(bytes_of(&now, "world_nether/level.dat").unwrap(), b"nether");
     write(
         &dir,
         "world_nether/DIM-1/region/r.0.0.mca",
         b"of Paper since",
     );
-    fs::remove_dir_all(dir.join("world/DIM-1")).unwrap();
 
-    // Paper takes a Nether in the world along by itself, which the table
-    // says: nothing is moved, and the one that is there does not stay.
+    // The worlds of the backup go where Paper looks, by the same rule, and
+    // the Nether that is there does not stay.
     let put_back = backups.restore("a", Tab::Auto, &auto, What::World, true);
     put_back.await.unwrap();
     let now = all_in(&dir);
-    let nether = bytes_of(&now, "world/DIM-1/region/r.0.0.mca");
-    assert_eq!(nether.as_deref(), Some(&b"the nether"[..]));
-    assert!(!now.contains_key("world_nether/DIM-1"), "{:?}", now.keys());
+    let nether = bytes_of(&now, "world_nether/DIM-1/region/r.0.0.mca");
+    assert_eq!(
+        nether.as_deref(),
+        Some(&b"the nether"[..]),
+        "{:?}",
+        now.keys()
+    );
+    assert!(!now.contains_key("world/DIM-1"), "{:?}", now.keys());
 }
 
 #[tokio::test]

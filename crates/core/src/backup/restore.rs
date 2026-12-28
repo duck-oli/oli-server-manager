@@ -607,7 +607,12 @@ fn moved_for_kind(this: &Backups, server: &Server, new: &Path, coming: &Coming) 
         Verdict::Refused(_) => return Err(Error::WorldOfOtherKind),
     };
     let mut made = HashSet::new();
-    for Move { from, to } in moves {
+    // In what a backup holds nothing is put aside for another: a file at
+    // both places is not known to be the world's.
+    if moves.iter().any(|one| one.over) {
+        return Err(Error::WorldOfOtherKind);
+    }
+    for Move { from, to, .. } in moves {
         if let Some((folder, _)) = to.rsplit_once('/') {
             make_folders(new, folder, &mut made)?;
         }
