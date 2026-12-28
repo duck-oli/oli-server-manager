@@ -550,17 +550,25 @@ impl Trial {
     }
 
     /// OP by the app for a name that the running server, which has no accounts,
-    /// has not seen.
-    async fn op_without_accounts(&self, name: &str) {
+    /// has not seen. Paper takes it as typed, and so does every server a name
+    /// in lower case that no account has. For any other the game takes another
+    /// number, and the app says it can be added once the server is off.
+    async fn op_without_accounts(&self, name: &str, is_as_typed: bool) {
         let who = Account {
             name: name.to_string(),
             uuid: offline_uuid(name),
         };
         let edit = Edit::Op(who.clone());
         let told = self.world.supervisor.tell_lists(&self.id, &edit).await;
+        let is_given = is_as_typed || self.kind == ServerKind::Paper;
+        let is_told = match told {
+            Ok(Told::Done(Some(_))) => is_given,
+            Ok(Told::NewName) => !is_given,
+            _ => false,
+        };
         self.check(
-            matches!(told, Ok(Told::Done(Some(_)))),
-            format!("without accounts the app gives {name} OP on the running server: {told:?}"),
+            is_told,
+            format!("without accounts, OP for {name} on the running server: {told:?}"),
         );
         let left: Vec<(String, Uuid)> = self
             .read()
@@ -571,8 +579,8 @@ impl Trial {
             .collect();
         self.note(format!("operators of the name {name}: {left:?}"));
         self.check(
-            left.iter().all(|(_, uuid)| *uuid == who.uuid),
-            format!("no other number keeps OP by the name {name}"),
+            left.iter().all(|(_, uuid)| *uuid == who.uuid) && left.is_empty() != is_given,
+            format!("the list holds {name} by its own number, or not at all"),
         );
     }
 
@@ -594,9 +602,14 @@ impl Trial {
                 ));
             }
         }
-        // The app's own way: such a name, and one that an account has.
-        for name in ["mcsm_Nobody_3", "Dinnerbone"] {
-            self.op_without_accounts(name).await;
+        // The app's own way: a name in lower case, one with capitals and one that
+        // an account has.
+        for (name, is_as_typed) in [
+            ("mcsm_nobody_5", true),
+            ("mcsm_Nobody_3", false),
+            ("Dinnerbone", false),
+        ] {
+            self.op_without_accounts(name, is_as_typed).await;
         }
         let who = Account {
             name: NOBODY.to_string(),
@@ -923,9 +936,14 @@ async fn commands_of_arclight(world: Arc<World>, loader: ArclightLoader, game: &
     let edit = Edit::Deop(account(JEB));
     let told = trial.world.supervisor.tell_lists(&trial.id, &edit).await;
     trial.check(
-        matches!(told, Ok(Told::Done(_))),
+        matches!(told, Ok(Told::Done(Some(_)))),
         format!("what the app sends takes OP away: {told:?}"),
     );
+    let (lines, _) = trial.world.supervisor.console(&trial.id);
+    let typed = lines.iter().filter(|line| line.level == Level::Input);
+    let typed: Vec<&str> = typed.map(|line| line.text.as_str()).collect();
+    let last = &typed[typed.len().saturating_sub(3)..];
+    trial.note(format!("the app typed last: {last:?}"));
     trial.stop().await;
     trial.end();
 }
