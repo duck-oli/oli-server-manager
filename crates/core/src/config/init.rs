@@ -77,16 +77,10 @@ impl Default for InitLimits {
     }
 }
 
-/// Whether a server of this kind downloads or unpacks the game on its first run,
-/// which is the run for its settings.
-pub(crate) fn unpacks_on_first_run(kind: ServerKind) -> bool {
-    use ServerKind::{Arclight, Fabric, Paper, Purpur};
-    matches!(kind, Fabric | Paper | Purpur | Arclight)
-}
-
 impl InitLimits {
     fn of(self, kind: ServerKind) -> Duration {
-        if unpacks_on_first_run(kind) {
+        use ServerKind::{Arclight, Fabric, Paper, Purpur};
+        if matches!(kind, Fabric | Paper | Purpur | Arclight) {
             self.first_run
         } else {
             self.usual
@@ -157,27 +151,27 @@ impl Lister<'_> {
         Ok(self.list_telling(dir, config).await?.0)
     }
 
-    /// `list`, saying also whether a run of the server in `dir` did not end
-    /// well: what it was unpacking may be half there.
+    /// `list`, saying also of a run of the server in `dir` that did not end
+    /// well which files were there before it: what it added may be half there.
     pub(crate) async fn list_telling(
         &self,
         dir: &Path,
         config: &ServerConfig,
-    ) -> Result<(SettingsSource, bool)> {
-        let mut broke_off = false;
+    ) -> Result<(SettingsSource, Option<BTreeSet<String>>)> {
+        let mut before = None;
         let found = self
             .cancel
-            .run_until_cancelled(self.find(dir, config, &mut broke_off))
+            .run_until_cancelled(self.find(dir, config, &mut before))
             .await
             .unwrap_or(Err(Error::Cancelled))?;
-        Ok((found, broke_off))
+        Ok((found, before))
     }
 
     async fn find(
         &self,
         dir: &Path,
         config: &ServerConfig,
-        broke_off: &mut bool,
+        half: &mut Option<BTreeSet<String>>,
     ) -> Result<SettingsSource> {
         match count(dir) {
             Ok(0) => {}
@@ -193,12 +187,7 @@ impl Lister<'_> {
 
         // A server that takes no notice of `--initSettings` would make a world
         // in a folder like this.
-        let own = match eula_accepted(dir) {
-            true => None,
-            false => self.run_own(dir, config).await?,
-        };
-        *broke_off = own.is_some_and(|ran| ran != Ran::Well);
-        let ran = own.is_some();
+        let ran = !eula_accepted(dir) && self.run_own(dir, config, half).await?;
         if ran && count(dir).is_ok_and(|entries| entries >= ENOUGH) {
             return Ok(SettingsSource::Own);
         }
@@ -219,8 +208,15 @@ impl Lister<'_> {
         Ok(SettingsSource::NotYet)
     }
 
-    /// Runs the server in its folder for its list. `None` if it was not run.
-    async fn run_own(&self, dir: &Path, config: &ServerConfig) -> Result<Option<Ran>> {
+    /// Runs the server in its folder for its list. `false` if it was not run.
+    /// Of a run that did not end well, `half` is given the files that were there
+    /// before it.
+    async fn run_own(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+        half: &mut Option<BTreeSet<String>>,
+    ) -> Result<bool> {
         // What a run that is ended leaves half made is told by what was there
         // before. Without knowing that, it is not run.
         let before = match self.installing.then(|| tree(dir)) {
@@ -228,7 +224,7 @@ impl Lister<'_> {
             Some(Ok(tree)) => Some(tree),
             Some(Err(source)) => {
                 tolerate(io_error(dir, source))?;
-                return Ok(None);
+                return Ok(false);
             }
         };
         // While a process may be left nothing is removed or made of the folder.
@@ -239,25 +235,27 @@ impl Lister<'_> {
                 Ok(())
             }
         };
-        let ran = match self.run(dir, config, self.stragglers).await {
+        match self.run(dir, config, self.stragglers).await {
             Ok(ran) => {
                 over()?;
+                if ran != Ran::Well {
+                    *half = before.as_ref().map(files_in);
+                }
                 if ran == Ran::Ended
                     && let Some(before) = before
                 {
                     // Not for `tolerate`: a half-made file must not be published.
                     undo_run(dir, &before).await?;
                 }
-                ran
             }
-            // It could not be started, so it has unpacked nothing.
+            // It may have been running all the same.
             Err(error) => {
                 tolerate(error)?;
                 over()?;
-                Ran::Well
+                *half = before.as_ref().map(files_in);
             }
-        };
-        Ok(Some(ran))
+        }
+        Ok(true)
     }
 
     /// Runs the server in `dir` for its list.
@@ -615,6 +613,17 @@ fn tree(root: &Path) -> io::Result<Tree> {
     Ok(tree)
 }
 
+/// The files of a tree, by their paths with `/` in them.
+fn files_in(tree: &Tree) -> BTreeSet<String> {
+    let files = tree.iter().filter(|(_, found)| **found != Found::Folder);
+    files.map(|(path, _)| slashed(path)).collect()
+}
+
+fn slashed(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
 /// Takes back what a run that was ended left in `dir`, where `before` was: what
 /// is new goes, and so does a `server.properties` that is no longer as it was.
 /// What else was there and is not as it was cannot be brought back, and fails.
@@ -627,9 +636,8 @@ async fn undo_run(dir: &Path, before: &Tree) -> Result<()> {
         _ => path != list && after.get(path) != Some(was),
     });
     if let Some((path, _)) = lost {
-        let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
         return Err(Error::Changed {
-            name: parts.join("/"),
+            name: slashed(path),
         });
     }
     // A folder comes before what is in it, which goes with it.

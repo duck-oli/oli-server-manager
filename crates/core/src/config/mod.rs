@@ -26,7 +26,7 @@ use crate::{Error, Result};
 
 use properties::DEFAULTS;
 
-pub(crate) use init::{ENOUGH, INSTALLER, Lister, Scratch, remove_scratches, unpacks_on_first_run};
+pub(crate) use init::{ENOUGH, INSTALLER, Lister, Scratch, remove_scratches};
 pub use init::{InitLimits, SettingsSource, init_settings};
 pub use properties::{Properties, load, save_changes};
 

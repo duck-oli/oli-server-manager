@@ -9,7 +9,7 @@
 mod places;
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::files::handles::{failed, hold, is_at, is_link, move_new, open_plain};
 use crate::http::long_path;
 use crate::install::{file_error, launch_files, remove};
+use crate::metrics::drive_free;
 use crate::model::{ArclightLoader, LaunchSpec, ServerKind};
 use crate::paths::{Paths, is_file_name};
 use crate::places::Kind;
@@ -89,6 +90,14 @@ struct Entry {
     used: SystemTime,
 }
 
+/// What limits taking a core in.
+pub(crate) struct Bounds<'a> {
+    /// The files of the core that are taken, where not all of them are.
+    pub only: Option<&'a BTreeSet<String>>,
+    /// Once this is cancelled nothing is kept.
+    pub stop: &'a CancellationToken,
+}
+
 /// Why a copy out of the store failed.
 enum Fault {
     /// What is in the store is not what was stored.
@@ -110,6 +119,8 @@ pub struct Cores {
     busy: Mutex<HashMap<String, usize>>,
     /// How long one use of the store waits for what holds its files.
     limit: Duration,
+    /// What is free on the drive of a folder, which a test can make little.
+    free: fn(&Path) -> Option<u64>,
 }
 
 /// Keeps a folder of the store from being removed until dropped.
@@ -156,6 +167,7 @@ impl Cores {
             paths: paths.clone(),
             busy: Mutex::default(),
             limit,
+            free: drive_free,
         });
         if let Ok(Some((_held, root))) = cores.root() {
             for name in names(&root).unwrap_or_default() {
@@ -191,13 +203,16 @@ impl Cores {
         java_major: u32,
         published: Option<&str>,
     ) -> Result<CoreList> {
-        let stop = CancellationToken::new();
-        let (_, kept) = self.take_from(from, key, launch, java_major, published, &stop)?;
+        let bounds = Bounds {
+            only: None,
+            stop: &CancellationToken::new(),
+        };
+        let (_, kept) = self.take_from(from, key, launch, java_major, published, &bounds)?;
         kept
     }
 
-    /// `keep` for an install, which is told what lies in `from` also where
-    /// another core stays in the store. Once `stop` is cancelled nothing is
+    /// `keep` for an install, which is told what was taken in also where
+    /// another core stays in the store. Once `bounds.stop` is cancelled nothing is
     /// kept: the folder may be on its way out, and a core that was read from it
     /// then may lack files. Takes its time.
     pub(crate) fn keep_unless(
@@ -207,9 +222,9 @@ impl Cores {
         launch: &LaunchSpec,
         java_major: u32,
         published: Option<&str>,
-        stop: &CancellationToken,
+        bounds: &Bounds,
     ) -> Result<CoreList> {
-        let (taken, kept) = self.take_from(from, key, launch, java_major, published, stop)?;
+        let (taken, kept) = self.take_from(from, key, launch, java_major, published, bounds)?;
         if kept.is_err() {
             tracing::warn!("a core that was downloaded is not kept");
         }
@@ -225,7 +240,7 @@ impl Cores {
         launch: &LaunchSpec,
         java_major: u32,
         published: Option<&str>,
-        stop: &CancellationToken,
+        bounds: &Bounds,
     ) -> Result<(CoreList, Result<CoreList>)> {
         self.paths.kind_present(Kind::Cache)?;
         let store = self.paths.cores();
@@ -236,10 +251,11 @@ impl Cores {
         let temp = self.claim(format!("{TEMP_PREFIX}{}", Uuid::new_v4()));
         let filling = root.join(&temp.name);
         let list = unfilled(key, launch, java_major, published);
-        let kept = fill(from, &filling, list, stop).and_then(|list| {
+        let free = (self.free)(&root);
+        let kept = fill(from, &filling, list, bounds, free).and_then(|list| {
             // Looked at once all of it was read: whoever removes `from` cancels
             // first.
-            if stop.is_cancelled() {
+            if bounds.stop.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             let kept = self.name(&root, &filling, list.clone());
@@ -743,11 +759,23 @@ fn fill(
     from: &Path,
     into: &Path,
     mut list: CoreList,
-    stop: &CancellationToken,
+    bounds: &Bounds,
+    free: Option<u64>,
 ) -> Result<CoreList> {
     let from = long_path(from).map_err(|source| file_error(from, source))?;
-    for path in files_of(&from, &list)? {
-        if stop.is_cancelled() {
+    let mut paths = files_of(&from, &list)?;
+    paths.retain(|path| bounds.only.is_none_or(|only| only.contains(path)));
+    // Kept on a drive with less than twice its room, it would take what the
+    // install and the running servers need.
+    let size = paths
+        .iter()
+        .filter_map(|path| std::fs::metadata(below(&from, path)).ok())
+        .fold(0, |sum: u64, found| sum.saturating_add(found.len()));
+    if free.is_some_and(|free| free < size.saturating_mul(2)) {
+        return Err(Error::DiskFull { need: None });
+    }
+    for path in paths {
+        if bounds.stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let file = take_in(&from, &into.join(FILES_DIR), path)?;
@@ -1043,10 +1071,34 @@ mod tests {
         assert!(!filling.exists());
     }
 
+    /// All of a core, unless it is given up.
+    fn all(stop: &CancellationToken) -> Bounds<'_> {
+        Bounds { only: None, stop }
+    }
+
     fn launch() -> LaunchSpec {
         LaunchSpec::Jar {
             file: "server.jar".to_string(),
         }
+    }
+
+    #[test]
+    fn a_core_that_would_fill_the_drive_is_not_kept() {
+        let mut home = home();
+        let from = home.root.path().join("from");
+        let cores = Arc::get_mut(&mut home.cores).unwrap();
+        // A byte short of twice the core.
+        cores.free = |_| Some(19);
+
+        let kept = home
+            .cores
+            .keep(&from, &key("26.4.1"), &launch(), 25, Some("aa"));
+
+        assert!(matches!(kept, Err(Error::DiskFull { .. })), "{kept:?}");
+        assert_eq!(home.cores.totals(), (0, 0));
+        Arc::get_mut(&mut home.cores).unwrap().free = |_| Some(20);
+        home.keep("26.4.1", "aa");
+        assert_eq!(home.cores.totals(), (1, 10));
     }
 
     #[test]
@@ -1056,9 +1108,14 @@ mod tests {
         let stop = CancellationToken::new();
         stop.cancel();
 
-        let kept = home
-            .cores
-            .keep_unless(&from, &key("26.4.1"), &launch(), 25, Some("aa"), &stop);
+        let kept = home.cores.keep_unless(
+            &from,
+            &key("26.4.1"),
+            &launch(),
+            25,
+            Some("aa"),
+            &all(&stop),
+        );
 
         assert!(matches!(kept, Err(Error::Cancelled)), "{kept:?}");
         assert_eq!(home.cores.totals(), (0, 0));
@@ -1076,7 +1133,7 @@ mod tests {
 
         let made = home
             .cores
-            .keep_unless(&from, &key, &launch(), 25, Some("aa"), &stop)
+            .keep_unless(&from, &key, &launch(), 25, Some("aa"), &all(&stop))
             .unwrap();
 
         assert_eq!(made.files[0].size, "another server".len() as u64);

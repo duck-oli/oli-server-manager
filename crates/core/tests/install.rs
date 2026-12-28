@@ -2280,7 +2280,19 @@ async fn a_damaged_core_is_downloaded_anew() {
         files_of(&server),
         ["eula.txt", "run.jar", "server.json", "server.properties"]
     );
-    assert!(steps(&progress).contains(&Step::Setup), "{progress:?}");
+    // The screen does not speak of the kept core while the new one is fetched.
+    assert_eq!(
+        steps(&progress),
+        [
+            Step::Java,
+            Step::Kept,
+            Step::Java,
+            Step::Download,
+            Step::Setup,
+            Step::Settings,
+            Step::Finish
+        ]
+    );
     assert_eq!(warnings(&progress), []);
     // And the new one is kept in its place.
     let before = world.requests().await;
@@ -2398,22 +2410,58 @@ async fn two_installs_that_take_in_one_core_at_once_keep_one() {
 }
 
 #[tokio::test]
-async fn a_core_whose_first_run_broke_off_is_not_kept() {
+async fn of_a_first_run_that_broke_off_only_what_was_there_before_it_is_kept() {
+    let unpack = "write=libraries/a.jar:half";
+    let list = "write=server.properties:a=1|b=1|c=1|d=1|e=1|f=1|g=1|h=1|i=1|j=1|k=1";
+    let failed = format!("{unpack}\nexit=1");
+    let listed_and_failed = format!("{list}\n{unpack}\nexit=1");
+    for (kind, orders, kept) in [
+        (ServerKind::Paper, failed.as_str(), &["server.jar"][..]),
+        // Vanilla unpacks on its first run too, and so do others.
+        (ServerKind::Vanilla, &failed, &["server.jar"]),
+        // Its settings are its own, and the run still ended badly.
+        (ServerKind::Paper, &listed_and_failed, &["server.jar"]),
+        // One that ended well has unpacked all of it.
+        (ServerKind::Paper, unpack, &["libraries", "server.jar"]),
+    ] {
+        let world = World::new().await;
+        let fake = world
+            .provider("server.jar", orders.as_bytes(), Method::RunJar)
+            .await;
+        let mut req = request("a");
+        req.kind = kind;
+
+        let (result, _) = world.install(&fake, req.clone()).await;
+
+        let server = result.unwrap();
+        // What is in this server's folder is all noted as its core.
+        assert_eq!(
+            noted_files(&world, &server),
+            ["libraries/a.jar", "server.jar"],
+            "{orders}"
+        );
+        assert_eq!(names(&kept_file(&world, "")), kept, "{orders}");
+        // The next one takes what is kept, and unpacks the rest itself.
+        let before = world.requests().await;
+        world.install(&fake, req).await.0.unwrap();
+        assert_eq!(world.requests().await, before, "{orders}");
+    }
+}
+
+#[tokio::test]
+async fn a_kept_core_is_run_with_the_java_the_publisher_names_now() {
     let world = World::new().await;
-    // Paper unpacks itself on its first run, which here ends in the middle.
-    let orders = b"write=libraries/a.jar:half\nexit=1";
-    let fake = world.provider("server.jar", orders, Method::RunJar).await;
-
-    let server = world.made(&fake, "a").await;
-
-    assert_eq!(world.ctx.cores.totals(), (0, 0));
-    assert_eq!(
-        noted_files(&world, &server),
-        ["libraries/a.jar", "server.jar"]
-    );
+    let mut fake = world.jar().await;
+    world.made(&fake, "a").await;
+    world.java("mojang-21-jre");
+    // Set right since the core was kept.
+    fake.plan.java_major = 21;
     let before = world.requests().await;
-    world.made(&fake, "b").await;
-    assert_eq!(world.requests().await, before + 1);
+
+    let server = world.made(&fake, "b").await;
+
+    assert_eq!(world.requests().await, before);
+    assert_eq!(server.config.java_major, 21);
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ mod stage;
 pub(crate) mod tool;
 mod workshop;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -21,9 +21,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::{InitLimits, Lister, SettingsSource, save_changes, unpacks_on_first_run};
-use crate::cores::{self, CoreKey, CoreList, Cores};
-use crate::http::{Hash, Http};
+use crate::config::{InitLimits, Lister, SettingsSource, save_changes};
+use crate::cores::{self, Bounds, CoreKey, CoreList, Cores};
+use crate::http::{Hash, Http, hex};
 use crate::java::{JavaNeed, JavaStore, Prepared, probe, resolve};
 use crate::jobs::Providers;
 use crate::model::{
@@ -456,7 +456,13 @@ impl Making<'_> {
             false => None,
         };
         match kept {
-            Some(list) => self.finish_kept(list, own, stage, name).await,
+            Some(mut list) => {
+                // What the publisher says of the Java may have been set right.
+                if let Ok(plan) = &plan {
+                    list.java_major = plan.java_major;
+                }
+                self.finish_kept(list, own, stage, name).await
+            }
             None => {
                 self.download_anew(plan?, key, published, own, stage, name)
                     .await
@@ -513,12 +519,9 @@ impl Making<'_> {
         let config = self.config(key.build.clone(), plan.java_major, launch.clone());
         self.step(Step::Settings);
         // What the server unpacks for itself is of its core too.
-        let (source, broke_off) = self.list_settings(&config, &java.server, stage).await?;
-        // Half of what it unpacks would be handed to every next server.
-        let whole =
-            !(broke_off && source != SettingsSource::Own && unpacks_on_first_run(self.want.kind));
+        let (source, before) = self.list_settings(&config, &java.server, stage).await?;
         let taken = self
-            .take(&key, &launch, plan.java_major, published, stage, whole)
+            .take(&key, &launch, plan.java_major, published, stage, before)
             .await?;
         let build = key.build.clone();
         let (list, unlisted) = match taken {
@@ -593,12 +596,17 @@ impl Making<'_> {
                 remove_patiently(&dir.join(name)).await?;
             }
         }
+        // The downloading starts, and may begin with a Java.
+        self.step(Step::Java);
         Ok(None)
     }
 
-    /// Keeps the core that was made in the stage, if it is `whole`, and gives
-    /// the list of its files. That it cannot be kept is no matter of the
-    /// install; why it cannot be listed is given apart from the cancelling.
+    /// Keeps the core that was made in the stage and gives the list of its
+    /// files. With a `before`, which a run that did not end well leaves, only
+    /// those are kept: what the run added may be half there, and the next server
+    /// unpacks it anew. The list is of all that is in the stage either way. That
+    /// the core cannot be kept is no matter of the install; why it cannot be
+    /// listed is given apart from the cancelling.
     async fn take(
         &self,
         key: &CoreKey,
@@ -606,7 +614,7 @@ impl Making<'_> {
         java_major: u32,
         published: Option<String>,
         stage: &Stage,
-        whole: bool,
+        before: Option<BTreeSet<String>>,
     ) -> Result<Result<CoreList>> {
         let stop = self.cancel.child_token();
         let _given_up = stop.clone().drop_guard();
@@ -614,17 +622,18 @@ impl Making<'_> {
         let (key, launch, from) = (key.clone(), launch.clone(), stage.dir().to_path_buf());
         let taking = tokio::task::spawn_blocking(move || {
             let published = published.as_deref();
-            let kept = whole
-                .then(|| cores.keep_unless(&from, &key, &launch, java_major, published, &stop));
-            match kept {
-                Some(Ok(list)) => Ok(Ok(list)),
-                Some(Err(Error::Cancelled)) => Err(Error::Cancelled),
-                Some(Err(_)) => {
-                    tracing::warn!("a core that was downloaded is not kept");
-                    Ok(cores::list_of(&from, &key, &launch, java_major, published))
-                }
-                None => Ok(cores::list_of(&from, &key, &launch, java_major, published)),
+            let bounds = Bounds {
+                only: before.as_ref(),
+                stop: &stop,
+            };
+            match cores.keep_unless(&from, &key, &launch, java_major, published, &bounds) {
+                // What was taken in is all there is.
+                Ok(list) if bounds.only.is_none() => return Ok(Ok(list)),
+                Ok(_) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) => tracing::warn!("a core that was downloaded is not kept"),
             }
+            Ok(cores::list_of(&from, &key, &launch, java_major, published))
         });
         taking
             .await
@@ -654,7 +663,7 @@ impl Making<'_> {
         config: &ServerConfig,
         java: &Path,
         stage: &Stage,
-    ) -> Result<(SettingsSource, bool)> {
+    ) -> Result<(SettingsSource, Option<BTreeSet<String>>)> {
         let tools = self.tools;
         let lister = Lister {
             http: &tools.http,
@@ -990,10 +999,6 @@ fn published(plan: &InstallPlan) -> Option<String> {
             None => None,
         },
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Puts the port into the settings of a new server, unless they name it
