@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -27,10 +27,13 @@ use super::world::{
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{Properties, level_name, world_path};
-use crate::core_change::{Move, Verdict, world_moves};
+use crate::core_change::worlds::{dimension_places, is_plain_old, never_tried, taken_into};
+use crate::core_change::{Move, Verdict, Why, world_moves};
+use crate::error::Instead;
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
-    in_place, is_own, is_there, last, name_of, purpose_of, read_whole, recorded, spot, unwritten,
+    in_place, is_own, is_there, last, name_of, patiently, purpose_of, read_whole, recorded, spot,
+    unwritten,
 };
 use crate::files::handles::{failed, hold, is_link};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
@@ -117,10 +120,25 @@ pub(crate) fn restore(
     // Before the server is stopped for it: for one that is not there none is.
     // What it holds is read when it is unpacked.
     let home = this.home(id)?;
-    match tab {
-        Tab::Auto => home.auto_contents(backup).map(drop)?,
-        Tab::Manual => asked.is_the_one(&*home.full_contents(backup)?)?,
+    let contents = match tab {
+        Tab::Auto => home.auto_contents(backup)?,
+        Tab::Manual => {
+            let contents = home.full_contents(backup)?;
+            asked.is_the_one(&*contents)?;
+            contents
+        }
+    };
+    // Nor is it stopped for worlds that the kind it has now never takes.
+    if what == What::World {
+        let now = this
+            .ctx
+            .store
+            .with_server(id, |server| Ok(server.config.kind))?;
+        if kinds_refuse(&*contents, now) {
+            return Err(other_kind(this, id, tab));
+        }
     }
+    drop(contents);
     // Before the server is stopped: a backup is put back whatever is noted
     // of the core, but not past a note that would offer an older way back.
     crate::core_change::settle_or_drop(this, id);
@@ -530,8 +548,8 @@ fn prepared(
         // On the one that is unpacked from: it is opened once.
         asked.is_the_one(&*contents)?;
         let coming = unpack(&mut *contents, asked.what, new, job)?;
-        if asked.what == What::World {
-            moved_for_kind(this, server, new, &coming)?;
+        if asked.what == What::World && !moved_for_kind(this, server, new, &coming)? {
+            return Err(other_kind(this, id, asked.tab));
         }
         coming
     };
@@ -572,6 +590,9 @@ fn prepared(
         }
     };
     let units = plan(root, new, asked.what, &coming, &going, &kept)?;
+    if asked.what == What::World && side_stays(server, root, new, &coming, &units)? {
+        return Err(other_kind(this, id, asked.tab));
+    }
     // What goes is deleted in the end: all of it has to be in that backup as it is.
     for unit in units.iter().filter(|unit| unit.was_there) {
         unchanged(root, root, &unit.at, &held)?;
@@ -590,22 +611,29 @@ fn prepared(
 /// [`world_moves`] says what goes where, by the version in the `level.dat`
 /// that was unpacked.
 ///
-/// Where it says that the kind cannot take such a world, or something of the
-/// backup lies where something has to go, that is [`Error::WorldOfOtherKind`]
-/// and nothing of the server is touched: all of the server can go back
-/// instead, with the kind it had. A backup that does not say its kind is put
-/// back as it is.
-fn moved_for_kind(this: &Backups, server: &Server, new: &Path, coming: &Coming) -> Result<()> {
+/// `false` where it says that the kind cannot take such a world, or something
+/// of the backup lies where something has to go: nothing of the server is
+/// touched then. A backup that does not say its kind is put back as it is.
+fn moved_for_kind(this: &Backups, server: &Server, new: &Path, coming: &Coming) -> Result<bool> {
     let now = server.config.kind;
     let Some(then) = coming.kind.filter(|then| *then != now) else {
-        return Ok(());
+        return Ok(true);
     };
     let versions = this.ctx.catalog.versions(ServerKind::Vanilla, None).items;
-    let moves = match world_moves(new, &coming.level_name, then, now, &versions)? {
-        Verdict::Fine => return Ok(()),
-        Verdict::Moves(moves) => moves,
-        Verdict::Refused(_) => return Err(Error::WorldOfOtherKind),
-    };
+    let level = &coming.level_name;
+    match world_moves(new, level, then, now, &versions)? {
+        Verdict::Fine => Ok(true),
+        Verdict::Moves(moves) => move_in_new(new, moves, this.options.held_limit),
+        // Nothing to move is nothing to refuse, whoever tried the two kinds.
+        Verdict::Refused(Why::NotTried) => is_plain_old(new, level, &versions),
+        Verdict::Refused(_) => Ok(false),
+    }
+}
+
+/// Makes `moves` in what was unpacked into `new`, each as patiently as
+/// anything is moved in the folder of a server: a virus scanner looks into
+/// what has just appeared. `false` if something lies where one has to go.
+fn move_in_new(new: &Path, moves: Vec<Move>, limit: Duration) -> Result<bool> {
     let mut made = HashSet::new();
     for Move { from, to, over } in moves {
         if let Some((folder, _)) = to.rsplit_once('/') {
@@ -615,14 +643,85 @@ fn moved_for_kind(this: &Backups, server: &Server, new: &Path, coming: &Coming) 
         // One that goes over another takes its place in one step. What it
         // replaces here is a copy: the backup holds it still.
         if !over && to.symlink_metadata().is_ok() {
-            return Err(Error::WorldOfOtherKind);
+            return Ok(false);
         }
-        std::fs::rename(&from, &to).map_err(|error| failed(&from, error))?;
+        let renamed = || std::fs::rename(&from, &to).map_err(|error| failed(&from, error));
+        patiently(limit, renamed)?;
         // Nothing is written down yet: an end here leaves what is tidied
         // away at the next start, as while it was unpacked.
         reached(Moment::Unpacked);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Whether the kind of server that is there `now` never takes the worlds that
+/// the backup holds, whatever they are: nobody tried the two kinds, and it has
+/// a Nether or an End, which each kind keeps at its own place. Told by what
+/// the backup lists, before anything is unpacked or the server is stopped.
+fn kinds_refuse(contents: &dyn Contents, now: ServerKind) -> bool {
+    let Some(then) = contents.kind().filter(|then| *then != now) else {
+        return false;
+    };
+    let Some(world) = world_path(contents.level_name()) else {
+        return false;
+    };
+    // In small letters, as Windows takes both spellings for one. Only a
+    // folder is a Nether or an End, whatever a file is called. The list of
+    // worlds is not asked: one that is behind its files would have the Nether
+    // of now go with none in its place, and to refuse once too often loses
+    // nothing.
+    let places = dimension_places(&world);
+    let holds = |entry: &Entry| {
+        let path = entry.path.to_lowercase();
+        let is_in = |place: &String| match path.strip_prefix(&place.to_lowercase()) {
+            Some("") => entry.kind == EntryKind::Dir,
+            Some(rest) => rest.starts_with('/'),
+            None => false,
+        };
+        places.iter().any(is_in)
+    };
+    never_tried(then, now) && contents.entries().iter().any(holds)
+}
+
+/// Whether a folder beside the world stays in the server folder `root` once
+/// `units` are exchanged, while what was unpacked into `new` has that
+/// dimension in the world: a server that keeps the Nether and the End beside
+/// the world takes them out of it only into folders that it can make, and
+/// begins them anew otherwise, which looks like a lost world. Such a folder
+/// stays where a link is in it, or where it is no world of the server.
+fn side_stays(
+    server: &Server,
+    root: &Path,
+    new: &Path,
+    coming: &Coming,
+    units: &[Unit],
+) -> Result<bool> {
+    let Some(world) = world_path(&coming.level_name) else {
+        return Ok(false);
+    };
+    for (beside, in_world) in taken_into(server.config.kind, &world) {
+        let comes = spot(new, &in_world)?.is_there && !spot(new, &beside)?.is_there;
+        // It goes itself, or with a folder that it is in.
+        let goes = |unit: &Unit| {
+            unit.was_there && is_below(&beside.to_lowercase(), &unit.at.to_lowercase())
+        };
+        if comes && spot(root, &beside)?.is_there && !units.iter().any(goes) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// That the worlds of a backup do not go back alone, with what helps: all of
+/// the server from a whole backup; for an automatic one, which holds only
+/// worlds, taking back the change of the core since, or else exporting.
+fn other_kind(this: &Backups, id: &str, tab: Tab) -> Error {
+    Error::WorldOfOtherKind(match tab {
+        Tab::Manual => Instead::Whole,
+        // Only a way back whose backup is there.
+        Tab::Auto if this.undo_of_core(id).is_some_and(|undo| undo.reachable) => Instead::UndoFirst,
+        Tab::Auto => Instead::Export,
+    })
 }
 
 /// Unpacks into `new` what is to be put back, each file read to its end, which
@@ -1008,6 +1107,37 @@ fn exchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_unpacked_is_moved_as_patiently_as_all_else() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let new = tempfile::tempdir().unwrap();
+        let region = new.path().join("world_nether/DIM-1/region");
+        std::fs::create_dir_all(&region).unwrap();
+        std::fs::create_dir_all(new.path().join("world")).unwrap();
+        std::fs::write(region.join("r.0.0.mca"), "nether").unwrap();
+        let moves = || {
+            vec![Move {
+                from: "world_nether/DIM-1".to_string(),
+                to: "world/DIM-1".to_string(),
+                over: false,
+            }]
+        };
+        // A virus scanner has a file of it open for a moment: Windows renames
+        // no folder with an open file in it.
+        let mut held = OpenOptions::new();
+        let held = held.read(true).share_mode(0);
+        let held = held.open(region.join("r.0.0.mca")).unwrap();
+        let at_once = move_in_new(new.path(), moves(), Duration::ZERO);
+        assert!(at_once.is_err(), "{at_once:?}");
+        let looking = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(move_in_new(new.path(), moves(), Duration::from_secs(5)).unwrap());
+        looking.join().unwrap();
+        assert!(new.path().join("world/DIM-1/region/r.0.0.mca").is_file());
+    }
 
     #[test]
     fn a_lock_beside_a_folder_named_like_a_level_is_not_the_games() {

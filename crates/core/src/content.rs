@@ -5,6 +5,7 @@ pub mod facts;
 mod list;
 pub mod modrinth;
 mod own;
+pub mod worlds;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;

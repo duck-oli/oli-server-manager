@@ -323,6 +323,7 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 
 ### 4단계: 외부 접속
 
+- 자세한 설계는 `2026-12-28-users-connection-design.md`에 있다. 유저 화면(OP, 화이트리스트, 밴)을 먼저 만들고 연결 화면을 만든다. (2026-12-28 사용자 결정)
 - 순서: 직접 여는 방법 안내, 런처를 통한 직접 연결, 공유기 자동 열기(PCP, NAT-PMP, UPnP). 자동 열기는 지원하지 않는 공유기가 있어 맨 뒤에 둔다. 직접 연결은 런처가 있어야 쓸 수 있으므로 5단계와 함께 만든다. [제안]
 - 직접 연결은 `iroh`로 PC끼리 잇는다. 우리 런처를 쓰는 사람만 가능하다. 직접 이어지지 않으면 무료 공용 중계를 거치는데, 속도 제한이 있고 항상 된다는 보장은 없다.
 - 자동으로 연 포트는 서버를 끌 때 닫는다.
@@ -338,7 +339,7 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 | Simple Voice Chat | UDP 24454. `port=-1`이면 서버 포트와 같은 번호 | `config/voicechat/` 또는 `plugins/voicechat/`의 `voicechat-server.properties` |
 | Plasmo Voice | UDP, 서버 포트와 같은 번호(설정값 0) | `config/plasmovoice/config.toml` 또는 `plugins/PlasmoVoice/config.toml` |
 | Geyser | UDP 19132 | `config/Geyser-Fabric/`, `config/Geyser-NeoForge/`, `plugins/Geyser-Spigot/`의 `config.yml` |
-| 웹 지도(BlueMap, Dynmap) | TCP. 기본 번호와 설정 파일 위치는 4단계 계획 때 공식 문서로 확인한다 | |
+| 웹 지도(BlueMap, Dynmap) | TCP 8100, TCP 8123 | 4단계 설계의 표 |
 
 - **직접 추가:** 모르는 플러그인은 이름, 번호, TCP/UDP를 적어 넣는다. 목록에서 끄거나 뺄 수 있다.
 - **함께 열고 닫기:** 공유기 포트를 자동으로 열 때 켜 둔 추가 포트도 같이 열고, 서버를 끌 때 같이 닫는다. 일부만 열리면 어느 것이 안 열렸는지 알린다. 직접 여는 방법 안내에는 열어야 할 포트를 TCP/UDP까지 모두 적는다.

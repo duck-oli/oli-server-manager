@@ -98,6 +98,13 @@ pub(crate) fn part_of(path: &str, worlds: &[String], core: &dyn Fn(&str) -> bool
     }
 }
 
+/// The places that are known by their names and lie below `folder`: what is
+/// there is of a part of its own, whatever the folder itself is of.
+pub(super) fn known_below(folder: &str) -> impl Iterator<Item = &'static str> {
+    let known = PAPER_SETTINGS.into_iter();
+    known.filter(move |place| below(place, folder).is_some())
+}
+
 /// What is left of `path` below `folder`, if it is in it. Windows takes no heed of
 /// upper and lower case.
 pub(super) fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {

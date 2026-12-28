@@ -13,7 +13,7 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Overview, Tab, What, Work},
+    backup::{BackupJob, Overview, Stage, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
 };
@@ -255,7 +255,7 @@ impl AppModel {
                 // Told to whoever asked for it, with the rest of the settings.
                 Work::Move => continue,
                 // Told in the window in which it was asked for.
-                Work::Core => continue,
+                Work::Core | Work::World => continue,
             };
             self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
         }
@@ -341,8 +341,11 @@ impl AppModel {
 
     /// Whether the start of a server waits for what is done with its backups.
     pub fn waits_for_backup(&self, id: &str) -> bool {
-        let is_backed_up = self.backup_job_of(id).is_some_and(is_active);
-        self.busy_starting(id) && is_backed_up
+        // No start waits for a core that is only fetched yet.
+        let holds = |job: &BackupJob| {
+            is_active(job) && (job.work, job.stage) != (Work::Core, Stage::Fetching)
+        };
+        self.busy_starting(id) && self.backup_job_of(id).is_some_and(holds)
     }
 
     /// What a server that is started says while it waits for a job of the
@@ -352,6 +355,7 @@ impl AppModel {
             let work = self.backup_job_of(id).map(|job| job.work);
             return Some(match work {
                 Some(Work::Core) => "코어를 바꾼 뒤 켭니다",
+                Some(Work::World) => "월드를 바꾼 뒤 켭니다",
                 _ => "백업이 끝나면 켭니다",
             });
         }

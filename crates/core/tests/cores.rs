@@ -103,6 +103,37 @@ fn copy(cores: &Cores, key: &CoreKey, to: &Path) -> Result<CoreList> {
     cores.copy_into(key, to, &|_, _| {}, &CancellationToken::new())
 }
 
+#[test]
+fn a_core_of_another_publication_is_not_copied_for_the_one_that_was_asked_for() {
+    let (tmp, paths) = sandbox();
+    let cores = Cores::open(&paths);
+    let key = key("26.4.1");
+    let from = installed(&tmp, "from");
+    cores
+        .keep(&from, &key, &jar("server.jar"), 25, Some("aa11"))
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let copy = |published, to: &str| {
+        cores.copy_as(&key, published, &empty_dir(&tmp, to), &|_, _| {}, &cancel)
+    };
+    // Another install has kept its own since this one looked: it is not what
+    // this one was told the publisher has.
+    let other = copy(Some("bb22"), "other");
+    assert!(matches!(other, Err(Error::CoreDamaged)), "{other:?}");
+    assert_eq!(
+        std::fs::read_dir(tmp.path().join("other")).unwrap().count(),
+        0
+    );
+    // Nothing is wrong with the one that is kept, which stays.
+    assert!(cores.has(&key, Some("aa11")));
+    assert_eq!(
+        copy(Some("AA11"), "same").unwrap().published.as_deref(),
+        Some("aa11")
+    );
+    // Whoever knows of no publication takes what is there.
+    copy(None, "any").unwrap();
+}
+
 /// The one folder a core is kept in.
 fn core_folder(paths: &Paths) -> PathBuf {
     let mut folders: Vec<PathBuf> = std::fs::read_dir(paths.cores())
