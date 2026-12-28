@@ -95,6 +95,12 @@ pub struct Overview {
     pub history: [Option<Usage>; STEPS],
     /// The oldest first.
     pub marks: Vec<Mark>,
+    /// The number of the run that `history` and `marks` began with: the last
+    /// there was, also once it has ended. Zero before the first.
+    pub history_run: u64,
+    /// How many steps of that history are over: it grows by one each time the
+    /// values move one place to the left.
+    pub history_step: u64,
     pub players: Players,
     /// What it sends and receives, since it started and lately.
     pub net: NetState,
@@ -108,18 +114,21 @@ impl Default for Overview {
             space: Space::default(),
             history: [None; STEPS],
             marks: Vec::new(),
+            history_run: 0,
+            history_step: 0,
             players: Players::default(),
             net: NetState::default(),
         }
     }
 }
 
-/// The last 10 minutes.
+/// The last 10 minutes of one run, and of what happened since it ended.
 ///
 /// The clock it is given goes on while the PC sleeps, so that time is a gap.
 #[derive(Debug, Clone)]
 pub struct History {
-    /// The first moment it was told of, from which the steps are counted.
+    /// The moment from which the steps are counted: that it was begun at, or else
+    /// the first it was told of.
     start: Option<Instant>,
     /// When the last reading was, and over how long.
     read: Option<(Instant, Duration)>,
@@ -183,6 +192,14 @@ impl Default for History {
 }
 
 impl History {
+    /// A history with nothing in it, whose steps are counted from `at`.
+    pub fn since(at: Instant) -> History {
+        History {
+            start: Some(at),
+            ..History::default()
+        }
+    }
+
     /// Takes what was measured, `None` if there was nothing to measure. It counts
     /// in every step that its time covers, from `at - over` to `at`, and its
     /// network from `at - net_over` to `at`, in each for as long as it covers it.
@@ -300,7 +317,8 @@ impl History {
         self.number(at)
     }
 
-    fn number(&self, at: Instant) -> u64 {
+    /// The number of the step `at` is in, counted from that of the start.
+    pub(crate) fn number(&self, at: Instant) -> u64 {
         let start = self.start.unwrap_or(at);
         at.saturating_duration_since(start).as_secs() / STEP.as_secs()
     }

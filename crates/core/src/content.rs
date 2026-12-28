@@ -296,13 +296,13 @@ impl Default for Record {
 
 impl Record {
     /// What is noted of a server that was made of a modpack just now, in `dir`:
-    /// the pack, and its mods and plugins as the files they are, so that they
-    /// are known before any of them is read again.
+    /// the pack, and its mods, plugins and data packs as the files they are,
+    /// by the ids the list gives them, so that they are known before any of
+    /// them is read again.
     pub(crate) fn of_pack(dir: &Path, pack: &PackNote) -> Record {
         let mut record = Record::default();
-        for (at, sha512) in &pack.files {
-            record.know_jar(at, &dir.join(at), *sha512);
-        }
+        let known = list::known_in(dir, &list::by_place(pack));
+        record.files.extend(known);
         // Names and hashes: nothing of it fails to be written.
         record.pack = serde_json::to_value(pack).ok();
         record
@@ -311,9 +311,17 @@ impl Record {
     /// Notes the mod or plugin whose place is `at` while it is on as the
     /// file at `file`, which has this hash. Nothing of what is no such jar.
     pub(crate) fn know_jar(&mut self, at: &str, file: &Path, sha512: Sha512) {
-        if let Some(id) = list::id_of_jar(at)
-            && let Some(known) = list::known_as(file, sha512)
-        {
+        let id = at.split_once('/').and_then(|(folder, name)| {
+            let folder = ["mods", "plugins"]
+                .into_iter()
+                .find(|known| folder.eq_ignore_ascii_case(known))?;
+            let is_jar = !name.contains('/') && list::ends_in(name, ".jar");
+            is_jar.then(|| format!("{folder}/{name}"))
+        });
+        let meta = std::fs::symlink_metadata(file).ok();
+        let meta = meta.filter(|meta| meta.is_file() && !crate::files::handles::is_link(meta));
+        if let (Some(id), Some(meta)) = (id, meta) {
+            let known = Known::new(meta.len(), list::written(&meta), sha512);
             self.files.insert(id, known);
         }
     }

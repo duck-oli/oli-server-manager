@@ -13,6 +13,7 @@
 //! theirs that a file of the pack takes the place of is kept among the records
 //! of the app, in `content\<id>\mine`, and named. In doubt a file is the user's.
 
+use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind};
@@ -25,7 +26,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::check_place;
-use super::make::{AT_ONCE, CORE, check_free, copy_in, drive_of, said_in, sha512_of};
+use super::make::{AT_ONCE, CORE, check_free, copy_in, drive_of, said_in};
 use super::read::{allowed, is_refused, is_settings, read_as, unpack};
 use super::{Pack, PackFile, PackNote, Read, Source, read};
 use crate::backup::moment::{Moment, reached};
@@ -1588,6 +1589,21 @@ fn copy_checked(from: &Path, to: &Path, sha512: &Sha512) -> Result<()> {
             file: crate::exchange::name_of(from),
         }),
         Err(error) => Err(failed(to, error)),
+    }
+}
+
+/// The SHA-512 of the file at `file`.
+fn sha512_of(file: &Path) -> io::Result<Sha512> {
+    let mut source = open_plain(file)?;
+    let mut digest = sha2::Sha512::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match io::Read::read(&mut source, &mut buffer) {
+            Ok(0) => return Ok(Sha512(digest.finalize().into())),
+            Ok(read) => digest.update(&buffer[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 

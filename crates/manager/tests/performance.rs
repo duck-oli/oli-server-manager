@@ -129,6 +129,17 @@ impl Run {
         assert_eq!(self.text(cx, id), None, "{id}");
     }
 
+    /// Whether drawing the page asks for another frame.
+    fn asks_for_frames(&self, cx: &mut TestAppContext) -> bool {
+        let window = self.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    }
+
     fn set_overview(&self, cx: &mut TestAppContext, id: &str, overview: Overview) {
         self.backend.set_overview(id, overview);
         cx.run_until_parked();
@@ -411,36 +422,95 @@ fn network_unsupported(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn hover_moves_all_curves(cx: &mut TestAppContext) {
+fn only_the_card_pointed_at_tells_of_that_time(cx: &mut TestAppContext) {
     let run = mockup(cx);
+    // What the cards say of now.
+    let now = |cx: &mut TestAppContext, but: &str| {
+        for (card, texts) in [
+            ("cpu", [("cpu-now", "23%"), ("cpu-note", "최근 10분")]),
+            (
+                "memory",
+                [("memory-now", "4.1 GB"), ("memory-note", "최근 10분")],
+            ),
+            ("net", [("net-up", "640 KB/s"), ("net-note", "이 서버")]),
+        ] {
+            if card != but {
+                for (id, text) in texts {
+                    run.says(cx, id, text);
+                }
+            }
+        }
+    };
+    now(cx, "");
     let at = run.at(cx, "perf-cpu-oak", 40);
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "92%");
     run.says(cx, "cpu-note", "3분 10초 전");
+    now(cx, "cpu");
+    // Straight from one curve to another, without a gap between them.
+    let at = run.at(cx, "perf-memory-oak", 40);
+    run.move_to(cx, at);
     run.says(cx, "memory-now", "3.8 GB");
     run.says(cx, "memory-note", "3분 10초 전");
+    now(cx, "memory");
+    let at = run.at(cx, "perf-net-oak", 40);
+    run.move_to(cx, at);
     run.says(cx, "net-up", "600 KB/s");
     run.says(cx, "net-down", "60 KB/s");
     run.says(cx, "net-note", "이 서버, 3분 10초 전");
+    now(cx, "net");
     run.says(cx, "disk-now", "2.4 GB");
     run.says(cx, "disk-note", "서버 폴더 크기");
 
-    // Straight from one curve to another, without a gap between them.
-    for curve in ["perf-memory-oak", "perf-net-oak", "perf-cpu-oak"] {
-        let at = run.at(cx, curve, 10);
-        run.move_to(cx, at);
-        for id in ["cpu-note", "memory-note"] {
-            run.says(cx, id, "8분 10초 전");
-        }
-        run.says(cx, "net-note", "이 서버, 8분 10초 전");
-    }
-
     run.move_to(cx, point(px(0.), px(0.)));
-    run.says(cx, "cpu-now", "23%");
-    run.says(cx, "cpu-note", "최근 10분");
-    run.says(cx, "memory-now", "4.1 GB");
-    run.says(cx, "net-up", "640 KB/s");
-    run.says(cx, "net-note", "이 서버");
+    now(cx, "");
+}
+
+#[gpui_kit::test]
+fn the_curves_move_to_what_is_read_next(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert!(!run.asks_for_frames(cx), "nothing has changed yet");
+    let settle = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(600));
+        run.step(cx, |_, _| ());
+        assert!(!run.asks_for_frames(cx), "after its time");
+    };
+    let read = |cx: &mut TestAppContext, cpu: f32| {
+        let mut overview = run.overview(cx, OAK);
+        overview.history[59].as_mut().unwrap().cpu = cpu;
+        run.set_overview(cx, OAK, overview);
+    };
+
+    read(cx, 60.);
+    assert!(run.asks_for_frames(cx), "new values");
+    settle(cx);
+
+    // A step is over, though the values are as they were.
+    let mut overview = run.overview(cx, OAK);
+    overview.history.rotate_left(1);
+    overview.history[59] = overview.history[58];
+    overview.history_step += 1;
+    run.set_overview(cx, OAK, overview);
+    assert!(run.asks_for_frames(cx), "a step");
+    settle(cx);
+
+    // A new run is shown at once, also one whose steps are as many as those of
+    // the last were.
+    let mut overview = run.overview(cx, OAK);
+    overview.history_run += 1;
+    overview.history[..59].fill(None);
+    overview.history[59].as_mut().unwrap().cpu = 5.;
+    run.set_overview(cx, OAK, overview);
+    assert!(!run.asks_for_frames(cx), "a new run");
+
+    // So is what came while the page was away.
+    run.click(cx, "현황");
+    read(cx, 10.);
+    run.click(cx, "성능");
+    assert!(!run.asks_for_frames(cx), "a page that was away");
+    read(cx, 80.);
+    assert!(run.asks_for_frames(cx));
 }
 
 #[gpui_kit::test]
@@ -462,11 +532,18 @@ fn stopped_server_keeps_history(cx: &mut TestAppContext) {
     let at = run.at(cx, "perf-cpu-oak", 40);
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "92%");
+    let at = run.at(cx, "perf-net-oak", 40);
+    run.move_to(cx, at);
     run.says(cx, "net-up", "600 KB/s");
     let at = run.at(cx, "perf-cpu-oak", 50);
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "—");
+    run.says(cx, "memory-now", "꺼짐");
+    let at = run.at(cx, "perf-memory-oak", 50);
+    run.move_to(cx, at);
     run.says(cx, "memory-now", "—");
+    let at = run.at(cx, "perf-net-oak", 50);
+    run.move_to(cx, at);
     run.says(cx, "net-up", "—");
     run.says(cx, "net-down", "—");
 }
@@ -625,8 +702,8 @@ fn the_curves_work_with_the_keyboard(cx: &mut TestAppContext) {
         run.press(cx, "left");
     }
     run.says(cx, "cpu-now", "92%");
-    run.says(cx, "memory-now", "3.8 GB");
-    run.says(cx, "net-note", "이 서버, 3분 10초 전");
+    run.says(cx, "memory-now", "4.1 GB");
+    run.says(cx, "net-note", "이 서버");
     let node = run.node(cx, "CPU 최근 10분");
     assert_eq!(
         node["value"].as_str(),
@@ -638,9 +715,10 @@ fn the_curves_work_with_the_keyboard(cx: &mut TestAppContext) {
     run.tab_to(cx, "perf-memory-oak");
     run.says(cx, "cpu-note", "최근 10분");
     run.press(cx, "home");
-    run.says(cx, "cpu-note", "9분 50초 전");
-    run.press(cx, "escape");
+    run.says(cx, "memory-note", "9분 50초 전");
     run.says(cx, "cpu-note", "최근 10분");
+    run.press(cx, "escape");
+    run.says(cx, "memory-note", "최근 10분");
 }
 
 #[gpui_kit::test]
@@ -684,14 +762,19 @@ fn a_curve_that_goes_away_lets_its_step_go(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let at = run.at(cx, "perf-net-oak", 40);
     run.move_to(cx, at);
-    run.says(cx, "cpu-note", "3분 10초 전");
+    run.says(cx, "net-note", "이 서버, 3분 10초 전");
 
     // Its card now says why there is nothing, and has no curve to leave.
     let mut overview = run.overview(cx, OAK);
+    let measured = overview.net;
     overview.net = NetState::Unsupported(NoNet::Failed);
     run.set_overview(cx, OAK, overview);
-    run.says(cx, "cpu-note", "최근 10분");
-    run.says(cx, "cpu-now", "23%");
+    run.says(cx, "net-note", "이 서버");
+    // Nor does it come back with the curve.
+    let mut overview = run.overview(cx, OAK);
+    overview.net = measured;
+    run.set_overview(cx, OAK, overview);
+    run.says(cx, "net-note", "이 서버");
 }
 
 #[gpui_kit::test]
@@ -756,12 +839,16 @@ fn the_last_step_tells_of_its_average(cx: &mut TestAppContext) {
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "50%");
     run.says(cx, "cpu-note", "최근 10초 평균");
+    assert_eq!(spoken(cx), "최근 10초 평균, 50%");
+    let at = run.at(cx, "perf-memory-oak", 59);
+    run.move_to(cx, at);
     run.says(cx, "memory-now", "2.0 GB");
     run.says(cx, "memory-note", "최근 10초 평균");
+    let at = run.at(cx, "perf-net-oak", 59);
+    run.move_to(cx, at);
     run.says(cx, "net-up", "111 KB/s");
     run.says(cx, "net-down", "22 KB/s");
     run.says(cx, "net-note", "이 서버, 최근 10초 평균");
-    assert_eq!(spoken(cx), "최근 10초 평균, 50%");
     run.move_to(cx, point(px(0.), px(0.)));
     run.says(cx, "cpu-now", "23%");
 
@@ -769,9 +856,14 @@ fn the_last_step_tells_of_its_average(cx: &mut TestAppContext) {
     let mut overview = run.overview(cx, OAK);
     overview.history[59] = None;
     run.set_overview(cx, OAK, overview);
-    let at = run.at(cx, "perf-memory-oak", 59);
-    run.move_to(cx, at);
-    for id in ["cpu-now", "memory-now", "net-up", "net-down"] {
+    for (curve, id) in [
+        ("perf-memory-oak", "memory-now"),
+        ("perf-net-oak", "net-up"),
+        ("perf-net-oak", "net-down"),
+        ("perf-cpu-oak", "cpu-now"),
+    ] {
+        let at = run.at(cx, curve, 59);
+        run.move_to(cx, at);
         run.says(cx, id, "—");
     }
     assert_eq!(spoken(cx), "최근 10초 평균, 값 없음");
@@ -781,33 +873,26 @@ fn the_last_step_tells_of_its_average(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn keys_go_on_from_the_step_the_charts_show(cx: &mut TestAppContext) {
+fn the_keyboard_and_the_mouse_point_at_their_own_curves(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.tab_to(cx, "perf-cpu-oak");
-    // The mouse chooses on one card, the keyboard is on another.
+    run.press(cx, "left");
+    run.says(cx, "cpu-note", "10초 전");
+    // The mouse on another card says nothing of that of the keyboard.
     let at = run.at(cx, "perf-memory-oak", 40);
     run.move_to(cx, at);
-    run.says(cx, "cpu-note", "3분 10초 전");
+    run.says(cx, "cpu-note", "10초 전");
+    run.says(cx, "memory-note", "3분 10초 전");
+    run.says(cx, "net-note", "이 서버");
+    // The keys go on from where their own curve is.
     run.press(cx, "left");
-    run.says(cx, "cpu-note", "3분 20초 전");
-    run.says(cx, "memory-note", "3분 20초 전");
-    run.says(cx, "net-note", "이 서버, 3분 20초 전");
-    let node = run.node(cx, "CPU 최근 10분");
-    let value = node["value"].as_str().unwrap_or_default();
-    assert!(value.starts_with("3분 20초 전, "), "{value}");
-
-    // Escape clears what is shown, wherever it was chosen.
-    let at = run.at(cx, "perf-net-oak", 10);
-    run.move_to(cx, at);
-    run.says(cx, "cpu-note", "8분 10초 전");
+    run.says(cx, "cpu-note", "20초 전");
+    run.says(cx, "memory-note", "3분 10초 전");
     run.press(cx, "escape");
     run.says(cx, "cpu-note", "최근 10분");
+    run.says(cx, "memory-note", "3분 10초 전");
+    run.move_to(cx, point(px(0.), px(0.)));
     run.says(cx, "memory-note", "최근 10분");
-
-    let at = run.at(cx, "perf-memory-oak", 40);
-    run.move_to(cx, at);
-    run.press(cx, "right");
-    run.says(cx, "cpu-note", "3분 전");
 }
 
 #[gpui_kit::test]
@@ -872,11 +957,7 @@ fn a_step_without_the_network_has_the_rest(cx: &mut TestAppContext) {
     for _ in 0..19 {
         run.press(cx, "left");
     }
-    run.says(cx, "cpu-note", "3분 10초 전");
-    run.says(cx, "memory-note", "3분 10초 전");
     run.says(cx, "net-note", "이 서버, 3분 10초 전");
-    run.says(cx, "cpu-now", "92%");
-    run.says(cx, "memory-now", "3.8 GB");
     run.says(cx, "net-up", "—");
     run.says(cx, "net-down", "—");
     let node = run.node(cx, "네트워크 최근 10분");
@@ -912,23 +993,14 @@ fn the_grid_ends_at_the_bottom_of_the_page(cx: &mut TestAppContext) {
 fn the_mouse_chooses_again_what_escape_left(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.tab_to(cx, "perf-cpu-oak");
-    let at = run.at(cx, "perf-memory-oak", 40);
+    let at = run.at(cx, "perf-cpu-oak", 40);
     run.move_to(cx, at);
     run.press(cx, "escape");
     // It stays left as long as the mouse rests.
     run.says(cx, "cpu-note", "최근 10분");
-    run.says(cx, "memory-note", "최근 10분");
     // A move, though still within that step.
     run.move_to(cx, at + point(px(1.), px(0.)));
     run.says(cx, "cpu-note", "3분 10초 전");
-    run.says(cx, "memory-note", "3분 10초 전");
-
-    // The curve below has the same step there.
-    let below = run.at(cx, "perf-net-oak", 40);
-    run.move_to(cx, below);
-    run.says(cx, "net-note", "이 서버, 3분 10초 전");
-    run.move_to(cx, below + point(px(1.), px(0.)));
-    run.says(cx, "net-note", "이 서버, 3분 10초 전");
     run.move_to(cx, point(px(0.), px(0.)));
     run.says(cx, "cpu-note", "최근 10분");
 }

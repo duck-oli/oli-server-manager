@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,10 +19,10 @@ use sha2::Digest;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use super::archive::check_place;
-use super::read::{allowed, is_refused, is_settings, read_as, unpack, version};
+use super::archive::{Zip, check_place, hold, open_file};
+use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from, version};
 use super::update::projects_of;
-use super::{Pack, PackFile, PackNote, Read, Source, read};
+use super::{Pack, PackFile, PackNote, Read, Source};
 use crate::config::{Properties, world_path};
 use crate::content::{Contents, OnBytes, Record, Sha512, drop_notes};
 use crate::cores::{CoreList, is_core};
@@ -31,7 +31,7 @@ use crate::install::{
     CoreWant, Install, InstallRequest, Progress, Stage, Step, Tools, file_error, launch_files,
 };
 use crate::java::windows_name;
-use crate::model::{JavaChoice, Server, ServerConfig, ServerKind};
+use crate::model::{ArclightLoader, JavaChoice, Server, ServerConfig, ServerKind};
 use crate::run::FreeDisk;
 use crate::{Error, Result};
 
@@ -43,6 +43,8 @@ const SPARE: u64 = 256 << 20;
 /// more than the largest of them takes.
 pub(super) const CORE: u64 = 512 << 20;
 const CHUNK: usize = 64 * 1024;
+/// What an error calls the file of a pack that Modrinth has.
+const PACK_NAME: &str = "modpack";
 /// From how many mods on a server begins with more memory, and with how much.
 const MANY_MODS: usize = 100;
 const MEMORY_FOR_MANY: u32 = 6144;
@@ -55,6 +57,8 @@ pub struct PackRequest {
     /// pack that is [`Read::AskKind`]: the build is then the one a new server of
     /// them gets. A pack that says it itself is made as it says, whatever is here.
     pub kind: Option<(ServerKind, String)>,
+    /// The mod loader, for an answer of Arclight, which is not made without.
+    pub loader: Option<ArclightLoader>,
     pub name: String,
     pub memory_mb: u32,
     pub java: JavaChoice,
@@ -158,14 +162,22 @@ impl Making<'_> {
     /// `noted` becomes the id under which the contents were written down.
     async fn work(&self, stage: &Arc<Stage>, noted: &mut Option<String>) -> Result<Server> {
         self.step(Step::Pack);
-        let file = self.pack_file().await?;
-        let (pack, as_it_says) = self.read(&file).await?;
+        let zip = self.open().await?;
+        let (pack, as_it_says, zip) = self.read(zip).await?;
+        // Only Arclight has one, and it is the user's to say.
+        let loader = self
+            .req
+            .loader
+            .filter(|_| pack.kind == ServerKind::Arclight);
+        if pack.kind == ServerKind::Arclight && loader.is_none() {
+            return Err(Error::MissingLoader);
+        }
         self.check_room(stage, &pack).await?;
 
         let req = InstallRequest {
             name: self.req.name.clone(),
             kind: pack.kind,
-            loader: None,
+            loader,
             game: pack.game.clone(),
             build: pack.build.clone(),
             memory_mb: self.req.memory_mb,
@@ -175,7 +187,7 @@ impl Making<'_> {
         };
         let want = CoreWant::of(&req);
         let install = Install::new(self.tools, &req, &want, self.tx, self.cancel);
-        let provider = (self.tools.providers)(pack.kind, None);
+        let provider = (self.tools.providers)(pack.kind, loader);
         // Whatever it holds is let go before the folder is removed, the
         // processes first of all.
         let begun = self
@@ -194,8 +206,7 @@ impl Making<'_> {
         })?;
 
         self.step(Step::Pack);
-        let came = self.fill(stage, &file, &pack, &begun.core).await?;
-        let (mods, of_core) = (pack.mods, came.of_core.len());
+        let came = self.fill(stage, zip, &pack, &begun.core).await?;
         let note = |config: &ServerConfig| {
             *noted = Some(config.id.clone());
             self.note(stage.dir(), config, &pack, came)
@@ -207,17 +218,20 @@ impl Making<'_> {
             server = server.config.id,
             kind = ?server.config.kind,
             game = server.config.game,
-            mods,
-            of_core,
             "a server was made of a modpack"
         );
         Ok(server)
     }
 
-    /// The file of the pack: the user's, or Modrinth's in the cache.
-    async fn pack_file(&self) -> Result<PathBuf> {
+    /// Opens the file of the pack: the user's, or Modrinth's in the cache. All
+    /// that is read of the pack from here on is read of this one open file,
+    /// which nobody can write to, replace or delete meanwhile.
+    async fn open(&self) -> Result<Zip> {
         let version = match &self.req.source {
-            Source::File(file) => return Ok(file.clone()),
+            Source::File(file) => {
+                let file = file.clone();
+                return self.blocking(move || open_file(hold(&file)?, &file)).await;
+            }
             Source::Modrinth { version, .. } => version,
         };
         let contents = &self.with.contents;
@@ -240,7 +254,7 @@ impl Making<'_> {
         let kept = contents
             .cached(
                 &file.url,
-                "modpack",
+                PACK_NAME,
                 file.sha512,
                 file.size,
                 &on,
@@ -248,27 +262,52 @@ impl Making<'_> {
             )
             .await?;
         count.over();
-        Ok(kept)
+        // The cache is a folder that others can write to: what counts is the
+        // hash of the file that is held.
+        let (sha512, size, cancel) = (file.sha512, file.size, self.cancel.clone());
+        self.blocking(move || {
+            let mut held = hold(&kept)?;
+            let unread = |source| file_error(&kept, source);
+            let length = held.metadata().map_err(unread)?.len();
+            if length != size || sha512_of(&mut held, &kept, &cancel)? != sha512 {
+                return Err(Error::HashMismatch {
+                    file: PACK_NAME.to_string(),
+                });
+            }
+            open_file(held, &kept)
+        })
+        .await
     }
 
     /// What the pack is, with the server it is made for, and whether the pack
     /// says that itself.
-    async fn read(&self, file: &Path) -> Result<(Pack, bool)> {
-        let of_modrinth = match &self.req.source {
-            Source::File(_) => None,
-            Source::Modrinth { version, .. } => version.main_file().map(|file| {
-                let name = Path::new(&file.name).file_stem().unwrap_or_default();
-                name.to_string_lossy().into_owned()
-            }),
+    async fn read(&self, mut zip: Zip) -> Result<(Pack, bool, Zip)> {
+        // What it is called, and whether it has to be an `.mrpack`: in the
+        // cache it is named by its hash.
+        let (name, mrpack) = match &self.req.source {
+            Source::File(file) => {
+                let ending = file.extension();
+                let mrpack = ending.is_some_and(|ending| ending.eq_ignore_ascii_case("mrpack"));
+                (file.clone(), mrpack)
+            }
+            Source::Modrinth { version, .. } => {
+                let name = version.main_file().map(|file| PathBuf::from(&file.name));
+                (name.unwrap_or_default(), true)
+            }
         };
-        let file = file.to_path_buf();
-        let found = self
-            .blocking(move || match of_modrinth {
-                // In the cache it is named by its hash.
-                Some(stem) => read_as(&file, &stem, true),
-                None => read(&file),
+        let (found, zip) = self
+            .blocking(move || {
+                let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+                let found = read_zip(&mut zip, &stem, mrpack)?;
+                Ok((found, zip))
             })
             .await?;
+        let (pack, as_it_says) = self.answered(found)?;
+        Ok((pack, as_it_says, zip))
+    }
+
+    /// The pack with the server it is made for, and whether it says that itself.
+    fn answered(&self, found: Read) -> Result<(Pack, bool)> {
         match (found, &self.req.kind) {
             (Read::Pack(pack), _) => Ok((pack, true)),
             (Read::AskKind(pack), Some((kind, game))) => {
@@ -319,19 +358,14 @@ impl Making<'_> {
     async fn fill(
         &self,
         stage: &Arc<Stage>,
-        file: &Path,
+        mut zip: Zip,
         pack: &Pack,
         core: &CoreList,
     ) -> Result<Came> {
-        // The places of a core are the core's, whatever it has there: changing
-        // it later takes all of them.
         let started = launch_files(&core.launch).iter();
         let listed = core.files.iter().map(|file| &file.path).chain(started);
-        let taken: HashSet<PathBuf> = listed
-            .map(|path| windows_name(Path::new(&path.replace('\\', "/"))))
-            .collect();
-        let kind = pack.kind;
-        let is_cores = |at: &str| is_core(kind, at) || taken.contains(&windows_name(Path::new(at)));
+        let places = CorePlaces::of(pack.kind, listed.map(String::as_str));
+        let is_cores = |at: &str| places.has(at);
         let places = pack.downloads.iter().map(|one| &one.at);
         let places = places.chain(pack.inside.iter().map(|one| &one.at));
         let of_core: Vec<String> = places.filter(|at| is_cores(at)).cloned().collect();
@@ -381,17 +415,11 @@ impl Making<'_> {
         let settings = inside.inside.iter().find(|one| is_settings(&one.at));
         let settings = settings.map(|one| one.at.clone());
         let unpacked = self.blocking({
-            let (stage, file, cancel) = (stage.clone(), file.to_path_buf(), self.cancel.clone());
+            let (stage, cancel) = (stage.clone(), self.cancel.clone());
             let (on, settings) = (count.of_all(), settings.clone());
             move || {
-                unpack_into(
-                    stage.dir(),
-                    &file,
-                    &inside,
-                    settings.as_deref(),
-                    on,
-                    &cancel,
-                )
+                let settings = settings.as_deref();
+                unpack_into(stage.dir(), &mut zip, &inside, settings, on, &cancel)
             }
         });
         let (hashes, said) = unpacked.await?;
@@ -456,7 +484,9 @@ impl Making<'_> {
             // As the app wrote them, with the port: what the user changes of
             // them later is told by this.
             let written = dir.join(&at);
-            let sha512 = sha512_of(&written).map_err(|source| file_error(&written, source))?;
+            let sha512 = open_plain(&written)
+                .map_err(|source| file_error(&written, source))
+                .and_then(|mut file| sha512_of(&mut file, &written, self.cancel))?;
             files.insert(at, sha512);
         }
         let (project, version, number) = match &self.req.source {
@@ -554,7 +584,7 @@ impl Count {
 /// the pack says in those.
 fn unpack_into(
     dir: &Path,
-    file: &Path,
+    zip: &mut Zip,
     pack: &Pack,
     settings: Option<&str>,
     on: OnBytes,
@@ -567,19 +597,16 @@ fn unpack_into(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(source) => return Err(file_error(&listed, source)),
     };
-    unpack(file, pack, dir, on, cancel)?;
+    unpack_from(zip, pack, dir, on, cancel)?;
     let said = match settings {
-        Some(at) => lay_settings(&dir.join(at), before.as_deref(), pack.kind)?,
+        Some(at) => lay_settings(&dir.join(at), before.as_deref(), pack.kind, cancel)?,
         None => BTreeMap::new(),
     };
     let mut hashes = BTreeMap::new();
     for one in pack.inside.iter().filter(|one| Some(&*one.at) != settings) {
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         let written = dir.join(&one.at);
-        let sha512 = sha512_of(&written).map_err(|source| file_error(&written, source))?;
-        hashes.insert(one.at.clone(), sha512);
+        let mut file = open_plain(&written).map_err(|source| file_error(&written, source))?;
+        hashes.insert(one.at.clone(), sha512_of(&mut file, &written, cancel)?);
     }
     Ok((hashes, said))
 }
@@ -587,24 +614,27 @@ fn unpack_into(
 /// Makes the settings at `file`, which are what a pack may say of them, those
 /// the server listed with the pack's over them. Without a list of the server
 /// they are the pack's alone: the server adds the rest when it first runs.
+/// Each of the two is gone through once, however many keys they have, and a
+/// cancel stops it.
 /// Tells what the pack says.
 fn lay_settings(
     file: &Path,
     listed: Option<&[u8]>,
     kind: ServerKind,
+    cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, String>> {
     let unusable = |source| file_error(file, source);
     let theirs = Properties::parse(&std::fs::read(file).map_err(unusable)?);
     let mut merged = Properties::parse(listed.unwrap_or_default());
-    for key in theirs.keys() {
-        let value = theirs.get(key).unwrap_or_default();
-        // A world in a place of the core would go with the core when that is
-        // changed.
+    // A world in a place of the core would go with the core when that is
+    // changed.
+    let takes = |key: &str, value: &str| {
         let in_core = key == "level-name"
             && world_path(value).is_some_and(|at| is_core(kind, &format!("{at}/level.dat")));
-        if !in_core {
-            merged.set(key, value);
-        }
+        !in_core
+    };
+    if !merged.lay_over(&theirs, takes, || !cancel.is_cancelled()) {
+        return Err(Error::Cancelled);
     }
     std::fs::write(file, merged.to_bytes()).map_err(unusable)?;
     Ok(said_in(&theirs))
@@ -617,6 +647,51 @@ pub(super) fn said_in(settings: &Properties) -> BTreeMap<String, String> {
         (key.to_string(), value.to_string())
     });
     said.collect()
+}
+
+/// The places of a server's folder that are the core's, whatever it has there:
+/// changing the core later takes all of them. A pack puts nothing there.
+struct CorePlaces {
+    kind: ServerKind,
+    /// The files of the core, as Windows compares names.
+    files: HashSet<PathBuf>,
+    /// The folders those are in.
+    folders: HashSet<PathBuf>,
+}
+
+impl CorePlaces {
+    /// With the files the core has, and what it is started from.
+    fn of<'a>(kind: ServerKind, files: impl Iterator<Item = &'a str>) -> CorePlaces {
+        let files: HashSet<PathBuf> = files
+            .map(|path| windows_name(Path::new(&path.replace('\\', "/"))))
+            .collect();
+        let above = |file: &PathBuf| {
+            let path = file.to_string_lossy().into_owned();
+            let ends: Vec<usize> = path.match_indices('/').map(|(end, _)| end).collect();
+            ends.into_iter().map(move |end| PathBuf::from(&path[..end]))
+        };
+        let folders = files.iter().flat_map(above).collect();
+        CorePlaces {
+            kind,
+            files,
+            folders,
+        }
+    }
+
+    /// Whether the place `at` is one of the core: a file or a folder of it, in a
+    /// folder of it, or below what is a file of it.
+    fn has(&self, at: &str) -> bool {
+        let name = windows_name(Path::new(at));
+        let spelled = name.to_string_lossy();
+        let mut above = spelled.match_indices('/').map(|(end, _)| &spelled[..end]);
+        is_core(self.kind, at)
+            // A file where the core has a folder.
+            || is_core(self.kind, &format!("{at}/-"))
+            || self.folders.contains(&name)
+            || self.files.contains(&name)
+            // A folder where the core has a file.
+            || above.any(|folder| self.files.contains(Path::new(folder)))
+    }
 }
 
 /// Copies the file `from` of the cache to `to`, over what is there, if it is
@@ -663,16 +738,22 @@ pub(super) fn copy_in(
     Ok(())
 }
 
-pub(super) fn sha512_of(file: &Path) -> io::Result<Sha512> {
-    let mut source = open_plain(file)?;
+/// The SHA-512 of all that the open file `source` holds, which is at `path`.
+/// A cancel stops it.
+fn sha512_of(source: &mut File, path: &Path, cancel: &CancellationToken) -> Result<Sha512> {
+    let unread = |error| file_error(path, error);
+    source.rewind().map_err(unread)?;
     let mut digest = sha2::Sha512::new();
     let mut buffer = vec![0; CHUNK];
     loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         match source.read(&mut buffer) {
             Ok(0) => return Ok(Sha512(digest.finalize().into())),
             Ok(read) => digest.update(&buffer[..read]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(unread(error)),
         }
     }
 }
@@ -716,7 +797,7 @@ mod tests {
         let kind = ServerKind::Fabric;
 
         std::fs::write(&file, "motd=Theirs\nlevel-name=Sky\n").unwrap();
-        lay_settings(&file, Some(listed), kind).unwrap();
+        lay_settings(&file, Some(listed), kind, &CancellationToken::new()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "# listed\nmotd=Theirs\nlevel-name=Sky\npvp=true\n"
@@ -725,7 +806,7 @@ mod tests {
         // A world is not made where the core has its files.
         for world in ["cache", "Cache/world", "bundler", ".arclight/a"] {
             std::fs::write(&file, format!("motd=Theirs\nlevel-name={world}\n")).unwrap();
-            lay_settings(&file, Some(listed), kind).unwrap();
+            lay_settings(&file, Some(listed), kind, &CancellationToken::new()).unwrap();
             let written = std::fs::read_to_string(&file).unwrap();
             assert!(written.contains("level-name=world\n"), "{world}: {written}");
             assert!(written.contains("motd=Theirs\n"), "{world}: {written}");
@@ -733,8 +814,104 @@ mod tests {
 
         // Without a list of the server only what the pack may say is there.
         std::fs::write(&file, "motd=Theirs\nlevel-name=cache\n").unwrap();
-        lay_settings(&file, None, kind).unwrap();
+        lay_settings(&file, None, kind, &CancellationToken::new()).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "motd=Theirs\r\n");
+    }
+
+    /// As many settings as a pack may bring, each key another.
+    fn many_settings(value: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for number in 0.. {
+            let line = format!("key-{number}={value}\n");
+            if bytes.len() + line.len() > 1 << 20 {
+                break;
+            }
+            bytes.extend_from_slice(line.as_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn many_settings_are_laid_in_one_go_and_a_cancel_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.properties");
+        let listed = many_settings("listed");
+        std::fs::write(&file, many_settings("theirs")).unwrap();
+        let started = std::time::Instant::now();
+
+        lay_settings(
+            &file,
+            Some(&listed),
+            ServerKind::Fabric,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(std::fs::read(&file).unwrap(), many_settings("theirs"));
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let laid = lay_settings(&file, Some(&listed), ServerKind::Fabric, &cancel);
+        assert!(matches!(laid, Err(Error::Cancelled)), "{laid:?}");
+    }
+
+    #[test]
+    fn of_a_key_that_is_there_twice_the_last_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.properties");
+        let listed = b"motd=first\npvp=true\nmotd=second\n";
+        std::fs::write(
+            &file,
+            "motd=Theirs\npvp=maybe\nmotd=Theirs too\npvp=false\n",
+        )
+        .unwrap();
+
+        lay_settings(
+            &file,
+            Some(listed),
+            ServerKind::Fabric,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        // As the server reads it, and as setting one value after another does.
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "motd=first\npvp=false\nmotd=Theirs too\n"
+        );
+    }
+
+    #[test]
+    fn a_place_of_the_core_is_one_also_where_file_and_folder_differ() {
+        let files = ["server.jar", "run/args.txt", "Deep/er/win_args.txt"];
+        let places = CorePlaces::of(ServerKind::Fabric, files.iter().copied());
+        for at in [
+            "server.jar",
+            "SERVER.JAR",
+            "run/args.txt",
+            // A file where the core has a folder.
+            "run",
+            "deep/er",
+            "cache",
+            "Libraries",
+            // A folder where the core has a file.
+            "run/args.txt/below.txt",
+            "server.jar/a/b",
+            // And what is in a folder of the core.
+            "cache/a.txt",
+        ] {
+            assert!(places.has(at), "{at}");
+        }
+        for at in [
+            "run/other.txt",
+            "runs",
+            "config/a.toml",
+            "mods/a.jar",
+            "deep/a",
+        ] {
+            assert!(!places.has(at), "{at}");
+        }
     }
 
     #[test]
