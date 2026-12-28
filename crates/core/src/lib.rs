@@ -49,4 +49,5 @@ pub struct CoreCtx {
     pub jobs: Arc<jobs::Jobs>,
     pub layout: Arc<layout::LayoutStore>,
     pub plans: Arc<plans::PlanStore>,
+    pub cores: Arc<cores::Cores>,
 }

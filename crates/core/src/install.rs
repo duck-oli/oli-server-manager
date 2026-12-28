@@ -21,8 +21,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::{InitLimits, Lister, SettingsSource, save_changes};
-use crate::http::Http;
+use crate::config::{InitLimits, Lister, SettingsSource, save_changes, unpacks_on_first_run};
+use crate::cores::{self, CoreKey, CoreList, Cores};
+use crate::http::{Hash, Http};
 use crate::java::{JavaNeed, JavaStore, Prepared, probe, resolve};
 use crate::jobs::Providers;
 use crate::model::{
@@ -34,17 +35,16 @@ use crate::provider::{
     InstallPlan, LaunchDetect, Method, Provider, bad_answer, default_build, provider,
 };
 use crate::run::listed_port;
-use crate::store::{Store, write_atomic, write_config};
+use crate::store::{Store, write_atomic, write_config, write_json};
 use crate::{CoreCtx, Error, Result};
 
-use stage::Stage;
 use workshop::{Site, Workshop};
 
 pub(crate) use journal::{HOLDER, noted};
 pub use log4j::{Log4jFix, log4j_fix, may_have_log4j_hole};
 pub(crate) use log4j::{log4j_option, write_log4j_file};
 pub use stage::clean_leftovers;
-pub(crate) use stage::{remove, remove_patiently};
+pub(crate) use stage::{Stage, remove, remove_patiently};
 pub use workshop::build_dir;
 
 /// How many colors `DESIGN.md` has for the tiles of servers.
@@ -71,6 +71,8 @@ pub struct InstallRequest {
 pub enum Step {
     Java,
     Download,
+    /// A core that was kept is copied, in place of a download.
+    Kept,
     /// An installer or BuildTools runs. The other servers skip it.
     Setup,
     Settings,
@@ -118,6 +120,7 @@ pub(crate) struct Tools {
     pub(crate) store: Arc<Store>,
     pub(crate) java: Arc<JavaStore>,
     pub(crate) plans: Arc<PlanStore>,
+    pub(crate) cores: Arc<Cores>,
     /// Where the server comes from whose settings stand in for those of a
     /// server that lists none.
     pub(crate) providers: Providers,
@@ -132,9 +135,109 @@ impl From<&CoreCtx> for Tools {
             store: ctx.store.clone(),
             java: ctx.java.clone(),
             plans: ctx.plans.clone(),
+            cores: ctx.cores.clone(),
             providers: ctx.jobs.providers(),
             init_limits: ctx.jobs.init_limits(),
         }
+    }
+}
+
+/// Which core is to be had.
+pub(crate) struct CoreWant {
+    pub kind: ServerKind,
+    pub loader: Option<ArclightLoader>,
+    pub game: String,
+    /// `None` takes the provider's default.
+    pub build: Option<String>,
+    pub java: JavaChoice,
+}
+
+/// A core that is in its folder.
+#[derive(Debug)]
+pub(crate) struct Ready {
+    pub launch: LaunchSpec,
+    pub java_major: u32,
+    /// The Java that runs the server.
+    pub java: PathBuf,
+    pub build: String,
+    /// What the app put into the folder.
+    pub list: CoreList,
+}
+
+/// `Ready`, with what only an install asks about.
+struct Gathered {
+    ready: Ready,
+    /// Why `ready.list` names no files.
+    unlisted: Option<Error>,
+    /// Where the settings are from, if the server has listed them by now.
+    listed: Option<SettingsSource>,
+}
+
+/// Puts the core into `dir`: the one that is kept is copied, else it is
+/// downloaded, made and kept. Neither a `server.json` nor the EULA is written.
+/// `tx` has to be read while this runs.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "changing the core of a server uses it")
+)]
+pub(crate) async fn core_into(
+    tools: &Tools,
+    p: &dyn Provider,
+    want: &CoreWant,
+    dir: &Stage,
+    tx: &UnboundedSender<Progress>,
+    cancel: &CancellationToken,
+) -> Result<Ready> {
+    let making = Making {
+        tools,
+        want,
+        tx,
+        cancel,
+    };
+    let gathered = making.gather(p, dir, None).await?;
+    match gathered.unlisted {
+        // Without the list nothing could be moved out of `dir`.
+        Some(error) => Err(error),
+        None => Ok(gathered.ready),
+    }
+}
+
+/// Where the list of the core the app put into a server is noted.
+fn note_file(state: &Path, id: &str) -> Result<PathBuf> {
+    // An id is read from a `server.json`, which anyone can write.
+    if !is_file_name(id) {
+        return Err(Error::BadName(id.to_string()));
+    }
+    Ok(state.join("cores").join(format!("{id}.json")))
+}
+
+/// Notes what the app put into a server as its core: `state/cores/<id>.json`.
+pub(crate) fn note_core(state: &Path, id: &str, list: &CoreList) -> Result<()> {
+    let file = note_file(state, id)?;
+    let folder = state.join("cores");
+    std::fs::create_dir_all(&folder).map_err(|source| file_error(&folder, source))?;
+    write_json(&file, list)
+}
+
+/// What the app put into a server as its core, if that is noted and can be read.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "changing the core of a server uses it")
+)]
+pub(crate) fn noted_core(state: &Path, id: &str) -> Option<CoreList> {
+    let body = std::fs::read(note_file(state, id).ok()?).ok()?;
+    serde_json::from_slice(&body).ok().filter(cores::sound)
+}
+
+/// Removes that note, for a server that is in the list no more.
+pub(crate) fn forget_core(state: &Path, id: &str) {
+    let Ok(file) = note_file(state, id) else {
+        return;
+    };
+    if let Err(error) = std::fs::remove_file(file)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(server = id, kind = ?error.kind(), "the note of a core stays");
     }
 }
 
@@ -172,18 +275,34 @@ pub(crate) async fn install_from(
     tx: UnboundedSender<Progress>,
     cancel: CancellationToken,
 ) -> Result<Server> {
+    let want = CoreWant {
+        kind: req.kind,
+        loader: req.loader,
+        game: req.game.clone(),
+        build: req.build.clone(),
+        java: req.java.clone(),
+    };
     let install = Install {
-        tools,
+        making: Making {
+            tools,
+            want: &want,
+            tx: &tx,
+            cancel: &cancel,
+        },
         req: &req,
-        tx: &tx,
-        cancel: &cancel,
     };
     install.run(p).await
 }
 
 struct Install<'a> {
-    tools: &'a Tools,
+    making: Making<'a>,
     req: &'a InstallRequest,
+}
+
+/// What having a core takes.
+struct Making<'a> {
+    tools: &'a Tools,
+    want: &'a CoreWant,
     tx: &'a UnboundedSender<Progress>,
     cancel: &'a CancellationToken,
 }
@@ -201,90 +320,333 @@ impl Install<'_> {
         if !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
         }
-        self.tools.paths.present()?;
-        self.step(Step::Java);
+        let tools = self.making.tools;
+        tools.paths.present()?;
         let parent = match &self.req.parent_dir {
             Some(parent) => parent.clone(),
-            None => self.tools.store.settings().servers_dir,
+            None => tools.store.settings().servers_dir,
         };
         // Before anything is asked for, so that a folder that will not do is
         // known at once.
-        let stage = Stage::new(&self.tools.paths, &self.tools.store, &parent)?;
+        let stage = Stage::new(&tools.paths, &tools.store, &parent)?;
         // Whatever the work holds is let go before its folder is removed, the
         // processes first of all.
         let result = self
+            .making
             .cancel
             .run_until_cancelled(self.work(p, &stage))
             .await
             .unwrap_or(Err(Error::Cancelled));
-        if let Ok(server) = &result {
-            // Its folder has moved. Nothing is waited for from here on: a caller
-            // that lets go now would not learn of the server that is listed.
-            drop(stage);
-            self.plan_backups(&server.config.id);
-        } else {
-            stage.discard().await;
+        match result {
+            Ok((server, core)) => {
+                // Its folder has moved. Nothing is waited for from here on: a
+                // caller that lets go now would not learn of the server that is
+                // listed.
+                drop(stage);
+                self.note(&server.config.id, &core);
+                self.plan_backups(&server.config.id);
+                Ok(server)
+            }
+            Err(error) => {
+                stage.discard().await;
+                Err(error)
+            }
         }
-        result
+    }
+
+    /// Changing the core later takes away what was put in here. The server is
+    /// listed by now, so a failure does not undo it.
+    fn note(&self, id: &str, core: &CoreList) {
+        if core.files.is_empty() {
+            return;
+        }
+        if note_core(&self.making.tools.paths.state, id, core).is_err() {
+            tracing::warn!(server = id, "cannot note the core of a new server");
+        }
     }
 
     /// A server that was made here is backed up from the start; a folder that is
     /// added is not. The server is listed by now, so a failure does not undo it.
     fn plan_backups(&self, id: &str) {
-        let written = self.tools.plans.change(id, |plans| {
+        let written = self.making.tools.plans.change(id, |plans| {
             *plans = Plans::for_new_server();
             Ok(())
         });
         if written.is_err() {
             tracing::warn!("cannot write the plans of a new server: it is not backed up");
-            self.warn(InstallWarning::NoBackupPlan);
+            self.making.warn(InstallWarning::NoBackupPlan);
         }
     }
 
-    async fn work(&self, p: &dyn Provider, stage: &Stage) -> Result<Server> {
-        let (build, plan) = self.order(p).await?;
-        self.check_length(&plan, stage)?;
-        let java = self.download(&plan, stage.dir()).await?;
-        let launch = self.set_up(&plan, &java.setup, stage).await?;
-        // An installer says only now what the server is started from.
-        for file in launch_files(&launch) {
-            stage.check_length(&self.tools.store, &self.req.name, None, file)?;
-        }
+    async fn work(&self, p: &dyn Provider, stage: &Stage) -> Result<(Server, CoreList)> {
+        let making = &self.making;
+        let tools = making.tools;
+        let gathered = making.gather(p, stage, Some(&self.req.name)).await?;
+        let core = gathered.ready;
         let mut config = ServerConfig {
-            schema: 1,
-            id: Uuid::new_v4().to_string(),
             name: self.req.name.clone(),
-            kind: self.req.kind,
-            loader: self
-                .req
-                .loader
-                .filter(|_| self.req.kind == ServerKind::Arclight),
-            game: self.req.game.clone(),
-            build,
-            java: self.req.java.clone(),
-            java_major: plan.java_major,
             memory_mb: self.req.memory_mb,
-            jvm_args: String::new(),
-            launch,
-            color: (self.tools.store.servers().len() % TILE_COLORS) as u8,
-            settings_ready: false,
+            color: (tools.store.servers().len() % TILE_COLORS) as u8,
+            ..making.config(core.build, core.java_major, core.launch)
         };
-        self.step(Step::Settings);
-        // Before the EULA is written: no server may get so far as to make a world.
-        let source = self.list_settings(&config, &java.server, stage).await?;
+        let source = match gathered.listed {
+            Some(source) => source,
+            // A core that was kept is there, but no settings yet.
+            None => {
+                making.step(Step::Settings);
+                making.list_settings(&config, &core.java, stage).await?.0
+            }
+        };
         config.settings_ready = source != SettingsSource::NotYet;
         // Held to the end of this, by which the server is listed with it.
-        let port = self.tools.store.free_port();
+        let port = tools.store.free_port();
         write_port(stage.dir(), &config.id, port.port());
-        self.step(Step::Finish);
+        making.step(Step::Finish);
 
+        // Before the EULA is written: no server may get so far as to make a world.
         let eula = stage.dir().join("eula.txt");
         // Only reached with the user's own yes.
         write_atomic(&eula, b"eula=true\n")?;
         write_config(stage.dir(), &config)?;
-        stage
-            .publish(&self.tools.store, &self.req.name, self.cancel)
+        let server = stage
+            .publish(&tools.store, &self.req.name, making.cancel)
+            .await?;
+        Ok((server, core.list))
+    }
+}
+
+impl Making<'_> {
+    /// Has the core in the stage, from the store where it can. `name` is that
+    /// of the server, where one is made: then it is seen to that it can be
+    /// started where it goes.
+    async fn gather(
+        &self,
+        p: &dyn Provider,
+        stage: &Stage,
+        name: Option<&str>,
+    ) -> Result<Gathered> {
+        self.step(Step::Java);
+        let want = self.want;
+        let (build, plan) = match self.order(p).await {
+            Ok((build, plan)) => (build, Ok(plan)),
+            // Without the network what is kept of a named build will do.
+            Err(error @ (Error::Offline | Error::HttpStatus(500..))) => match &want.build {
+                Some(build) => (build.clone(), Err(error)),
+                None => return Err(error),
+            },
+            Err(error) => return Err(error),
+        };
+        // First of all: with a Java that does not work nothing else is of use.
+        let own = match &want.java {
+            JavaChoice::Custom { path } => {
+                probe(path).await?;
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        let key = CoreKey {
+            kind: want.kind,
+            loader: want.loader.filter(|_| want.kind == ServerKind::Arclight),
+            game: want.game.clone(),
+            build: build.clone(),
+        };
+        let published = plan.as_ref().ok().and_then(published);
+        let kept = match self.tools.cores.has(&key, published.as_deref()) {
+            true => self.copy_kept(&key, stage).await?,
+            false => None,
+        };
+        match kept {
+            Some(list) => self.finish_kept(list, own, stage, name).await,
+            None => {
+                self.download_anew(plan?, key, published, own, stage, name)
+                    .await
+            }
+        }
+    }
+
+    /// The rest of `gather` for the core that was copied into the stage: only
+    /// its Java may be missing.
+    async fn finish_kept(
+        &self,
+        list: CoreList,
+        own: Option<PathBuf>,
+        stage: &Stage,
+        name: Option<&str>,
+    ) -> Result<Gathered> {
+        self.check_launch(&list.launch, stage, name)?;
+        let java = self
+            .download(list.java_major, own, None, stage.dir())
+            .await?;
+        self.warn_of_kept(&list);
+        Ok(Gathered {
+            ready: Ready {
+                launch: list.launch.clone(),
+                java_major: list.java_major,
+                java: java.server,
+                build: list.key.build.clone(),
+                list,
+            },
+            unlisted: None,
+            listed: None,
+        })
+    }
+
+    /// The rest of `gather` for a core that is downloaded, made and then kept.
+    async fn download_anew(
+        &self,
+        plan: InstallPlan,
+        key: CoreKey,
+        published: Option<String>,
+        own: Option<PathBuf>,
+        stage: &Stage,
+        name: Option<&str>,
+    ) -> Result<Gathered> {
+        if let Some(name) = name {
+            self.check_length(&plan, stage, name)?;
+        }
+        let java = self
+            .download(plan.java_major, own, Some(&plan), stage.dir())
+            .await?;
+        let launch = self.set_up(&plan, &java.setup, stage).await?;
+        // An installer says only now what the server is started from.
+        self.check_launch(&launch, stage, name)?;
+        let config = self.config(key.build.clone(), plan.java_major, launch.clone());
+        self.step(Step::Settings);
+        // What the server unpacks for itself is of its core too.
+        let (source, broke_off) = self.list_settings(&config, &java.server, stage).await?;
+        // Half of what it unpacks would be handed to every next server.
+        let whole =
+            !(broke_off && source != SettingsSource::Own && unpacks_on_first_run(self.want.kind));
+        let taken = self
+            .take(&key, &launch, plan.java_major, published, stage, whole)
+            .await?;
+        let build = key.build.clone();
+        let (list, unlisted) = match taken {
+            Ok(list) => (list, None),
+            Err(error) => {
+                tracing::warn!("the files of a core cannot be listed");
+                let list = CoreList {
+                    key,
+                    files: Vec::new(),
+                    launch: launch.clone(),
+                    java_major: plan.java_major,
+                    published: None,
+                };
+                (list, Some(error))
+            }
+        };
+        Ok(Gathered {
+            ready: Ready {
+                launch,
+                java_major: plan.java_major,
+                java: java.server,
+                build,
+                list,
+            },
+            unlisted,
+            listed: Some(source),
+        })
+    }
+
+    /// The settings of what the core becomes, as far as listing them needs any.
+    fn config(&self, build: String, java_major: u32, launch: LaunchSpec) -> ServerConfig {
+        let want = self.want;
+        ServerConfig {
+            schema: 1,
+            id: Uuid::new_v4().to_string(),
+            name: String::new(),
+            kind: want.kind,
+            loader: want.loader.filter(|_| want.kind == ServerKind::Arclight),
+            game: want.game.clone(),
+            build,
+            java: want.java.clone(),
+            java_major,
+            memory_mb: 0,
+            jvm_args: String::new(),
+            launch,
+            color: 0,
+            settings_ready: false,
+        }
+    }
+
+    /// Copies the kept core into the stage. `None`, with the folder as it was,
+    /// if that cannot be done: then it is to be downloaded.
+    async fn copy_kept(&self, key: &CoreKey, stage: &Stage) -> Result<Option<CoreList>> {
+        self.step(Step::Kept);
+        let dir = stage.dir();
+        let before = entries(dir)?;
+        // Also when this is no longer waited for, the copying ends.
+        let stop = self.cancel.child_token();
+        let _given_up = stop.clone().drop_guard();
+        let (cores, key, to) = (self.tools.cores.clone(), key.clone(), dir.to_path_buf());
+        let copying =
+            tokio::task::spawn_blocking(move || cores.copy_into(&key, &to, &|_, _| {}, &stop));
+        match copying.await {
+            Ok(Ok(list)) => return Ok(Some(list)),
+            Ok(Err(Error::Cancelled)) => return Err(Error::Cancelled),
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("a kept core cannot be used: it is downloaded anew");
+            }
+        }
+        for name in entries(dir)? {
+            if !before.contains(&name) {
+                remove_patiently(&dir.join(name)).await?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Keeps the core that was made in the stage, if it is `whole`, and gives
+    /// the list of its files. That it cannot be kept is no matter of the
+    /// install; why it cannot be listed is given apart from the cancelling.
+    async fn take(
+        &self,
+        key: &CoreKey,
+        launch: &LaunchSpec,
+        java_major: u32,
+        published: Option<String>,
+        stage: &Stage,
+        whole: bool,
+    ) -> Result<Result<CoreList>> {
+        let stop = self.cancel.child_token();
+        let _given_up = stop.clone().drop_guard();
+        let cores = self.tools.cores.clone();
+        let (key, launch, from) = (key.clone(), launch.clone(), stage.dir().to_path_buf());
+        let taking = tokio::task::spawn_blocking(move || {
+            let published = published.as_deref();
+            let kept = whole
+                .then(|| cores.keep_unless(&from, &key, &launch, java_major, published, &stop));
+            match kept {
+                Some(Ok(list)) => Ok(Ok(list)),
+                Some(Err(Error::Cancelled)) => Err(Error::Cancelled),
+                Some(Err(_)) => {
+                    tracing::warn!("a core that was downloaded is not kept");
+                    Ok(cores::list_of(&from, &key, &launch, java_major, published))
+                }
+                None => Ok(cores::list_of(&from, &key, &launch, java_major, published)),
+            }
+        });
+        taking
             .await
+            .unwrap_or_else(|error| Ok(Err(file_error(stage.dir(), io::Error::other(error)))))
+    }
+
+    /// What was to be said of the download holds for every server that gets
+    /// these files.
+    fn warn_of_kept(&self, list: &CoreList) {
+        let Some(published) = &list.published else {
+            self.warn(InstallWarning::NotVerified);
+            return;
+        };
+        // Of what BuildTools built, `published` names the revision too.
+        let Some((rev, sha256)) = published.split_once(' ') else {
+            return;
+        };
+        let jar = spigot_jar(rev);
+        let built = list.files.iter().find(|file| file.path == jar);
+        if built.is_some_and(|file| !hex(&file.sha256).eq_ignore_ascii_case(sha256)) {
+            self.warn(InstallWarning::SpigotHashDiffers);
+        }
     }
 
     async fn list_settings(
@@ -292,7 +654,7 @@ impl Install<'_> {
         config: &ServerConfig,
         java: &Path,
         stage: &Stage,
-    ) -> Result<SettingsSource> {
+    ) -> Result<(SettingsSource, bool)> {
         let tools = self.tools;
         let lister = Lister {
             http: &tools.http,
@@ -304,11 +666,11 @@ impl Install<'_> {
             cancel: self.cancel,
             stragglers: stage.stragglers(),
         };
-        lister.list(stage.dir(), config).await
+        lister.list_telling(stage.dir(), config).await
     }
 
     /// Whether the server can be made and started where it goes.
-    fn check_length(&self, plan: &InstallPlan, stage: &Stage) -> Result<()> {
+    fn check_length(&self, plan: &InstallPlan, stage: &Stage, name: &str) -> Result<()> {
         let file = plan.artifact.file_name.as_str();
         let built;
         let (tool, server) = match &plan.method {
@@ -316,7 +678,7 @@ impl Install<'_> {
             Method::Installer { launch, .. } => match launch {
                 LaunchDetect::Jar(jar) => (Some(file), jar.as_str()),
                 LaunchDetect::ForgeLike => {
-                    built = forge_file(self.req.kind, &self.req.game, file);
+                    built = forge_file(self.want.kind, &self.want.game, file);
                     (Some(file), built.as_str())
                 }
             },
@@ -326,15 +688,26 @@ impl Install<'_> {
                 (None, built.as_str())
             }
         };
-        stage.check_length(&self.tools.store, &self.req.name, tool, server)
+        stage.check_length(&self.tools.store, name, tool, server)
+    }
+
+    /// `check_length` for what the server is started from, once that is there.
+    fn check_launch(&self, launch: &LaunchSpec, stage: &Stage, name: Option<&str>) -> Result<()> {
+        let Some(name) = name else {
+            return Ok(());
+        };
+        for file in launch_files(launch) {
+            stage.check_length(&self.tools.store, name, None, file)?;
+        }
+        Ok(())
     }
 
     /// Looks the build up afresh: its address and checksum may have changed. Gives its
     /// name and what has to be downloaded for it.
     async fn order(&self, p: &dyn Provider) -> Result<(String, InstallPlan)> {
         let http = self.tools.http.as_ref();
-        let game = &self.req.game;
-        let build = match &self.req.build {
+        let game = &self.want.game;
+        let build = match &self.want.build {
             Some(build) => build.clone(),
             None => {
                 let builds = p.builds(http, game).await?;
@@ -354,73 +727,99 @@ impl Install<'_> {
         Ok((build, plan))
     }
 
-    /// Downloads the Java and the file.
-    async fn download(&self, plan: &InstallPlan, dir: &Path) -> Result<Javas> {
+    /// Downloads the Java and, with a `plan`, its file: without one the core is
+    /// there already. `own` is the user's Java, if that is to run the server.
+    async fn download(
+        &self,
+        java_major: u32,
+        own: Option<PathBuf>,
+        plan: Option<&InstallPlan>,
+        dir: &Path,
+    ) -> Result<Javas> {
         let Tools { http, java, .. } = self.tools;
-        let file = &plan.artifact;
+        let file = plan.map(|plan| &plan.artifact);
+        // With BuildTools the jar it builds is what counts.
+        let builds = plan.is_some_and(|plan| matches!(plan.method, Method::BuildTools { .. }));
 
-        // First of all: with one that does not work nothing else is of use.
-        let own = match &self.req.java {
-            JavaChoice::Custom { path } => {
-                probe(path).await?;
-                Some(path.clone())
-            }
-            _ => None,
-        };
         // All sizes first, so that the progress is one from start to end.
-        let (javas, file_size) = join(self.javas(plan), http.size(file)).await;
+        let file_size = async {
+            match file {
+                Some(file) => Some(http.size(file).await),
+                None => None,
+            }
+        };
+        let (javas, file_size) = join(self.javas(java_major, builds), file_size).await;
         let javas = javas?;
         let java_sizes = javas.iter().map(|(java, _)| Some(java.size()));
-        let meter = Meter::new(self.tx, java_sizes.chain([file_size]).collect());
+        let sizes: Vec<Option<u64>> = java_sizes.chain(file_size).collect();
+        // Nothing is counted where nothing is to be downloaded.
+        let fetches = file.is_some() || javas.iter().any(|(java, _)| java.size() > 0);
+        let meter = fetches.then(|| Meter::new(self.tx, sizes));
+        // The Java of a kept core comes after the step that copied it.
+        if file.is_none() && fetches {
+            self.step(Step::Java);
+        }
 
         let mut homes = Vec::new();
         for (index, (prepared, wanted)) in javas.iter().enumerate() {
-            let on = |done, total| meter.report(index, done, total);
+            let on = |done, total| {
+                if let Some(meter) = &meter {
+                    meter.report(index, done, total);
+                }
+            };
             let home = java.fetch(http, prepared, &on, self.cancel).await?;
-            meter.finish(index);
+            if let Some(meter) = &meter {
+                meter.finish(index);
+            }
             if home.vendor != *wanted {
                 self.warn(InstallWarning::JavaFromOtherVendor(home.vendor));
             }
             homes.push(home.exe);
         }
 
-        self.step(Step::Download);
-        // With BuildTools the jar it builds is what counts.
-        let builds = matches!(plan.method, Method::BuildTools { .. });
-        if file.hash.is_none() && !builds {
-            self.warn(InstallWarning::NotVerified);
+        if let Some(file) = file {
+            self.step(Step::Download);
+            if file.hash.is_none() && !builds {
+                self.warn(InstallWarning::NotVerified);
+            }
+            let index = javas.len();
+            let on = |done, total| {
+                if let Some(meter) = &meter {
+                    meter.report(index, done, total);
+                }
+            };
+            let dest = dir.join(&file.file_name);
+            http.download(file, &dest, &on, self.cancel).await?;
+            if let Some(meter) = &meter {
+                meter.finish(index);
+            }
         }
-        let index = javas.len();
-        let on = |done, total| meter.report(index, done, total);
-        let dest = dir.join(&file.file_name);
-        http.download(file, &dest, &on, self.cancel).await?;
-        meter.finish(index);
         // Nothing after this can tell how much is left.
-        meter.close();
+        if let Some(meter) = &meter {
+            meter.close();
+        }
         // The first one is the one to set up with and the last one the one the
         // server runs with, if any had to be there. Its own Java comes first.
         let setup = homes.first().cloned().or_else(|| own.clone());
         let server = own.or_else(|| homes.pop());
         match (setup, server) {
             (Some(setup), Some(server)) => Ok(Javas { setup, server }),
-            _ => Err(Error::NoJava {
-                major: plan.java_major,
-            }),
+            _ => Err(Error::NoJava { major: java_major }),
         }
     }
 
     /// The managed Java that is needed, each with the vendor it should be from:
     /// first the one to build with, then the one the server runs with.
-    async fn javas(&self, plan: &InstallPlan) -> Result<Vec<(Prepared, JavaVendor)>> {
+    async fn javas(&self, major: u32, builds: bool) -> Result<Vec<(Prepared, JavaVendor)>> {
         let Tools {
             http, java, store, ..
         } = self.tools;
         let mut needs = Vec::new();
-        if matches!(plan.method, Method::BuildTools { .. }) {
+        if builds {
             needs.push((JavaVendor::Adoptium, JavaNeed::Build));
         }
         let default = store.settings().java_vendor;
-        match resolve(&self.req.java, default, plan.java_major) {
+        match resolve(&self.want.java, default, major) {
             // Adoptium's JDK, which builds, runs servers too.
             Some(JavaVendor::Adoptium) if !needs.is_empty() => {}
             Some(vendor) => needs.push((vendor, JavaNeed::Run)),
@@ -428,9 +827,7 @@ impl Install<'_> {
         }
         let mut javas = Vec::new();
         for (vendor, need) in needs {
-            let prepared = java
-                .prepare(http, vendor, plan.java_major, need, self.cancel)
-                .await?;
+            let prepared = java.prepare(http, vendor, major, need, self.cancel).await?;
             javas.push((prepared, vendor));
         }
         Ok(javas)
@@ -571,6 +968,34 @@ impl Install<'_> {
     }
 }
 
+/// The entries right in `dir`.
+fn entries(dir: &Path) -> Result<Vec<OsString>> {
+    let unreadable = |source| file_error(dir, source);
+    let found = std::fs::read_dir(dir).map_err(unreadable)?;
+    found
+        .map(|entry| Ok(entry.map_err(unreadable)?.file_name()))
+        .collect()
+}
+
+/// What tells this core of a build from another of it: the publisher's checksum
+/// and, with Spigot, the revision it is built from. `None` where the publisher
+/// gives none, and what is kept will do.
+fn published(plan: &InstallPlan) -> Option<String> {
+    match &plan.method {
+        Method::BuildTools { rev, sha256 } => {
+            sha256.as_ref().map(|sha256| format!("{rev} {sha256}"))
+        }
+        Method::RunJar | Method::Installer { .. } => match &plan.artifact.hash {
+            Some(Hash::Md5(hex) | Hash::Sha1(hex) | Hash::Sha256(hex)) => Some(hex.clone()),
+            None => None,
+        },
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Puts the port into the settings of a new server, unless they name it
 /// already: the usual one is what a server takes without being told. A server
 /// whose settings cannot be written keeps what they name, and is installed all
@@ -705,11 +1130,7 @@ fn sha256_of(path: &Path) -> io::Result<String> {
         }
         digest.update(&buffer[..read]);
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex(&digest.finalize()))
 }
 
 pub(crate) fn file_error(path: &Path, source: io::Error) -> Error {
@@ -973,6 +1394,7 @@ mod tests {
                         .with_sources(&format!("{}/all.json", server.uri()), &server.uri()),
                 ),
                 plans: Arc::new(PlanStore::open(&paths)),
+                cores: Cores::open(&paths),
                 paths: paths.clone(),
             };
             let req = InstallRequest {
@@ -1028,6 +1450,122 @@ mod tests {
         }
     }
 
+    /// What changing the core of a server does with this: it has no server to
+    /// make, only a folder to put the core into.
+    #[tokio::test]
+    async fn a_core_is_had_in_a_folder_without_settings_of_a_server_or_an_eula() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = tool::fake_tool(dir.path());
+        let server = MockServer::start().await;
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let bin = paths.java.join("adoptium-8-jre").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy(&fake, bin.join("java.exe")).unwrap();
+        // A list of its settings long enough to be its own.
+        let jar = "write=server.properties:a=1|b=1|c=1|d=1|e=1|f=1|g=1|h=1|i=1|j=1|k=1";
+        Mock::given(path("/a.jar"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(jar))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tools = Tools {
+            providers: Arc::new(crate::provider::provider),
+            init_limits: InitLimits::default(),
+            http: Arc::new(Http::new(&paths).unwrap()),
+            store: Arc::new(Store::open(&paths).unwrap()),
+            java: Arc::new(JavaStore::new(&paths)),
+            plans: Arc::new(PlanStore::open(&paths)),
+            cores: Cores::open(&paths),
+            paths: paths.clone(),
+        };
+        let provider = Planned(InstallPlan {
+            java_major: 8,
+            artifact: Artifact {
+                url: format!("{}/a.jar", server.uri()),
+                file_name: "server.jar".to_string(),
+                hash: None,
+                size: Some(jar.len() as u64),
+            },
+            method: Method::RunJar,
+        });
+        let want = CoreWant {
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "1.20.1".to_string(),
+            build: Some("1".to_string()),
+            java: JavaChoice::Vendor(JavaVendor::Adoptium),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        // Downloaded the first time, copied the second.
+        for _ in 0..2 {
+            let parent = tools.store.settings().servers_dir;
+            let stage = Stage::new(&tools.paths, &tools.store, &parent).unwrap();
+
+            let ready = core_into(&tools, &provider, &want, &stage, &tx, &cancel)
+                .await
+                .unwrap();
+
+            assert_eq!((ready.build.as_str(), ready.java_major), ("1", 8));
+            assert_eq!(ready.java, bin.join("java.exe"));
+            let file = "server.jar".to_string();
+            assert_eq!(ready.launch, LaunchSpec::Jar { file: file.clone() });
+            let files: Vec<&str> = ready.list.files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(files, [file]);
+            assert!(stage.dir().join("server.jar").is_file());
+            for left in ["eula.txt", "server.json"] {
+                assert!(!stage.dir().join(left).exists(), "{left}");
+            }
+            stage.discard().await;
+        }
+    }
+
+    #[test]
+    fn the_note_of_a_core_is_read_back_and_never_leaves_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let list = CoreList {
+            key: CoreKey {
+                kind: ServerKind::Paper,
+                loader: None,
+                game: "1.20.1".to_string(),
+                build: "1".to_string(),
+            },
+            files: vec![cores::CoreFile {
+                path: "server.jar".to_string(),
+                size: 1,
+                sha256: [7; 32],
+            }],
+            launch: LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            java_major: 8,
+            published: None,
+        };
+        assert_eq!(noted_core(&state, "a"), None);
+
+        note_core(&state, "a", &list).unwrap();
+
+        assert_eq!(noted_core(&state, "a"), Some(list.clone()));
+        // An id is read from a file that anyone can write.
+        for id in ["../a", "a/b", r"..\a", ""] {
+            let noted = note_core(&state, id, &list);
+            assert!(matches!(noted, Err(Error::BadName(_))), "{id}: {noted:?}");
+            assert_eq!(noted_core(&state, id), None, "{id}");
+        }
+        assert!(!state.join("a.json").exists());
+        // Nor is a note believed that names what is no part of a core.
+        let mut stray = list.clone();
+        stray.files[0].path = "../server.jar".to_string();
+        note_core(&state, "b", &stray).unwrap();
+        assert_eq!(noted_core(&state, "b"), None);
+
+        forget_core(&state, "a");
+        assert_eq!(noted_core(&state, "a"), None);
+        forget_core(&state, "a");
+    }
+
     /// Which places of a new server's folder each kind fills, to decide
     /// `is_core` by:
     ///
@@ -1049,6 +1587,7 @@ mod tests {
             store: Arc::new(Store::open(&paths).unwrap()),
             java: Arc::new(JavaStore::new(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
+            cores: Cores::open(&paths),
             paths,
         };
         let kinds = [
@@ -1089,47 +1628,30 @@ mod tests {
             }
         }
         let game = newest.ok_or_else(|| Error::NoBuild(format!("{kind:?}")))?;
-        let req = InstallRequest {
-            name: "a".to_string(),
+        let want = CoreWant {
             kind,
             loader,
             game: game.clone(),
             build: None,
-            memory_mb: 2048,
             java: JavaChoice::Auto,
-            parent_dir: None,
-            eula_accepted: false,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let install = Install {
+        let making = Making {
             tools,
-            req: &req,
+            want: &want,
             tx: &tx,
             cancel: &cancel,
         };
         let parent = tools.store.settings().servers_dir;
         let stage = Stage::new(&tools.paths, &tools.store, &parent)?;
-        let (build, plan) = install.order(p.as_ref()).await?;
-        let java = install.download(&plan, stage.dir()).await?;
-        let launch = install.set_up(&plan, &java.setup, &stage).await?;
-        let config = ServerConfig {
-            schema: 1,
-            id: Uuid::new_v4().to_string(),
-            name: req.name.clone(),
-            kind,
-            loader,
-            game: game.clone(),
-            build: build.clone(),
-            java: req.java.clone(),
-            java_major: plan.java_major,
-            memory_mb: req.memory_mb,
-            jvm_args: String::new(),
-            launch: launch.clone(),
-            color: 0,
-            settings_ready: false,
-        };
-        let source = install.list_settings(&config, &java.server, &stage).await?;
+        let (build, plan) = making.order(p.as_ref()).await?;
+        let java = making
+            .download(plan.java_major, None, Some(&plan), stage.dir())
+            .await?;
+        let launch = making.set_up(&plan, &java.setup, &stage).await?;
+        let config = making.config(build.clone(), plan.java_major, launch.clone());
+        let (source, _) = making.list_settings(&config, &java.server, &stage).await?;
         println!("{kind:?} {loader:?} {game} build {build}, settings {source:?}, {launch:?}");
 
         // By the first name below the folder: files and bytes, kept and not.

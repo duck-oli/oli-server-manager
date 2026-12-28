@@ -58,7 +58,7 @@ struct Place {
 /// The folder a server is made in. Dropping it removes the folder, if it is
 /// still there, and its entry in the record; unless processes may still work in
 /// it.
-pub(super) struct Stage {
+pub(crate) struct Stage {
     place: Place,
     parent: PathBuf,
     /// Of the programs that run in the folder or write to it.
@@ -69,7 +69,7 @@ pub(super) struct Stage {
 
 impl Stage {
     /// Makes a folder under `parent`, which is made too if it is missing.
-    pub(super) fn new(paths: &Paths, store: &Store, parent: &Path) -> Result<Stage> {
+    pub(crate) fn new(paths: &Paths, store: &Store, parent: &Path) -> Result<Stage> {
         Stage::named(paths, store, parent, &Uuid::new_v4().to_string())
     }
 

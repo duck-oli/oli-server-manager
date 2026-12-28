@@ -77,10 +77,16 @@ impl Default for InitLimits {
     }
 }
 
+/// Whether a server of this kind downloads or unpacks the game on its first run,
+/// which is the run for its settings.
+pub(crate) fn unpacks_on_first_run(kind: ServerKind) -> bool {
+    use ServerKind::{Arclight, Fabric, Paper, Purpur};
+    matches!(kind, Fabric | Paper | Purpur | Arclight)
+}
+
 impl InitLimits {
     fn of(self, kind: ServerKind) -> Duration {
-        use ServerKind::{Arclight, Fabric, Paper, Purpur};
-        if matches!(kind, Fabric | Paper | Purpur | Arclight) {
+        if unpacks_on_first_run(kind) {
             self.first_run
         } else {
             self.usual
@@ -117,6 +123,17 @@ pub async fn init_settings(
     lister.list(dir, config).await
 }
 
+/// How a run for the settings went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    /// It ended well by itself.
+    Well,
+    /// It ended with a failure.
+    Failed,
+    /// It had to be ended because it took too long.
+    Ended,
+}
+
 /// What listing the settings takes.
 pub(crate) struct Lister<'a> {
     pub(crate) http: &'a Http,
@@ -137,13 +154,31 @@ pub(crate) struct Lister<'a> {
 impl Lister<'_> {
     /// `init_settings` for the server in `dir`.
     pub(crate) async fn list(&self, dir: &Path, config: &ServerConfig) -> Result<SettingsSource> {
-        self.cancel
-            .run_until_cancelled(self.find(dir, config))
-            .await
-            .unwrap_or(Err(Error::Cancelled))
+        Ok(self.list_telling(dir, config).await?.0)
     }
 
-    async fn find(&self, dir: &Path, config: &ServerConfig) -> Result<SettingsSource> {
+    /// `list`, saying also whether a run of the server in `dir` did not end
+    /// well: what it was unpacking may be half there.
+    pub(crate) async fn list_telling(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+    ) -> Result<(SettingsSource, bool)> {
+        let mut broke_off = false;
+        let found = self
+            .cancel
+            .run_until_cancelled(self.find(dir, config, &mut broke_off))
+            .await
+            .unwrap_or(Err(Error::Cancelled))?;
+        Ok((found, broke_off))
+    }
+
+    async fn find(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+        broke_off: &mut bool,
+    ) -> Result<SettingsSource> {
         match count(dir) {
             Ok(0) => {}
             Ok(entries) if entries >= ENOUGH => return Ok(SettingsSource::Own),
@@ -158,7 +193,12 @@ impl Lister<'_> {
 
         // A server that takes no notice of `--initSettings` would make a world
         // in a folder like this.
-        let ran = !eula_accepted(dir) && self.run_own(dir, config).await?;
+        let own = match eula_accepted(dir) {
+            true => None,
+            false => self.run_own(dir, config).await?,
+        };
+        *broke_off = own.is_some_and(|ran| ran != Ran::Well);
+        let ran = own.is_some();
         if ran && count(dir).is_ok_and(|entries| entries >= ENOUGH) {
             return Ok(SettingsSource::Own);
         }
@@ -179,8 +219,8 @@ impl Lister<'_> {
         Ok(SettingsSource::NotYet)
     }
 
-    /// Runs the server in its folder for its list. `false` if it was not run.
-    async fn run_own(&self, dir: &Path, config: &ServerConfig) -> Result<bool> {
+    /// Runs the server in its folder for its list. `None` if it was not run.
+    async fn run_own(&self, dir: &Path, config: &ServerConfig) -> Result<Option<Ran>> {
         // What a run that is ended leaves half made is told by what was there
         // before. Without knowing that, it is not run.
         let before = match self.installing.then(|| tree(dir)) {
@@ -188,7 +228,7 @@ impl Lister<'_> {
             Some(Ok(tree)) => Some(tree),
             Some(Err(source)) => {
                 tolerate(io_error(dir, source))?;
-                return Ok(false);
+                return Ok(None);
             }
         };
         // While a process may be left nothing is removed or made of the folder.
@@ -199,31 +239,29 @@ impl Lister<'_> {
                 Ok(())
             }
         };
-        match self.run(dir, config, self.stragglers).await {
-            Ok(true) => over()?,
-            Ok(false) => {
+        let ran = match self.run(dir, config, self.stragglers).await {
+            Ok(ran) => {
                 over()?;
-                if let Some(before) = before {
+                if ran == Ran::Ended
+                    && let Some(before) = before
+                {
                     // Not for `tolerate`: a half-made file must not be published.
                     undo_run(dir, &before).await?;
                 }
+                ran
             }
+            // It could not be started, so it has unpacked nothing.
             Err(error) => {
                 tolerate(error)?;
                 over()?;
+                Ran::Well
             }
-        }
-        Ok(true)
+        };
+        Ok(Some(ran))
     }
 
-    /// Runs the server in `dir` for its list. `false` if it had to be ended
-    /// because it took too long.
-    async fn run(
-        &self,
-        dir: &Path,
-        config: &ServerConfig,
-        stragglers: &Stragglers,
-    ) -> Result<bool> {
+    /// Runs the server in `dir` for its list.
+    async fn run(&self, dir: &Path, config: &ServerConfig, stragglers: &Stragglers) -> Result<Ran> {
         let (before, program) = launch_args(&config.launch)?;
         write_log4j_file(dir, config)?;
         let mut command = tool::command(self.java, dir);
@@ -238,7 +276,7 @@ impl Lister<'_> {
         // Only its last lines are kept, and only to know of a full disk.
         let output = tool::Output::new(None);
         let limit = self.limits.of(config.kind);
-        // However it ends: the exit code says nothing about the files.
+        // However it ends: the exit code says nothing about the settings.
         let ran = tokio::time::timeout(limit, tool::execute(command, &output, stragglers)).await;
         if !stragglers.may_be_left() {
             temp.remove().await;
@@ -248,10 +286,13 @@ impl Lister<'_> {
             return Err(Error::DiskFull { need: None });
         }
         match ran {
-            Ok(status) => status.map(|_| true),
+            Ok(status) => Ok(match status?.success() {
+                true => Ran::Well,
+                false => Ran::Failed,
+            }),
             Err(_) => {
                 tracing::warn!(kind = "timed out", "a run for the settings was ended");
-                Ok(false)
+                Ok(Ran::Ended)
             }
         }
     }
@@ -287,7 +328,7 @@ impl Lister<'_> {
             ..config.clone()
         };
         // A full disk is reported even if a process may be left in scratch.
-        let ended = self.run(&scratch.0, &vanilla, &left).await?;
+        let ended = self.run(&scratch.0, &vanilla, &left).await? != Ran::Ended;
         // A process that may be left may still be writing the list, so the run
         // gave nothing, and its folder stays for the next start.
         if left.may_be_left() {

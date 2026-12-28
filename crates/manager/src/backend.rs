@@ -35,6 +35,7 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
+    cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
     import::{self, Folder, ImportRequest, Seen},
@@ -602,6 +603,7 @@ fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
         jobs: Arc::new(Jobs::new()),
         layout: Arc::new(LayoutStore::open(paths)),
         plans: Arc::new(PlanStore::open(paths)),
+        cores: Cores::open(paths),
         paths: paths.clone(),
         http,
     })

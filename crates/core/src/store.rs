@@ -23,7 +23,7 @@ use crate::files::{
 };
 use crate::http::long_path;
 use crate::import::Seen;
-use crate::install::HOLDER;
+use crate::install::{HOLDER, forget_core};
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
 use crate::run::{DEFAULT_PORT, Records, can_start_in, listed_port};
@@ -814,8 +814,11 @@ impl Store {
 
     fn unlist(&self, state: &mut State, index: usize) -> Result<()> {
         let mut entries = state.entries.clone();
-        entries.remove(index);
-        self.save_list(state, entries)
+        let removed = entries.remove(index);
+        self.save_list(state, entries)?;
+        // A folder that is added again may have another core by then.
+        forget_core(&self.paths.state, &removed.id);
+        Ok(())
     }
 
     pub fn settings(&self) -> AppSettings {
@@ -2165,6 +2168,22 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), [dir]);
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
+    }
+
+    #[test]
+    fn a_trashed_server_leaves_no_note_of_its_core() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        fake_recycle_bin(&mut store, true);
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let note = paths.state.join("cores").join("a.json");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "{}").unwrap();
+
+        store.trash("a").unwrap();
+
+        assert!(!note.exists());
     }
 
     #[test]

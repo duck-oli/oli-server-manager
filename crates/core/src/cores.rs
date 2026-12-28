@@ -191,6 +191,42 @@ impl Cores {
         java_major: u32,
         published: Option<&str>,
     ) -> Result<CoreList> {
+        let stop = CancellationToken::new();
+        let (_, kept) = self.take_from(from, key, launch, java_major, published, &stop)?;
+        kept
+    }
+
+    /// `keep` for an install, which is told what lies in `from` also where
+    /// another core stays in the store. Once `stop` is cancelled nothing is
+    /// kept: the folder may be on its way out, and a core that was read from it
+    /// then may lack files. Takes its time.
+    pub(crate) fn keep_unless(
+        &self,
+        from: &Path,
+        key: &CoreKey,
+        launch: &LaunchSpec,
+        java_major: u32,
+        published: Option<&str>,
+        stop: &CancellationToken,
+    ) -> Result<CoreList> {
+        let (taken, kept) = self.take_from(from, key, launch, java_major, published, stop)?;
+        if kept.is_err() {
+            tracing::warn!("a core that was downloaded is not kept");
+        }
+        Ok(taken)
+    }
+
+    /// Fills a folder of the store with the core in `from` and names it. Gives
+    /// what was taken in, and what the store has of this core now.
+    fn take_from(
+        &self,
+        from: &Path,
+        key: &CoreKey,
+        launch: &LaunchSpec,
+        java_major: u32,
+        published: Option<&str>,
+        stop: &CancellationToken,
+    ) -> Result<(CoreList, Result<CoreList>)> {
         self.paths.kind_present(Kind::Cache)?;
         let store = self.paths.cores();
         std::fs::create_dir_all(&store).map_err(|source| file_error(&store, source))?;
@@ -199,14 +235,16 @@ impl Cores {
             .ok_or_else(|| file_error(&store, ErrorKind::NotFound.into()))?;
         let temp = self.claim(format!("{TEMP_PREFIX}{}", Uuid::new_v4()));
         let filling = root.join(&temp.name);
-        let list = CoreList {
-            key: key.clone(),
-            files: Vec::new(),
-            launch: launch.clone(),
-            java_major,
-            published: published.map(str::to_string),
-        };
-        let kept = fill(from, &filling, list).and_then(|list| self.name(&root, &filling, list));
+        let list = unfilled(key, launch, java_major, published);
+        let kept = fill(from, &filling, list, stop).and_then(|list| {
+            // Looked at once all of it was read: whoever removes `from` cancels
+            // first.
+            if stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let kept = self.name(&root, &filling, list.clone());
+            Ok((list, kept))
+        });
         // It is gone already if it got its name.
         if remove(&filling).is_err() {
             tracing::warn!("what was left of a core stays for now");
@@ -586,7 +624,7 @@ fn read(folder: &Path, patience: &Patience) -> Result<Entry, Fault> {
 
 /// Whether a list names what can be copied into a folder and started there: every
 /// path one of a core inside that folder, and every file it is started from.
-fn sound(list: &CoreList) -> bool {
+pub(crate) fn sound(list: &CoreList) -> bool {
     let started = launch_files(&list.launch);
     let names: HashSet<String> = list
         .files
@@ -645,10 +683,45 @@ fn size_of_all(files: &[CoreFile]) -> u64 {
         .fold(0, |sum, file| file.size.saturating_add(sum))
 }
 
-/// Fills the folder `into` with the core in `from`, and its `list` with what was
-/// taken in.
-fn fill(from: &Path, into: &Path, mut list: CoreList) -> Result<CoreList> {
+fn unfilled(
+    key: &CoreKey,
+    launch: &LaunchSpec,
+    java_major: u32,
+    published: Option<&str>,
+) -> CoreList {
+    CoreList {
+        key: key.clone(),
+        files: Vec::new(),
+        launch: launch.clone(),
+        java_major,
+        published: published.map(str::to_string),
+    }
+}
+
+/// What `keep` would take of the folder `from`, only read: for a core that is not
+/// kept. Takes its time.
+pub(crate) fn list_of(
+    from: &Path,
+    key: &CoreKey,
+    launch: &LaunchSpec,
+    java_major: u32,
+    published: Option<&str>,
+) -> Result<CoreList> {
+    let mut list = unfilled(key, launch, java_major, published);
     let from = long_path(from).map_err(|source| file_error(from, source))?;
+    for path in files_of(&from, &list)? {
+        let source = below(&from, &path);
+        let unread = |error| file_error(&source, error);
+        let mut reading = open_core_file(&source, &path)?;
+        let (size, sha256) = in_pieces(&mut reading, &Patience::none(), unread, |_| Ok(()))?;
+        list.files.push(CoreFile { path, size, sha256 });
+    }
+    Ok(list)
+}
+
+/// The paths of the files of `from` that make up the core of `list`, with all
+/// that it is started from.
+fn files_of(from: &Path, list: &CoreList) -> Result<Vec<String>> {
     let started = launch_files(&list.launch);
     if let Some(bad) = started
         .iter()
@@ -656,12 +729,27 @@ fn fill(from: &Path, into: &Path, mut list: CoreList) -> Result<CoreList> {
     {
         return Err(Error::BadName(bad.clone()));
     }
-    let paths = core_files(&from, list.key.kind, started)?;
+    let paths = core_files(from, list.key.kind, started)?;
     let found = |file: &String| paths.iter().any(|path| path.eq_ignore_ascii_case(file));
     if started.is_empty() || !started.iter().all(found) {
         return Err(Error::NothingToStart);
     }
-    for path in paths {
+    Ok(paths)
+}
+
+/// Fills the folder `into` with the core in `from`, and its `list` with what was
+/// taken in.
+fn fill(
+    from: &Path,
+    into: &Path,
+    mut list: CoreList,
+    stop: &CancellationToken,
+) -> Result<CoreList> {
+    let from = long_path(from).map_err(|source| file_error(from, source))?;
+    for path in files_of(&from, &list)? {
+        if stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let file = take_in(&from, &into.join(FILES_DIR), path)?;
         list.files.push(file);
     }
@@ -701,6 +789,20 @@ fn core_files(from: &Path, kind: ServerKind, started: &[String]) -> Result<Vec<S
     Ok(found)
 }
 
+/// Opens a file of a folder that a core is taken from: it was a plain file when
+/// it was listed, and has to be one still.
+fn open_core_file(source: &Path, path: &str) -> Result<File> {
+    let unread = |error| file_error(source, error);
+    let file = open_plain(source).map_err(unread)?;
+    let meta = file.metadata().map_err(unread)?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(Error::Link {
+            name: path.to_string(),
+        });
+    }
+    Ok(file)
+}
+
 /// Copies one file into the store, and reads the copy once more.
 fn take_in(from: &Path, store: &Path, path: String) -> Result<CoreFile> {
     let (source, target) = (below(from, &path), below(store, &path));
@@ -709,12 +811,7 @@ fn take_in(from: &Path, store: &Path, path: String) -> Result<CoreFile> {
     if let Some(folder) = target.parent() {
         std::fs::create_dir_all(folder).map_err(unwritten)?;
     }
-    let mut reading = open_plain(&source).map_err(unread)?;
-    // It was a plain file when it was listed, and has to be one still.
-    let meta = reading.metadata().map_err(unread)?;
-    if !meta.is_file() || is_link(&meta) {
-        return Err(Error::Link { name: path });
-    }
+    let mut reading = open_core_file(&source, &path)?;
     let mut writing = File::create_new(&target).map_err(unwritten)?;
     // Nothing is waited for here: a core that is not kept holds up no install.
     let (size, sha256) = in_pieces(&mut reading, &Patience::none(), unread, |piece| {
@@ -944,6 +1041,50 @@ mod tests {
         drop(claim);
         home.cores.expire(SystemTime::now());
         assert!(!filling.exists());
+    }
+
+    fn launch() -> LaunchSpec {
+        LaunchSpec::Jar {
+            file: "server.jar".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_core_is_not_kept_once_its_install_is_given_up() {
+        let home = home();
+        let from = home.root.path().join("from");
+        let stop = CancellationToken::new();
+        stop.cancel();
+
+        let kept = home
+            .cores
+            .keep_unless(&from, &key("26.4.1"), &launch(), 25, Some("aa"), &stop);
+
+        assert!(matches!(kept, Err(Error::Cancelled)), "{kept:?}");
+        assert_eq!(home.cores.totals(), (0, 0));
+        assert_eq!(std::fs::read_dir(home.paths.cores()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_install_is_told_of_its_own_files_also_when_another_core_stays() {
+        let home = home();
+        home.keep("26.4.1", "aa");
+        let from = home.root.path().join("from");
+        std::fs::write(from.join("server.jar"), "another server").unwrap();
+        let stop = CancellationToken::new();
+        let key = key("26.4.1");
+
+        let made = home
+            .cores
+            .keep_unless(&from, &key, &launch(), 25, Some("aa"), &stop)
+            .unwrap();
+
+        assert_eq!(made.files[0].size, "another server".len() as u64);
+        // As it is told where nothing can be kept.
+        let listed = list_of(&from, &key, &launch(), 25, Some("aa")).unwrap();
+        assert_eq!(listed, made);
+        // The one that was there is still there.
+        assert_eq!(home.cores.totals(), (1, "the server".len() as u64));
     }
 
     #[test]
