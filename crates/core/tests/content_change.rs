@@ -53,6 +53,7 @@ const NOWHERE: &str = "http://127.0.0.1:1";
 const WHERE: &str = "MCSM_TEST_CONTENT_DIR";
 const CDN: &str = "MCSM_TEST_CONTENT_CDN";
 const WHEN: &str = "MCSM_TEST_CONTENT_AT";
+const PACK: &str = "MCSM_TEST_CONTENT_PACK";
 /// How a child ends, unlike a test that passes or fails.
 const ENDED: u32 = 77;
 
@@ -2126,6 +2127,19 @@ fn junction(link: &Path, to: &Path) {
 /// Copies the one server with all of it, and gives the id and folder of the
 /// copy.
 async fn copy_of(world: &World) -> (String, PathBuf) {
+    let ended = copy_job(world).await;
+    assert!(matches!(ended.state, JobState::Done), "{:?}", ended.state);
+    let copy = ended.server_id.unwrap();
+    world.servers.lock().unwrap().push(world.dir(&copy));
+    let dir = world
+        .ctx
+        .store
+        .with_server(&copy, |server| Ok(server.dir.clone()));
+    (copy, dir.unwrap())
+}
+
+/// Copies the one server with all of it, and gives the job as it ended.
+async fn copy_job(world: &World) -> JobView {
     let request = CopyRequest {
         from: ID.to_string(),
         name: "the copy".to_string(),
@@ -2140,15 +2154,7 @@ async fn copy_of(world: &World) -> (String, PathBuf) {
     let of = |jobs: &[JobView]| jobs.iter().find(|one| one.id == job).cloned().unwrap();
     let over = jobs.wait_for(|jobs| !matches!(of(jobs).state, JobState::Active));
     let ended = tokio::time::timeout(PATIENCE, over).await.unwrap().unwrap();
-    let ended = of(&ended);
-    assert!(matches!(ended.state, JobState::Done), "{:?}", ended.state);
-    let copy = ended.server_id.unwrap();
-    world.servers.lock().unwrap().push(world.dir(&copy));
-    let dir = world
-        .ctx
-        .store
-        .with_server(&copy, |server| Ok(server.dir.clone()));
-    (copy, dir.unwrap())
+    of(&ended)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2174,6 +2180,9 @@ async fn only_what_the_app_put_there_expires() {
     let theirs = [
         old.join("notes.txt"),
         old.join("abc123"),
+        // In the cache that is a name of the app's; where files are kept
+        // only one that is being written is.
+        old.join(own),
         cache.join("readme.txt"),
         cache.join("own-notes.txt"),
     ];
@@ -2183,6 +2192,7 @@ async fn only_what_the_app_put_there_expires() {
         fetched,
         cache.join(own),
         cache.join(format!("{own}.part")),
+        old.join(format!("{own}.part")),
     ];
     // A folder of the user's where the kept files of a server are looked for.
     let elsewhere = world.root.join("elsewhere");
@@ -2575,8 +2585,9 @@ async fn what_waits_is_never_written_larger_than_it_is_read() {
         from: world.root.join("from/big.jar"),
         name: "big.jar".to_string(),
         kind: Kind::Plugin,
-        // More than the app reads of what waits.
-        page: Some("p".repeat(17 * 1024 * 1024)),
+        // More than half of what the app reads of what waits: the forms
+        // it takes later, while it is done, have to fit as well.
+        page: Some("p".repeat(9 * 1024 * 1024)),
         over: None,
     };
     let refused = world.change(vec![big]).await;
@@ -2638,6 +2649,218 @@ fn giving_up_what_waits_notes_what_was_done_of_it_already() {
     assert_eq!(files_below(&plugins), before_the_change());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_put_in_for_one_taken_out_with_it_goes_by_the_file_that_was_chosen() {
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "plugins/beta.jar", b"beta");
+    let beta = world.item(Kind::Plugin, "beta.jar").await;
+    // Both in one request.
+    let edits = vec![Edit::Out(beta), own_file(&world, "beta.jar", b"another")];
+    // While it is fetched, in Explorer: a build of the user's own.
+    let plugins = dir.join("plugins");
+    let by_hand = Arc::new(move |_, _| {
+        fs::write(plugins.join("beta.jar"), b"my own beta").unwrap();
+    });
+    let cancel = CancellationToken::new();
+    let done = world
+        .contents
+        .change(&world.backups, ID, edits, by_hand, cancel)
+        .await
+        .unwrap();
+    let left = vec![Left {
+        title: "beta.jar".to_string(),
+        why: Why::Changed,
+    }];
+    assert_eq!((done.told, done.left), (Told::Now, left));
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["beta.jar"]);
+    assert_eq!(now["beta.jar"], b"my own beta");
+    let old = world.paths.state.join("content").join(ID).join("old");
+    assert!(!old.join(sha512(b"my own beta").hex()).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_cannot_take_a_kept_file_along_is_none() {
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "plugins/own.jar", b"one");
+    let own = world.item(Kind::Plugin, "own.jar").await;
+    write(&world.root, "from/own.jar", b"two");
+    let newer = Edit::PutFile {
+        from: world.root.join("from/own.jar"),
+        name: "own.jar".to_string(),
+        kind: Kind::Plugin,
+        page: None,
+        over: Some(own),
+    };
+    world.change(vec![newer]).await.unwrap();
+    world.run(ID).await;
+    let own = world.item(Kind::Plugin, "own.jar").await;
+    world.change(vec![Edit::Back(own)]).await.unwrap();
+
+    // Where the kept files are cannot be looked into as the app's own.
+    let old = world.paths.state.join("content").join(ID).join("old");
+    let elsewhere = world.root.join("elsewhere");
+    fs::rename(&old, &elsewhere).unwrap();
+    junction(&old, &elsewhere);
+    let before = world.ctx.store.ids().len();
+    let ended = copy_job(&world).await;
+    assert!(
+        matches!(ended.state, JobState::Failed(_)),
+        "{:?}",
+        ended.state
+    );
+    assert_eq!(world.ctx.store.ids().len(), before);
+    world.stop(ID).await;
+    fs::remove_dir(&old).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_takes_what_waits_for_a_folder_as_of_its_own_folder() {
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world/datapacks/pack/pack.mcmeta", b"{}");
+    write(&dir, "world/datapacks/other/pack.mcmeta", b"{}");
+    world.run(ID).await;
+    let pack = world.item(Kind::DataPack, "pack").await;
+    world.change(vec![Edit::Off(pack)]).await.unwrap();
+    // One more, and the folder of the first is another by the time of the
+    // copy: that one is not taken along.
+    let other = world.item(Kind::DataPack, "other").await;
+    world.change(vec![Edit::Off(other)]).await.unwrap();
+    fs::remove_dir_all(dir.join("world/datapacks/other")).unwrap();
+    write(
+        &dir,
+        "world/datapacks/other/pack.mcmeta",
+        b"{ \"mine\": 1 }",
+    );
+
+    let (copy, copied) = copy_of(&world).await;
+    world.stop(ID).await;
+    assert_eq!(world.contents.waiting(&copy), 1);
+    // Both are started: it is off in both, each by its own folder.
+    let applied = world.contents.apply(&world.backups, &copy).await.unwrap();
+    assert_eq!((applied.changed, applied.left), (1, Vec::new()));
+    let applied = world.apply().await;
+    assert_eq!((applied.changed, applied.left.len()), (1, 1));
+    for dir in [&dir, &copied] {
+        assert!(
+            dir.join("world/datapacks-disabled/pack/pack.mcmeta")
+                .exists()
+        );
+        assert!(!dir.join("world/datapacks/pack").exists());
+        assert!(dir.join("world/datapacks/other/pack.mcmeta").exists());
+    }
+}
+
+/// The app ends when a change is begun and nothing is moved yet. Taking that
+/// change back does nothing of it first.
+#[test]
+fn taking_back_a_change_that_was_begun_does_not_do_the_rest_of_it() {
+    let runtime = Runtime::new().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = {
+        let world = World::open(root.path(), NOWHERE);
+        let dir = world.add(ID);
+        write(&dir, "world/level.dat", b"level");
+        write(&dir, "world/datapacks/pack/pack.mcmeta", b"{}");
+        dir
+    };
+    let ended = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child", "--ignored"])
+        .env(WHERE, root.path())
+        .env(CDN, NOWHERE)
+        .env(WHEN, "ContentBegun 1")
+        .env(PACK, "1")
+        .output()
+        .unwrap();
+    assert_eq!(ended.status.code(), Some(ENDED as i32), "{ended:?}");
+
+    let world = World::open(root.path(), NOWHERE);
+    for (id, taken_back) in world.backups.recover() {
+        taken_back.unwrap_or_else(|error| panic!("{id}: {error:?}"));
+    }
+    let waits: serde_json::Value =
+        serde_json::from_slice(&fs::read(world.waits_file()).unwrap()).unwrap();
+    let change: ChangeId = serde_json::from_value(waits["change"].clone()).unwrap();
+    let told = world.contents.take_back(&world.backups, ID, change);
+    assert_eq!(runtime.block_on(told).unwrap(), Told::Now);
+    // Nothing went to the Recycle Bin that was not there before.
+    assert!(dir.join("world/datapacks/pack/pack.mcmeta").exists());
+    assert!(world.bin().is_empty());
+    assert_eq!(world.contents.waiting(ID), 0);
+    assert!(!world.waits_file().exists());
+}
+
+/// Where the mark of an exchange is changed, for the test below.
+static OTHER_MARK: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_that_ends_before_its_first_move_leaves_nothing_begun() {
+    let files = cdn(&[("alpha-2.jar", b"alpha two")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    // The folder that was made for the exchange is another's by the time
+    // anything would be moved. Of other folders this changes nothing.
+    moment::watch(|reached| {
+        let mark = OTHER_MARK.lock().unwrap().clone();
+        if let (Moment::Owned, Some(mark)) = (reached, mark)
+            && mark.exists()
+        {
+            fs::write(mark, "00000000-0000-4000-8000-000000000000").unwrap();
+        }
+    });
+    *OTHER_MARK.lock().unwrap() = Some(dir.join(".mcsm-restore/id"));
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha);
+    let refused = world.change(vec![newer]).await;
+    *OTHER_MARK.lock().unwrap() = None;
+    assert!(matches!(refused, Err(Error::Changed { .. })), "{refused:?}");
+    // Nothing of it stays, begun or waiting.
+    assert_eq!(world.contents.waiting(ID), 0);
+    assert!(!world.waits_file().exists());
+    assert_eq!(names(&files_below(&dir.join("plugins"))), ["alpha-1.jar"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_pack_is_left_where_nobody_can_tell_the_world_of_the_server() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world/datapacks/pack.zip", b"a pack");
+    world.run(ID).await;
+    let pack = world.item(Kind::DataPack, "pack.zip").await;
+    world.change(vec![Edit::Off(pack)]).await.unwrap();
+    world.stop(ID).await;
+    // Another program has the settings to itself.
+    let mut options = fs::OpenOptions::new();
+    let alone = options.read(true).share_mode(0);
+    let reading = alone.open(dir.join("server.properties")).unwrap();
+    let applied = world.apply().await;
+    drop(reading);
+    let left = vec![Left {
+        title: "pack.zip".to_string(),
+        why: Why::Elsewhere,
+    }];
+    assert_eq!((applied.changed, applied.left), (0, left));
+    assert!(dir.join("world/datapacks/pack.zip").exists());
+
+    // Settings that are not there mean the world that the game takes.
+    world.run(ID).await;
+    let pack = world.item(Kind::DataPack, "pack.zip").await;
+    world.change(vec![Edit::Off(pack)]).await.unwrap();
+    world.stop(ID).await;
+    fs::remove_file(dir.join("server.properties")).unwrap();
+    assert_eq!(world.apply().await.changed, 1);
+    assert!(dir.join("world/datapacks/pack.zip.disabled").exists());
+}
+
 /// Ends this process where it stands. Unlike `abort` it leaves no report of a
 /// crash with Windows, which would be in the profile of whoever runs the tests.
 fn end() -> ! {
@@ -2691,6 +2914,12 @@ fn child() {
     let world = World::open(Path::new(&root), &cdn);
     let runtime = Runtime::new().unwrap();
     runtime.block_on(async {
+        // Or only a data pack that is a folder is taken out.
+        if std::env::var_os(PACK).is_some() {
+            let pack = world.item(Kind::DataPack, "pack").await;
+            world.change(vec![Edit::Out(pack)]).await.unwrap();
+            return;
+        }
         let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
         let beta = world.item(Kind::Plugin, "beta.jar").await;
         let gamma = world.item(Kind::Plugin, "gamma.jar").await;
