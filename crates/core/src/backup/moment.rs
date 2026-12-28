@@ -56,7 +56,7 @@ pub fn watch(watcher: fn(Moment)) {
     let _ = WATCHER.set(watcher);
 }
 
-pub(super) fn reached(moment: Moment) {
+pub(crate) fn reached(moment: Moment) {
     if let Some(watcher) = WATCHER.get() {
         watcher(moment);
     }

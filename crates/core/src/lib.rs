@@ -11,6 +11,7 @@ pub mod backup;
 pub mod catalog;
 pub mod config;
 pub mod error;
+mod exchange;
 pub mod files;
 pub mod http;
 pub mod import;

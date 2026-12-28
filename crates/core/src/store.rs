@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::backup::is_unfinished;
 use crate::backup::place::BackupFolders;
+use crate::exchange::is_unfinished;
 use crate::files::{
     STAGE_PREFIX, ServerFiles,
     handles::{Identity, identity},
