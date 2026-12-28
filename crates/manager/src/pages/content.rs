@@ -222,6 +222,7 @@ impl ContentPage {
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_wanted_update(window, cx);
         let model = self.model.read(cx);
         let front = model.page() == Page::Content;
         let selected = model.selected().filter(|item| item.view().is_some());

@@ -14,6 +14,7 @@ use gpui_kit::{
 use mcsm_core::{
     content::{Item, ItemId, Kind, modrinth::Version},
     core_change::Concern,
+    model::ServerKind,
     packs::{PackChanged, PackUndo},
 };
 use mcsm_ui::{
@@ -46,6 +47,8 @@ pub(super) struct PackPart {
     pub(super) scroll: UniformListScrollHandle,
     /// Where the ⋯ of the pack is.
     dots: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// It is being asked what waits, before the question of an update.
+    asking_update: bool,
 }
 
 impl PackPart {
@@ -57,6 +60,7 @@ impl PackPart {
             focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
             dots: Rc::default(),
+            asking_update: false,
         }
     }
 
@@ -73,9 +77,6 @@ impl PackPart {
         self.items.get(&kind).map_or(&[], Vec::as_slice)
     }
 }
-
-/// Said of a pack that is for another mod loader than the server has.
-const OTHER_LOADER: &str = "다른 모드 로더용입니다. 내 모드는 꺼집니다.";
 
 /// What the files that were set aside are called, by their places.
 fn file_names(places: &[String]) -> String {
@@ -623,9 +624,58 @@ impl ContentPage {
         menu.open(place, window, cx);
     }
 
-    /// Asks before the pack is exchanged for `to`, and says if the server is
-    /// stopped for it.
+    /// Asks about an update to `to`. What waits for the next start is asked
+    /// about first: the pack is looked at only once that was given up.
     fn ask_update(&mut self, to: Version, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        // One question, also for a second press.
+        if std::mem::replace(&mut self.pack.asking_update, true) {
+            return;
+        }
+        // What an earlier question was answered counts for none after it.
+        self.model
+            .update(cx, |model, _| model.forget_can_update(&server));
+        let waiting = self.model.read(cx).backend().content_waiting(&server);
+        cx.spawn_in(window, async move |page, cx| {
+            let count = waiting.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                page.pack.asking_update = false;
+                // Only over the page it was asked from.
+                if page.server.as_ref() != Some(&server) || !page.shown {
+                    return;
+                }
+                match count {
+                    0 => page.open_update(to, window, cx),
+                    count => page.model.update(cx, |model, cx| {
+                        model.ask_update_waits(&server, count, to, cx);
+                    }),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for the update that waits to be asked about, now that what
+    /// waited for the next start was given up.
+    pub(super) fn ask_wanted_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone().filter(|_| self.shown) else {
+            return;
+        };
+        let wanted = self.model.read(cx).has_update_wanted(&server);
+        if wanted
+            && let Some(to) = self
+                .model
+                .update(cx, |model, _| model.take_update_wanted(&server))
+        {
+            self.open_update(to, window, cx);
+        }
+    }
+
+    /// Asks before the pack is exchanged for `to`, says what is to be known
+    /// of that version first, and if the server is stopped for it.
+    fn open_update(&mut self, to: Version, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
@@ -659,13 +709,30 @@ impl ContentPage {
         self.model
             .update(cx, |model, cx| model.ask_can_update(&server, &to, cx));
         let (said, of, version) = (self.model.clone(), server.clone(), to.id.clone());
+        let (closed, of_closed) = (self.model.clone(), server.clone());
+        // Quilt loads the mods of Fabric: those stay on.
+        let now = self.model.read(cx).selected();
+        let now = now.and_then(|item| Some(item.view()?.config.kind));
+        let only = |loaders: &[&str]| to.loaders.iter().all(|loader| loaders.contains(&&**loader));
+        let stay_on = now == Some(ServerKind::Fabric)
+            && to.loaders.iter().any(|loader| loader == "quilt")
+            && only(&["quilt", "fabric"]);
+        let other_loader = match stay_on {
+            true => "다른 모드 로더용입니다.",
+            false => "다른 모드 로더용입니다. 내 모드는 꺼집니다.",
+        };
         dialog(title)
             .body(move |_, cx| {
                 let pack = said.read(cx).server_pack(&of);
                 let can = pack.and_then(|pack| pack.can.as_ref());
                 let can = can.filter(|(asked, _)| *asked == version);
                 let warnings = match can.map(|(_, can)| can) {
-                    None | Some(CanPack::Asking) => Vec::new(),
+                    None => Vec::new(),
+                    Some(CanPack::Asking) => vec![
+                        div()
+                            .text_color(color::DIM)
+                            .child(line("pack-reading", "모드팩 파일을 읽는 중")),
+                    ],
                     Some(CanPack::No(why)) => {
                         vec![warning("pack-refused", format!("{} {}", why.what, why.fix))]
                     }
@@ -674,7 +741,7 @@ impl ContentPage {
                         may_exceed,
                     }) => {
                         let concerns = concerns.iter().map(|concern| match concern {
-                            Concern::ContentStops => warning("pack-loader", OTHER_LOADER),
+                            Concern::ContentStops => warning("pack-loader", other_loader),
                             Concern::OlderVersion => warning("pack-older", OLDER),
                             Concern::JavaDoesNotFit => warning("pack-java", JAVA),
                         });
@@ -692,6 +759,10 @@ impl ContentPage {
                             .child(line("pack-backup", "서버 전체를 먼저 백업합니다.")),
                     )
                     .children(warnings)
+            })
+            .on_cancel(move |_, cx| {
+                // Nobody waits for the look any more.
+                closed.update(cx, |model, _| model.forget_can_update(&of_closed));
             })
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
@@ -882,14 +953,17 @@ impl ContentPage {
                     .flex()
                     .flex_col()
                     .children(packs.iter().enumerate().flat_map(|(ix, (left, files))| {
-                        // The pack that was left, once above its files.
-                        let above = div()
-                            .flex_none()
-                            .pt(size::PACK_PAD_Y)
-                            .text_color(color::DIM)
-                            .child(line(("pack-left", ix), left.clone()));
+                        // The pack that was left, once above its files. A
+                        // file that lies there without one has none.
+                        let above = (!left.is_empty()).then(|| {
+                            div()
+                                .flex_none()
+                                .pt(size::PACK_PAD_Y)
+                                .text_color(color::DIM)
+                                .child(line(("pack-left", ix), left.clone()))
+                        });
                         let rows: Vec<_> = rows.by_ref().take(files.len()).collect();
-                        std::iter::once(above).chain(rows)
+                        above.into_iter().chain(rows)
                     }))
                     .children(others.iter().map(|(id, said)| {
                         div()

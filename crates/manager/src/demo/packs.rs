@@ -56,6 +56,9 @@ pub(super) struct DemoPacks {
     /// What is said before an update, in place of nothing.
     concerns: Option<Result<Vec<Concern>>>,
     held_asks: Option<watch::Sender<bool>>,
+    /// How often it was asked, and how often the answer was not waited for.
+    asks: usize,
+    asks_given_up: usize,
     /// What each update was told the user agreed to.
     agreed: Vec<Vec<Concern>>,
     /// What the next update answers, in place of the demo's own.
@@ -484,6 +487,21 @@ impl DemoBackend {
         self.lock().packs.agreed.clone()
     }
 
+    /// How often it was asked what is to be said before an update, and how
+    /// often nobody waited for the answer.
+    pub fn pack_asks(&self) -> (usize, usize) {
+        let packs = &self.lock().packs;
+        (packs.asks, packs.asks_given_up)
+    }
+
+    /// The mod loaders the newer version of the pack of a server is listed
+    /// for.
+    pub fn set_pack_newer_loaders(&self, id: &str, loaders: &[&str]) {
+        if let Some(newer) = self.lock().packs.newer.get_mut(id) {
+            newer.loaders = loaders.iter().map(|loader| loader.to_string()).collect();
+        }
+    }
+
     pub fn hold_pack_asks(&self) {
         self.lock().packs.held_asks = Some(watch::Sender::new(true));
     }
@@ -637,9 +655,13 @@ impl DemoBackend {
         later(gate, move || Ok(newer))
     }
 
-    pub(super) fn can_update(&self, _: &str) -> Fut<CanUpdate> {
+    pub(super) fn can_update(&self, id: &str) -> Fut<CanUpdate> {
+        // As the core: not over what waits for the next start.
+        let waits = self.waiting_of(id) > 0;
         let packs = &mut self.lock().packs;
+        packs.asks += 1;
         let can = match packs.concerns.take() {
+            _ if waits => CanUpdate::No(Error::ContentWaits(id.to_string())),
             Some(Err(error)) => CanUpdate::No(error),
             said => {
                 let concerns = said.and_then(Result::ok).unwrap_or_default();
@@ -651,7 +673,25 @@ impl DemoBackend {
             }
         };
         let gate = packs.held_asks.as_ref().map(watch::Sender::subscribe);
-        later(gate, move || can)
+        // Told if nobody waits for the answer any more.
+        struct Asked(Arc<Mutex<Inner>>, bool);
+        impl Drop for Asked {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    inner.packs.asks_given_up += 1;
+                }
+            }
+        }
+        let asked = Asked(self.inner.clone(), false);
+        let answer = later(gate, move || can);
+        Box::pin(async move {
+            // All of it, so that it lives as long as the answer is awaited.
+            let mut asked = asked;
+            let can = answer.await;
+            asked.1 = true;
+            can
+        })
     }
 
     pub(super) fn updated(
@@ -663,10 +703,15 @@ impl DemoBackend {
     ) -> Fut<Result<PackChanged>> {
         self.call(Call::UpdatePack(id.to_string(), may_stop));
         let number = number_of(&to);
+        let waits = self.waiting_of(id) > 0;
         let mut inner = self.lock();
         let packs = &mut inner.packs;
         packs.updates.push((id.to_string(), number, may_stop));
         packs.agreed.push(agreed);
+        if waits {
+            let waits = Error::ContentWaits(id.to_string());
+            return later(None, move || Err(waits));
+        }
         let changed = packs.update.take().unwrap_or_else(|| {
             Ok(PackChanged {
                 settings_kept: vec!["config/cobblemon/main.json".to_string()],
