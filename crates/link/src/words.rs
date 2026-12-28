@@ -80,7 +80,7 @@ pub struct ServerCard {
     pub online: u32,
     /// Where the game can go without this connection, if that is confirmed.
     pub address: Option<String>,
-    /// What the game and the mods connect to.
+    /// What the game and the mods connect to. The first for TCP is the game's.
     pub ports: Vec<Port>,
     /// The number of `Pack::list`, which is larger whenever that list changes.
     pub list: u64,

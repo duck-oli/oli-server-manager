@@ -1,11 +1,27 @@
 //! What the server manager and the launcher say to each other, and the link that
 //! brings a friend to a manager. Each side takes what the other sends as sent by
-//! a stranger.
+//! a stranger. With the feature `net` also the connection it is said through, from
+//! PC to PC, and the game and its mods with it.
 
 mod invite;
 mod jvm;
 mod names;
 mod words;
+
+#[cfg(feature = "net")]
+mod carry;
+#[cfg(feature = "net")]
+mod friend;
+#[cfg(feature = "net")]
+mod host;
+#[cfg(feature = "net")]
+mod net;
+#[cfg(feature = "net")]
+mod owner;
+#[cfg(feature = "net")]
+mod pace;
+#[cfg(feature = "net")]
+mod udp;
 
 pub use invite::{Invite, Secret};
 pub use jvm::jvm_allowed;
@@ -16,4 +32,11 @@ pub use words::{
     Ask, Error, File, Kind, Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_NAME, MAX_OPTIONS,
     MAX_PORTS, MAX_SERVERS, MAX_SIZE, Modpack, Pack, Place, Port, Proto, Result, ServerCard,
     Source, State, Told, VERSION, Who, body_length,
+};
+#[cfg(feature = "net")]
+pub use {
+    carry::{Carried, Taken},
+    friend::{Coming, Friend, Linked},
+    host::{Door, Host, MAX_FRIENDS, Reachable, address_of},
+    net::{Key, Net, NetError, NetResult, may_log},
 };

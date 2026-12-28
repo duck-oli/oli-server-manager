@@ -4,7 +4,40 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+# The connection itself. `mcsm-core` needs the words only, and goes without.
+net = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:iroh",
+    "dep:socket2",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+    "dep:url",
+    "dep:windows-sys",
+]
+
 [dependencies]
+async-trait = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+iroh = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+socket2 = { workspace = true, optional = true }
 thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+windows-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Itself with the connection, so that every test and check of the workspace has it
+# while what is built for use does not.
+mcsm-link = { path = ".", features = ["net"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tracing-subscriber.workspace = true

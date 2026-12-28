@@ -1,0 +1,138 @@
+use super::*;
+
+struct Kept(Mutex<HashMap<[u8; 32], Ipv4Addr>>);
+
+#[async_trait]
+impl Door for Kept {
+    fn secret(&self) -> Secret {
+        Secret::new([0; 32])
+    }
+
+    fn servers(&self) -> watch::Receiver<Told> {
+        unreachable!()
+    }
+
+    async fn pack(&self, _: &str) -> Option<Pack> {
+        None
+    }
+
+    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
+        None
+    }
+
+    fn ports(&self, _: &str) -> Option<Reachable> {
+        None
+    }
+
+    fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn keep_address(&self, friend: [u8; 32], address: Ipv4Addr) {
+        self.0.lock().unwrap().insert(friend, address);
+    }
+}
+
+fn id(number: u32) -> [u8; 32] {
+    let mut id = [0; 32];
+    id[..4].copy_from_slice(&number.to_be_bytes());
+    id
+}
+
+fn house(kept: usize) -> (Arc<House>, Arc<Kept>) {
+    let mut table = HashMap::new();
+    for number in 0..kept as u32 {
+        let address = address_of(id(number), &HashMap::new());
+        table.insert(id(number), address);
+    }
+    let kept = Arc::new(Kept(Mutex::new(table)));
+    (Arc::new(House::new(kept.clone())), kept)
+}
+
+fn sit(house: &Arc<House>, id: [u8; 32], number: u64) -> Option<Seat> {
+    let cut = CancellationToken::new();
+    house.seat(id, number, Secret::new([0; 32]), &cut)
+}
+
+#[test]
+fn an_address_is_the_friends_own() {
+    let none = HashMap::new();
+    let first = address_of(id(0), &none);
+    assert_eq!(first, Ipv4Addr::new(127, 1, 0, 1));
+    let last = address_of(id(ADDRESSES - 1), &none);
+    assert_eq!(last, Ipv4Addr::new(127, 255, 255, 254));
+    for number in (0..u32::MAX - 70_000).step_by(65_537) {
+        assert!(is_friends(address_of(id(number), &none)), "{number}");
+    }
+
+    // Two whose numbers give the same: the second gets the next, and keeps it.
+    let mut other = id(0);
+    other[31] = 1;
+    let mut taken = HashMap::from([(id(0), first)]);
+    assert_eq!(address_of(id(0), &taken), first);
+    let second = address_of(other, &taken);
+    assert_eq!(second, Ipv4Addr::new(127, 1, 0, 2));
+    taken.remove(&id(0));
+    taken.insert(other, first);
+    assert_eq!(address_of(other, &taken), first);
+    // After the last comes the first.
+    let mut other = id(ADDRESSES - 1);
+    other[31] = 1;
+    let taken = HashMap::from([(id(ADDRESSES - 1), last)]);
+    assert_eq!(address_of(other, &taken), first);
+}
+
+#[test]
+fn the_table_of_addresses_has_an_end() {
+    let (house, kept) = house(MAX_KEPT - 1);
+    let last = sit(&house, id(1_000_000), 1).unwrap();
+    assert_eq!(kept.0.lock().unwrap().len(), MAX_KEPT);
+    // One more has an address while they are in, which nobody else gets.
+    let more = sit(&house, id(2_000_000), 2).unwrap();
+    let mut same = id(2_000_000);
+    same[31] = 1;
+    let another = sit(&house, same, 3).unwrap();
+    assert_ne!(more.address, another.address);
+    // Again by the same friend, before the old one is gone.
+    let again = sit(&house, id(2_000_000), 4).unwrap();
+    assert_eq!(again.address, more.address);
+    drop(more);
+    assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT + 2);
+    drop((again, another, last));
+    assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT);
+    assert_eq!(kept.0.lock().unwrap().len(), MAX_KEPT);
+    assert_eq!(*house.count.borrow(), 0);
+}
+
+#[test]
+fn an_address_that_no_friend_has_is_not_taken_from_the_store() {
+    let kept = HashMap::from([
+        (id(1), Ipv4Addr::new(127, 0, 0, 1)),
+        (id(2), Ipv4Addr::new(192, 168, 0, 2)),
+        (id(3), Ipv4Addr::new(127, 3, 0, 3)),
+    ]);
+    let house = House::new(Arc::new(Kept(Mutex::new(kept))));
+    let rooms = house.rooms.lock().unwrap();
+    assert_eq!(rooms.addresses.len(), 1);
+    assert!(rooms.addresses.contains_key(&id(3)));
+}
+
+#[test]
+fn what_a_server_listens_on_says_where_friends_come_from() {
+    let friend = Ipv4Addr::new(127, 5, 6, 7);
+    let of = |ip: &str| Reachable::new(ip.parse().ok(), vec![]);
+    for (server_ip, at, source, bans) in [
+        ("", "127.0.0.1", "127.5.6.7", true),
+        ("0.0.0.0", "127.0.0.1", "127.5.6.7", true),
+        ("::", "127.0.0.1", "127.5.6.7", true),
+        ("::ffff:127.0.0.1", "127.0.0.1", "127.5.6.7", true),
+        ("127.0.0.2", "127.0.0.2", "127.5.6.7", true),
+        ("192.168.0.2", "192.168.0.2", "192.168.0.2", false),
+        ("::1", "::1", "::1", false),
+    ] {
+        let way = of(server_ip);
+        assert_eq!(way.at.to_string(), at);
+        assert_eq!(way.source(friend).to_string(), source);
+        assert_eq!(way.bans_by_address(), bans, "{server_ip}");
+    }
+}
