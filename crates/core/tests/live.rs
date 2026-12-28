@@ -64,6 +64,10 @@ mod stage2;
 #[path = "live/stage25.rs"]
 mod stage25;
 
+/// The trials of players and the connection from outside.
+#[path = "live/stage4.rs"]
+mod stage4;
+
 /// How long a server may take to get ready, which can include making a world.
 const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 const STOP_LIMIT: Duration = Duration::from_secs(2 * 60);
