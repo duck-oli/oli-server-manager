@@ -325,11 +325,13 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if let Some(pace) = pace {
             cx.spawn(async move |cx| {
-                for reading in 1u32.. {
+                let mut reading = 0u32;
+                loop {
                     let wait = Duration::from_secs(pace.into());
                     cx.background_executor().timer(wait).await;
+                    reading = reading.wrapping_add(1);
                     // A step of the history is ten seconds.
-                    read.read_again("oak", reading, reading % (10 / pace) == 0);
+                    read.read_again("oak", reading, reading.is_multiple_of(10 / pace));
                 }
             })
             .detach();

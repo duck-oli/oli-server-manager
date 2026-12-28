@@ -9,7 +9,7 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
     ParentElement as _, Pixels, Point, Render, Rgba, Role, Styled as _, TestAppContext,
-    VisualTestContext, Window,
+    VisualTestContext, Window, WindowVisibility,
     base::Root,
     div, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
@@ -1742,6 +1742,308 @@ fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
         assert_eq!(at, vec![px(200.), px(210.), px(590.)]);
         window.hover("cpu", cx);
     });
+}
+
+// A curve that moves
+
+/// What a moving curve is told.
+#[derive(Clone)]
+struct Told {
+    values: [Option<f32>; 60],
+    of: &'static str,
+    step: u64,
+    /// Where someone joined.
+    mark: Option<usize>,
+    /// Whether the curve is drawn at all.
+    drawn: bool,
+}
+
+impl Told {
+    fn flat(value: f32) -> Told {
+        Told {
+            values: [Some(value); 60],
+            of: "a",
+            step: 100,
+            mark: None,
+            drawn: true,
+        }
+    }
+
+    /// The same with another value now.
+    fn last(mut self, value: Option<f32>) -> Told {
+        self.values[59] = value;
+        self
+    }
+
+    /// A step later, with `value` now.
+    fn step_on(mut self, value: f32) -> Told {
+        self.values.rotate_left(1);
+        self.values[59] = Some(value);
+        self.step += 1;
+        self.mark = self.mark.map(|step| step - 1);
+        self
+    }
+}
+
+struct Moving {
+    window: AnyWindowHandle,
+    told: Rc<RefCell<Told>>,
+}
+
+/// A curve ten pixels a step wide that moves.
+fn moving(cx: &mut TestAppContext, told: Told) -> Moving {
+    let told = Rc::new(RefCell::new(told));
+    let window = open(cx, {
+        let told = told.clone();
+        move |_, _| {
+            let told = told.borrow().clone();
+            let marks = told.mark.map(|step| CurveMark {
+                step,
+                label: "접속".into(),
+            });
+            let curve = usage_curve("cpu", told.values, None, marks.into_iter().collect())
+                .moves(told.of, told.step);
+            div().w(px(590.)).children(told.drawn.then_some(curve))
+        }
+    });
+    Moving { window, told }
+}
+
+impl Moving {
+    fn tell(&self, cx: &mut TestAppContext, change: impl FnOnce(Told) -> Told) {
+        let told = self.told.borrow().clone();
+        *self.told.borrow_mut() = change(told);
+        step(cx, self.window, |window, _| window.refresh());
+    }
+
+    fn wait(&self, cx: &mut TestAppContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        step(cx, self.window, |window, _| window.refresh());
+    }
+
+    /// The value the dot of now is drawn at.
+    #[track_caller]
+    fn dot(&self, cx: &mut TestAppContext) -> Option<f32> {
+        step(cx, self.window, |window, _| {
+            let dots = painted(window, color::TEXT);
+            assert!(dots.len() <= 1, "{dots:?}");
+            dots.first().map(|dot| {
+                assert_eq!(dot.center().x, px(590.), "now is at the right edge");
+                let y = f32::from(dot.center().y) / f32::from(sizes::CURVE);
+                ((1. - y) * 100.).round()
+            })
+        })
+    }
+
+    /// Where the dot of the mark is.
+    fn mark_at(&self, cx: &mut TestAppContext) -> f32 {
+        step(cx, self.window, |window, _| {
+            painted(window, color::DIM)[0].center().x.into()
+        })
+    }
+
+    /// Whether drawing it asks for another frame.
+    fn asks_for_frames(&self, cx: &mut TestAppContext) -> bool {
+        cx.update_window(self.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+fn curve_glides_to_new_values_in_six_tenths_of_a_second(cx: &mut TestAppContext) {
+    assert_eq!(motion::CURVE, Duration::from_millis(600));
+    let curve = moving(cx, Told::flat(20.));
+    assert_eq!(curve.dot(cx), Some(20.));
+    assert!(!curve.asks_for_frames(cx), "drawn for the first time");
+    curve.tell(cx, |told| told.last(Some(80.)));
+    assert_eq!(curve.dot(cx), Some(20.), "from what it shows");
+    assert!(curve.asks_for_frames(cx));
+    // What is said is true at once.
+    step(cx, curve.window, |window, _| {
+        assert!(
+            window
+                .try_find_by_label("최근 10분, 지금 80, 최고 80")
+                .is_some()
+        );
+    });
+    curve.wait(cx, 300);
+    let half = curve.dot(cx).unwrap();
+    // Most of the way, for it slows to the end.
+    assert!(half > 60. && half < 80., "{half}");
+    curve.wait(cx, 299);
+    assert!(curve.asks_for_frames(cx));
+    curve.wait(cx, 1);
+    assert_eq!(curve.dot(cx), Some(80.));
+    assert!(!curve.asks_for_frames(cx), "nothing moves any more");
+}
+
+#[gpui_kit::test]
+fn curve_goes_on_from_where_it_is_when_new_values_come(cx: &mut TestAppContext) {
+    let curve = moving(cx, Told::flat(20.));
+    curve.tell(cx, |told| told.last(Some(80.)));
+    curve.wait(cx, 200);
+    let under_way = curve.dot(cx).unwrap();
+    assert!(under_way > 20. && under_way < 80., "{under_way}");
+    curve.tell(cx, |told| told.last(Some(0.)));
+    assert_eq!(curve.dot(cx), Some(under_way));
+    curve.wait(cx, 599);
+    assert!(curve.asks_for_frames(cx), "a whole movement anew");
+    curve.wait(cx, 1);
+    assert_eq!(curve.dot(cx), Some(0.));
+}
+
+#[gpui_kit::test]
+fn curve_takes_its_marks_a_step_to_the_left(cx: &mut TestAppContext) {
+    let mut told = Told::flat(20.);
+    told.mark = Some(30);
+    let curve = moving(cx, told);
+    assert_eq!(curve.mark_at(cx), 300.);
+    curve.tell(cx, |told| told.step_on(20.));
+    assert_eq!(curve.mark_at(cx), 300., "no jump");
+    curve.wait(cx, 100);
+    let at = curve.mark_at(cx);
+    assert!(at > 290. && at < 300., "{at}");
+    curve.wait(cx, 500);
+    assert_eq!(curve.mark_at(cx), 290.);
+    assert!(!curve.asks_for_frames(cx));
+}
+
+/// Two steps of the same value are told apart by their number.
+#[gpui_kit::test]
+fn curve_moves_on_a_step_though_nothing_else_is_new(cx: &mut TestAppContext) {
+    let mut told = Told::flat(20.);
+    told.values[30] = Some(80.);
+    let curve = moving(cx, told);
+    curve.tell(cx, |told| told.step_on(20.));
+    assert!(curve.asks_for_frames(cx));
+    curve.wait(cx, 600);
+    // A flat curve without marks looks the same a step later, and nothing
+    // moves.
+    curve.tell(cx, |_| Told::flat(20.));
+    curve.wait(cx, 600);
+    curve.tell(cx, |told| told.step_on(20.));
+    assert!(!curve.asks_for_frames(cx));
+    // Nor is there anything to move where there are no values.
+    curve.tell(cx, |mut told| {
+        told.values = [None; 60];
+        told
+    });
+    curve.tell(cx, |mut told| {
+        told.step += 1;
+        told
+    });
+    assert!(!curve.asks_for_frames(cx));
+}
+
+#[gpui_kit::test]
+fn curve_shows_new_values_at_once_when_it_is_not_the_same_curve(cx: &mut TestAppContext) {
+    let curve = moving(cx, Told::flat(20.));
+    let at_once = |cx: &mut TestAppContext, value: f32, why: &str| {
+        assert_eq!(curve.dot(cx), Some(value), "{why}");
+        assert!(!curve.asks_for_frames(cx), "{why}");
+    };
+    // Another server, another metric or a new run.
+    curve.tell(cx, |mut told| {
+        told.of = "b";
+        told.last(Some(30.))
+    });
+    at_once(cx, 30., "another");
+    // More steps at once than a look that was late takes: it was not looked at.
+    curve.tell(cx, |mut told| {
+        told.step += 3;
+        told.last(Some(40.))
+    });
+    at_once(cx, 40., "long ago");
+    curve.tell(cx, |mut told| {
+        told.step -= 1;
+        told.last(Some(45.))
+    });
+    at_once(cx, 45., "steps counted anew");
+    // The page was away.
+    curve.tell(cx, |mut told| {
+        told.drawn = false;
+        told
+    });
+    curve.tell(cx, |mut told| {
+        told.drawn = true;
+        told.last(Some(50.))
+    });
+    at_once(cx, 50., "away");
+    // The window was minimized or hidden, also if nothing was drawn meanwhile.
+    cx.simulate_window_visibility_change(curve.window, WindowVisibility::Hidden);
+    curve.tell(cx, |told| told.last(Some(60.)));
+    at_once(cx, 60., "hidden");
+    cx.simulate_window_visibility_change(curve.window, WindowVisibility::Visible);
+    cx.simulate_window_visibility_change(curve.window, WindowVisibility::Hidden);
+    cx.simulate_window_visibility_change(curve.window, WindowVisibility::Visible);
+    curve.tell(cx, |told| told.last(Some(70.)));
+    at_once(cx, 70., "seen again");
+    // A movement that was under way when it was hidden is over.
+    curve.tell(cx, |told| told.last(Some(10.)));
+    cx.simulate_window_visibility_change(curve.window, WindowVisibility::Hidden);
+    step(cx, curve.window, |window, _| window.refresh());
+    at_once(cx, 10., "hidden on the way");
+    cx.simulate_window_visibility_change(curve.window, WindowVisibility::Visible);
+    // Animations are off.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    curve.tell(cx, |told| told.last(Some(90.)));
+    at_once(cx, 90., "no motion");
+}
+
+/// Nothing is drawn between off and a value.
+#[gpui_kit::test]
+fn curve_does_not_move_over_a_gap(cx: &mut TestAppContext) {
+    let curve = moving(cx, Told::flat(20.));
+    curve.tell(cx, |told| told.last(None));
+    assert_eq!(curve.dot(cx), None, "gone at once");
+    curve.wait(cx, 600);
+    curve.tell(cx, |told| told.last(Some(80.)));
+    assert_eq!(curve.dot(cx), Some(80.), "there at once, not from 0");
+    // The same when a step is over: the new value is at its height at once.
+    let mut told = Told::flat(20.);
+    told.values[59] = None;
+    let curve = moving(cx, told);
+    curve.tell(cx, |told| told.step_on(80.));
+    assert_eq!(curve.dot(cx), Some(80.));
+    curve.tell(cx, |mut told| {
+        told.values.rotate_left(1);
+        told.values[59] = None;
+        told.step += 1;
+        told
+    });
+    curve.wait(cx, 100);
+    assert_eq!(curve.dot(cx), None);
+}
+
+#[gpui_kit::test]
+fn curve_keeps_the_pointed_step_on_what_is_drawn(cx: &mut TestAppContext) {
+    let mut told = Told::flat(20.);
+    told.values[31] = Some(80.);
+    let curve = moving(cx, told);
+    VisualTestContext::from_window(curve.window, cx).simulate_mouse_move(
+        gpui_kit::point(px(300.), px(20.)),
+        None,
+        Modifiers::default(),
+    );
+    let pointed = |cx: &mut TestAppContext| {
+        step(cx, curve.window, |window, _| {
+            let line = painted(window, color::OVER)[0].center().x;
+            let dot = painted(window, color::TEXT)[0].center();
+            assert!((dot.x - line).abs() < px(0.01), "{dot:?}, {line:?}");
+            let value = (1. - f32::from(dot.y) / f32::from(sizes::CURVE)) * 100.;
+            (f32::from(line).round(), value.round())
+        })
+    };
+    assert_eq!(pointed(cx), (300., 20.));
+    // A step on, the value that was one to the right is that of this step.
+    curve.tell(cx, |told| told.step_on(20.));
+    assert_eq!(pointed(cx), (310., 80.), "where that step is drawn");
+    curve.wait(cx, 600);
+    assert_eq!(pointed(cx), (300., 80.));
 }
 
 #[gpui_kit::test]

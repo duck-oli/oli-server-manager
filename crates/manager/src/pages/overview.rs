@@ -320,6 +320,11 @@ impl OverviewPage {
             Some(metric.limit()),
             marks,
         )
+        // Another metric and a new run are other curves, which are shown at once.
+        .moves(
+            format!("{}-{}", metric.name(), view.overview.history_run),
+            view.overview.history_step,
+        )
         .hovered(self.step)
         .walk(name, say)
         .on_hover(move |step, _, cx| {

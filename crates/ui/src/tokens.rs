@@ -557,6 +557,8 @@ pub mod motion {
     pub const FOLD: Duration = Duration::from_millis(160);
     /// One turn of the download ring while the size is unknown.
     pub const RING_TURN: Duration = Duration::from_millis(1200);
+    /// How long a curve takes to new values.
+    pub const CURVE: Duration = Duration::from_millis(600);
     /// How long a notice stays.
     pub const TOAST: Duration = Duration::from_secs(6);
     /// How long after a dialog came its button that agrees to something does

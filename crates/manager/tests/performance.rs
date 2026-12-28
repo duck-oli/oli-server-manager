@@ -129,6 +129,17 @@ impl Run {
         assert_eq!(self.text(cx, id), None, "{id}");
     }
 
+    /// Whether drawing the page asks for another frame.
+    fn asks_for_frames(&self, cx: &mut TestAppContext) -> bool {
+        let window = self.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    }
+
     fn set_overview(&self, cx: &mut TestAppContext, id: &str, overview: Overview) {
         self.backend.set_overview(id, overview);
         cx.run_until_parked();
@@ -441,6 +452,52 @@ fn hover_moves_all_curves(cx: &mut TestAppContext) {
     run.says(cx, "memory-now", "4.1 GB");
     run.says(cx, "net-up", "640 KB/s");
     run.says(cx, "net-note", "이 서버");
+}
+
+#[gpui_kit::test]
+fn the_curves_move_to_what_is_read_next(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert!(!run.asks_for_frames(cx), "nothing has changed yet");
+    let settle = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(600));
+        run.step(cx, |_, _| ());
+        assert!(!run.asks_for_frames(cx), "after its time");
+    };
+    let read = |cx: &mut TestAppContext, cpu: f32| {
+        let mut overview = run.overview(cx, OAK);
+        overview.history[59].as_mut().unwrap().cpu = cpu;
+        run.set_overview(cx, OAK, overview);
+    };
+
+    read(cx, 60.);
+    assert!(run.asks_for_frames(cx), "new values");
+    settle(cx);
+
+    // A step is over, though the values are as they were.
+    let mut overview = run.overview(cx, OAK);
+    overview.history.rotate_left(1);
+    overview.history[59] = overview.history[58];
+    overview.history_step += 1;
+    run.set_overview(cx, OAK, overview);
+    assert!(run.asks_for_frames(cx), "a step");
+    settle(cx);
+
+    // A new run is shown at once.
+    let mut overview = run.overview(cx, OAK);
+    overview.history_run += 1;
+    overview.history_step = 0;
+    overview.history[..59].fill(None);
+    run.set_overview(cx, OAK, overview);
+    assert!(!run.asks_for_frames(cx), "a new run");
+
+    // So is what came while the page was away.
+    run.click(cx, "현황");
+    read(cx, 10.);
+    run.click(cx, "성능");
+    assert!(!run.asks_for_frames(cx), "a page that was away");
+    read(cx, 80.);
+    assert!(run.asks_for_frames(cx));
 }
 
 #[gpui_kit::test]

@@ -233,9 +233,204 @@ pub(crate) fn place_labels(
     placed
 }
 
+/// The lines of a curve as they are drawn, also on the way from one reading to
+/// the next.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Shape {
+    /// The values of each line, by step, the oldest first: those of the curve,
+    /// the last one now, and before them those that are still seen as they
+    /// leave to the left.
+    pub lines: Vec<Vec<Option<f32>>>,
+    /// The top of the scale.
+    pub top: f32,
+    /// How many steps right of its place each value is.
+    pub shift: f32,
+}
+
+/// How far along a movement is after `part` of its time, from 0 to 1: fast at
+/// first and slower to the end.
+pub(crate) fn ease_out(part: f32) -> f32 {
+    let left = 1. - part.clamp(0., 1.);
+    1. - left * left * left
+}
+
+/// What is drawn when `part` of the way from `from` to `to` is done, a number
+/// from 0 to 1. `steps` is how many steps of the history have passed between the
+/// two, by which the values of `from` are further left in `to`. `to` holds the
+/// values of the curve and nothing left of it.
+pub(crate) fn between(from: &Shape, to: &Shape, steps: usize, part: f32) -> Shape {
+    let way = |from: f32, to: f32| {
+        if part >= 1. {
+            to
+        } else {
+            from + (to - from) * part
+        }
+    };
+    let shift = way(from.shift + steps as f32, 0.);
+    let lines = from.lines.iter().zip(&to.lines).map(|(from, to)| {
+        // Of `from` there are these left of the curve already.
+        let left = from.len().saturating_sub(to.len());
+        // One beyond the edge is seen in part, and the one before it shapes the
+        // curve there.
+        let kept = (left + steps).min(shift as usize + 2);
+        let old = |ix: usize| from.get(ix).copied().flatten();
+        let before = (0..kept).rev().map(|back| {
+            let ix = (left + steps).checked_sub(back + 1);
+            ix.and_then(old)
+        });
+        let curve = to.iter().enumerate().map(|(ix, to)| {
+            // What was drawn there, or what was now for a step that is new.
+            let from = old((left + ix + steps).min(from.len().saturating_sub(1)));
+            // No value rises from a gap or falls into one.
+            from.zip(*to).map(|(from, to)| way(from, to)).or(*to)
+        });
+        before.chain(curve).collect()
+    });
+    Shape {
+        lines: lines.collect(),
+        top: way(from.top, to.top),
+        shift,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A curve of four values, which is enough to see them move.
+    fn shape(values: [Option<f32>; 4]) -> Shape {
+        Shape {
+            lines: vec![values.to_vec()],
+            top: 100.,
+            shift: 0.,
+        }
+    }
+
+    fn all(values: [f32; 4]) -> Shape {
+        shape(values.map(Some))
+    }
+
+    /// Where each value of the first line is, and what it is: in steps from the
+    /// left edge of the curve.
+    fn places(shape: &Shape) -> Vec<(f32, Option<f32>)> {
+        let line = &shape.lines[0];
+        let before = line.len() - 4;
+        line.iter()
+            .enumerate()
+            .map(|(ix, value)| (ix as f32 - before as f32 + shape.shift, *value))
+            .filter(|(at, _)| (0. ..=3.).contains(at))
+            .collect()
+    }
+
+    #[test]
+    fn a_value_that_changes_glides_to_the_new_one() {
+        let (from, to) = (all([1., 2., 3., 4.]), all([1., 2., 3., 8.]));
+        assert_eq!(between(&from, &to, 0, 0.), from);
+        assert_eq!(between(&from, &to, 0, 0.5), all([1., 2., 3., 6.]));
+        assert_eq!(between(&from, &to, 0, 1.), to);
+    }
+
+    #[test]
+    fn a_step_that_passes_takes_the_curve_one_to_the_left() {
+        let (from, to) = (all([1., 2., 3., 4.]), all([2., 3., 4., 4.]));
+        // At first all is where it was.
+        let start = between(&from, &to, 1, 0.);
+        assert_eq!(places(&start), places(&from));
+        // Half a step on, the oldest one is half out of sight and the newest
+        // one half in it.
+        let half = between(&from, &to, 1, 0.5);
+        assert_eq!(half.shift, 0.5);
+        assert_eq!(half.lines[0], [1., 2., 3., 4., 4.].map(Some));
+        assert_eq!(places(&between(&from, &to, 1, 1.)), places(&to));
+    }
+
+    #[test]
+    fn a_step_and_new_values_move_at_once() {
+        let (from, to) = (all([1., 2., 3., 4.]), all([2., 3., 6., 9.]));
+        let half = between(&from, &to, 1, 0.5);
+        assert_eq!(half.shift, 0.5);
+        // The one that was now goes to what it was at the end of its step, and
+        // the new one from there to its own.
+        assert_eq!(half.lines[0], [1., 2., 3., 5., 6.5].map(Some));
+    }
+
+    #[test]
+    fn a_gap_is_never_drawn_over() {
+        // A value where there was none is there at once, and one that is gone
+        // is gone at once: nothing rises from 0 or falls to it.
+        let from = shape([Some(1.), None, None, Some(4.)]);
+        let to = shape([Some(1.), Some(2.), None, None]);
+        assert_eq!(between(&from, &to, 0, 0.), to);
+        assert_eq!(between(&from, &to, 0, 0.5), to);
+        // The same at both ends of a step.
+        let from = shape([None, None, Some(3.), Some(4.)]);
+        let to = shape([None, Some(3.), Some(4.), None]);
+        let half = between(&from, &to, 1, 0.5);
+        assert_eq!(half.lines[0], [None, None, Some(3.), Some(4.), None]);
+    }
+
+    #[test]
+    fn the_scale_changes_on_the_way() {
+        let from = Shape {
+            top: 10.,
+            ..all([1., 2., 3., 4.])
+        };
+        let to = Shape {
+            top: 20.,
+            ..all([1., 2., 3., 4.])
+        };
+        assert_eq!(between(&from, &to, 0, 0.5).top, 15.);
+    }
+
+    #[test]
+    fn every_line_moves() {
+        let two = |second: f32| Shape {
+            lines: vec![vec![Some(1.); 4], vec![Some(second); 4]],
+            top: 100.,
+            shift: 0.,
+        };
+        let half = between(&two(2.), &two(4.), 0, 0.5);
+        assert_eq!(half.lines, two(3.).lines);
+    }
+
+    #[test]
+    fn a_new_movement_goes_on_from_where_the_last_was() {
+        let first = all([1., 2., 3., 4.]);
+        let second = all([2., 3., 4., 4.]);
+        let under_way = between(&first, &second, 1, 0.5);
+        // With new values of the same step.
+        let third = all([2., 3., 4., 8.]);
+        let start = between(&under_way, &third, 0, 0.);
+        assert_eq!(places(&start), places(&under_way));
+        assert_eq!(between(&under_way, &third, 0, 0.5).shift, 0.25);
+        assert_eq!(places(&between(&under_way, &third, 0, 1.)), places(&third));
+        // With one more step, which is added to the way left.
+        let fourth = all([3., 4., 8., 8.]);
+        let start = between(&under_way, &fourth, 1, 0.);
+        assert_eq!(start.shift, 1.5);
+        assert_eq!(places(&start), places(&under_way));
+        assert_eq!(
+            places(&between(&under_way, &fourth, 1, 1.)),
+            places(&fourth)
+        );
+    }
+
+    #[test]
+    fn what_is_left_of_the_curve_is_not_kept() {
+        let mut drawn = all([1., 2., 3., 4.]);
+        for n in 0..20 {
+            let next = all([2., 3., 4., n as f32]);
+            drawn = between(&drawn, &next, 1, 0.5);
+            assert!(drawn.lines[0].len() <= 4 + 3, "{drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_movement_slows_to_its_end() {
+        assert_eq!((ease_out(0.), ease_out(1.)), (0., 1.));
+        let (early, late) = (ease_out(0.25), ease_out(1.) - ease_out(0.75));
+        assert!(early > 0.5 && late < 0.05, "{early}, {late}");
+    }
 
     const SPIKE: [f32; 9] = [21.0, 23.0, 27.0, 58.0, 84.0, 92.0, 80.0, 46.0, 24.0];
 

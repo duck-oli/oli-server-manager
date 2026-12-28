@@ -364,7 +364,8 @@ impl PerformancePage {
             _ => FULL_AT,
         };
         let curve = usage_curve(curve_id(metric, server), values, Some(warn), Vec::new());
-        let curve = self.shared(metric, curve.walk(name, spoken), cx);
+        let curve = moving(curve, &reading.overview).walk(name, spoken);
+        let curve = self.shared(metric, curve, cx);
 
         let (line_id, sentence) = match metric {
             Metric::Cpu => ("cpu-line", highest_line(&history)),
@@ -493,6 +494,7 @@ impl PerformancePage {
             .second(of(|net| net.down))
             .scale(scale)
             .walk(name, spoken);
+        let curve = moving(curve, &reading.overview);
         let curve = self.shared(Metric::Net, curve, cx);
 
         let sums = match state {
@@ -543,6 +545,11 @@ impl PerformancePage {
                     .on_click(move |_, _, cx| open_run_settings(&model, cx))
             }))
     }
+}
+
+/// The curve moves to what is read next, unless that is of another run.
+fn moving(curve: UsageCurve, overview: &Overview) -> UsageCurve {
+    curve.moves(overview.history_run.to_string(), overview.history_step)
 }
 
 /// The curves of another server are other curves.

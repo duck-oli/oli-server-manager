@@ -377,6 +377,29 @@ fn memory_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_curve_moves_to_new_values_of_the_same_metric(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let asks_for_frames = |cx: &mut TestAppContext| {
+        let window = run.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    };
+    assert!(!asks_for_frames(cx));
+    let mut overview = run.overview(cx, OAK);
+    overview.history[59].as_mut().unwrap().cpu = 60.;
+    run.set_overview(cx, OAK, overview);
+    assert!(asks_for_frames(cx));
+    // The other metric is another curve.
+    run.click(cx, "메모리");
+    assert!(!asks_for_frames(cx));
+}
+
+#[gpui_kit::test]
 fn command_is_sent_and_kept_in_history(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.click(cx, INPUT);
