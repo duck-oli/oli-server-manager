@@ -1,5 +1,6 @@
 //! Modpacks: what one is, and what of it a server gets. Strangers make them.
 
+mod archive;
 pub mod read;
 
 use std::path::PathBuf;
