@@ -7,9 +7,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, SharedString, TestAppContext,
-    VisualTestContext, Window, WindowVisibility, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Background, Bounds, Entity, Hsla, Modifiers,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScaledPixels,
+    ScrollDelta, SharedString, TestAppContext, VisualTestContext, Window, WindowVisibility, point,
+    px, size,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -2296,6 +2297,17 @@ fn a_drag_near_an_end_of_the_row_scrolls_it(cx: &mut TestAppContext) {
     tick(cx);
     assert_eq!(run.bounds(cx, "server-s1").top(), still);
     run.let_go(cx, list.center());
+
+    // What is let go after the row moved on goes to where the mouse is by then.
+    run.hold(cx, "server-s0", low);
+    for _ in 0..20 {
+        tick(cx);
+    }
+    run.let_go(cx, low);
+    assert_eq!(
+        run.layout_servers(cx).last().map(String::as_str),
+        Some("s0")
+    );
 }
 
 #[gpui_kit::test]
@@ -2525,4 +2537,256 @@ fn the_window_of_deleting_does_not_open_while_the_app_ends(cx: &mut TestAppConte
     cx.run_until_parked();
     run.answer(cx, 0);
     assert_eq!(run.title(cx), None);
+}
+
+#[gpui_kit::test]
+fn below_the_middle_of_an_open_folders_head_is_before_its_first_server(cx: &mut TestAppContext) {
+    let backend = rowed(&[
+        alone("a"),
+        ("g", "열림", true, &["b", "c"]),
+        ("h", "하나", true, &["d"]),
+    ]);
+    let run = launch(cx, backend);
+
+    let to = run.on(cx, &folder_tile_id("g"), LOWER);
+    run.drag(cx, "server-a", to);
+    assert_eq!(run.shape(cx), "열림[a b c] 하나[d]");
+    // Also between the head and the first server.
+    let head = run.bounds(cx, &folder_tile_id("g"));
+    let gap = point(head.center().x, head.bottom() + px(2.));
+    run.drag(cx, "server-c", gap);
+    assert_eq!(run.shape(cx), "열림[c a b] 하나[d]");
+
+    // With no other server in it, the one there is stays in it.
+    let to = run.on(cx, &folder_tile_id("h"), LOWER);
+    run.drag(cx, "server-d", to);
+    assert_eq!(run.shape(cx), "열림[c a b] 하나[d]");
+}
+
+#[gpui_kit::test]
+fn a_drop_goes_where_the_mark_was_or_nowhere(cx: &mut TestAppContext) {
+    let backend = rowed(&[alone("a"), alone("b"), alone("c"), alone("d"), alone("e")]);
+    let run = launch(cx, backend);
+    let gone = |cx: &mut TestAppContext, id: &str| {
+        run.backend.forget_quietly(id);
+        cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+        cx.run_until_parked();
+    };
+
+    // The target goes, and it was not next to what is held: nothing changes.
+    let to = run.on(cx, "server-b", UPPER);
+    run.hold(cx, "server-e", to);
+    gone(cx, "b");
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "a c d e");
+
+    // One above goes: the drop is beside the same server, wherever it is now.
+    let to = run.on(cx, "server-d", UPPER);
+    run.hold(cx, "server-e", to);
+    gone(cx, "a");
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "c e d");
+
+    // The target is in another folder than it was: nothing changes.
+    let to = run.on(cx, "server-d", UPPER);
+    run.hold(cx, "server-c", to);
+    run.change(cx, LayoutChange::new_group("d"));
+    cx.run_until_parked();
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "c e 새 폴더[d]");
+
+    // Until the mouse moves again.
+    let to = run.on(cx, "server-e", UPPER);
+    run.hold(cx, "server-c", to);
+    gone(cx, "e");
+    let to = run.on(cx, "server-d", LOWER);
+    run.move_to(cx, to);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "새 폴더[d c]");
+}
+
+#[gpui_kit::test]
+fn a_dialog_or_the_end_of_the_app_gives_a_drag_up(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    let list = run.bounds(cx, "servers");
+    let low = point(list.center().x, list.bottom() - px(10.));
+    let order = run.layout_servers(cx);
+
+    // A question comes up while the row is scrolling.
+    run.hold(cx, "server-s0", low);
+    run.backend
+        .fail_next_layout_change(Error::DiskFull { need: None });
+    let change = LayoutChange::Open {
+        group: "group-past".to_string(),
+        open: true,
+    };
+    run.change(cx, change);
+    cx.run_until_parked();
+    run.step(cx, |_, _| {});
+    assert!(run.has_id(cx, "dialog-title"));
+    let still = run.bounds(cx, "server-s1").top();
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    assert_eq!(run.bounds(cx, "server-s1").top(), still);
+    // Escape is the question's again.
+    run.press(cx, "escape");
+    assert!(!run.has_id(cx, "dialog-title"));
+    run.let_go(cx, low);
+    assert_eq!(run.layout_servers(cx), order);
+
+    // The app is about to end, and then it does not.
+    let to = run.on(cx, "server-s0", UPPER);
+    run.hold(cx, "server-s2", to);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.session_ending(cx)));
+    cx.run_until_parked();
+    run.step(cx, |_, _| {});
+    assert!(!run.has_id(cx, "servers"));
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.session_cancelled(cx))
+    });
+    cx.run_until_parked();
+    run.step(cx, |_, _| {});
+    run.let_go(cx, to);
+    assert_eq!(run.layout_servers(cx), order);
+}
+
+/// The box around what can be seen of the marks of a drag: left, top, right
+/// and bottom. A mark is painted as several quads.
+fn marks_seen(run: &Run, cx: &mut TestAppContext) -> Option<[f32; 4]> {
+    let bar: Background = mcsm_ui::tokens::color::BAR.into();
+    let line: Hsla = mcsm_ui::tokens::color::BAR.into();
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let at = |value: ScaledPixels| value.as_f32() / scale;
+        let quads = window.painted_quads().into_iter();
+        quads
+            .filter(|quad| quad.background == bar || quad.border_color == line)
+            .map(|quad| quad.bounds.intersect(&quad.content_mask.bounds))
+            .filter(|seen| at(seen.size.width) > 0. && at(seen.size.height) > 0.)
+            .map(|seen| [seen.left(), seen.top(), seen.right(), seen.bottom()].map(at))
+            // Only those of the row: the page beside it has blue of its own.
+            .filter(|seen| seen[0] < 64.)
+            .reduce(|a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
+    })
+}
+
+#[gpui_kit::test]
+fn the_marks_of_a_drag_end_where_the_list_does(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    let list = run.bounds(cx, "servers");
+
+    // Before the first and after the last the bar is whole.
+    let first = run.on(cx, "server-s0", UPPER);
+    run.hold(cx, "server-s3", first);
+    let whole = marks_seen(&run, cx).expect("a bar");
+    assert_eq!((whole[2] - whole[0], whole[3] - whole[1]), (40., 3.));
+    run.press(cx, "escape");
+    run.let_go(cx, first);
+
+    run.step(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-10.)));
+        window.scroll("servers", down, cx);
+    });
+    let (top, x) = (f32::from(list.top()), list.center().x);
+
+    // Above a tile that is half out of view: the bar would be over home.
+    run.hold(cx, "server-s3", point(x, list.top() + px(3.)));
+    let above = marks_seen(&run, cx);
+    assert!(above.is_none_or(|mark| mark[1] >= top), "{above:?} {top}");
+
+    // Into it: the line is cut above, and whole at the sides.
+    run.move_to(cx, point(x, list.top() + px(16.)));
+    let into = marks_seen(&run, cx).expect("a line");
+    assert_eq!((into[0], into[1], into[2]), (6., top, 58.), "{into:?}");
+}
+
+#[gpui_kit::test]
+fn a_folder_of_one_server_is_stepped_over_and_out_of_with_the_keyboard(cx: &mut TestAppContext) {
+    let backend = rowed(&[alone("a"), ("g", "하나", true, &["b"]), alone("c")]);
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+
+    // The folder moves as one, open as it is.
+    run.tab_to(cx, "하나 폴더, 서버 1개, 켜짐 0");
+    run.press(cx, "alt-down");
+    assert_eq!(run.shape(cx), "a c 하나[b]");
+    run.press(cx, "alt-up");
+    run.press(cx, "alt-up");
+    assert_eq!(run.shape(cx), "하나[b] a c");
+
+    // Its server leaves at either end, and the folder goes with the last one.
+    run.tab_to(cx, "b, 꺼짐");
+    run.press(cx, "alt-up");
+    assert_eq!(run.shape(cx), "b a c");
+    assert!(run.focused(cx, "b, 꺼짐"));
+    run.change(cx, LayoutChange::new_group("b"));
+    cx.run_until_parked();
+    run.tab_to(cx, "b, 꺼짐");
+    run.press(cx, "alt-down");
+    assert_eq!(run.shape(cx), "b a c");
+}
+
+#[gpui_kit::test]
+fn below_a_head_out_of_view_is_not_before_a_server_out_of_view(cx: &mut TestAppContext) {
+    let ids: Vec<String> = (0..30).map(|n| format!("s{n}")).collect();
+    let mut items = vec![("g", "열림", true, &["a", "b"][..])];
+    items.extend(ids.iter().map(|id| alone(id)));
+    let run = launch(cx, rowed(&items));
+
+    // The head and the first of the folder are scrolled away.
+    let list = run.bounds(cx, "servers");
+    let up = run.bounds(cx, "server-a").bottom() - list.top() + px(1.);
+    run.step(cx, |window, cx| {
+        window.scroll("servers", ScrollDelta::Pixels(point(px(0.), -up)), cx);
+    });
+    let order = run.shape(cx);
+    let to = run.on(cx, "server-b", LOWER);
+    run.hold(cx, "server-b", to);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), order);
+}
+
+#[gpui_kit::test]
+fn a_folder_closed_under_a_drag_takes_no_drop(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[alone("a"), ("g", "열림", true, &["b", "c"])]));
+    let to = run.on(cx, "server-b", UPPER);
+    run.hold(cx, "server-a", to);
+    assert!(marks_seen(&run, cx).is_some());
+    let change = LayoutChange::Open {
+        group: "g".to_string(),
+        open: false,
+    };
+    run.change(cx, change);
+    cx.run_until_parked();
+    assert_eq!(marks_seen(&run, cx), None);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "a -열림[b c]");
+}
+
+#[gpui_kit::test]
+fn a_drop_whose_mark_is_cut_off_changes_nothing(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    let list = run.bounds(cx, "servers");
+    run.step(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-10.)));
+        window.scroll("servers", down, cx);
+    });
+    let order = run.layout_servers(cx);
+
+    // Above a tile that is half out of view: none of the bar is in the list.
+    let to = point(list.center().x, list.top() + px(3.));
+    run.hold(cx, "server-s3", to);
+    assert_eq!(marks_seen(&run, cx), None);
+    run.let_go(cx, to);
+    assert_eq!(run.layout_servers(cx), order);
 }

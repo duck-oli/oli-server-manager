@@ -839,6 +839,10 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         let quitting = model.quitting() || model.moving().is_some();
+        // Nothing of a drag stays over these.
+        if quitting || window.has_active_dialog(cx) {
+            self.give_up_drag(cx);
+        }
         let model = self.model.clone();
         let actions = TitleActions {
             close: std::rc::Rc::new(move |window, cx| {

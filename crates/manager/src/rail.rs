@@ -5,12 +5,17 @@
 //! Dragging is done here rather than with `on_drag`, which begins at two
 //! pixels and would make a press of a shaky hand move a server.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ScrollHandle,
+    AnyElement, App, Bounds, ClickEvent, ContentMask, Context, DispatchPhase, Div, Entity,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ScrollEvent, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     anchored,
     base::{ElementExt as _, Selectable as _},
@@ -35,7 +40,7 @@ use crate::{
     },
     shell::{Shell, letter, state_word},
 };
-use aim::{Aim, Mark, aim, blocks, dropped, one_step, square};
+use aim::{Aimed, Mark, aim, blocks, dropped, mark, one_step, square};
 
 /// How often the row moves on while the mouse holds something near its end.
 const SCROLL_EVERY: Duration = Duration::from_millis(16);
@@ -104,6 +109,10 @@ struct Press {
     escape: Option<Subscription>,
     /// Set by `--demo`: the mouse and the front window leave it as it is.
     pinned: bool,
+    /// What the mark showed last.
+    aimed: Option<Aimed>,
+    /// The row was scrolled since it was aimed.
+    scrolled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,6 +121,49 @@ enum Stage {
     Dragging,
     /// Nothing comes of it, but the button is still down.
     GivenUp,
+}
+
+impl RailState {
+    /// The mouse moves without the button: it was let go where that was not
+    /// heard of, and nothing of the press stays.
+    fn let_go_unheard(&mut self, button: Option<MouseButton>) -> bool {
+        let held = self.press.as_ref().is_some_and(|press| !press.pinned);
+        let unheard = held && button != Some(MouseButton::Left);
+        if unheard {
+            (self.press, self.dragged, self.scrolling) = (None, false, None);
+        }
+        unheard
+    }
+
+    /// What is kept by id goes with what it is of: a server or folder that is
+    /// gone, an install that is done. A server in a closed folder is not drawn,
+    /// so it has no place.
+    fn forget(&mut self, layout: &Layout, jobs: &[String]) {
+        let mut drawn: HashSet<&str> = jobs.iter().map(String::as_str).collect();
+        let (mut open, mut hidden) = (HashSet::new(), HashSet::new());
+        for item in &layout.items {
+            match item {
+                Item::Server(id) => {
+                    drawn.insert(id);
+                }
+                Item::Group(group) => {
+                    drawn.insert(&group.id);
+                    let servers = group.servers.iter().map(String::as_str);
+                    if group.open {
+                        open.insert(group.id.as_str());
+                        drawn.extend(servers);
+                    } else {
+                        hidden.extend(servers);
+                    }
+                }
+            }
+        }
+        let listed = |id: &str| drawn.contains(id) || hidden.contains(id);
+        self.focus.retain(|id, _| listed(id));
+        let mut places = self.drawn.borrow_mut();
+        places.rows.retain(|id, _| drawn.contains(id.as_str()));
+        places.folders.retain(|id, _| open.contains(id.as_str()));
+    }
 }
 
 fn folder<'a>(layout: &'a Layout, id: &str) -> Option<&'a Group> {
@@ -185,6 +237,9 @@ impl Shell {
     pub(crate) fn rail(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         self.forget_what_is_gone(cx);
         let layout = self.model.read(cx).layout().clone();
+        let jobs = self.model.read(cx).making();
+        let jobs: Vec<_> = jobs.map(|job| format!("job-{}", job.id)).collect();
+        self.rail.forget(&layout, &jobs);
         let tiles: Vec<AnyElement> = layout
             .items
             .iter()
@@ -539,6 +594,8 @@ impl Shell {
             stage: Stage::Pressed,
             escape: None,
             pinned: false,
+            aimed: None,
+            scrolled: false,
         });
     }
 
@@ -571,16 +628,14 @@ impl Shell {
     }
 
     fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.rail.let_go_unheard(event.pressed_button) {
+            cx.notify();
+            return;
+        }
         let Some(press) = self.rail.press.as_mut() else {
             return;
         };
         if press.pinned || press.stage == Stage::GivenUp {
-            return;
-        }
-        // Let go where it was not heard of.
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.give_up_drag(cx);
-            self.rail.press = None;
             return;
         }
         press.at = event.position;
@@ -599,6 +654,7 @@ impl Shell {
             }));
             self.rail.dragged = true;
         }
+        self.aim_again(cx);
         self.scroll_near_an_end(cx);
         cx.notify();
     }
@@ -620,22 +676,49 @@ impl Shell {
         if press.stage != Stage::Dragging || window.has_active_dialog(cx) {
             return;
         }
-        let Some(aim) = self.aimed(&press, cx) else {
+        let layout = self.model.read(cx).layout();
+        let spot = press.aimed.as_ref().and_then(|aimed| aimed.spot(layout));
+        // Only what has its mark on the screen is done.
+        let Some(spot) = spot.filter(|_| self.mark(&press, cx).is_some()).cloned() else {
             return;
         };
-        let change = dropped(&press.what, aim.spot);
-        change_if_it_moves(&self.model, change, cx);
+        change_if_it_moves(&self.model, dropped(&press.what, spot), cx);
     }
 
-    /// Where what is held would go now. `None` far from the row.
-    fn aimed(&self, press: &Press, cx: &App) -> Option<Aim> {
-        let drawn = self.rail.drawn.borrow();
-        if far(drawn.rail, press.at) {
-            return None;
+    /// Looks at what the mouse is over: nothing, far from the row. Only when
+    /// the mouse moves or the row is scrolled, not when the list changes.
+    fn aim_again(&mut self, cx: &App) {
+        let Some(press) = self.rail.press.as_mut() else {
+            return;
+        };
+        if press.stage != Stage::Dragging {
+            return;
         }
         let layout = self.model.read(cx).layout();
-        let blocks = blocks(layout, &drawn, self.rail.scroll.bounds());
-        aim(&blocks, &press.what, press.at.y)
+        let drawn = self.rail.drawn.borrow();
+        let spot = (!far(drawn.rail, press.at)).then(|| {
+            let blocks = blocks(layout, &drawn, self.rail.scroll.bounds());
+            aim(&blocks, &press.what, press.at.y)
+        });
+        press.aimed = spot.flatten().and_then(|spot| Aimed::new(layout, spot));
+        press.scrolled = false;
+    }
+
+    /// The mark of what was aimed at, where that is drawn now, if any of it
+    /// is within the list. The painting and the drop both go by this.
+    fn mark(&self, press: &Press, cx: &App) -> Option<Mark> {
+        let layout = self.model.read(cx).layout();
+        let spot = press.aimed.as_ref()?.spot(layout)?;
+        let drawn = self.rail.drawn.borrow();
+        let view = self.rail.scroll.bounds();
+        mark(&blocks(layout, &drawn, view), spot).filter(|mark| mark.bounds().intersects(&view))
+    }
+
+    /// The next frame aims anew, once the tiles have their new places.
+    fn row_scrolled(&mut self) {
+        if let Some(press) = self.rail.press.as_mut() {
+            press.scrolled = true;
+        }
     }
 
     /// Which way the row has to move for the mouse near one of its ends: 1
@@ -681,6 +764,7 @@ impl Shell {
             self.scroll_row_by(step)
         });
         if moved {
+            self.row_scrolled();
             cx.notify();
         } else {
             self.rail.scrolling = None;
@@ -739,6 +823,14 @@ impl Shell {
                 shell.update(cx, |shell, cx| {
                     shell.reveal(window, cx);
                     shell.stage_demo(window, cx);
+                    if shell
+                        .rail
+                        .press
+                        .as_ref()
+                        .is_some_and(|press| press.scrolled)
+                    {
+                        shell.aim_again(cx);
+                    }
                 });
                 shell
             },
@@ -764,10 +856,19 @@ impl Shell {
         let marks = canvas(
             move |_, _, cx| {
                 let shell = shell.read(cx);
-                let press = shell.rail.press.as_ref()?;
-                shell.aimed(press, cx).map(|aim| aim.mark)
+                let press = shell.rail.press.as_ref();
+                let mark = press.and_then(|press| shell.mark(press, cx));
+                (mark, shell.rail.scroll.bounds())
             },
-            |_, mark, window, _| paint_mark(mark, window),
+            |_, (mark, view), window, _| {
+                // Cut where the list ends above and below, but not at its sides.
+                let wide = window.viewport_size().width;
+                let shown = extent(wide, view.size.height);
+                let bounds = Bounds::new(point(px(0.), view.top()), shown);
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    paint_mark(mark, window)
+                });
+            },
         )
         .absolute()
         .size_0();
@@ -843,6 +944,8 @@ impl Shell {
                 stage: Stage::Dragging,
                 escape: None,
                 pinned: true,
+                aimed: None,
+                scrolled: true,
             });
         }
         cx.notify();
@@ -871,6 +974,12 @@ fn listen(shell: &Entity<Shell>, window: &mut Window) {
             released.update(cx, |shell, cx| shell.pointer_released(window, cx));
         }
     });
+    let scrolled = shell.clone();
+    window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            scrolled.update(cx, |shell, _| shell.row_scrolled());
+        }
+    });
     let other = shell.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
         if phase == DispatchPhase::Capture && event.button != MouseButton::Left {
@@ -880,16 +989,17 @@ fn listen(shell: &Entity<Shell>, window: &mut Window) {
 }
 
 fn paint_mark(mark: Option<Mark>, window: &mut Window) {
+    let Some(mark) = mark else {
+        return;
+    };
+    let shown = mark.bounds();
     match mark {
-        None => {}
-        Some(Mark::Bar(at)) => {
-            let bar = Bounds::new(at, extent(size::DROP_BAR.0, size::DROP_BAR.1));
-            window.paint_quad(fill(bar, color::BAR).corner_radii(radius::DROP_BAR));
+        Mark::Bar(_) => {
+            window.paint_quad(fill(shown, color::BAR).corner_radii(radius::DROP_BAR));
         }
-        Some(Mark::Around(tile)) => {
+        Mark::Around(_) => {
             let outside = size::DROP_GAP + size::DROP_LINE;
-            let around = tile.dilate(outside);
-            let line = outline(around, color::BAR, gpui_kit::BorderStyle::Solid)
+            let line = outline(shown, color::BAR, gpui_kit::BorderStyle::Solid)
                 .border_widths(size::DROP_LINE)
                 .corner_radii(radius::SERVER + outside);
             window.paint_quad(line);
@@ -922,4 +1032,76 @@ fn demo_of_folder(read: &AppModel, model: &Entity<AppModel>, id: &str) -> Option
 fn rename_beside(model: &Entity<AppModel>, of: Named) -> Open {
     let model = model.clone();
     Rc::new(move |at, window, cx| name_beside(&model, of.clone(), at, window, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    #[test]
+    fn a_release_that_was_not_heard_is_noticed_also_after_a_drag_was_given_up() {
+        let mut rail = RailState {
+            press: Some(Press {
+                what: Held::Server("a".to_string()),
+                from: Point::default(),
+                at: Point::default(),
+                stage: Stage::GivenUp,
+                escape: None,
+                pinned: false,
+                aimed: None,
+                scrolled: false,
+            }),
+            dragged: true,
+            ..RailState::default()
+        };
+        assert!(!rail.let_go_unheard(Some(MouseButton::Left)));
+        assert!(rail.press.is_some());
+        assert!(rail.let_go_unheard(None));
+        assert!(rail.press.is_none() && !rail.dragged);
+    }
+
+    #[gpui_kit::test]
+    fn what_is_kept_by_id_goes_with_what_it_is_of(cx: &mut TestAppContext) {
+        let group = |id: &str, open, server: &str| {
+            Item::Group(Group {
+                id: id.to_string(),
+                name: id.to_string(),
+                open,
+                servers: vec![server.to_string()],
+            })
+        };
+        let layout = Layout {
+            items: vec![
+                Item::Server("a".to_string()),
+                group("open", true, "b"),
+                group("closed", false, "c"),
+            ],
+        };
+        let all = ["a", "b", "c", "open", "closed", "job-1", "job-2", "gone"];
+        let mut rail = RailState::default();
+        for id in all {
+            let focus = cx.update(|cx| cx.focus_handle());
+            rail.focus.insert(id.to_string(), focus);
+            let mut drawn = rail.drawn.borrow_mut();
+            drawn.rows.insert(id.to_string(), Bounds::default());
+            drawn.folders.insert(id.to_string(), Bounds::default());
+        }
+        rail.forget(&layout, &["job-1".to_string()]);
+
+        let sorted = |ids: Vec<&String>| {
+            let mut ids: Vec<_> = ids.into_iter().map(String::as_str).collect();
+            ids.sort_unstable();
+            ids.join(" ")
+        };
+        assert_eq!(
+            sorted(rail.focus.keys().collect()),
+            "a b c closed job-1 open"
+        );
+        // Of a closed folder only itself is drawn.
+        let drawn = rail.drawn.borrow();
+        assert_eq!(sorted(drawn.rows.keys().collect()), "a b closed job-1 open");
+        assert_eq!(sorted(drawn.folders.keys().collect()), "open");
+    }
 }
