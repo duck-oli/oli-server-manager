@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -66,6 +67,24 @@ impl Entry {
             false => without_off(&self.file).unwrap_or(&self.file),
         }
     }
+}
+
+/// The mods of a server as they are in its folder, for a list for friends.
+pub(crate) struct Mods {
+    pub(crate) server: Server,
+    /// Those that are on.
+    pub(crate) found: Vec<Running>,
+    pub(crate) record: Record,
+}
+
+/// A mod that is on, with all that is known of it.
+pub(crate) struct Running {
+    /// Its name in `mods`.
+    pub(crate) name: String,
+    /// Where it is below the server's folder.
+    pub(crate) at: String,
+    pub(crate) known: Known,
+    pub(crate) facts: Facts,
 }
 
 /// What a look into the folders of a server found.
@@ -234,7 +253,7 @@ impl Contents {
         }
     }
 
-    pub(super) async fn blocking<T: Send + 'static>(
+    pub(crate) async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Contents) -> T + Send + 'static,
     ) -> T {
@@ -307,6 +326,14 @@ impl Contents {
         id: &str,
         held: &Arc<Held>,
     ) -> Result<(Look, Option<Error>)> {
+        let look = self.look_and_hash(id, held).await?;
+        let unusable = self.ask_all(id, held, &look).await?;
+        Ok((look, unusable))
+    }
+
+    /// Looks into the folders and hashes what is new or changed there. Nobody
+    /// is asked about anything.
+    async fn look_and_hash(&self, id: &str, held: &Arc<Held>) -> Result<Look> {
         let (of, kept) = (id.to_string(), held.clone());
         let (look, unhashed) = self
             .blocking(move |contents| contents.take_stock(&of, &kept))
@@ -334,11 +361,129 @@ impl Contents {
                 .extend(hashed);
             self.write(id, held).await;
         }
+        Ok(look)
+    }
 
+    /// Asks Modrinth what the files are that were found and are not known.
+    async fn ask_all(&self, id: &str, held: &Arc<Held>, look: &Look) -> Result<Option<Error>> {
         let mut unusable = None;
-        self.ask_what(id, held, &look, &mut unusable).await?;
-        self.ask_names(id, held, &look, &mut unusable).await?;
-        Ok((look, unusable))
+        self.ask_what(id, held, look, &mut unusable).await?;
+        self.ask_names(id, held, look, &mut unusable).await?;
+        Ok(unusable)
+    }
+
+    /// Asks once more about the files whose version is known and whose address
+    /// is not: a record of an earlier version of the app has none.
+    async fn ask_addresses(&self, id: &str, held: &Arc<Held>, look: &Look) -> Result<()> {
+        let unnoted: HashSet<Sha512> = {
+            let mut memory = lock(&held.memory);
+            let record = self.record(id, &mut memory).clone();
+            look.entries()
+                .filter_map(|entry| known(&record, entry))
+                .filter(|known| known.version.is_some() && known.url.is_none())
+                .filter(|known| !memory.waits(&Wait::Address(known.sha512)))
+                .map(|known| known.sha512)
+                .collect()
+        };
+        let unnoted: Vec<Sha512> = unnoted.into_iter().collect();
+        for part in unnoted.chunks(HASHES) {
+            let found = within(self.modrinth.by_hashes(part)).await?;
+            {
+                let mut memory = lock(&held.memory);
+                memory.hold_off(part.iter().map(|hash| Wait::Address(*hash)), UNKNOWN_FOR);
+                for known in self.record(id, &mut memory).files.values_mut() {
+                    let version = found.get(&known.sha512);
+                    let of_it =
+                        |version: &&Version| Some(&version.project) == known.project.as_ref();
+                    if let Some(version) = version.filter(of_it) {
+                        known.url = address_in(version, known.sha512);
+                    }
+                }
+            }
+            self.write(id, held).await;
+        }
+        Ok(())
+    }
+
+    /// The mods of a server that are on, as they are in its folder now: those
+    /// it runs, also while something else waits for its next start. What is new
+    /// is hashed and Modrinth asked about it first, as for the list of the mods;
+    /// what Modrinth does not tell is not known.
+    pub(crate) async fn mods_now(&self, id: &str) -> Result<Mods> {
+        let of = id.to_string();
+        // What a whole backup brought of what is noted counts first.
+        let adopted = self.blocking(move |contents| contents.adopt_carried(&of));
+        let _ = adopted.await;
+        let held = self.held(id);
+        let since = held.exchanged.load(Ordering::SeqCst);
+        let turn = held.asking.lock().await;
+        let look = self.look_and_hash(id, &held).await?;
+        let quiet = lock(&held.friends.quiet).is_some_and(|until| Instant::now() < until);
+        if !quiet {
+            let asked: Result<()> = async {
+                self.ask_all(id, &held, &look).await?;
+                self.ask_addresses(id, &held, &look).await
+            }
+            .await;
+            // A list is made for every friend who asks: what failed is not
+            // tried again for each of them.
+            if asked.is_err() {
+                *lock(&held.friends.quiet) = Some(Instant::now() + UNUSABLE_FOR);
+            }
+        }
+        drop(turn);
+
+        let id = id.to_string();
+        self.blocking(move |contents| contents.mods_of(&id, &held, look, since))
+            .await
+    }
+
+    fn mods_of(&self, id: &str, held: &Held, look: Look, since: u64) -> Result<Mods> {
+        let server = look.server;
+        // Half of one folder and half of another is no list.
+        if exchange::is_unfinished(&self.state, id, &server.dir) {
+            return Err(Error::RestoreUnfinished(id.to_string()));
+        }
+        let has_mods = tabs(server.config.kind).contains(&tab(Kind::Mod));
+        let entries = look.found.into_iter().find(|(kind, _)| *kind == Kind::Mod);
+        // What a link leads to is left alone, and no list is made of the rest.
+        if has_mods && entries.is_none() {
+            return Err(Error::Link {
+                name: "mods".to_string(),
+            });
+        }
+        let record = self.record(id, &mut lock(&held.memory)).clone();
+        let mut found = Vec::new();
+        for entry in entries.into_iter().flat_map(|(_, entries)| entries) {
+            if !entry.on {
+                continue;
+            }
+            let known = match known(&record, &entry) {
+                Some(known) => known.clone(),
+                // It could not be hashed a moment ago, or has changed since.
+                None => {
+                    let file = server.dir.join(&entry.path);
+                    let sha512 = sha512_if(&file, entry.size, entry.modified)
+                        .map_err(|error| crate::files::handles::failed(&file, error))?;
+                    Known::new(entry.size, entry.modified, sha512)
+                }
+            };
+            let facts = facts_for(held, &server.dir, &entry);
+            found.push(Running {
+                name: entry.file,
+                at: entry.path,
+                known,
+                facts,
+            });
+        }
+        if held.exchanged.load(Ordering::SeqCst) != since {
+            return Err(Error::Changing(id.to_string()));
+        }
+        Ok(Mods {
+            server,
+            found,
+            record,
+        })
     }
 
     /// Looks into the folders, drops from the record what is there no more, and
@@ -634,6 +779,7 @@ impl Known {
             channel: None,
             environment: None,
             page: None,
+            url: None,
             curseforge: false,
             needs: Vec::new(),
             asked: None,
@@ -653,6 +799,7 @@ impl Known {
         self.number = Some(version.number.clone());
         self.channel = Some(version.channel);
         self.environment = version.environment.clone();
+        self.url = address_in(version, self.sha512);
         self.needs = version.needs.clone();
         self.games = version.games.clone();
         self.loaders = version.loaders.clone();
@@ -665,6 +812,13 @@ impl Known {
         self.icon = project.icon.clone();
         self.terrain = project.categories.iter().any(|name| name == "worldgen");
     }
+}
+
+/// Where the version has the file with this hash.
+fn address_in(version: &Version, sha512: Sha512) -> Option<String> {
+    let mut files = version.files.iter();
+    let file = files.find(|file| file.sha512 == sha512);
+    file.map(|file| file.url.clone())
 }
 
 /// What is known at once of the content in the folder `dir` of a server that
@@ -1093,7 +1247,7 @@ pub(super) fn without_off(name: &str) -> Option<&str> {
 }
 
 /// When a file was last written, as Windows counts it.
-pub(super) fn written(meta: &std::fs::Metadata) -> i64 {
+pub(crate) fn written(meta: &std::fs::Metadata) -> i64 {
     use std::os::windows::fs::MetadataExt;
     meta.last_write_time().try_into().unwrap_or(i64::MAX)
 }
@@ -1104,7 +1258,7 @@ pub(super) fn seconds(time: SystemTime) -> i64 {
 }
 
 /// The SHA-512 of a file that is no link, as long as nobody writes to it.
-pub(super) fn sha512_of(file: &Path) -> io::Result<Sha512> {
+pub(crate) fn sha512_of(file: &Path) -> io::Result<Sha512> {
     let opened = open_plain(file)?;
     let meta = opened.metadata()?;
     sha512_as(&opened, &opened, meta.len(), written(&meta))

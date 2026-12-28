@@ -2082,6 +2082,138 @@ mod making {
         assert_eq!(noted["name"], "Cobble");
     }
 
+    /// A file of the list with where it has to be, for a server and a player.
+    fn for_sides(mut file: Value, server: &str, client: &str) -> Value {
+        file["env"] = json!({ "server": server, "client": client });
+        file
+    }
+
+    #[tokio::test]
+    async fn what_a_pack_has_for_players_goes_to_friends_with_the_pack_itself() {
+        let world = World::new().await;
+        let server = [
+            ("mods/both.jar", "required", "required"),
+            ("mods/admin.jar", "required", "unsupported"),
+            ("mods/maybe.jar", "required", "optional"),
+        ];
+        let mut files = Vec::new();
+        for (at, on_server, on_client) in server {
+            let file = world.hosted(at, at.as_bytes()).await;
+            files.push(for_sides(file, on_server, on_client));
+        }
+        // No server downloads these, so nothing serves them.
+        for (at, on_client) in [
+            ("mods/sodium.jar", "required"),
+            ("mods/map.jar", "optional"),
+            ("resourcepacks/pretty.zip", "required"),
+            ("shaderpacks/shine.zip", "optional"),
+        ] {
+            let file = listed(at, at.as_bytes());
+            files.push(for_sides(file, "unsupported", on_client));
+        }
+        let pack = mrpack(
+            &index_for("0.16.9", files),
+            &[("client-overrides/options.txt", b"lang:ko_kr")],
+        );
+        let source = world.file("Cobble.mrpack", &pack);
+        let Source::File(chosen) = &source else {
+            unreachable!()
+        };
+        let chosen = chosen.clone();
+
+        let job = world.make(request(source)).await;
+
+        let id = world.server(&job).config.id;
+        std::fs::remove_file(chosen).unwrap();
+        let contents = &world.ctx.contents;
+        let told = contents.for_friends(&id).await.unwrap();
+        let listed: Vec<(&str, bool)> = told
+            .files
+            .iter()
+            .map(|file| (file.name.as_str(), file.must))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("both.jar", true),
+                ("map.jar", false),
+                ("maybe.jar", false),
+                ("sodium.jar", true),
+                ("pretty.zip", true),
+                ("shine.zip", false),
+            ]
+        );
+        let sodium = told.files.iter().find(|file| file.name == "sodium.jar");
+        assert_eq!(
+            sodium.unwrap().from,
+            mcsm_link::Source::Modrinth {
+                url: format!("{CDN}sodium.jar"),
+                project: "a".to_string(),
+                version: "b".to_string(),
+            }
+        );
+        // The pack's own file, from which a friend takes its settings.
+        let modpack = told.modpack.clone().unwrap();
+        assert_eq!(
+            (modpack.title.as_str(), modpack.number.as_deref()),
+            ("Cobble", Some("1.2.3"))
+        );
+        assert_eq!(modpack.size, pack.len() as u64);
+        assert_eq!(modpack.sha512, sha512(&pack).0);
+        assert_eq!(modpack.from, mcsm_link::Source::Host);
+        let mut sent = Vec::new();
+        let file = contents.friends_bytes(modpack.sha512);
+        std::io::Read::read_to_end(&mut file.unwrap(), &mut sent).unwrap();
+        assert!(sent == pack);
+        assert!(told.frame().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_pack_of_modrinth_is_taken_by_friends_from_there() {
+        let world = World::new().await;
+        let a_mod = world.hosted("mods/a.jar", b"a mod").await;
+        let pack = mrpack(&index_for("0.16.9", vec![a_mod]), &[]);
+        let url = "https://cdn.modrinth.com/data/PROJECT/versions/VERSION/Cobble.mrpack";
+        // It is in the cache already, so nothing asks that host for it.
+        let cache = world.paths.cache.join("content");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join(sha512(&pack).hex()), &pack).unwrap();
+        let version = Version {
+            id: "VERSION".to_string(),
+            project: "PROJECT".to_string(),
+            number: "1.2.3".to_string(),
+            channel: Stage::Release,
+            published: SystemTime::UNIX_EPOCH,
+            games: Vec::new(),
+            loaders: Vec::new(),
+            environment: None,
+            needs: Vec::new(),
+            files: vec![VersionFile {
+                name: "Cobble.mrpack".to_string(),
+                url: url.to_string(),
+                sha512: sha512(&pack),
+                size: pack.len() as u64,
+            }],
+        };
+        let project = "PROJECT".to_string();
+
+        let job = world
+            .make(request(Source::Modrinth { project, version }))
+            .await;
+
+        let id = world.server(&job).config.id;
+        let told = world.ctx.contents.for_friends(&id).await.unwrap();
+        assert_eq!(
+            told.modpack.unwrap().from,
+            mcsm_link::Source::Modrinth {
+                url: url.to_string(),
+                project: "PROJECT".to_string(),
+                version: "VERSION".to_string(),
+            }
+        );
+        assert!(world.ctx.contents.friends_bytes(sha512(&pack).0).is_none());
+    }
+
     #[tokio::test]
     async fn a_pack_that_fails_or_is_cancelled_leaves_nothing() {
         let world = World::new().await;
@@ -3032,6 +3164,33 @@ mod updating {
         all.iter()
             .filter(|one| one.cause == Cause::BeforePack)
             .count()
+    }
+
+    #[tokio::test]
+    async fn friends_get_the_players_files_of_the_pack_the_server_has_now() {
+        let world = World::new().await;
+        let of = |number: &str, client: &str| {
+            let mut file = said_of(client, client.as_bytes());
+            file["env"] = json!({ "server": "unsupported", "client": "required" });
+            mrpack(&index_of(number, vec![file]), &[])
+        };
+        let (id, _) = world.make(&of("1.0.0", "mods/sodium-1.jar")).await;
+        let contents = &world.ctx.contents;
+        let before = contents.for_friends(&id).await.unwrap();
+        assert_eq!(before.files[0].name, "sodium-1.jar");
+
+        world
+            .update(&id, &of("2.0.0", "mods/sodium-2.jar"))
+            .await
+            .unwrap();
+
+        let after = contents.for_friends(&id).await.unwrap();
+        let names: Vec<&str> = after.files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["sodium-2.jar"]);
+        assert!(after.list > before.list);
+        let modpack = after.modpack.unwrap();
+        assert_eq!(modpack.number.as_deref(), Some("2.0.0"));
+        assert!(contents.friends_bytes(modpack.sha512).is_some());
     }
 
     #[tokio::test]

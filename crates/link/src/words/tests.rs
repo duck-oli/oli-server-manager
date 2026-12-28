@@ -907,3 +907,56 @@ fn a_frame_that_is_not_utf8_is_not_read() {
     assert_eq!(Pack::read(&spoilt(pack().frame())), Err(refused));
     assert_eq!(Ask::read(&spoilt(Ask::Servers.frame())), Err(refused));
 }
+
+#[test]
+fn the_search_of_curseforge_by_a_name_is_a_page_that_is_taken() {
+    // As the manager writes it for a file of which no page is known.
+    for page in [
+        "https://www.curseforge.com/minecraft/search?class=mc-mods&search=Just+Enough+Items",
+        "https://www.curseforge.com/minecraft/search?class=texture-packs&search=%EA%B0%80%26%22",
+        "https://www.curseforge.com/minecraft/search?class=shaders&search=a%27s+%5Bb%5D",
+        "https://www.curseforge.com/minecraft/search?class=modpacks&search=A.B-1_2*",
+    ] {
+        let read = pack_with("/files/2/from/page", json!(page));
+        assert!(read.is_ok(), "{page}: {read:?}");
+        let from = Source::Web { page: page.into() };
+        assert!(from.is_sendable(), "{page}");
+    }
+}
+
+#[test]
+fn a_sender_can_tell_what_the_other_side_would_not_take() {
+    let named = |name: &str| File {
+        name: name.to_string(),
+        ..file()
+    };
+    assert!(named("sodium.jar").is_sendable());
+    for name in [
+        "",
+        "../a.jar",
+        "CON.jar",
+        "SODIUM~1.JAR",
+        "a\u{202e}b.jar",
+        "a\nb.jar",
+    ] {
+        assert!(!named(name).is_sendable(), "{name:?}");
+    }
+    assert!(!named(&format!("{}.jar", "a".repeat(MAX_NAME))).is_sendable());
+    let elsewhere = File {
+        from: Source::Modrinth {
+            url: "https://github.com/a.jar".to_string(),
+            project: "a".to_string(),
+            version: "b".to_string(),
+        },
+        ..file()
+    };
+    assert!(!elsewhere.is_sendable());
+
+    let shown = shown_text(&format!("a\nb\u{202e}c{}", "d".repeat(MAX_NAME)));
+    assert_eq!(shown.chars().count(), MAX_NAME);
+    assert!(shown.starts_with("abcd"), "{shown}");
+    assert_eq!(folded_name("Sodium.JAR"), folded_name("sodium.jar"));
+    assert_ne!(folded_name("a.jar"), folded_name("b.jar"));
+    assert!(is_version("47.4.0"));
+    assert!(!is_version("../1"));
+}

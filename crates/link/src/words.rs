@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::jvm;
-use crate::names::{MODRINTH_FILES, is_file_name, is_url_segment};
+use crate::names::{MODRINTH_FILES, is_file_name, is_short_name, is_url_segment};
 
 mod read;
 
@@ -255,7 +255,7 @@ impl Told {
     fn check(&self) -> Result<()> {
         limit(self.servers.len(), MAX_SERVERS)?;
         self.servers.iter().try_for_each(ServerCard::check)?;
-        let ids = self.servers.iter().map(|card| folded(&card.id));
+        let ids = self.servers.iter().map(|card| folded_name(&card.id));
         ensure(all_apart(ids), "two servers of one id")
     }
 }
@@ -290,7 +290,7 @@ impl Pack {
         let names = self
             .files
             .iter()
-            .map(|file| (file.place, folded(&file.name)));
+            .map(|file| (file.place, folded_name(&file.name)));
         ensure(all_apart(names), "two files of one name")
     }
 }
@@ -305,6 +305,12 @@ impl Modpack {
 }
 
 impl File {
+    /// Whether the other side takes this file: a list is refused whole over one
+    /// that it does not, and one under a short name of Windows is left out there.
+    pub fn is_sendable(&self) -> bool {
+        self.check().is_ok() && !is_short_name(&self.name)
+    }
+
     fn check(&self) -> Result<()> {
         let name = &self.name;
         let plain = !name.contains(turns);
@@ -320,6 +326,11 @@ impl File {
 }
 
 impl Source {
+    /// Whether the other side takes a file from here.
+    pub fn is_sendable(&self) -> bool {
+        self.check().is_ok()
+    }
+
     fn check(&self) -> Result<()> {
         match self {
             Source::Modrinth {
@@ -404,6 +415,15 @@ fn limit(count: usize, most: usize) -> Result<()> {
     ensure(count <= most, "too many")
 }
 
+/// A title or a number as it can be sent: without what would refuse the list it
+/// is in, and no longer than a name may be.
+pub fn shown_text(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() && !turns(c))
+        .take(MAX_NAME)
+        .collect()
+}
+
 /// Whether a text can be shown as it is.
 fn is_shown(text: &str) -> bool {
     text.chars().count() <= MAX_NAME && !text.chars().any(char::is_control)
@@ -424,8 +444,9 @@ fn unturned(text: &str) -> String {
 }
 
 /// A name as Windows compares it: each character by itself in upper case, and
-/// then in lower case, which brings together two that are upper case alike.
-fn folded(name: &str) -> String {
+/// then in lower case, which brings together two that are upper case alike. Two
+/// files of one list may not be one in this.
+pub fn folded_name(name: &str) -> String {
     let upper = |c: char| {
         let mut upper = c.to_uppercase();
         match (upper.next(), upper.next()) {
@@ -475,7 +496,7 @@ fn is_file_of(url: &str, project: &str) -> bool {
 }
 
 /// Whether a version can be part of the name of a folder and of an address.
-fn is_version(version: &str) -> bool {
+pub fn is_version(version: &str) -> bool {
     version.len() <= MAX_VERSION
         && is_file_name(version)
         && version.starts_with(|c: char| c.is_ascii_alphanumeric())

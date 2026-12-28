@@ -1,0 +1,502 @@
+//! What the host chose of what friends get, for each server: whether they see
+//! it, the files that are for them only, and what is recommended to them. It is
+//! in `state\friends\<id>.json`, with copies of those files in
+//! `state\friends\<id>\`, named by their SHA-512. What a friend needs of a
+//! server as a whole is put together by [`crate::content::Contents::for_friends`].
+
+mod pack;
+
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use mcsm_link::{File, MAX_SIZE, Place, Source, folded_name, shown_text};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use tempfile::NamedTempFile;
+
+pub(crate) use pack::Listing;
+pub use pack::recommended_memory;
+
+use crate::content::facts::facts_of;
+use crate::content::modrinth::Version;
+use crate::content::{Sha512, sha512_of, written};
+use crate::files::handles::{failed, is_link, open_plain};
+use crate::paths::{Paths, is_file_name};
+use crate::store::{read_json, write_json};
+use crate::web_files::origin;
+use crate::{Error, Result};
+
+/// Held while the choices for a server are read and written: there is more
+/// than one [`Friends`] in the app.
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn writing() -> MutexGuard<'static, ()> {
+    WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the host adds for friends only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Own {
+    /// A jar or zip of the host's, which stays where it is.
+    File(PathBuf),
+    /// A version of Modrinth's, which friends take from there.
+    Modrinth { title: String, version: Version },
+}
+
+/// A file that is for friends only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Added {
+    pub place: Place,
+    pub name: String,
+    pub title: String,
+    pub number: Option<String>,
+    pub size: u64,
+    pub sha512: Sha512,
+    /// Whether a friend's game may not be without it.
+    pub must: bool,
+    pub from: AddedFrom,
+    /// What a mod calls itself, by which it is known again among the mods of
+    /// the server.
+    #[serde(default)]
+    pub mod_id: Option<String>,
+}
+
+/// Where friends take a file from that was added for them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "at", rename_all = "lowercase")]
+pub enum AddedFrom {
+    /// From this PC: the copy that is kept, which was written then.
+    Host { modified: i64 },
+    /// From Modrinth.
+    Modrinth {
+        url: String,
+        project: String,
+        version: String,
+    },
+    /// The file came from CurseForge, so friends are told its page, if that is
+    /// known.
+    Web { page: Option<String> },
+}
+
+/// What is recommended to friends of one server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Defaults {
+    /// The version of the mod loader. `None` follows the server.
+    pub loader: Option<String>,
+    /// `None` for [`recommended_memory`].
+    pub memory_mb: Option<u32>,
+    /// Options for Java as the host typed them. Friends get those that
+    /// [`mcsm_link::jvm_allowed`] lets through.
+    pub jvm: String,
+}
+
+/// What is kept of one server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Chosen {
+    schema: u32,
+    shown: bool,
+    pub(crate) own: Vec<Added>,
+    pub(crate) defaults: Defaults,
+    /// The number of the last list that was made for friends, and a digest of
+    /// what was in it.
+    list: u64,
+    listed: Option<String>,
+}
+
+impl Default for Chosen {
+    fn default() -> Chosen {
+        Chosen {
+            schema: 1,
+            shown: true,
+            own: Vec::new(),
+            defaults: Defaults::default(),
+            list: 0,
+            listed: None,
+        }
+    }
+}
+
+/// The choices for the servers. A record that cannot be read is an error and is
+/// never written over: what the host hid would be shown again.
+pub struct Friends {
+    folder: PathBuf,
+}
+
+impl Friends {
+    pub fn open(paths: &Paths) -> Friends {
+        Friends::at(&paths.state)
+    }
+
+    pub(crate) fn at(state: &Path) -> Friends {
+        Friends {
+            folder: state.join("friends"),
+        }
+    }
+
+    /// Whether friends see the server. Not where that cannot be told.
+    pub fn shown(&self, id: &str) -> bool {
+        self.chosen(id).is_ok_and(|chosen| chosen.shown)
+    }
+
+    pub fn show(&self, id: &str, shown: bool) -> Result<()> {
+        self.change(id, |chosen| {
+            chosen.shown = shown;
+            Ok(())
+        })
+    }
+
+    pub fn own(&self, id: &str) -> Result<Vec<Added>> {
+        Ok(self.chosen(id)?.own)
+    }
+
+    /// Adds a file for friends, in the place of one that is the same thing: of
+    /// its name, its bytes, its project or its mod. Whether it must be there
+    /// stays as it was chosen for that one; new mods and resource packs must,
+    /// shaders need not. Reads and writes the disk.
+    ///
+    /// [`Error::NotContent`] for what is no jar, or zip, as the place takes
+    /// them, and [`Error::BadName`] for a name no friend could be sent.
+    pub fn put(&self, id: &str, place: Place, own: Own) -> Result<Added> {
+        let added = match own {
+            Own::File(file) => self.copied(id, place, &file)?,
+            Own::Modrinth { title, version } => of_modrinth(place, title, &version)?,
+        };
+        let (added, gone) = self.change(id, |chosen| {
+            let mut added = added;
+            let (gone, mut stay): (Vec<Added>, Vec<Added>) = std::mem::take(&mut chosen.own)
+                .into_iter()
+                .partition(|old| is_same_thing(old, &added));
+            if let Some(old) = gone.first() {
+                added.must = old.must;
+            }
+            stay.push(added.clone());
+            stay.sort_by_cached_key(|one| (order(one.place), folded_name(&one.name)));
+            chosen.own = stay;
+            Ok((added, gone))
+        })?;
+        self.drop_copies(id, &gone);
+        Ok(added)
+    }
+
+    /// Takes out the file of this name. [`Error::BadName`] if there is none.
+    pub fn take_out(&self, id: &str, place: Place, name: &str) -> Result<()> {
+        let gone = self.change(id, |chosen| {
+            let at = position(chosen, place, name)?;
+            Ok(chosen.own.remove(at))
+        })?;
+        self.drop_copies(id, &[gone]);
+        Ok(())
+    }
+
+    /// Says whether a friend's game may be without the file.
+    pub fn must(&self, id: &str, place: Place, name: &str, must: bool) -> Result<()> {
+        self.change(id, |chosen| {
+            let at = position(chosen, place, name)?;
+            chosen.own[at].must = must;
+            Ok(())
+        })
+    }
+
+    pub fn defaults(&self, id: &str) -> Result<Defaults> {
+        Ok(self.chosen(id)?.defaults)
+    }
+
+    pub fn set_defaults(&self, id: &str, defaults: Defaults) -> Result<()> {
+        self.change(id, |chosen| {
+            chosen.defaults = defaults;
+            Ok(())
+        })
+    }
+
+    /// The number of the list with this digest: the last one's if that had the
+    /// same, else the next. `listed` says whether the server still is.
+    pub(crate) fn number(
+        &self,
+        id: &str,
+        digest: &str,
+        listed: impl FnOnce() -> bool,
+    ) -> Result<u64> {
+        let _writing = writing();
+        // Nothing is kept of a server that was removed meanwhile.
+        if !listed() {
+            return Err(Error::UnknownServer(id.to_string()));
+        }
+        let mut chosen = self.chosen(id)?;
+        if chosen.listed.as_deref() != Some(digest) {
+            chosen.list += 1;
+            chosen.listed = Some(digest.to_string());
+            self.write(id, &chosen)?;
+        }
+        Ok(chosen.list)
+    }
+
+    /// Removes what was chosen of a server that is removed, with the copies of
+    /// the files.
+    pub(crate) fn forget(&self, id: &str) -> Result<()> {
+        let _writing = writing();
+        let record = self.record(id)?;
+        let removed = |done: std::io::Result<()>, path: &Path| match done {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(path, error)),
+            _ => Ok(()),
+        };
+        removed(std::fs::remove_file(&record), &record)?;
+        let copies = self.copies(id);
+        removed(std::fs::remove_dir_all(&copies), &copies)
+    }
+
+    /// Where the copies of the files of a server are.
+    pub(crate) fn copies(&self, id: &str) -> PathBuf {
+        self.folder.join(id)
+    }
+
+    pub(crate) fn chosen(&self, id: &str) -> Result<Chosen> {
+        Ok(read_json(&self.record(id)?)?.unwrap_or_default())
+    }
+
+    /// The id names a folder of copies too, which is removed with all in it:
+    /// so it has to be a name by itself, not only with the ending of a record.
+    fn record(&self, id: &str) -> Result<PathBuf> {
+        let name = format!("{id}.json");
+        match is_file_name(id) && is_file_name(&name) {
+            true => Ok(self.folder.join(name)),
+            false => Err(Error::BadName(id.to_string())),
+        }
+    }
+
+    fn write(&self, id: &str, chosen: &Chosen) -> Result<()> {
+        std::fs::create_dir_all(&self.folder).map_err(|error| failed(&self.folder, error))?;
+        write_json(&self.record(id)?, chosen)
+    }
+
+    fn change<T>(&self, id: &str, change: impl FnOnce(&mut Chosen) -> Result<T>) -> Result<T> {
+        let _writing = writing();
+        let mut chosen = self.chosen(id)?;
+        let done = change(&mut chosen)?;
+        self.write(id, &chosen)?;
+        Ok(done)
+    }
+
+    /// Removes the copies of files that were taken out, as far as nothing else
+    /// that is added has their bytes.
+    fn drop_copies(&self, id: &str, gone: &[Added]) {
+        let _writing = writing();
+        let Ok(chosen) = self.chosen(id) else {
+            return;
+        };
+        for one in gone {
+            if !chosen.own.iter().any(|left| left.sha512 == one.sha512) {
+                let _ = std::fs::remove_file(self.copies(id).join(one.sha512.hex()));
+            }
+        }
+    }
+
+    /// Copies the host's file among the records, and tells what it is.
+    fn copied(&self, id: &str, place: Place, file: &Path) -> Result<Added> {
+        let name = file.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or_else(|| Error::BadName(file.display().to_string()))?;
+        check_name(place, name)?;
+        self.record(id)?;
+        let kept = take_in(&self.copies(id), file)?;
+        let facts = match place {
+            Place::Mod => facts_of(&self.copies(id).join(kept.sha512.hex()))?,
+            Place::ResourcePack | Place::Shader => Default::default(),
+        };
+        // Read of the host's own file: a copy says nothing of where it is from.
+        let origin = origin(file);
+        let from = match origin.curseforge {
+            true => AddedFrom::Web { page: origin.page },
+            false => AddedFrom::Host {
+                modified: kept.modified,
+            },
+        };
+        Ok(Added {
+            place,
+            name: name.to_string(),
+            title: facts.name.unwrap_or_else(|| name.to_string()),
+            number: facts.version,
+            size: kept.size,
+            sha512: kept.sha512,
+            must: must_at_first(place),
+            from,
+            mod_id: facts.id,
+        })
+    }
+}
+
+fn of_modrinth(place: Place, title: String, version: &Version) -> Result<Added> {
+    let file = version
+        .main_file()
+        .ok_or_else(|| Error::BadName(title.clone()))?;
+    check_name(place, &file.name)?;
+    let source = Source::Modrinth {
+        url: file.url.clone(),
+        project: version.project.clone(),
+        version: version.id.clone(),
+    };
+    if !source.is_sendable() {
+        return Err(Error::Request(
+            "not an address of Modrinth's files".to_string(),
+        ));
+    }
+    if file.size > MAX_SIZE {
+        return Err(too_large(&file.name));
+    }
+    Ok(Added {
+        place,
+        name: file.name.clone(),
+        title,
+        number: Some(version.number.clone()),
+        size: file.size,
+        sha512: file.sha512,
+        must: must_at_first(place),
+        from: AddedFrom::Modrinth {
+            url: file.url.clone(),
+            project: version.project.clone(),
+            version: version.id.clone(),
+        },
+        mod_id: None,
+    })
+}
+
+/// A copy of a file among the records.
+pub(crate) struct Kept {
+    pub(crate) sha512: Sha512,
+    pub(crate) size: u64,
+    /// When the copy was written.
+    pub(crate) modified: i64,
+}
+
+/// Copies `file`, no link, into `folder` under its SHA-512.
+pub(crate) fn take_in(folder: &Path, file: &Path) -> Result<Kept> {
+    let unread = |error| failed(file, error);
+    let unwritten = |error| failed(folder, error);
+    let mut source = open_plain(file).map_err(unread)?;
+    let meta = source.metadata().map_err(unread)?;
+    if is_link(&meta) || !meta.is_file() {
+        return Err(Error::NotContent);
+    }
+    std::fs::create_dir_all(folder).map_err(unwritten)?;
+    let mut copy = NamedTempFile::new_in(folder).map_err(unwritten)?;
+    let mut digest = sha2::Sha512::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut size = 0;
+    loop {
+        let read = source.read(&mut buffer).map_err(unread)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        if size > MAX_SIZE {
+            return Err(too_large(&file.display().to_string()));
+        }
+        digest.update(&buffer[..read]);
+        copy.write_all(&buffer[..read]).map_err(unwritten)?;
+    }
+    let sha512 = Sha512(digest.finalize().into());
+    let to = folder.join(sha512.hex());
+    // One that is there already is left: a friend may be reading it.
+    if !sha512_of(&to).is_ok_and(|found| found == sha512) {
+        copy.persist(&to).map_err(|error| unwritten(error.error))?;
+    }
+    let meta = std::fs::symlink_metadata(&to).map_err(unwritten)?;
+    Ok(Kept {
+        sha512,
+        size,
+        modified: written(&meta),
+    })
+}
+
+fn too_large(name: &str) -> Error {
+    Error::BadValue {
+        key: name.to_string(),
+        reason: "larger than a friend can be sent",
+    }
+}
+
+/// Fails unless a file of this name can be sent to friends for this place.
+fn check_name(place: Place, name: &str) -> Result<()> {
+    let ending = match place {
+        Place::Mod => ".jar",
+        Place::ResourcePack | Place::Shader => ".zip",
+    };
+    let at = name.len().checked_sub(ending.len());
+    let ends = at.and_then(|at| name.get(at..));
+    if !ends.is_some_and(|end| end.eq_ignore_ascii_case(ending)) {
+        return Err(Error::NotContent);
+    }
+    // As the other side reads it, with a title that is in order.
+    let probe = File {
+        place,
+        name: name.to_string(),
+        title: shown_text(name),
+        number: None,
+        size: 0,
+        sha512: [0; 64],
+        must: false,
+        from: Source::Host,
+    };
+    match probe.is_sendable() {
+        true => Ok(()),
+        false => Err(Error::BadName(name.to_string())),
+    }
+}
+
+fn must_at_first(place: Place) -> bool {
+    place != Place::Shader
+}
+
+/// The order in which the places are listed.
+fn order(place: Place) -> u8 {
+    match place {
+        Place::Mod => 0,
+        Place::ResourcePack => 1,
+        Place::Shader => 2,
+    }
+}
+
+/// Whether the two would be one thing twice in a friend's game.
+fn is_same_thing(a: &Added, b: &Added) -> bool {
+    let project = |one: &Added| match &one.from {
+        AddedFrom::Modrinth { project, .. } => Some(project.clone()),
+        _ => None,
+    };
+    a.place == b.place
+        && (folded_name(&a.name) == folded_name(&b.name)
+            || a.sha512 == b.sha512
+            || (a.mod_id.is_some() && a.mod_id == b.mod_id)
+            || (project(a).is_some() && project(a) == project(b)))
+}
+
+fn position(chosen: &Chosen, place: Place, name: &str) -> Result<usize> {
+    let name_of = folded_name(name);
+    let found = chosen
+        .own
+        .iter()
+        .position(|one| one.place == place && folded_name(&one.name) == name_of);
+    found.ok_or_else(|| Error::BadName(name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_that_leads_elsewhere_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let other = state.join("other.json");
+        std::fs::create_dir_all(state.join("friends")).unwrap();
+        std::fs::write(&other, "{}").unwrap();
+        let friends = Friends::at(&state);
+
+        for id in ["..", ".", "", "a/..", "..\\a"] {
+            let forgotten = friends.forget(id);
+            assert!(matches!(forgotten, Err(Error::BadName(_))), "{id:?}");
+            assert!(friends.show(id, false).is_err(), "{id:?}");
+            assert!(other.exists(), "{id:?}");
+        }
+    }
+}

@@ -20,6 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{Zip, check_place, hold, open_file};
+use super::players::players_note;
 use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from, version};
 use super::update::projects_of;
 use super::{Pack, PackFile, PackNote, Read, Source};
@@ -507,6 +508,7 @@ impl Making<'_> {
             of_core: came.of_core,
             settings: Some(came.said),
             projects: projects_of(pack),
+            players: players_note(pack, &self.req.source, &self.tools.paths.state, &config.id),
         };
         let record = Record::of_pack(dir, &note);
         self.with.contents.note_new(&config.id, &record)

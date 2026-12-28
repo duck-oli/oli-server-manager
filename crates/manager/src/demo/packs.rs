@@ -269,6 +269,7 @@ fn read_of(mock: &Mock) -> Read {
         mods: mock.mods,
         bytes: mock.size_mb * MB,
         left_out: Vec::new(),
+        players: None,
     })
 }
 
@@ -285,6 +286,7 @@ fn of_file() -> Read {
         mods: 24,
         bytes: 61 * MB,
         left_out: Vec::new(),
+        players: None,
     })
 }
 

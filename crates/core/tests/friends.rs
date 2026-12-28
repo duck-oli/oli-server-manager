@@ -1,0 +1,1221 @@
+//! What a friend needs of a server, and what the host adds for friends only.
+//! Modrinth is a service that runs on this computer, and in place of Java runs
+//! `examples/fake_server.rs`: no real server is ever started.
+
+// Not all of it is for these tests.
+#[allow(dead_code)]
+mod fake;
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
+use mcsm_core::content::{Contents, Edit, Kind, Sha512 as Hash, Told};
+use mcsm_core::friends::{Defaults, Friends, Own, recommended_memory};
+use mcsm_core::http::Http;
+use mcsm_core::model::{ArclightLoader, ServerConfig, ServerKind};
+use mcsm_core::paths::Paths;
+use mcsm_core::store::Store;
+use mcsm_core::{CoreCtx, Error};
+use mcsm_link::{Loader, LoaderKind, Pack, Place, Source};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+/// The one server of most tests.
+const ID: &str = "a";
+const PATIENCE: Duration = Duration::from_secs(30);
+
+struct World {
+    paths: Paths,
+    store: Arc<Store>,
+    http: Arc<Http>,
+    server: PathBuf,
+    contents: Arc<Contents>,
+    friends: Friends,
+    /// The Modrinth of this computer, which knows what it was told of.
+    modrinth: MockServer,
+    dir: TempDir,
+}
+
+impl World {
+    /// A listed server of this kind with an empty folder, and a Modrinth that
+    /// knows no file.
+    async fn new(kind: ServerKind) -> World {
+        World::knowing(kind, &[]).await
+    }
+
+    /// The same, with a Modrinth that knows these.
+    async fn knowing(kind: ServerKind, known: &[Listed<'_>]) -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let store = Arc::new(Store::open(&paths).unwrap());
+        let server = dir.path().join("server");
+        store.add(&server, &config(kind)).unwrap();
+        let http = Http::new(&paths)
+            .unwrap()
+            .with_retry_delays([Duration::ZERO; 3]);
+        let http = Arc::new(http);
+        let modrinth = modrinth(known).await;
+        let contents = contents(&paths, &store, &http, &modrinth);
+        let friends = Friends::open(&paths);
+        World {
+            paths,
+            store,
+            http,
+            server,
+            contents,
+            friends,
+            modrinth,
+            dir,
+        }
+    }
+
+    /// The same as the app finds it when it is started again.
+    fn again(&self) -> Arc<Contents> {
+        contents(&self.paths, &self.store, &self.http, &self.modrinth)
+    }
+
+    fn put(&self, at: &str, bytes: &[u8]) -> PathBuf {
+        let file = self.server.join(at);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    /// A file of the host's own, outside the server's folder.
+    fn chosen(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let file = self.dir.path().join("chosen").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    fn add(&self, place: Place, name: &str, bytes: &[u8]) {
+        let own = Own::File(self.chosen(name, bytes));
+        self.friends.put(ID, place, own).unwrap();
+    }
+
+    /// The list, which the other side has to take as it is.
+    async fn pack(&self) -> Pack {
+        pack_of(&self.contents).await
+    }
+
+    fn bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        sent(&self.contents, bytes)
+    }
+}
+
+async fn pack_of(contents: &Arc<Contents>) -> Pack {
+    let pack = contents.for_friends(ID).await.unwrap();
+    let frame = pack.frame().unwrap();
+    let read = Pack::read(&frame[4..]).unwrap();
+    assert_eq!(read.left_out, 0, "the other side leaves something out");
+    assert_eq!(read, pack);
+    pack
+}
+
+/// What is sent for the file with these bytes.
+fn sent(contents: &Contents, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut file = contents.friends_bytes(sha512(bytes))?;
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).unwrap();
+    Some(read)
+}
+
+fn contents(
+    paths: &Paths,
+    store: &Arc<Store>,
+    http: &Arc<Http>,
+    modrinth: &MockServer,
+) -> Arc<Contents> {
+    let modrinth = Modrinth::at(http.clone(), format!("{}/v2", modrinth.uri()));
+    Contents::new(paths, store.clone(), http.clone(), modrinth)
+}
+
+fn config(kind: ServerKind) -> ServerConfig {
+    ServerConfig {
+        kind,
+        loader: (kind == ServerKind::Arclight).then_some(ArclightLoader::Forge),
+        ..fake::config(ID, "")
+    }
+}
+
+/// A file Modrinth has: these bytes, of the project of this id, with what it
+/// says of where the mod has to be.
+struct Listed<'a> {
+    bytes: &'a [u8],
+    project: &'a str,
+    environment: &'a str,
+}
+
+fn of<'a>(bytes: &'a [u8], project: &'a str, environment: &'a str) -> Listed<'a> {
+    Listed {
+        bytes,
+        project,
+        environment,
+    }
+}
+
+/// Where Modrinth has the file of a project.
+fn address(project: &str) -> String {
+    format!("https://cdn.modrinth.com/data/{project}/versions/{project}v1/{project}.jar")
+}
+
+fn version_json(listed: &Listed) -> Value {
+    let project = listed.project;
+    json!({
+        "id": format!("{project}v1"),
+        "project_id": project,
+        "version_number": "1.0",
+        "version_type": "release",
+        "date_published": "2026-12-01T12:00:00Z",
+        "game_versions": ["26.4.1"],
+        "loaders": ["fabric"],
+        "environment": listed.environment,
+        "dependencies": [],
+        "files": [{
+            "filename": format!("{project}.jar"),
+            "url": address(project),
+            "hashes": { "sha512": Hash(sha512(listed.bytes)).hex() },
+            "size": listed.bytes.len(),
+            "primary": true
+        }]
+    })
+}
+
+async fn modrinth(known: &[Listed<'_>]) -> MockServer {
+    let server = MockServer::start().await;
+    let versions: HashMap<String, Value> = known
+        .iter()
+        .map(|listed| (Hash(sha512(listed.bytes)).hex(), version_json(listed)))
+        .collect();
+    Mock::given(method("POST"))
+        .and(path("/v2/version_files"))
+        .respond_with(move |request: &Request| {
+            let asked: Value = serde_json::from_slice(&request.body).unwrap();
+            let asked = asked["hashes"].as_array().unwrap().clone();
+            let found: HashMap<String, Value> = asked
+                .iter()
+                .filter_map(|hash| {
+                    let hash = hash.as_str()?;
+                    Some((hash.to_string(), versions.get(hash)?.clone()))
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(found)
+        })
+        .mount(&server)
+        .await;
+    let projects: Vec<Value> = known
+        .iter()
+        .map(|listed| {
+            let id = listed.project;
+            json!({
+                "id": id,
+                "slug": id,
+                "title": format!("Title of {id}"),
+                "categories": [],
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/v2/projects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(projects))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn sha512(bytes: &[u8]) -> [u8; 64] {
+    Sha512::digest(bytes).into()
+}
+
+fn zipped(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, text) in entries {
+        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn fabric(id: &str, name: &str, environment: &str) -> Vec<u8> {
+    let text = json!({
+        "schemaVersion": 1,
+        "id": id,
+        "name": name,
+        "version": "1.2",
+        "environment": environment,
+    });
+    zipped(&[("fabric.mod.json", &text.to_string())])
+}
+
+fn jar(id: &str) -> Vec<u8> {
+    fabric(id, id, "*")
+}
+
+/// What Windows notes beside a file that a browser downloaded.
+fn downloaded(file: &Path, referrer: &str, host: &str) {
+    let stream = format!("{}:Zone.Identifier", file.display());
+    let noted =
+        format!("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl={referrer}\r\nHostUrl={host}\r\n");
+    fs::write(stream, noted).unwrap();
+}
+
+fn junction(link: &Path, to: &Path) {
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+fn names(pack: &Pack) -> Vec<&str> {
+    pack.files.iter().map(|file| file.name.as_str()).collect()
+}
+
+fn named<'a>(pack: &'a Pack, name: &str) -> &'a mcsm_link::File {
+    let found = pack.files.iter().find(|file| file.name == name);
+    found.unwrap_or_else(|| panic!("{name} is not in {:?}", names(pack)))
+}
+
+#[tokio::test]
+async fn a_mod_of_the_server_goes_to_friends_from_this_pc() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = fabric("menu", "Mod Menu", "*");
+    world.put("mods/menu.jar", &bytes);
+
+    let pack = world.pack().await;
+
+    assert_eq!(names(&pack), ["menu.jar"]);
+    let file = &pack.files[0];
+    assert_eq!(file.place, Place::Mod);
+    assert_eq!(file.title, "Mod Menu");
+    assert_eq!(file.number.as_deref(), Some("1.2"));
+    assert_eq!(file.size, bytes.len() as u64);
+    assert_eq!(file.sha512, sha512(&bytes));
+    assert!(file.must);
+    assert_eq!(file.from, Source::Host);
+    assert_eq!(pack.list, 1);
+    assert_eq!(pack.modpack, None);
+}
+
+#[tokio::test]
+async fn mods_that_are_off_plugins_and_data_packs_are_not_sent() {
+    let world = World::new(ServerKind::Arclight).await;
+    world.put("mods/on.jar", &jar("on"));
+    world.put("mods/off.jar.disabled", &jar("off"));
+    world.put("mods/notes.txt", b"not a mod");
+    world.put(
+        "plugins/plugin.jar",
+        &zipped(&[("plugin.yml", "name: p\n")]),
+    );
+    world.put(
+        "world/datapacks/data.zip",
+        &zipped(&[("pack.mcmeta", "{}")]),
+    );
+
+    assert_eq!(names(&world.pack().await), ["on.jar"]);
+
+    // A server that loads no mods sends none, whatever is in such a folder.
+    let paper = World::new(ServerKind::Paper).await;
+    paper.put("mods/a.jar", &jar("a"));
+    assert_eq!(names(&paper.pack().await), [""; 0]);
+}
+
+#[tokio::test]
+async fn what_modrinth_has_comes_from_there_and_what_it_calls_server_only_is_left_out() {
+    let environments = [
+        ("server", "server_only"),
+        ("dedicated", "dedicated_server_only"),
+        ("optional", "server_only_client_optional"),
+        ("either", "client_or_server"),
+        ("better", "client_or_server_prefers_both"),
+        ("both", "client_and_server"),
+        ("players", "client_only"),
+        ("unsure", "unknown"),
+    ];
+    let files: Vec<(&str, &str, Vec<u8>)> = environments
+        .iter()
+        .map(|&(id, environment)| (id, environment, jar(id)))
+        .collect();
+    let known: Vec<Listed> = files
+        .iter()
+        .map(|(id, environment, bytes)| of(bytes, id, environment))
+        .collect();
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    for (id, _, bytes) in &files {
+        world.put(&format!("mods/{id}.jar"), bytes);
+    }
+
+    let pack = world.pack().await;
+
+    let must: Vec<(&str, bool)> = pack
+        .files
+        .iter()
+        .map(|file| (file.name.as_str(), file.must))
+        .collect();
+    assert_eq!(
+        must,
+        [
+            ("better.jar", false),
+            ("both.jar", true),
+            ("either.jar", false),
+            ("optional.jar", false),
+            ("players.jar", true),
+            ("unsure.jar", true),
+        ]
+    );
+    let both = named(&pack, "both.jar");
+    assert_eq!(both.title, "Title of both");
+    assert_eq!(both.number.as_deref(), Some("1.0"));
+    assert_eq!(
+        both.from,
+        Source::Modrinth {
+            url: address("both"),
+            project: "both".to_string(),
+            version: "bothv1".to_string(),
+        }
+    );
+    // It is taken from Modrinth, and not from this PC.
+    assert_eq!(world.bytes(&files[5].2), None);
+}
+
+#[tokio::test]
+async fn a_record_without_the_address_of_its_file_is_asked_about_once_more() {
+    let bytes = jar("old");
+    let known = [of(&bytes, "old", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    let file = world.put("mods/old.jar", &bytes);
+    let meta = fs::metadata(&file).unwrap();
+    // As a version of the app before this one noted it.
+    let record = json!({
+        "schema": 1,
+        "files": { "mods/old.jar": {
+            "size": meta.len(),
+            "modified": meta.last_write_time(),
+            "sha512": Hash(sha512(&bytes)).hex(),
+            "project": "old",
+            "slug": "old",
+            "version": "oldv1",
+            "number": "1.0",
+            "title": "Old",
+            "asked": std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        }},
+    });
+    let folder = world.paths.state.join("content");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.json"), record.to_string()).unwrap();
+
+    let pack = world.pack().await;
+
+    assert!(
+        matches!(&pack.files[0].from, Source::Modrinth { url, .. } if *url == address("old")),
+        "{:?}",
+        pack.files[0].from
+    );
+    let asked = world.modrinth.received_requests().await.unwrap().len();
+    world.pack().await;
+    assert_eq!(
+        world.modrinth.received_requests().await.unwrap().len(),
+        asked
+    );
+}
+
+#[tokio::test]
+async fn a_mod_that_calls_itself_server_only_is_left_out() {
+    let toml = |test: &str| {
+        format!("[[mods]]\nmodId = \"m\"\nversion = \"1\"\ndisplayTest = \"{test}\"\n")
+    };
+    let server_only = toml("IGNORE_SERVER_VERSION");
+    let matched = toml("MATCH_VERSION");
+    let quilt = |environment: &str| {
+        let text = json!({
+            "quilt_loader": { "id": "q", "version": "1" },
+            "minecraft": { "environment": environment },
+        });
+        zipped(&[("quilt.mod.json", &text.to_string())])
+    };
+    for (kind, mods) in [
+        (
+            ServerKind::Fabric,
+            vec![
+                ("server.jar", fabric("s", "S", "server"), false),
+                ("client.jar", fabric("c", "C", "client"), true),
+                ("both.jar", jar("b"), true),
+                // Judged by what this server reads of it.
+                (
+                    "multi-server.jar",
+                    zipped(&[
+                        ("fabric.mod.json", r#"{"id":"x","environment":"server"}"#),
+                        ("META-INF/mods.toml", &matched),
+                    ]),
+                    false,
+                ),
+                (
+                    "multi-fabric.jar",
+                    zipped(&[
+                        ("fabric.mod.json", r#"{"id":"y","environment":"*"}"#),
+                        ("META-INF/mods.toml", &server_only),
+                    ]),
+                    true,
+                ),
+                // Nothing is told: it is sent.
+                ("silent.jar", zipped(&[("readme.txt", "hello")]), true),
+            ],
+        ),
+        (
+            ServerKind::Quilt,
+            vec![
+                ("server.jar", quilt("dedicated_server"), false),
+                ("both.jar", quilt("*"), true),
+                ("fabric.jar", fabric("f", "F", "server"), false),
+            ],
+        ),
+        (
+            ServerKind::Forge,
+            vec![
+                (
+                    "server.jar",
+                    zipped(&[("META-INF/mods.toml", &server_only)]),
+                    false,
+                ),
+                (
+                    "both.jar",
+                    zipped(&[("META-INF/mods.toml", &matched)]),
+                    true,
+                ),
+            ],
+        ),
+        (
+            ServerKind::NeoForge,
+            vec![
+                (
+                    "server.jar",
+                    zipped(&[("META-INF/neoforge.mods.toml", &server_only)]),
+                    false,
+                ),
+                (
+                    "both.jar",
+                    zipped(&[("META-INF/neoforge.mods.toml", &matched)]),
+                    true,
+                ),
+            ],
+        ),
+    ] {
+        let world = World::new(kind).await;
+        for (name, bytes, _) in &mods {
+            world.put(&format!("mods/{name}"), bytes);
+        }
+        let pack = world.pack().await;
+        for (name, _, sent) in &mods {
+            let is_sent = names(&pack).contains(name);
+            assert_eq!(is_sent, *sent, "{kind:?} {name}: {:?}", names(&pack));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_from_curseforge_is_never_sent_from_this_pc() {
+    let [paged, searched, listed] = ["paged", "searched", "listed"].map(jar);
+    let known = [of(&listed, "listed", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    let page = "https://www.curseforge.com/minecraft/mc-mods/jei/files/1";
+    let files = "https://edge.forgecdn.net/files/1/a.jar";
+    downloaded(&world.put("mods/paged.jar", &paged), page, files);
+    let front = "https://www.curseforge.com/";
+    downloaded(&world.put("mods/searched.jar", &searched), front, files);
+    downloaded(&world.put("mods/listed.jar", &listed), page, files);
+
+    let pack = world.pack().await;
+
+    assert_eq!(
+        named(&pack, "paged.jar").from,
+        Source::Web {
+            page: page.to_string()
+        }
+    );
+    // Where no page is known, the search of the app's with the name.
+    assert_eq!(
+        named(&pack, "searched.jar").from,
+        Source::Web {
+            page: "https://www.curseforge.com/minecraft/search?class=mc-mods&search=searched"
+                .to_string()
+        }
+    );
+    // What Modrinth has too is taken from there.
+    assert!(matches!(
+        named(&pack, "listed.jar").from,
+        Source::Modrinth { .. }
+    ));
+    for bytes in [&paged, &searched, &listed] {
+        assert_eq!(world.bytes(bytes), None);
+    }
+}
+
+#[tokio::test]
+async fn files_under_names_that_would_not_do_are_left_out() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.put(
+        "mods/good.jar",
+        &fabric("g", &format!("Line\none\u{202e} {}", "가".repeat(300)), "*"),
+    );
+    world.put("mods/SHORT~1.jar", &jar("short"));
+    world.put("mods/turn\u{202e}ed.jar", &jar("turned"));
+    world.put(&format!("mods/{}.jar", "n".repeat(200)), &jar("long"));
+
+    let pack = world.pack().await;
+
+    assert_eq!(names(&pack), ["good.jar"]);
+    let title = &pack.files[0].title;
+    assert_eq!(title.chars().count(), 200);
+    assert!(title.starts_with("Lineone 가"), "{title}");
+}
+
+#[tokio::test]
+async fn the_list_is_numbered_anew_only_when_what_friends_get_changes() {
+    let world = World::new(ServerKind::Fabric).await;
+    let file = world.put("mods/a.jar", &jar("a"));
+    assert_eq!(world.pack().await.list, 1);
+    assert_eq!(world.pack().await.list, 1);
+    // Nothing that friends get is different.
+    world.put("mods/b.jar.disabled", &jar("b"));
+    world.put("plugins/c.jar", &jar("c"));
+    let friends = &world.friends;
+    friends.show(ID, false).unwrap();
+    friends.show(ID, true).unwrap();
+    assert_eq!(world.pack().await.list, 1);
+    // Nor after the app was started again.
+    let again = world.again();
+    assert_eq!(pack_of(&again).await.list, 1);
+
+    fs::rename(&file, world.server.join("mods/a.jar.disabled")).unwrap();
+    assert_eq!(pack_of(&again).await.list, 2);
+    fs::rename(world.server.join("mods/a.jar.disabled"), &file).unwrap();
+    assert_eq!(pack_of(&again).await.list, 3);
+    let defaults = Defaults {
+        memory_mb: Some(8192),
+        ..Defaults::default()
+    };
+    friends.set_defaults(ID, defaults).unwrap();
+    assert_eq!(pack_of(&again).await.list, 4);
+}
+
+#[tokio::test]
+async fn a_file_that_was_hashed_is_not_read_again() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = jar("a");
+    let file = world.put("mods/a.jar", &bytes);
+    assert_eq!(world.pack().await.files[0].sha512, sha512(&bytes));
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    // Other bytes of the same size and time, which nobody who goes by those
+    // can tell apart.
+    fs::write(&file, vec![0; bytes.len()]).unwrap();
+    let written = File::options().write(true).open(&file).unwrap();
+    written.set_modified(modified).unwrap();
+
+    assert_eq!(world.pack().await.files[0].sha512, sha512(&bytes));
+    assert_eq!(
+        pack_of(&world.again()).await.files[0].sha512,
+        sha512(&bytes)
+    );
+}
+
+#[tokio::test]
+async fn bytes_are_given_only_for_a_file_on_a_list_of_a_server_that_is_shown() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = jar("a");
+    world.put("mods/a.jar", &bytes);
+    // No list was given yet.
+    assert_eq!(world.bytes(&bytes), None);
+    world.pack().await;
+    assert_eq!(world.bytes(&bytes), Some(bytes.clone()));
+    assert_eq!(world.bytes(b"another file"), None);
+
+    world.friends.show(ID, false).unwrap();
+    assert_eq!(world.bytes(&bytes), None);
+    world.friends.show(ID, true).unwrap();
+    assert_eq!(world.bytes(&bytes), Some(bytes.clone()));
+
+    // What the list no longer has is not sent for it.
+    fs::remove_file(world.server.join("mods/a.jar")).unwrap();
+    world.put("mods/b.jar.disabled", &bytes);
+    world.pack().await;
+    assert_eq!(world.bytes(&bytes), None);
+
+    // Nor anything of a server that is listed no more.
+    world.put("mods/c.jar", &bytes);
+    world.pack().await;
+    world.store.forget(ID).unwrap();
+    assert_eq!(world.bytes(&bytes), None);
+}
+
+#[tokio::test]
+async fn a_file_that_changed_since_it_was_listed_is_not_sent() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = jar("a");
+    let file = world.put("mods/a.jar", &bytes);
+    world.pack().await;
+
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    fs::write(&file, vec![0; bytes.len()]).unwrap();
+    let written = File::options().write(true).open(&file).unwrap();
+    written.set_modified(later).unwrap();
+    drop(written);
+
+    assert_eq!(world.bytes(&bytes), None);
+}
+
+#[tokio::test]
+async fn no_link_is_followed_to_a_mod() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = jar("a");
+    let file = world.put("mods/a.jar", &bytes);
+    world.pack().await;
+
+    // The folder is moved away and a link put in its place: the very file is
+    // still reached by the same path.
+    let elsewhere = world.dir.path().join("elsewhere");
+    fs::rename(file.parent().unwrap(), &elsewhere).unwrap();
+    junction(&world.server.join("mods"), &elsewhere);
+
+    assert_eq!(world.bytes(&bytes), None);
+    let listed = world.contents.for_friends(ID).await;
+    assert!(matches!(listed, Err(Error::Link { .. })), "{listed:?}");
+}
+
+#[tokio::test]
+async fn files_for_friends_only_are_kept_by_the_app_and_sent() {
+    let world = World::new(ServerKind::Fabric).await;
+    let menu = fabric("menu", "Mod Menu", "client");
+    let [fresh, shine] = [
+        zipped(&[("pack.mcmeta", "{}"), ("a", "1")]),
+        zipped(&[("shaders/a", "2")]),
+    ];
+    world.add(Place::Mod, "menu.jar", &menu);
+    world.add(Place::ResourcePack, "fresh.zip", &fresh);
+    world.add(Place::Shader, "shine.zip", &shine);
+    // Copies: what the host chose may go, and nothing is in the server.
+    fs::remove_dir_all(world.dir.path().join("chosen")).unwrap();
+    assert!(!world.server.join("mods").exists());
+
+    let pack = world.pack().await;
+
+    let listed: Vec<(Place, &str, &str, bool)> = pack
+        .files
+        .iter()
+        .map(|file| (file.place, &*file.name, &*file.title, file.must))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (Place::Mod, "menu.jar", "Mod Menu", true),
+            (Place::ResourcePack, "fresh.zip", "fresh.zip", true),
+            (Place::Shader, "shine.zip", "shine.zip", false),
+        ]
+    );
+    assert!(pack.files.iter().all(|file| file.from == Source::Host));
+    assert_eq!(world.bytes(&menu), Some(menu.clone()));
+    assert_eq!(world.bytes(&fresh), Some(fresh.clone()));
+
+    let friends = &world.friends;
+    friends.must(ID, Place::Mod, "menu.jar", false).unwrap();
+    friends.must(ID, Place::Shader, "SHINE.zip", true).unwrap();
+    friends
+        .take_out(ID, Place::ResourcePack, "fresh.zip")
+        .unwrap();
+
+    let own: Vec<(String, bool)> = friends
+        .own(ID)
+        .unwrap()
+        .into_iter()
+        .map(|added| (added.name, added.must))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            ("menu.jar".to_string(), false),
+            ("shine.zip".to_string(), true)
+        ]
+    );
+    let changed = world.pack().await;
+    assert_eq!(names(&changed), ["menu.jar", "shine.zip"]);
+    assert_eq!(changed.list, pack.list + 1);
+    assert_eq!(world.bytes(&fresh), None);
+    let gone = friends.take_out(ID, Place::ResourcePack, "fresh.zip");
+    assert!(gone.is_err(), "{gone:?}");
+}
+
+#[tokio::test]
+async fn a_file_of_a_name_that_is_there_takes_its_place() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.add(Place::Mod, "menu.jar", &fabric("menu", "Old", "client"));
+    world
+        .friends
+        .must(ID, Place::Mod, "menu.jar", false)
+        .unwrap();
+
+    world.add(Place::Mod, "Menu.jar", &fabric("menu", "New", "client"));
+
+    let pack = world.pack().await;
+    assert_eq!(names(&pack), ["Menu.jar"]);
+    assert_eq!(pack.files[0].title, "New");
+    assert!(!pack.files[0].must, "what was chosen for it stays");
+}
+
+#[tokio::test]
+async fn what_the_server_has_too_is_one_entry() {
+    let same = jar("same");
+    let server_menu = fabric("menu", "Menu 1", "*");
+    let known = [of(&same, "same", "client_or_server")];
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    world.put("mods/same.jar", &same);
+    world.put("mods/menu-1.jar", &server_menu);
+    world.put("mods/other.jar", &jar("other"));
+    // The very file under another name, the same mod in another version, and
+    // another file under a name the server has.
+    world.add(Place::Mod, "copy.jar", &same);
+    world.add(Place::Mod, "menu-2.jar", &fabric("menu", "Menu 2", "*"));
+    world.add(Place::Mod, "other.jar", &jar("unlike"));
+
+    let pack = world.pack().await;
+
+    assert_eq!(names(&pack), ["menu-1.jar", "other.jar", "same.jar"]);
+    assert_eq!(named(&pack, "other.jar").sha512, sha512(&jar("other")));
+    // The host said friends must have it.
+    assert!(named(&pack, "same.jar").must);
+    world
+        .friends
+        .must(ID, Place::Mod, "copy.jar", false)
+        .unwrap();
+    assert!(!named(&world.pack().await, "same.jar").must);
+}
+
+#[tokio::test]
+async fn a_file_for_friends_from_curseforge_is_not_sent_from_this_pc() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = zipped(&[("a", "1")]);
+    let file = world.chosen("Fresh Animations.zip", &bytes);
+    let front = "https://www.curseforge.com/";
+    downloaded(&file, front, "https://edge.forgecdn.net/a.zip");
+    world
+        .friends
+        .put(ID, Place::ResourcePack, Own::File(file))
+        .unwrap();
+
+    let pack = world.pack().await;
+
+    assert_eq!(
+        pack.files[0].from,
+        Source::Web {
+            page: "https://www.curseforge.com/minecraft/search?class=texture-packs&search=Fresh+Animations.zip"
+                .to_string()
+        }
+    );
+    assert_eq!(world.bytes(&bytes), None);
+}
+
+#[tokio::test]
+async fn a_version_of_modrinth_can_be_added_for_friends() {
+    let world = World::new(ServerKind::Fabric).await;
+    let version = Version {
+        id: "v1".to_string(),
+        project: "sodium".to_string(),
+        number: "0.8".to_string(),
+        channel: Channel::Release,
+        published: std::time::SystemTime::UNIX_EPOCH,
+        games: Vec::new(),
+        loaders: Vec::new(),
+        environment: Some("client_only".to_string()),
+        needs: Vec::new(),
+        files: vec![VersionFile {
+            name: "sodium.jar".to_string(),
+            url: address("sodium"),
+            sha512: Hash([7; 64]),
+            size: 10,
+        }],
+    };
+    let title = "Sodium".to_string();
+    let own = Own::Modrinth { title, version };
+
+    world.friends.put(ID, Place::Mod, own).unwrap();
+
+    let pack = world.pack().await;
+    let file = named(&pack, "sodium.jar");
+    assert_eq!(
+        (&*file.title, file.number.as_deref()),
+        ("Sodium", Some("0.8"))
+    );
+    assert_eq!((file.size, file.sha512), (10, [7; 64]));
+    assert_eq!(
+        file.from,
+        Source::Modrinth {
+            url: address("sodium"),
+            project: "sodium".to_string(),
+            version: "v1".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_given_to_friends_is_not_added() {
+    let world = World::new(ServerKind::Fabric).await;
+    let friends = &world.friends;
+    let zip = zipped(&[("a", "1")]);
+    let put = |place, name: &str| friends.put(ID, place, Own::File(world.chosen(name, &zip)));
+
+    for (place, name) in [
+        (Place::Mod, "a.zip"),
+        (Place::ResourcePack, "a.jar"),
+        (Place::Shader, "a.txt"),
+    ] {
+        let refused = put(place, name);
+        assert!(
+            matches!(refused, Err(Error::NotContent)),
+            "{name}: {refused:?}"
+        );
+    }
+    for name in ["SHORT~1.jar", "a\u{202e}b.jar"] {
+        let refused = put(Place::Mod, name);
+        assert!(
+            matches!(refused, Err(Error::BadName(_))),
+            "{name}: {refused:?}"
+        );
+    }
+    let folder = world.dir.path().join("chosen/folder.jar");
+    fs::create_dir_all(&folder).unwrap();
+    assert!(friends.put(ID, Place::Mod, Own::File(folder)).is_err());
+
+    assert_eq!(friends.own(ID).unwrap(), []);
+}
+
+#[tokio::test]
+async fn the_recommended_settings_are_sieved_before_they_are_sent() {
+    let world = World::new(ServerKind::Fabric).await;
+    let pack = world.pack().await;
+    assert_eq!((pack.memory_mb, pack.jvm), (2048, Vec::new()));
+    world.put("mods/a.jar", &jar("a"));
+    assert_eq!(world.pack().await.memory_mb, 4096);
+    assert_eq!(recommended_memory(101), 6144);
+
+    let chosen = Defaults {
+        loader: None,
+        memory_mb: Some(100),
+        jvm: " -XX:+UseZGC  -javaagent:a.jar\n-Xss1M -Xmx9G".to_string(),
+    };
+    world.friends.set_defaults(ID, chosen.clone()).unwrap();
+
+    assert_eq!(world.friends.defaults(ID).unwrap(), chosen);
+    let pack = world.pack().await;
+    assert_eq!(pack.memory_mb, 512);
+    assert_eq!(pack.jvm, ["-XX:+UseZGC", "-Xss1M"]);
+}
+
+#[tokio::test]
+async fn the_loader_of_a_server_without_mods_is_fabric_once_friends_are_given_a_mod() {
+    let loader = |kind, version: Option<&str>| {
+        Some(Loader {
+            kind,
+            version: version.map(str::to_string),
+        })
+    };
+    let paper = World::new(ServerKind::Paper).await;
+    let of_paper = || paper.contents.friends_loader(ID).unwrap();
+    assert_eq!(of_paper(), None);
+    paper.add(Place::ResourcePack, "a.zip", &zipped(&[("a", "1")]));
+    assert_eq!(of_paper(), None);
+    paper.add(Place::Mod, "a.jar", &jar("a"));
+    assert_eq!(of_paper(), loader(LoaderKind::Fabric, None));
+    let chosen = Defaults {
+        loader: Some("0.18.4".to_string()),
+        ..Defaults::default()
+    };
+    paper.friends.set_defaults(ID, chosen.clone()).unwrap();
+    assert_eq!(of_paper(), loader(LoaderKind::Fabric, Some("0.18.4")));
+
+    // A server with mods has its own, of the version it has.
+    for (kind, of_link) in [
+        (ServerKind::Fabric, LoaderKind::Fabric),
+        (ServerKind::Quilt, LoaderKind::Quilt),
+        (ServerKind::Forge, LoaderKind::Forge),
+        (ServerKind::NeoForge, LoaderKind::NeoForge),
+    ] {
+        let world = World::new(kind).await;
+        let found = world.contents.friends_loader(ID).unwrap();
+        assert_eq!(found, loader(of_link, Some("7")), "{kind:?}");
+        world.friends.set_defaults(ID, chosen.clone()).unwrap();
+        let found = world.contents.friends_loader(ID).unwrap();
+        assert_eq!(found, loader(of_link, Some("0.18.4")), "{kind:?}");
+    }
+    // The build of Arclight is not that of its mod loader.
+    let arclight = World::new(ServerKind::Arclight).await;
+    let found = arclight.contents.friends_loader(ID).unwrap();
+    assert_eq!(found, loader(LoaderKind::Forge, None));
+}
+
+#[tokio::test]
+async fn what_was_chosen_goes_with_a_server_that_is_removed() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.add(Place::Mod, "a.jar", &jar("a"));
+    world.friends.show(ID, false).unwrap();
+    let chosen = Defaults {
+        memory_mb: Some(8192),
+        ..Defaults::default()
+    };
+    world.friends.set_defaults(ID, chosen).unwrap();
+    world.pack().await;
+
+    // As the manager does it.
+    world.store.forget(ID).unwrap();
+    world.contents.forget(ID);
+
+    assert_eq!(world.friends.own(ID).unwrap(), []);
+    assert!(world.friends.shown(ID));
+    assert_eq!(world.friends.defaults(ID).unwrap(), Defaults::default());
+    let kept = world.paths.state.join("friends");
+    let left: Vec<_> = fs::read_dir(&kept).into_iter().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
+    let listed = world.contents.for_friends(ID).await;
+    assert!(matches!(listed, Err(Error::UnknownServer(_))), "{listed:?}");
+}
+
+#[tokio::test]
+async fn a_record_of_the_choices_that_cannot_be_read_hides_the_server() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.add(Place::Mod, "a.jar", &jar("a"));
+    let record = world.paths.state.join("friends/a.json");
+    fs::write(&record, "not a record").unwrap();
+
+    let friends = &world.friends;
+    assert!(!friends.shown(ID));
+    assert!(friends.own(ID).is_err());
+    assert!(friends.show(ID, true).is_err());
+    assert!(world.contents.for_friends(ID).await.is_err());
+    // Nothing was written over what the host chose.
+    assert_eq!(fs::read_to_string(&record).unwrap(), "not a record");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_changes_that_wait_on_a_running_server_the_list_is_of_what_runs() {
+    let world = World::new(ServerKind::Fabric).await;
+    let [off, out] = [jar("off"), jar("out")];
+    world.put("mods/off.jar", &off);
+    world.put("mods/out.jar", &out);
+    let running = Running::start(&world).await;
+    let before = world.pack().await;
+
+    let listed = world.contents.list(ID, Kind::Mod).await.unwrap();
+    let at = |name: &str| {
+        let item = listed.iter().find(|item| item.file == name).unwrap();
+        item.at.clone()
+    };
+    let edits = vec![Edit::Off(at("off.jar")), Edit::Out(at("out.jar"))];
+    let done = world
+        .contents
+        .change(
+            &running.backups,
+            ID,
+            edits,
+            Arc::new(|_, _| {}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.told, Told::AtNextStart);
+
+    let during = world.pack().await;
+    assert_eq!(names(&during), ["off.jar", "out.jar"]);
+    assert_eq!(during.list, before.list);
+    assert_eq!(world.bytes(&off), Some(off.clone()));
+    assert_eq!(world.bytes(&out), Some(out.clone()));
+
+    running.stop().await;
+    world.contents.apply(&running.backups, ID).await.unwrap();
+    let after = world.pack().await;
+    assert_eq!(names(&after), [""; 0]);
+    assert_eq!(after.list, before.list + 1);
+}
+
+/// The server of a world, running a program in the place of Java.
+struct Running {
+    supervisor: Arc<mcsm_core::run::Supervisor>,
+    backups: Arc<mcsm_core::backup::Backups>,
+    server: PathBuf,
+    java: PathBuf,
+}
+
+impl Running {
+    async fn start(world: &World) -> Running {
+        use mcsm_core::run::{Options, RunState, Supervisor};
+        let (paths, http) = (&world.paths, &world.http);
+        let ctx = CoreCtx {
+            paths: paths.clone(),
+            contents: world.contents.clone(),
+            store: world.store.clone(),
+            java: Arc::new(mcsm_core::java::JavaStore::new(paths)),
+            catalog: mcsm_core::catalog::Catalog::open(paths, http.clone()),
+            jobs: Arc::new(mcsm_core::jobs::Jobs::new()),
+            layout: Arc::new(mcsm_core::layout::LayoutStore::open(paths)),
+            plans: Arc::new(mcsm_core::plans::PlanStore::open(paths)),
+            cores: mcsm_core::cores::Cores::open(paths),
+            reach: mcsm_core::reach::Reach::open(paths),
+            http: http.clone(),
+        };
+        let options = Options {
+            stop_limit: PATIENCE,
+            free_memory_mb: Arc::new(|| Some(64_000)),
+            look_interval: Duration::from_millis(20),
+            count_interval: 20 * PATIENCE,
+            program_data: None,
+            ..Options::default()
+        };
+        let supervisor = Supervisor::with_options(ctx.clone(), options);
+        let backups = mcsm_core::backup::Backups::new(ctx, supervisor.clone());
+
+        let server = world.server.clone();
+        fs::write(server.join("server.jar"), "").unwrap();
+        // For the fake server, which holds nothing of the game: nobody agrees
+        // to anything here.
+        fs::write(server.join("eula.txt"), "eula=true\n").unwrap();
+        let settings = format!("server-ip=127.0.0.1\nserver-port={}\n", fake::free_port());
+        fs::write(server.join("server.properties"), settings).unwrap();
+        let java = fake::java_exe(paths);
+        fs::create_dir_all(java.parent().unwrap()).unwrap();
+        fs::write(&java, fake::fake_server()).unwrap();
+        supervisor.start(ID, false).await.unwrap();
+        let mut state = supervisor.state(ID);
+        let reached = state.wait_for(|now| matches!(now.state, RunState::Running { .. }));
+        tokio::time::timeout(PATIENCE, reached)
+            .await
+            .expect("it does not come to run")
+            .unwrap();
+        Running {
+            supervisor,
+            backups,
+            server,
+            java,
+        }
+    }
+
+    async fn stop(&self) {
+        self.supervisor.stop(ID).await.unwrap();
+        let mut state = self.supervisor.state(ID);
+        let off = state.wait_for(|now| now.state.is_off());
+        tokio::time::timeout(PATIENCE, off)
+            .await
+            .expect("it does not end")
+            .unwrap();
+    }
+}
+
+impl Drop for Running {
+    /// Ends the server, also when the test failed.
+    fn drop(&mut self) {
+        let _ = fs::write(self.server.join("end-of-test"), "");
+        let start = std::time::Instant::now();
+        // The file of a running program cannot be removed.
+        while self.java.exists() && fs::remove_file(&self.java).is_err() {
+            if start.elapsed() > PATIENCE {
+                assert!(std::thread::panicking(), "a fake server is still running");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
+    let server_mod = fabric("shared", "Shared", "*");
+    let optional = jar("optional");
+    let server_side = jar("admin");
+    let world = World::new(ServerKind::Fabric).await;
+    world.put("mods/shared.jar", &server_mod);
+    world.put("mods/optional.jar", &optional);
+    world.put("mods/admin.jar", &server_side);
+    let file = |at: &str, project: &str, optional: bool| {
+        json!({
+            "at": at,
+            "url": format!("https://cdn.modrinth.com/data/{project}/versions/v/x.jar"),
+            "sha512": Hash([project.len() as u8; 64]).hex(),
+            "size": 5,
+            "optional": optional,
+        })
+    };
+    let mut files = vec![
+        file("mods/sodium.jar", "sodium", false),
+        file("mods/maybe.jar", "maybe", true),
+        file("resourcepacks/pretty.zip", "prettier", false),
+        file("shaderpacks/shine.zip", "shines", true),
+        // Named as a mod of the server is, and nowhere a friend can take it.
+        file("mods/SHARED.jar", "another", false),
+        file("config/a.toml", "configs", false),
+    ];
+    files.push(json!({
+        "at": "mods/elsewhere.jar",
+        "url": "https://github.com/a/elsewhere.jar",
+        "sha512": Hash([9; 64]).hex(),
+        "size": 5,
+        "optional": false,
+    }));
+    let pack = |game: &str| {
+        json!({ "schema": 1, "files": {}, "pack": {
+            "project": null, "slug": null, "name": "Cobble", "version": null,
+            "number": "1.2", "files": {},
+            "players": {
+                "game": game,
+                "kind": ServerKind::Fabric,
+                "size": 5,
+                "sha512": Hash([1; 64]).hex(),
+                "url": null,
+                "not_for_players": [Hash(sha512(&server_side)).hex()],
+                "optional": [Hash(sha512(&optional)).hex()],
+                "files": files,
+            },
+        }})
+    };
+    let folder = world.paths.state.join("content");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.json"), pack("26.4.1").to_string()).unwrap();
+
+    let told = world.pack().await;
+
+    let listed: Vec<(Place, &str, bool)> = told
+        .files
+        .iter()
+        .map(|file| (file.place, file.name.as_str(), file.must))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (Place::Mod, "maybe.jar", false),
+            (Place::Mod, "optional.jar", false),
+            (Place::Mod, "shared.jar", true),
+            (Place::Mod, "sodium.jar", true),
+            (Place::ResourcePack, "pretty.zip", true),
+            (Place::Shader, "shine.zip", false),
+        ]
+    );
+    // Its file was a file of the user's, of which no copy is there.
+    assert_eq!(told.modpack, None);
+
+    // The server has another game by now: the mods would not load there.
+    fs::write(folder.join("a.json"), pack("1.20.1").to_string()).unwrap();
+    let older = pack_of(&world.again()).await;
+    assert_eq!(
+        names(&older),
+        ["optional.jar", "shared.jar", "pretty.zip", "shine.zip"]
+    );
+}

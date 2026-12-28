@@ -3,6 +3,7 @@
 mod about;
 mod archive;
 mod make;
+mod players;
 pub mod read;
 mod tell;
 mod update;
@@ -19,6 +20,8 @@ use crate::model::ServerKind;
 pub use about::{PackAbout, pack_about, read_kept};
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
+pub use players::{Players, PlayersFile};
+pub(crate) use players::{PlayersNote, players_dir};
 pub use read::read;
 pub(crate) use update::claiming_what_is_there;
 pub use update::{
@@ -56,6 +59,9 @@ pub struct Pack {
     /// What the pack holds that a server does not get, sorted. A folder of what
     /// the server is started from is named once.
     pub left_out: Vec<String>,
+    /// What the pack says of a player's game. `None` of a server pack, which
+    /// says nothing of it.
+    pub players: Option<Players>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,4 +125,7 @@ pub(crate) struct PackNote {
     /// address told: by this an update knows a mod again under another name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, String>,
+    /// What the pack has for a player's game, for what friends are sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub players: Option<PlayersNote>,
 }
