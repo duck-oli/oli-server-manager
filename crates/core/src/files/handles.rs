@@ -445,7 +445,7 @@ fn final_path(file: &File) -> std::io::Result<PathBuf> {
     Ok(OsString::from_wide(&path[..length]).into())
 }
 
-pub(super) fn stamp(path: &Path) -> Result<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Result<Stamp> {
     open_attributes(path)
         .and_then(|file| stamp_of(&file))
         .map_err(|error| failed(path, error))

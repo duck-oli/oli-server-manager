@@ -10,6 +10,10 @@ use super::PieceId;
 pub struct Weighed {
     pub id: String,
     pub at: SystemTime,
+    /// Counts up with each backup that is made: the one made last has the highest,
+    /// whatever the clock said. `None` for one from before that was written,
+    /// which was made before all that have one.
+    pub number: Option<u64>,
     pub kept: bool,
     /// Each with what it takes on the disk.
     pub pieces: Vec<(PieceId, u64)>,
@@ -114,14 +118,31 @@ pub fn over_total(
     gone
 }
 
-/// All but the kept ones and the newest, the oldest first.
+/// All but the kept ones and the one made last, the oldest first. The one with
+/// the highest number may be the last, and so may the one with the latest time:
+/// both stay.
 fn removable(all: &[Weighed]) -> Vec<&Weighed> {
+    let last = [
+        all.iter().max_by_key(|backup| made(backup)),
+        all.iter().max_by_key(|backup| latest(backup)),
+    ];
+    let is_last = |backup: &Weighed| last.iter().flatten().any(|last| last.id == backup.id);
     let mut oldest_first: Vec<&Weighed> = all.iter().collect();
+    oldest_first.sort_by(|a, b| latest(a).cmp(&latest(b)));
+    oldest_first.retain(|backup| !backup.kept && !is_last(backup));
     oldest_first
-        .sort_by(|a, b| (a.at, super::auto::order(&a.id)).cmp(&(b.at, super::auto::order(&b.id))));
-    oldest_first.pop();
-    oldest_first.retain(|backup| !backup.kept);
-    oldest_first
+}
+
+/// What backups are sorted by, the oldest first.
+fn latest(backup: &Weighed) -> (SystemTime, (usize, &str)) {
+    (backup.at, super::auto::order(&backup.id))
+}
+
+/// What tells which backup was made last, however the clock was set: its number.
+/// Those without one go by their time, before all that have one. Numbers that
+/// were counted in another folder tell nothing, so the time is asked as well.
+pub(super) fn made(backup: &Weighed) -> (Option<u64>, SystemTime, (usize, &str)) {
+    (backup.number, backup.at, super::auto::order(&backup.id))
 }
 
 /// The pieces of a backup, one that it uses more than once only once.

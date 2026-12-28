@@ -597,6 +597,7 @@ impl Store {
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(&config.id)?;
+        self.refuse_unfinished(&config.id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
         edit_server_json(&file, &config.id, true, |written| {
@@ -619,6 +620,7 @@ impl Store {
     pub fn change(&self, id: &str, change: impl Fn(&mut ServerConfig)) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(id)?;
+        self.refuse_unfinished(id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
         edit_server_json(&file, id, false, |written| {
@@ -651,6 +653,7 @@ impl Store {
     pub(crate) fn mark_settings_ready(&self, id: &str) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(id)?;
+        self.refuse_unfinished(id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
         edit_server_json(&file, id, false, |written| {
@@ -680,6 +683,7 @@ impl Store {
         let _listing = self.listing();
         // Kept meanwhile, so that it is neither started nor trashed.
         let (Entry { dir, .. }, _reservation) = Store::reserve(self, id, Use::Running)?;
+        self.refuse_unfinished(id, &dir)?;
         // Held from before it is looked at until it is written to, so that it
         // stays the folder that was looked at.
         let _held = hold_server(&dir, id)?;
@@ -730,7 +734,7 @@ impl Store {
 
     /// Refuses a server whose folder is between how it was and a backup. Until that
     /// is finished or taken back nothing else is done with it: it is not started,
-    /// backed up, changed or removed.
+    /// backed up, changed or removed, and its settings are not written.
     fn refuse_unfinished(&self, id: &str, dir: &Path) -> Result<()> {
         match is_unfinished(&self.paths.state, id, dir) {
             true => Err(Error::RestoreUnfinished(id.to_string())),
@@ -783,6 +787,21 @@ impl Store {
         let (_held, dir) = hold_dir(&dir)?;
         let id = id.to_string();
         work(&read_server(Entry { id, dir })?)
+    }
+
+    /// `with_server` for whoever writes into the folder for the user. Not into one
+    /// that a backup is being put back into, or was when the app ended: what is
+    /// written there can go with what is taken back, or keep it from being taken
+    /// back.
+    pub fn with_server_to_write<T>(
+        &self,
+        id: &str,
+        work: impl FnOnce(&Server) -> Result<T>,
+    ) -> Result<T> {
+        self.with_server(id, |server| {
+            self.refuse_unfinished(id, &server.dir)?;
+            work(server)
+        })
     }
 
     fn reserve<S: Deref<Target = Store>>(
@@ -2145,11 +2164,27 @@ mod tests {
         assert!(refused(store.trash("a")));
         assert!(calls.lock().unwrap().is_empty());
         assert!(refused(store.reserve_change("a").map(drop)));
+        // Nor are its settings written: taking back puts back those from before.
+        let settings = std::fs::read(resolved(&tmp).join("a").join(SERVER_FILE)).unwrap();
+        assert!(refused(store.update(&config("a"))));
+        assert!(refused(store.change("a", |config| config.memory_mb = 1)));
+        assert!(refused(store.mark_settings_ready("a")));
+        assert!(refused(store.accept_eula("a")));
+        // Nor does anyone write into its folder for the user.
+        assert!(refused(store.with_server_to_write("a", |_| Ok(()))));
+        store.with_server("a", |_| Ok(())).unwrap();
+        assert!(!resolved(&tmp).join("a").join("eula.txt").exists());
+        let now = std::fs::read(resolved(&tmp).join("a").join(SERVER_FILE)).unwrap();
+        assert_eq!(now, settings);
         // Only whoever makes it whole again takes it.
         store.reserve_mending("a").unwrap();
         assert_eq!(store.ids(), ["a"]);
 
         std::fs::remove_file(&record).unwrap();
+        store.with_server_to_write("a", |_| Ok(())).unwrap();
+        store.change("a", |config| config.memory_mb = 1).unwrap();
+        store.mark_settings_ready("a").unwrap();
+        store.update(&config("a")).unwrap();
         store.reserve_change("a").unwrap();
         store.forget("a").unwrap();
     }
