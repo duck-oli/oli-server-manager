@@ -221,7 +221,7 @@ pub(super) fn has_link(path: &Path) -> std::io::Result<bool> {
 
 /// Opens what is at `path`, which must be no link, so that nobody can rename or
 /// delete it until the handle is closed.
-fn open_held(path: &Path) -> Result<(File, Metadata)> {
+pub(crate) fn open_held(path: &Path) -> Result<(File, Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)

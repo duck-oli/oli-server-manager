@@ -2,6 +2,7 @@
 //! kept in the app's own folder, so that a folder got from someone else brings
 //! no address along. `outside` asks the two services.
 
+pub mod firewall;
 mod outside;
 mod ports;
 
@@ -15,6 +16,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+pub use firewall::{NotAllowed, Wall};
 pub use outside::{Answer, Checked, Outside, split_domain};
 pub use ports::{Port, What, bedrock_ping, gateway, ports, taken};
 

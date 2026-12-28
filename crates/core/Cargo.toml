@@ -25,8 +25,10 @@ toml_edit.workspace = true
 tracing.workspace = true
 trash.workspace = true
 uuid.workspace = true
+# The rules of the firewall.
+windows.workspace = true
 # What a network card is, and whether it is up.
-windows-sys = { workspace = true, features = ["Win32_NetworkManagement_Ndis"] }
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_Ndis", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 zip.workspace = true
 
 [dev-dependencies]
