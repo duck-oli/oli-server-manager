@@ -259,6 +259,12 @@ impl FilesPage {
             self.open = back.map(|at| self.kept.remove(at));
             self.tell_edited(cx);
         }
+        // Left for another page, it begins at the server's own folder again.
+        // Text that is not clean stays where it was.
+        let left = self.model.read(cx).page() != Page::Files;
+        if left && self.open.as_ref().is_none_or(editor::Open::clean) {
+            self.forget_folder();
+        }
         let same = id == self.server;
         let changed = same && running != self.running;
         if same {
