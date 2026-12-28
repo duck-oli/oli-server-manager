@@ -78,7 +78,16 @@ impl ConnectionPage {
                     )
                     .child(add),
             )
-            .children(rows)
+            .child(
+                div()
+                    .id("reach-port-list")
+                    .test_support()
+                    .role(Role::List)
+                    .aria_label("포트 목록")
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
             .into_any_element()
     }
 

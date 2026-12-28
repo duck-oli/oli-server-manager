@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use mcsm_core::{
     people::whitelist_by_default,
-    reach::{Answer, Astray, Checked, Proto, What},
+    reach::{Answer, Astray, Checked, Proto, Wall, What},
     run::RunState,
 };
 use mcsm_ui::Dot;
@@ -23,11 +23,17 @@ pub(super) struct Now<'a> {
     pub waits: Option<u64>,
 }
 
+pub(super) const HOME_MOVED: &str =
+    "이 PC의 주소가 바뀌었습니다. 공유기의 포트포워딩도 고쳐야 합니다";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Headline {
     Checking,
     /// The address of the home changed since friends were told.
     Moved,
+    /// This PC has another address at home than when friends could last
+    /// connect, so what was found then no longer holds.
+    HomeMoved,
     /// The server cannot be asked about, and why.
     NotOn(&'static str),
     Never,
@@ -40,7 +46,9 @@ pub(super) enum Headline {
 impl Headline {
     pub(super) fn dot(self) -> Option<Dot> {
         match self {
-            Headline::Checking | Headline::Moved | Headline::Unknown => Some(Dot::Wait),
+            Headline::Checking | Headline::Moved | Headline::HomeMoved | Headline::Unknown => {
+                Some(Dot::Wait)
+            }
             Headline::Open => Some(Dot::Run),
             Headline::Closed => Some(Dot::Fail),
             Headline::NotOn(_) | Headline::Never => None,
@@ -51,6 +59,7 @@ impl Headline {
         match self {
             Headline::Checking => "확인하는 중",
             Headline::Moved => "접속 주소가 바뀌었습니다",
+            Headline::HomeMoved => HOME_MOVED,
             Headline::NotOn(why) => why,
             Headline::Never => "밖에서 접속되는지 아직 확인하지 않았습니다",
             Headline::Open => "밖에서 접속됩니다",
@@ -91,6 +100,9 @@ impl Now<'_> {
                 _ => "서버를 켜면 확인할 수 있습니다",
             });
         }
+        if self.lost_at_home() {
+            return Headline::HomeMoved;
+        }
         match self.checked().map(|checked| checked.java) {
             None => Headline::Never,
             Some(Answer::Open) => Headline::Open,
@@ -121,10 +133,14 @@ impl Now<'_> {
     /// Whether this PC has another address at home than when friends could last
     /// connect, which the router does not know of.
     pub(super) fn moved_at_home(&self) -> bool {
-        let inside = self.connection.kept.inside;
-        inside
-            .zip(self.connection.lan)
-            .is_some_and(|(then, now)| then != now)
+        self.connection.kept.moved_at_home(self.connection.lan)
+    }
+
+    /// Whether friends could connect by the last check, and no longer can as
+    /// this PC has moved at home.
+    fn lost_at_home(&self) -> bool {
+        let open = |checked: &Checked| checked.java == Answer::Open;
+        self.moved_at_home() && self.checked().is_some_and(open)
     }
 
     /// Whether whoever has the address can come in, by the settings; the words
@@ -160,6 +176,12 @@ impl Now<'_> {
         if self.headline() != Headline::Closed || says.only_here || !says.answers {
             return None;
         }
+        // Nor the firewall, now or when it was asked, nor a domain that does
+        // not lead here.
+        let blocks = matches!(self.connection.wall, Some(Wall::Blocked { .. }));
+        if blocks || self.connection.kept.explained() {
+            return None;
+        }
         let port = self.connection.kept.asked_port(self.server_port());
         Some(format!(
             "TCP {port}{} 열려 있지 않은 것 같습니다",
@@ -181,7 +203,7 @@ impl Now<'_> {
         let checked = self.checked()?;
         // A changed address does not close what the router let through, so the
         // ports keep what was found of them.
-        if !self.on || self.checking {
+        if !self.on || self.checking || self.lost_at_home() {
             return None;
         }
         let answer = match port.what {
@@ -193,7 +215,8 @@ impl Now<'_> {
         };
         let said = match answer {
             Some(Answer::Open) => "열림",
-            Some(Answer::Closed) => "닫힘",
+            // A "no" that something else explains says nothing of the port.
+            Some(Answer::Closed) if !connection.kept.explained() => "닫힘",
             _ => "확인할 수 없음",
         };
         Some((said.to_string(), false))

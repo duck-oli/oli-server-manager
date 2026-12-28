@@ -21,6 +21,8 @@ const ASK_TEXT: &str =
     "ipify.org에서 이 PC의 인터넷 주소를 알아내고, 그 주소와 포트를 mcstatus.io에 보냅니다.";
 const WRONG_DOMAIN: &str = "mc.example.com 같은 주소를 적으세요";
 const ADDED: &str = "이미 있는 포트입니다";
+const WRONG_NUMBER: &str = "1~65535 사이 번호를 적으세요";
+const LONG_NAME: &str = "이름은 40자까지 적을 수 있습니다";
 /// The longest name a port of the user's can have.
 const LONGEST_NAME: usize = 40;
 const STEPS: [&str; 4] = [
@@ -111,12 +113,22 @@ impl NewPort {
             .is_some_and(|number| self.there.contains(&(number, self.proto)))
     }
 
+    fn is_long(&self, cx: &App) -> bool {
+        typed(&self.name, cx).chars().count() > LONGEST_NAME
+    }
+
+    /// What is wrong with the number, once something is typed.
+    fn wrong_number(&self, cx: &App) -> Option<&'static str> {
+        if self.number(cx).is_none() {
+            return (!typed(&self.number, cx).is_empty()).then_some(WRONG_NUMBER);
+        }
+        self.is_there(cx).then_some(ADDED)
+    }
+
     /// The port that can be added as typed.
     fn given(&self, cx: &App) -> Option<OwnPort> {
         let name = typed(&self.name, cx);
-        let fine = !name.is_empty()
-            && name.chars().count() <= LONGEST_NAME
-            && !name.chars().any(char::is_control);
+        let fine = !name.is_empty() && !self.is_long(cx) && !name.chars().any(char::is_control);
         let number = self.number(cx)?;
         (fine && !self.is_there(cx)).then_some(OwnPort {
             name,
@@ -128,10 +140,15 @@ impl NewPort {
 
 impl Render for NewPort {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = text_input(&self.name, "이름", Surface::Card);
+        let name = match self.is_long(cx) {
+            true => name.invalid(LONG_NAME),
+            false => name,
+        };
         let number = text_input(&self.number, "번호", Surface::Card);
-        let number = match self.is_there(cx) {
-            true => number.invalid(ADDED),
-            false => number,
+        let number = match self.wrong_number(cx) {
+            Some(wrong) => number.invalid(wrong),
+            None => number,
         };
         let new_port = cx.entity().downgrade();
         let chosen = usize::from(self.proto == Proto::Udp);
@@ -150,7 +167,7 @@ impl Render for NewPort {
             .flex()
             .flex_col()
             .gap(size::DIALOG_GAP)
-            .child(field("이름", text_input(&self.name, "이름", Surface::Card)))
+            .child(field("이름", name))
             .child(
                 div()
                     .flex()

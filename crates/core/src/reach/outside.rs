@@ -137,6 +137,10 @@ impl Outside {
             port,
             checked,
             astray,
+            domain: domain.map(str::to_string),
+            // The firewall is not for this to look at.
+            walled: false,
+            repeat: false,
         }
     }
 

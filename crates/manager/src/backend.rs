@@ -806,6 +806,8 @@ struct Asks {
     port: u16,
     bedrock: Option<u16>,
     answers: bool,
+    /// The firewall blocks now, which a "no" would then be of.
+    walled: bool,
 }
 
 fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
@@ -813,7 +815,11 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let kept = ctx.reach.get(id);
     let ports = ports_of(&server, &kept, supervisor);
     let server_port = ports.first().map_or(25565, |port| port.number);
+    let java = java_of(ctx, &server.config);
+    let walled =
+        java.is_some_and(|java| matches!(firewall::look(&java, &ports), Wall::Blocked { .. }));
     Ok(Asks {
+        walled,
         port: kept.asked_port(server_port),
         bedrock: reach::bedrock_ping(&server.dir),
         answers: ServerSays::of(&server.dir).answers,
@@ -1307,9 +1313,11 @@ impl Backend for CoreBackend {
             let asks = asks.await.unwrap_or_else(|_| Err(broke_off()))?;
             let outside = Outside::new(http);
             let domain = asks.domain.as_deref();
-            Ok(outside
+            let mut found = outside
                 .look(domain, asks.port, asks.bedrock, asks.answers)
-                .await)
+                .await;
+            found.walled = asks.walled;
+            Ok(found)
         });
         // Nobody waits for the answer of one that is let go.
         let ends = AbortOnDrop(task.abort_handle());
@@ -1917,7 +1925,7 @@ impl Backend for CoreBackend {
                 Ok((port, ip)) => match join_address(port, ip) {
                     Err(NoAddress::OnlyThisPc) => Err(NoAddress::OnlyThisPc),
                     // What was found to work from outside goes before.
-                    at_home => reach.get(&id).confirmed(port).map_or(at_home, Ok),
+                    at_home => reach.get(&id).confirmed(port, lan_ip()).map_or(at_home, Ok),
                 },
                 Err(_) => Err(NoAddress::Unknown),
             },
@@ -6016,6 +6024,9 @@ mod tests {
                 again_in: None,
             },
             astray: None,
+            domain: None,
+            walled: false,
+            repeat: false,
         }
     }
 
@@ -6067,6 +6078,24 @@ mod tests {
         )
         .unwrap();
         assert_ne!(address(), Ok("93.184.216.34:25571".to_string()));
+    }
+
+    #[test]
+    fn a_pc_that_moved_at_home_gives_the_address_it_has_there() {
+        let (temp, _runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        gpui_kit::block_on(backend.note_check("a", found(Answer::Open, 25570))).unwrap();
+        // What this PC had when friends could connect: one it cannot have now.
+        let (store, reach) = (&backend.ctx.store, &backend.ctx.reach);
+        let before = Ipv4Addr::new(192, 0, 2, 1);
+        reach
+            .change(store, "a", |kept| kept.inside = Some(before))
+            .unwrap();
+        let address = gpui_kit::block_on(backend.address("a"));
+        // Without a network there is nothing to compare it with.
+        if lan_ip().is_some() {
+            assert_ne!(address, Ok("93.184.216.34:25570".to_string()));
+        }
     }
 
     #[test]

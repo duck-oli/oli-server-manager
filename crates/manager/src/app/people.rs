@@ -14,7 +14,7 @@ use mcsm_core::{
     run::RunState,
 };
 
-use super::AppModel;
+use super::{AppModel, Page};
 use crate::{
     backend::{Backend, Changed, WayBack},
     messages::{Notice, explain, kind_of},
@@ -229,6 +229,8 @@ pub(super) struct PeopleState {
     /// The latest of what was done, until a page takes it.
     said: Option<Said>,
     demo: Option<PeopleDemo>,
+    /// The page is to choose the tab of the whitelist.
+    whitelist_asked: bool,
 }
 
 /// Which of the three a failure is of, for the words it is told in.
@@ -277,6 +279,17 @@ impl AppModel {
 
     pub(crate) fn take_said_of_people(&mut self) -> Option<Said> {
         self.people.said.take()
+    }
+
+    /// Opens the page of players at the tab of the whitelist.
+    pub(crate) fn open_whitelist(&mut self, cx: &mut Context<Self>) {
+        self.people.whitelist_asked = true;
+        self.open(Page::Users, cx);
+    }
+
+    /// Whether the tab of the whitelist was asked for, which the page does once.
+    pub(crate) fn take_whitelist_asked(&mut self) -> bool {
+        std::mem::take(&mut self.people.whitelist_asked)
     }
 
     pub fn set_people_demo(&mut self, demo: PeopleDemo) {

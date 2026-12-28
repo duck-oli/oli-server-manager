@@ -11,7 +11,7 @@ use std::{collections::HashMap, time::Duration};
 use gpui_kit::{Context, Task};
 use mcsm_core::{Error, reach::NotAllowed, run::RunState};
 
-use super::{AppModel, Page, PeopleDemo};
+use super::{AppModel, Page};
 use crate::{
     backend::ConnectionChange,
     messages::{explain, kind_of},
@@ -175,7 +175,8 @@ impl AppModel {
                     return None;
                 }
                 match found {
-                    Ok(found) => {
+                    Ok(mut found) => {
+                        found.repeat = once_more;
                         let again_in = found.checked.again_in;
                         Some((model.backend.note_check(&of, found), again_in))
                     }
@@ -336,12 +337,5 @@ impl AppModel {
         })
         .detach();
         cx.notify();
-    }
-
-    /// Opens the page of players at the tab of the whitelist. It takes the tab
-    /// the way `--demo` hands it over: the page of players keeps the choice.
-    pub(crate) fn open_whitelist(&mut self, cx: &mut Context<Self>) {
-        self.set_people_demo(PeopleDemo::Whitelist);
-        self.open(Page::Users, cx);
     }
 }

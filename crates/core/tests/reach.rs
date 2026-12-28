@@ -978,6 +978,9 @@ fn found(java: Answer, port: u16) -> Found {
             again_in: None,
         },
         astray: None,
+        domain: None,
+        walled: false,
+        repeat: false,
     }
 }
 
@@ -994,7 +997,7 @@ fn a_check_that_found_the_server_open_keeps_the_address_and_that_of_the_home() {
     assert_eq!(kept.last.as_ref().unwrap().java, Answer::Open);
     assert_eq!(kept.fails, 0);
     assert!(!kept.moved);
-    assert_eq!(kept.confirmed(25565).as_deref(), Some(HOME));
+    assert_eq!(kept.confirmed(25565, None).as_deref(), Some(HOME));
 }
 
 #[test]
@@ -1018,7 +1021,7 @@ fn the_address_at_home_is_only_taken_where_friends_could_connect() {
     let mut kept = Kept::default();
     kept.note(&found(Answer::Closed, 25565), Some(INSIDE));
     assert_eq!(kept.inside, None);
-    assert_eq!(kept.confirmed(25565), None);
+    assert_eq!(kept.confirmed(25565, None), None);
     // Nor is what was known lost when a later check cannot tell this PC's.
     kept.note(&found(Answer::Open, 25565), Some(INSIDE));
     kept.note(&found(Answer::Open, 25565), None);
@@ -1086,7 +1089,100 @@ fn what_was_found_of_another_port_is_not_shown() {
     kept.note(&found(Answer::Open, 25565), None);
     assert!(kept.checked(25565).is_some());
     assert!(kept.checked(25570).is_none());
-    assert_eq!(kept.confirmed(25570), None);
+    assert_eq!(kept.confirmed(25570, None), None);
+}
+
+#[test]
+fn a_pc_with_another_address_at_home_has_no_confirmed_address() {
+    let mut kept = Kept::default();
+    kept.note(&found(Answer::Open, 25565), Some(INSIDE));
+    let other = Ipv4Addr::new(192, 168, 0, 77);
+    assert_eq!(kept.confirmed(25565, Some(INSIDE)).as_deref(), Some(HOME));
+    assert_eq!(kept.confirmed(25565, Some(other)), None);
+    // Without a network there is nothing to compare.
+    assert_eq!(kept.confirmed(25565, None).as_deref(), Some(HOME));
+}
+
+/// A "no" that the firewall or the domain is reason enough for.
+fn blamed(walled: bool, astray: Option<Astray>) -> Found {
+    let mut found = found(Answer::Closed, 25565);
+    found.walled = walled;
+    found.astray = astray;
+    found
+}
+
+#[test]
+fn a_no_that_something_else_explains_is_not_counted_against_the_router() {
+    let mut kept = Kept::default();
+    for unsaid in [
+        blamed(true, None),
+        blamed(false, Some(Astray::Elsewhere)),
+        blamed(false, Some(Astray::Unfound)),
+    ] {
+        kept.note(&unsaid, None);
+        assert_eq!(kept.fails, 0, "{unsaid:?}");
+    }
+    kept.note(&blamed(true, None), None);
+    assert!(kept.walled);
+    kept.note(&found(Answer::Closed, 25565), None);
+    assert!(!kept.walled);
+    assert_eq!(kept.fails, 1);
+}
+
+#[test]
+fn a_press_and_its_automatic_repeat_count_once() {
+    let repeat = |java| {
+        let mut found = found(java, 25565);
+        found.repeat = true;
+        found
+    };
+    let mut kept = Kept::default();
+    kept.note(&found(Answer::Closed, 25565), None);
+    kept.note(&repeat(Answer::Closed), None);
+    assert_eq!(kept.fails, 1);
+    // The next press is counted again.
+    kept.note(&found(Answer::Closed, 25565), None);
+    assert_eq!(kept.fails, 2);
+
+    // A repeat counts where what came first did not.
+    for first in [found(Answer::Unknown, 25565), blamed(true, None)] {
+        let mut kept = Kept::default();
+        kept.note(&first, None);
+        kept.note(&repeat(Answer::Closed), None);
+        assert_eq!(kept.fails, 1, "{first:?}");
+    }
+}
+
+#[test]
+fn a_check_that_learned_nothing_leaves_it_said_that_the_address_changed() {
+    let mut kept = Kept::default();
+    kept.moved = true;
+    let mut lost = found(Answer::Unknown, 25565);
+    lost.at_home = None;
+    kept.note(&lost, None);
+    assert!(kept.moved);
+    kept.note(&found(Answer::Unknown, 25565), None);
+    assert!(!kept.moved);
+}
+
+#[test]
+fn what_was_asked_of_the_domain_before_is_not_kept_of_the_new_one() {
+    let mut kept = Kept::default();
+    let before = found(Answer::Open, 25565);
+    kept.set_domain(Some(("play.example.com".to_string(), None)));
+    kept.note(&before, Some(INSIDE));
+    assert_eq!(
+        (kept.last.clone(), kept.outside, kept.inside),
+        (None, None, None)
+    );
+
+    let mut of_it = found(Answer::Open, 25565);
+    of_it.domain = Some("play.example.com".to_string());
+    kept.note(&of_it, Some(INSIDE));
+    assert!(kept.last.is_some());
+    kept.set_domain(None);
+    kept.note(&of_it, Some(INSIDE));
+    assert_eq!(kept.last, None);
 }
 
 #[test]
@@ -1203,6 +1299,7 @@ async fn a_domain_is_asked_about_and_compared_with_the_address_of_the_home() {
         .await;
     assert_eq!(found.checked.java, Answer::Closed);
     assert_eq!(found.astray, Some(Astray::Elsewhere));
+    assert_eq!(found.domain.as_deref(), Some("play.example.com"));
 
     let (server, outside, _dir) = looking(no_names).await;
     home_is(&server, HOME).await;

@@ -85,6 +85,8 @@ pub struct Kept {
     pub asked_port: Option<u16>,
     /// Where the last check found the domain to lead, if not home.
     pub astray: Option<Astray>,
+    /// The firewall blocked while the last check asked.
+    pub walled: bool,
     /// The address of the home is not the one friends were last told: the look
     /// at a start of the server notes it, and a check takes it back.
     pub moved: bool,
@@ -129,6 +131,7 @@ impl fmt::Debug for Kept {
             .field("fails", &self.fails)
             .field("asked_port", &self.asked_port)
             .field("astray", &self.astray)
+            .field("walled", &self.walled)
             .field("moved", &self.moved)
             .finish()
     }

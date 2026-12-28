@@ -273,6 +273,15 @@ impl PeoplePage {
             self.load(window, cx);
         }
 
+        if front
+            && self.server.is_some()
+            && self
+                .model
+                .update(cx, |model, _| model.take_whitelist_asked())
+        {
+            self.show_whitelist(cx);
+        }
+
         // What was done can be told of from here or from the overview.
         if let Some(said) = said
             && matches!(page, Page::Users | Page::Overview)
@@ -463,6 +472,11 @@ impl PeoplePage {
         cx.notify();
     }
 
+    /// The tab of the whitelist, of the server that is shown.
+    fn show_whitelist(&mut self, cx: &mut Context<Self>) {
+        self.choose_tab(Tab::Allowed, cx);
+    }
+
     /// The keyboard goes on from the line the mouse was last on.
     fn point_at(&mut self, key: &str, cx: &mut Context<Self>) {
         let lines = self.shown(cx);
@@ -591,7 +605,7 @@ impl PeoplePage {
             return;
         };
         match demo {
-            PeopleDemo::Whitelist => self.choose_tab(Tab::Allowed, cx),
+            PeopleDemo::Whitelist => self.show_whitelist(cx),
             PeopleDemo::Banned => self.choose_tab(Tab::Banned, cx),
             PeopleDemo::Ops => self.choose_tab(Tab::Ops, cx),
             PeopleDemo::Deopped => {

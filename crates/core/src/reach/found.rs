@@ -43,6 +43,12 @@ pub struct Found {
     /// Of a domain that was asked about, where the address of the home is
     /// known.
     pub astray: Option<Astray>,
+    /// The domain that was asked about, if one was.
+    pub domain: Option<String>,
+    /// The firewall of this PC blocked while it was asked.
+    pub walled: bool,
+    /// The automatic one that follows an answer the site had already.
+    pub repeat: bool,
 }
 
 impl std::fmt::Debug for Found {
@@ -52,6 +58,9 @@ impl std::fmt::Debug for Found {
             .field("port", &self.port)
             .field("checked", &self.checked)
             .field("astray", &self.astray)
+            .field("domain", &self.domain.is_some())
+            .field("walled", &self.walled)
+            .field("repeat", &self.repeat)
             .finish()
     }
 }
@@ -86,29 +95,61 @@ impl Kept {
         })
     }
 
-    /// The address, only where the last check found friends to get in by it.
-    pub fn confirmed(&self, server_port: u16) -> Option<String> {
+    /// Whether this PC has another address at home than `lan` had when friends
+    /// could last connect. The router still leads to the one before.
+    pub fn moved_at_home(&self, lan: Option<Ipv4Addr>) -> bool {
+        self.inside.zip(lan).is_some_and(|(then, now)| then != now)
+    }
+
+    /// The address, only where the last check found friends to get in by it and
+    /// this PC is still where the router sends them. `lan` is its address now.
+    pub fn confirmed(&self, server_port: u16, lan: Option<Ipv4Addr>) -> Option<String> {
         let open = self
             .checked(server_port)
             .is_some_and(|checked| checked.java == Answer::Open);
-        open.then(|| self.address(server_port)).flatten()
+        let there = open && !self.moved_at_home(lan);
+        there.then(|| self.address(server_port)).flatten()
+    }
+
+    /// Whether a "no" of the last check says nothing of the router: the firewall
+    /// of this PC or a domain that does not lead here is reason enough for it.
+    pub fn explained(&self) -> bool {
+        self.walled || self.astray.is_some()
+    }
+
+    /// Whether the last check found a "no" that may be the router's.
+    fn router_in_doubt(&self) -> bool {
+        let closed = |checked: &Checked| checked.java == Answer::Closed;
+        self.last.as_ref().is_some_and(closed) && !self.explained()
     }
 
     /// Keeps what a check found. `inside` is the address of this PC at home.
+    /// What was asked of another domain than the one kept now is dropped.
     pub fn note(&mut self, found: &Found, inside: Option<Ipv4Addr>) {
+        if found.domain != self.domain {
+            return;
+        }
+        // One press counts once: not again with the repeat that follows it.
+        let counted = found.repeat && self.router_in_doubt();
         self.outside = found.at_home.or(self.outside);
         self.last = Some(found.checked.clone());
         self.asked_port = Some(found.port);
         self.astray = found.astray;
-        self.moved = false;
+        self.walled = found.walled;
+        // Only a look at the address can take back that it changed.
+        if found.at_home.is_some() {
+            self.moved = false;
+        }
         match found.checked.java {
             Answer::Open => {
                 self.fails = 0;
                 self.inside = inside.or(self.inside);
             }
-            Answer::Closed => self.fails = self.fails.saturating_add(1),
-            // It says nothing either way.
-            Answer::Unknown => {}
+            Answer::Closed if !counted && self.router_in_doubt() => {
+                self.fails = self.fails.saturating_add(1);
+            }
+            // It says nothing of the router, either way.
+            Answer::Closed | Answer::Unknown => {}
         }
     }
 
@@ -122,6 +163,7 @@ impl Kept {
         self.last = None;
         self.asked_port = None;
         self.astray = None;
+        self.walled = false;
         self.moved = false;
         self.fails = 0;
     }

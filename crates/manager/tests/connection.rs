@@ -338,6 +338,8 @@ fn an_open_server_is_said_to_be_reachable_with_its_address_and_open_port(cx: &mu
 #[gpui_kit::test]
 fn a_server_that_cannot_be_reached_shows_what_may_be_in_the_way(cx: &mut TestAppContext) {
     let backend = agreed();
+    // Nothing before the router is in the way.
+    backend.set_wall(OAK, Wall::Open);
     backend.set_finds(backend.finds(OAK, Answer::Closed));
     let run = page_of(cx, backend);
     run.click(cx, "확인");
@@ -345,13 +347,13 @@ fn a_server_that_cannot_be_reached_shows_what_may_be_in_the_way(cx: &mut TestApp
         "밖에서 접속되지 않습니다",
         "켜져 있습니다",
         "Windows 방화벽",
-        "막고 있습니다",
+        "허용되어 있습니다",
         "TCP 25565가 열려 있지 않은 것 같습니다",
     ] {
         assert!(run.said(cx, text), "{text}");
     }
     assert_eq!(run.description(cx, "마인크래프트"), "25565, TCP, 닫힘");
-    assert!(run.has(cx, "허용하기"));
+    assert!(!run.has(cx, "허용하기"));
 }
 
 #[gpui_kit::test]
@@ -501,6 +503,21 @@ fn held_back(cx: &mut TestAppContext, wait: u64) -> Run {
 }
 
 #[gpui_kit::test]
+fn one_press_counts_once_though_it_is_asked_once_more(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_wall(OAK, Wall::Open);
+    let mut old = backend.finds(OAK, Answer::Closed);
+    old.checked.again_in = Some(Duration::from_secs(5));
+    backend.set_finds(old);
+    let run = page_of(cx, backend);
+    run.click(cx, "확인");
+    run.wait(cx, 5);
+    assert_eq!(run.checks(), 2);
+    assert_eq!(run.notes(), 2);
+    assert_eq!(run.backend.kept(OAK).fails, 1);
+}
+
+#[gpui_kit::test]
 fn nothing_is_asked_when_a_wait_ends_after_the_page_was_left(cx: &mut TestAppContext) {
     let run = held_back(cx, 5);
     run.click(cx, "현황");
@@ -636,17 +653,94 @@ fn a_pc_with_another_address_at_home_is_told_that_the_router_has_to_be_told(
     cx: &mut TestAppContext,
 ) {
     let backend = agreed();
+    backend.set_says(OAK, |says| says.whitelist_on = Some(false));
     backend.found_before(OAK, Answer::Open, Duration::from_secs(60));
     backend.set_lan(OAK, Some([192, 168, 0, 77].into()));
     let run = page_of(cx, backend);
-    assert!(run.said(
-        cx,
-        "이 PC의 주소가 바뀌었습니다. 공유기의 포트포워딩도 고쳐야 합니다"
-    ));
+    assert!(run.said(cx, HOME_MOVED));
+    // The router still leads to the address before, so nothing that was found
+    // holds: not the headline, the port, or that anybody can come in.
+    assert!(!run.said(cx, "밖에서 접속됩니다"));
+    assert!(!run.said(cx, ANYONE));
+    assert_eq!(run.description(cx, "마인크래프트"), "25565, TCP");
+    assert_eq!(run.copied(cx).as_deref(), Some("192.168.0.12:25565"));
+    // The address itself is still shown.
+    assert!(run.said(cx, DEMO_OUTSIDE.to_string().as_str()));
+}
+
+// I2
+#[gpui_kit::test]
+fn a_domain_that_does_not_lead_here_is_not_blamed_on_the_router(cx: &mut TestAppContext) {
+    for astray in [Astray::Elsewhere, Astray::Unfound] {
+        let backend = agreed();
+        backend.set_wall(OAK, Wall::Open);
+        backend.change_kept(OAK, |kept| {
+            kept.set_domain(Some(("mc.example.com".to_string(), None)))
+        });
+        let mut found = backend.finds(OAK, Answer::Closed);
+        found.astray = Some(astray);
+        backend.set_finds(found);
+        let run = page_of(cx, backend);
+        run.click(cx, "확인");
+        assert!(run.said(cx, "밖에서 접속되지 않습니다"), "{astray:?}");
+        assert!(run.said(cx, "Windows 방화벽"), "{astray:?}");
+        assert!(!run.said(cx, ROUTER), "{astray:?}");
+        assert_eq!(
+            run.description(cx, "마인크래프트"),
+            "25565, TCP, 확인할 수 없음"
+        );
+        assert_eq!(run.backend.kept(OAK).fails, 0, "{astray:?}");
+        assert_eq!(run.copied(cx).as_deref(), Some("192.168.0.12:25565"));
+    }
+}
+
+#[gpui_kit::test]
+fn while_the_firewall_blocks_the_router_is_not_blamed(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_finds(backend.finds(OAK, Answer::Closed));
+    let run = page_of(cx, backend);
+    run.click(cx, "확인");
+    assert!(run.said(cx, "막고 있습니다"));
+    assert!(!run.said(cx, ROUTER));
+    assert_eq!(
+        run.description(cx, "마인크래프트"),
+        "25565, TCP, 확인할 수 없음"
+    );
+    assert_eq!(run.backend.kept(OAK).fails, 0);
+
+    // Allowed: that check was still of a firewall that blocked.
+    run.click(cx, "허용하기");
+    assert!(run.said(cx, "허용되어 있습니다"));
+    assert!(!run.said(cx, ROUTER));
+    assert_eq!(
+        run.description(cx, "마인크래프트"),
+        "25565, TCP, 확인할 수 없음"
+    );
+
+    run.click(cx, "다시 확인");
+    assert!(run.said(cx, ROUTER));
+    assert_eq!(run.description(cx, "마인크래프트"), "25565, TCP, 닫힘");
+    assert_eq!(run.backend.kept(OAK).fails, 1);
+}
+
+#[gpui_kit::test]
+fn a_firewall_that_blocks_after_a_check_takes_the_router_row_away(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_wall(OAK, Wall::Open);
+    backend.set_finds(backend.finds(OAK, Answer::Closed));
+    let run = page_of(cx, backend);
+    run.click(cx, "확인");
+    assert!(run.said(cx, ROUTER));
+    run.backend.set_wall(OAK, Wall::Blocked { by_rule: false });
+    run.wait(cx, 10);
+    assert!(run.said(cx, "막고 있습니다"));
+    assert!(!run.said(cx, ROUTER));
 }
 
 // Anyone can come in
 
+const HOME_MOVED: &str = "이 PC의 주소가 바뀌었습니다. 공유기의 포트포워딩도 고쳐야 합니다";
+const ROUTER: &str = "TCP 25565가 열려 있지 않은 것 같습니다";
 const ANYONE: &str = "지금은 누구나 접속할 수 있습니다";
 const PIRATES: &str = "정품이 아닌 계정도 누구나 접속할 수 있습니다";
 
@@ -663,6 +757,21 @@ fn without_a_whitelist_an_open_server_is_said_to_take_anyone_in(cx: &mut TestApp
     assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Users);
     // The tab of the whitelist, with its switch.
     assert!(run.said(cx, "화이트리스트 사용"));
+}
+
+#[gpui_kit::test]
+fn the_tab_of_the_whitelist_is_chosen_for_the_server_it_was_pressed_of(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_says(OAK, |says| says.whitelist_on = Some(false));
+    let run = page_of(cx, backend);
+    run.click(cx, "확인");
+    run.backend.hold_people_reads();
+    run.click(cx, "화이트리스트");
+    // Another server is chosen before anything was read of this one.
+    run.select(cx, "lab");
+    run.backend.release_people_read(1);
+    cx.run_until_parked();
+    assert!(!run.said(cx, "화이트리스트 사용"));
 }
 
 #[gpui_kit::test]
@@ -743,6 +852,39 @@ fn a_port_that_is_there_already_cannot_be_added(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_port_that_cannot_be_says_why_below_its_field(cx: &mut TestAppContext) {
+    const NUMBER: &str = "1~65535 사이 번호를 적으세요";
+    const NAME: &str = "이름은 40자까지 적을 수 있습니다";
+    let run = new_page(cx);
+    run.click(cx, "포트 추가");
+    // Nothing is said of what was not typed yet.
+    assert!(!run.said(cx, NUMBER) && !run.said(cx, NAME));
+    run.input(cx, &"가".repeat(41));
+    assert!(run.said(cx, NAME));
+    run.press(cx, "backspace");
+    assert!(!run.said(cx, NAME));
+    run.press(cx, "tab");
+    for wrong in ["0", "70000", "abc"] {
+        run.input(cx, wrong);
+        assert!(run.said(cx, NUMBER), "{wrong}");
+        for _ in 0..wrong.len() {
+            run.press(cx, "backspace");
+        }
+        assert!(!run.said(cx, NUMBER), "{wrong}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_ports_are_the_rows_of_a_list(cx: &mut TestAppContext) {
+    let run = new_page(cx);
+    let inside = run.step(cx, |window, _| {
+        let row = window.find_by_label("마인크래프트");
+        format!("{:?}", row.path()).contains("reach-port-list")
+    });
+    assert!(inside);
+}
+
+#[gpui_kit::test]
 fn a_port_is_left_out_and_taken_in_and_a_web_map_is_asked_about_first(cx: &mut TestAppContext) {
     let run = new_page(cx);
     run.click(cx, "Simple Voice Chat 메뉴");
@@ -799,6 +941,7 @@ fn a_geyser_that_can_be_asked_about_has_the_answer_of_bedrock(cx: &mut TestAppCo
         vec![game, port(What::Geyser, 19132, Proto::Udp)],
         Some(19132),
     );
+    backend.set_wall(OAK, Wall::Open);
     let mut found = backend.finds(OAK, Answer::Open);
     found.checked.bedrock = Some(Answer::Closed);
     backend.set_finds(found);

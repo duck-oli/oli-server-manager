@@ -2829,7 +2829,7 @@ impl Backend for DemoBackend {
 
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
         // As from the core: what was found to work outside goes before.
-        let outside = self.kept(id).confirmed(25565);
+        let outside = self.confirmed_outside(id);
         let inner = self.lock();
         let address = inner.address.clone();
         let gate = inner.held_address.as_ref().map(watch::Sender::subscribe);

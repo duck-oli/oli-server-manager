@@ -122,6 +122,10 @@ impl Known {
         self.ports.first().map_or(25565, |port| port.number)
     }
 
+    fn walled(&self) -> bool {
+        self.java && matches!(self.wall, Wall::Blocked { .. })
+    }
+
     fn shown(&self) -> Connection {
         let ports = self.ports();
         let mut taken = self.taken.clone();
@@ -156,6 +160,9 @@ impl Known {
                 again_in: None,
             },
             astray: None,
+            domain: self.kept.domain.clone(),
+            walled: self.walled(),
+            repeat: false,
         }
     }
 }
@@ -177,7 +184,13 @@ pub(super) fn check_outside(demo: &DemoBackend, id: &str) -> Fut<Result<Found>> 
     demo.call(Call::CheckOutside(id.to_string()));
     let mut inner = demo.lock();
     let finds = inner.reach.finds.clone();
-    let found = known(&mut inner, id).map(|known| finds.unwrap_or_else(|| known.found()));
+    let found = known(&mut inner, id).map(|known| {
+        let mut found = finds.unwrap_or_else(|| known.found());
+        // Of what is kept and seen at the time of asking, as it is for real.
+        found.domain = known.kept.domain.clone();
+        found.walled = known.walled();
+        found
+    });
     let gate = inner
         .reach
         .held_checks
@@ -247,6 +260,13 @@ impl DemoBackend {
             .get(id)
             .map(|known| known.kept.clone())
             .unwrap_or_default()
+    }
+
+    /// The address outside, where the demo's last check found it to work.
+    pub(super) fn confirmed_outside(&self, id: &str) -> Option<String> {
+        let inner = self.lock();
+        let known = inner.reach.known.get(id)?;
+        known.kept.confirmed(25565, known.lan)
     }
 
     pub fn change_kept(&self, id: &str, change: impl FnOnce(&mut Kept)) {
