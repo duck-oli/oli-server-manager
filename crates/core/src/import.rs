@@ -28,7 +28,7 @@ use crate::store::{
 use crate::{CoreCtx, Error, Result};
 
 // A server pack is read with the same care, and by the same marks.
-pub(crate) use detect::{claims_too_many, told};
+pub(crate) use detect::{claims_too_many, script_names, told};
 
 const EULA_FILE: &str = "eula.txt";
 const EULA: &str = "eula";

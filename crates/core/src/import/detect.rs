@@ -726,14 +726,45 @@ fn arg_facts(dir: &Path, files: &[String]) -> Facts {
     }
     facts.rank = Rank::ArgFiles;
     facts.kind = Some(kind);
-    if root.ends_with("/neoforge") {
-        facts.game = neoforge_game(build);
-        facts.build = version(build);
-    } else if let Some((game, build)) = build.split_once('-') {
-        facts.game = version(game);
-        facts.build = version(build);
-    }
+    (facts.game, facts.build) = folder_facts(root, build);
     facts
+}
+
+/// The game and the build that the folder `build` below `root`, one of
+/// `LIBRARIES`, is for.
+fn folder_facts(root: &str, build: &str) -> (Option<String>, Option<String>) {
+    if root.ends_with("/neoforge") {
+        (neoforge_game(build), version(build))
+    } else if let Some((game, build)) = build.split_once('-') {
+        (version(game), version(build))
+    } else {
+        (None, None)
+    }
+}
+
+/// What the files of arguments that a `run.bat` names are for, told by the folders
+/// they are in, whether they are there or not. The script of a server pack has to
+/// agree with the rest of it.
+pub(crate) fn script_names(script: &str) -> Vec<(ServerKind, Option<String>, Option<String>)> {
+    script_args(script)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let parts: Vec<&str> = file
+                .split(['/', '\\'])
+                .filter(|part| !matches!(*part, "" | "."))
+                .collect();
+            let [above @ .., build, "win_args.txt"] = &parts[..] else {
+                return None;
+            };
+            let above = above.join("/");
+            let (root, kind) = LIBRARIES
+                .into_iter()
+                .find(|(root, _)| root.eq_ignore_ascii_case(&above))?;
+            let (game, build) = folder_facts(root, build);
+            Some((kind, game, build))
+        })
+        .collect()
 }
 
 /// Whether every one of these is a file of the folder that Java can be given.

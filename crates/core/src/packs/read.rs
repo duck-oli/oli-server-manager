@@ -246,8 +246,14 @@ fn is_settings(at: &str) -> bool {
 
 /// Whether the file at `at` is a mod of the server.
 fn is_mod(at: &str) -> bool {
+    is_jar_in(at, "mods")
+}
+
+/// Whether the file at `at` is a jar right in this folder of the server's, which is
+/// where a server loads it from.
+fn is_jar_in(at: &str, wanted: &str) -> bool {
     at.split_once('/').is_some_and(|(folder, name)| {
-        folder.eq_ignore_ascii_case("mods")
+        folder.eq_ignore_ascii_case(wanted)
             && !name.contains('/')
             && Path::new(name)
                 .extension()
@@ -467,9 +473,13 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
     }
     let told = tell(zip, &files)?;
     let pack = gathered.into_pack(stem, None, told.kind, told.game, told.build)?;
-    // A server of such a kind would not load the mods.
-    let mods_lost = pack.mods > 0 && !tabs(pack.kind).contains(&Tab::Mods);
-    Ok(match told.sure && !mods_lost {
+    // What a server of such a kind would not load would be lost. All of a server
+    // pack is inside it.
+    let tabs = tabs(pack.kind);
+    let lost = (!tabs.contains(&Tab::Mods) && pack.mods > 0)
+        || (!tabs.contains(&Tab::Plugins)
+            && pack.inside.iter().any(|one| is_jar_in(&one.at, "plugins")));
+    Ok(match told.sure && !lost {
         true => Read::Pack(pack),
         false => Read::AskKind(Pack {
             build: None,

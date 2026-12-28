@@ -70,9 +70,9 @@ pub enum Read {
     /// A modpack of CurseForge that names its mods by numbers instead of holding
     /// them.
     NoMods,
-    /// A server pack that does not say what server it is for, or says two things,
-    /// or is for Arclight, whose mod loader is to be chosen, or holds mods for a
-    /// kind that takes none. So the user is asked.
+    /// A server pack whose files do not agree on what server it is for, or do not
+    /// say it, or is for Arclight, whose mod loader is to be chosen, or holds mods
+    /// or plugins for a kind that loads none. So the user is asked.
     /// `kind` is what to begin with, Vanilla where nothing was told, `game` is
     /// empty where no version was, and `build` is `None`.
     AskKind(Pack),

@@ -687,15 +687,22 @@ fn server_pack_with(own: &str, files: &[(&str, &[u8])]) -> Read {
     read(&zip_of(&all)).unwrap()
 }
 
+/// A file of a pack that a server of this kind loads.
+fn own_of(kind: ServerKind) -> &'static str {
+    let tabs = tabs(kind);
+    if tabs.contains(&Tab::Mods) {
+        "mods/a.jar"
+    } else if tabs.contains(&Tab::Plugins) {
+        "plugins/a.jar"
+    } else {
+        "config/a.toml"
+    }
+}
+
 /// Checks that nobody is asked about a server pack of these files.
 fn told(files: &[(&str, &[u8])], kind: ServerKind, game: &str, build: Option<&str>) {
     let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
-    let takes_mods = tabs(kind).contains(&Tab::Mods);
-    let own = if takes_mods {
-        "mods/a.jar"
-    } else {
-        "plugins/a.jar"
-    };
+    let own = own_of(kind);
     let Read::Pack(pack) = server_pack_with(own, files) else {
         panic!(
             "{names:?} is asked about: {:?}",
@@ -712,8 +719,12 @@ fn told(files: &[(&str, &[u8])], kind: ServerKind, game: &str, build: Option<&st
 /// Checks that the user is asked, with this kind and version to begin with.
 fn not_told(files: &[(&str, &[u8])], kind: ServerKind, game: &str) {
     let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
-    let Read::AskKind(pack) = server_pack(files) else {
-        panic!("{names:?} is not asked about: {:?}", server_pack(files));
+    let own = own_of(kind);
+    let Read::AskKind(pack) = server_pack_with(own, files) else {
+        panic!(
+            "{names:?} is not asked about: {:?}",
+            server_pack_with(own, files)
+        );
     };
     assert_eq!(
         (pack.kind, pack.game.as_str(), pack.build),
@@ -896,7 +907,6 @@ fn an_installer_says_by_its_name_what_it_makes() {
     for (name, kind) in [
         ("forge-installer.jar", ServerKind::Forge),
         ("forge-abc-def-installer.jar", ServerKind::Forge),
-        ("forge-1.20.1-installer.jar", ServerKind::Forge),
         ("neoforge-installer.jar", ServerKind::NeoForge),
         ("neoforge-snapshot-installer.jar", ServerKind::NeoForge),
         ("fabric-installer-1.0.1.jar", ServerKind::Fabric),
@@ -911,6 +921,11 @@ fn an_installer_says_by_its_name_what_it_makes() {
             "1.21.1",
         );
     }
+    not_told(
+        &[("forge-1.20.1-installer.jar", made.as_slice())],
+        ServerKind::Forge,
+        "1.20.1",
+    );
     not_told(
         &[("BuildTools.jar", made.as_slice())],
         ServerKind::Vanilla,
@@ -935,16 +950,17 @@ fn the_variables_of_a_server_pack_say_what_it_is_for() {
         format!("MINECRAFT_VERSION={game}\nMODLOADER={loader}\nMODLOADER_VERSION={build}\n")
             .into_bytes()
     };
-    for (loader, kind) in [
-        ("NeoForge", ServerKind::NeoForge),
-        ("fabric", ServerKind::Fabric),
-        ("QUILT", ServerKind::Quilt),
+    for (loader, kind, build) in [
+        // A version of NeoForge says its game.
+        ("NeoForge", ServerKind::NeoForge, "21.1.93"),
+        ("fabric", ServerKind::Fabric, "1.2.3"),
+        ("QUILT", ServerKind::Quilt, "1.2.3"),
     ] {
         told(
-            &[("variables.txt", &variables(loader, "1.21.1", "1.2.3"))],
+            &[("variables.txt", &variables(loader, "1.21.1", build))],
             kind,
             "1.21.1",
-            Some("1.2.3"),
+            Some(build),
         );
     }
     // Not all of it.
@@ -960,11 +976,11 @@ fn the_variables_of_a_server_pack_say_what_it_is_for() {
             "1.20.1",
         );
     }
-    // A loader the app has not.
+    // A loader the app has not. The game is said all the same.
     not_told(
         &[("variables.txt", &variables("LegacyFabric", "1.12.2", "1"))],
         ServerKind::Vanilla,
-        "",
+        "1.12.2",
     );
     // A file of this name that says nothing of this.
     told(
@@ -1047,11 +1063,252 @@ fn a_pack_with_mods_for_a_server_that_takes_none_is_asked_about() {
         ("paper-1.21.1-100.jar", &paper, ServerKind::Paper),
         ("spigot.jar", &spigot, ServerKind::Spigot),
     ] {
-        not_told(&[(name, core.as_slice())], kind, "1.21.1");
-        // What a server does not load as a mod is none.
-        for own in ["mods/a.txt", "mods/old/a.jar", "plugins/a.jar"] {
+        let Read::AskKind(found) = server_pack(&[(name, core.as_slice())]) else {
+            panic!("{name} is not asked about");
+        };
+        assert_eq!(
+            (found.kind, found.game.as_str(), found.build),
+            (kind, "1.21.1", None),
+            "{name}"
+        );
+        // What a server does not load as a mod or a plugin is none.
+        for own in [
+            "mods/a.txt",
+            "mods/old/a.jar",
+            "plugins/a.txt",
+            "plugins/old/a.jar",
+        ] {
             let found = server_pack_with(own, &[(name, core.as_slice())]);
             assert!(matches!(found, Read::Pack(_)), "{name} {own}: {found:?}");
         }
+    }
+}
+
+/// A jar of Paper or of a fork of it, as it is downloaded.
+fn clip(fork: &str, game: &str) -> Vec<u8> {
+    let list = format!("0\tx\t{game}/{fork}-{game}.jar");
+    jar(
+        "io.papermc.paperclip.Main",
+        &[
+            ("META-INF/versions.list", list.as_str()),
+            ("version.json", &format!(r#"{{"id":"{game}"}}"#)),
+        ],
+    )
+}
+
+/// The file of arguments that an installed Forge of this build has.
+const FORGE: (&str, &[u8]) = (
+    "libraries/net/minecraftforge/forge/1.20.1-47.2.0/win_args.txt",
+    b"--launchTarget forgeserver",
+);
+
+#[test]
+fn every_server_that_is_found_in_a_pack_has_to_agree() {
+    let (old, new) = (clip("paper", "1.20.1"), clip("paper", "1.21.1"));
+    let purpur = clip("purpur", "1.21.1");
+    let server = vanilla("1.21.1");
+    // Two versions, two builds, two kinds.
+    not_told(
+        &[
+            ("paper-1.20.1-100.jar", &old),
+            ("paper-1.21.1-50.jar", &new),
+        ],
+        ServerKind::Paper,
+        "1.21.1",
+    );
+    not_told(
+        &[
+            ("paper-1.21.1-100.jar", &new),
+            ("paper-1.21.1-101.jar", &new),
+        ],
+        ServerKind::Paper,
+        "1.21.1",
+    );
+    not_told(
+        &[
+            ("paper-1.21.1-100.jar", &new),
+            ("purpur-1.21.1-100.jar", &purpur),
+        ],
+        ServerKind::Paper,
+        "1.21.1",
+    );
+    // The server of Mojang is beside a mod loader, and Paper is none.
+    not_told(
+        &[("paper-1.21.1-100.jar", &new), ("server.jar", &server)],
+        ServerKind::Paper,
+        "1.21.1",
+    );
+    // Two builds that are installed.
+    let other = "libraries/net/minecraftforge/forge/1.20.1-47.3.0/win_args.txt";
+    not_told(
+        &[FORGE, (other, b"--launchTarget forgeserver")],
+        ServerKind::Forge,
+        "1.20.1",
+    );
+}
+
+#[test]
+fn the_script_and_the_settings_of_a_server_pack_have_to_agree() {
+    let run = |build: &str| {
+        format!(
+            "java @user_jvm_args.txt \
+             @libraries/net/minecraftforge/forge/{build}/win_args.txt %*\r\n"
+        )
+        .into_bytes()
+    };
+    told(
+        &[FORGE, ("run.bat", &run("1.20.1-47.2.0"))],
+        ServerKind::Forge,
+        "1.20.1",
+        Some("47.2.0"),
+    );
+    not_told(
+        &[FORGE, ("run.bat", &run("1.20.1-47.3.0"))],
+        ServerKind::Forge,
+        "1.20.1",
+    );
+    // Its libraries are not there: the script alone tells no server, and the
+    // server of Mojang beside it is not what it starts.
+    let server = vanilla("1.20.1");
+    not_told(
+        &[("run.bat", &run("1.20.1-47.2.0")), ("server.jar", &server)],
+        ServerKind::Forge,
+        "1.20.1",
+    );
+
+    // What a server of a kind has written.
+    let (paper, purpur) = (clip("paper", "1.21.1"), clip("purpur", "1.21.1"));
+    let spigot = jar(
+        "org.bukkit.craftbukkit.bootstrap.Main",
+        &[
+            ("META-INF/versions.list", "0\tx\tspigot-1.21.1-R0.1.jar"),
+            ("version.json", r#"{"id":"1.21.1"}"#),
+        ],
+    );
+    let mojang = vanilla("1.21.1");
+    for wrote in ["paper.yml", "config/paper-global.yml"] {
+        for (name, core, kind) in [
+            ("paper-1.21.1-1.jar", &paper, ServerKind::Paper),
+            ("purpur-1.21.1-1.jar", &purpur, ServerKind::Purpur),
+        ] {
+            let files: [(&str, &[u8]); 2] = [(name, core.as_slice()), (wrote, b"a: 1")];
+            told(&files, kind, "1.21.1", Some("1"));
+        }
+        not_told(
+            &[("spigot.jar", &spigot), (wrote, b"a: 1")],
+            ServerKind::Spigot,
+            "1.21.1",
+        );
+        not_told(
+            &[("server.jar", &mojang), (wrote, b"a: 1")],
+            ServerKind::Vanilla,
+            "1.21.1",
+        );
+    }
+    not_told(
+        &[("paper-1.21.1-1.jar", &paper), ("purpur.yml", b"a: 1")],
+        ServerKind::Paper,
+        "1.21.1",
+    );
+}
+
+#[test]
+fn every_field_of_the_variables_counts() {
+    let server = vanilla("1.20.1");
+    for text in [
+        "MODLOADER=Forge\nMINECRAFT_VERSION=1.19.2\nMODLOADER_VERSION=\n",
+        "MODLOADER=Forge\nMINECRAFT_VERSION=1.19.2\nMODLOADER_VERSION=latest\n",
+        "MINECRAFT_VERSION=1.19.2\n",
+        "MODLOADER=Fabric\n",
+        "MODLOADER_VERSION=47.3.0\n",
+        "MODLOADER=LegacyFabric\n",
+        "MODLOADER=LegacyFabric\nMINECRAFT_VERSION=1.20.1\nMODLOADER_VERSION=47.2.0\n",
+    ] {
+        not_told(
+            &[FORGE, ("variables.txt", text.as_bytes())],
+            ServerKind::Forge,
+            "1.20.1",
+        );
+    }
+    not_told(
+        &[
+            ("server.jar", &server),
+            ("variables.txt", b"MINECRAFT_VERSION=1.19.2\n"),
+        ],
+        ServerKind::Vanilla,
+        "1.20.1",
+    );
+    // What says nothing does not differ.
+    for text in [
+        "MINECRAFT_VERSION=1.20.1\nMODLOADER=\nMODLOADER_VERSION=\n",
+        "MODLOADER=forge\nMINECRAFT_VERSION=\n",
+    ] {
+        told(
+            &[FORGE, ("variables.txt", text.as_bytes())],
+            ServerKind::Forge,
+            "1.20.1",
+            Some("47.2.0"),
+        );
+    }
+}
+
+#[test]
+fn a_neoforge_build_has_to_be_of_the_game_that_is_declared() {
+    let variables = |game: &str, build: &str| {
+        format!("MODLOADER=NeoForge\nMINECRAFT_VERSION={game}\nMODLOADER_VERSION={build}\n")
+            .into_bytes()
+    };
+    told(
+        &[("variables.txt", &variables("1.21.4", "21.4.0-beta"))],
+        ServerKind::NeoForge,
+        "1.21.4",
+        Some("21.4.0-beta"),
+    );
+    for (game, build) in [
+        ("1.21.1", "21.4.0"),
+        ("1.20.1", "47.1.106"),
+        ("1.21.1", "1"),
+    ] {
+        not_told(
+            &[("variables.txt", &variables(game, build))],
+            ServerKind::NeoForge,
+            game,
+        );
+    }
+    let made = installer();
+    not_told(
+        &[
+            ("neoforge-21.4.0-installer.jar", &made),
+            ("variables.txt", b"MINECRAFT_VERSION=1.21.1\n"),
+        ],
+        ServerKind::NeoForge,
+        "1.21.4",
+    );
+}
+
+#[test]
+fn a_pack_with_plugins_for_a_server_that_takes_none_is_asked_about() {
+    let server = vanilla("1.20.1");
+    let launcher = jar(
+        "net.fabricmc.installer.ServerLauncher",
+        &[(
+            "install.properties",
+            "game-version=1.20.1\nfabric-loader-version=0.15.0",
+        )],
+    );
+    for (files, kind) in [
+        (vec![("server.jar", server.as_slice())], ServerKind::Vanilla),
+        (
+            vec![("fabric-server-launch.jar", launcher.as_slice())],
+            ServerKind::Fabric,
+        ),
+        (vec![FORGE], ServerKind::Forge),
+    ] {
+        let found = server_pack_with("plugins/a.jar", &files);
+        let Read::AskKind(pack) = found else {
+            panic!("{kind:?}: {found:?}");
+        };
+        assert_eq!((pack.kind, pack.game.as_str()), (kind, "1.20.1"));
+        assert_eq!(pack.build, None);
     }
 }
