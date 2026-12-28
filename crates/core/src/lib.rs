@@ -38,6 +38,7 @@ pub mod places;
 pub mod plans;
 pub mod provider;
 pub mod reach;
+pub mod rights;
 pub mod run;
 pub mod schedule;
 pub mod store;

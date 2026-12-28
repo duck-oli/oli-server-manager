@@ -97,7 +97,7 @@ pub(crate) fn is_plain_path(path: &Path) -> bool {
 
 /// Whether `path` is a full one on a drive of this PC, and not on one of the
 /// network. Opens nothing.
-fn on_local_drive(path: &Path) -> bool {
+pub(crate) fn on_local_drive(path: &Path) -> bool {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return false;

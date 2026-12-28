@@ -27,6 +27,7 @@ use mcsm_core::{
     places::{Kind, Refused, Spot},
     plans::BadSchedule,
     reach::NotAllowed,
+    rights::{Never, Use},
     run::{Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -541,6 +542,17 @@ fn every_error() -> Vec<Error> {
         Error::Firewall(NotAllowed::ThisJava),
         Error::Firewall(NotAllowed::JavaPlace),
         Error::Firewall(NotAllowed::Failed),
+        Error::NeedsRights {
+            folder: path(),
+            what: Use::Servers,
+        },
+        Error::NoRights(Never::Drive),
+        Error::NoRights(Never::System),
+        Error::NoRights(Never::OtherUser),
+        Error::NoRights(Never::OthersFiles),
+        Error::NoRights(Never::Link),
+        Error::NoRights(Never::NotThisPc),
+        Error::RightsNotTaken,
     ]
     .into_iter()
     .chain(
@@ -605,6 +617,39 @@ fn a_folder_that_is_in_the_way_is_named() {
         let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
         assert!(notice.what.contains(name), "{}", notice.what);
     }
+}
+
+#[test]
+fn what_is_said_about_the_rights_of_a_folder_is_the_table_of_the_design() {
+    let said = |error: Error| {
+        let notice = explain(&error);
+        format!("{} {}", notice.what, notice.fix)
+    };
+    let not_allowed = Error::NeedsRights {
+        folder: PathBuf::from(SECRET),
+        what: Use::Java,
+    };
+    assert_eq!(
+        said(not_allowed),
+        "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다. 다시 시도하거나 다른 폴더를 고르세요."
+    );
+    for why in [
+        Never::Drive,
+        Never::System,
+        Never::OtherUser,
+        Never::OthersFiles,
+        Never::Link,
+        Never::NotThisPc,
+    ] {
+        assert_eq!(
+            said(Error::NoRights(why)),
+            "Windows가 쓰는 폴더입니다. 다른 폴더를 고르세요."
+        );
+    }
+    assert_eq!(
+        said(Error::RightsNotTaken),
+        "이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요."
+    );
 }
 
 #[test]

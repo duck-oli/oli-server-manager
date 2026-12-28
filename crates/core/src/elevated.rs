@@ -1,7 +1,8 @@
 //! The short run of the app with administrator rights: how the app starts itself
 //! once more for it, and which of its uses it was started for.
 //!
-//! What each use is given, does and ends with is its own: see `reach::firewall`.
+//! What each use is given, does and ends with is its own: see `reach::firewall`
+//! and `rights`.
 
 pub(crate) mod place;
 
@@ -27,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use self::place::{Held, hold, resolved};
 use crate::files::handles::{Identity, identity};
 use crate::reach::firewall;
+use crate::rights;
 
 /// Which file the app was started from.
 static APP: OnceLock<Option<Identity>> = OnceLock::new();
@@ -50,7 +52,7 @@ fn hold_app(path: &Path, noted: Identity) -> Option<Held> {
 /// settings and no log.
 pub fn answer(args: impl Iterator<Item = OsString>) -> Option<i32> {
     let args: Vec<OsString> = args.collect();
-    firewall::answer(&args)
+    firewall::answer(&args).or_else(|| rights::answer(&args))
 }
 
 /// How a run with administrator rights came to its end.
@@ -167,8 +169,31 @@ pub(crate) fn wide(text: &OsStr) -> Vec<u16> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
     use super::*;
+
+    /// How the C library and Rust take a command line apart.
+    pub(crate) fn taken_apart(line: &str) -> Vec<OsString> {
+        let line = wide(OsStr::new(&format!("\"C:\\app.exe\" {line}")));
+        let mut count = 0;
+        // SAFETY: the line ends in a zero. What comes back is `count` strings that
+        // end in one, in memory that is freed once they are copied.
+        unsafe {
+            let args = CommandLineToArgvW(line.as_ptr(), &mut count);
+            assert!(!args.is_null());
+            let taken = (1..count as usize)
+                .map(|at| {
+                    let text = windows::core::PCWSTR(*args.add(at));
+                    text.to_string().unwrap().into()
+                })
+                .collect();
+            LocalFree(args.cast());
+            taken
+        }
+    }
 
     fn told(args: &[&str]) -> Option<i32> {
         answer(args.iter().map(OsString::from))
@@ -185,6 +210,14 @@ mod tests {
             &["--allow"],
             &["--allow-in-firewall-"],
             &["--ALLOW-IN-FIREWALL"],
+            &["--allow-folder-"],
+            &[
+                "--tray",
+                "--allow-folder",
+                "servers",
+                "S-1-5-21-1-2-3-1001",
+                r"C:\new",
+            ],
         ] {
             assert_eq!(told(args), None, "{args:?}");
         }
@@ -197,6 +230,19 @@ mod tests {
             assert_eq!(told(&[word]), Some(15));
             assert_eq!(told(&[word, "java.exe", "tcp:1"]), Some(15));
         }
+    }
+
+    /// Refused before anything is looked at, as above.
+    #[test]
+    fn what_is_asked_about_a_folder_gets_there() {
+        assert_eq!(told(&["--allow-folder"]), Some(26));
+        assert_eq!(
+            told(&["--allow-folder", "servers", "S-1-1-0", r"C:\new"]),
+            Some(26)
+        );
+        // Not both at once.
+        let both = ["--allow-in-firewall", "java.exe", "tcp:1", "--allow-folder"];
+        assert_eq!(told(&both), Some(15));
     }
 
     #[test]

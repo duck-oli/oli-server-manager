@@ -565,6 +565,16 @@ pub fn explain(e: &Error) -> Notice {
             "파일을 다시 받거나 다시 압축해 주세요.",
         ),
         Error::Firewall(why) => explain_firewall(*why),
+        // The three of the design, word for word.
+        Error::NeedsRights { .. } => n(
+            "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다.",
+            "다시 시도하거나 다른 폴더를 고르세요.",
+        ),
+        Error::NoRights(_) => n("Windows가 쓰는 폴더입니다.", "다른 폴더를 고르세요."),
+        Error::RightsNotTaken => n(
+            "이 폴더의 권한을 바꾸지 못했습니다.",
+            "다른 폴더를 고르세요.",
+        ),
     }
 }
 

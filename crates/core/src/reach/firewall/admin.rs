@@ -309,32 +309,10 @@ fn came_to(ended: Ended) -> Result<()> {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
-
     use super::super::policy::tests::{GAME, VOICE, blocks, lets, on, policy, rule};
     use super::super::policy::{App, Rule};
     use super::*;
-
-    /// How the C library and Rust take a command line apart.
-    fn taken_apart(line: &str) -> Vec<OsString> {
-        let line = wide(OsStr::new(&format!("\"C:\\app.exe\" {line}")));
-        let mut count = 0;
-        // SAFETY: the line ends in a zero. What comes back is `count` strings that
-        // end in one, in memory that is freed once they are copied.
-        unsafe {
-            let args = CommandLineToArgvW(line.as_ptr(), &mut count);
-            assert!(!args.is_null());
-            let taken = (1..count as usize)
-                .map(|at| {
-                    let text = windows::core::PCWSTR(*args.add(at));
-                    text.to_string().unwrap().into()
-                })
-                .collect();
-            LocalFree(args.cast());
-            taken
-        }
-    }
+    use crate::elevated::tests::taken_apart;
 
     #[test]
     fn what_is_asked_for_arrives_as_it_was_sent() {

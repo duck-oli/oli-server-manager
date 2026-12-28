@@ -170,13 +170,13 @@ fn checked(folder: &Path, user: &User) -> Result<File> {
 }
 
 /// The account this process runs as.
-struct User {
+pub(crate) struct User {
     /// A `TOKEN_USER` and the SID it points to. Of `u64` to be aligned.
     token: Vec<u64>,
 }
 
 impl User {
-    fn current() -> io::Result<User> {
+    pub(crate) fn current() -> io::Result<User> {
         let mut token = null_mut();
         // SAFETY: the handle of this process needs no closing, and `token`
         // outlives the call.
@@ -199,12 +199,12 @@ impl User {
         Ok(User { token: buffer })
     }
 
-    fn sid(&self) -> PSID {
+    pub(crate) fn sid(&self) -> PSID {
         // SAFETY: `current` had this filled in, and it is aligned.
         unsafe { (*self.token.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 
-    fn text(&self) -> io::Result<String> {
+    pub(crate) fn text(&self) -> io::Result<String> {
         let mut text = null_mut();
         // SAFETY: the SID is valid and `text` outlives the call.
         check(unsafe { ConvertSidToStringSidW(self.sid(), &mut text) })?;
@@ -234,10 +234,10 @@ fn private_to(user: &User) -> io::Result<String> {
 }
 
 /// Who owns something and who may do what with it.
-struct Descriptor(PSECURITY_DESCRIPTOR);
+pub(crate) struct Descriptor(pub(crate) PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
-    fn parse(text: &str) -> io::Result<Descriptor> {
+    pub(crate) fn parse(text: &str) -> io::Result<Descriptor> {
         let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
         let mut descriptor = null_mut();
         // SAFETY: the text ends in a zero, and the size is not asked for.
@@ -252,7 +252,7 @@ impl Descriptor {
         Ok(Descriptor(descriptor))
     }
 
-    fn of(file: &File) -> io::Result<Descriptor> {
+    pub(crate) fn of(file: &File) -> io::Result<Descriptor> {
         let mut descriptor = null_mut();
         // SAFETY: the handle is open, and the parts are read from the descriptor
         // rather than asked for.
@@ -322,7 +322,7 @@ impl Drop for Descriptor {
     }
 }
 
-fn create(dir: &Path, access: &Descriptor) -> io::Result<()> {
+pub(crate) fn create(dir: &Path, access: &Descriptor) -> io::Result<()> {
     let name = full_name(dir)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -354,7 +354,7 @@ unsafe fn taken_text(text: *mut u16) -> String {
     }
 }
 
-fn check(done: windows_sys::core::BOOL) -> io::Result<()> {
+pub(crate) fn check(done: windows_sys::core::BOOL) -> io::Result<()> {
     if done == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -385,7 +385,7 @@ pub(crate) mod tests {
         unsafe { taken_text(text) }
     }
 
-    fn access_of(path: &Path) -> String {
+    pub(crate) fn access_of(path: &Path) -> String {
         text_of(&Descriptor::of(&open_attributes(path).unwrap()).unwrap())
     }
 
