@@ -18,6 +18,7 @@ use mcsm_core::{
     Error,
     backup::place::BadPlace,
     config::ParseError,
+    core_change::Why,
     files::LockReason,
     install::{InstallWarning, Step},
     jobs::{JobState, JobView},
@@ -497,6 +498,10 @@ fn every_error() -> Vec<Error> {
         Error::SavingMayBeOff(name()),
         Error::NoWorldInBackup,
         Error::RestoreUnfinished(name()),
+        Error::CoreChangeRefused(Why::SpigotWorld),
+        Error::CoreChangeRefused(Why::NotTried),
+        Error::CoreChangeRefused(Why::InTheWay("world/DIM-1".into())),
+        Error::CoreChangeRefused(Why::UnknownVersion),
         Error::CoreDamaged,
         Error::BadLevelFile(path()),
     ]

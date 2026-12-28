@@ -288,10 +288,15 @@ pub enum Error {
     /// The backup holds no world with a `level.dat`, so none is put back from it.
     #[error("the backup holds no world")]
     NoWorldInBackup,
-    /// A backup was being put into the folder of the server when that broke off, and
-    /// what was there could not be put back yet. The server is not started as it is.
-    #[error("server {0} is between how it was and a backup")]
+    /// Something was being exchanged in the folder of the server when that broke
+    /// off, a backup that was put back or another core, and what was there could
+    /// not be put back yet. The server is not started as it is.
+    #[error("server {0} is between how it was and what was to come")]
     RestoreUnfinished(String),
+    /// The core of the server is not changed to the kind that was asked for:
+    /// its world could not be taken along, or nobody has tried it.
+    #[error("the core is not changed: {0:?}")]
+    CoreChangeRefused(crate::core_change::Why),
     /// What is kept of a core is not what was stored, or is not there. Whoever
     /// wanted it downloads it anew, so this is not shown.
     #[error("the kept core is damaged")]
@@ -388,6 +393,7 @@ impl Error {
             Error::SavingMayBeOff(_) => "saving may be off",
             Error::NoWorldInBackup => "no world in the backup",
             Error::RestoreUnfinished(_) => "restore unfinished",
+            Error::CoreChangeRefused(_) => "core change refused",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
         }

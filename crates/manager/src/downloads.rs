@@ -96,6 +96,7 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
         Work::Restore => "되살리기",
         Work::Export => "백업 내보내기",
         Work::Move => "백업 옮기기",
+        Work::Core => "코어 바꾸기",
     };
     format!("{server} {what}")
 }
@@ -104,6 +105,7 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
 pub(crate) fn backup_doing(job: &BackupJob) -> String {
     let what = match (job.stage, job.work) {
         (Stage::Waiting, _) => "기다리는 중",
+        (Stage::Fetching, _) => "새 코어를 준비하는 중",
         (Stage::Saving, _) => "서버가 월드를 저장하는 중",
         (Stage::Copying, Work::Restore) => "백업을 꺼내는 중",
         (Stage::Copying, Work::Export) => "내보내는 중",
@@ -112,6 +114,7 @@ pub(crate) fn backup_doing(job: &BackupJob) -> String {
         (Stage::Checking, _) => "확인하는 중",
         (Stage::Tidying, _) => "정리하는 중",
         (Stage::Stopping, _) => "서버를 끄는 중",
+        (Stage::Swapping, Work::Core) => "코어를 바꾸는 중",
         (Stage::Swapping, _) => "서버 폴더에 넣는 중",
     };
     match job.total {

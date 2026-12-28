@@ -17,12 +17,12 @@ mod live;
 pub mod moment;
 mod pieces;
 pub mod place;
-mod restore;
+pub(crate) mod restore;
 pub mod service;
 pub mod world;
 
 pub use pieces::PieceId;
-pub use restore::{What, is_newer};
+pub use restore::{TakenBack, What, is_newer};
 pub use service::{BackupJob, Backups, Overview, Stage, Tab, Work};
 
 /// Why a backup was made.
@@ -39,6 +39,8 @@ pub enum Cause {
     },
     OnStop,
     BeforeRestore,
+    /// Before the server got another core, of all of it.
+    BeforeCoreChange,
     /// Asked for by the user.
     Manual,
     /// One that a later version of the app has a name for, as that wrote it. Such

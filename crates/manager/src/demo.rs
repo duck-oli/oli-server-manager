@@ -17,6 +17,7 @@ use mcsm_core::{
     backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade},
     catalog::Cached,
     config::{Change, ConfigFile, Document},
+    core_change::{CanChange, CoreWish, Undo as CoreUndo},
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
@@ -115,6 +116,10 @@ pub enum Call {
     // Layout
     ChangeLayout(LayoutChange),
     TotalBackupDeletes(u32),
+    // The core of a server
+    ChangeCore(String, CoreWish),
+    UndoCore(String),
+    EmptyCores,
 }
 
 struct DemoServer {
@@ -227,6 +232,11 @@ struct DemoBackups {
     /// What the next thing asked of the backups answers.
     error: Option<Error>,
     recovered: Vec<(String, Result<()>)>,
+    core_recovered: Vec<(String, Result<()>)>,
+    /// What each server can be changed back to.
+    undos: HashMap<String, CoreUndo>,
+    /// How many cores are kept, and what they take.
+    kept_cores: (usize, u64),
     not_saving: Vec<String>,
     made: u64,
     starts_with_windows: bool,
@@ -1331,6 +1341,16 @@ impl DemoBackend {
     /// What the app finds of the folders in which a backup was being put back.
     pub fn set_recovered(&self, recovered: Vec<(String, Result<()>)>) {
         self.lock().backups.recovered = recovered;
+    }
+
+    /// What the app finds of the servers that were getting another core.
+    pub fn set_core_recovered(&self, recovered: Vec<(String, Result<()>)>) {
+        self.lock().backups.core_recovered = recovered;
+    }
+
+    /// The cores that are said to be kept.
+    pub fn set_kept_cores(&self, count: usize, bytes: u64) {
+        self.lock().backups.kept_cores = (count, bytes);
     }
 
     /// The servers that may not be saving their world.
@@ -2659,6 +2679,79 @@ impl Backend for DemoBackend {
 
     fn recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
         ready(std::mem::take(&mut self.lock().backups.recovered))
+    }
+
+    fn core_changes_recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
+        ready(std::mem::take(&mut self.lock().backups.core_recovered))
+    }
+
+    fn can_change_core(&self, _id: &str, _wish: CoreWish) -> Fut<CanChange> {
+        let refused = self.lock().backups.error.take();
+        ready(match refused {
+            Some(error) => CanChange::No(error),
+            None => CanChange::Yes {
+                concerns: Vec::new(),
+                may_exceed: false,
+            },
+        })
+    }
+
+    fn change_core(&self, id: &str, wish: CoreWish) -> Fut<Result<()>> {
+        self.call(Call::ChangeCore(id.to_string(), wish.clone()));
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) else {
+            return ready(Err(Error::UnknownServer(id.to_string())));
+        };
+        let undo = CoreUndo {
+            kind: server.config.kind,
+            loader: server.config.loader,
+            game: server.config.game.clone(),
+            backup: "before the change".to_string(),
+            at: SystemTime::now(),
+            reachable: true,
+        };
+        server.config.kind = wish.kind;
+        server.config.loader = wish.loader;
+        server.config.game = wish.game;
+        if let Some(build) = wish.build {
+            server.config.build = build;
+        }
+        inner.backups.undos.insert(id.to_string(), undo);
+        ready(Ok(()))
+    }
+
+    fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
+        ready(self.lock().backups.undos.get(id).cloned())
+    }
+
+    fn undo_core(&self, id: &str) -> Fut<Result<()>> {
+        self.call(Call::UndoCore(id.to_string()));
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        let Some(undo) = inner.backups.undos.remove(id) else {
+            return ready(Err(Error::UnknownBackup(String::new())));
+        };
+        if let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) {
+            server.config.kind = undo.kind;
+            server.config.loader = undo.loader;
+            server.config.game = undo.game;
+        }
+        ready(Ok(()))
+    }
+
+    fn kept_cores(&self) -> Fut<(usize, u64)> {
+        ready(self.lock().backups.kept_cores)
+    }
+
+    fn empty_cores(&self) -> Fut<Result<()>> {
+        self.call(Call::EmptyCores);
+        self.lock().backups.kept_cores = (0, 0);
+        ready(Ok(()))
     }
 
     fn maybe_not_saving(&self) -> Fut<Vec<String>> {

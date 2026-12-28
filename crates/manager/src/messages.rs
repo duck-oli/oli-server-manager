@@ -8,6 +8,7 @@
 use mcsm_core::{
     Error,
     backup::place::BadPlace,
+    core_change::Why,
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
@@ -420,9 +421,27 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::NoWorldInBackup => n("이 백업에는 월드가 없습니다.", "다른 백업을 고르세요."),
         Error::RestoreUnfinished(_) => n(
-            "되살리기가 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
+            "하던 일이 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
             "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요. 그래도 같으면 서버 폴더의 .mcsm-restore 폴더를 다른 곳으로 옮기세요.",
         ),
+        Error::CoreChangeRefused(why) => match why {
+            Why::SpigotWorld => n(
+                "Spigot이 26.1부터 저장한 월드는 다른 종류로 옮길 수 없습니다.",
+                "지금 종류를 그대로 쓰세요.",
+            ),
+            Why::NotTried => n(
+                "이 종류로 바꾸는 것은 아직 확인하지 못했습니다.",
+                "다른 종류를 고르세요.",
+            ),
+            Why::InTheWay(at) => Notice::new(
+                format!("월드를 옮길 자리에 이미 파일이 있습니다: {at}."),
+                "둘 중 쓰지 않는 것을 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+            ),
+            Why::UnknownVersion => n(
+                "월드를 저장한 버전을 확인할 수 없어 종류를 바꿀 수 없습니다.",
+                "인터넷 연결을 확인하고 버전 목록을 새로 받은 뒤 다시 시도하세요.",
+            ),
+        },
         // The core is downloaded anew instead, so this is not seen.
         Error::CoreDamaged => n("보관한 코어가 손상되었습니다.", "다시 시도하세요."),
         Error::BadLevelFile(_) => n(

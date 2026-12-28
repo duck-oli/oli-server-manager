@@ -31,10 +31,12 @@ use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
-        self, Auto, BackupJob, Backups, Cause, Tab, What, Work, full::FullMade, place::BadPlace,
+        self, Auto, BackupJob, Backups, Cause, Tab, TakenBack, What, Work, full::FullMade,
+        place::BadPlace,
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
+    core_change::{CanChange, CoreWish, Undo as CoreUndo},
     cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
@@ -433,6 +435,9 @@ pub trait Backend: 'static {
     /// be done: they are not started. Told once, when all of them were seen to,
     /// before which no server is listed or started.
     fn recovered(&self) -> Fut<Vec<(String, Result<()>)>>;
+    /// The same of the servers that were getting another core when the app
+    /// ended, told once.
+    fn core_changes_recovered(&self) -> Fut<Vec<(String, Result<()>)>>;
     /// The servers that run and may not be saving their world.
     fn maybe_not_saving(&self) -> Fut<Vec<String>>;
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>>;
@@ -483,6 +488,24 @@ pub trait Backend: 'static {
     /// How many automatic backups go after the next one that is made if those of
     /// all servers may take `limit_gb` together.
     fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>>;
+
+    // The core of a server
+    /// Whether the core of a server can be changed to this, and what is to
+    /// be said first. Nothing is changed for it.
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange>;
+    /// Changes the core after a backup of all of the server, which is stopped
+    /// for it if it runs and is not started afterwards. It is among
+    /// [`Backend::backup_jobs`], by which it is stopped while that can be.
+    fn change_core(&self, id: &str, wish: CoreWish) -> Fut<Result<()>>;
+    /// The core the server had before its last change, while that can be
+    /// taken back.
+    fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>>;
+    /// Puts back the backup that was made before the core was changed last.
+    fn undo_core(&self, id: &str) -> Fut<Result<()>>;
+    /// How many cores are kept, and what they take in bytes.
+    fn kept_cores(&self) -> Fut<(usize, u64)>;
+    /// Removes the cores that are kept, but those in use right now.
+    fn empty_cores(&self) -> Fut<Result<()>>;
 
     // Layout
     fn layout(&self) -> Fut<Layout>;
@@ -719,6 +742,7 @@ impl CoreBackend {
             stops: Mutex::default(),
             ready: watch::Sender::new(false),
             recovered: Mutex::default(),
+            core_recovered: Mutex::default(),
             restarted: Mutex::default(),
             seen_to: Mutex::default(),
             session: Mutex::new(false),
@@ -1516,6 +1540,15 @@ impl Backend for CoreBackend {
         Box::pin(async move { told.await.unwrap_or_default() })
     }
 
+    fn core_changes_recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
+        let joined = self.joined.clone();
+        let told = self.runtime.spawn(async move {
+            joined.until_ready().await;
+            std::mem::take(&mut *locked(&joined.core_recovered))
+        });
+        Box::pin(async move { told.await.unwrap_or_default() })
+    }
+
     fn maybe_not_saving(&self) -> Fut<Vec<String>> {
         let backups = self.joined.backups.clone();
         blocking(&self.runtime, Vec::new, move || backups.maybe_not_saving())
@@ -1668,6 +1701,46 @@ impl Backend for CoreBackend {
     fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>> {
         self.with_backups(move |backups| async move { backups.total_deletes(limit_gb).await })
     }
+
+    // The core of a server
+
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange> {
+        let id = id.to_string();
+        let asked = self.with_backups(move |backups| async move {
+            Ok(backups.can_change_core(&id, &wish).await)
+        });
+        Box::pin(async move { asked.await.unwrap_or_else(CanChange::No) })
+    }
+
+    fn change_core(&self, id: &str, wish: CoreWish) -> Fut<Result<()>> {
+        let id = id.to_string();
+        self.with_backups(move |backups| async move { backups.change_core(&id, wish).await })
+    }
+
+    fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
+        let id = id.to_string();
+        let asked = self.with_backups(move |backups| async move {
+            // It reads the disk.
+            let read = tokio::task::spawn_blocking(move || backups.undo_of_core(&id));
+            read.await.map_err(|_| broke_off())
+        });
+        Box::pin(async move { asked.await.ok().flatten() })
+    }
+
+    fn undo_core(&self, id: &str) -> Fut<Result<()>> {
+        let id = id.to_string();
+        self.with_backups(move |backups| async move { backups.undo_core(&id).await })
+    }
+
+    fn kept_cores(&self) -> Fut<(usize, u64)> {
+        let cores = self.ctx.cores.clone();
+        blocking(&self.runtime, Default::default, move || cores.totals())
+    }
+
+    fn empty_cores(&self) -> Fut<Result<()>> {
+        let cores = self.ctx.cores.clone();
+        result(&self.runtime, move || cores.empty())
+    }
 }
 
 impl Drop for CoreBackend {
@@ -1708,15 +1781,15 @@ async fn look_ahead(schedules: &Arc<Schedules>, outlook: &Arc<Mutex<Outlook>>) {
     let _ = looked.await;
 }
 
-/// What `work` finds of the folders in which a backup was being put back when
-/// the app ended.
+/// What `work` finds of the folders in which a backup was being put back, or
+/// a core was being changed, when the app ended.
 async fn recovered_by(
-    work: impl FnOnce() -> Vec<(String, Result<()>)> + Send + 'static,
-) -> Vec<(String, Result<()>)> {
+    work: impl FnOnce() -> Vec<(String, TakenBack, Result<()>)> + Send + 'static,
+) -> Vec<(String, TakenBack, Result<()>)> {
     let recovered = tokio::task::spawn_blocking(work).await;
     // It broke off: which folders are not whole is not known. That is told, of
     // no server in particular.
-    recovered.unwrap_or_else(|_| vec![(String::new(), Err(broke_off()))])
+    recovered.unwrap_or_else(|_| vec![(String::new(), TakenBack::Restore, Err(broke_off()))])
 }
 
 /// Something is done with the backups, or is about to be, as long as this is
@@ -1787,6 +1860,8 @@ struct Joined {
     ready: watch::Sender<bool>,
     /// What came of that, until the window was told.
     recovered: Mutex<Vec<(String, Result<()>)>>,
+    /// The same of the servers that were getting another core.
+    core_recovered: Mutex<Vec<(String, Result<()>)>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
     /// The servers that were started here, each with the last of its runs whose
@@ -1864,10 +1939,17 @@ impl Joined {
     /// Gives whether all folders were looked at.
     async fn recover(&self) -> bool {
         let backups = self.backups.clone();
-        let recovered = recovered_by(move || backups.recover()).await;
-        let whole = !recovered.iter().any(|(id, _)| id.is_empty());
+        let recovered = recovered_by(move || backups.recover_telling()).await;
+        let whole = !recovered.iter().any(|(id, _, _)| id.is_empty());
         // A folder that is not whole is refused by the start itself too.
-        *locked(&self.recovered) = recovered;
+        let (cores, backups): (Vec<_>, Vec<_>) = recovered
+            .into_iter()
+            .partition(|(_, what, _)| *what == TakenBack::CoreChange);
+        let told = |all: Vec<(String, TakenBack, Result<()>)>| {
+            all.into_iter().map(|(id, _, done)| (id, done)).collect()
+        };
+        *locked(&self.recovered) = told(backups);
+        *locked(&self.core_recovered) = told(cores);
         whole
     }
 
@@ -2044,14 +2126,15 @@ impl Joined {
 
     /// A run of a server has ended as it was told to. It is backed up if that is
     /// what the user wants of a server that stops: not one that is started again
-    /// at once or into which a backup is put back, for which it was stopped.
+    /// at once, into which a backup is put back or that gets another core, for
+    /// which it was stopped: all of it is backed up for that anyway.
     async fn after_stop(&self, id: &str, run: u64) {
         let starts_again = locked(&self.restarted)
             .get(id)
             .is_some_and(|ended| ended.run == run);
         let is_restored = self.backups.jobs().borrow().iter().any(|job| {
             job.server_id == id
-                && job.work == Work::Restore
+                && matches!(job.work, Work::Restore | Work::Core)
                 && matches!(job.state, JobState::Active)
         });
         if starts_again || is_restored || !self.backs_up_on_stop(id).await {
@@ -3513,7 +3596,7 @@ mod tests {
         let (_temp, runtime, _backend) = core();
         let found = runtime.block_on(recovered_by(|| panic!("it broke off")));
         assert!(
-            matches!(found.as_slice(), [(_, Err(_))]),
+            matches!(found.as_slice(), [(_, _, Err(_))]),
             "it is told: {found:?}"
         );
         let found = runtime.block_on(recovered_by(Vec::new));

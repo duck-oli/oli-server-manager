@@ -305,7 +305,7 @@ fn what_the_start_of_the_app_found_is_told(cx: &mut TestAppContext) {
     );
     assert!(run.has(
         cx,
-        "되살리기가 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다."
+        "하던 일이 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다."
     ));
     run.dismiss(cx);
 
@@ -327,6 +327,37 @@ fn what_the_start_of_the_app_found_is_told(cx: &mut TestAppContext) {
     run.backend.set_not_saving(vec![OAK.to_string()]);
     cx.run_until_parked();
     assert!(run.told(cx).is_some(), "it is so again");
+}
+
+#[gpui_kit::test]
+fn a_change_of_the_core_that_was_taken_back_is_told_as_one(cx: &mut TestAppContext) {
+    let backend = one_server().with_server("lab", "실험실");
+    backend.set_core_recovered(vec![
+        (OAK.to_string(), Ok(())),
+        (
+            "lab".to_string(),
+            Err(Error::RestoreUnfinished("lab".into())),
+        ),
+    ]);
+    let run = launch(cx, backend, true);
+    assert_eq!(
+        run.told(cx).as_deref(),
+        Some("'참나무 마을'의 코어를 바꾸다 멈췄습니다")
+    );
+    assert!(run.has(cx, "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다."));
+    // No backup is named, as none was being put back.
+    assert!(!run.has(cx, "서버 폴더를 되살리기 전으로 돌려놓았습니다."));
+    run.dismiss(cx);
+    assert_eq!(
+        run.told(cx).as_deref(),
+        Some("'실험실'의 코어를 바꾸다 멈췄습니다")
+    );
+    assert!(run.has(
+        cx,
+        "하던 일이 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다."
+    ));
+    run.dismiss(cx);
+    assert_eq!(run.told(cx), None);
 }
 
 #[gpui_kit::test]

@@ -53,6 +53,8 @@ pub(super) struct BackupState {
     /// What the start of the app found, until the servers are listed with their
     /// names.
     recovered: Vec<(String, mcsm_core::Result<()>)>,
+    /// The same of the servers that were getting another core then.
+    core_recovered: Vec<(String, mcsm_core::Result<()>)>,
     /// Optional demo mode for `--demo backup-*`.
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
@@ -74,6 +76,12 @@ impl AppModel {
         cx.spawn(async move |this, cx| {
             let recovered = recovered.await;
             let _ = this.update(cx, |model, cx| model.tell_recovered(recovered, cx));
+        })
+        .detach();
+        let recovered = self.backend.core_changes_recovered();
+        cx.spawn(async move |this, cx| {
+            let recovered = recovered.await;
+            let _ = this.update(cx, |model, cx| model.tell_core_recovered(recovered, cx));
         })
         .detach();
 
@@ -153,6 +161,35 @@ impl AppModel {
         }
     }
 
+    /// Tells what became of the folders of the servers that were getting
+    /// another core when the app ended, once the servers are listed with
+    /// their names.
+    pub(super) fn tell_core_recovered(
+        &mut self,
+        recovered: Vec<(String, mcsm_core::Result<()>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.backups.core_recovered.extend(recovered);
+        if !self.loaded {
+            return;
+        }
+        for (id, recovered) in std::mem::take(&mut self.backups.core_recovered) {
+            let title = format!("'{}'의 코어를 바꾸다 멈췄습니다", self.name_of(&id));
+            let notice = match recovered {
+                Ok(()) => Notice::new(
+                    "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다.",
+                    "서버 설정에서 다시 바꿀 수 있습니다.",
+                ),
+                Err(error) => {
+                    tracing::warn!(server = %id, kind = kind_of(&error), "a folder is not whole");
+                    // Whatever was in the way, the server is not started as it is.
+                    explain(&Error::RestoreUnfinished(id))
+                }
+            };
+            self.tell(Notification::BackupFailed, &title, vec![notice], cx);
+        }
+    }
+
     /// Something about the backups may be different: what a page has read of them
     /// is read again, and it is looked whether a server may not be saving.
     fn backups_changed(&mut self, cx: &mut Context<Self>) {
@@ -208,6 +245,8 @@ impl AppModel {
                 Work::Export => format!("{server} 백업을 내보내지 못했습니다"),
                 // Told to whoever asked for it, with the rest of the settings.
                 Work::Move => continue,
+                // Told in the window in which it was asked for.
+                Work::Core => continue,
             };
             self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
         }

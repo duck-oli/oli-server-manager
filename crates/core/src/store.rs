@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+use crate::core_change::forget_undo;
 use crate::exchange::is_unfinished;
 use crate::files::{
     STAGE_PREFIX, ServerFiles,
@@ -835,8 +836,10 @@ impl Store {
         let mut entries = state.entries.clone();
         let removed = entries.remove(index);
         self.save_list(state, entries)?;
-        // A folder that is added again may have another core by then.
+        // A folder that is added again may have another core by then, and is
+        // not offered the change of this one to take back.
         forget_core(&self.paths.state, &removed.id);
+        forget_undo(&self.paths.state, &removed.id);
         Ok(())
     }
 

@@ -21,7 +21,7 @@ use super::keep::{Weighed, made, over_limit, over_total, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
-use super::restore::{self, Asked, What};
+use super::restore::{self, Asked, TakenBack, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
 use super::{Auto, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
@@ -60,12 +60,17 @@ pub enum Work {
     Restore,
     Export,
     Move,
+    /// The server gets another core.
+    Core,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     /// Something else is done first, or the server is starting or stopping.
     Waiting,
+    /// What is to come is downloaded or made, and nothing is done with the
+    /// server yet.
+    Fetching,
     /// The server is writing its world to the disk.
     Saving,
     Copying,
@@ -178,9 +183,9 @@ struct Desk {
 }
 
 pub struct Backups {
-    pub(super) ctx: CoreCtx,
-    pub(super) supervisor: Arc<Supervisor>,
-    pub(super) options: Options,
+    pub(crate) ctx: CoreCtx,
+    pub(crate) supervisor: Arc<Supervisor>,
+    pub(crate) options: Options,
     desks: Mutex<HashMap<String, Arc<Desk>>>,
     /// Held while the world of a server is copied.
     copying: Arc<tokio::sync::Mutex<()>>,
@@ -517,6 +522,14 @@ impl Backups {
     /// Returns the servers of which that is so now, and those of which it could not
     /// be done, which are not started until it is.
     pub fn recover(&self) -> Vec<(String, Result<()>)> {
+        let recovered = self.recover_telling().into_iter();
+        recovered.map(|(id, _, done)| (id, done)).collect()
+    }
+
+    /// As [`Self::recover`], which this is with what was being done in each
+    /// folder, as far as anything says: a backup was being put back, or the
+    /// server was getting another core.
+    pub fn recover_telling(&self) -> Vec<(String, TakenBack, Result<()>)> {
         let recovered = restore::recover(self);
         self.has_changed();
         recovered
@@ -577,7 +590,7 @@ impl Backups {
     }
 
     /// Makes a whole backup now, like `auto_now`.
-    pub(super) fn whole_now(
+    pub(crate) fn whole_now(
         &self,
         job: &Job,
         id: &str,
@@ -794,7 +807,7 @@ impl Backups {
         Ok(is_known && seen.is_none_or(|seen| seen < last.at))
     }
 
-    fn check_room(&self, dir: &Path, bytes: u64) -> Result<()> {
+    pub(crate) fn check_room(&self, dir: &Path, bytes: u64) -> Result<()> {
         let need = bytes.saturating_add(SPARE);
         match (self.options.free_disk)(dir) {
             Some(free) if free < need => Err(Error::NoRoom { need, free }),
@@ -843,7 +856,7 @@ impl Backups {
 
     /// The backup folder of a server for whoever has its turn. The first time there
     /// is none it is made, and the first time in this run of the app it is tidied.
-    pub(super) fn home(&self, id: &str) -> Result<Arc<Home>> {
+    pub(crate) fn home(&self, id: &str) -> Result<Arc<Home>> {
         let home = match self.ctx.plans.get(id)?.backup.dir {
             Some(dir) => self.open(id, &dir)?,
             None => self.first_home(id)?,
@@ -858,7 +871,7 @@ impl Backups {
     }
 
     /// The backup folder `dir` of a server, which is there already.
-    fn open(&self, id: &str, dir: &Path) -> Result<Arc<Home>> {
+    pub(crate) fn open(&self, id: &str, dir: &Path) -> Result<Arc<Home>> {
         place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
         let desk = self.desk(id);
         let mut kept = locked(&desk.home);
@@ -993,8 +1006,50 @@ impl Backups {
         todo: impl FnOnce(&Backups, &Job) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let job = Job::begin(&self.board, id, work);
+        self.proceed(job, id, work, todo).await
+    }
+
+    /// As `run`, with something that is had first, before it is the turn of
+    /// the server: `first` is given what stops the job, and is let go of when
+    /// that happens or when this is. What it gives is `todo`'s.
+    pub(crate) async fn run_after<P, T, F>(
+        self: &Arc<Self>,
+        id: &str,
+        work: Work,
+        first: impl FnOnce(CancellationToken) -> F,
+        todo: impl FnOnce(&Backups, &Job, P) -> Result<T> + Send + 'static,
+    ) -> Result<T>
+    where
+        P: Send + 'static,
+        T: Send + 'static,
+        F: Future<Output = Result<P>>,
+    {
+        let job = Job::begin(&self.board, id, work);
+        job.stage(Stage::Fetching);
+        let cancel = job.cancel.clone();
+        let had = cancel.run_until_cancelled(first(cancel.clone())).await;
+        let had = match had.unwrap_or(Err(Error::Cancelled)) {
+            Ok(had) => had,
+            Err(error) => {
+                job.end(Some(&error));
+                return Err(error);
+            }
+        };
+        job.stage(Stage::Waiting);
+        self.proceed(job, id, work, move |this, job| todo(this, job, had))
+            .await
+    }
+
+    /// The rest of `run` for a job that is begun.
+    async fn proceed<T: Send + 'static>(
+        self: &Arc<Self>,
+        job: Job,
+        id: &str,
+        work: Work,
+        todo: impl FnOnce(&Backups, &Job) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let turn = self.desk(id).turn.clone();
-        let copies = matches!(work, Work::Auto | Work::Manual | Work::Restore);
+        let copies = matches!(work, Work::Auto | Work::Manual | Work::Restore | Work::Core);
         let copying = copies.then(|| self.copying.clone());
         let turns = async {
             let turn = turn.lock_owned().await;
@@ -1231,7 +1286,7 @@ struct Copying<'a, T> {
 }
 
 /// Runs `work` where it may wait. It goes on if this is let go of.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let done = tokio::task::spawn_blocking(work).await;
@@ -1312,7 +1367,7 @@ fn changed_bytes(home: &Home, server: &Server, worlds: &Worlds) -> Result<u64> {
 }
 
 /// The size of all files of a server.
-fn whole_bytes(server: &Server) -> Result<u64> {
+pub(crate) fn whole_bytes(server: &Server) -> Result<u64> {
     let files = walk(&resolved(&server.dir)?, &[String::new()])?.files;
     Ok(files.iter().map(|(_, seen)| seen.size).sum())
 }
@@ -1616,10 +1671,10 @@ fn is_busy(jobs: &[BackupJob], id: &str) -> bool {
 }
 
 /// A job that goes on. If it is dropped before its end it was given up or broke off.
-pub(super) struct Job {
+pub(crate) struct Job {
     board: Arc<Board>,
     id: u64,
-    pub(super) cancel: CancellationToken,
+    pub(crate) cancel: CancellationToken,
     /// When the watchers heard of it last.
     shown: Mutex<Option<Instant>>,
     has_ended: bool,
@@ -1653,14 +1708,14 @@ impl Job {
     }
 
     /// Fails once the user has stopped it.
-    pub(super) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         match self.cancel.is_cancelled() {
             true => Err(Error::Cancelled),
             false => Ok(()),
         }
     }
 
-    pub(super) fn stage(&self, stage: Stage) {
+    pub(crate) fn stage(&self, stage: Stage) {
         *locked(&self.shown) = None;
         self.update(|job| {
             job.stage = stage;
@@ -1671,7 +1726,7 @@ impl Job {
 
     /// Shows how far it is, but not every time, and tells whether it did. What
     /// `reads_back` counts every byte twice, and checks in the second half.
-    pub(super) fn show(&self, done: u64, total: u64, reads_back: bool) -> bool {
+    pub(crate) fn show(&self, done: u64, total: u64, reads_back: bool) -> bool {
         let mut shown = locked(&self.shown);
         let is_new = shown.is_none_or(|shown| shown.elapsed() >= SHOW);
         if !is_new && done < total {
@@ -1783,6 +1838,9 @@ fn again(error: &Error) -> Error {
         Error::Exists { name } => Error::Exists { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },
         Error::Changed { name } => Error::Changed { name: name.clone() },
+        Error::CoreChangeRefused(why) => Error::CoreChangeRefused(why.clone()),
+        Error::Offline => Error::Offline,
+        Error::NothingToStart => Error::NothingToStart,
         // None of the others comes from the work on backups.
         other => Error::Io {
             path: PathBuf::new(),

@@ -26,7 +26,7 @@ use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
-    in_place, is_own, is_there, last, name_of, read_whole, recorded, spot, unwritten,
+    in_place, is_own, is_there, last, name_of, purpose_of, read_whole, recorded, spot, unwritten,
 };
 use crate::files::handles::{failed, hold, is_link};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
@@ -63,6 +63,16 @@ pub enum What {
     /// All of the server folder, but for what the user chose for the server since
     /// and for `eula.txt`.
     Whole,
+}
+
+/// What was being done in the folder of a server when the app ended, and was
+/// taken back at its next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakenBack {
+    /// A backup was being put back.
+    Restore,
+    /// The server was getting another core.
+    CoreChange,
 }
 
 /// Whether a backup of the game version `backup_game` is from a later one than
@@ -117,7 +127,7 @@ pub(super) fn restore(
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
-        let begun = swap.new_folder()?;
+        let begun = swap.new_folder(Purpose::Restore)?;
         let prepared = prepared(this, job, &home, server, &root, begun.folder(), &asked);
         let prepared = prepared.and_then(|prepared| {
             reached(Moment::Unrecorded);
@@ -139,12 +149,12 @@ pub(super) fn restore(
             SwapStep::Tidying => job.stage(Stage::Tidying),
             step => told(this, step),
         };
-        begun.run(Purpose::Restore, units, files, &may_go, &on_step)
+        begun.run(units, files, &may_go, &on_step)
     })
 }
 
 /// What is exchanged in the folder `root` of the server `id`.
-fn swap_in<'a>(this: &'a Backups, id: &'a str, root: &'a Path) -> Swap<'a> {
+pub(crate) fn swap_in<'a>(this: &'a Backups, id: &'a str, root: &'a Path) -> Swap<'a> {
     Swap {
         state: &this.ctx.paths.state,
         id,
@@ -154,7 +164,7 @@ fn swap_in<'a>(this: &'a Backups, id: &'a str, root: &'a Path) -> Swap<'a> {
 }
 
 /// Tells whoever watches the steps of the backups of one of an exchange.
-fn told(this: &Backups, step: SwapStep) {
+pub(crate) fn told(this: &Backups, step: SwapStep) {
     match step {
         SwapStep::Unit => (this.options.on_step)(Step::Swapping),
         SwapStep::Moving => (this.options.on_step)(Step::Moving),
@@ -162,9 +172,9 @@ fn told(this: &Backups, step: SwapStep) {
     }
 }
 
-/// Takes back what an earlier run of the app was putting back when it ended, see
-/// [`Backups::recover`].
-pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
+/// Takes back what an earlier run of the app was exchanging when it ended, see
+/// [`Backups::recover_telling`].
+pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<()>)> {
     let mut ids = recorded(&this.ctx.paths.state);
     // And what ended before anything was written down, which is only in the way.
     // A folder that cannot be looked into now, as on a drive that is away, has
@@ -182,16 +192,30 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
         if this.ctx.store.dir(&id).is_none() {
             continue;
         }
+        // Asked first: what tells it may be gone once it is taken back.
+        let what = match purpose_of(&this.ctx.paths.state, &id) {
+            Purpose::Restore => TakenBack::Restore,
+            Purpose::Core => TakenBack::CoreChange,
+        };
         match recover_one(this, &id) {
             // Also if only what was unpacked was left, as it was told before.
-            Ok(Recovered::Tidied | Recovered::TakenBack(_)) => {
+            Ok(Recovered::Tidied(Purpose::Restore) | Recovered::TakenBack(Purpose::Restore)) => {
                 tracing::info!(server = %id, "took back a backup that was put back in part");
-                told.push((id, Ok(())));
+                told.push((id, TakenBack::Restore, Ok(())));
+            }
+            Ok(Recovered::TakenBack(Purpose::Core)) => {
+                tracing::info!(server = %id, "took back a change of the core that was not finished");
+                told.push((id, TakenBack::CoreChange, Ok(())));
+            }
+            // Nothing of the server had been touched for it, and the user was
+            // told then that it failed, if the app lived to tell.
+            Ok(Recovered::Tidied(Purpose::Core)) => {
+                tracing::info!(server = %id, "removed what was put together for another core");
             }
             Ok(Recovered::Nothing) => {}
             Err(error) => {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
-                told.push((id, Err(error)));
+                told.push((id, what, Err(error)));
             }
         }
     }
@@ -200,7 +224,7 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
 
 /// Makes the folder of a server whole again, by the record and by what
 /// `.mcsm-restore` says of itself, and tells what that took.
-fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
+pub(crate) fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
     // What cannot be the name of a record has none.
     if !is_file_name(id) {
         return Ok(Recovered::Nothing);
@@ -221,7 +245,7 @@ fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
 }
 
 /// Nothing is moved in the folder of a server that runs, whoever started it.
-fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
+pub(crate) fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
     let id = &server.config.id;
     if this.supervisor.in_use(server) {
         return Err(Error::AlreadyRunning(id.clone()));
@@ -234,7 +258,12 @@ fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
 
 /// Stops the server if it runs and `may_stop` says that it may be, and keeps it
 /// from being started.
-fn stopped<'a>(this: &'a Backups, job: &Job, id: &str, may_stop: bool) -> Result<Changing<'a>> {
+pub(crate) fn stopped<'a>(
+    this: &'a Backups,
+    job: &Job,
+    id: &str,
+    may_stop: bool,
+) -> Result<Changing<'a>> {
     for _ in 0..STOPS {
         job.check()?;
         let now = this.supervisor.state(id).borrow().state.clone();
@@ -292,9 +321,9 @@ enum Kept {
 
 /// What the backup that was just made holds of the folder, by its place: of a file
 /// its size and when it was written, of a folder nothing.
-type Held = HashMap<String, Option<(u64, SystemTime)>>;
+pub(crate) type Held = HashMap<String, Option<(u64, SystemTime)>>;
 
-fn held_in(contents: &dyn Contents) -> Held {
+pub(crate) fn held_in(contents: &dyn Contents) -> Held {
     let held = contents.entries().iter().map(|entry| {
         let file = match entry.kind {
             EntryKind::File { size, modified } => Some((size, modified)),
@@ -311,7 +340,7 @@ fn held_in(contents: &dyn Contents) -> Held {
 /// right beside the `level.dat` of a world, may go without being in it. It is
 /// looked at in `from`: the folder of the server `root`, or where it was put
 /// aside.
-fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
+pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
     let (root, place) = (from, path_of(from, at));
     let found = match std::fs::symlink_metadata(&place) {

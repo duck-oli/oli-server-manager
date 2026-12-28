@@ -40,10 +40,6 @@ pub(crate) struct Ready {
 /// Puts the core into `dir`: the one that is kept is copied, else it is
 /// downloaded, made and kept. Neither a `server.json` nor the EULA is written.
 /// `tx` has to be read while this runs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "changing the core of a server uses it")
-)]
 pub(crate) async fn core_into(
     tools: &Tools,
     p: &dyn Provider,
@@ -66,6 +62,19 @@ pub(crate) async fn core_into(
     }
 }
 
+/// Which Java the core that is wanted runs with, as its publisher says now.
+/// Nothing is downloaded for it.
+pub(crate) async fn java_major_of(tools: &Tools, p: &dyn Provider, want: &CoreWant) -> Result<u32> {
+    let (tx, _unheard) = tokio::sync::mpsc::unbounded_channel();
+    let making = Making {
+        tools,
+        want,
+        tx: &tx,
+        cancel: &CancellationToken::new(),
+    };
+    Ok(making.order(p).await?.1.java_major)
+}
+
 /// Where the list of the core the app put into a server is noted.
 fn note_file(state: &Path, id: &str) -> Result<PathBuf> {
     // An id is read from a `server.json`, which anyone can write.
@@ -84,10 +93,6 @@ pub(crate) fn note_core(state: &Path, id: &str, list: &CoreList) -> Result<()> {
 }
 
 /// What the app put into a server as its core, if that is noted and can be read.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "changing the core of a server uses it")
-)]
 pub(crate) fn noted_core(state: &Path, id: &str) -> Option<CoreList> {
     let body = std::fs::read(note_file(state, id).ok()?).ok()?;
     serde_json::from_slice(&body).ok().filter(cores::sound)

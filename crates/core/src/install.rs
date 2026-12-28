@@ -41,9 +41,9 @@ use crate::{CoreCtx, Error, Result};
 
 use workshop::{Site, Workshop};
 
-pub(crate) use self::core::{CoreWant, Ready, forget_core, note_core};
-#[cfg(test)]
-pub(crate) use self::core::{core_into, noted_core};
+pub(crate) use self::core::{
+    CoreWant, Ready, core_into, forget_core, java_major_of, note_core, noted_core,
+};
 pub(crate) use journal::{HOLDER, noted};
 pub use log4j::{Log4jFix, log4j_fix, may_have_log4j_hole};
 pub(crate) use log4j::{log4j_option, write_log4j_file};

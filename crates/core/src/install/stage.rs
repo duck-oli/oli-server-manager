@@ -128,7 +128,7 @@ impl Stage {
         })
     }
 
-    pub(super) fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         self.place.noted.dir()
     }
 
@@ -272,7 +272,7 @@ impl Stage {
 
     /// Removes the folder without holding up the other tasks. It goes on even if
     /// the caller does not wait for it.
-    pub(super) async fn discard(self) {
+    pub(crate) async fn discard(self) {
         let removing = tokio::task::spawn_blocking(move || self.settle());
         if removing.await.is_err() {
             tracing::warn!("removing the folder of an install broke off");

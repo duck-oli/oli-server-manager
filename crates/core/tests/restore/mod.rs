@@ -38,6 +38,11 @@ pub struct Place {
 impl Place {
     /// The app in `root`, with what an earlier one may have left there.
     pub fn open(root: &Path, change: impl FnOnce(&mut Options)) -> Place {
+        Place::open_with(root, change, Jobs::new())
+    }
+
+    /// `open` with the jobs that say where servers come from.
+    pub fn open_with(root: &Path, change: impl FnOnce(&mut Options), jobs: Jobs) -> Place {
         let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
         let http = Arc::new(Http::new(&paths).unwrap());
         // No Java is ever asked for.
@@ -47,7 +52,7 @@ impl Place {
             store: Arc::new(Store::open(&paths).unwrap()),
             java: Arc::new(JavaStore::new(&paths).with_sources(nowhere, nowhere)),
             catalog: Catalog::open(&paths, http.clone()),
-            jobs: Arc::new(Jobs::new()),
+            jobs: Arc::new(jobs),
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
             cores: mcsm_core::cores::Cores::open(&paths),
