@@ -101,6 +101,14 @@ struct Gone;
 /// choice, or nothing if it was closed without one.
 type Answer = oneshot::Sender<Option<(usize, usize)>>;
 
+/// What the server has of the same as a file that is put in.
+struct There {
+    at: ItemId,
+    /// Unknown if the list of the page does not have it.
+    kind: Option<Kind>,
+    name: String,
+}
+
 /// A question of the putting.
 struct Question {
     title: String,
@@ -337,7 +345,7 @@ impl Flow {
                     .collect();
                 let question = Question {
                     title: "어느 월드를 넣을까요?".to_string(),
-                    lines: Vec::new(),
+                    lines: vec![name_of(&path)],
                     answers: vec!["넣기".into()],
                     choices,
                 };
@@ -361,12 +369,18 @@ impl Flow {
     ) -> Result<(), Gone> {
         let Some((has_tab, there)) = self.page_read(cx, |page, cx| {
             let has_tab: Vec<Kind> = page.kinds(cx);
-            // What the server has of the same, and where.
-            let there = looked.has.as_ref().and_then(|has| {
-                page.lists.iter().find_map(|(kind, list)| {
-                    let item = list.iter().find(|item| item.at == *has)?;
-                    Some((*kind, has.clone(), item.name.clone()))
-                })
+            // What was found on the disk counts, also where the list of the
+            // page does not have it yet.
+            let there = looked.has.clone().map(|at| {
+                let listed = page.lists.iter().find_map(|(kind, list)| {
+                    let item = list.iter().find(|item| item.at == at)?;
+                    Some((*kind, item.name.clone()))
+                });
+                let (kind, name) = match listed {
+                    Some((kind, name)) => (Some(kind), name),
+                    None => (None, looked.title.clone()),
+                };
+                There { at, kind, name }
             });
             (has_tab, there)
         }) else {
@@ -393,8 +407,6 @@ impl Flow {
             made.refused.push(refused(&looked.title, notice));
             return Ok(());
         }
-        let there = there.filter(|(kind, ..)| candidates.contains(kind));
-
         let mut lines = Vec::new();
         if !looked.fits {
             lines.push(MAY_NOT_RUN.to_string());
@@ -407,13 +419,17 @@ impl Flow {
         if !self.still(cx) {
             return Err(Gone);
         }
-        let kind = match &there {
-            Some((kind, ..)) => *kind,
+        let listed = there.as_ref().and_then(|there| there.kind);
+        let listed = listed.filter(|kind| candidates.contains(kind));
+        let asks_where = listed.is_none() && untold;
+        let kind = match listed {
+            Some(kind) => kind,
             None if !untold => candidates[0],
             None => {
+                let name = std::iter::once(looked.name.clone());
                 let question = Question {
                     title: "어디에 넣을까요?".to_string(),
-                    lines: lines.clone(),
+                    lines: name.chain(lines.clone()).collect(),
                     answers: candidates
                         .iter()
                         .map(|kind| format!("{}에 넣기", text::kind_name(*kind)).into())
@@ -427,10 +443,12 @@ impl Flow {
             }
         };
         // Asked where it goes, it was told all of this there.
-        let told_with_where = there.is_none() && untold;
-        if !told_with_where && (there.is_some() || !lines.is_empty()) {
+        if asks_where {
+            lines.clear();
+        }
+        if there.is_some() || !lines.is_empty() {
             let (title, yes) = match &there {
-                Some((_, _, name)) => (format!("{name}{} 바꿀까요?", object(name)), "바꾸기"),
+                Some(There { name, .. }) => (format!("{name}{} 바꿀까요?", object(name)), "바꾸기"),
                 None => (
                     format!("{}{} 넣을까요?", looked.title, object(&looked.title)),
                     "넣기",
@@ -456,7 +474,7 @@ impl Flow {
             name: looked.name,
             kind,
             page: looked.page,
-            over: there.map(|(_, at, _): (Kind, ItemId, String)| at),
+            over: there.map(|there| there.at),
         });
         Ok(())
     }
@@ -886,15 +904,16 @@ impl PutWindow {
                 .disabled(self.address(cx).is_none())
                 .on_click(cx.listener(|this, _, window, cx| this.receive(window, cx))),
         };
-        let receiving = self.receiving.as_ref().map(|receiving| {
-            let mb = |bytes: u64| bytes / (1024 * 1024);
-            match receiving.total {
+        let receiving = self
+            .receiving
+            .as_ref()
+            .map(|receiving| match receiving.total {
                 Some(total) if total > 0 => {
-                    format!("받는 중, {} / {} MB", mb(receiving.done), mb(total))
+                    let done = format_file_size(receiving.done);
+                    format!("받는 중, {done} / {}", format_file_size(total))
                 }
                 _ => "받는 중".to_string(),
-            }
-        });
+            });
         div()
             .flex()
             .flex_col()

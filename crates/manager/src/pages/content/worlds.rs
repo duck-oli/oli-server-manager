@@ -50,6 +50,8 @@ pub(super) struct Worlds {
     counting: CancellationToken,
     /// The world the keyboard stands at.
     cursor: Option<String>,
+    /// A question about another world is on its way.
+    asking: bool,
     /// Where the ⋯ of each line that was drawn is.
     dots: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 }
@@ -183,6 +185,10 @@ impl ContentPage {
         let Some(server) = self.server.clone() else {
             return;
         };
+        // One question, however often the button is pressed before it is there.
+        if std::mem::replace(&mut self.worlds.asking, true) {
+            return;
+        }
         let version = self
             .worlds
             .world(&name)
@@ -199,7 +205,13 @@ impl ContentPage {
                 None => false,
             };
             let _ = page.update_in(cx, |page, window, cx| {
-                if page.server.as_ref() == Some(&server) && page.on_worlds(cx) {
+                if page.server.as_ref() != Some(&server) {
+                    return;
+                }
+                page.worlds.asking = false;
+                // It can be gone, or be the one in use, by now.
+                let world = page.worlds.world(&name);
+                if world.is_some_and(|world| !world.in_use) && page.on_worlds(cx) {
                     page.open_use_world(server, name, newer, window, cx);
                 }
             });

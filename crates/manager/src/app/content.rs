@@ -93,6 +93,8 @@ pub(super) struct ContentState {
     demo: Option<ContentDemo>,
     /// The worlds that are being put in, in the order they were asked for.
     puts: Vec<WorldPut>,
+    /// How many calls that put a world in are not back, cancelled ones too.
+    calls_putting: usize,
     /// The servers that are being given another world.
     switching: HashSet<String>,
 }
@@ -185,6 +187,12 @@ impl AppModel {
         &self.content.puts
     }
 
+    /// Whether something of a world is still being copied, or taken away
+    /// again: a put that was cancelled is gone from the list before that.
+    pub(crate) fn putting_world(&self) -> bool {
+        self.content.calls_putting > 0 || !self.content.puts.is_empty()
+    }
+
     pub(crate) fn cancel_world_put(&mut self, id: u64, cx: &mut Context<Self>) {
         // Gone from the list at once; what was copied of it is taken away.
         self.content.puts.retain(|put| {
@@ -244,6 +252,7 @@ impl AppModel {
                     let _ = tell.send((done, total));
                 });
                 let Ok(put) = this.update(cx, |model, _| {
+                    model.content.calls_putting += 1;
                     model.backend.put_world(&server, source, at, on, cancel)
                 }) else {
                     break;
@@ -267,10 +276,13 @@ impl AppModel {
                 .detach();
                 let put = put.await;
                 let ended = this.update(cx, |model, cx| {
+                    model.content.calls_putting -= 1;
                     model.content.puts.retain(|put| put.id != id);
                     cx.notify();
+                    // Told and logged before the app may end.
+                    let name = model.world_put(&server, put, cx);
                     model.check_quit(cx);
-                    model.world_put(&server, put, cx)
+                    name
                 });
                 match ended {
                     Ok(Some(name)) => names.push(name),

@@ -50,6 +50,9 @@ pub(super) struct DemoOwn {
     held_sizes: Option<watch::Sender<bool>>,
     held_puts: Option<watch::Sender<bool>>,
     held_uses: Option<watch::Sender<bool>>,
+    held_newer: Option<watch::Sender<bool>>,
+    /// How far a download says it is, and how large it is.
+    download_bytes: Option<(u64, u64)>,
     /// What the next put, change and deletion of a world answer.
     put_error: Option<Error>,
     use_error: Option<Error>,
@@ -231,6 +234,34 @@ impl DemoBackend {
         release(&mut self.lock().own.held_uses);
     }
 
+    /// Holds back whether a version is newer than another, until released.
+    pub fn hold_newer_games(&self) {
+        hold(&mut self.lock().own.held_newer);
+    }
+
+    pub fn release_newer_games(&self) {
+        release(&mut self.lock().own.held_newer);
+    }
+
+    /// `answer`, once it is not held back any more.
+    pub(super) fn newer_answered(&self, answer: bool) -> Fut<bool> {
+        let gate = gate(&self.lock().own.held_newer);
+        Box::pin(async move {
+            opened(gate).await;
+            answer
+        })
+    }
+
+    /// Downloads say from now on that `done` of `total` bytes are there.
+    pub fn set_download_bytes(&self, done: u64, total: u64) {
+        self.lock().own.download_bytes = Some((done, total));
+    }
+
+    /// Something was changed beside the app, and the page hears of it.
+    pub fn tell_content_changed(&self) {
+        self.lock().content.tell();
+    }
+
     pub fn fail_world_put(&self, error: Error) {
         self.lock().own.put_error = Some(error);
     }
@@ -256,6 +287,7 @@ impl DemoBackend {
         &self,
         id: &str,
         what: Own,
+        on: OnBytes,
         cancel: CancellationToken,
     ) -> Fut<Result<Looked>> {
         let (from, name, key, folder, url) = match what {
@@ -277,6 +309,9 @@ impl DemoBackend {
         let mut inner = self.lock();
         if url {
             inner.own.downloads.push(cancel.clone());
+            if let Some((done, total)) = inner.own.download_bytes {
+                on(done, Some(total));
+            }
         }
         let answer = match inner.own.look_errors.pop_front() {
             Some(error) => Err(error),
@@ -351,10 +386,11 @@ impl DemoBackend {
         on(size / 2, Some(size));
         let (inner, id) = (self.inner.clone(), id.to_string());
         Box::pin(async move {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(Error::Cancelled),
-                () = opened(gate) => {}
+            // Held back, a put that is cancelled is not back yet either: what
+            // was put together is taken away first.
+            opened(gate).await;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
             if let Some(error) = error {
                 return Err(error);

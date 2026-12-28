@@ -3,7 +3,7 @@
 //! back, the start that fails after a change, the looking for updates, and the
 //! keyboard.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration, time::SystemTime};
+use std::{cell::Cell, cell::RefCell, path::PathBuf, rc::Rc, time::Duration, time::SystemTime};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _,
@@ -30,14 +30,19 @@ const OAK: &str = "oak";
 #[derive(Default)]
 struct FakeDesktop {
     quits: Cell<usize>,
+    /// What was told beside the icon and whether the app ended, in order.
+    log: RefCell<Vec<String>>,
 }
 
 impl Desktop for FakeDesktop {
     fn quit(&self, _: &mut App) {
         self.quits.set(self.quits.get() + 1);
+        self.log.borrow_mut().push("quit".to_string());
     }
 
-    fn notify(&self, _: Notification) {}
+    fn notify(&self, notification: Notification) {
+        self.log.borrow_mut().push(format!("{notification:?}"));
+    }
 
     fn set_live(&self, _: usize) {}
 
@@ -1345,11 +1350,18 @@ impl Run {
 
 #[gpui_kit::test]
 fn files_that_are_dropped_go_to_their_tabs_in_one_change(cx: &mut TestAppContext) {
-    let run = known_owner(cx);
+    let backend = DemoBackend::content_mockup();
+    backend.set_warned(OAK);
+    // A server that is off takes them at once, so that the tabs count them.
+    backend.set_state(OAK, RunState::Stopped);
+    let run = shown(cx, backend);
     drop_on(&run, cx, "플러그인 목록", &["new.jar", "pack.zip"]);
     assert_eq!(run.changes(), [["put new.jar", "put pack.zip"]]);
     assert!(run.shows(cx, "2개를 넣었습니다"));
     assert!(run.has(cx, "되돌리기"));
+    // Each went to its own tab.
+    assert_eq!(run.description(cx, "플러그인"), "10개");
+    assert_eq!(run.description(cx, "데이터팩"), "3개");
 }
 
 #[gpui_kit::test]
@@ -1569,11 +1581,77 @@ fn what_cannot_be_told_is_asked_about(cx: &mut TestAppContext) {
     run.click(cx, "콘텐츠");
     drop_on(&run, cx, "모드가 없습니다", &["a.jar"]);
     assert!(run.shows(cx, "어디에 넣을까요?"));
+    assert!(run.shows(cx, "a.jar"));
     // A jar is no data pack.
     assert!(!run.has(cx, "데이터팩에 넣기"));
     run.answer(cx, "플러그인에 넣기");
     assert_eq!(run.changes(), [["put a.jar"]]);
     assert!(run.has(cx, "플러그인 목록"));
+}
+
+#[gpui_kit::test]
+fn what_the_list_does_not_have_yet_is_asked_about_and_replaced(cx: &mut TestAppContext) {
+    let run = known_owner(cx);
+    // Put there in Explorer since the list was read.
+    let mut same = looked("lp.jar", vec![Kind::Plugin]);
+    same.title = "LuckPerms".to_string();
+    same.has = Some(ItemId::stand_in("plugins/by-hand.jar"));
+    run.backend.set_looked("lp.jar", same);
+    drop_on(&run, cx, "플러그인 목록", &["lp.jar"]);
+    assert!(run.shows(cx, "LuckPerms를 바꿀까요?"));
+    assert!(run.changes().is_empty());
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.changes(), [["put lp.jar over plugins/by-hand.jar"]]);
+}
+
+#[gpui_kit::test]
+fn what_is_not_listed_and_cannot_be_told_is_asked_where_and_then_replaced(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup().with_server_kind(
+        "arc",
+        "아크",
+        ServerKind::Arclight,
+        "1.21.1",
+    );
+    backend.set_warned("arc");
+    let mut same = looked("a.jar", Vec::new());
+    same.has = Some(ItemId::stand_in("plugins/by-hand.jar"));
+    backend.set_looked("a.jar", same);
+    let run = launch(cx, backend);
+    run.select(cx, "arc");
+    run.click(cx, "콘텐츠");
+    drop_on(&run, cx, "모드가 없습니다", &["a.jar"]);
+    run.answer(cx, "플러그인에 넣기");
+    assert!(run.shows(cx, "a.jar를 바꿀까요?"));
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.changes(), [["put a.jar over plugins/by-hand.jar"]]);
+}
+
+#[gpui_kit::test]
+fn choosing_another_tab_gives_up_the_look_at_files(cx: &mut TestAppContext) {
+    let run = known_owner(cx);
+    run.backend.hold_looks();
+    drop_on(&run, cx, "플러그인 목록", &["a.jar"]);
+    assert!(run.shows(cx, "파일을 확인하는 중"));
+    run.click(cx, "데이터팩");
+    assert!(!run.shows(cx, "파일을 확인하는 중"));
+    // Also back on the tab before the answer is there, nothing comes of it.
+    run.click(cx, "플러그인");
+    run.backend.release_looks();
+    cx.run_until_parked();
+    assert!(run.changes().is_empty());
+    run.click(cx, "Chunky 켜기");
+    assert_eq!(run.changes(), [["on Chunky"]]);
+}
+
+#[gpui_kit::test]
+fn a_small_download_is_said_in_its_own_size(cx: &mut TestAppContext) {
+    let run = known_owner(cx);
+    run.backend.hold_looks();
+    run.backend.set_download_bytes(200 * 1024, 900 * 1024);
+    run.click(cx, "파일 넣기");
+    run.type_text(cx, "다운로드 주소로 넣기", "https://example.com/a.jar");
+    run.click(cx, "받기");
+    assert!(run.shows(cx, "받는 중, 200 KB / 900 KB"));
 }
 
 #[gpui_kit::test]
@@ -1728,6 +1806,36 @@ fn a_newer_world_says_that_it_may_not_open(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_world_is_asked_about_once_however_often_the_button_is_pressed(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.worlds_tab(cx);
+    run.backend.hold_newer_games();
+    run.click(cx, "하늘섬 월드로 바꾸기");
+    run.click(cx, "하늘섬 월드로 바꾸기");
+    run.backend.release_newer_games();
+    cx.run_until_parked();
+    run.click(cx, "취소");
+    assert!(!run.shows(cx, "'하늘섬' 월드로 바꿀까요?"));
+    // And it can be asked again.
+    run.click(cx, "하늘섬 월드로 바꾸기");
+    assert!(run.shows(cx, "'하늘섬' 월드로 바꿀까요?"));
+}
+
+#[gpui_kit::test]
+fn a_world_that_is_gone_meanwhile_is_not_asked_about(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.worlds_tab(cx);
+    run.backend.hold_newer_games();
+    run.click(cx, "하늘섬 월드로 바꾸기");
+    run.backend.set_worlds(OAK, Vec::new());
+    run.backend.tell_content_changed();
+    cx.run_until_parked();
+    run.backend.release_newer_games();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "'하늘섬' 월드로 바꿀까요?"));
+}
+
+#[gpui_kit::test]
 fn a_world_that_was_not_changed_is_said(cx: &mut TestAppContext) {
     let run = contents(cx);
     run.worlds_tab(cx);
@@ -1783,6 +1891,7 @@ fn a_zip_with_two_worlds_asks_which(cx: &mut TestAppContext) {
     let run = shown(cx, backend);
     drop_on(&run, cx, "플러그인 목록", &["maps.zip"]);
     assert!(run.shows(cx, "어느 월드를 넣을까요?"));
+    assert!(run.shows(cx, "maps.zip"));
     assert!(run.put_worlds().is_empty());
     run.click(cx, "둘째");
     run.answer(cx, "넣기");
@@ -1861,6 +1970,58 @@ fn the_app_ends_only_once_a_world_is_put_in(cx: &mut TestAppContext) {
     run.backend.release_world_puts();
     cx.run_until_parked();
     assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn the_app_ends_only_once_a_cancelled_world_put_has_come_back(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_found_worlds("map.zip", &[("섬", 88 * 1024 * 1024)]);
+    backend.hold_world_puts();
+    backend.set_jobs(Vec::new());
+    backend.set_state(OAK, RunState::Stopped);
+    let run = shown(cx, backend);
+    drop_on(&run, cx, "플러그인 목록", &["map.zip"]);
+    run.click(cx, "다운로드, 월드 넣는 중");
+    run.click(cx, "참나무 마을 월드 넣기 취소");
+    assert!(!run.shows(cx, "넣는 중, 44 / 88 MB"));
+    run.press(cx, "escape");
+
+    // What was copied of it is still being taken away.
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.backend.release_world_puts();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn what_came_of_a_world_is_told_before_the_app_ends(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_found_worlds("map.zip", &[("섬", 1024)]);
+    backend.hold_world_puts();
+    backend.fail_world_put(Error::DiskFull { need: None });
+    backend.set_jobs(Vec::new());
+    backend.set_state(OAK, RunState::Stopped);
+    // For the schedules the app goes on without a window.
+    backend.set_schedules_keep_app(true);
+    let run = shown(cx, backend);
+    drop_on(&run, cx, "플러그인 목록", &["map.zip"]);
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    cx.run_until_parked();
+    assert!(cx.read(|cx| run.model.read(cx).window()).is_none());
+    run.desktop.log.borrow_mut().clear();
+
+    run.backend.release_world_puts();
+    cx.run_until_parked();
+    assert_eq!(*run.desktop.log.borrow(), ["World", "quit"]);
 }
 
 #[gpui_kit::test]

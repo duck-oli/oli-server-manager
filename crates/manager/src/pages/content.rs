@@ -999,7 +999,14 @@ impl ContentPage {
             .track_focus(&self.tab_focus)
             .on_select(move |ix, window, cx| {
                 if let Some(tab) = of.get(ix).copied() {
-                    let _ = page.update(cx, |page, cx| page.choose_tab(tab, window, cx));
+                    let _ = page.update(cx, |page, cx| {
+                        // Chosen by the user: what was being looked at is
+                        // given up, also if they come back.
+                        if page.tab(cx) != Some(tab) {
+                            page.abandon_putting(window, cx);
+                        }
+                        page.choose_tab(tab, window, cx);
+                    });
                 }
             });
         let put = match tab {

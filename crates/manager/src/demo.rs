@@ -3217,10 +3217,10 @@ impl Backend for DemoBackend {
         &self,
         id: &str,
         own: Own,
-        _: OnBytes,
+        on: OnBytes,
         cancel: CancellationToken,
     ) -> Fut<Result<Looked>> {
-        self.looked_at(id, own, cancel)
+        self.looked_at(id, own, on, cancel)
     }
 
     fn must_warn(&self, id: &str) -> Fut<bool> {
@@ -3422,8 +3422,8 @@ impl Backend for DemoBackend {
 
     fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
         self.call(Call::NewerGame(backup.to_string(), now.to_string()));
-        let newer = &self.lock().backups.newer_games;
-        ready(newer.iter().any(|game| game == backup))
+        let games = self.lock().backups.newer_games.clone();
+        self.newer_answered(games.iter().any(|game| game == backup))
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {

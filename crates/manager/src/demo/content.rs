@@ -81,7 +81,7 @@ impl DemoContent {
         ChangeId::stand_in(&format!("change-{}", self.changes))
     }
 
-    fn tell(&self) {
+    pub(super) fn tell(&self) {
         self.changed.send_modify(|count| *count += 1);
     }
 }

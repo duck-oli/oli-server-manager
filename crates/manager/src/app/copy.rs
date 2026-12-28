@@ -95,7 +95,7 @@ impl AppModel {
             return None;
         }
         // A world that is half copied is taken away again, which takes the app.
-        if !self.world_puts().is_empty() {
+        if self.putting_world() {
             return Some("월드를 넣는 중");
         }
         let active = |job: &&JobView| matches!(job.state, JobState::Active);
