@@ -45,6 +45,12 @@ pub(super) struct DemoFind {
     unfit: HashSet<String>,
     held_icons: Option<watch::Sender<bool>>,
     icons: Vec<String>,
+    /// What every search says there is on all pages, in place of the count of
+    /// what it has.
+    total: Option<u32>,
+    held_versions: Option<watch::Sender<bool>>,
+    /// How many versions there are of each thing, beside those of the mockup.
+    older: usize,
 }
 
 impl DemoBackend {
@@ -87,6 +93,28 @@ impl DemoBackend {
         }
     }
 
+    /// Every search says from now on that there are `total` results, also
+    /// where its pages end sooner.
+    pub fn set_content_total(&self, total: u32) {
+        self.lock().content.find.total = Some(total);
+    }
+
+    /// Holds back the lists of versions from now on, until they are released.
+    pub fn hold_content_versions(&self) {
+        self.lock().content.find.held_versions = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_content_versions(&self) {
+        if let Some(held) = self.lock().content.find.held_versions.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Everything has `older` versions more from now on, older than the others.
+    pub fn set_content_older_versions(&self, older: usize) {
+        self.lock().content.find.older = older;
+    }
+
     /// The addresses of the pictures that were asked for.
     pub fn content_icons(&self) -> Vec<String> {
         self.lock().content.find.icons.clone()
@@ -123,11 +151,24 @@ impl DemoBackend {
             .collect()
     }
 
-    pub(in crate::demo) fn versions_for(&self, id: &str, at: &ItemId) -> Vec<Version> {
+    pub(in crate::demo) fn versions_for(&self, id: &str, at: &ItemId) -> Fut<Result<Vec<Version>>> {
         let inner = self.lock();
         let folder = inner.content.folders.get(id);
         let found = folder.and_then(|folder| folder.items.iter().find(|(_, item)| item.at == *at));
-        found.map_or_else(Vec::new, |(_, item)| versions_of(item))
+        let mut versions = found.map_or_else(Vec::new, |(_, item)| versions_of(item));
+        if let Some(last) = versions.last().cloned() {
+            versions.extend((1..=inner.content.find.older).map(|n| {
+                let number = format!("{}-{n}", last.number);
+                Version {
+                    id: format!("{}-{n}", last.id),
+                    number,
+                    published: last.published - Duration::from_secs(n as u64 * 86_400),
+                    ..last.clone()
+                }
+            }));
+        }
+        let gate = inner.content.find.held_versions.as_ref();
+        later(gate.map(watch::Sender::subscribe), move || Ok(versions))
     }
 
     pub(in crate::demo) fn icon_of(&self, url: String) -> Fut<Result<Vec<u8>>> {
@@ -148,7 +189,39 @@ impl DemoBackend {
         let inner = self.lock();
         let gate = inner.content.held_choices.as_ref();
         let gate = gate.map(watch::Sender::subscribe);
-        let chosen = choice(&inner.content, id, kind, &project, version.as_deref());
+        let version = version.as_deref();
+        let chosen = choice(&inner.content, id, kind, &project, version, None);
+        later(gate, move || chosen)
+    }
+
+    /// As the core does: of the very file that is named, and of no other.
+    pub(in crate::demo) fn chosen_over(
+        &self,
+        id: &str,
+        kind: Kind,
+        at: &ItemId,
+        version: &str,
+    ) -> Fut<Result<Choice>> {
+        let inner = self.lock();
+        let gate = inner.content.held_choices.as_ref();
+        let gate = gate.map(watch::Sender::subscribe);
+        let folder = inner.content.folders.get(id);
+        let found = folder.and_then(|folder| {
+            let mut of_kind = folder.items.iter().filter(|(of, _)| *of == kind);
+            let (_, item) = of_kind.find(|(_, item)| item.at == *at)?;
+            folder
+                .waiting_for(item)
+                .is_none()
+                .then(|| project_of(item))?
+        });
+        let chosen = match found {
+            Some(project) => choice(&inner.content, id, kind, &project, Some(version), Some(at)),
+            None => {
+                let path = at.as_str();
+                let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                Err(Error::Changed { name })
+            }
+        };
         later(gate, move || chosen)
     }
 }
@@ -176,7 +249,7 @@ fn page(find: &DemoFind, query: &Query) -> Page {
         .filter(|hit| query.with.iter().all(|c| hit.categories.contains(c)))
         .filter(|hit| !query.without.iter().any(|c| hit.categories.contains(c)))
         .collect();
-    let total = hits.len() as u32;
+    let total = find.total.unwrap_or(hits.len() as u32);
     let hits = hits.into_iter().skip(query.offset as usize).take(PAGE);
     Page {
         hits: hits.collect(),
@@ -190,6 +263,7 @@ fn choice(
     kind: Kind,
     project: &str,
     version: Option<&str>,
+    over: Option<&ItemId>,
 ) -> Result<Choice> {
     if content.offline {
         return Err(Error::Offline);
@@ -197,7 +271,10 @@ fn choice(
     let folder = content.folders.get(id);
     let there = folder.and_then(|folder| {
         let mut of_kind = folder.items.iter().filter(|(of, _)| *of == kind);
-        of_kind.find(|(_, item)| project_of(item).as_deref() == Some(project))
+        of_kind.find(|(_, item)| match over {
+            Some(at) => item.at == *at,
+            None => project_of(item).as_deref() == Some(project),
+        })
     });
     let mut chosen = Choice {
         puts: Vec::new(),

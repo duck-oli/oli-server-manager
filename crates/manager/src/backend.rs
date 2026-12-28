@@ -520,6 +520,14 @@ pub trait Backend: 'static {
         project: String,
         version: Option<String>,
     ) -> Fut<Result<Choice>>;
+    /// What changing this very file to another version takes.
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>>;
     /// What updating these takes. Those without an update are passed over.
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>>;
     /// Changes the contents of a server, all of it or nothing: at once while it
@@ -1839,6 +1847,19 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             let version = version.as_deref();
             contents.choose(&id, kind, &project, version).await
+        })
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.choose_over(&id, kind, &item, &version).await
         })
     }
 

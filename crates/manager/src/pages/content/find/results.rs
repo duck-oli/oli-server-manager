@@ -19,12 +19,12 @@ use mcsm_core::{
     content::modrinth::{Found, Query},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, focus_mark, icon, spinner,
+    BtnStyle, IconName, button, card, focus_mark_within, icon, spinner,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_scrollbar,
 };
 
-use super::{super::text, CONTENT_CATEGORIES};
+use super::super::text;
 use crate::{backend::Backend, messages::kind_of, shell::line};
 
 /// After how long a question that was one too many is asked once more.
@@ -57,6 +57,8 @@ pub(crate) struct Marks {
 pub(crate) struct Results {
     backend: Rc<dyn Backend>,
     words: Words,
+    /// The categories that are shown, by Modrinth's name and as each is called.
+    tags: &'static [(&'static str, &'static str)],
     query: Option<Query>,
     hits: Vec<Found>,
     /// How many there are on all pages, as far as the first one told.
@@ -90,7 +92,12 @@ struct Pictures {
 }
 
 impl Results {
-    pub(crate) fn new(backend: Rc<dyn Backend>, words: Words, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        backend: Rc<dyn Backend>,
+        words: Words,
+        tags: &'static [(&'static str, &'static str)],
+        cx: &mut Context<Self>,
+    ) -> Self {
         // What was made of the pictures for drawing them goes with them.
         cx.on_release(|results, cx| {
             for image in results.pictures.had.drain().filter_map(|(_, image)| image) {
@@ -101,6 +108,7 @@ impl Results {
         Results {
             backend,
             words,
+            tags,
             query: None,
             hits: Vec::new(),
             total: None,
@@ -196,6 +204,11 @@ impl Results {
             self.cursor = 0;
             self.scroll = UniformListScrollHandle::new();
         }
+        // Modrinth can count more than it gives: an empty page is the end.
+        self.passed = match found.is_empty() {
+            true => total,
+            false => offset + PAGE,
+        };
         let had = self.hits.len();
         for hit in found {
             // What moved on to the next page meanwhile is not listed twice.
@@ -204,7 +217,6 @@ impl Results {
             }
         }
         self.total = Some(total);
-        self.passed = offset + PAGE;
         self.want_pictures(had, cx);
     }
 
@@ -362,7 +374,7 @@ impl Results {
             .categories
             .iter()
             .filter_map(|category| {
-                let found = CONTENT_CATEGORIES.iter().find(|(tag, _)| tag == category);
+                let found = self.tags.iter().find(|(tag, _)| tag == category);
                 found.map(|(_, label)| *label)
             })
             .collect();
@@ -485,16 +497,7 @@ impl Results {
             )
             .child(self.act(ix, &hit, cx));
 
-        let out = size::FOCUS_LINE + size::FOCUS_GAP;
-        let mark = (cursor && self.focus.is_focused(window)).then(|| {
-            div()
-                .absolute()
-                .top(out)
-                .bottom(out)
-                .left(out)
-                .right(out)
-                .children(focus_mark(&self.focus, radius::CARD, window))
-        });
+        let mark = cursor.then(|| focus_mark_within(&self.focus, radius::CARD, window));
         let results = cx.entity().downgrade();
         let row = div()
             .id(("found", ix))
@@ -524,14 +527,14 @@ impl Results {
             .child(picture)
             .child(words)
             .child(side)
-            .children(mark);
+            .children(mark.flatten());
         // The room between two cards is part of the line, and so is the room
         // beside them where the scroll bar lies.
         Some(
             div()
                 .w_full()
                 .h(size::FOUND_CARD + size::FOUND_BETWEEN)
-                .pr(size::FOUND_BAR_ROOM)
+                .pr(size::BAR_ROOM)
                 .child(row)
                 .into_any_element(),
         )
@@ -615,7 +618,7 @@ impl Render for Results {
                 .min_h_0()
                 // The bar stands in the margin of the page: the cards end
                 // where the box above them does.
-                .mr(-size::FOUND_BAR_ROOM),
+                .mr(-size::BAR_ROOM),
             )
             .children(unreached)
     }
@@ -632,4 +635,76 @@ fn picture(bytes: Vec<u8>) -> Option<Arc<Image>> {
         _ => return None,
     };
     Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AppContext as _, TestAppContext, VisualTestContext,
+        test::{TestQueryExt as _, TestWindowExt as _},
+    };
+    use mcsm_core::content::{
+        Kind,
+        modrinth::{Sort, What},
+    };
+
+    use super::*;
+    use crate::demo::DemoBackend;
+
+    #[gpui_kit::test]
+    fn the_categories_of_a_result_are_called_by_the_table_the_results_were_given(
+        cx: &mut TestAppContext,
+    ) {
+        // One that a modpack has, and nothing else.
+        const TAGS: &[(&str, &str)] = &[("kitchen-sink", "이것저것")];
+        cx.update(mcsm_ui::init);
+        let demo = DemoBackend::content_mockup();
+        demo.set_content_results(
+            Kind::Plugin,
+            vec![Found {
+                project: "pack".to_string(),
+                slug: "pack".to_string(),
+                title: "Pack".to_string(),
+                author: "someone".to_string(),
+                description: "하는 일".to_string(),
+                categories: vec!["kitchen-sink".to_string()],
+                loaders: Vec::new(),
+                downloads: 12,
+                modified: SystemTime::now(),
+                icon: None,
+            }],
+        );
+        let backend: Rc<dyn Backend> = Rc::new(demo);
+        let words = Words {
+            add: "넣기",
+            adding: "넣는 중",
+            added: "넣음",
+        };
+        let results = cx.add_window(|_, cx| Results::new(backend, words, TAGS, cx));
+        results
+            .update(cx, |results, _, cx| {
+                let query = Query {
+                    text: String::new(),
+                    fit: None,
+                    what: What::Content(Kind::Plugin),
+                    with: Vec::new(),
+                    without: Vec::new(),
+                    sort: Sort::Relevance,
+                    offset: 0,
+                };
+                results.search(query, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        VisualTestContext::from_window(results.into(), cx).simulate_accessibility_activation();
+        cx.run_until_parked();
+        let said = cx
+            .update_window(results.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let card = window.find_by_label("Pack");
+                card.description().unwrap_or_default().to_string()
+            })
+            .unwrap();
+        assert!(said.contains("이것저것"), "{said}");
+    }
 }

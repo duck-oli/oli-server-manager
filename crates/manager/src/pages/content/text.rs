@@ -191,7 +191,7 @@ pub(super) fn amount(count: u64) -> String {
 }
 
 /// With a comma before every third digit from the end.
-fn grouped(number: u64) -> String {
+pub(super) fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut said = String::new();
     for (at, digit) in digits.chars().enumerate() {

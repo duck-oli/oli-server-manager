@@ -202,7 +202,15 @@ impl ContentPage {
             self.load(window, cx);
         }
         self.seen_changes = changes;
-        // The server's core can have changed meanwhile.
+        // The server's core can have changed meanwhile, and with it its tabs.
+        let kinds = self.kinds(cx);
+        if self
+            .finding
+            .as_ref()
+            .is_some_and(|finding| !kinds.contains(&finding.kind))
+        {
+            self.finding = None;
+        }
         if front {
             self.search_anew(cx);
         }

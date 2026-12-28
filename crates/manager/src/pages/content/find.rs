@@ -11,16 +11,17 @@ use std::collections::HashSet;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, base::Button, div,
+    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, base::Button, div,
 };
 use mcsm_core::content::{
-    Edit, Kind, fit,
+    Edit, ItemId, Kind, fit,
     modrinth::{Found, Query, What},
 };
 use mcsm_ui::{
     IconName, card, checkbox, focus_mark, icon, keyed_focus,
     tokens::{StyledText as _, color, radius, size, text as style},
+    with_scrollbar,
 };
 
 pub(crate) use filters::{Filters, Narrowed};
@@ -62,6 +63,8 @@ pub(super) struct Finding {
     pub(super) kind: Kind,
     search: Entity<SearchBox>,
     filters: Entity<Filters>,
+    /// The scroll of the card of what narrows the search.
+    narrowing: ScrollHandle,
     pub(super) results: Entity<Results>,
     only_fit: bool,
     /// The projects that are there or wait to be, as far as was told.
@@ -84,7 +87,7 @@ impl ContentPage {
             adding: "넣는 중",
             added: "넣음",
         };
-        let results = cx.new(|cx| Results::new(backend, words, cx));
+        let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, cx));
         let told = [
             cx.subscribe(&search, |page, _, _: &Searched, cx| page.search_anew(cx)),
             cx.subscribe(&filters, |page, _, _: &Narrowed, cx| page.search_anew(cx)),
@@ -103,6 +106,7 @@ impl ContentPage {
             kind,
             search,
             filters,
+            narrowing: ScrollHandle::new(),
             results,
             only_fit: true,
             held: HashSet::new(),
@@ -226,13 +230,14 @@ impl ContentPage {
         );
     }
 
-    /// Asks what putting in the best version of a project, or the one named,
-    /// takes, asks about what speaks against it, and puts it in.
+    /// Asks what putting in the best version of a project takes, or what
+    /// changing the file that is named in `version` to another takes, asks
+    /// about what speaks against it, and puts it in.
     pub(super) fn put_in(
         &mut self,
         kind: Kind,
         project: String,
-        version: Option<String>,
+        version: Option<(ItemId, String)>,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -246,7 +251,10 @@ impl ContentPage {
         self.busy.insert(server.clone(), Vec::new());
         self.working_on(version.is_none().then(|| project.clone()));
         let backend = self.model.read(cx).backend().clone();
-        let chosen = backend.choose_content(&server, kind, project.clone(), version.clone());
+        let chosen = match &version {
+            None => backend.choose_content(&server, kind, project.clone(), None),
+            Some((at, to)) => backend.choose_content_over(&server, kind, at.clone(), to.clone()),
+        };
         cx.spawn_in(window, async move |page, cx| {
             let chosen = chosen.await;
             let _ = page.update_in(cx, |page, window, cx| {
@@ -378,7 +386,10 @@ impl ContentPage {
                 div()
                     .text(style::CAPTION)
                     .text_color(color::DIM)
-                    .child(line("found-count", format!("{count}개")))
+                    .child(line(
+                        "found-count",
+                        format!("{}개", text::grouped(count.into())),
+                    ))
             }));
 
         let page = cx.entity().downgrade();
@@ -395,11 +406,12 @@ impl ContentPage {
             });
         let narrowing = card()
             .id("found-filters")
-            .flex_none()
-            .w(size::FOUND_FILTERS)
-            .h_full()
+            .test_support()
+            .flex_1()
+            .min_h_0()
             .p(size::FOUND_PAD)
             .overflow_y_scroll()
+            .track_scroll(&finding.narrowing)
             .child(
                 div()
                     .mb(size::CONTROL_GAP)
@@ -408,6 +420,15 @@ impl ContentPage {
             )
             .child(only)
             .child(finding.filters.clone());
+        let narrowing = with_scrollbar(
+            narrowing,
+            "found-filters-bar",
+            &finding.narrowing,
+            size::FOUND_PAD,
+        )
+        .flex_none()
+        .w(size::FOUND_FILTERS)
+        .h_full();
 
         let body = div()
             .flex()

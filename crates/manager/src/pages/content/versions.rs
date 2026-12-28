@@ -5,17 +5,18 @@ use std::time::SystemTime;
 
 use gpui_kit::{
     AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Toggled, Window, base::Button, div,
-    prelude::FluentBuilder as _,
+    ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Toggled, Window,
+    base::Button, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::content::{
     From, ItemId,
     modrinth::{Channel, Version},
 };
 use mcsm_ui::{
-    BtnStyle, dialog, focus_mark,
+    BtnStyle, dialog, focus_mark_within,
     tokens::{StyledText as _, color, radius, size, text as style},
+    with_scrollbar,
 };
 
 use super::{ContentPage, text};
@@ -164,13 +165,14 @@ impl Render for VersionList {
                             .text_color(color::DIM)
                             .child(said),
                     )
-                    .children(focus_mark(&focus, radius::CONTROL, window))
+                    // Within the line: the list cuts off what is around it.
+                    .children(focus_mark_within(&focus, radius::CONTROL, window))
                     .on_click(move |_, window, cx| {
                         let _ = list.update(cx, |list, cx| list.choose(ix, window, cx));
                     })
             })
             .collect();
-        div()
+        let list = div()
             .id("versions")
             .test_support()
             .role(Role::RadioGroup)
@@ -181,8 +183,13 @@ impl Render for VersionList {
             .max_h(size::VERSIONS_SEEN)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .pr(size::BAR_ROOM)
             .on_key_down(cx.listener(Self::on_key))
-            .children(rows)
+            .children(rows);
+        // The bar stands in the margin of the window: the lines end where the
+        // buttons below them do.
+        with_scrollbar(list, "versions-bar", &self.scroll, Pixels::ZERO)
+            .mr(-size::BAR_ROOM)
             .into_any_element()
     }
 }
@@ -211,15 +218,21 @@ impl ContentPage {
         }
         let (name, project, current) = (item.name.clone(), project.clone(), version.clone());
         self.busy.insert(server.clone(), Vec::new());
-        let listed = self.model.read(cx).backend().content_versions(&server, at);
+        let listed = self
+            .model
+            .read(cx)
+            .backend()
+            .content_versions(&server, at.clone());
         cx.spawn_in(window, async move |page, cx| {
             let listed = listed.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 cx.notify();
+                // Only over the list that it was asked from.
                 if page.server.as_ref() != Some(&server)
                     || !page.shown
                     || page.kind(cx) != Some(kind)
+                    || page.finding.is_some()
                 {
                     return;
                 }
@@ -230,6 +243,10 @@ impl ContentPage {
                         return;
                     }
                 };
+                // Nor for one that is gone, or waits for something by now.
+                if page.item(&at, cx).is_none_or(|item| item.waiting.is_some()) {
+                    return;
+                }
                 let list = cx.new(|cx| VersionList::new(versions, current, cx));
                 let (shown, asked) = (list.clone(), list.clone());
                 let page = cx.entity().downgrade();
@@ -246,7 +263,8 @@ impl ContentPage {
                                 // Not for another server than the one asked about.
                                 if page.server.as_ref() == Some(&server) {
                                     let (project, name) = (project.clone(), name.clone());
-                                    page.put_in(kind, project, Some(to), name, window, cx);
+                                    let of = Some((at.clone(), to));
+                                    page.put_in(kind, project, of, name, window, cx);
                                 }
                             });
                             true

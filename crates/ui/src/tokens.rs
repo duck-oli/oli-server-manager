@@ -523,7 +523,8 @@ pub mod size {
     pub const FOUND_CARD: Pixels = px(112.);
     pub const FOUND_DESCRIPTION_BELOW: Pixels = px(8.);
     pub const FOUND_BETWEEN: Pixels = px(10.);
-    pub const FOUND_BAR_ROOM: Pixels = px(12.);
+    /// Beside lines, where a scroll bar lies.
+    pub const BAR_ROOM: Pixels = px(12.);
     pub const FOUND_HEADING_ABOVE: Pixels = px(16.);
     pub const FOUND_TAG_GAP: Pixels = px(6.);
     pub const FOUND_TAG_PAD: Pixels = px(9.);

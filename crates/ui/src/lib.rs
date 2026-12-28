@@ -25,7 +25,7 @@ pub use controls::{
     choice_chips, face, icon_button, keyboard_scroll, link, nav_item, nav_menu, radio_rows,
     segmented, slider, status_dot, switch, tabs, with_scrollbar,
 };
-pub use controls::{focus_mark, keyed_focus, tip};
+pub use controls::{focus_mark, focus_mark_within, keyed_focus, tip};
 pub use curve::{BLEND_STEPS, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};

@@ -255,6 +255,12 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content" | "content-waiting" | "content-need" | "content-find" | "content-versions" => {
             DemoBackend::content_mockup()
         }
+        // More versions than the window shows at once.
+        "content-versions-many" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_older_versions(6);
+            demo
+        }
         "content-find-offline" => {
             let demo = DemoBackend::content_mockup();
             demo.set_content_offline(true);
@@ -294,7 +300,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-need" => Some(ContentDemo::Need),
         "content-menu" => Some(ContentDemo::Menu),
         "content-find" | "content-find-offline" => Some(ContentDemo::Find),
-        "content-versions" => Some(ContentDemo::Versions),
+        "content-versions" | "content-versions-many" => Some(ContentDemo::Versions),
         _ => None,
     };
     let schedule_demo = match variant {

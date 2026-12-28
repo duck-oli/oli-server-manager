@@ -103,6 +103,10 @@ impl Render for SearchBox {
                                 && *sort != search.sort
                             {
                                 search.sort = *sort;
+                                // What is typed goes with it, and is not
+                                // searched once more after its moment.
+                                search.typing = None;
+                                search.text = search.input.read(cx).value().trim().to_string();
                                 cx.emit(Searched);
                             }
                         });

@@ -3173,7 +3173,7 @@ impl Backend for DemoBackend {
     }
 
     fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<Version>>> {
-        ready(Ok(self.versions_for(id, &item)))
+        self.versions_for(id, &item)
     }
 
     fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
@@ -3188,6 +3188,16 @@ impl Backend for DemoBackend {
         version: Option<String>,
     ) -> Fut<Result<Choice>> {
         self.chosen_new(id, kind, project, version)
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: ContentKind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        self.chosen_over(id, kind, &item, &version)
     }
 
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {

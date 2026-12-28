@@ -8,7 +8,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use mcsm_ui::{
-    IconName, focus_mark, icon, keyed_focus,
+    IconName, focus_mark_within, icon, keyed_focus, tip,
     tokens::{StyledText as _, color, radius, size, text as style},
 };
 
@@ -85,7 +85,8 @@ impl Filters {
             .cursor_pointer()
             .when(on, |this| this.bg(color::RAISED).text_color(color::TEXT))
             .hover(|style| style.text_color(color::TEXT))
-            .children(focus_mark(&focus, radius::BADGE, window))
+            // Within the half: the other one lies against it.
+            .children(focus_mark_within(&focus, radius::CHIP, window))
             .on_click(move |_, _, cx| {
                 let _ = filters.update(cx, |filters, cx| filters.mark(tag, taken, cx));
             })
@@ -104,8 +105,10 @@ impl Render for Filters {
                     .px(size::FOUND_TAG_PAD)
                     .when(left_out, |this| this.line_through())
                     .child(label);
+                let without = SharedString::from(format!("{label} 빼고 보기"));
                 let leave = self
-                    .half(tag, false, format!("{label} 빼고 보기"), window, cx)
+                    .half(tag, false, without.to_string(), window, cx)
+                    .tooltip(move |window, cx| tip(without.clone(), window, cx))
                     .px(size::FOUND_TAG_PAD_NO)
                     .child(icon(IconName::Ban, size::FOUND_TAG_ICON, color::DIM));
                 div()
