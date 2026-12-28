@@ -85,6 +85,11 @@ Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktop
 
+[Registry]
+; `VALUE` in `autostart.rs`: starting with Windows, which the app switches on and off.
+; Setup leaves it as it is, and it goes with the app.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "mc-server-manager"; Flags: uninsdeletevalue dontcreatekey
+
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "구동기 켜기"; Flags: nowait postinstall skipifsilent
 

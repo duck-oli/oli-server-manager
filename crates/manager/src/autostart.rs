@@ -283,6 +283,15 @@ mod tests {
     }
 
     #[test]
+    fn the_entry_goes_with_the_app() {
+        let setup = include_str!("../../../tools/installer.iss");
+        let line = format!(
+            r#"Root: HKCU; Subkey: "{RUN}"; ValueName: "{VALUE}"; Flags: uninsdeletevalue dontcreatekey"#
+        );
+        assert!(setup.lines().any(|one| one == line));
+    }
+
+    #[test]
     fn an_entry_of_another_program_is_left_as_it_is() {
         let place = Place::new();
         let here = Path::new(r"D:\app\mc-server-manager.exe");
