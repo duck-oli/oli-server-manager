@@ -881,6 +881,32 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_of_an_earlier_process_comes_too_late() {
+        let open = || Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let (first, second) = (open(), open());
+        let meter = Meter::new();
+        let settings = || AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        meter.begin(&first, Path::new("."), settings(), Err(NoNet::Failed));
+        meter.begin(&second, Path::new("."), settings(), Err(NoNet::Failed));
+        let usage = Usage {
+            cpu: 90.0,
+            memory_mb: 256,
+            net: None,
+        };
+        let second_long = Duration::from_secs(1);
+        meter.used(&first, usage, (second_long, second_long), None);
+        let overview = meter.overview.borrow().clone();
+        assert_eq!(overview.history, [None; 60]);
+        assert_eq!(overview.usage, None);
+    }
+
+    #[test]
     fn the_overview_says_how_far_the_history_has_come() {
         let process = Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
         let meter = Meter::new();

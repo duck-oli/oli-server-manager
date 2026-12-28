@@ -495,11 +495,12 @@ fn the_curves_move_to_what_is_read_next(cx: &mut TestAppContext) {
     assert!(run.asks_for_frames(cx), "a step");
     settle(cx);
 
-    // A new run is shown at once.
+    // A new run is shown at once, also one whose steps are as many as those of
+    // the last were.
     let mut overview = run.overview(cx, OAK);
     overview.history_run += 1;
-    overview.history_step = 0;
     overview.history[..59].fill(None);
+    overview.history[59].as_mut().unwrap().cpu = 5.;
     run.set_overview(cx, OAK, overview);
     assert!(!run.asks_for_frames(cx), "a new run");
 
