@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use super::{AppModel, Notification, Page};
 use crate::{
     backend::Fut,
-    messages::{Notice, explain, explain_open, kind_of},
+    messages::{Notice, explain, explain_open, kind_of, taken_back},
     open::{OpenError, Place},
 };
 
@@ -52,7 +52,7 @@ pub(super) struct BackupState {
     not_saving: HashSet<String>,
     /// What the start of the app found, until the servers are listed with their
     /// names.
-    recovered: Vec<(String, mcsm_core::Result<()>)>,
+    recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
     /// Optional demo mode for `--demo backup-*`.
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
@@ -125,7 +125,7 @@ impl AppModel {
     /// when the app ended, once the servers are listed with their names.
     pub(super) fn tell_recovered(
         &mut self,
-        recovered: Vec<(String, mcsm_core::Result<()>)>,
+        recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
         cx: &mut Context<Self>,
     ) {
         self.backups.recovered.extend(recovered);
@@ -139,10 +139,7 @@ impl AppModel {
                 false => format!("'{}'의 백업을 되살리다 멈췄습니다", self.name_of(&id)),
             };
             let notice = match recovered {
-                Ok(()) => Notice::new(
-                    "서버 폴더를 되살리기 전으로 돌려놓았습니다.",
-                    "백업 화면에서 다시 되살릴 수 있습니다.",
-                ),
+                Ok(kept) => taken_back(&kept),
                 Err(error) => {
                     tracing::warn!(server = %id, kind = kind_of(&error), "a folder is not whole");
                     // Whatever was in the way, the server is not started as it is.

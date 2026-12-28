@@ -286,7 +286,7 @@ fn a_failure_is_told_in_the_tray_only_without_a_window(cx: &mut TestAppContext) 
 fn what_the_start_of_the_app_found_is_told(cx: &mut TestAppContext) {
     let backend = one_server().with_server("lab", "실험실");
     backend.set_recovered(vec![
-        (OAK.to_string(), Ok(())),
+        (OAK.to_string(), Ok(Vec::new())),
         (
             "lab".to_string(),
             Err(Error::RestoreUnfinished("lab".into())),
@@ -330,9 +330,27 @@ fn what_the_start_of_the_app_found_is_told(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_was_kept_beside_is_named_when_a_folder_is_as_it_was_again(cx: &mut TestAppContext) {
+    let backend = one_server();
+    // The world was played on after the backup came, and the settings written.
+    let kept = ["world.edited", "server.properties.edited-2"].map(String::from);
+    backend.set_recovered(vec![(OAK.to_string(), Ok(kept.to_vec()))]);
+    let run = launch(cx, backend, true);
+    assert_eq!(
+        run.told(cx).as_deref(),
+        Some("'참나무 마을'의 백업을 되살리다 멈췄습니다")
+    );
+    assert!(run.has(
+        cx,
+        "서버 폴더를 되살리기 전으로 돌려놓았습니다. 그 뒤에 바뀐 것은 world.edited, server.properties.edited-2로 남겨 두었습니다."
+    ));
+    assert!(run.has(cx, "백업 화면에서 다시 되살릴 수 있습니다."));
+}
+
+#[gpui_kit::test]
 fn a_start_in_the_notification_area_has_no_window(cx: &mut TestAppContext) {
     let backend = one_server();
-    backend.set_recovered(vec![(OAK.to_string(), Ok(()))]);
+    backend.set_recovered(vec![(OAK.to_string(), Ok(Vec::new()))]);
     let run = launch(cx, backend, false);
     assert!(!run.has_window(cx));
     assert!(cx.read(|cx| run.model.read(cx).loaded()));

@@ -63,6 +63,19 @@ fn list(names: &[String]) -> String {
         .join(", ")
 }
 
+/// What is told once a folder in which a backup was being put back is as it
+/// was before. `kept` is what someone made or wrote there after the backup
+/// came, by the names it has now beside what was there before: it is in no
+/// backup, so it is named.
+pub fn taken_back(kept: &[String]) -> Notice {
+    let mut what = "서버 폴더를 되살리기 전으로 돌려놓았습니다.".to_string();
+    if !kept.is_empty() {
+        let names = list(kept);
+        what.push_str(&format!(" 그 뒤에 바뀐 것은 {names}로 남겨 두었습니다."));
+    }
+    Notice::new(what, "백업 화면에서 다시 되살릴 수 있습니다.")
+}
+
 pub fn explain(e: &Error) -> Notice {
     let n = |what: &str, fix: &str| Notice::new(what, fix);
     match e {

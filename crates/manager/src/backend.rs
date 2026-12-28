@@ -433,7 +433,10 @@ pub trait Backend: 'static {
     /// put back into it when the app ended, and those of which that could not
     /// be done: they are not started. Told once, when all of them were seen to,
     /// before which no server is listed or started.
-    fn recovered(&self) -> Fut<Vec<(String, Result<()>)>>;
+    /// What became of the folders in which a backup was being put back when
+    /// the app ended: made what they were, with the names of what was kept
+    /// beside there, or not.
+    fn recovered(&self) -> Fut<Vec<(String, Result<Vec<String>>)>>;
     /// The servers that run and may not be saving their world.
     fn maybe_not_saving(&self) -> Fut<Vec<String>>;
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>>;
@@ -1509,7 +1512,7 @@ impl Backend for CoreBackend {
 
     // Backups
 
-    fn recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
+    fn recovered(&self) -> Fut<Vec<(String, Result<Vec<String>>)>> {
         let joined = self.joined.clone();
         let told = self.runtime.spawn(async move {
             joined.until_ready().await;
@@ -1717,8 +1720,8 @@ async fn look_ahead(schedules: &Arc<Schedules>, outlook: &Arc<Mutex<Outlook>>) {
 /// What `work` finds of the folders in which a backup was being put back when
 /// the app ended.
 async fn recovered_by(
-    work: impl FnOnce() -> Vec<(String, Result<()>)> + Send + 'static,
-) -> Vec<(String, Result<()>)> {
+    work: impl FnOnce() -> Vec<(String, Result<Vec<String>>)> + Send + 'static,
+) -> Vec<(String, Result<Vec<String>>)> {
     let recovered = tokio::task::spawn_blocking(work).await;
     // It broke off: which folders are not whole is not known. That is told, of
     // no server in particular.
@@ -1886,7 +1889,7 @@ struct Joined {
     /// ended was seen to.
     ready: watch::Sender<bool>,
     /// What came of that, until the window was told.
-    recovered: Mutex<Vec<(String, Result<()>)>>,
+    recovered: Mutex<Vec<(String, Result<Vec<String>>)>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
     /// The restores of each server since its latest run began: once one is done, the
@@ -1970,7 +1973,7 @@ impl Joined {
     /// Gives whether all folders were looked at.
     async fn recover(&self) -> bool {
         let backups = self.backups.clone();
-        let recovered = recovered_by(move || backups.recover()).await;
+        let recovered = recovered_by(move || backups.recover_naming()).await;
         let whole = !recovered.iter().any(|(id, _)| id.is_empty());
         // A folder that is not whole is refused by the start itself too.
         *locked(&self.recovered) = recovered;

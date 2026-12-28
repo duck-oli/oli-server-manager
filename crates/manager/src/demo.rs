@@ -228,7 +228,7 @@ struct DemoBackups {
     read: HashMap<String, usize>,
     /// What the next thing asked of the backups answers.
     error: Option<Error>,
-    recovered: Vec<(String, Result<()>)>,
+    recovered: Vec<(String, Result<Vec<String>>)>,
     not_saving: Vec<String>,
     made: u64,
     starts_with_windows: bool,
@@ -1337,7 +1337,7 @@ impl DemoBackend {
     }
 
     /// What the app finds of the folders in which a backup was being put back.
-    pub fn set_recovered(&self, recovered: Vec<(String, Result<()>)>) {
+    pub fn set_recovered(&self, recovered: Vec<(String, Result<Vec<String>>)>) {
         self.lock().backups.recovered = recovered;
     }
 
@@ -2665,7 +2665,7 @@ impl Backend for DemoBackend {
 
     // Backups
 
-    fn recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
+    fn recovered(&self) -> Fut<Vec<(String, Result<Vec<String>>)>> {
         ready(std::mem::take(&mut self.lock().backups.recovered))
     }
 
