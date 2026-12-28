@@ -188,6 +188,8 @@ struct Seen {
     sleeps: u64,
     /// The run of the server that a step of ours ended.
     ended: Option<u64>,
+    /// How often the user had told the server to stop when this step began.
+    stops: u64,
 }
 
 /// `Err` ends the run before its last step.
@@ -265,6 +267,7 @@ impl Schedules {
         let mut seen = Seen {
             sleeps: run.sleeps,
             ended: None,
+            stops: 0,
         };
         let mut state = self.hands.state(&run.server);
         let mut result = RunResult::Done;
@@ -273,6 +276,9 @@ impl Schedules {
             let place = first
                 .take()
                 .unwrap_or_else(|| run.lane.place(self.number(), Kind::of(step)));
+            // Whoever stops the server from here on is obeyed, whatever this step still
+            // waits for.
+            seen.stops = self.hands.stops(&run.server);
             let turn = run.unless_stopped(place.turn()).await?;
             // This is so for a moment only, when the app starts.
             run.unless_stopped(until(&mut state, |now| *now != RunState::Unknown))
@@ -469,7 +475,7 @@ impl Schedules {
                     }
                     _ => lease,
                 };
-                self.turn_on(run, index, state).await
+                self.turn_on(run, index, state, seen.stops).await
             }
         }
     }
@@ -538,12 +544,16 @@ impl Schedules {
         run: &Run,
         index: usize,
         state: &watch::Receiver<RunSnapshot>,
+        stops: u64,
     ) -> Going {
         self.is_wanted(run, index).await?;
         if is_on(&state.borrow().state) {
             return Ok(());
         }
-        match run.unless_stopped(self.hands.start(&run.server)).await? {
+        match run
+            .unless_stopped(self.hands.start(&run.server, stops))
+            .await?
+        {
             // Someone else was faster.
             Ok(()) | Err(StartError::Other(Error::AlreadyRunning(_))) => Ok(()),
             Err(error) => Err(not_started(index, error)),

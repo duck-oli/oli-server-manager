@@ -8,7 +8,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -357,6 +360,7 @@ pub struct DemoBackend {
     told: broadcast::Sender<Told>,
     backup_jobs: watch::Sender<Vec<BackupJob>>,
     failed_backups: Mutex<FailedBackups>,
+    refuses_starts: AtomicBool,
     backups_changed: watch::Sender<u64>,
     backup_work: watch::Sender<usize>,
 }
@@ -570,6 +574,7 @@ impl DemoBackend {
             told: broadcast::Sender::new(16),
             backup_jobs: watch::Sender::new(Vec::new()),
             failed_backups: Mutex::default(),
+            refuses_starts: AtomicBool::new(false),
             backups_changed: watch::Sender::new(0),
             backup_work: watch::Sender::new(0),
         }
@@ -1324,6 +1329,11 @@ impl DemoBackend {
     /// for and has not begun, which is on no list.
     pub fn set_backup_work(&self, work: usize) {
         self.backup_work.send_replace(work);
+    }
+
+    /// Whether the app has said that no start is let in any more.
+    pub fn refuses_starts(&self) -> bool {
+        self.refuses_starts.load(Ordering::SeqCst)
     }
 
     fn failed_backups(&self) -> MutexGuard<'_, FailedBackups> {
@@ -2107,6 +2117,10 @@ impl Backend for DemoBackend {
         // As the core writes what is typed into the console.
         self.push_line(id, Level::Input, command);
         ready(Ok(()))
+    }
+
+    fn take_starts(&self, takes: bool) {
+        self.refuses_starts.store(!takes, Ordering::SeqCst);
     }
 
     fn stop_all(&self, _: Duration) -> Fut<()> {

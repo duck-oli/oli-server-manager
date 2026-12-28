@@ -1631,6 +1631,27 @@ fn a_quit_that_was_asked_for_outlives_a_shutdown_that_is_called_off(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn no_start_is_let_in_from_the_moment_the_end_is_decided(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    run.close(cx);
+    assert!(!run.backend.refuses_starts(), "it only hides");
+    update(&run, cx, |model, cx| model.quit_from_tray(cx));
+    assert!(run.backend.refuses_starts());
+
+    // Without a server. One that began, unheard, is stopped before the app leaves.
+    let run = launch(cx, three());
+    run.backend.set_state(OAK, running());
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    assert!(run.backend.refuses_starts());
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
 fn without_a_tray_icon_closing_makes_the_window_small(cx: &mut TestAppContext) {
     let run = launch(cx, three());
     run.desktop.no_tray.set(true);

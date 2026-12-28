@@ -30,9 +30,7 @@ use crate::{
 use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
-    backup::{
-        self, Auto, BackupJob, Backups, Cause, Tab, What, Work, full::FullMade, place::BadPlace,
-    },
+    backup::{self, Auto, BackupJob, Backups, Cause, Tab, What, full::FullMade, place::BadPlace},
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
@@ -40,7 +38,7 @@ use mcsm_core::{
     import::{self, Folder, ImportRequest, Seen},
     install::{InstallRequest, clean_leftovers},
     java::{self, JavaHome, JavaNeed, JavaStore},
-    jobs::{JobState, JobView, Jobs},
+    jobs::{JobView, Jobs},
     layout::{Layout, LayoutChange, LayoutStore},
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
@@ -311,6 +309,9 @@ pub trait Backend: 'static {
     fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>>;
     /// Types a line into the console of the run `run`, and of no other.
     fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>>;
+    /// Whether any start is let in from now on, whoever asks for it. If not, those
+    /// under way are given up. For the end of the app, from when it is decided.
+    fn take_starts(&self, takes: bool);
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     /// This is for when Windows ends: none is backed up as it stops, which is
     /// made up for at the next start of the app.
@@ -505,7 +506,7 @@ fn broke_off() -> Error {
 /// Runs a start unless a stop is asked for after it was, whichever of the two
 /// tokio gets to first. `stops` hears of those stops.
 async fn unless_stopped(
-    mut stops: watch::Receiver<()>,
+    mut stops: watch::Receiver<u64>,
     start: impl Future<Output = Result<(), StartError>>,
     stop_again: impl Future<Output = Result<()>>,
 ) -> Result<(), StartError> {
@@ -727,6 +728,7 @@ impl CoreBackend {
             restored: watch::Sender::default(),
             seen_to: Mutex::default(),
             session: Mutex::new(false),
+            closing: Mutex::default(),
             turns: Mutex::default(),
             noting: Mutex::default(),
             unmet: Mutex::default(),
@@ -997,7 +999,7 @@ impl Backend for CoreBackend {
     }
 
     fn stop(&self, id: &str) -> Fut<Result<()>> {
-        self.joined.gives_up_starts(id);
+        self.joined.gives_up_starts(id, true);
         let (joined, id) = (self.joined.clone(), id.to_string());
         task(
             &self.runtime,
@@ -1019,13 +1021,22 @@ impl Backend for CoreBackend {
         })
     }
 
+    fn take_starts(&self, takes: bool) {
+        *locked(&self.joined.closing) = !takes;
+        if !takes {
+            for starts in self.joined.stops().values() {
+                starts.send_modify(|_| ());
+            }
+        }
+    }
+
     fn stop_all(&self, limit: Duration) -> Fut<()> {
         // First of all no start is taken any more, whoever asks for it: one
         // that is asked for from now on sees this, and one that is under way
         // hears of the stop.
         *locked(&self.joined.session) = true;
         for starts in self.joined.stops().values() {
-            starts.send_replace(());
+            starts.send_modify(|count| *count += 1);
         }
         let (supervisor, joined) = (self.supervisor.clone(), self.joined.clone());
         let began = std::time::Instant::now();
@@ -1904,7 +1915,7 @@ struct Joined {
     backups: Arc<Backups>,
     runtime: Handle,
     /// Tells the starts under way of each server that it is to stop.
-    stops: Mutex<HashMap<String, watch::Sender<()>>>,
+    stops: Mutex<HashMap<String, watch::Sender<u64>>>,
     /// Whether every folder in which a backup was being put back when the app
     /// ended was seen to.
     ready: watch::Sender<bool>,
@@ -1923,6 +1934,8 @@ struct Joined {
     /// to back up one that stops. Whoever acts on it holds it meanwhile, so
     /// that it is not called off between the look and the deed.
     session: Mutex<bool>,
+    /// The app is about to end by itself: no server is started any more.
+    closing: Mutex<bool>,
     /// Whose turn it is to start each server: one start at a time looks at how
     /// the run before ended and takes the place of the next.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1951,22 +1964,24 @@ fn left_by_backups(backups: &Backups, id: &str) -> Result<()> {
 }
 
 impl Joined {
-    fn stops(&self) -> MutexGuard<'_, HashMap<String, watch::Sender<()>>> {
+    fn stops(&self) -> MutexGuard<'_, HashMap<String, watch::Sender<u64>>> {
         locked(&self.stops)
     }
 
     /// Hears of the stops that are asked of a server from now on.
-    fn hears_stops(&self, id: &str) -> watch::Receiver<()> {
+    fn hears_stops(&self, id: &str) -> watch::Receiver<u64> {
         self.stops()
             .entry(id.to_string())
-            .or_insert_with(|| watch::Sender::new(()))
+            .or_insert_with(|| watch::Sender::new(0))
             .subscribe()
     }
 
-    /// Tells the starts of a server that have not got going that it is to stop.
-    fn gives_up_starts(&self, id: &str) {
-        if let Some(starts) = self.stops().get(id) {
-            starts.send_replace(());
+    /// Tells the starts of a server that have not got going that it is to stop. Those
+    /// that were asked for before and are still to come only count it if it is to stay
+    /// off.
+    fn gives_up_starts(&self, id: &str, stays_off: bool) {
+        if let Some(stops) = self.stops().get(id) {
+            stops.send_modify(|count| *count += u64::from(stays_off));
         }
     }
 
@@ -2000,10 +2015,10 @@ impl Joined {
         whole
     }
 
-    /// `Err` once Windows ends: nothing is started then, by the user, a
+    /// `Err` once the app or Windows ends: nothing is started then, by the user, a
     /// schedule or after a crash.
     fn takes_starts(&self) -> Result<()> {
-        match *locked(&self.session) {
+        match *locked(&self.closing) || *locked(&self.session) {
             true => Err(Error::Cancelled),
             false => Ok(()),
         }
@@ -2077,6 +2092,8 @@ impl Joined {
                 self.until_seen_to(id, run).await;
                 continue;
             }
+            // The app does not end between this look and the start.
+            let _in_hand = InHand::of(self);
             self.takes_starts()?;
             if let Some(run) = crashed {
                 let of_run = |all: &HashMap<String, Restores>| {
@@ -2172,14 +2189,19 @@ impl Joined {
     }
 
     /// Starts a server for whoever is not there to see it. Returns once players can
-    /// join, or it is over. `crashed`: as for `start_for`.
+    /// join, or it is over. `crashed`: as for `start_for`. Given up if the server was
+    /// told to stay off since `asked` was how often it had been.
     async fn start_unseen(
         &self,
         id: &str,
         ignore_low_memory: bool,
         crashed: Option<u64>,
+        asked: u64,
     ) -> Result<(), StartError> {
         let stops = self.hears_stops(id);
+        if *stops.borrow() != asked {
+            return Err(Error::Cancelled.into());
+        }
         let before = self.state_of(id).borrow().last_run;
         let start = self.start_for(id, ignore_low_memory, crashed);
         unless_stopped(stops, start, self.supervisor.stop(id)).await?;
@@ -2608,17 +2630,27 @@ impl Hands for Joined {
         self.supervisor.send_to(id, run, line)
     }
 
-    async fn start(&self, id: &str) -> Result<(), StartError> {
-        self.start_unseen(id, self.accepted_before(id), None).await
+    fn stops(&self, id: &str) -> u64 {
+        *self.hears_stops(id).borrow()
     }
 
-    async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError> {
+    async fn start(&self, id: &str, stops: u64) -> Result<(), StartError> {
+        self.start_unseen(id, self.accepted_before(id), None, stops)
+            .await
+    }
+
+    async fn start_after_crash(
+        &self,
+        id: &str,
+        crashed: u64,
+        stops: u64,
+    ) -> Result<(), StartError> {
         let accepted = self.supervisor.ignored_low_memory(id, crashed);
-        self.start_unseen(id, accepted, Some(crashed)).await
+        self.start_unseen(id, accepted, Some(crashed), stops).await
     }
 
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
-        self.gives_up_starts(id);
+        self.gives_up_starts(id, false);
         if starts_again {
             self.ends_to_start_again(id);
             return self.supervisor.stop(id).await;
@@ -2856,6 +2888,8 @@ impl FilesApi for CoreFiles {
 mod tests {
     use super::*;
     use mcsm_core::{
+        backup::Work,
+        jobs::JobState,
         run::{Problem, RunState},
         store::{CloseBehavior, Pace},
     };
@@ -3221,14 +3255,14 @@ mod tests {
 
     #[test]
     fn a_stop_that_comes_while_a_start_launches_stops_what_was_launched() {
-        let asked = Arc::new(watch::Sender::new(()));
+        let asked = Arc::new(watch::Sender::new(0));
         let kept = asked.clone();
         let stopped_again = Arc::new(Mutex::new(false));
         let (stops, again) = (asked.subscribe(), stopped_again.clone());
         let result = gpui_kit::block_on(unless_stopped(
             stops,
             async move {
-                asked.send_replace(());
+                asked.send_replace(1);
                 Ok(())
             },
             async move {
@@ -3740,10 +3774,83 @@ mod tests {
         refused(gpui_kit::block_on(backend.start_agreeing("a", false)));
         assert!(!dir.join("eula.txt").exists());
         // By a schedule, or after a crash.
-        refused(runtime.block_on(Hands::start(&*backend.joined, "a")));
+        let stops = Hands::stops(&*backend.joined, "a");
+        refused(runtime.block_on(Hands::start(&*backend.joined, "a", stops)));
 
         // Windows goes on after all.
         backend.session_goes_on();
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(
+            matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+    }
+
+    #[test]
+    fn a_start_of_a_schedule_is_given_up_for_a_stop_since_it_was_asked_for() {
+        let (temp, runtime, backend) = core();
+        add(&backend, &temp.path().join("a"), "a");
+        let hands: &dyn Hands = &*backend.joined;
+        let given_up = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Other(Error::Cancelled))),
+                "{started:?}"
+            );
+        };
+        let goes_on = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Problems(_))),
+                "{started:?}"
+            );
+        };
+        let asked = hands.stops("a");
+        // Its own stop, and what the user does with another server.
+        runtime.block_on(hands.stop("a", true)).unwrap();
+        gpui_kit::block_on(backend.stop("b")).unwrap();
+        goes_on(runtime.block_on(hands.start("a", asked)));
+        gpui_kit::block_on(backend.stop("a")).unwrap();
+        given_up(runtime.block_on(hands.start("a", asked)));
+        given_up(runtime.block_on(hands.start_after_crash("a", 1, asked)));
+        // What is asked for after it.
+        goes_on(gpui_kit::block_on(backend.start("a", false)));
+        let asked = hands.stops("a");
+        goes_on(runtime.block_on(hands.start("a", asked)));
+        // Windows began to end, and goes on.
+        gpui_kit::block_on(backend.stop_all(Duration::from_secs(1)));
+        backend.session_goes_on();
+        given_up(runtime.block_on(hands.start("a", asked)));
+    }
+
+    #[test]
+    fn no_start_is_let_in_once_the_app_is_about_to_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        let given_up = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Other(Error::Cancelled))),
+                "{started:?}"
+            );
+        };
+        // One that waits for a backup.
+        let backing_up = backend.back_up("a", String::new());
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let joined = backend.joined.clone();
+        let waiting = runtime.spawn(async move { Hands::start(&*joined, "a", 0).await });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        backend.take_starts(false);
+        until("it is given up", || waiting.is_finished());
+        given_up(runtime.block_on(waiting).unwrap());
+        go_on.send(()).unwrap();
+        gpui_kit::block_on(backing_up).unwrap();
+
+        given_up(gpui_kit::block_on(backend.start("a", false)));
+        given_up(gpui_kit::block_on(backend.restart("a")));
+        given_up(runtime.block_on(Hands::start(&*backend.joined, "a", 0)));
+        // It stays after all.
+        backend.take_starts(true);
         let started = gpui_kit::block_on(backend.start("a", false));
         assert!(
             matches!(started, Err(StartError::Problems(_))),
@@ -3958,15 +4065,15 @@ mod tests {
         let first = state.borrow().last_run.unwrap();
         has_crashed(first);
         // A schedule asks anew, and so does the user.
-        too_little(runtime.block_on(hands.start("a")));
+        too_little(runtime.block_on(hands.start("a", 0)));
         too_little(gpui_kit::block_on(backend.start("a", false)));
-        let started = runtime.block_on(hands.start_after_crash("a", first));
+        let started = runtime.block_on(hands.start_after_crash("a", first, 0));
         assert!(
             matches!(started, Err(StartError::Other(Error::NotRunning(_)))),
             "it was started, and crashed again: {started:?}"
         );
         has_crashed(first + 1);
-        too_little(runtime.block_on(hands.start_after_crash("a", first)));
+        too_little(runtime.block_on(hands.start_after_crash("a", first, 0)));
     }
 
     #[test]
@@ -4040,7 +4147,7 @@ mod tests {
         let restore = |id: &str| backend.restore_backup("a", Tab::Auto, id, What::World, true);
         let start = |run| {
             let joined = backend.joined.clone();
-            runtime.spawn(async move { joined.start_after_crash("a", run).await })
+            runtime.spawn(async move { joined.start_after_crash("a", run, 0).await })
         };
         let given_up = |started: Result<(), StartError>| {
             assert!(

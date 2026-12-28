@@ -120,6 +120,8 @@ impl AppModel {
                         model.places.leaving = true;
                         model.intent = Intent::Quit;
                         model.quit(cx);
+                        // A schedule may have started one meanwhile.
+                        model.stop_live(cx);
                     }
                     Err(error) => {
                         tracing::warn!(kind = kind_of(&error), "cannot move a folder of the app");

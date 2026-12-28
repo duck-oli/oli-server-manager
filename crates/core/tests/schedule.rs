@@ -202,6 +202,8 @@ struct FakeHands {
     /// What does not come to its end for now, by its name in `calls`.
     held: Mutex<HashSet<String>>,
     failing: Mutex<HashSet<String>>,
+    /// How often the user has told each to stop.
+    stops: Mutex<HashMap<String, u64>>,
     /// What comes of the next start after a crash, if it fails.
     not_revived: Mutex<Option<StartError>>,
     /// Each restart that was over, and whether the server was off then.
@@ -248,6 +250,16 @@ impl FakeHands {
         });
     }
 
+    /// The user tells it to stop, wherever it is with that.
+    fn told_to_stop(&self, id: &str) {
+        *self
+            .stops
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_default() += 1;
+    }
+
     fn turn_on(&self, id: &str) {
         let since = self.clock.now();
         self.set(id, RunState::Starting { since });
@@ -287,7 +299,15 @@ impl Hands for FakeHands {
         Ok(())
     }
 
-    async fn start(&self, id: &str) -> Result<(), StartError> {
+    fn stops(&self, id: &str) -> u64 {
+        let stops = self.stops.lock().unwrap();
+        stops.get(id).copied().unwrap_or_default()
+    }
+
+    async fn start(&self, id: &str, stops: u64) -> Result<(), StartError> {
+        if self.stops(id) != stops {
+            return Err(Error::Cancelled.into());
+        }
         let call = format!("start {id}");
         self.call(call.clone());
         let since = self.clock.now();
@@ -305,13 +325,18 @@ impl Hands for FakeHands {
         Ok(())
     }
 
-    async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError> {
+    async fn start_after_crash(
+        &self,
+        id: &str,
+        crashed: u64,
+        stops: u64,
+    ) -> Result<(), StartError> {
         assert_eq!(self.state(id).borrow().last_run, Some(crashed));
         if let Some(error) = self.not_revived.lock().unwrap().take() {
             self.call(format!("start {id}"));
             return Err(error);
         }
-        self.start(id).await
+        self.start(id, stops).await
     }
 
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
@@ -391,6 +416,7 @@ impl World {
             calls: Mutex::default(),
             held: Mutex::default(),
             failing: Mutex::default(),
+            stops: Mutex::default(),
             not_revived: Mutex::default(),
             restarts_over: Mutex::default(),
             panicking: Mutex::default(),
@@ -1384,6 +1410,74 @@ async fn restarts_of_many_servers_go_one_after_the_other() {
     }
     assert_eq!(w.calls(), [""; 0]);
     assert_eq!(w.running(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn whoever_stops_a_server_is_obeyed_by_what_was_asked_for_before() {
+    // While a restart stops it.
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", restart_at_six());
+    w.hold("stop a");
+    w.go_to(6, 0, 0).await;
+    w.hands.told_to_stop("a");
+    w.let_go("stop a").await;
+    assert_eq!(w.calls(), ["stop a to restart"]);
+    assert_eq!(w.result("a", "r"), Some(RunResult::Stopped));
+
+    // While a restart, or a start, waits for its turn.
+    for action in [Power::Restart, Power::Start] {
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", restart_at_six());
+        w.hold("start a");
+        let mut one = at_six("s", vec![power(action)]);
+        one.only_running = false;
+        w.put("b", one);
+        if action == Power::Restart {
+            w.hands.turn_on("b");
+        }
+        w.go_to(6, 0, 0).await;
+        assert_eq!(w.calls(), ["stop a to restart", "start a"]);
+        w.hands.told_to_stop("b");
+        w.hands.set("b", RunState::Stopped);
+        w.let_go("start a").await;
+        assert_eq!(w.calls(), [""; 0], "{action:?}");
+        assert_eq!(w.result("b", "s"), Some(RunResult::Stopped));
+        // What is asked for later is done.
+        w.put("b", {
+            let mut later = at_six("t", vec![power(action)]);
+            later.when = daily(7, 0);
+            later.only_running = false;
+            later
+        });
+        w.go_to(7, 0, 0).await;
+        assert_eq!(w.calls(), ["start b"]);
+    }
+
+    // After a crash, told as it crashed or before it is started again.
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    for is_first in [true, false] {
+        w.hands.turn_on("a");
+        settle().await;
+        if is_first {
+            w.hands.told_to_stop("a");
+        }
+        w.hands.crash("a");
+        settle().await;
+        if !is_first {
+            w.hands.told_to_stop("a");
+        }
+        w.pass(11 * 60).await;
+        assert_eq!(w.calls(), [""; 0]);
+    }
+    w.hands.turn_on("a");
+    settle().await;
+    w.hands.crash("a");
+    settle().await;
+    w.pass(10).await;
+    assert_eq!(w.calls(), ["start a"]);
 }
 
 #[tokio::test(start_paused = true)]
