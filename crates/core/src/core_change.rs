@@ -8,7 +8,7 @@
 //! as it is to be, and until then the server is not started. Changing back is
 //! putting that backup back.
 
-mod worlds;
+pub(crate) mod worlds;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};

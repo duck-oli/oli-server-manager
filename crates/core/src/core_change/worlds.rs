@@ -208,6 +208,60 @@ pub fn refused_kinds(
     to.iter().copied().filter_map(refused).collect()
 }
 
+/// Whether nobody tried what a server of the kind `to` makes of a world of one
+/// of the kind `from`.
+pub(crate) fn never_tried(from: ServerKind, to: ServerKind) -> bool {
+    matches!(rule(from, to), Rule::NeverTried)
+}
+
+/// Whether the world `level_name` in `root` is one from before 26.1 that has
+/// only its overworld: that lies alike for every kind of server, so nothing
+/// is to be moved for any.
+pub(crate) fn is_plain_old(
+    root: &Path,
+    level_name: &str,
+    versions: &[GameVersion],
+) -> Result<bool> {
+    let Some(world) = world_path(level_name) else {
+        return Ok(false);
+    };
+    let root = resolved(root)?;
+    let Some(version) = level_of(&root, &world)? else {
+        return Ok(false);
+    };
+    if since_26_1(version.as_ref(), versions) != Some(false) {
+        return Ok(false);
+    }
+    for place in dimension_places(&world) {
+        if !matches!(found(&root, &place)?, Found::Nothing) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Where a world from before 26.1 may have its Nether and its End: in the
+/// world, and the folders beside it.
+pub(crate) fn dimension_places(world: &str) -> Vec<String> {
+    let places = DIMENSIONS.iter().flat_map(|(suffix, dimension)| {
+        [format!("{world}/{dimension}"), format!("{world}{suffix}")]
+    });
+    places.collect()
+}
+
+/// For a kind that keeps the Nether and the End beside the world: each folder
+/// beside the world `world`, with the place of that dimension in the world,
+/// from where such a server takes it only if it can make that folder.
+pub(crate) fn taken_into(kind: ServerKind, world: &str) -> Vec<(String, String)> {
+    if matches!(keeps(kind), Keeps::InWorld | Keeps::Arclight) {
+        return Vec::new();
+    }
+    let sides = DIMENSIONS
+        .iter()
+        .map(|(suffix, dimension)| (format!("{world}{suffix}"), format!("{world}/{dimension}")));
+    sides.collect()
+}
+
 /// What is said of a change whatever the world is.
 fn whatever_the_world(rule: Rule) -> Option<Verdict> {
     match rule {

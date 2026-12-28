@@ -6,7 +6,7 @@
 //! text or the type of an error. What the log gets is [`kind_of`].
 
 use mcsm_core::{
-    Error,
+    Error, Instead,
     backup::place::BadPlace,
     core_change::Why,
     files::LockReason,
@@ -469,9 +469,14 @@ pub fn explain(e: &Error) -> Notice {
             "서버를 다시 시작하세요.",
         ),
         Error::NoWorldInBackup => n("이 백업에는 월드가 없습니다.", "다른 백업을 고르세요."),
-        Error::WorldOfOtherKind => n(
+        Error::WorldOfOtherKind(instead) => n(
             "서버 종류가 바뀌기 전의 백업이라 월드만 되살릴 수 없습니다.",
-            "\"서버 전체\"로 되살리세요.",
+            match instead {
+                Instead::Whole => "\"서버 전체\"로 되살리세요.",
+                // An automatic backup holds only worlds.
+                Instead::UndoFirst => "코어 바꾸기를 먼저 되돌리세요.",
+                Instead::Export => "zip으로 내보내 쓰세요.",
+            },
         ),
         Error::RestoreUnfinished(_) => n(
             "하던 일이 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",

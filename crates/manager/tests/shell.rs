@@ -15,7 +15,7 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
-    Error,
+    Error, Instead,
     backup::place::BadPlace,
     config::ParseError,
     core_change::Why,
@@ -510,7 +510,9 @@ fn every_error() -> Vec<Error> {
         Error::NotSaved(name()),
         Error::SavingMayBeOff(name()),
         Error::NoWorldInBackup,
-        Error::WorldOfOtherKind,
+        Error::WorldOfOtherKind(Instead::Whole),
+        Error::WorldOfOtherKind(Instead::UndoFirst),
+        Error::WorldOfOtherKind(Instead::Export),
         Error::RestoreUnfinished(name()),
         Error::CoreChangeRefused(Why::SpigotWorld),
         Error::CoreChangeRefused(Why::NotTried),

@@ -1395,7 +1395,7 @@ fn is_held(error: &Error) -> bool {
 
 /// Tries `work` again for a while as long as something holds what it is about:
 /// virus scanners do that with what has just appeared.
-fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<T> {
     let end = Instant::now() + limit;
     loop {
         match work() {
