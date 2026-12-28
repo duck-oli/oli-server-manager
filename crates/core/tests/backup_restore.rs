@@ -1414,6 +1414,26 @@ fn assert_unfinished(recovered: &[(String, mcsm_core::Result<()>)]) {
 }
 
 #[tokio::test]
+async fn a_world_that_was_played_on_after_it_came_is_kept_beside_the_one_from_before() {
+    let world = World::new();
+    let (dir, _, before) = broken_off(&world, "world").await;
+    // The server ran without the app before the app was started again.
+    write(&dir, "world/region/r.0.0.mca", b"built since");
+
+    let recovered = world.backups().recover();
+    assert!(matches!(&recovered[..], [(id, Ok(()))] if id == "a"));
+    let kept = dir.join("world.edited");
+    assert_eq!(
+        fs::read(kept.join("region/r.0.0.mca")).unwrap(),
+        b"built since"
+    );
+    assert_eq!(fs::read(kept.join("level.dat")).unwrap(), b"level");
+    fs::remove_dir_all(kept).unwrap();
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+}
+
+#[tokio::test]
 async fn what_no_step_of_a_restore_leaves_is_not_taken_back() {
     let world = World::new();
     let (dir, backup, _) = broken_off(&world, "world").await;
