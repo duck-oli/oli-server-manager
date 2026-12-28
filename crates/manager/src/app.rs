@@ -1656,6 +1656,7 @@ impl AppModel {
         self.loaded = true;
         self.sync_layout();
         self.tell_recovered(Vec::new(), cx);
+        self.tell_core_recovered(Vec::new(), cx);
         self.arrive(cx);
         // This list is the newest, so what it does not have is not there.
         if self.selected().is_none() {

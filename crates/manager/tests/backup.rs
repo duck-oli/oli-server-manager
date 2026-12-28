@@ -361,6 +361,43 @@ fn a_change_of_the_core_that_was_taken_back_is_told_as_one(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn what_was_taken_back_is_told_also_if_it_is_known_before_the_servers_are(cx: &mut TestAppContext) {
+    let backend = one_server().with_server("lab", "실험실");
+    backend.set_recovered(vec![(OAK.to_string(), Ok(()))]);
+    backend.set_core_recovered(vec![
+        (OAK.to_string(), Ok(())),
+        (
+            "lab".to_string(),
+            Err(Error::RestoreUnfinished("lab".into())),
+        ),
+    ]);
+    // What the start found is there before the list of servers is.
+    backend.hold_list();
+    let run = launch(cx, backend, true);
+    assert!(!cx.read(|cx| run.model.read(cx).loaded()));
+    assert_eq!(run.told(cx), None);
+
+    run.backend.release_list();
+    cx.run_until_parked();
+
+    // Each of them once, with the name of its server.
+    let mut told = Vec::new();
+    while let Some(title) = run.told(cx) {
+        told.push(title);
+        run.dismiss(cx);
+    }
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            "'실험실'의 코어를 바꾸다 멈췄습니다",
+            "'참나무 마을'의 백업을 되살리다 멈췄습니다",
+            "'참나무 마을'의 코어를 바꾸다 멈췄습니다",
+        ]
+    );
+}
+
+#[gpui_kit::test]
 fn a_start_in_the_notification_area_has_no_window(cx: &mut TestAppContext) {
     let backend = one_server();
     backend.set_recovered(vec![(OAK.to_string(), Ok(()))]);
