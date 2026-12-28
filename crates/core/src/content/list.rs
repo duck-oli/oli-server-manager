@@ -35,7 +35,7 @@ const UNKNOWN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long nothing is asked again of what got an answer that cannot be used.
 const UNUSABLE_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long an answer about the newest version of a file is taken as it is.
-const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
+pub(super) const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
 /// The end of the name of a file that is off.
 pub(super) const OFF: &str = ".disabled";
 
@@ -66,9 +66,9 @@ impl Entry {
 }
 
 /// What a look into the folders of a server found.
-struct Look {
-    server: Server,
-    found: Vec<(Kind, Vec<Entry>)>,
+pub(super) struct Look {
+    pub(super) server: Server,
+    pub(super) found: Vec<(Kind, Vec<Entry>)>,
     /// Every folder was looked into, so what was not found is not there.
     whole: bool,
 }
@@ -180,7 +180,7 @@ impl Contents {
     }
 
     /// The list of one kind, from what was found and what is noted.
-    fn items(
+    pub(super) fn items(
         &self,
         id: &str,
         held: &Held,
@@ -232,7 +232,11 @@ impl Contents {
 
     /// `recognise`, for whoever holds the server's turn to ask. With what was
     /// found comes an answer that could not be used, if there was one.
-    async fn recognise_in_turn(&self, id: &str, held: &Arc<Held>) -> Result<(Look, Option<Error>)> {
+    pub(super) async fn recognise_in_turn(
+        &self,
+        id: &str,
+        held: &Arc<Held>,
+    ) -> Result<(Look, Option<Error>)> {
         let (of, kept) = (id.to_string(), held.clone());
         let (look, unhashed) = self
             .blocking(move |contents| contents.take_stock(&of, &kept))
@@ -432,7 +436,7 @@ impl Contents {
     /// Asks for the newest versions that fit of the files of one kind: releases,
     /// and betas for those that are betas. Where no release fits and what is there
     /// does not either, a beta is the newest there is.
-    async fn ask_newest(
+    pub(super) async fn ask_newest(
         &self,
         id: &str,
         held: &Held,
@@ -609,7 +613,7 @@ fn tells_all(known: &Known) -> bool {
     title(known).is_some() && known.number.is_some() && known.version.is_some()
 }
 
-fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
+pub(super) fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
     let config = &server.config;
     fit(config.kind, config.loader, &config.game, kind)
 }
@@ -624,6 +628,17 @@ fn any_fits(loaders: &[impl AsRef<str>], fit: &Fit) -> bool {
 fn version_fits(known: &Known, fit: &Fit) -> bool {
     let game = known.games.is_empty() || known.games.contains(&fit.game);
     game && any_fits(&known.loaders, fit)
+}
+
+/// Whether a version can be put into the server: it names its game and a loader
+/// of it, is not for players alone, and has a file. What is chosen has to say so;
+/// of what is there already, saying nothing is let pass.
+pub(super) fn takes(version: &Version, fit: &Fit) -> bool {
+    let loader = |loader: &String| fit.loaders.contains(&loader.as_str());
+    version.games.contains(&fit.game)
+        && version.loaders.iter().any(loader)
+        && version.environment.as_deref() != Some("client_only")
+        && version.main_file().is_some()
 }
 
 /// Whether the server can take `version` in the place of the file. What Modrinth
@@ -965,7 +980,7 @@ fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<
 }
 
 /// A question to Modrinth that is not waited for without end.
-async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     let answered = tokio::time::timeout(QUESTION, question).await;
     answered.unwrap_or(Err(Error::Offline))
 }
