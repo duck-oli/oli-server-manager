@@ -1,5 +1,6 @@
-//! The lists of a server that is off: who is an operator, who may join and who may
-//! not. A running server is in these tests the fake one of the tests of running.
+//! The people of a server: the lists of who is an operator, who may join and who may
+//! not, whom a name stands for and who was there. A running server is in these
+//! tests the fake one of the tests of running, and Mojang a local one.
 
 mod fake;
 
@@ -16,13 +17,17 @@ use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
 use mcsm_core::paths::Paths;
 use mcsm_core::people::lists::{Ban, Edit, IpBan, List, Lists, Op, edit, holds, read, undo};
-use mcsm_core::people::{Account, is_player_name, reason_of};
+use mcsm_core::people::{
+    Account, Found, Names, Person, is_player_name, offline_uuid, people, reason_of,
+};
 use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{Options, RunState, Supervisor};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error};
 use tempfile::TempDir;
 use uuid::Uuid;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use fake::{config, fake_server, free_port, java_exe};
 
@@ -902,4 +907,544 @@ async fn a_running_server_is_not_edited_by_its_files() {
         .edit_lists("a", &Edit::Op(alex()))
         .unwrap()
         .unwrap();
+}
+
+// Whom a name stands for.
+
+const ONLINE: &str = "online-mode=true\n";
+const OFFLINE: &str = "online-mode=false\n";
+const CACHE: &str = "usercache.json";
+/// What a server without accounts makes of "Notch".
+const NOTCH_OFFLINE: &str = "b50ad385-829d-3141-a216-7e7d7539ba7f";
+/// Such as Geyser gives its players.
+const BEDROCK: &str = "00000000-0000-0000-0009-01f2e3d4c5b6";
+
+/// A `usercache.json` of these names, numbers and ends.
+fn cache(entries: &[(&str, &str, &str)]) -> String {
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|(name, uuid, expires)| {
+            format!(r#"{{"name":"{name}","uuid":"{uuid}","expiresOn":"{expires}"}}"#)
+        })
+        .collect();
+    format!("[{}]", entries.join(","))
+}
+
+/// A list of these names and numbers.
+fn listed(entries: &[(&str, &str)]) -> String {
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|(name, uuid)| format!(r#"{{"uuid":"{uuid}","name":"{name}"}}"#))
+        .collect();
+    format!("[{}]", entries.join(","))
+}
+
+/// Mojang as these tests have it, which answers everything alike.
+async fn mojang(answer: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(any()).respond_with(answer).mount(&server).await;
+    server
+}
+
+fn answer(id: &str, name: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_string(format!(r#"{{"id":"{id}","name":"{name}"}}"#))
+}
+
+/// Asks at `base`, where a test that expects no question has nothing to hear it.
+fn names_at(base: String) -> Names {
+    let paths = Paths::with_roots(Path::new("home"), Path::new("local"));
+    Names::new(Arc::new(Http::new(&paths).unwrap())).with_base(base)
+}
+
+async fn find(mojang: &MockServer, dir: &TempDir, name: &str) -> Found {
+    names_at(mojang.uri()).find(dir.path(), name).await.unwrap()
+}
+
+async fn questions(mojang: &MockServer) -> usize {
+    mojang.received_requests().await.unwrap().len()
+}
+
+fn found(name: &str, uuid: &str) -> Found {
+    Found::Account(account(name, uuid))
+}
+
+fn computed(name: &str) -> Found {
+    Found::Account(Account {
+        name: name.to_string(),
+        uuid: offline_uuid(name),
+    })
+}
+
+#[test]
+fn an_offline_number_is_what_the_server_makes() {
+    assert_eq!(
+        offline_uuid("Notch"),
+        Uuid::parse_str(NOTCH_OFFLINE).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_name_is_found_on_the_disk_first() {
+    let mojang = mojang(ResponseTemplate::new(500)).await;
+    let used = cache(&[
+        ("Notch", NOTCH, FUTURE),
+        // A name that changed hands: the later end counts, wherever it stands.
+        ("Alex", JEB, "2027-05-01 00:00:00 +0000"),
+        ("Alex", NOTCH, "2027-04-01 00:00:00 +0000"),
+    ]);
+    let ops = listed(&[("jeb_", JEB), ("Notch", JEB)]);
+    let banned = listed(&[("Dinnerbone", NOTCH)]);
+    let dir = server(&[
+        (PROPERTIES, ONLINE),
+        (CACHE, &used),
+        (OPS, &ops),
+        (BANNED, &banned),
+    ]);
+    // By the name in any case, and as it is written there.
+    assert_eq!(find(&mojang, &dir, "nOTCH").await, found("Notch", NOTCH));
+    assert_eq!(find(&mojang, &dir, "alex").await, found("Alex", JEB));
+    assert_eq!(find(&mojang, &dir, "JEB_").await, found("jeb_", JEB));
+    assert_eq!(
+        find(&mojang, &dir, "dinnerbone").await,
+        found("Dinnerbone", NOTCH)
+    );
+    assert_eq!(questions(&mojang).await, 0);
+}
+
+#[tokio::test]
+async fn a_number_of_the_other_mode_is_not_taken() {
+    let mojang = mojang(answer("069a79f444e94726a5befca90e38aaf5", "Notch")).await;
+    let used = cache(&[("Notch", NOTCH_OFFLINE, FUTURE)]);
+    let list = listed(&[("Notch", NOTCH_OFFLINE)]);
+    let dir = server(&[(PROPERTIES, ONLINE), (CACHE, &used), (OPS, &list)]);
+    assert_eq!(find(&mojang, &dir, "Notch").await, found("Notch", NOTCH));
+    assert_eq!(questions(&mojang).await, 1);
+
+    let used = cache(&[("Notch", NOTCH, FUTURE)]);
+    let list = listed(&[("Notch", NOTCH)]);
+    let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used), (WHITELIST, &list)]);
+    assert_eq!(find(&mojang, &dir, "Notch").await, computed("Notch"));
+    assert_eq!(questions(&mojang).await, 1);
+}
+
+#[tokio::test]
+async fn lists_that_name_two_numbers_are_not_believed() {
+    let mojang = mojang(answer("069a79f444e94726a5befca90e38aaf5", "Notch")).await;
+    let (ops, allowed) = (listed(&[("Notch", JEB)]), listed(&[("Notch", NOTCH)]));
+    let files = |settings| {
+        server(&[
+            (PROPERTIES, settings),
+            (OPS, ops.as_str()),
+            (WHITELIST, allowed.as_str()),
+        ])
+    };
+    assert_eq!(
+        find(&mojang, &files(ONLINE), "Notch").await,
+        found("Notch", NOTCH)
+    );
+    assert_eq!(questions(&mojang).await, 1);
+    let dir = files(OFFLINE);
+    fs::write(
+        dir.path().join("spigot.yml"),
+        "settings:\n  bungeecord: true\n",
+    )
+    .unwrap();
+    assert_eq!(find(&mojang, &dir, "Notch").await, Found::StartFirst);
+}
+
+/// Without accounts "steve" and "Steve" are two people.
+#[tokio::test]
+async fn without_accounts_the_spelling_tells_players_apart() {
+    let mojang = mojang(ResponseTemplate::new(500)).await;
+    let big = offline_uuid("Steve").to_string();
+    let small = offline_uuid("steve").to_string();
+    let used = cache(&[
+        ("Steve", &big, "2027-05-01 00:00:00 +0000"),
+        ("steve", &small, "2027-04-01 00:00:00 +0000"),
+    ]);
+    let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used)]);
+    assert_eq!(find(&mojang, &dir, "steve").await, computed("steve"));
+    assert_eq!(find(&mojang, &dir, "Steve").await, computed("Steve"));
+    // Neither is it: the later one, as it is written.
+    assert_eq!(find(&mojang, &dir, "STEVE").await, computed("Steve"));
+    let allowed = listed(&[("Steve", &big)]);
+    let operators = listed(&[("steve", &small)]);
+    let dir = server(&[
+        (PROPERTIES, OFFLINE),
+        (WHITELIST, &allowed),
+        (OPS, &operators),
+    ]);
+    assert_eq!(find(&mojang, &dir, "Steve").await, computed("Steve"));
+    assert_eq!(find(&mojang, &dir, "steve").await, computed("steve"));
+}
+
+#[tokio::test]
+async fn mojang_is_asked_for_nothing_but_the_name() {
+    let mojang = mojang(answer("069a79f444e94726a5befca90e38aaf5", "Notch")).await;
+    let dir = server(&[(PROPERTIES, ONLINE)]);
+    assert_eq!(find(&mojang, &dir, "notch").await, found("Notch", NOTCH));
+    let asked = mojang.received_requests().await.unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].method.as_str(), "GET");
+    assert_eq!(asked[0].url.path(), "/minecraft/profile/lookup/name/notch");
+    assert_eq!(asked[0].url.query(), None);
+    assert!(asked[0].body.is_empty());
+}
+
+#[tokio::test]
+async fn a_name_nobody_has_is_told() {
+    let mojang = mojang(ResponseTemplate::new(404)).await;
+    let dir = server(&[(PROPERTIES, ONLINE)]);
+    assert_eq!(find(&mojang, &dir, "nobody").await, Found::NoSuchPlayer);
+}
+
+#[tokio::test]
+async fn without_an_answer_the_server_has_to_run() {
+    const ID: &str = "069a79f444e94726a5befca90e38aaf5";
+    let dir = server(&[(PROPERTIES, ONLINE)]);
+    let long = format!(
+        r#"{{"id":"{ID}","name":"Notch","more":"{}"}}"#,
+        "a".repeat(4096)
+    );
+    let answers = [
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(429),
+        ResponseTemplate::new(403),
+        ResponseTemplate::new(204),
+        ResponseTemplate::new(200).set_body_string("<html></html>"),
+        ResponseTemplate::new(200).set_body_string(long),
+        answer(ID, "jeb_"),
+        answer(&ID[1..], "Notch"),
+        answer(NOTCH, "Notch"),
+        answer("069a79f444e94726a5befca90e38aafz", "Notch"),
+    ];
+    for (at, answer) in answers.into_iter().enumerate() {
+        let mojang = mojang(answer).await;
+        let found = find(&mojang, &dir, "Notch").await;
+        assert_eq!(found, Found::StartFirst, "answer {at}");
+    }
+    let nobody = names_at(format!("http://127.0.0.1:{}", free_port()));
+    assert_eq!(
+        nobody.find(dir.path(), "Notch").await.unwrap(),
+        Found::StartFirst
+    );
+}
+
+#[tokio::test]
+async fn behind_a_proxy_only_the_disk_is_asked() {
+    let mojang = mojang(ResponseTemplate::new(500)).await;
+    let used = cache(&[("Notch", NOTCH, FUTURE), ("jeb_", NOTCH_OFFLINE, FUTURE)]);
+    let proxies = [
+        (
+            "config/paper-global.yml",
+            "proxies:\n  velocity:\n    enabled: true\n",
+        ),
+        (
+            "paper.yml",
+            "settings:\n  velocity-support:\n    enabled: true\n",
+        ),
+        ("spigot.yml", "settings:\n  bungeecord: true\n"),
+        // What cannot be read may say so.
+        ("spigot.yml", "settings: [\n"),
+        ("config/paper-global.yml", "a: b: c\n"),
+    ];
+    for (file, text) in proxies {
+        let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used)]);
+        fs::create_dir_all(dir.path().join("config")).unwrap();
+        fs::write(dir.path().join(file), text).unwrap();
+        // Whatever kind the proxy gave them.
+        assert_eq!(find(&mojang, &dir, "Notch").await, found("Notch", NOTCH));
+        assert_eq!(
+            find(&mojang, &dir, "jeb_").await,
+            found("jeb_", NOTCH_OFFLINE)
+        );
+        assert_eq!(
+            find(&mojang, &dir, "Alex").await,
+            Found::StartFirst,
+            "{file}: {text:?}"
+        );
+    }
+    // None of them says so.
+    let dir = server(&[
+        (PROPERTIES, OFFLINE),
+        (
+            "spigot.yml",
+            "settings:\n  bungeecord: false\n  other: true\n",
+        ),
+        (
+            "paper.yml",
+            "settings:\n  velocity-support:\n    enabled: false\n",
+        ),
+    ]);
+    fs::create_dir_all(dir.path().join("config")).unwrap();
+    fs::write(
+        dir.path().join("config/paper-global.yml"),
+        "proxies:\n  velocity:\n    enabled: false\n    online-mode: true\n",
+    )
+    .unwrap();
+    assert_eq!(find(&mojang, &dir, "Alex").await, computed("Alex"));
+    assert_eq!(questions(&mojang).await, 0);
+}
+
+#[tokio::test]
+async fn a_bedrock_name_is_only_found_on_the_disk() {
+    let mojang = mojang(ResponseTemplate::new(404)).await;
+    let used = cache(&[(".Steve", BEDROCK, FUTURE)]);
+    for settings in [ONLINE, OFFLINE] {
+        let dir = server(&[(PROPERTIES, settings), (CACHE, &used)]);
+        assert_eq!(
+            find(&mojang, &dir, ".steve").await,
+            found(".Steve", BEDROCK)
+        );
+        assert_eq!(find(&mojang, &dir, ".Alex").await, Found::StartFirst);
+    }
+    assert_eq!(questions(&mojang).await, 0);
+}
+
+#[tokio::test]
+async fn a_bad_name_is_refused_before_any_question() {
+    let mojang = mojang(ResponseTemplate::new(404)).await;
+    let dir = server(&[(PROPERTIES, ONLINE)]);
+    let names = names_at(mojang.uri());
+    for name in ["", "a b", "Notch\n", "../x", "..a", "seventeen_letters"] {
+        let refused = names.find(dir.path(), name).await;
+        assert!(
+            matches!(&refused, Err(Error::BadValue { key, .. }) if key == "name"),
+            "{name:?}: {refused:?}"
+        );
+    }
+    assert_eq!(questions(&mojang).await, 0);
+}
+
+// Who was there.
+
+/// A player file in `folder` of the server, written `day` days after 1970.
+fn player_file(dir: &TempDir, folder: &str, uuid: &str, day: u64) {
+    let folder = dir.path().join(folder);
+    fs::create_dir_all(&folder).unwrap();
+    let file = fs::File::create(folder.join(format!("{uuid}.dat"))).unwrap();
+    file.set_modified(day_of(day)).unwrap();
+}
+
+fn day_of(day: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(day * 86_400)
+}
+
+/// A number of its own, of the kind accounts have.
+fn numbered(n: usize) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+
+fn person_names(persons: &[Person]) -> Vec<&str> {
+    persons.iter().map(|person| &*person.name).collect()
+}
+
+#[test]
+fn everyone_is_listed_once_in_order() {
+    let [jeb_n, alice, bob, carol, zed] = [1, 2, 3, 4, 5].map(numbered);
+    let used = cache(&[
+        ("jeb_", &jeb_n, FUTURE),
+        ("Carol", &carol, FUTURE),
+        ("Alice", &alice, FUTURE),
+        ("Bob", &bob, FUTURE),
+    ]);
+    // Twice, as the server takes it too: the last one counts.
+    let ops = format!(
+        r#"[{{"uuid":"{jeb_n}","name":"jeb_","level":4}},{{"uuid":"{jeb_n}","name":"jeb_","level":2}}]"#
+    );
+    // Under an older name: the one of the cache is newer.
+    let allowed = listed(&[("Zed", &zed), ("OldAlice", &alice)]);
+    let banned = format!(r#"[{{"uuid":"{bob}","name":"Bob","reason":"griefing"}}]"#);
+    let addresses = r#"[{"ip":"2001:db8::1","reason":"a"},{"ip":"203.0.113.7"},
+        {"ip":"2001:0db8::0001","reason":"b"}]"#;
+    let dir = server(&[
+        (PROPERTIES, "online-mode=true\nwhite-list=true\n"),
+        (CACHE, &used),
+        (OPS, &ops),
+        (WHITELIST, &allowed),
+        (BANNED, &banned),
+        (BANNED_IPS, addresses),
+    ]);
+    player_file(&dir, "world/playerdata", &jeb_n, 10);
+    player_file(&dir, "world/playerdata", &bob, 20);
+    player_file(&dir, "world/playerdata", &alice, 30);
+    // Whose name nothing says.
+    player_file(&dir, "world/playerdata", &numbered(99), 40);
+
+    let online = ["JEB_", "Newcomer", "Newcomer"].map(String::from);
+    let found = people(dir.path(), &online).unwrap();
+    assert_eq!(
+        person_names(&found.persons),
+        ["JEB_", "Newcomer", "Alice", "Bob", "Carol", "Zed"]
+    );
+    let person = |name: &str, number: Option<&String>| Person {
+        name: name.to_string(),
+        uuid: number.map(|number| Uuid::parse_str(number).unwrap()),
+        trusted: number.is_some(),
+        online: false,
+        last: None,
+        op: None,
+        allowed: false,
+        ban: None,
+    };
+    let expected = [
+        Person {
+            online: true,
+            last: Some(day_of(10)),
+            op: Some(2),
+            ..person("JEB_", Some(&jeb_n))
+        },
+        Person {
+            online: true,
+            ..person("Newcomer", None)
+        },
+        Person {
+            last: Some(day_of(30)),
+            allowed: true,
+            ..person("Alice", Some(&alice))
+        },
+        Person {
+            last: Some(day_of(20)),
+            ban: Some(Ban {
+                who: account("Bob", &bob),
+                reason: Some("griefing".to_string()),
+                created: None,
+            }),
+            ..person("Bob", Some(&bob))
+        },
+        person("Carol", Some(&carol)),
+        Person {
+            allowed: true,
+            ..person("Zed", Some(&zed))
+        },
+    ];
+    assert_eq!(found.persons, expected);
+    let addresses: Vec<_> = found
+        .banned_ips
+        .iter()
+        .map(|ban| (&*ban.ip, ban.reason.as_deref()))
+        .collect();
+    assert_eq!(
+        addresses,
+        [("2001:0db8::0001", Some("b")), ("203.0.113.7", None)]
+    );
+    assert!(found.whitelist_on && found.online_mode);
+    assert!(found.unread.is_empty());
+
+    fs::write(dir.path().join(OPS), "[").unwrap();
+    assert_eq!(people(dir.path(), &[]).unwrap().unread, [List::Ops]);
+}
+
+/// Review focus 1: the mode was switched, and the files still have the numbers of
+/// the other one.
+#[test]
+fn a_number_of_the_other_mode_gets_no_rights_from_the_people() {
+    let gone = offline_uuid("Gone").to_string();
+    let used = cache(&[("Gone", &gone, FUTURE)]);
+    let ops = listed(&[("Old", NOTCH_OFFLINE)]);
+    let allowed = listed(&[(".Steve", BEDROCK)]);
+    let dir = server(&[
+        (PROPERTIES, ONLINE),
+        (CACHE, &used),
+        (OPS, &ops),
+        (WHITELIST, &allowed),
+    ]);
+    let found = people(dir.path(), &["old".to_string()]).unwrap().persons;
+    // Who is there now is not the one on the list, and who only the cache knows
+    // under such a number is nobody.
+    assert_eq!(person_names(&found), ["old", ".Steve", "Old"]);
+    assert_eq!((found[0].uuid, found[0].trusted), (None, false));
+    assert!(found[0].online && found[0].op.is_none());
+    // Kept with its number, so that it can be taken off the list.
+    assert_eq!(found[2].uuid, Some(Uuid::parse_str(NOTCH_OFFLINE).unwrap()));
+    assert!(!found[2].trusted);
+    assert_eq!(found[2].op, Some(0));
+    assert!(found[1].trusted);
+}
+
+#[test]
+fn who_is_there_is_the_one_the_server_now_means() {
+    // A name that changed hands: of the two, the one who was there later.
+    let (before, since) = (numbered(1), numbered(2));
+    let used = cache(&[
+        ("Bob", &since, "2027-05-01 00:00:00 +0000"),
+        ("Bob", &before, "2027-04-01 00:00:00 +0000"),
+    ]);
+    let ops = listed(&[("Bob", &since)]);
+    let dir = server(&[(CACHE, &used), (OPS, &ops)]);
+    let found = people(dir.path(), &["Bob".to_string()]).unwrap().persons;
+    assert_eq!(found.len(), 2);
+    assert!(found[0].online && !found[1].online);
+    assert_eq!(found[0].uuid, Some(Uuid::parse_str(&since).unwrap()));
+
+    // Without accounts "steve" is not "Steve".
+    let big = offline_uuid("Steve").to_string();
+    let used = cache(&[("Steve", &big, FUTURE)]);
+    let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used)]);
+    let found = people(dir.path(), &["steve".to_string()]).unwrap().persons;
+    assert_eq!(person_names(&found), ["steve", "Steve"]);
+    assert_eq!((found[0].online, found[0].uuid), (true, None));
+}
+
+#[test]
+fn the_last_time_is_that_of_the_newer_player_file() {
+    let (a, b) = (numbered(1), numbered(2));
+    let used = cache(&[("A", &a, FUTURE), ("B", &b, FUTURE)]);
+    let dir = server(&[(PROPERTIES, "level-name=realm\n"), (CACHE, &used)]);
+    // Where they were before 26.1, and where they are since.
+    player_file(&dir, "realm/playerdata", &a, 10);
+    player_file(&dir, "realm/players/data", &a, 20);
+    player_file(&dir, "realm/playerdata", &b, 40);
+    player_file(&dir, "realm/players/data", &b, 30);
+    player_file(&dir, "world/playerdata", &a, 99);
+    fs::write(dir.path().join(format!("realm/playerdata/{a}.dat_old")), "").unwrap();
+    let found = people(dir.path(), &[]).unwrap().persons;
+    let times: Vec<_> = found
+        .iter()
+        .map(|person| (&*person.name, person.last))
+        .collect();
+    assert_eq!(times, [("B", Some(day_of(40))), ("A", Some(day_of(20)))]);
+}
+
+#[test]
+fn those_on_a_list_are_never_cut_off() {
+    let entries: Vec<(String, String)> = (0..250)
+        .map(|n| (format!("p{n:03}"), numbered(n)))
+        .collect();
+    let used: Vec<(&str, &str, &str)> = entries
+        .iter()
+        .map(|(name, uuid)| (name.as_str(), uuid.as_str(), FUTURE))
+        .collect();
+    let ops = listed(&[("p000", &entries[0].1)]);
+    let dir = server(&[(CACHE, &cache(&used)), (OPS, &ops)]);
+    for (n, (_, uuid)) in entries.iter().enumerate() {
+        player_file(&dir, "world/playerdata", uuid, n as u64 + 1);
+    }
+    let found = people(dir.path(), &["p001".to_string()]).unwrap().persons;
+    let names = person_names(&found);
+    // The one who is there, the 200 latest of the others, and the operator.
+    assert_eq!(names.len(), 202);
+    assert_eq!(names[..2], ["p001", "p249"]);
+    assert_eq!(names[200..], ["p050", "p000"]);
+}
+
+#[test]
+fn a_broken_cache_does_not_hide_the_lists() {
+    let ops = listed(&[("jeb_", JEB)]);
+    let whole = cache(&[("Notch", NOTCH, FUTURE)]);
+    let large = format!("{whole}{}", " ".repeat(5 * 1024 * 1024));
+    let odd = format!(r#"[1,null,{{"name":"x"}},{}"#, &whole[1..]);
+    for (used, read) in [
+        (&whole[..whole.len() - 3], false),
+        ("{}", false),
+        (&large, false),
+        // Entries that are none are passed over.
+        (&odd, true),
+    ] {
+        let dir = server(&[(CACHE, used), (OPS, &ops)]);
+        let found = people(dir.path(), &[]).unwrap();
+        let expected: &[&str] = if read { &["jeb_", "Notch"] } else { &["jeb_"] };
+        assert_eq!(person_names(&found.persons), expected);
+        assert!(found.unread.is_empty());
+    }
 }

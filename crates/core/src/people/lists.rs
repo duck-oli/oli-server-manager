@@ -646,7 +646,7 @@ fn text<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
 
 /// The player of an entry, if the server reads it: it takes none without a name
 /// and a number written with its hyphens.
-fn player(entry: &Value) -> Option<Account> {
+pub(super) fn player(entry: &Value) -> Option<Account> {
     let written = text(entry, "uuid")?;
     let uuid = Uuid::parse_str(written)
         .ok()
@@ -674,7 +674,7 @@ fn unreadable(list: List) -> Error {
 
 /// The seconds since 1970 of a time as the game writes it,
 /// `yyyy-MM-dd HH:mm:ss Z`. `None` for what is none.
-fn time_of(written: &str) -> Option<i64> {
+pub(super) fn time_of(written: &str) -> Option<i64> {
     let [date, time, zone] = parts(written, ' ')?;
     let [year, month, day] = parts(date, '-')?;
     let [hour, minute, second] = parts(time, ':')?;
