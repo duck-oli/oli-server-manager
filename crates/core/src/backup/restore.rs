@@ -665,12 +665,23 @@ fn kinds_refuse(contents: &dyn Contents, now: ServerKind) -> bool {
     let Some(world) = world_path(contents.level_name()) else {
         return false;
     };
-    // In small letters, as Windows takes both spellings for one.
+    // In small letters, as Windows takes both spellings for one. Only what
+    // is unpacked counts, by the same rule: what is in a world of the backup.
+    // And only a folder is a Nether or an End, whatever a file is called.
     let places = dimension_places(&world);
+    let worlds = contents
+        .worlds()
+        .iter()
+        .filter(|world| !loads_programs(world));
+    let worlds: Vec<String> = worlds.map(|world| world.to_lowercase()).collect();
     let holds = |entry: &Entry| {
         let path = entry.path.to_lowercase();
-        let is_in = |place: &String| is_below(&path, &place.to_lowercase());
-        places.iter().any(is_in)
+        let is_in = |place: &String| match path.strip_prefix(&place.to_lowercase()) {
+            Some("") => entry.kind == EntryKind::Dir,
+            Some(rest) => rest.starts_with('/'),
+            None => false,
+        };
+        worlds.iter().any(|world| is_below(&path, world)) && places.iter().any(is_in)
     };
     never_tried(then, now) && contents.entries().iter().any(holds)
 }
@@ -693,7 +704,10 @@ fn side_stays(
     };
     for (beside, in_world) in taken_into(server.config.kind, &world) {
         let comes = spot(new, &in_world)?.is_there && !spot(new, &beside)?.is_there;
-        let goes = |unit: &Unit| unit.was_there && unit.at.eq_ignore_ascii_case(&beside);
+        // It goes itself, or with a folder that it is in.
+        let goes = |unit: &Unit| {
+            unit.was_there && is_below(&beside.to_lowercase(), &unit.at.to_lowercase())
+        };
         if comes && spot(root, &beside)?.is_there && !units.iter().any(goes) {
             return Ok(true);
         }
@@ -707,7 +721,8 @@ fn side_stays(
 fn other_kind(this: &Backups, id: &str, tab: Tab) -> Error {
     Error::WorldOfOtherKind(match tab {
         Tab::Manual => Instead::Whole,
-        Tab::Auto if this.undo_of_core(id).is_some() => Instead::UndoFirst,
+        // Only a way back whose backup is there.
+        Tab::Auto if this.undo_of_core(id).is_some_and(|undo| undo.reachable) => Instead::UndoFirst,
         Tab::Auto => Instead::Export,
     })
 }

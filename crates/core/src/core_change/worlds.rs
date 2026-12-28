@@ -238,8 +238,11 @@ pub(crate) fn is_plain_old(
     if since_26_1(version.as_ref(), versions) != Some(false) {
         return Ok(false);
     }
+    // Only a folder is a Nether or an End, whatever a file is called.
     for place in dimension_places(&world) {
-        if !matches!(found(&root, &place)?, Found::Nothing) {
+        let is_folder =
+            matches!(found(&root, &place)?, Found::There) && path_of(&root, &place).is_dir();
+        if is_folder {
             return Ok(false);
         }
     }

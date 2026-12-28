@@ -985,6 +985,82 @@ async fn a_folder_beside_the_world_that_stays_refuses_worlds_that_paper_would_no
 }
 
 #[tokio::test]
+async fn a_folder_beside_the_world_that_goes_with_the_folder_it_is_in_refuses_nothing() {
+    let world = World::new();
+    let backups = world.backups();
+    // A world in a folder, as Vanilla keeps one from before 26.1.
+    let dir = world.add("a");
+    fs::remove_dir_all(dir.join("world_nether")).unwrap();
+    fs::rename(dir.join("world"), dir.join("Realm")).unwrap();
+    fs::create_dir(dir.join("maps")).unwrap();
+    fs::rename(dir.join("Realm"), dir.join("maps/Realm")).unwrap();
+    write(&dir, "maps/Realm/level.dat", &level(Some("1.20.1")));
+    write(&dir, "maps/Realm/DIM-1/region/r.0.0.mca", b"then");
+    write(&dir, "server.properties", b"level-name=maps/Realm\n");
+    let vanilla = |config: &mut ServerConfig| config.kind = ServerKind::Vanilla;
+    world.place.ctx.store.change("a", vanilla).unwrap();
+    let auto = worlds_backed_up(&world, "a").await;
+
+    // Paper has it since, and its world is the folder that the other one
+    // was in, with a folder in it that is named as the Nether of that one.
+    let paper = |config: &mut ServerConfig| config.kind = ServerKind::Paper;
+    world.place.ctx.store.change("a", paper).unwrap();
+    fs::remove_dir_all(dir.join("maps")).unwrap();
+    write(&dir, "maps/level.dat", &level(Some("1.20.1")));
+    write(&dir, "maps/Realm_nether/DIM-1/region/r.0.0.mca", b"since");
+    write(&dir, "server.properties", b"level-name=maps\n");
+
+    // All of that folder goes, and the one beside the world with it.
+    let put_back = backups.restore("a", Tab::Auto, &auto, What::World, true);
+    put_back.await.unwrap();
+    let now = all_in(&dir);
+    let nether = bytes_of(&now, "maps/Realm/DIM-1/region/r.0.0.mca");
+    assert_eq!(nether.as_deref(), Some(&b"then"[..]), "{:?}", now.keys());
+    assert!(!now.contains_key("maps/Realm_nether"), "{:?}", now.keys());
+}
+
+#[tokio::test]
+async fn a_file_named_as_a_nether_is_none() {
+    let world = World::new();
+    let backups = world.backups();
+    let dir = world.add("a");
+    fs::remove_dir_all(dir.join("world_nether")).unwrap();
+    write(&dir, "world/level.dat", &level(Some("1.20.1")));
+    write(&dir, "world/region/r.0.0.mca", b"then");
+    // No world, and so not what a restore of the worlds unpacks.
+    write(&dir, "world_nether", b"a file");
+    let vanilla = |config: &mut ServerConfig| config.kind = ServerKind::Vanilla;
+    world.place.ctx.store.change("a", vanilla).unwrap();
+    let whole = backups.manual("a", "").await.unwrap().info.id;
+
+    // Between kinds that nobody tried, a world with only its overworld goes.
+    let spigot = |config: &mut ServerConfig| config.kind = ServerKind::Spigot;
+    world.place.ctx.store.change("a", spigot).unwrap();
+    write(&dir, "world/region/r.0.0.mca", b"since");
+    let put_back = backups.restore("a", Tab::Manual, &whole, What::World, true);
+    put_back.await.unwrap();
+    let now = all_in(&dir);
+    assert_eq!(bytes_of(&now, "world/region/r.0.0.mca").unwrap(), b"then");
+    assert_eq!(bytes_of(&now, "world_nether").unwrap(), b"a file");
+}
+
+#[tokio::test]
+async fn a_start_file_that_is_named_in_other_letters_than_the_disk_has_is_in_the_backup() {
+    let world = World::new();
+    let dir = world.add("a");
+    // Windows starts it by either spelling, and a backup lists the disk's.
+    fs::rename(dir.join("server.jar"), dir.join("\u{c9}.jar")).unwrap();
+    let named = |config: &mut ServerConfig| {
+        config.launch = LaunchSpec::Jar {
+            file: "\u{e9}.jar".to_string(),
+        }
+    };
+    world.place.ctx.store.change("a", named).unwrap();
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+}
+
+#[tokio::test]
 async fn a_server_is_not_stopped_for_worlds_that_its_kind_never_takes() {
     let world = World::new();
     let dir = world.add_fake("a");
@@ -1096,6 +1172,7 @@ async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_se
     write(&both, "world_nether/DIM-1/region/r.0.0.mca", b"of Paper");
     write(&both, "world/DIM-1/region/r.0.0.mca", b"of Vanilla");
     let auto = worlds_backed_up(&world, "both").await;
+    let auto_of_both = auto.clone();
     let whole = backups.manual("both", "").await.unwrap().info.id;
     fs::remove_dir_all(both.join("world/DIM-1")).unwrap();
     world.change("both", ServerKind::Vanilla).await.unwrap();
@@ -1141,6 +1218,13 @@ async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_se
     put_back.await.unwrap();
     let now = all_in(&plain);
     assert_eq!(bytes_of(&now, "world/region/r.0.0.mca").unwrap(), b"then");
+
+    // A way back whose backup is gone is not what helps.
+    let undo = backups.undo_of_core("both").expect("there is one");
+    fs::remove_file(world.zip("both", &undo.backup)).unwrap();
+    let refused = backups.restore("both", Tab::Auto, &auto_of_both, What::World, true);
+    let refused = refused.await;
+    assert!(only(&refused, Instead::Export), "{refused:?}");
 
     // All of the server goes back, with the kind it had.
     let put_back = backups.restore("both", Tab::Manual, &whole, What::Whole, true);
