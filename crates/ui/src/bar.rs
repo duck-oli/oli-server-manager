@@ -9,7 +9,10 @@ use gpui_kit::{
     relative,
 };
 
-use crate::tokens::{StyledText as _, color, motion, radius, size, text};
+use crate::{
+    motion::slowing,
+    tokens::{StyledText as _, color, motion, radius, size, text},
+};
 
 /// Between 0 and 1. Nothing done of nothing (NaN) is 0.
 pub(crate) fn part_of_one(fraction: f32) -> f32 {
@@ -77,7 +80,7 @@ impl RenderOnce for ProgressBar {
         let shown = transition(
             (self.id.clone(), "fill"),
             fraction,
-            Transition::new(motion::QUICK).ease(|t| t),
+            Transition::new(motion::MOVE).easing(slowing()),
             window,
             cx,
         );

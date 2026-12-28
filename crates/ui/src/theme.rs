@@ -25,8 +25,12 @@ pub(crate) fn apply(cx: &mut App) {
         // Whether there is more is seen without scrolling.
         theme.scrollbar_mode = ScrollbarMode::Always;
         theme.motion.duration_fast = motion::QUICK;
-        theme.motion.duration_normal = motion::QUICK;
+        // Of a dialog, which takes its longer time to come for itself.
+        theme.motion.duration_normal = motion::LEAVE;
         theme.motion.duration_slow = motion::QUICK;
+        theme.motion.easing_enter = crate::motion::slowing();
+        // The kit has a dialog come down; ours comes up.
+        theme.motion.distance_short = gpui_kit::rems(0.);
 
         let colors = &mut theme.colors;
         let set = |slots: &mut [&mut gpui_kit::Hsla], color: Rgba| {
