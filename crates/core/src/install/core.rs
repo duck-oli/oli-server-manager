@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use super::{Making, Progress, Stage, Tools, file_error};
+use super::{InstallRequest, Making, Progress, Stage, Tools, file_error};
 use crate::cores::{self, CoreList};
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, ServerKind};
 use crate::paths::is_file_name;
@@ -23,6 +23,19 @@ pub(crate) struct CoreWant {
     /// `None` takes the provider's default.
     pub build: Option<String>,
     pub java: JavaChoice,
+}
+
+impl CoreWant {
+    /// The core of the server that is asked for.
+    pub(crate) fn of(req: &InstallRequest) -> CoreWant {
+        CoreWant {
+            kind: req.kind,
+            loader: req.loader,
+            game: req.game.clone(),
+            build: req.build.clone(),
+            java: req.java.clone(),
+        }
+    }
 }
 
 /// A core that is in its folder.

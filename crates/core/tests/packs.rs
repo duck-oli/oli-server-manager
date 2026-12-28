@@ -1512,3 +1512,792 @@ fn every_loader_that_the_list_marks_counts() {
         );
     }
 }
+
+// Making a server of a pack. In place of Java runs `examples/fake_tool.rs`, and a
+// server made up here stands in for the publishers and for the hosts of a pack.
+
+mod making {
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+
+    use async_trait::async_trait;
+    use mcsm_core::catalog::Catalog;
+    use mcsm_core::config;
+    use mcsm_core::content::modrinth::{Channel as Stage, Modrinth, Version, VersionFile};
+    use mcsm_core::content::{Contents, Kind};
+    use mcsm_core::cores::Cores;
+    use mcsm_core::http::{Artifact, Fetch, Http};
+    use mcsm_core::install::Step;
+    use mcsm_core::java::JavaStore;
+    use mcsm_core::jobs::{JobState, JobView, Jobs};
+    use mcsm_core::model::{JavaChoice, LaunchSpec, Server};
+    use mcsm_core::packs::{PackRequest, Source, memory_for};
+    use mcsm_core::paths::Paths;
+    use mcsm_core::plans::{PlanStore, Plans};
+    use mcsm_core::provider::{Build, Channel, GameVersion, InstallPlan, Method, Provider};
+    use mcsm_core::store::{Listed, Store};
+    use mcsm_core::{CoreCtx, Result};
+    use sha2::Digest;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(60);
+    /// What the server lists as its settings when it is asked to: enough of them
+    /// to be taken for its own.
+    const LISTED: &str = "write=server.properties:server-port=25565|motd=A Minecraft Server|\
+        difficulty=easy|gamemode=survival|max-players=20|pvp=true|online-mode=true|\
+        enable-rcon=false|white-list=false|view-distance=10|level-name=world|hardcore=false";
+
+    /// The built `fake_tool`, under a name of its own: the tests of installing
+    /// build theirs.
+    fn fake_tool() -> &'static Path {
+        static BUILT: OnceLock<PathBuf> = OnceLock::new();
+        BUILT.get_or_init(|| {
+            let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake_tool_of_packs.exe");
+            let made = Command::new(Path::new(env!("CARGO")).with_file_name("rustc.exe"))
+                .args(["--edition", "2024", "-o"])
+                .arg(&exe)
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_tool.rs"))
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            exe
+        })
+    }
+
+    fn sha512(bytes: &[u8]) -> Sha512 {
+        Sha512(sha2::Sha512::digest(bytes).into())
+    }
+
+    /// Offers the builds `7` and `8` of every kind and version, and any other but
+    /// `gone` when it is asked for by its name. Notes what it was asked to plan.
+    #[derive(Clone)]
+    struct Publisher {
+        kind: ServerKind,
+        plan: InstallPlan,
+        asked: Arc<Mutex<Vec<(ServerKind, String, String)>>>,
+    }
+
+    #[async_trait]
+    impl Provider for Publisher {
+        async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+            unreachable!("making a server asks for no versions")
+        }
+
+        async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+            let build = |id: &str, channel, recommended| Build {
+                id: id.to_string(),
+                channel,
+                recommended,
+            };
+            Ok(vec![
+                build("8", Channel::Stable, false),
+                build("7", Channel::Stable, true),
+            ])
+        }
+
+        async fn plan(&self, _: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {
+            if build == "gone" {
+                return Err(Error::UnknownBuild {
+                    game: game.to_string(),
+                    build: build.to_string(),
+                });
+            }
+            let asked = (self.kind, game.to_string(), build.to_string());
+            self.asked.lock().unwrap().push(asked);
+            Ok(self.plan.clone())
+        }
+    }
+
+    struct World {
+        server: MockServer,
+        ctx: CoreCtx,
+        paths: Paths,
+        asked: Arc<Mutex<Vec<(ServerKind, String, String)>>>,
+        dir: TempDir,
+    }
+
+    impl World {
+        async fn new() -> World {
+            World::with_room(None).await
+        }
+
+        /// With this much room on every drive, if it is told.
+        async fn with_room(free: Option<u64>) -> World {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+            let server = MockServer::start().await;
+            let http = Arc::new(
+                Http::new(&paths)
+                    .unwrap()
+                    .with_retry_delays([Duration::ZERO; 3]),
+            );
+            let java = JavaStore::new(&paths).with_sources(
+                &format!("{}/all.json", server.uri()),
+                &format!("{}/adoptium", server.uri()),
+            );
+            let store = Arc::new(Store::open(&paths).unwrap());
+            // The server that is installed, which lists its settings when asked.
+            let core = format!("a server\n{LISTED}\nwrite=cache/kept.txt:of the core");
+            Mock::given(method("GET"))
+                .and(path("/core/server.jar"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(core.clone()))
+                .mount(&server)
+                .await;
+            let plan = InstallPlan {
+                java_major: 25,
+                artifact: Artifact {
+                    url: format!("{}/core/server.jar", server.uri()),
+                    file_name: "server.jar".to_string(),
+                    hash: None,
+                    size: Some(core.len() as u64),
+                },
+                method: Method::RunJar,
+            };
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let publisher = {
+                let asked = asked.clone();
+                move |kind, _| -> Box<dyn Provider> {
+                    Box::new(Publisher {
+                        kind,
+                        plan: plan.clone(),
+                        asked: asked.clone(),
+                    })
+                }
+            };
+            let mut jobs = Jobs::new().with_providers(publisher);
+            if let Some(free) = free {
+                jobs = jobs.with_free_disk(move |_| Some(free));
+            }
+            // The hosts of a pack are asked at this server, as is Modrinth.
+            let modrinth = Modrinth::at(http.clone(), format!("{}/v2", server.uri()));
+            let ctx = CoreCtx {
+                paths: paths.clone(),
+                contents: Contents::new(&paths, store.clone(), http.clone(), modrinth),
+                store,
+                java: Arc::new(java),
+                catalog: Catalog::open(&paths, http.clone()),
+                jobs: Arc::new(jobs),
+                layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
+                plans: Arc::new(PlanStore::open(&paths)),
+                cores: Cores::open(&paths),
+                http,
+            };
+            let exe = paths.java.join("mojang-25-jre/bin/java.exe");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::copy(fake_tool(), exe).unwrap();
+            World {
+                server,
+                ctx,
+                paths,
+                asked,
+                dir,
+            }
+        }
+
+        async fn serve(&self, at: &str, response: ResponseTemplate) {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(response)
+                .mount(&self.server)
+                .await;
+        }
+
+        /// A file of the list of a pack that Modrinth's host has, with these bytes.
+        async fn hosted(&self, at: &str, bytes: &[u8]) -> Value {
+            let name = at.rsplit('/').next().unwrap();
+            let served = format!("/cdn.modrinth.com/data/a/versions/b/{name}");
+            let response = ResponseTemplate::new(200).set_body_bytes(bytes.to_vec());
+            self.serve(&served, response).await;
+            listed(at, bytes)
+        }
+
+        /// The pack in a file of the user's.
+        fn file(&self, name: &str, bytes: &[u8]) -> Source {
+            let path = self.dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Source::File(path)
+        }
+
+        /// Makes a server of the pack and waits until that is over.
+        async fn make(&self, req: PackRequest) -> JobView {
+            let id = self.ctx.jobs.start_pack(self.ctx.clone(), req);
+            self.ended(id).await
+        }
+
+        async fn ended(&self, id: u64) -> JobView {
+            let mut watch = self.ctx.jobs.watch();
+            loop {
+                let jobs = watch.borrow_and_update().clone();
+                let job = jobs.into_iter().find(|job| job.id == id).unwrap();
+                if !matches!(job.state, JobState::Active) {
+                    return job;
+                }
+                tokio::time::timeout(PATIENCE, watch.changed())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+
+        /// The server a job made.
+        fn server(&self, job: &JobView) -> Server {
+            assert!(matches!(job.state, JobState::Done), "{:?}", job.state);
+            let id = job.server_id.as_ref().unwrap();
+            self.ctx
+                .store
+                .with_server(id, |server| Ok(server.clone()))
+                .unwrap()
+        }
+
+        /// What the app noted of the contents of a server.
+        fn record(&self, id: &str) -> Value {
+            let file = self.paths.state.join("content").join(format!("{id}.json"));
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+        }
+
+        /// Fails unless a pack that made no server left nothing.
+        fn assert_nothing(&self, job: &JobView) {
+            assert_eq!(job.server_id, None);
+            assert_eq!(names(&self.paths.servers), [""; 0]);
+            assert_eq!(self.ctx.store.servers(), []);
+            let installing = self.paths.state.join("installing.json");
+            let left: Vec<Value> = match std::fs::read(installing) {
+                Ok(body) => serde_json::from_slice(&body).unwrap(),
+                Err(_) => Vec::new(),
+            };
+            assert_eq!(left, [] as [Value; 0]);
+            for noted in ["content", "cores", "plans"] {
+                assert_eq!(names(&self.paths.state.join(noted)), [""; 0], "{noted}");
+            }
+        }
+    }
+
+    /// A file of the list of a pack with these bytes, at Modrinth's host.
+    fn listed(at: &str, bytes: &[u8]) -> Value {
+        let name = at.rsplit('/').next().unwrap();
+        json!({
+            "path": at,
+            "hashes": { "sha1": "0", "sha512": sha512(bytes).hex() },
+            "downloads": [format!("{CDN}{name}")],
+            "fileSize": bytes.len(),
+        })
+    }
+
+    /// The list of a pack for Fabric 1.21.1 with this loader.
+    fn index_for(loader: &str, files: Vec<Value>) -> Value {
+        let mut index = index(files);
+        index["dependencies"]["fabric-loader"] = json!(loader);
+        index
+    }
+
+    fn request(source: Source) -> PackRequest {
+        PackRequest {
+            source,
+            kind: None,
+            name: "Cobble".to_string(),
+            memory_mb: 4096,
+            java: JavaChoice::Auto,
+            parent_dir: None,
+            eula_accepted: true,
+        }
+    }
+
+    /// What lies in a folder, sorted. Nothing if there is no such folder.
+    fn names(dir: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Whether an error is the one that is expected.
+    type Told = fn(&Error) -> bool;
+
+    fn failure(job: &JobView) -> &Error {
+        match &job.state {
+            JobState::Failed(error) => error,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pack_becomes_a_server_of_the_very_version_it_names() {
+        let world = World::new().await;
+        let a_mod = world.hosted("mods/a.jar", b"a mod").await;
+        let pack = mrpack(
+            &index_for("0.16.9", vec![a_mod]),
+            &[("overrides/config/a.toml", b"of the pack")],
+        );
+
+        let job = world
+            .make(request(world.file("Cobble.mrpack", &pack)))
+            .await;
+
+        let server = world.server(&job);
+        let config = &server.config;
+        assert_eq!(config.kind, ServerKind::Fabric);
+        assert_eq!((&*config.game, &*config.build), ("1.21.1", "0.16.9"));
+        assert_eq!((&*config.name, config.memory_mb), ("Cobble", 4096));
+        let launch = LaunchSpec::Jar {
+            file: "server.jar".into(),
+        };
+        assert_eq!(config.launch, launch);
+        let asked = (ServerKind::Fabric, "1.21.1".into(), "0.16.9".into());
+        assert_eq!(*world.asked.lock().unwrap(), [asked]);
+        assert_eq!(server.dir, world.paths.servers.join("Cobble"));
+        assert_eq!(
+            names(&server.dir),
+            [
+                "cache",
+                "config",
+                "eula.txt",
+                "mods",
+                "server.jar",
+                "server.json",
+                "server.properties"
+            ]
+        );
+        let read = |at: &str| std::fs::read_to_string(server.dir.join(at)).unwrap();
+        assert_eq!(read("mods/a.jar"), "a mod");
+        assert_eq!(read("config/a.toml"), "of the pack");
+        assert_eq!(read("eula.txt"), "eula=true\n");
+        assert_eq!(world.ctx.store.servers(), [Listed::Ok(server.clone())]);
+        assert_eq!(names(&world.paths.servers), ["Cobble"]);
+        // It is backed up and its core is known, as with a server made by hand.
+        let id = &config.id;
+        assert_eq!(world.ctx.plans.get(id).unwrap(), Plans::for_new_server());
+        assert!(world.paths.state.join(format!("cores/{id}.json")).is_file());
+        // What was downloaded is kept for the next server that takes it.
+        let kept = world
+            .paths
+            .cache
+            .join("content")
+            .join(sha512(b"a mod").hex());
+        assert_eq!(std::fs::read(kept).unwrap(), b"a mod");
+        assert_eq!(job.step, Step::Finish);
+        assert_eq!(job.total, None);
+    }
+
+    #[tokio::test]
+    async fn a_build_that_is_gone_is_not_replaced_by_another() {
+        let world = World::new().await;
+        let pack = mrpack(&index_for("gone", vec![]), &[]);
+
+        let job = world.make(request(world.file("a.mrpack", &pack))).await;
+
+        assert!(matches!(failure(&job), Error::BuildGone), "{:?}", job.state);
+        assert_eq!(*world.asked.lock().unwrap(), []);
+        world.assert_nothing(&job);
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_was_asked_about_is_made_of_the_answer() {
+        let world = World::new().await;
+        // Mods and nothing that says what loads them.
+        let pack = zip_of(&[("mods/a.jar", "a mod"), ("config/a.toml", "x")]);
+        let source = world.file("Server pack.zip", &pack);
+        assert!(matches!(
+            packs::read(match &source {
+                Source::File(path) => path,
+                Source::Modrinth { .. } => unreachable!(),
+            }),
+            Ok(Read::AskKind(_))
+        ));
+
+        // Without an answer no server is made.
+        let job = world.make(request(source.clone())).await;
+        assert!(
+            matches!(failure(&job), Error::PackKindUnknown),
+            "{:?}",
+            job.state
+        );
+        world.assert_nothing(&job);
+
+        let answered = PackRequest {
+            kind: Some((ServerKind::NeoForge, "1.21.1".to_string())),
+            ..request(source)
+        };
+        let job = world.make(answered).await;
+
+        let server = world.server(&job);
+        let config = &server.config;
+        assert_eq!(config.kind, ServerKind::NeoForge);
+        // The build that is recommended, as for a server that is made by hand.
+        assert_eq!((&*config.game, &*config.build), ("1.21.1", "7"));
+        assert!(server.dir.join("mods/a.jar").is_file());
+    }
+
+    #[tokio::test]
+    async fn what_is_no_pack_for_a_server_makes_none() {
+        let world = World::new().await;
+        let list = r#"{"manifestType":"minecraftModpack","files":[{"projectID":1}]}"#;
+        let of_curseforge = zip_of(&[("manifest.json", list), ("overrides/config/a", "x")]);
+        let empty = mrpack(&index_for("0.16.9", vec![]), &[]);
+        // One name that leads out of the folder refuses all of a pack.
+        let leaving = mrpack(
+            &index_for("0.16.9", vec![]),
+            &[
+                ("overrides/config/a.toml", b"x"),
+                ("overrides/../../out.txt", b"x"),
+            ],
+        );
+        let cases: [(&str, &[u8], bool, Told); 5] = [
+            ("cf.zip", &of_curseforge, true, |error| {
+                matches!(error, Error::PackWithoutMods)
+            }),
+            ("leaving.mrpack", &leaving, true, |error| {
+                matches!(error, Error::BadPack)
+            }),
+            ("damaged.mrpack", b"no zip", true, |error| {
+                matches!(error, Error::BadPack)
+            }),
+            // Only the user's own yes is ever written.
+            ("a.mrpack", &empty, false, |error| {
+                matches!(error, Error::EulaNotAccepted)
+            }),
+            ("gone.mrpack", &empty, true, |error| {
+                matches!(error, Error::Io { .. })
+            }),
+        ];
+        for (name, bytes, eula_accepted, expected) in cases {
+            let source = world.file(name, bytes);
+            if name == "gone.mrpack" {
+                std::fs::remove_file(world.dir.path().join(name)).unwrap();
+            }
+            let job = world
+                .make(PackRequest {
+                    eula_accepted,
+                    ..request(source)
+                })
+                .await;
+            assert!(expected(failure(&job)), "{name}: {:?}", job.state);
+            world.assert_nothing(&job);
+        }
+        assert_eq!(*world.asked.lock().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn a_pack_of_modrinth_is_downloaded_and_noted_as_its_version() {
+        let world = World::new().await;
+        let a_mod = world.hosted("mods/a.jar", b"a mod").await;
+        let pack = mrpack(&index_for("0.16.9", vec![a_mod]), &[]);
+        let response = ResponseTemplate::new(200).set_body_bytes(pack.clone());
+        world.serve("/files/pack.mrpack", response).await;
+        let version = |url: String| Version {
+            id: "VERSION".to_string(),
+            project: "PROJECT".to_string(),
+            number: "1.2.3".to_string(),
+            channel: Stage::Release,
+            published: SystemTime::UNIX_EPOCH,
+            games: Vec::new(),
+            loaders: Vec::new(),
+            environment: None,
+            needs: Vec::new(),
+            files: vec![VersionFile {
+                name: "Cobble 1.2.3.mrpack".to_string(),
+                url,
+                sha512: sha512(&pack),
+                size: pack.len() as u64,
+            }],
+        };
+        let source = |url: String| Source::Modrinth {
+            project: "PROJECT".to_string(),
+            version: version(url),
+        };
+
+        // Only from where Modrinth has its files.
+        let elsewhere = source("https://example.com/pack.mrpack".to_string());
+        let job = world.make(request(elsewhere)).await;
+        assert!(matches!(failure(&job), Error::BadPack), "{:?}", job.state);
+        world.assert_nothing(&job);
+
+        let url = format!("{}/files/pack.mrpack", world.server.uri());
+        let job = world.make(request(source(url))).await;
+
+        let server = world.server(&job);
+        assert_eq!(server.config.kind, ServerKind::Fabric);
+        assert!(server.dir.join("mods/a.jar").is_file());
+        let noted = &world.record(&server.config.id)["pack"];
+        assert_eq!(
+            (&noted["project"], &noted["version"], &noted["number"]),
+            (&json!("PROJECT"), &json!("VERSION"), &json!("1.2.3"))
+        );
+        assert_eq!(noted["name"], "Cobble");
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_fails_or_is_cancelled_leaves_nothing() {
+        let world = World::new().await;
+        let good = world.hosted("mods/good.jar", b"a mod").await;
+
+        // While it is downloaded: a file that is not there, and one that is
+        // another than the pack says.
+        let missing = listed("mods/missing.jar", b"never served");
+        let other = world.hosted("mods/other.jar", b"another one").await;
+        let mut other_listed = listed("mods/other.jar", b"what the pack says");
+        other_listed["fileSize"] = other["fileSize"].clone();
+        let cases: [(Value, Told); 2] = [
+            (missing, |error| matches!(error, Error::HttpStatus(404))),
+            (other_listed, |error| {
+                matches!(error, Error::HashMismatch { .. })
+            }),
+        ];
+        for (number, (bad, expected)) in cases.into_iter().enumerate() {
+            let pack = mrpack(
+                &index_for("0.16.9", vec![good.clone(), bad]),
+                &[("overrides/config/a.toml", b"x")],
+            );
+            let job = world
+                .make(request(world.file(&format!("{number}.mrpack"), &pack)))
+                .await;
+            assert!(expected(failure(&job)), "{number}: {:?}", job.state);
+            world.assert_nothing(&job);
+        }
+
+        // Cancelled while a file is on its way.
+        let slow = ResponseTemplate::new(200).set_delay(Duration::from_secs(120));
+        world
+            .serve("/cdn.modrinth.com/data/a/versions/b/slow.jar", slow)
+            .await;
+        let pack = mrpack(
+            &index_for(
+                "0.16.9",
+                vec![good.clone(), listed("mods/slow.jar", b"slow")],
+            ),
+            &[],
+        );
+        let id = world
+            .ctx
+            .jobs
+            .start_pack(world.ctx.clone(), request(world.file("slow.mrpack", &pack)));
+        let asked_for = async || {
+            let requests = world.server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .any(|request| request.url.path().ends_with("/slow.jar"))
+        };
+        let waiting = async {
+            while !asked_for().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, waiting).await.unwrap();
+        world.ctx.jobs.cancel(id);
+        let job = world.ended(id).await;
+        assert!(matches!(job.state, JobState::Cancelled), "{:?}", job.state);
+        world.assert_nothing(&job);
+
+        // While it is unpacked: a file that is longer than the pack says.
+        let mut lying = mrpack(
+            &index_for("0.16.9", vec![good.clone()]),
+            &[("overrides/config/a.toml", &[7; 4096])],
+        );
+        claim(&mut lying, "overrides/config/a.toml", 5000);
+        let job = world
+            .make(request(world.file("lying.mrpack", &lying)))
+            .await;
+        assert!(matches!(failure(&job), Error::BadPack), "{:?}", job.state);
+        world.assert_nothing(&job);
+
+        // Right before it appears: a folder in its place keeps the list of the
+        // servers from being written.
+        let pack = mrpack(
+            &index_for("0.16.9", vec![good]),
+            &[("overrides/config/a.toml", b"x")],
+        );
+        std::fs::create_dir(world.paths.state.join("servers.json")).unwrap();
+        let job = world.make(request(world.file("last.mrpack", &pack))).await;
+        assert!(matches!(failure(&job), Error::Io { .. }), "{:?}", job.state);
+        world.assert_nothing(&job);
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_there_is_no_room_for_is_not_begun() {
+        let world = World::with_room(Some(600 << 20)).await;
+        let large = json!({
+            "path": "mods/large.jar",
+            "hashes": { "sha512": Sha512([1; 64]).hex() },
+            "downloads": [format!("{CDN}large.jar")],
+            "fileSize": 1u64 << 30,
+        });
+        let pack = mrpack(&index_for("0.16.9", vec![large]), &[]);
+
+        let job = world.make(request(world.file("a.mrpack", &pack))).await;
+
+        let Error::DiskFull { need: Some(need) } = failure(&job) else {
+            panic!("{:?}", job.state);
+        };
+        // Once to the cache and once from there into the server.
+        assert!(*need > 2 << 30, "{need}");
+        assert_eq!(*world.asked.lock().unwrap(), []);
+        assert_eq!(world.server.received_requests().await.unwrap().len(), 0);
+        world.assert_nothing(&job);
+    }
+
+    #[tokio::test]
+    async fn the_ports_and_operators_are_not_those_of_the_pack() {
+        let world = World::new().await;
+        let settings = concat!(
+            "motd=Of the pack\n",
+            "max-players=5\n",
+            "server-port=1\n",
+            "query.port=1\n",
+            "enable-rcon=true\n",
+            "rcon.password=theirs\n",
+            "rcon.port=2\n",
+            "online-mode=false\n",
+            "white-list=true\n",
+            "op-permission-level=4\n",
+        );
+        let entries: [(&str, &[u8]); 7] = [
+            ("overrides/server.properties", settings.as_bytes()),
+            ("overrides/ops.json", br#"[{"name":"theirs","level":4}]"#),
+            ("overrides/whitelist.json", b"[]"),
+            ("overrides/banned-players.json", b"[]"),
+            ("overrides/eula.txt", b"eula=false"),
+            ("overrides/server.json", b"{}"),
+            ("overrides/start.bat", b"calc"),
+        ];
+        let pack = mrpack(&index_for("0.16.9", vec![]), &entries);
+        let mut ports = Vec::new();
+        for name in ["first", "second"] {
+            let req = PackRequest {
+                name: name.to_string(),
+                ..request(world.file(&format!("{name}.mrpack"), &pack))
+            };
+            let job = world.make(req).await;
+
+            let server = world.server(&job);
+            // Beside the core there is what the app writes, and nothing of the
+            // pack's but the settings.
+            let own = ["eula.txt", "server.json", "server.properties"];
+            let others = names(&server.dir);
+            let others = others.iter().filter(|name| !own.contains(&name.as_str()));
+            let others: Vec<&String> = others.filter(|name| !name.ends_with(".bak")).collect();
+            assert_eq!(others, ["cache", "server.jar"]);
+            let settings = config::load(&server.dir).unwrap();
+            let get = |key: &str| settings.get(key).map(str::to_string);
+            // What the pack may say lies over what the server listed.
+            assert_eq!(get("motd").as_deref(), Some("Of the pack"));
+            assert_eq!(get("max-players").as_deref(), Some("5"));
+            assert_eq!(get("difficulty").as_deref(), Some("easy"));
+            // And what it may not say is as the server listed it, or not there.
+            assert_eq!(get("enable-rcon").as_deref(), Some("false"));
+            assert_eq!(get("online-mode").as_deref(), Some("true"));
+            assert_eq!(get("white-list").as_deref(), Some("false"));
+            for absent in [
+                "rcon.password",
+                "rcon.port",
+                "query.port",
+                "op-permission-level",
+            ] {
+                assert_eq!(get(absent), None, "{absent}");
+            }
+            let read = std::fs::read_to_string(server.dir.join("eula.txt")).unwrap();
+            assert_eq!(read, "eula=true\n");
+            ports.push(get("server-port").unwrap());
+        }
+        // Each has the port the app gave it.
+        assert!(
+            ports[0] != ports[1] && !ports.contains(&"1".to_string()),
+            "{ports:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_file_that_came_is_noted_with_its_hash() {
+        let world = World::new().await;
+        let a_mod = world.hosted("mods/a.jar", b"a mod").await;
+        let entries: [(&str, &[u8]); 4] = [
+            ("overrides/config/a.toml", b"of the pack"),
+            ("overrides/server.properties", b"motd=Of the pack\n"),
+            // Where the core has a file of its own, and where it has its files.
+            ("overrides/cache/kept.txt", b"of the pack"),
+            ("overrides/bundler/new.txt", b"of the pack"),
+        ];
+        let pack = mrpack(&index_for("0.16.9", vec![a_mod]), &entries);
+
+        let job = world.make(request(world.file("a.mrpack", &pack))).await;
+
+        let server = world.server(&job);
+        let noted = &world.record(&server.config.id)["pack"];
+        let settings = std::fs::read(server.dir.join("server.properties")).unwrap();
+        assert_eq!(
+            noted["files"],
+            json!({
+                "config/a.toml": sha512(b"of the pack").hex(),
+                "mods/a.jar": sha512(b"a mod").hex(),
+                // As it is in the server, not as the pack has it.
+                "server.properties": sha512(&settings).hex(),
+            })
+        );
+        assert_eq!(
+            (&noted["name"], &noted["number"], &noted["project"]),
+            (&json!("Cobble"), &json!("1.2.3"), &Value::Null)
+        );
+        // The core keeps its places, and that is noted.
+        assert_eq!(
+            noted["of_core"],
+            json!(["bundler/new.txt", "cache/kept.txt"])
+        );
+        let kept = std::fs::read_to_string(server.dir.join("cache/kept.txt")).unwrap();
+        assert_eq!(kept, "of the core");
+        assert!(!server.dir.join("bundler").exists());
+    }
+
+    #[test]
+    fn a_pack_with_many_mods_gets_more_memory() {
+        assert_eq!(memory_for(0, 4096), 4096);
+        assert_eq!(memory_for(100, 4096), 4096);
+        assert_eq!(memory_for(101, 4096), 6144);
+        assert_eq!(memory_for(101, 2048), 6144);
+        // Never less than a server gets anyway.
+        assert_eq!(memory_for(300, 8192), 8192);
+    }
+
+    #[tokio::test]
+    async fn the_mods_of_the_pack_are_listed_as_of_the_pack() {
+        let world = World::new().await;
+        let a_mod = world.hosted("mods/a.jar", b"a mod").await;
+        let other = world.hosted("mods/b.jar", b"another mod").await;
+        let pack = mrpack(&index_for("0.16.9", vec![a_mod, other]), &[]);
+        let job = world.make(request(world.file("a.mrpack", &pack))).await;
+        let server = world.server(&job);
+        let id = &server.config.id;
+        let listed = async || {
+            let items = world.ctx.contents.list(id, Kind::Mod).await.unwrap();
+            let told = |item: &mcsm_core::content::Item| (item.file.clone(), item.in_pack);
+            items.iter().map(told).collect::<Vec<_>>()
+        };
+
+        // At once, before any file is looked into.
+        assert_eq!(
+            listed().await,
+            [("a.jar".to_string(), true), ("b.jar".to_string(), true)]
+        );
+
+        // One that the user adds is not of the pack, nor is one that the user
+        // puts in the place of a mod of the pack. One that is off stays of it.
+        std::fs::write(server.dir.join("mods/own.jar"), b"my own").unwrap();
+        std::fs::write(server.dir.join("mods/b.jar"), b"my own, longer").unwrap();
+        let (on, off) = ("mods/a.jar", "mods/a.jar.disabled");
+        std::fs::rename(server.dir.join(on), server.dir.join(off)).unwrap();
+        assert_eq!(
+            listed().await,
+            [
+                ("a.jar.disabled".to_string(), true),
+                ("b.jar".to_string(), false),
+                ("own.jar".to_string(), false)
+            ]
+        );
+    }
+}

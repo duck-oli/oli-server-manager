@@ -21,6 +21,7 @@ use crate::backup::world::path_of;
 use crate::content::list::{seconds, sha512_of};
 use crate::content::{Contents, OnBytes, Sha512, lock};
 use crate::files::handles::{failed, is_link, open_plain};
+use crate::http::{Artifact, Hash};
 use crate::paths::is_file_name;
 use crate::{Error, Result, places};
 
@@ -162,6 +163,47 @@ impl Contents {
         Ok(())
     }
 
+    /// Has one file in the cache under its hash, and says where it is: the
+    /// one that is there, or what is downloaded from `url`, which has to be
+    /// `size` bytes of this hash. For the files of a modpack, several of
+    /// which are fetched at once. `name` is what an error calls it.
+    pub(crate) async fn cached(
+        &self,
+        url: &str,
+        name: &str,
+        sha512: Sha512,
+        size: u64,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        let cache = self.cache_dir()?;
+        let dest = cache.join(sha512.hex());
+        let had = dest.clone();
+        let has = self.blocking(move |_| {
+            std::fs::create_dir_all(&cache).map_err(|error| failed(&cache, error))?;
+            let is_it = sha512_of(&had).is_ok_and(|found| found == sha512);
+            if is_it {
+                // It is used, which is what keeps it.
+                touch(&had);
+            }
+            Ok(is_it)
+        });
+        if !has.await? {
+            let artifact = Artifact {
+                url: url.to_string(),
+                file_name: name.to_string(),
+                hash: Some(Hash::Sha512(sha512.hex())),
+                size: Some(size),
+            };
+            // Under a name of its own, as in `fetch`.
+            let own = dest.with_file_name(format!("own-{}", Uuid::new_v4()));
+            self.http.download(&artifact, &own, on, cancel).await?;
+            let to = dest.clone();
+            self.blocking(move |_| publish(&own, &to, &sha512)).await?;
+        }
+        Ok(dest)
+    }
+
     /// Where the files of a server are kept that others took the place of.
     pub(super) fn old_dir(&self, id: &str) -> Option<PathBuf> {
         is_file_name(id).then(|| self.state.join("content").join(id).join("old"))
@@ -170,7 +212,7 @@ impl Contents {
     /// Where what was fetched is kept, in the cache as it is chosen now.
     /// Fails if the folder that the user chose for the cache is not there,
     /// such as while its drive is away.
-    pub(in crate::content) fn cache_dir(&self) -> Result<PathBuf> {
+    pub(crate) fn cache_dir(&self) -> Result<PathBuf> {
         places::at_present(&self.paths, |now| {
             now.kind_present(places::Kind::Cache)?;
             Ok(now.cache.join("content"))

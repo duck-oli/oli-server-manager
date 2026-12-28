@@ -11,7 +11,7 @@ pub mod worlds;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -34,6 +34,8 @@ pub(crate) use change::{copy_notes, drop_notes};
 
 use change::{Before, Next};
 pub use own::{Looked, Own};
+
+use crate::packs::PackNote;
 
 use facts::Facts;
 use modrinth::{Channel, Modrinth, Need, Version};
@@ -290,6 +292,25 @@ impl Default for Record {
     }
 }
 
+impl Record {
+    /// What is noted of a server that was made of a modpack just now, in `dir`:
+    /// the pack, and its mods and plugins as the files they are, so that they
+    /// are known before any of them is read again.
+    pub(crate) fn of_pack(dir: &Path, pack: &PackNote) -> Record {
+        let mut record = Record::default();
+        for (at, sha512) in &pack.files {
+            if let Some(id) = list::id_of_jar(at)
+                && let Some(known) = list::known_as(&dir.join(at), *sha512)
+            {
+                record.files.insert(id, known);
+            }
+        }
+        // Names and hashes: nothing of it fails to be written.
+        record.pack = serde_json::to_value(pack).ok();
+        record
+    }
+}
+
 /// What is known of one file, while it has this size and was written then.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Known {
@@ -474,6 +495,33 @@ impl Contents {
     fn tell(&self) {
         self.changed
             .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Writes down what a server that is not listed yet begins with, so that
+    /// its record is there whenever it can be seen. `drop_notes` removes it
+    /// again if the server does not come to be.
+    pub(crate) fn note_new(&self, id: &str, record: &Record) -> crate::Result<()> {
+        let _writing = lock(&self.writing);
+        let file = self
+            .record_file(id)
+            .ok_or_else(|| Error::BadName(id.to_string()))?;
+        let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
+        made.map_err(|source| Error::Io {
+            path: file.clone(),
+            source,
+        })?;
+        write_json(&file, record)
+    }
+
+    /// Whether a file of Modrinth's may be taken from this address.
+    pub(crate) fn is_of_modrinth(&self, url: &str) -> bool {
+        self.modrinth.is_ours(url)
+    }
+
+    /// The server of a test that stands in for the hosts of files, as
+    /// `http://host:port/`. `None` in the app.
+    pub(crate) fn test_host(&self) -> Option<&str> {
+        self.modrinth.test_host()
     }
 
     fn held(&self, id: &str) -> Arc<Held> {
