@@ -11,14 +11,15 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 pub use outside::{Answer, Checked, Outside, split_domain};
 pub use ports::{Port, What, bedrock_ping, gateway, ports, taken};
 
 use crate::paths::{Paths, is_file_name};
-use crate::store::{read_up_to, write_json};
+use crate::store::{Store, read_up_to, write_json};
 use crate::{Error, Result};
 
 /// The folder of the records, below `state`.
@@ -58,11 +59,14 @@ pub struct Kept {
     pub domain: Option<String>,
     /// The port that was written with the domain.
     pub domain_port: Option<u16>,
+    #[serde(deserialize_with = "of_known_protocols")]
     pub extra: Vec<OwnPort>,
     /// The ports that are not to be opened.
+    #[serde(deserialize_with = "of_known_protocols")]
     pub closed: Vec<PortKey>,
     /// The ports that are to be opened although they are not on their own,
     /// as those of web maps.
+    #[serde(deserialize_with = "of_known_protocols")]
     pub opened: Vec<PortKey>,
     pub last: Option<Checked>,
     /// The address of the home at the last look.
@@ -89,6 +93,24 @@ impl fmt::Debug for Kept {
     }
 }
 
+/// The entries of a list, without those of a protocol that only a newer version
+/// knows: the rest of the record is still good.
+fn of_known_protocols<'de, D, T>(entries: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let known = |entry: &Value| match entry.get("proto") {
+        Some(name @ Value::String(_)) => Proto::deserialize(name).is_ok(),
+        _ => true,
+    };
+    Vec::<Value>::deserialize(entries)?
+        .into_iter()
+        .filter(known)
+        .map(|entry| serde_json::from_value(entry).map_err(D::Error::custom))
+        .collect()
+}
+
 /// The records of all servers, `state\connection\<id>.json`.
 pub struct Reach {
     dir: PathBuf,
@@ -111,16 +133,27 @@ impl Reach {
     }
 
     /// Changes the record of the server and gives what it is then. `change` must
-    /// not ask this for anything: it would wait for itself.
-    pub fn change(&self, id: &str, change: impl FnOnce(&mut Kept)) -> Result<Kept> {
+    /// not ask this for anything: it would wait for itself. A server that is not
+    /// in the list of `store` any more gets no record, and `UnknownServer` is the
+    /// answer, which whoever comes late can let go.
+    ///
+    /// The lock of this is taken before that of the list, never the other way
+    /// round: the list removes a record under its own lock and takes none of
+    /// this.
+    pub fn change(&self, store: &Store, id: &str, change: impl FnOnce(&mut Kept)) -> Result<Kept> {
         let _changing = self.lock();
         let before = self.load(id)?;
         let mut kept = before.clone();
         change(&mut kept);
-        if kept != before {
-            std::fs::create_dir_all(&self.dir).map_err(|source| failed(&self.dir, source))?;
-            write_json(&self.dir.join(name(id)?), &kept)?;
-        }
+        // It cannot leave the list between the look and the writing.
+        let written = store.if_listed(id, || {
+            if kept != before {
+                std::fs::create_dir_all(&self.dir).map_err(|source| failed(&self.dir, source))?;
+                write_json(&self.dir.join(name(id)?), &kept)?;
+            }
+            Ok(())
+        });
+        written.unwrap_or_else(|| Err(Error::UnknownServer(id.to_string())))?;
         Ok(kept)
     }
 
@@ -177,7 +210,9 @@ pub(crate) fn forget_reach(state: &Path, id: &str) {
 /// Removes the record of the server and the one that was put aside.
 fn remove(dir: &Path, id: &str) -> Result<()> {
     let file = dir.join(name(id)?);
-    for file in [aside(&file), file] {
+    // In this order: a record can be put aside at any moment, not the other way
+    // round.
+    for file in [file.clone(), aside(&file)] {
         match std::fs::remove_file(&file) {
             Err(source) if source.kind() != ErrorKind::NotFound => {
                 return Err(failed(&file, source));

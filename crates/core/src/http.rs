@@ -303,7 +303,7 @@ impl Fetch for Http {
 /// Whether a request that came by `previous`, the first of all being what was asked
 /// for, may go on to `next`. What began with https stays with it: otherwise anyone
 /// on the way could answer in the place of the publisher.
-fn may_follow(previous: &[Url], next: &Url) -> bool {
+pub(crate) fn may_follow(previous: &[Url], next: &Url) -> bool {
     let secure = previous
         .first()
         .is_some_and(|first| first.scheme() == "https");

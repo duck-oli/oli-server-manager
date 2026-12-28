@@ -1338,7 +1338,7 @@ async fn what_was_found_about_the_connection_does_not_go_along_with_a_copy() {
     world.add("a");
     let reach = world.ctx.reach.clone();
     reach
-        .change("a", |kept| {
+        .change(&world.ctx.store, "a", |kept| {
             kept.domain = Some("play.example.com".to_string());
         })
         .unwrap();
