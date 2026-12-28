@@ -526,6 +526,27 @@ impl Record {
         Ok(())
     }
 
+    /// Whether the place `at` in the server folder is one that this record is
+    /// about, or is in one or has one in it: where a unit is or was, where what
+    /// came for it is, or a file that is written anew. Such a place may be empty
+    /// just now, with the thing aside, and is still not free.
+    fn names(&self, at: &str) -> bool {
+        let meet = |other: &str| is_at_or_in(at, other) || is_at_or_in(other, at);
+        let came = |unit: &Unit| {
+            let comes = unit.comes.as_deref()?;
+            let (folder, _) = unit.at.rsplit_once('/').unzip();
+            Some(
+                folder
+                    .into_iter()
+                    .chain([last(comes)])
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        };
+        let of_unit = |unit: &Unit| meet(&unit.at) || came(unit).is_some_and(|came| meet(&came));
+        self.units.iter().any(of_unit) || self.files.iter().any(|file| meet(&file.name))
+    }
+
     /// What in it cannot be: a place that is not in the server folder or is the
     /// app's own there, a file that is never written anew, or that it is not of
     /// this version of the app.
@@ -1076,7 +1097,7 @@ fn take_back(
         // in one step: at no moment is there none, without which the server could
         // not even be read. With the one from before the folder is whole.
         if let Some(now) = now.as_ref().filter(|now| **now != file.after) {
-            keep_beside(&path, now)?;
+            keep_beside(root, &file.name, now, record)?;
             reached(Moment::KeptBeside);
         }
         match &file.before {
@@ -1115,25 +1136,37 @@ fn take_back(
     Ok(())
 }
 
-/// Keeps `bytes`, which someone wrote to the file at `path`, in a file beside it
-/// under a name that nothing has. One that an earlier try kept is not kept again.
-fn keep_beside(path: &Path, bytes: &[u8]) -> Result<()> {
-    let name = name_of(path);
+/// The place beside `at` in the folder `root` with the `nth` name for what was
+/// edited: `<name>.edited`, `<name>.edited-2` and so on.
+fn beside(at: &str, nth: u32) -> String {
+    match nth {
+        1 => format!("{at}.edited"),
+        nth => format!("{at}.edited-{nth}"),
+    }
+}
+
+/// Keeps `bytes`, which someone wrote to the file at the place `at` of the
+/// folder `root`, in a file beside it under a name that nothing has and that
+/// `record` names nothing by: what is aside has to go back to its place. One
+/// that an earlier try kept is not kept again.
+fn keep_beside(root: &Path, at: &str, bytes: &[u8], record: &Record) -> Result<()> {
     let is_kept = |beside: &Path| {
         let found = std::fs::metadata(beside);
         found.is_ok_and(|found| found.len() == bytes.len() as u64)
             && std::fs::read(beside).is_ok_and(|kept| kept == bytes)
     };
-    let mut free = path.with_file_name(format!("{name}.edited"));
     let mut nth = 1;
-    while is_there(&free)? {
-        if is_kept(&free) {
-            return Ok(());
+    loop {
+        let place = beside(at, nth);
+        let free = path_of(root, &place);
+        match record.names(&place) {
+            true => {}
+            false if !is_there(&free)? => return note(&free, bytes),
+            false if is_kept(&free) => return Ok(()),
+            false => {}
         }
         nth += 1;
-        free = path.with_file_name(format!("{name}.edited-{nth}"));
     }
-    note(&free, bytes)
 }
 
 /// Removes a file, if it is there.
@@ -1694,6 +1727,48 @@ mod tests {
         // What cannot be read may be it.
         std::fs::write(&file, "{").unwrap();
         assert!(may_be_recorded(&file, "a", &ours.id));
+    }
+
+    /// Exchanges `server.properties.edited`, which goes, and writes the settings
+    /// anew, and ends the program before that is noted as done. Then someone
+    /// writes `edit` to the settings.
+    fn settings_edited_after(place: &Place, edit: &str) {
+        std::fs::write(place.root.join(PROPERTIES_FILE), "a=b").unwrap();
+        let kept = format!("{PROPERTIES_FILE}.edited");
+        std::fs::write(place.root.join(&kept), "earlier").unwrap();
+        let begun = place.swap().new_folder().unwrap();
+        let units = vec![Unit::new(kept, true, None)];
+        let files = vec![Rewritten {
+            name: PROPERTIES_FILE.to_string(),
+            before: Some(b"a=b".to_vec()),
+            after: b"c=d".to_vec(),
+        }];
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(Purpose::Core, units, files, &free, &|step| {
+                if step == SwapStep::Tidying {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        std::fs::write(place.root.join(PROPERTIES_FILE), edit).unwrap();
+    }
+
+    #[test]
+    fn settings_are_not_kept_beside_under_a_name_that_something_goes_back_to() {
+        let place = Place::new();
+        settings_edited_after(&place, "mine");
+        let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        let expected = [
+            pair("a.txt", "old a"),
+            pair("b.txt", "old b"),
+            pair(PROPERTIES_FILE, "a=b"),
+            pair("server.properties.edited", "earlier"),
+            pair("server.properties.edited-2", "mine"),
+        ];
+        assert_eq!(place.holds(), expected);
+        assert!(!place.is_unfinished() && !place.has_rest());
     }
 
     #[test]
