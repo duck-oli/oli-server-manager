@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_UNTRUSTED_MOUNT_POINT;
 
 use crate::backup::place::{find_backups, holds_backups};
-use crate::exchange::recorded;
+use crate::exchange::all_recorded;
 use crate::files::handles::{
     Identity, Stamp, erase_resolved, hold, id_of, is_at, is_link, keeps_id_on_rename,
     locate_directory, move_new,
@@ -1412,10 +1412,15 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
     // What a restore that was cut off has put aside is found again only by its
     // record, which is in the state: that stays until the app has finished it.
     let state = base.app.join("state");
-    if folders.iter().any(|target| target.path == state)
-        && let Some(id) = recorded(&state).into_iter().next()
-    {
-        return Err(Error::RestoreUnfinished(id));
+    // A list of them that cannot be made to the last may lack one: no less.
+    if folders.iter().any(|target| target.path == state) {
+        let recorded = all_recorded(&state).map_err(|error| {
+            tracing::warn!(kind = error.kind(), "cannot list what is being put back");
+            Error::RestoreUnfinished(String::new())
+        })?;
+        if let Some(id) = recorded.into_iter().next() {
+            return Err(Error::RestoreUnfinished(id));
+        }
     }
     for target in folders {
         if target

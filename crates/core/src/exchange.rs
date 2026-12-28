@@ -455,6 +455,26 @@ pub(crate) fn recorded(state: &Path) -> Vec<String> {
     ids
 }
 
+/// [`recorded`] for whoever removes the records: all of them, or an error if
+/// they cannot be listed to the last. A list that lacks one would let the
+/// record go by which alone what was put aside is found again.
+pub(crate) fn all_recorded(state: &Path) -> Result<Vec<String>> {
+    let records = state.join(RECORDS);
+    let unlisted = |error| failed(&records, error);
+    let entries = match std::fs::read_dir(&records) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unlisted(error)),
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(unlisted)?.file_name();
+        let id = name.to_str().and_then(|name| name.strip_suffix(".json"));
+        ids.extend(id.map(String::from));
+    }
+    Ok(ids)
+}
+
 /// What is exchanged in a server folder, written down before the first of it is.
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -2069,6 +2089,26 @@ mod tests {
         expected.sort();
         assert_eq!(all_in(&place.root), expected);
         assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    /// A list that may lack one says nothing to whoever removes the records.
+    #[test]
+    fn the_records_are_listed_whole_or_not_at_all() {
+        let place = Place::new();
+        assert!(all_recorded(&place.state).unwrap().is_empty());
+        let folder = place.state.join(RECORDS);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.json"), "{}").unwrap();
+        assert_eq!(all_recorded(&place.state).unwrap(), ["a"]);
+        {
+            // `FILE_FLAG_BACKUP_SEMANTICS` opens a folder; shared with nobody.
+            let mut options = OpenOptions::new();
+            let options = options.read(true).share_mode(0).custom_flags(0x0200_0000);
+            let _held = options.open(&folder).unwrap();
+            assert!(recorded(&place.state).is_empty());
+            assert!(all_recorded(&place.state).is_err());
+        }
+        assert_eq!(all_recorded(&place.state).unwrap(), ["a"]);
     }
 
     /// Two files that came for `a.txt` and `b.txt`, exchanged to the last, with
