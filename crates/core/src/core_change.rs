@@ -171,9 +171,6 @@ pub(crate) struct PackSide {
     /// is there.
     pub(crate) before: Record,
     pub(crate) after: Record,
-    /// The files of the user's own that the new pack takes the place of, as
-    /// they are named where they are kept.
-    pub(crate) kept: Vec<crate::packs::Kept>,
 }
 
 /// What is written down of an update of a modpack right before its first
@@ -543,22 +540,23 @@ impl Backups {
     /// Notes what a change of the modpack of a server left to be noted, and
     /// brings what is noted of its contents up to a whole backup that was put
     /// back: before the server is started, or its contents are changed.
-    /// [`Error::PackUnsettled`] if that cannot be done now. A job of the
-    /// server sees to it itself.
+    /// [`Error::PackUnsettled`] if that cannot be done now, and
+    /// [`Error::Changing`] while a job of the server has its turn: until that
+    /// has noted it, nothing goes by what is noted.
     pub(crate) fn settle_pack(&self, id: &str) -> Result<()> {
         let state = &self.ctx.paths.state;
-        let waits = pending_file(state, id).is_some_and(|file| may_be_there(&file));
-        if !waits && !self.ctx.contents.is_marked_restored(id) {
-            return Ok(());
+        if pending_file(state, id).is_some_and(|file| may_be_there(&file)) {
+            let turn = self.turn_now(id);
+            let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
+            if let Err(error @ Error::PackUnsettled(_)) = settle(self, id) {
+                return Err(error);
+            }
         }
-        let Some(_turn) = self.turn_now(id) else {
-            return Ok(());
-        };
-        if let Err(error @ Error::PackUnsettled(_)) = settle(self, id) {
-            return Err(error);
-        }
-        crate::packs::mend_restored(self, id);
-        Ok(())
+        let adopted = self.ctx.contents.adopt_carried(id);
+        adopted.map_err(|error| {
+            tracing::warn!(server = %id, kind = error.kind(), "what is noted of the contents stays");
+            Error::PackUnsettled(id.to_string())
+        })
     }
 
     /// Whether the Java of the user's own at `own` is the one that the core
@@ -757,6 +755,9 @@ fn changed(
         let kept_beside = kept.len();
         tracing::info!(server = %id, kept_beside, "took back what was broken off before the core is changed");
     }
+    // Nothing is done with the contents meanwhile, as with any exchange of
+    // the whole folder.
+    let _unchanged = this.ctx.contents.alone_for_exchange(id)?;
     settle(this, id)?;
     let noted = noted_core(state, id);
     let done = this.ctx.store.with_server(id, |server| {
@@ -851,7 +852,6 @@ pub(crate) fn pack_undone(
     // Not over what waits for the next start, which is of the new pack:
     // before anything is stopped, and until all is noted.
     let _unchanged = this.ctx.contents.hold_for_exchange(id)?;
-    this.ctx.contents.exchanges_now(id);
     undone(this, job, id, &is_it, may_stop)
 }
 
@@ -931,7 +931,12 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
         Err(error) if is_damaged(&error) => {
             return drop_both(state, id, limit).map_err(|error| told(error, false));
         }
-        Err(error) => return Err(told(error, false)),
+        // Nobody knows what it is of: with a modpack it may say whose the
+        // files are, and all waits for it.
+        Err(error) => {
+            let of_pack = this.ctx.contents.record_now(id).pack.is_some();
+            return Err(told(error, of_pack));
+        }
     };
     // A modpack whose notes are not settled is told as such: what is noted
     // of the contents is of the other pack until then.
@@ -963,13 +968,7 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
     let pack = note.pack.as_ref();
     let done = match (said.as_ref().map(|(_, outcome)| *outcome), takes_back) {
         // One of which nothing is said never got to its first file.
-        (None | Some(Outcome::TakenBack), _) => {
-            // What was set aside of the user's files is still where it was.
-            if pack.is_some() && !takes_back {
-                crate::packs::unkeep(state, id);
-            }
-            Ok(())
-        }
+        (None | Some(Outcome::TakenBack), _) => Ok(()),
         // The way back of the change that came is the one to offer.
         (Some(Outcome::Came), false) => {
             let noted = match &note.comes {
@@ -977,8 +976,7 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
                 None => Ok(()),
             };
             let noted = noted.and_then(|()| match pack {
-                Some(pack) => crate::packs::keep_mine(state, id, &pack.kept)
-                    .and_then(|()| contents.replace_record(id, pack.after.clone())),
+                Some(pack) => contents.replace_record(id, pack.after.clone()),
                 None => Ok(()),
             });
             noted.and_then(|()| {
@@ -1052,18 +1050,10 @@ pub(crate) fn settle_or_drop(this: &Backups, id: &str) -> Result<()> {
 
 /// Removes the way back of the last update of the modpack of a server, if
 /// that is the one there is: the folder is of another moment by now.
-pub(crate) fn forget_pack_undo(state: &Path, id: &str) {
-    let Some(file) = undo_file(state, id) else {
-        return;
-    };
-    if read_undo(&file).is_some_and(|note| note.pack.is_some())
-        && let Err(error) = removed(&file)
-    {
-        tracing::warn!(
-            server = id,
-            kind = error.kind(),
-            "the way back of a modpack stays"
-        );
+pub(crate) fn forget_pack_undo(state: &Path, id: &str) -> Result<()> {
+    match undo_file(state, id) {
+        Some(file) if read_undo(&file).is_some_and(|note| note.pack.is_some()) => removed(&file),
+        _ => Ok(()),
     }
 }
 
@@ -1721,7 +1711,6 @@ mod tests {
                 number: None,
                 before: record_of(count),
                 after: record_of(count),
-                kept: Vec::new(),
             }),
         }
     }

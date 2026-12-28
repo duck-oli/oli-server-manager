@@ -151,6 +151,13 @@ pub(crate) fn restore(
     // into the folder for the user: what is written then would be in neither
     // backup, or would keep this from being taken back.
     let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
+    // Nor is anything done with its contents: what was asked of them before
+    // was asked of other files. Whoever takes an update of the modpack back
+    // has seen to that.
+    let _unchanged = match asked.of_core.as_ref().is_some_and(|of_core| of_core.pack) {
+        true => None,
+        false => Some(this.ctx.contents.alone_for_exchange(id)?),
+    };
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
     let (_, kept) = recover_one(this, id).map_err(|error| {
@@ -166,8 +173,10 @@ pub(crate) fn restore(
     // away what tells how that ended.
     crate::core_change::settle_or_drop(this, id)?;
     // All of the folder is another's once this is done, and so is what is
-    // noted of its contents. A change that is taken back sees to that itself.
+    // noted of its contents, which the backup carries. A change that is
+    // taken back sees to that itself.
     let whole = (tab, what) == (Tab::Manual, What::Whole) && asked.of_core.is_none();
+    this.ctx.contents.adopt_carried(id)?;
     let done = this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
@@ -178,9 +187,6 @@ pub(crate) fn restore(
             if let Some(of_core) = &asked.of_core {
                 (of_core.begun)(begun.mark())?;
             }
-            if whole {
-                this.ctx.contents.mark_restored(id)?;
-            }
             reached(Moment::Unrecorded);
             job.check()?;
             Ok(prepared)
@@ -190,7 +196,6 @@ pub(crate) fn restore(
             Err(error) => {
                 // Nothing of the server was touched.
                 begun.discard();
-                this.ctx.contents.unmark_restored(id);
                 return Err(error);
             }
         };
@@ -203,14 +208,12 @@ pub(crate) fn restore(
         };
         begun.run(units, files, &may_go, &on_step)
     });
-    if whole {
-        match &done {
-            Ok(()) => crate::packs::after_restore(this, id, Some(backup)),
-            // The folder is as it was, and so is what is noted of it.
-            Err(_) if !this.restore_unfinished(id) => this.ctx.contents.unmark_restored(id),
-            // Which of the two it will be is seen when it is whole again.
-            Err(_) => {}
-        }
+    if whole
+        && done.is_ok()
+        && let Err(error) = this.ctx.contents.adopt_carried(id)
+    {
+        // Tried again before anything else is done with the contents.
+        tracing::warn!(server = %id, kind = error.kind(), "what is noted of the contents stays");
     }
     done
 }
@@ -593,6 +596,14 @@ fn prepared(
     };
     if let Some(config) = &coming.config {
         check_config(config, &server.dir, new)?;
+    }
+    // What is noted of the contents comes with all of a server: what the
+    // backup carries of it, or that it carries none. Whoever takes a change
+    // back notes it themselves.
+    match (asked.what, &asked.of_core) {
+        (What::Whole, None) => crate::content::Contents::check_carried(new, id)?,
+        (What::Whole, Some(_)) => crate::content::Contents::drop_carried(new)?,
+        (What::World, _) => {}
     }
 
     let whole = || {

@@ -73,7 +73,10 @@ impl Guards {
     /// whose contents then count too.
     pub(super) fn at(&self, key: &[String], folder: Option<&Path>) -> Guard {
         // Also what is in the folder that a backup is put back from.
-        if key == [SERVER_FILE] || key.first().is_some_and(|first| first == RESTORE_DIR) {
+        let is_apps = |name: &String| name == SERVER_FILE || name == crate::content::CARRIED;
+        if key.first().is_some_and(|first| first == RESTORE_DIR)
+            || matches!(key, [name] if is_apps(name))
+        {
             return Guard::Locked(LockReason::ManagerFile);
         }
         let in_world = self.worlds.iter().any(|world| key.starts_with(world));

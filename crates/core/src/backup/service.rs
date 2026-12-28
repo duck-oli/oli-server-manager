@@ -701,6 +701,12 @@ impl Backups {
     /// the server was getting another core.
     pub fn recover_telling(&self) -> Vec<(String, TakenBack, Result<Vec<String>>)> {
         let recovered = restore::recover(self);
+        // What a whole backup that came brought of what is noted of the
+        // contents counts from the start. What cannot be looked at now is
+        // looked at before anything is done with the server.
+        for id in self.ctx.store.ids() {
+            let _ = self.ctx.contents.adopt_carried(&id);
+        }
         self.has_changed();
         recovered
     }
@@ -858,6 +864,14 @@ impl Backups {
         let home = self.home(id)?;
         let bytes = self.ctx.store.with_server(id, whole_bytes)?;
         self.check_room(home.dir(), bytes)?;
+        // What is noted of the contents is of this moment too: it lies in
+        // the folder while the backup is made, and comes back with it.
+        let contents = &self.ctx.contents;
+        contents.adopt_carried(id)?;
+        let dir = self.ctx.store.dir(id);
+        if let Some(dir) = &dir {
+            contents.carry(id, dir);
+        }
         let made = self.copy(
             job,
             id,
@@ -869,19 +883,12 @@ impl Backups {
                 },
                 discard: &|made: &FullMade| home.delete_full(&made.info.id),
             },
-        )?;
+        );
+        if let Some(dir) = &dir {
+            contents.carried_enough(id, dir);
+        }
+        let made = made?;
         self.supervisor.mark_backup(id, true);
-        // What is noted of the contents is of this moment too, and comes
-        // back with the backup.
-        let there = home.full_listing().ok();
-        let there = there.map(|all| {
-            all.backups
-                .into_iter()
-                .map(|one| one.id)
-                .collect::<Vec<_>>()
-        });
-        let contents = &self.ctx.contents;
-        contents.note_at_backup(id, &made.info.id, there.as_deref());
         if matches!(
             cause,
             Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforePack
@@ -2350,6 +2357,7 @@ fn again(error: &Error) -> Error {
         Error::BadPack => Error::BadPack,
         Error::PackWithoutMods => Error::PackWithoutMods,
         Error::BuildGone => Error::BuildGone,
+        Error::PackOfAnother => Error::PackOfAnother,
         Error::HashMismatch { file } => Error::HashMismatch { file: file.clone() },
         Error::Offline => Error::Offline,
         Error::NothingToStart => Error::NothingToStart,

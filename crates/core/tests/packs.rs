@@ -2579,7 +2579,7 @@ mod updating {
     use mcsm_core::catalog::Catalog;
     use mcsm_core::config;
     use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
-    use mcsm_core::content::{Contents, Kind};
+    use mcsm_core::content::{Contents, Done, Kind};
     use mcsm_core::core_change::Concern;
     use mcsm_core::cores::Cores;
     use mcsm_core::http::{Artifact, Http};
@@ -2589,8 +2589,7 @@ mod updating {
     use mcsm_core::model::JavaChoice;
     use mcsm_core::model::ServerConfig;
     use mcsm_core::packs::{
-        CanUpdate, PackChanged, PackRequest, Source, WITH_SERVER, forget_kept_settings,
-        kept_go_with_server, kept_settings,
+        CanUpdate, PackChanged, PackRequest, Source, forget_kept_settings, kept_settings,
     };
     use mcsm_core::paths::Paths;
     use mcsm_core::plans::PlanStore;
@@ -2618,6 +2617,41 @@ mod updating {
 
     type Hook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
+    /// Keeps an answer of the server of a test back until the test opens it,
+    /// and tells that it was asked for.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>);
+
+    impl Gate {
+        fn open(&self) {
+            self.0.0.lock().unwrap().0 = true;
+            self.0.1.notify_all();
+        }
+
+        /// Waits until the answer was asked for.
+        async fn asked(&self) {
+            let start = Instant::now();
+            while !self.0.0.lock().unwrap().1 {
+                assert!(start.elapsed() < PATIENCE, "it is not asked for");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    struct Gated(Gate, Vec<u8>);
+
+    impl wiremock::Respond for Gated {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            let (state, told) = &*self.0.0;
+            let mut now = state.lock().unwrap();
+            now.1 = true;
+            let _open = told
+                .wait_timeout_while(now, PATIENCE, |now| !now.0)
+                .unwrap();
+            ResponseTemplate::new(200).set_body_bytes(self.1.clone())
+        }
+    }
+
     /// The app in a folder, with a server that stands in for the publishers,
     /// the hosts of files and Modrinth.
     struct World {
@@ -2628,8 +2662,6 @@ mod updating {
         backups: Arc<Backups>,
         /// What the drives have left, if the test says.
         free: Arc<Mutex<Option<u64>>>,
-        /// What the drive of the app's records has left, if the test says.
-        free_state: Arc<Mutex<Option<u64>>>,
         /// The Java the publishers say their cores run with.
         java_major: Arc<AtomicU32>,
         /// What is done once, when the first thing of an exchange is moved.
@@ -2719,21 +2751,14 @@ mod updating {
             };
             let supervisor = Supervisor::with_options(ctx.clone(), options);
             let free = Arc::new(Mutex::new(None));
-            let free_state = Arc::new(Mutex::new(None));
-            let (told, told_state, state) = (free.clone(), free_state.clone(), paths.state.clone());
+            let told = free.clone();
             let hook = Hook::default();
             let hooked = hook.clone();
             let options = Options {
                 saved_limit: PATIENCE,
                 resume_limit: PATIENCE,
                 held_limit: Duration::from_millis(200),
-                free_disk: Arc::new(move |dir| {
-                    let told: &Mutex<Option<u64>> = match dir.starts_with(&state) {
-                        true => &told_state,
-                        false => &told,
-                    };
-                    Some(told.lock().unwrap().unwrap_or(1 << 40))
-                }),
+                free_disk: Arc::new(move |_| Some(told.lock().unwrap().unwrap_or(1 << 40))),
                 on_step: Arc::new(move |step| {
                     if matches!(step, Step::Moving) {
                         // Not kept locked: it can take a while.
@@ -2752,7 +2777,6 @@ mod updating {
                 ctx,
                 paths,
                 free,
-                free_state,
                 java_major,
                 hook,
                 root: root.to_path_buf(),
@@ -2828,8 +2852,27 @@ mod updating {
         /// Updates the pack of the server to the one in these bytes, stopping
         /// the server for it.
         async fn update(&self, id: &str, pack: &[u8]) -> Result<PackChanged> {
+            self.update_as(id, pack, &[]).await
+        }
+
+        /// The same, with what the user was told of it and agreed to.
+        async fn update_as(
+            &self,
+            id: &str,
+            pack: &[u8],
+            agreed: &[Concern],
+        ) -> Result<PackChanged> {
             let to = self.file("Cobble 2.mrpack", pack);
-            self.backups.update_pack(id, to, &[], true).await
+            self.backups.update_pack(id, to, agreed, true).await
+        }
+
+        /// Serves `bytes` at `at` once the gate is opened.
+        async fn serve_gated(&self, at: &str, bytes: &[u8], gate: &Gate) {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(Gated(gate.clone(), bytes.to_vec()))
+                .mount(&self.server)
+                .await;
         }
 
         /// What the app noted of the modpack of a server.
@@ -3214,13 +3257,20 @@ mod updating {
         assert_eq!(read(&dir, "config/c.toml"), "c two");
         assert_eq!(places(&files_in(&dir, &["mods"])), ["mods/extra-2.jar"]);
         let kept = kept_settings(&world.ctx, &id);
-        assert_eq!(kept, ["config/a.toml", "mods/extra.jar"]);
-        let mine = world.paths.state.join("content").join(&id).join("mine");
-        assert_eq!(read(&mine, "config/a.toml"), "my a");
+        assert_eq!(kept, ["1.0.0/config/a.toml", "1.0.0/mods/extra.jar"]);
+        // In the folder of the server, under the pack that was left.
+        let mine = dir.join("kept-files");
+        assert_eq!(read(&mine, "1.0.0/config/a.toml"), "my a");
         assert_eq!(
-            std::fs::read(mine.join("mods/extra.jar")).unwrap(),
+            std::fs::read(mine.join("1.0.0/mods/extra.jar")).unwrap(),
             fabric_mod("extra", "1")
         );
+        // Nothing of it is kept among the records of the app.
+        assert!(!world.paths.state.join("content").join(&id).exists());
+        // And none of it is a mod of the server.
+        let listed = world.ctx.contents.list(&id, Kind::Mod).await.unwrap();
+        let listed: Vec<&str> = listed.iter().map(|item| &*item.file).collect();
+        assert_eq!(listed, ["extra-2.jar"]);
         // Of the settings only what the pack changed and the user did not.
         let now = config::load(&dir).unwrap();
         let said = |key: &str| now.get(key).map(String::from);
@@ -3232,8 +3282,10 @@ mod updating {
         assert_eq!(said("server-port"), Some(port));
         assert_eq!(said("level-name").as_deref(), Some("world"));
 
-        // Once more: what is kept keeps its name, and the next gets its own.
+        // Once more: what is kept stays, and the next is under its own pack.
+        // A name that is there already is left as it is.
         write(&dir, "config/a.toml", b"my a again");
+        write(&mine, "2.0.0/config/a.toml", b"put there by hand");
         let three = pack("3.0.0", b"a three", b"c two", b"motd=Pack three\n");
         let changed = world.update(&id, &three).await.unwrap();
         assert_eq!(changed.settings_kept, ["config/a.toml"]);
@@ -3241,10 +3293,32 @@ mod updating {
         let kept = kept_settings(&world.ctx, &id);
         assert_eq!(
             kept,
-            ["config/a (2).toml", "config/a.toml", "mods/extra.jar"]
+            [
+                "1.0.0/config/a.toml",
+                "1.0.0/mods/extra.jar",
+                "2.0.0/config/a (2).toml",
+                "2.0.0/config/a.toml"
+            ]
         );
-        assert_eq!(read(&mine, "config/a.toml"), "my a");
-        assert_eq!(read(&mine, "config/a (2).toml"), "my a again");
+        assert_eq!(read(&mine, "1.0.0/config/a.toml"), "my a");
+        assert_eq!(read(&mine, "2.0.0/config/a.toml"), "put there by hand");
+        assert_eq!(read(&mine, "2.0.0/config/a (2).toml"), "my a again");
+        // The way back of the pack puts the folder of before the update
+        // back: what this update kept is where it was, and what earlier
+        // ones kept is still in its place.
+        let undo = world.backups.undo_of_pack(&id).unwrap();
+        world.backups.undo_pack(&id, &undo, true).await.unwrap();
+        assert_eq!(read(&dir, "config/a.toml"), "my a again");
+        assert_eq!(
+            kept_settings(&world.ctx, &id),
+            [
+                "1.0.0/config/a.toml",
+                "1.0.0/mods/extra.jar",
+                "2.0.0/config/a.toml"
+            ]
+        );
+        assert_eq!(read(&mine, "1.0.0/config/a.toml"), "my a");
+        assert_eq!(read(&mine, "2.0.0/config/a.toml"), "put there by hand");
         assert_eq!(config::load(&dir).unwrap().get("motd"), Some("Mine"));
     }
 
@@ -3297,7 +3371,14 @@ mod updating {
         let a_mod = world.hosted("mods/a-neo.jar", &neoforge_mod("a")).await;
         let mut index = index_of("2.0.0", vec![a_mod]);
         index["dependencies"] = json!({ "minecraft": "1.21.4", "neoforge": "21.4.1" });
-        let changed = world.update(&id, &mrpack(&index, &[])).await.unwrap();
+        let three = mrpack(&index, &[]);
+        // Not unless the user was told that it is for another mod loader.
+        let refused = world.update(&id, &three).await;
+        assert!(matches!(refused, Err(Error::PackOfAnother)), "{refused:?}");
+        assert_eq!(world.config(&id).kind, ServerKind::Fabric);
+        assert_eq!(before_pack(&world, &id).await, 0);
+        let agreed = [Concern::ContentStops];
+        let changed = world.update_as(&id, &three, &agreed).await.unwrap();
 
         // The core is the one the pack names, with all else of the server.
         let now = world.config(&id);
@@ -3932,9 +4013,10 @@ mod updating {
         mrpack(&index_of(number, vec![a_mod]), &inside)
     }
 
-    /// Where the app keeps the files of the user's own of a server.
-    fn mine_of(world: &World, id: &str) -> PathBuf {
-        world.paths.state.join("content").join(id).join("mine")
+    /// Where the files of the user's own are kept that a pack took the place
+    /// of: in the folder of the server.
+    fn kept_of(dir: &Path) -> PathBuf {
+        dir.join("kept-files")
     }
 
     /// Opens a file so that nobody else reads, writes or replaces it.
@@ -3946,48 +4028,6 @@ mod updating {
 
     fn record_file(world: &World, id: &str) -> PathBuf {
         world.paths.state.join("content").join(format!("{id}.json"))
-    }
-
-    #[tokio::test]
-    async fn the_kept_files_go_with_a_server_that_is_taken_off_the_list() {
-        let world = World::new().await;
-        let one = simple(&world, "1.0.0", &[]).await;
-        let two = simple(&world, "2.0.0", &[]).await;
-        // One whose folder is there, with something in the place already, and
-        // one whose folder is away.
-        let mut servers = Vec::new();
-        for _ in 0..2 {
-            let (id, dir) = world.make(&one).await;
-            write(&dir, "config/a.toml", b"my a");
-            let changed = world.update(&id, &two).await.unwrap();
-            assert_eq!(changed.settings_kept, ["config/a.toml"]);
-            assert_eq!(read(&mine_of(&world, &id), "config/a.toml"), "my a");
-            servers.push((id, dir));
-        }
-        let (there, away) = (&servers[0], &servers[1]);
-        write(
-            &there.1,
-            &format!("{WITH_SERVER}/config/a.toml"),
-            b"from before",
-        );
-        let moved = away.1.with_file_name("moved away");
-        std::fs::rename(&away.1, &moved).unwrap();
-
-        for (id, _) in &servers {
-            // As when the user takes it off the list.
-            kept_go_with_server(&world.ctx, id);
-            world.ctx.store.forget(id).unwrap();
-            world.ctx.contents.forget(id);
-        }
-
-        // They are in the folder of the server, beside what was there.
-        let with = there.1.join(WITH_SERVER);
-        assert_eq!(read(&with, "config/a.toml"), "from before");
-        assert_eq!(read(&with, "config/a (2).toml"), "my a");
-        assert!(!mine_of(&world, &there.0).exists());
-        // Without a folder to put them in they stay where they are.
-        assert_eq!(read(&mine_of(&world, &away.0), "config/a.toml"), "my a");
-        assert!(!moved.join(WITH_SERVER).exists());
     }
 
     #[tokio::test]
@@ -4034,9 +4074,33 @@ mod updating {
         assert_eq!(changed.settings_kept, ["config/own.toml"]);
         assert_eq!(changed.mods_kept, ["mods/own.jar"]);
         assert_eq!(read(&dir, "mods/own.jar"), "the pack's mod");
-        let mine = mine_of(&world, &id);
-        assert_eq!(read(&mine, "config/own.toml"), "own");
-        assert_eq!(read(&mine, "mods/own.jar"), "own mod");
+        let mine = kept_of(&dir);
+        assert_eq!(read(&mine, "3.0.0/config/own.toml"), "own");
+        assert_eq!(read(&mine, "3.0.0/mods/own.jar"), "own mod");
+    }
+
+    #[tokio::test]
+    async fn a_jar_of_mine_that_the_pack_brings_stays_on_beside_its_twin() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let (mine, other) = (fabric_mod("own", "1"), fabric_mod("own", "2"));
+        write(&dir, "mods/own.jar", &mine);
+
+        // A pack that brings the very jar, and another of that name off.
+        let more: [(&str, &[u8]); 2] = [
+            ("overrides/mods/own.jar", &mine),
+            ("overrides/mods/own.jar.disabled", &other),
+        ];
+        let two = simple(&world, "2.0.0", &more).await;
+        let changed = world.update(&id, &two).await.unwrap();
+
+        assert_eq!(changed, PackChanged::default());
+        assert_eq!(std::fs::read(dir.join("mods/own.jar")).unwrap(), mine);
+        assert_eq!(
+            std::fs::read(dir.join("mods/own.jar.disabled")).unwrap(),
+            other
+        );
+        assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
     }
 
     #[tokio::test]
@@ -4091,8 +4155,8 @@ mod updating {
         assert_eq!(world.noted(&id)["number"], "1.0.0");
         world.ctx.contents.apply(&world.backups, &id).await.unwrap();
         assert_eq!(world.noted(&id)["number"], "2.0.0");
-        assert_eq!(kept_settings(&world.ctx, &id), ["config/a.toml"]);
-        assert_eq!(read(&mine_of(&world, &id), "config/a.toml"), "my a");
+        assert_eq!(kept_settings(&world.ctx, &id), ["1.0.0/config/a.toml"]);
+        assert_eq!(read(&kept_of(&dir), "1.0.0/config/a.toml"), "my a");
         let undo = world
             .backups
             .undo_of_pack(&id)
@@ -4156,17 +4220,16 @@ mod updating {
         assert!(waits.exists());
     }
 
-    #[tokio::test]
-    async fn a_change_that_was_begun_before_an_update_is_not_done_after_it() {
+    /// Asks for a mod of Modrinth's to be put into the server, whose file
+    /// comes once the gate is opened. What came of it, and whether it is over.
+    async fn puts_later(
+        world: &World,
+        id: &str,
+        gate: &Gate,
+    ) -> (tokio::task::JoinHandle<Result<Done>>, Arc<AtomicBool>) {
         use mcsm_core::content::Edit;
         use mcsm_core::content::choose::Put;
-        let world = World::new().await;
-        let (id, dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
-        // A mod that takes a while to come.
-        let slow = ResponseTemplate::new(200)
-            .set_body_bytes(b"later".to_vec())
-            .set_delay(Duration::from_millis(1500));
-        world.serve("/files/later.jar", slow).await;
+        world.serve_gated("/files/later.jar", b"later", gate).await;
         let version = Version {
             id: "LATER".to_string(),
             project: "later".to_string(),
@@ -4193,29 +4256,34 @@ mod updating {
             over: None,
         });
         let contents = world.ctx.contents.clone();
-        let (backups, server) = (world.backups.clone(), id.clone());
+        let (backups, server) = (world.backups.clone(), id.to_string());
+        let over = Arc::new(AtomicBool::new(false));
+        let ended = over.clone();
         let changing = tokio::spawn(async move {
             let cancel = tokio_util::sync::CancellationToken::new();
             let on: mcsm_core::content::OnBytes = Arc::new(|_, _| {});
-            contents
+            let done = contents
                 .change(&backups, &server, vec![edit], on, cancel)
-                .await
+                .await;
+            ended.store(true, Ordering::SeqCst);
+            done
         });
-        let asked = async {
-            loop {
-                let requests = world.server.received_requests().await.unwrap();
-                let is_it = |request: &wiremock::Request| request.url.path() == "/files/later.jar";
-                if requests.iter().any(is_it) {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        tokio::time::timeout(PATIENCE, asked).await.unwrap();
+        tokio::time::timeout(PATIENCE, gate.asked()).await.unwrap();
+        (changing, over)
+    }
 
-        // Meanwhile the pack is another.
-        let two = simple(&world, "2.0.0", &[]).await;
-        world.update(&id, &two).await.unwrap();
+    #[tokio::test]
+    async fn a_change_that_was_begun_before_an_update_is_not_done_after_it() {
+        let world = World::new().await;
+        // Packs that hold all their files: nothing else is asked of the
+        // server of the test while it keeps the mod back.
+        let (id, dir) = world.make(&first_pack()).await;
+        let gate = Gate::default();
+        let (changing, _) = puts_later(&world, &id, &gate).await;
+
+        // Meanwhile the pack is another. Only then the mod comes.
+        world.update(&id, &second_pack()).await.unwrap();
+        gate.open();
 
         let done = changing.await.unwrap();
         assert!(
@@ -4228,6 +4296,125 @@ mod updating {
     }
 
     #[tokio::test]
+    async fn a_change_that_was_begun_before_a_backup_is_put_back_is_not_done_after_it() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&first_pack()).await;
+        let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
+        let gate = Gate::default();
+        let (changing, over) = puts_later(&world, &id, &gate).await;
+
+        // The mod comes while the files of the backup are moved: what was
+        // asked for is done with it, or is refused, before the next file.
+        let opens = gate.clone();
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            opens.open();
+            let start = Instant::now();
+            while !over.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        *world.hook.lock().unwrap() = Some(hook);
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, &earlier, What::Whole, true);
+        put_back.await.unwrap();
+
+        let done = changing.await.unwrap();
+        assert!(
+            matches!(&done, Err(Error::Changing(of)) if *of == id),
+            "{done:?}"
+        );
+        assert!(!dir.join("mods/later.jar").exists());
+        let waits = world.paths.state.join("content");
+        assert!(!waits.join(format!("{id}.next.json")).exists());
+        assert_eq!(world.noted(&id)["number"], "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn a_note_that_cannot_be_read_keeps_the_server_as_it_is_until_it_can() {
+        use mcsm_core::packs::PackUndo;
+        let world = World::new().await;
+        let (id, dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
+        let notes = world.paths.state.join("undo");
+        let pending = notes.join(format!("{id}.next"));
+
+        // From when the files move something has the note of the update
+        // open. And while the update has its turn, a start does not go by
+        // what is noted: it is refused.
+        let handle = Arc::new(Mutex::new(None));
+        let started = Arc::new(Mutex::new(None));
+        let (keeps, file, starts) = (handle.clone(), pending.clone(), started.clone());
+        let (contents, backups, of) = (
+            world.ctx.contents.clone(),
+            world.backups.clone(),
+            id.clone(),
+        );
+        let runtime = tokio::runtime::Handle::current();
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let start = runtime.block_on(contents.apply(&backups, &of));
+            *starts.lock().unwrap() = Some(start.map(drop));
+            *keeps.lock().unwrap() = Some(held(&file));
+        });
+        *world.hook.lock().unwrap() = Some(hook);
+        let two = simple(&world, "2.0.0", &[]).await;
+        let done = world.update(&id, &two).await;
+
+        assert!(
+            matches!(&done, Err(Error::PackUnsettled(of)) if *of == id),
+            "{done:?}"
+        );
+        let started = started.lock().unwrap().take().unwrap();
+        assert!(started.is_err(), "{started:?}");
+        assert_eq!(read(&dir, "mods/a-2.jar"), "a 2");
+        let length = std::fs::metadata(&pending).unwrap().len();
+        let unsettled = |refused: &dyn std::fmt::Debug, is_it: bool| {
+            assert!(is_it, "{refused:?}");
+            // All notes are as they were.
+            assert_eq!(std::fs::metadata(&pending).unwrap().len(), length);
+            assert!(!notes.join(format!("{id}.json")).exists());
+            assert_eq!(read(&dir, "mods/a-2.jar"), "a 2");
+        };
+        // A start, a change, an update, the way back and a backup that is
+        // put back: none goes on.
+        let refused = world.ctx.contents.apply(&world.backups, &id).await;
+        unsettled(&refused, matches!(refused, Err(Error::PackUnsettled(_))));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let on: mcsm_core::content::OnBytes = Arc::new(|_, _| {});
+        let contents = &world.ctx.contents;
+        let refused = contents
+            .change(&world.backups, &id, Vec::new(), on, cancel)
+            .await;
+        unsettled(&refused, matches!(refused, Err(Error::PackUnsettled(_))));
+        let three = simple(&world, "3.0.0", &[]).await;
+        let refused = world.update(&id, &three).await;
+        unsettled(&refused, matches!(refused, Err(Error::PackUnsettled(_))));
+        let all = world.backups.overview(&id).await.unwrap().manual.backups;
+        let before = all.iter().find(|one| one.cause == Cause::BeforePack);
+        let before = before.unwrap();
+        let undo = PackUndo {
+            name: "Cobble".to_string(),
+            number: Some("1.0.0".to_string()),
+            backup: before.id.clone(),
+            at: before.at,
+            reachable: true,
+        };
+        let refused = world.backups.undo_pack(&id, &undo, true).await;
+        unsettled(&refused, matches!(refused, Err(Error::PackUnsettled(_))));
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, &earlier, What::Whole, true);
+        let refused = put_back.await;
+        unsettled(&refused, matches!(refused, Err(Error::PackUnsettled(_))));
+
+        // Once it can be read, the next start notes it: nothing was lost.
+        *handle.lock().unwrap() = None;
+        world.ctx.contents.apply(&world.backups, &id).await.unwrap();
+        assert_eq!(world.noted(&id)["number"], "2.0.0");
+        assert!(world.backups.undo_of_pack(&id).is_some());
+    }
+
+    #[tokio::test]
     async fn a_whole_backup_brings_back_what_was_noted_of_the_contents_then() {
         let world = World::new().await;
         let one = simple(&world, "1.0.0", &[]).await;
@@ -4235,7 +4422,13 @@ mod updating {
         let (id, dir) = world.make(&one).await;
         let with_one = files_in(&dir, &["mods", "config"]);
         let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
+        // What is noted goes with the backup, inside it: nothing of it stays
+        // in the folder, and nothing is kept beside.
+        let carried = dir.join(".oli-contents.json");
+        assert!(!carried.exists());
         world.update(&id, &two).await.unwrap();
+        assert!(!carried.exists());
+        assert!(!world.paths.state.join("content").join(&id).exists());
         let with_two = files_in(&dir, &["mods", "config"]);
 
         // A backup from before the update, which is not the one of its way
@@ -4245,6 +4438,7 @@ mod updating {
             .restore(&id, Tab::Manual, &earlier, What::Whole, true);
         put_back.await.unwrap();
         assert_eq!(files_in(&dir, &["mods", "config"]), with_one);
+        assert!(!carried.exists());
         assert_eq!(world.noted(&id)["number"], "1.0.0");
         assert_eq!(
             world.noted(&id)["files"]["mods/a-1.jar"],
@@ -4276,6 +4470,50 @@ mod updating {
     }
 
     #[tokio::test]
+    async fn what_lies_in_the_folder_as_noted_of_its_contents_is_checked_before_anything() {
+        let world = World::new().await;
+        let one = simple(&world, "1.0.0", &[]).await;
+        let two = simple(&world, "2.0.0", &[]).await;
+        let (id, dir) = world.make(&one).await;
+        world.update(&id, &two).await.unwrap();
+        let carried = dir.join(".oli-contents.json");
+        let record = std::fs::read(record_file(&world, &id)).unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+
+        // Left by a backup that broke off: it is what is noted, and only
+        // goes, at the next look.
+        let left = json!({ "schema": 1, "server": id, "record": record });
+        std::fs::write(&carried, left.to_string()).unwrap();
+        world.ctx.contents.list(&id, Kind::Mod).await.unwrap();
+        assert!(!carried.exists());
+        assert_eq!(world.noted(&id)["number"], "2.0.0");
+        assert!(world.backups.undo_of_pack(&id).is_some());
+
+        // Of another server, or nothing that can be read: it is not taken
+        // for what is noted. Before the next start it is gone, and what is
+        // there counts as the pack's only as far as the pack has it so.
+        let mut of_another = left.clone();
+        of_another["server"] = json!("another");
+        of_another["record"]["pack"]["number"] = json!("9.9.9");
+        for bad in [of_another.to_string(), "{".to_string()] {
+            std::fs::write(&carried, bad).unwrap();
+            world.ctx.contents.apply(&world.backups, &id).await.unwrap();
+            assert!(!carried.exists());
+            assert_eq!(world.noted(&id)["number"], "2.0.0");
+            assert!(world.backups.undo_of_pack(&id).is_none());
+        }
+
+        // One of this server that says something else is what a whole backup
+        // brought: it is what is noted from then on.
+        let mut brought = left.clone();
+        brought["record"]["pack"]["number"] = json!("1.5.0");
+        std::fs::write(&carried, brought.to_string()).unwrap();
+        world.ctx.contents.apply(&world.backups, &id).await.unwrap();
+        assert!(!carried.exists());
+        assert_eq!(world.noted(&id)["number"], "1.5.0");
+    }
+
+    #[tokio::test]
     async fn after_a_backup_without_what_was_noted_what_is_there_is_the_users() {
         let world = World::new().await;
         // A mod that says which one it is, as mods do.
@@ -4292,10 +4530,12 @@ mod updating {
         };
         let (one, two) = (pack("1.0.0").await, pack("2.0.0").await);
         let (id, dir) = world.make(&one).await;
+        // As a backup that a version of the app from before made: what is
+        // noted could not be put into it.
+        let carried = dir.join(".oli-contents.json");
+        std::fs::create_dir(&carried).unwrap();
         let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
-        // As a backup that a version of the app from before made.
-        let noted_then = world.paths.state.join("content").join(&id);
-        let _ = std::fs::remove_dir_all(noted_then.join("backups"));
+        std::fs::remove_dir(&carried).unwrap();
         world.update(&id, &two).await.unwrap();
 
         let put_back = world
@@ -4319,9 +4559,10 @@ mod updating {
         assert_eq!(changed.mods_kept, ["mods/a-1.jar"]);
         assert_eq!(read(&dir, "config/a.toml"), "of 2");
         assert_eq!(places(&files_in(&dir, &["mods"])), ["mods/a-2.jar"]);
-        let mine = mine_of(&world, &id);
-        assert_eq!(read(&mine, "config/a.toml"), "of 1");
-        let kept = std::fs::read(mine.join("mods/a-1.jar")).unwrap();
+        assert!(!carried.exists());
+        let mine = kept_of(&dir);
+        assert_eq!(read(&mine, "2.0.0/config/a.toml"), "of 1");
+        let kept = std::fs::read(mine.join("2.0.0/mods/a-1.jar")).unwrap();
         assert_eq!(kept, fabric_mod("a", "1"));
     }
 
@@ -4361,11 +4602,12 @@ mod updating {
         let CanUpdate::Yes { concerns, .. } = can else {
             panic!("{can:?}");
         };
-        assert_eq!(concerns, [Concern::JavaDoesNotFit]);
+        assert_eq!(concerns, [Concern::ContentStops, Concern::JavaDoesNotFit]);
 
         // Unless the user was told, nothing is stopped or changed.
         world.run(&id).await;
-        let refused = world.backups.update_pack(&id, three.clone(), &[], true);
+        let agreed = [Concern::ContentStops];
+        let refused = world.backups.update_pack(&id, three.clone(), &agreed, true);
         let refused = refused.await;
         assert!(
             matches!(&refused, Err(Error::Changing(of)) if *of == id),
@@ -4378,7 +4620,7 @@ mod updating {
         // The server ends, and Java is the tool again that makes a core.
         world.ends(&id).await;
 
-        let agreed = [Concern::JavaDoesNotFit];
+        let agreed = [Concern::ContentStops, Concern::JavaDoesNotFit];
         let updated = world.backups.update_pack(&id, three, &agreed, true).await;
         updated.unwrap();
         let now = world.config(&id);
@@ -4467,24 +4709,104 @@ mod updating {
     }
 
     #[tokio::test]
-    async fn the_room_for_what_is_kept_is_asked_before_the_server_is_stopped() {
+    async fn the_room_for_what_is_kept_is_in_the_one_sum_of_its_drive() {
         let world = World::new().await;
         let (id, dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
-        write(&dir, "config/a.toml", b"my a");
-        world.run(&id).await;
-        // The drive of the app's records is full.
-        *world.free_state.lock().unwrap() = Some(0);
-
         let two = simple(&world, "2.0.0", &[]).await;
-        let refused = world.update(&id, &two).await;
+        // What an update says it needs, on a drive that has room to have
+        // the pack and none to exchange it.
+        let need = async || {
+            *world.free.lock().unwrap() = Some((256 << 20) + 50_000);
+            let refused = world.update(&id, &two).await;
+            *world.free.lock().unwrap() = None;
+            assert_eq!(before_pack(&world, &id).await, 0);
+            match refused {
+                Err(Error::NoRoom { need, .. }) => need,
+                other => panic!("{other:?}"),
+            }
+        };
+        const SIZE: u64 = 200_000;
+        let large = vec![7u8; SIZE as usize];
+        write(&dir, "plugins/filler.txt", &large);
+        let before = need().await;
 
+        // A mod of the user's own may be kept: once more in the folder.
+        write(&dir, "mods/mine.jar", &large);
+        let with_mine = need().await;
+        assert!(with_mine - before >= 2 * SIZE, "{before} {with_mine}");
+
+        // The same of a jar of the pack that the user put another in the
+        // place of: by what it holds it is not the pack's.
+        std::fs::remove_file(dir.join("mods/mine.jar")).unwrap();
+        write(&dir, "mods/a-1.jar", &large);
+        let with_changed = need().await;
         assert!(
-            matches!(refused, Err(Error::DiskFull { .. })),
-            "{refused:?}"
+            with_changed - before >= 2 * SIZE - 3,
+            "{before} {with_changed}"
         );
-        assert!(matches!(world.state(&id), RunState::Running { .. }));
+        assert_eq!(std::fs::read(dir.join("mods/a-1.jar")).unwrap(), large);
+    }
+
+    #[tokio::test]
+    async fn a_pack_for_another_loader_or_project_than_was_chosen_is_refused() {
+        let world = World::new().await;
+        let inside: [(&str, &[u8]); 1] = [("overrides/mods/a.jar", b"a")];
+        let one = mrpack(&index_of("1.0.0", Vec::new()), &inside);
+        let (first, _) = listed_version(&world, ("ONE", "PROJECT", "fabric", 1), &one).await;
+        let source = |version: &Version| Source::Modrinth {
+            project: "PROJECT".to_string(),
+            version: version.clone(),
+        };
+        let (id, _) = world.make_of(source(&first)).await;
+        assert_eq!(world.config(&id).kind, ServerKind::Fabric);
+
+        // A version that is listed for the mod loader of the server, and
+        // whose file is for another: it is not what was chosen, whatever the
+        // user agreed to.
+        let mut index = index_of("2.0.0", Vec::new());
+        index["dependencies"] = json!({ "minecraft": "1.21.4", "neoforge": "21.4.1" });
+        let neo = mrpack(&index, &inside);
+        let (listed, _) = listed_version(&world, ("TWO", "PROJECT", "fabric", 2), &neo).await;
+        let all = [
+            Concern::ContentStops,
+            Concern::OlderVersion,
+            Concern::JavaDoesNotFit,
+        ];
+        let update = async |version: &Version, agreed: &[Concern]| {
+            let to = source(version);
+            world.backups.update_pack(&id, to, agreed, true).await
+        };
+        let refused = update(&listed, &all).await;
+        assert!(matches!(refused, Err(Error::PackOfAnother)), "{refused:?}");
+        let can = world.backups.can_update_pack(&id, &source(&listed)).await;
+        assert!(
+            matches!(can, CanUpdate::No(Error::PackOfAnother)),
+            "{can:?}"
+        );
+
+        // One that is listed for both is for another than the server has:
+        // the user is told, and nothing is done unless they agreed.
+        let mut both = listed.clone();
+        both.loaders = vec!["fabric".to_string(), "neoforge".to_string()];
+        let can = world.backups.can_update_pack(&id, &source(&both)).await;
+        let CanUpdate::Yes { concerns, .. } = can else {
+            panic!("{can:?}");
+        };
+        assert_eq!(concerns, [Concern::ContentStops]);
+        let refused = update(&both, &[]).await;
+        assert!(matches!(refused, Err(Error::PackOfAnother)), "{refused:?}");
+
+        // Nor one of another project than the one that was chosen.
+        let mut other = both.clone();
+        other.project = "OTHER".to_string();
+        let refused = update(&other, &all).await;
+        assert!(matches!(refused, Err(Error::PackOfAnother)), "{refused:?}");
+        assert_eq!(world.config(&id).kind, ServerKind::Fabric);
         assert_eq!(before_pack(&world, &id).await, 0);
-        assert_eq!(read(&dir, "config/a.toml"), "my a");
+
+        // Chosen as what it is, it comes.
+        update(&both, &[Concern::ContentStops]).await.unwrap();
+        assert_eq!(world.config(&id).kind, ServerKind::NeoForge);
     }
 
     #[tokio::test]
@@ -4656,8 +4978,9 @@ mod updating {
             (true, Moment::Settling, 2),
             (true, Moment::Settling, 3),
         ];
-        // Two mods and two files go, and two mods, a file and a folder come.
-        for number in 1..=8 {
+        // Two mods and two files go, and two mods, a file, a folder and the
+        // folder of what is kept come.
+        for number in 1..=9 {
             ends.push((false, Moment::Moving, number));
             ends.push((false, Moment::Moved, number));
         }
@@ -4733,12 +5056,14 @@ mod updating {
             let back = world.backups.undo_of_pack(&id);
             assert_eq!(back.is_some(), has_new, "{name}");
             // The file of the user's that the new pack took the place of is
-            // kept once that pack is there, and never lost.
+            // kept in the folder while that pack is there: it came with it.
             let kept = kept_settings(&world.ctx, &id);
-            match has_new || undo {
-                true => assert_eq!(kept, ["config/a.toml"], "{name}"),
+            match has_new {
+                true => assert_eq!(kept, ["1.0.0/config/a.toml"], "{name}"),
                 false => assert_eq!(kept, [""; 0], "{name}"),
             }
+            // And what a backup carries of what is noted is not left there.
+            assert!(!dir.join(".oli-contents.json").exists(), "{name}");
             assert_eq!(read(&dir, "world/region/r.0.0.mca"), "played", "{name}");
 
             // And it goes on from there, either way.
@@ -4757,6 +5082,9 @@ mod updating {
             assert_eq!(pack_in(&dir), with_the_first(), "{name}");
             assert_eq!(world.noted(&id)["number"], "1.0.0", "{name}");
             assert!(world.backups.undo_of_pack(&id).is_none(), "{name}");
+            assert_eq!(kept_settings(&world.ctx, &id), [""; 0], "{name}");
+            assert_eq!(read(&dir, "config/a.toml"), "my own", "{name}");
+            assert!(!dir.join(".oli-contents.json").exists(), "{name}");
         });
     }
 }

@@ -10,8 +10,9 @@
 //! of its contents is of that one. Taking it back is putting that backup back.
 //!
 //! What the user changed, put in or took out themselves is theirs. A file of
-//! theirs that a file of the pack takes the place of is kept among the records
-//! of the app, in `content\<id>\mine`, and named. In doubt a file is the user's.
+//! theirs that a file of the pack takes the place of is kept in the folder of
+//! the server, in `kept-files`, and named: it comes there with the same
+//! exchange. In doubt a file is the user's.
 
 mod jars;
 mod kept;
@@ -55,17 +56,16 @@ use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Rewritten, SwapStep, Unit, is_unfinished, read_whole,
     spot, unwritten,
 };
-use crate::files::handles::{failed, is_link, move_new, open_plain};
+use crate::files::handles::{failed, is_link, open_plain};
 use crate::install::{CoreWant, Stage as Folder, Tools, launch_files, noted_core};
 use crate::java::windows_name;
 use crate::model::{ArclightLoader, JavaChoice, Server, ServerConfig, ServerKind};
-use crate::paths::{is_file_name, is_stored_name};
+use crate::paths::dir_name;
 use crate::{CoreCtx, Error, Result};
 
 use jars::{JARS, Jar, jar_slot, jars_in};
-pub(crate) use kept::{Kept, adopt_left, keep_mine, unkeep};
-use kept::{Mine, copy_checked, sha512_of};
-pub use kept::{WITH_SERVER, forget_kept_settings, kept_go_with_server, kept_settings};
+pub use kept::{KEPT_DIR, forget_kept_settings, kept_dir, kept_settings};
+use kept::{copy_checked, numbered, sha512_of};
 
 /// The setting that names the world, which an update never changes.
 const LEVEL_NAME: &str = "level-name";
@@ -265,7 +265,10 @@ impl Backups {
     /// `agreed` is what [`Self::can_update_pack`] told as its concerns and
     /// the user agreed to. If there is another to be said of the pack once it
     /// is read, nothing is downloaded, stopped or changed, and it is
-    /// [`Error::Changing`]. [`Error::PackUnsettled`] if the pack is there and
+    /// [`Error::Changing`]. A pack for another mod loader than the server
+    /// has is told as [`Concern::ContentStops`]; unless that was agreed to,
+    /// and for a file of another project or mod loader than the version of
+    /// Modrinth's that was chosen, it is [`Error::PackOfAnother`]. [`Error::PackUnsettled`] if the pack is there and
     /// what is noted of it could not be written: that is done before anything
     /// else is changed in the server, and nothing was lost.
     pub async fn update_pack(
@@ -326,7 +329,7 @@ impl Backups {
         }
         // Not over what waits for the next start, which is of the new pack.
         let (this, server) = (self.clone(), id.to_string());
-        blocking(move || this.ctx.contents.hold_for_exchange(&server).map(drop)).await?;
+        blocking(move || this.ctx.contents.refuse_waiting(&server).map(drop)).await?;
         let (server, backup, at) = (id.to_string(), undo.backup.clone(), undo.at);
         self.run(id, Work::Restore, move |this, job| {
             pack_undone(this, job, &server, (&backup, at), may_stop)
@@ -345,12 +348,13 @@ impl Backups {
         let turn = self.turn_now(id);
         let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         settle(self, id)?;
-        mend_restored(self, id);
+        // Nor by what a whole backup brought of what is noted.
+        self.ctx.contents.adopt_carried(id)?;
         drop(turn);
         let state = &self.ctx.paths.state;
         let contents = &self.ctx.contents;
         // Not over what waits for the next start.
-        drop(contents.hold_for_exchange(id)?);
+        drop(contents.refuse_waiting(id)?);
         self.ctx.store.with_server(id, |server| {
             if is_unfinished(state, id, &server.dir) {
                 return Err(Error::RestoreUnfinished(id.to_string()));
@@ -370,50 +374,10 @@ impl Backups {
     }
 }
 
-/// Brings what is noted of the contents of a server up to the whole backup
-/// that was put back into it just now, and removes the way back of the last
-/// update of its modpack: the folder is of another moment. With `backup`
-/// the folder is known to be the one of that backup, and what was noted when
-/// it was made is what is noted again. Without it, or for a backup that
-/// nothing was noted with, the pack no longer counts as its own what is not
-/// there as the pack has it: what is on the disk is the user's in doubt.
-pub(crate) fn after_restore(this: &Backups, id: &str, backup: Option<&str>) {
-    let contents = &this.ctx.contents;
-    let Some(dir) = this.ctx.store.dir(id) else {
-        return;
-    };
-    let noted = backup.and_then(|backup| contents.noted_at_backup(id, backup));
-    let mut record = match noted {
-        Some(record) => record,
-        None => claiming_what_is_there(contents.record_now(id), &dir),
-    };
-    // What the last change kept to be taken back is of other files.
-    record.last_change = None;
-    if let Err(error) = contents.replace_record(id, record) {
-        // Tried again before anything else is done with the contents.
-        tracing::warn!(
-            server = id,
-            kind = error.kind(),
-            "what is noted of the contents stays"
-        );
-        return;
-    }
-    crate::core_change::forget_pack_undo(&this.ctx.paths.state, id);
-    contents.unmark_restored(id);
-}
-
-/// [`after_restore`] for a whole backup of which it was not noted to its end
-/// that it was put back: nobody knows any more whether it came. Only for
-/// whoever has the turn of the server.
-pub(crate) fn mend_restored(this: &Backups, id: &str) {
-    if this.ctx.contents.is_marked_restored(id) && !this.restore_unfinished(id) {
-        after_restore(this, id, None);
-    }
-}
-
 /// The record without what its modpack no longer has in the folder `dir` as
-/// the pack brought it, on or off.
-fn claiming_what_is_there(mut record: Record, dir: &Path) -> Record {
+/// the pack brought it, on or off: after a whole backup that carried nothing
+/// of what was noted, what is on the disk is the user's in doubt.
+pub(crate) fn claiming_what_is_there(mut record: Record, dir: &Path) -> Record {
     let Some(mut note) = pack_of(&record) else {
         return record;
     };
@@ -605,6 +569,19 @@ async fn opened(
         loader: config.loader.filter(|_| pack.kind == config.kind),
         game: pack.game.clone(),
     };
+    // The file is what was chosen: of that project, and for a mod loader
+    // that the version is listed for.
+    if let Source::Modrinth { project, version } = to {
+        let loaders = fit(wish.kind, wish.loader, &wish.game, Kind::Mod);
+        let is_listed = version.loaders.is_empty()
+            || loaders.is_none_or(|fit| {
+                let mut listed = version.loaders.iter();
+                listed.any(|loader| fit.loaders.contains(&loader.as_str()))
+            });
+        if version.project != *project || !is_listed {
+            return Err(Error::PackOfAnother);
+        }
+    }
     // Which mods Arclight loads is the user's to say, and was said for the
     // server: no pack tells it.
     if wish.kind == ServerKind::Arclight && wish.loader.is_none() {
@@ -651,6 +628,11 @@ async fn concerns_of(
     if !names_other {
         return concerns;
     }
+    // For another mod loader: the mods of the user's own stop, and it is
+    // another pack than a look at the list may have told.
+    if wish.kind != config.kind {
+        concerns.push(Concern::ContentStops);
+    }
     if crate::backup::is_newer(&config.game, &wish.game, &this.ctx.catalog) {
         concerns.push(Concern::OlderVersion);
     }
@@ -694,7 +676,11 @@ async fn fetch(
     // What is to be said of it first was said, or nothing is done: before
     // anything is downloaded, and long before the server is stopped.
     let concerns = concerns_of(&this, config, &wish, pack.build.as_ref(), names_other).await;
-    if concerns.iter().any(|concern| !agreed.contains(concern)) {
+    let is_agreed = |concern: &Concern| agreed.contains(concern);
+    if concerns.contains(&Concern::ContentStops) && !is_agreed(&Concern::ContentStops) {
+        return Err(Error::PackOfAnother);
+    }
+    if !concerns.iter().all(is_agreed) {
         return Err(Error::Changing(id.clone()));
     }
 
@@ -994,10 +980,9 @@ fn updated(
             refuse_folders(&resolved(&server.dir)?, &ready.list)?;
             can_start(server, &ready.launch)?;
         }
-        let copies = check_kept_room(this, server, &had)?;
-        check_rooms(this, server, &had, copies)
+        check_rooms(this, server, &had, kept_room(server, &had))
     })?;
-    drop(contents.hold_for_exchange(id)?);
+    drop(contents.refuse_waiting(id)?);
     job.check()?;
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
@@ -1005,7 +990,6 @@ fn updated(
     // into the folder for the user, and nothing is asked of its contents.
     let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
     let _unchanged = contents.hold_for_exchange(id)?;
-    contents.exchanges_now(id);
     // Not over an exchange that was broken off: what that put aside would be
     // lost.
     let (_, kept) = recover_one(this, id).map_err(|error| {
@@ -1037,15 +1021,15 @@ fn updated(
     Ok(changed)
 }
 
-/// Fails unless the drive of the app's records has room for the files of the
-/// user's own that the new pack may take the place of, which are kept there:
-/// every file that is kept by the table of [`decide`] as it is now, and at
-/// most every mod and plugin that the old pack did not bring. Gives how much mods of the user's
-/// own take that are copied in the folder of the server to be turned off,
-/// which is at most all of them, if the pack comes with another core.
-fn check_kept_room(this: &Backups, server: &Server, had: &Fetched) -> Result<u64> {
+/// How much the files of the user's own take at most that the new pack may
+/// take the place of, which are kept in the folder of the server: every file
+/// that is kept by the table of [`decide`] as it is now, and every mod and
+/// plugin that is not as the old pack brought it. Those are counted once
+/// more where the pack comes with another core: they may be copied to be
+/// turned off.
+fn kept_room(server: &Server, had: &Fetched) -> u64 {
     let root = &server.dir;
-    let size_at = |file: PathBuf| {
+    let size_at = |file: &Path| {
         let found = std::fs::symlink_metadata(file).ok();
         found
             .filter(|found| found.is_file())
@@ -1065,13 +1049,18 @@ fn check_kept_room(this: &Backups, server: &Server, had: &Fetched) -> Result<u64
         };
         let was = noted.get(&at.to_lowercase()).copied();
         if decide(was, Some(has), Some(*new)) == Decision::TakeAndKeepMine {
-            files = files.saturating_add(size_at(file));
+            files = files.saturating_add(size_at(&file));
         }
     }
+    // The pack's own by what it holds, on or off: a jar that the user put in
+    // the place of one is theirs.
     let key = |folder: &str, name: &str| format!("{folder}/{name}").to_lowercase();
-    let of_pack = had.looked.note.files.keys();
-    let of_pack = of_pack.filter_map(|at| jar_slot(at).map(|(folder, name, _)| key(folder, name)));
-    let of_pack: HashSet<String> = of_pack.collect();
+    let mut of_pack: HashMap<String, Vec<Sha512>> = HashMap::new();
+    for (at, sha512) in old {
+        if let Some((folder, name, _)) = jar_slot(at) {
+            of_pack.entry(key(folder, name)).or_default().push(*sha512);
+        }
+    }
     let mut own = 0u64;
     for folder in JARS {
         for entry in std::fs::read_dir(root.join(folder))
@@ -1081,26 +1070,29 @@ fn check_kept_room(this: &Backups, server: &Server, had: &Fetched) -> Result<u64
         {
             let name = entry.file_name().to_string_lossy().into_owned();
             let at = format!("{folder}/{name}");
-            let slot = jar_slot(&at);
-            if slot.is_some_and(|(folder, name, _)| !of_pack.contains(&key(folder, name))) {
-                own = own.saturating_add(size_at(entry.path()));
+            let Some((folder, name, _)) = jar_slot(&at) else {
+                continue;
+            };
+            let noted = of_pack.get(&key(folder, name));
+            let is_packs = noted.is_some_and(|noted| {
+                sha512_of(&entry.path()).is_ok_and(|has| noted.contains(&has))
+            });
+            if !is_packs {
+                own = own.saturating_add(size_at(&entry.path()));
             }
         }
     }
-    let kept = files.saturating_add(own);
-    if kept > 0 {
-        let records = this.ctx.paths.state.join("content");
-        check_free(&*this.options.free_disk, &records, kept)?;
-    }
-    Ok(if had.core.is_some() { own } else { 0 })
+    let copies = if had.core.is_some() { own } else { 0 };
+    files.saturating_add(own).saturating_add(copies)
 }
 
-/// Fails unless there is room for the backup, and for the new pack and core in
-/// the folder of the server. What is put aside takes none: it is only renamed.
-fn check_rooms(this: &Backups, server: &Server, had: &Fetched, copies: u64) -> Result<()> {
+/// Fails unless there is room for the backup, and for the new pack and core
+/// and what is `kept` of the user's files in the folder of the server: one
+/// sum for each drive. What is put aside takes none: it is only renamed.
+fn check_rooms(this: &Backups, server: &Server, had: &Fetched, kept: u64) -> Result<()> {
     let core = had.core.iter().flat_map(|had| &had.ready.list.files);
     let comes = core.fold(had.bytes, |sum, file| sum.saturating_add(file.size));
-    let comes = comes.saturating_add(copies);
+    let comes = comes.saturating_add(kept);
     let whole = whole_bytes(server)?;
     let home = this.home(&server.config.id)?;
     let root = resolved(&server.dir)?;
@@ -1141,9 +1133,6 @@ fn exchanged(
     way_back(server, Some(&held))?;
     job.check()?;
 
-    // What an earlier try set aside and nobody settled may be all there is
-    // of it.
-    adopt_left(state, id);
     let begun = swap_in(this, id, &root).new_folder(Purpose::Pack)?;
     let prepared = || {
         job.stage(Stage::Copying);
@@ -1192,7 +1181,6 @@ fn exchanged(
                 number: had.looked.note.number.clone(),
                 before: laid.before,
                 after: laid.after,
-                kept: laid.kept,
             },
         };
         note_pack_pending(state, server, pending)?;
@@ -1206,7 +1194,6 @@ fn exchanged(
             // Nothing of the server was touched.
             begun.discard();
             forget_pending(state, id);
-            unkeep(state, id);
             return Err(error);
         }
     };
@@ -1244,9 +1231,6 @@ struct Laid {
     /// What is noted of the contents now, and once the pack is there.
     before: Record,
     after: Record,
-    /// The files of the user's own that are set aside, as they are named
-    /// there.
-    kept: Vec<Kept>,
     changed: PackChanged,
 }
 
@@ -1295,7 +1279,6 @@ impl Laying<'_> {
     fn lay(&self) -> Result<Laid> {
         let (root, had) = (self.root, self.had);
         let id = &self.server.config.id;
-        let state = &self.this.ctx.paths.state;
         let before = self.this.ctx.contents.record_now(id);
         let mut after = before.clone();
         let old = &had.looked.note;
@@ -1321,7 +1304,6 @@ impl Laying<'_> {
         let is_left = |at: &str| in_world(at) || in_core(at) || is_settings(at) || is_refused(at);
 
         let mut places = Places::default();
-        let mut mine = Mine::new(state, id)?;
         let mut changed = PackChanged::default();
         let mut came = Vec::new();
         // The files of the new pack, by their places there, that the user has
@@ -1430,12 +1412,14 @@ impl Laying<'_> {
                 None => new.on,
             };
             for (at, jar) in disk.iter().enumerate() {
-                if is_packs(jar) || gone.contains(&at) || !jar.is_same(new) {
+                // Not the one that is the file of another of the new pack.
+                let is_left = is_packs(jar) || gone.contains(&at) || taken.contains(&at);
+                if is_left || !jar.is_same(new) {
                     continue;
                 }
                 // The user's own, which the pack brings itself by now.
                 let place = self.spelled(&jar.place(jar.on))?;
-                mine.keep(self.root, &place)?;
+                self.keep(&mut places, &mut came, &place)?;
                 changed.mods_kept.push(place.clone());
                 places.goes(&place);
                 after.forget_jar(&jar.place(true), &jar.sha512);
@@ -1559,7 +1543,7 @@ impl Laying<'_> {
                 Decision::Remove => places.goes(&found.at),
                 decision => {
                     if decision == Decision::TakeAndKeepMine {
-                        mine.keep(root, &found.at)?;
+                        self.keep(&mut places, &mut came, &found.at)?;
                         changed.settings_kept.push(found.at.clone());
                     }
                     if found.is_there {
@@ -1603,7 +1587,6 @@ impl Laying<'_> {
             came,
             before,
             after,
-            kept: mine.kept,
             changed,
         })
     }
@@ -1621,6 +1604,32 @@ impl Laying<'_> {
         let from = path_of(self.had.stage.dir(), from);
         copy_checked(&from, &path_of(self.new, to), sha512)?;
         came.push((to.to_string(), *sha512));
+        Ok(())
+    }
+
+    /// Copies the file of the user's own at `at` of the server folder to
+    /// where it is kept, in the folder of what comes: under the pack that is
+    /// left, at the place it has, by a name that nothing has there. It comes
+    /// with the pack, by the same exchange.
+    fn keep(&self, places: &mut Places, came: &mut Vec<(String, Sha512)>, at: &str) -> Result<()> {
+        self.job.check()?;
+        let from = path_of(self.root, at);
+        let sha512 = sha512_of(&from).map_err(|error| failed(&from, error))?;
+        let left = &self.had.looked.note;
+        let pack = dir_name(left.number.as_deref().unwrap_or(&left.name), &|_| false);
+        let mut nth = 1;
+        let (to, found) = loop {
+            let to = format!("{KEPT_DIR}/{pack}/{}", numbered(at, nth));
+            let found = spot(self.root, &to)?;
+            let comes = std::fs::symlink_metadata(path_of(self.new, &to)).is_ok();
+            if !found.is_there && !comes {
+                break (to, found);
+            }
+            nth += 1;
+        };
+        copy_checked(&from, &path_of(self.new, &to), &sha512)?;
+        came.push((to.clone(), sha512));
+        places.comes(&found.at, &to);
         Ok(())
     }
 

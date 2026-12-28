@@ -182,9 +182,22 @@ impl<'de> Deserialize<'de> for Sha512 {
 /// Told how far a transfer is: the bytes done, and all of them if known.
 pub type OnBytes = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
-/// The folder among what is noted of the contents of a server in which it is
-/// kept what was noted when each of its whole backups was made.
-pub(crate) const AT_BACKUPS: &str = "backups";
+/// The file in the folder of a server in which a whole backup carries what is
+/// noted of its contents. It lies there only while the backup is made, and
+/// after such a backup was put back, until it is looked at.
+pub const CARRIED: &str = ".oli-contents.json";
+
+/// More than what is noted of the largest pack takes.
+const MAX_CARRIED: u64 = 128 << 20;
+
+/// What [`CARRIED`] holds: without a record it says that a whole backup was
+/// put back that carried none.
+#[derive(Serialize, Deserialize)]
+struct Carried {
+    schema: u32,
+    server: String,
+    record: Option<Record>,
+}
 
 /// Names one mod, plugin or data pack of a server: where its file is below the
 /// server's folder while it is on, such as `mods/a.jar`, so that it keeps the
@@ -442,6 +455,9 @@ struct Held {
     /// How often the folder of the server was exchanged as a whole, or was
     /// about to be: what was looked at before is of other files.
     exchanged: std::sync::atomic::AtomicU64,
+    /// Whether a whole backup that is being made has what is noted in the
+    /// folder of the server. Held by whoever looks for it there.
+    carried: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -537,7 +553,6 @@ impl Contents {
             );
         }
         self.forget_changes(id);
-        self.unmark_restored(id);
         self.tell();
     }
 
@@ -584,89 +599,138 @@ impl Contents {
         written
     }
 
-    /// Where it is kept what was noted of the contents when the whole backup
-    /// `backup` of a server was made.
-    fn at_backup(&self, id: &str, backup: &str) -> Option<PathBuf> {
-        let name = format!("{backup}.json");
-        let is_named = is_file_name(id) && is_file_name(&name);
-        is_named.then(|| {
-            self.state
-                .join("content")
-                .join(id)
-                .join(AT_BACKUPS)
-                .join(name)
-        })
-    }
-
-    /// Notes what is noted of the contents of a server now as that of the
-    /// moment its whole backup `backup` is of, so that it comes back with
-    /// the backup. `there` are the whole backups the server has: what was
-    /// noted with others is removed. It only helps: a backup without it is
-    /// put back all the same.
-    pub(crate) fn note_at_backup(&self, id: &str, backup: &str, there: Option<&[String]>) {
-        let Some(file) = self.at_backup(id, backup) else {
-            return;
+    /// Puts what is noted of the contents of a server into its folder `dir`,
+    /// for the whole backup that is made now, so that it comes back with it.
+    /// Whether it lies there. It only helps: a backup without it is put back
+    /// all the same. Only for whoever has the turn of the server.
+    pub(crate) fn carry(&self, id: &str, dir: &Path) -> bool {
+        let held = self.held(id);
+        let mut carried = lock(&held.carried);
+        let file = dir.join(CARRIED);
+        let said = Carried {
+            schema: 1,
+            server: id.to_string(),
+            record: Some(self.record_now(id)),
         };
-        let record = self.record_now(id);
-        let written = file.parent().map_or(Ok(()), |folder| {
-            std::fs::create_dir_all(folder)
-                .map_err(|error| crate::files::handles::failed(folder, error))
-        });
-        if let Err(error) = written.and_then(|()| write_json(&file, &record)) {
+        // Never over what is no file of the app's.
+        let free = !matches!(std::fs::symlink_metadata(&file), Ok(found) if !is_plain(&found));
+        *carried = free && write_json(&file, &said).is_ok();
+        if !*carried {
             tracing::warn!(
                 server = id,
-                kind = error.kind(),
-                "what is noted of the contents is not kept with the backup"
+                "what is noted of the contents does not go with the backup"
             );
         }
-        let (Some(there), Some(folder)) = (there, file.parent()) else {
-            return;
+        *carried
+    }
+
+    /// Removes what [`Self::carry`] put into the folder, once the backup is
+    /// made or given up. What stays is the same as what is noted, and goes
+    /// with the next look.
+    pub(crate) fn carried_enough(&self, id: &str, dir: &Path) {
+        let held = self.held(id);
+        let mut carried = lock(&held.carried);
+        if std::mem::take(&mut *carried) {
+            let _ = std::fs::remove_file(dir.join(CARRIED));
+        }
+    }
+
+    /// Looks for what a whole backup carried of what is noted of the
+    /// contents, in the folder of the server, before anything else is done
+    /// with them. If it is of this server and says something else than is
+    /// noted, a backup was put back: it is what is noted from now on, and
+    /// what the last change and the last update of the modpack kept to be
+    /// taken back is of other files. If it says nothing that can be taken,
+    /// what is there is the pack's only as far as the pack has it so, see
+    /// [`crate::packs::claiming_what_is_there`]. Then the file goes. Each
+    /// step can be done again, in this order.
+    ///
+    /// Nothing is done while a backup has it there, or while the folder is
+    /// between two: which it will be is seen when it is whole.
+    pub(crate) fn adopt_carried(&self, id: &str) -> crate::Result<()> {
+        let held = self.held(id);
+        let carried = lock(&held.carried);
+        let Some(dir) = self.store.dir(id).filter(|_| !*carried) else {
+            return Ok(());
         };
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let of = name.strip_suffix(".json").unwrap_or(&name);
-            if !there.iter().any(|backup| backup == of) {
-                let _ = std::fs::remove_file(entry.path());
+        let file = dir.join(CARRIED);
+        match std::fs::symlink_metadata(&file) {
+            Ok(found) if is_plain(&found) => {}
+            // What is no file is none of the app's.
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(crate::files::handles::failed(&file, error)),
+        }
+        if crate::exchange::is_unfinished(&self.state, id, &dir) {
+            return Ok(());
+        }
+        // Anybody could have written it.
+        let bytes = crate::exchange::read_whole(&file, MAX_CARRIED);
+        let bytes = match bytes {
+            Ok(bytes) => bytes.unwrap_or_default(),
+            Err(Error::Io { source, .. }) if source.kind() == ErrorKind::FileTooLarge => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let said = serde_json::from_slice::<Carried>(&bytes).ok();
+        let said = said.filter(|said| said.schema == 1 && said.server == id);
+        let now = self.record_now(id);
+        let record = match said.and_then(|said| said.record) {
+            // Left by a backup that broke off.
+            Some(record) if record == now => None,
+            Some(record) => Some(record),
+            None => Some(crate::packs::claiming_what_is_there(now, &dir)),
+        };
+        if let Some(mut record) = record {
+            record.last_change = None;
+            self.replace_record(id, record)?;
+            crate::core_change::forget_pack_undo(&self.state, id)?;
+        }
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(crate::files::handles::failed(&file, error))
             }
+            _ => Ok(()),
         }
     }
 
-    /// What was noted of the contents of a server when its whole backup
-    /// `backup` was made, if that was kept and can be read.
-    pub(crate) fn noted_at_backup(&self, id: &str, backup: &str) -> Option<Record> {
-        read_json(&self.at_backup(id, backup)?).ok().flatten()
-    }
-
-    /// Where it is written down that a whole backup is being put back into a
-    /// server, until what is noted of its contents is of that backup.
-    fn restored_file(&self, id: &str) -> Option<PathBuf> {
-        let name = format!("{id}.restored");
-        is_file_name(&name).then(|| self.state.join("content").join(name))
-    }
-
-    /// Writes down that a whole backup is put back into the server from now
-    /// on: until [`Self::unmark_restored`], what is noted of its contents may
-    /// be of other files than it has.
-    pub(crate) fn mark_restored(&self, id: &str) -> crate::Result<()> {
-        let file = self.restored_file(id);
-        let file = file.ok_or_else(|| crate::Error::BadName(id.to_string()))?;
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder)
-                .map_err(|error| crate::files::handles::failed(folder, error))?;
+    /// Sees to it that the folder `new`, into which a whole backup of the
+    /// server was unpacked, says what is noted of its contents: what it
+    /// carries of this server stays, and in the place of anything else it is
+    /// said that the backup carried nothing.
+    pub(crate) fn check_carried(new: &Path, id: &str) -> crate::Result<()> {
+        let file = new.join(CARRIED);
+        let read = || {
+            let found = std::fs::symlink_metadata(&file).ok()?;
+            let bytes = std::fs::read(&file).ok().filter(|_| is_plain(&found))?;
+            let said = serde_json::from_slice::<Carried>(&bytes).ok()?;
+            (said.schema == 1 && said.server == id && bytes.len() as u64 <= MAX_CARRIED)
+                .then_some(())
+        };
+        if read().is_some() {
+            return Ok(());
         }
-        std::fs::write(&file, b"").map_err(|error| crate::files::handles::failed(&file, error))
+        Self::drop_carried(new)?;
+        let nothing = Carried {
+            schema: 1,
+            server: id.to_string(),
+            record: None,
+        };
+        write_json(&file, &nothing)
     }
 
-    pub(crate) fn is_marked_restored(&self, id: &str) -> bool {
-        let file = self.restored_file(id);
-        file.is_some_and(|file| std::fs::symlink_metadata(file).is_ok())
-    }
-
-    pub(crate) fn unmark_restored(&self, id: &str) {
-        if let Some(file) = self.restored_file(id) {
-            let _ = std::fs::remove_file(file);
-        }
+    /// Removes what a whole backup carried of what is noted from the folder
+    /// `new` into which it was unpacked.
+    pub(crate) fn drop_carried(new: &Path) -> crate::Result<()> {
+        let file = new.join(CARRIED);
+        let removed = match std::fs::symlink_metadata(&file) {
+            Err(_) => return Ok(()),
+            Ok(found) if found.is_dir() && !crate::files::handles::is_link(&found) => {
+                std::fs::remove_dir_all(&file)
+            }
+            Ok(found) if found.is_dir() => std::fs::remove_dir(&file),
+            Ok(_) => std::fs::remove_file(&file),
+        };
+        removed.map_err(|error| crate::files::handles::failed(&file, error))
     }
 
     /// The versions of a modpack of Modrinth's for these loaders, whatever
@@ -766,6 +830,11 @@ impl Contents {
             .and_then(|()| write_json(&file, &record));
         written.map(|()| true)
     }
+}
+
+/// Whether this is a file and no link.
+fn is_plain(found: &std::fs::Metadata) -> bool {
+    found.is_file() && !crate::files::handles::is_link(found)
 }
 
 /// The sort of an error, without the path it names: logs hold none.

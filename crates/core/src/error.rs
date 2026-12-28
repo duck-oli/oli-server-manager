@@ -389,6 +389,11 @@ pub enum Error {
     /// is taken in its place.
     #[error("the build the modpack is made for is gone")]
     BuildGone,
+    /// The file of the modpack is of another project than was chosen, or for
+    /// another mod loader than was chosen or the server has, and the user did
+    /// not agree to just that. Nothing is downloaded, stopped or changed.
+    #[error("the modpack is of another project or mod loader than was chosen")]
+    PackOfAnother,
     /// Something waits to be done with the mods, plugins or data packs of the
     /// server at its next start. Its modpack is not updated over that: what
     /// waits is given up first, which is the user's to say.
@@ -508,6 +513,7 @@ impl Error {
             Error::PackWithoutMods => "pack without mods",
             Error::PackKindUnknown => "pack kind unknown",
             Error::BuildGone => "build gone",
+            Error::PackOfAnother => "pack of another",
             Error::ContentWaits(_) => "content waits",
             Error::PackUnsettled(_) => "pack unsettled",
         }
