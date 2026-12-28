@@ -580,6 +580,63 @@ async fn a_zip_that_is_a_mod_or_plugin_is_refused() {
 }
 
 #[tokio::test]
+async fn what_modrinth_has_only_for_something_else_does_not_fit() {
+    let server = MockServer::start().await;
+    let said = |text: &str| zipped(&[("readme.txt", text)]);
+    let cases = [
+        ("velocity.jar", vec!["velocity"], "1.21.1"),
+        // No loader is told of it, so only the version decides.
+        ("older.jar", vec![], "1.20.1"),
+        ("older-plugin.jar", vec!["paper"], "1.20.1"),
+        ("shader.zip", vec!["iris"], "1.21.1"),
+        ("resources.zip", vec!["minecraft"], "1.21.1"),
+        ("mod.zip", vec!["fabric"], "1.21.1"),
+    ];
+    let files: Vec<Vec<u8>> = cases.iter().map(|(name, ..)| said(name)).collect();
+    let versions: Vec<(&[u8], Value)> = cases
+        .iter()
+        .zip(&files)
+        .map(|((name, loaders, game), file)| {
+            let mut made_for =
+                version(name.split('.').next().unwrap(), "1", loaders, "server_only");
+            made_for["game_versions"] = json!([game]);
+            (file.as_slice(), made_for)
+        })
+        .collect();
+    knows(&server, &versions, Vec::new()).await;
+    let world = World::new(ServerKind::Paper, &format!("{}/v2", server.uri()));
+    let mut fits = Vec::new();
+    for ((name, ..), file) in cases.iter().zip(&files) {
+        // Asked about, not refused.
+        fits.push((*name, world.file(name, file).await.fits));
+    }
+    let none: Vec<(&str, bool)> = cases.iter().map(|(name, ..)| (*name, false)).collect();
+    assert_eq!(fits, none);
+}
+
+#[tokio::test]
+async fn a_call_that_is_cancelled_already_does_not_look() {
+    let world = World::new(ServerKind::Vanilla, NOWHERE);
+    // Each would be refused for what a look at it finds.
+    let documents = world.dir.path().join("documents");
+    fs::create_dir_all(&documents).unwrap();
+    let asked = [
+        Own::Folder(documents),
+        Own::File(world.dir.path().join("gone.jar")),
+        Own::File(world.chosen("notes.txt", b"notes")),
+        Own::Url("no address".to_string()),
+    ];
+    let mut told = Vec::new();
+    for own in asked {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let refused = world.contents.look_at(ID, own, quiet(), cancel).await;
+        told.push(refused.unwrap_err().kind());
+    }
+    assert_eq!(told, ["cancelled"; 4]);
+}
+
+#[tokio::test]
 async fn a_file_that_says_nothing_is_asked_about() {
     let world = World::new(ServerKind::Paper, NOWHERE);
     let looked = world.file("mystery.jar", &nothing_said()).await;
@@ -589,6 +646,8 @@ async fn a_file_that_says_nothing_is_asked_about() {
     assert_eq!(looked.title, "mystery.jar");
     assert_eq!(looked.version, None);
     assert_eq!(looked.has, None);
+    let fabric = World::new(ServerKind::Fabric, NOWHERE);
+    assert!(fabric.file("mystery.jar", &nothing_said()).await.fits);
 }
 
 #[tokio::test]

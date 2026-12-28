@@ -92,6 +92,7 @@ impl Contents {
         on: OnBytes,
         cancel: CancellationToken,
     ) -> Result<Looked> {
+        unless_cancelled(&cancel)?;
         let of = id.to_string();
         let server = self
             .blocking(move |contents| contents.store.with_server(&of, |server| Ok(server.clone())))
@@ -149,16 +150,13 @@ impl Contents {
         let players_only = known
             .as_ref()
             .is_some_and(|known| known.environment.as_deref() == Some("client_only"));
-        // Where no kind is told, the server has to have a folder it is read from.
-        let fits = !players_only
-            && match kinds.is_empty() {
-                true => read_as.iter().any(|kind| has_tab(&server, *kind)),
-                false => kinds
-                    .iter()
-                    .any(|kind| runs(&server, *kind, &facts, known.as_ref())),
-            };
-
+        // Where no kind is told, it is looked for as those its ending allows. What
+        // Modrinth says of loaders and games counts for them too.
         let among = if kinds.is_empty() { read_as } else { &kinds };
+        let fits = !players_only
+            && among
+                .iter()
+                .any(|kind| runs(&server, *kind, &facts, known.as_ref()));
         let (of, what, is) = (id.to_string(), among.to_vec(), facts.clone());
         let project = known.as_ref().map(|known| known.project.clone());
         let has = self
@@ -431,7 +429,17 @@ fn read_file(file: &Path, name: &str, cancel: &CancellationToken) -> Result<(Fac
     let read = UntilCancelled(&opened, cancel);
     let sha512 = sha512_as(&opened, read, meta.len(), written(&meta));
     unless_cancelled(cancel)?;
-    Ok((facts_of(file)?, sha512.map_err(failed)?))
+    facts_and_hash(file, sha512)
+}
+
+/// What the file says of itself, with its hash as it was taken.
+fn facts_and_hash(file: &Path, sha512: io::Result<Sha512>) -> Result<(Facts, Sha512)> {
+    // Why there is no hash is told before anything a later look finds.
+    let sha512 = sha512.map_err(|source| Error::Io {
+        path: file.to_path_buf(),
+        source,
+    })?;
+    Ok((facts_of(file)?, sha512))
 }
 
 /// What a folder says of itself, which has to be that it is a data pack. One
@@ -554,6 +562,29 @@ fn runs(server: &Server, kind: Kind, facts: &Facts, known: Option<&Version>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_could_not_be_hashed_fails_for_that() {
+        let dir = tempfile::tempdir().unwrap();
+        // It is gone by now as well, which is not the thing to tell.
+        let gone = dir.path().join("a.jar");
+        let failed = facts_and_hash(&gone, Err(ErrorKind::InvalidData.into()));
+        assert!(
+            matches!(&failed, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::InvalidData),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_is_looked_through_no_further_once_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.json"), "{}").unwrap();
+        let cancel = CancellationToken::new();
+        assert!(check_tree(dir.path(), &cancel).is_ok());
+        cancel.cancel();
+        let stopped = check_tree(dir.path(), &cancel);
+        assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+    }
 
     #[test]
     fn a_reading_ends_once_it_is_cancelled() {
