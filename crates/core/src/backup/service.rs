@@ -1442,8 +1442,9 @@ impl Parts {
             // From when they were here before.
             let is_there = matches!(pieces::read(&pieces_of(&to), piece.id), Ok(Some(_)));
             if !is_there {
-                let bytes =
-                    std::fs::read(&piece.path).map_err(|error| unwritten(&piece.path, error))?;
+                // No more than a piece is, whatever has its name.
+                let bytes = pieces::read_within(&piece.path, pieces::PIECE as u64 + 1)
+                    .map_err(|error| unwritten(&piece.path, error))?;
                 new.make_folder(&folder)?;
                 self.put(&target, &bytes, new)?;
             }

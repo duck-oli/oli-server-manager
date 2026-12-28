@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{DirEntry, File};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -203,12 +203,31 @@ fn path_of(dir: &Path, id: PieceId) -> PathBuf {
     dir.join(&name[..2]).join(name)
 }
 
+/// All of a file of the backups that is no longer than `limit`, which is the
+/// most the app writes there: whatever else has that name is not read into
+/// memory. Such a one is [`ErrorKind::FileTooLarge`].
+pub(super) fn read_within(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    // It may grow meanwhile.
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    match bytes.len() as u64 > limit {
+        true => Err(ErrorKind::FileTooLarge.into()),
+        false => Ok(bytes),
+    }
+}
+
 /// What the piece `id` holds. `None` if it is not there or holds something else.
 pub(super) fn read(dir: &Path, id: PieceId) -> Result<Option<Vec<u8>>> {
     let path = path_of(dir, id);
-    let stored = match std::fs::read(&path) {
+    // How it is stored, and no more than a piece.
+    let stored = match read_within(&path, PIECE as u64 + 1) {
         Ok(stored) => stored,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(None),
         Err(error) => return Err(failed(&path, error)),
     };
     let content = match stored.split_first() {
@@ -436,6 +455,25 @@ mod tests {
             .unwrap();
         assert_eq!(inflated(&packed[..state.total_out() as usize]), None);
         assert_eq!(read(dir.path(), PieceId::of(b"x")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_that_is_longer_than_a_piece_can_be_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        // What it holds is what its name says, but no piece is that long.
+        let content = vec![7; PIECE + 1];
+        let id = PieceId::of(&content);
+        let path = path_of(dir.path(), id);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
+        assert!(read(dir.path(), id).unwrap().is_none());
+        // The longest there is.
+        let content = vec![7; PIECE];
+        let id = PieceId::of(&content);
+        let path = path_of(dir.path(), id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
+        assert!(read(dir.path(), id).unwrap() == Some(content));
     }
 
     #[test]

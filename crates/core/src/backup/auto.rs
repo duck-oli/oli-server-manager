@@ -59,6 +59,10 @@ const EPOCH_SECONDS: u64 = 11_644_473_600;
 /// The latest time that Windows has, in milliseconds since 1970.
 pub(super) const MAX_MILLIS: u64 = i64::MAX as u64 / 10_000 - EPOCH_SECONDS * 1000;
 
+/// The longest a list is written, and read: that of a world of more than 800 GB.
+/// A larger file with the name of a list is not read into memory.
+const MAX_LIST: u64 = 256 << 20;
+
 /// What the file of a list is around the list itself: its hash comes first.
 const START: &[u8] = br#"{"sha256":""#;
 const MIDDLE: &[u8] = br#"","list":"#;
@@ -175,7 +179,12 @@ impl List {
             source,
         })?;
         let hash = hex(&Sha256::digest(&body));
-        Ok([START, hash.as_bytes(), MIDDLE, &body, END].concat())
+        let bytes = [START, hash.as_bytes(), MIDDLE, &body, END].concat();
+        // Such a list would not be read again, the whole backup with it.
+        if bytes.len() as u64 > MAX_LIST {
+            return Err(failed(path, ErrorKind::FileTooLarge.into()));
+        }
+        Ok(bytes)
     }
 
     /// `None` unless it is just what `to_bytes` made, of this version of the app.
@@ -868,8 +877,19 @@ fn free_id(at: u64, ids: &[String]) -> Result<String> {
 }
 
 fn read_list(path: &Path, id: &str) -> Result<List> {
-    let bytes = std::fs::read(path).map_err(|error| failed(path, error))?;
-    List::from_bytes(&bytes).ok_or_else(|| Error::BackupDamaged(format!("{id}.json")))
+    read_list_within(path, id, MAX_LIST)
+}
+
+/// A file of more than `limit` bytes is no list of ours and is not read into
+/// memory: it counts as one that cannot be read.
+fn read_list_within(path: &Path, id: &str, limit: u64) -> Result<List> {
+    let damaged = || Error::BackupDamaged(format!("{id}.json"));
+    let bytes = match pieces::read_within(path, limit) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(damaged()),
+        Err(error) => return Err(failed(path, error)),
+    };
+    List::from_bytes(&bytes).ok_or_else(damaged)
 }
 
 /// What ids are sorted by among backups of one moment: the later has the higher
@@ -1400,6 +1420,16 @@ mod tests {
         assert_eq!(home.sweep().unwrap(), 0);
         let listed = home.auto_listing().unwrap().backups;
         assert_eq!(listed.len(), 1);
+        // One that is longer than a list may be is not read, as one that is damaged.
+        let id = &listed[0].id;
+        let path = home.list_path(id);
+        let length = std::fs::metadata(&path).unwrap().len();
+        assert!(read_list_within(&path, id, length).is_ok());
+        let refused = read_list_within(&path, id, length - 1).map(drop);
+        assert!(
+            matches!(&refused, Err(Error::BackupDamaged(name)) if *name == format!("{id}.json")),
+            "{refused:?}"
+        );
         let mut contents = home.auto_contents(&listed[0].id).unwrap();
         let mut bytes = Vec::new();
         contents.copy(1, &mut bytes).unwrap();
