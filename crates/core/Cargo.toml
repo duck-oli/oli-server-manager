@@ -25,7 +25,8 @@ toml_edit.workspace = true
 tracing.workspace = true
 trash.workspace = true
 uuid.workspace = true
-windows-sys.workspace = true
+# What a network card is, and whether it is up.
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_Ndis"] }
 zip.workspace = true
 
 [dev-dependencies]

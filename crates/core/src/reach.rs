@@ -3,6 +3,7 @@
 //! no address along. `outside` asks the two services.
 
 mod outside;
+mod ports;
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -14,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use outside::{Answer, Checked, Outside, split_domain};
+pub use ports::{Port, What, gateway, ports, taken};
 
 use crate::paths::{Paths, is_file_name};
 use crate::store::{read_up_to, write_json};
@@ -59,6 +61,9 @@ pub struct Kept {
     pub extra: Vec<OwnPort>,
     /// The ports that are not to be opened.
     pub closed: Vec<PortKey>,
+    /// The ports that are to be opened although they are not on their own,
+    /// as those of web maps.
+    pub opened: Vec<PortKey>,
     pub last: Option<Checked>,
     /// The address of the home at the last look.
     pub outside: Option<Ipv4Addr>,
@@ -75,6 +80,7 @@ impl fmt::Debug for Kept {
             .field("domain_port", &self.domain_port)
             .field("extra", &self.extra.len())
             .field("closed", &self.closed)
+            .field("opened", &self.opened)
             .field("last", &self.last)
             .field("outside", &self.outside.is_some())
             .field("inside", &self.inside.is_some())

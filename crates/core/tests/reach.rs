@@ -11,7 +11,7 @@ use mcsm_core::http::Http;
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::reach::{
-    Answer, Checked, Kept, Outside, OwnPort, PortKey, Proto, Reach, split_domain,
+    Answer, Checked, Kept, Outside, OwnPort, PortKey, Proto, Reach, ports, split_domain,
 };
 use mcsm_core::store::Store;
 use serde_json::{Value, json};
@@ -466,6 +466,10 @@ fn everything() -> Kept {
             number: 24454,
             proto: Proto::Udp,
         }],
+        opened: vec![PortKey {
+            number: 8123,
+            proto: Proto::Tcp,
+        }],
         last: Some(Checked {
             at: UNIX_EPOCH + seconds(1_798_000_000),
             java: Answer::Open,
@@ -505,6 +509,26 @@ fn what_is_changed_is_there_when_the_app_is_opened_again() {
     let again = Reach::open(&paths);
     assert_eq!(again.get("a"), everything());
     assert_eq!(again.get("b"), Kept::default());
+}
+
+#[test]
+fn a_web_map_that_was_opened_stays_opened() {
+    let (reach, paths, dir) = kept();
+    let server = dir.path().join("server");
+    std::fs::create_dir_all(server.join("plugins/BlueMap")).unwrap();
+    std::fs::write(
+        server.join("plugins/BlueMap/webserver.conf"),
+        "port: 8100\n",
+    )
+    .unwrap();
+    let map = |kept: &Kept| ports(&server, kept)[1].open;
+    assert!(!map(&reach.get("a")));
+    let bluemap = PortKey {
+        number: 8100,
+        proto: Proto::Tcp,
+    };
+    reach.change("a", |kept| kept.opened.push(bluemap)).unwrap();
+    assert!(map(&Reach::open(&paths).get("a")));
 }
 
 #[test]
