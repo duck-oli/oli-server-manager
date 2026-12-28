@@ -1,6 +1,7 @@
 //! The people of a server: who they are and what they may do on it.
 
 pub mod lists;
+pub mod live;
 mod who;
 
 use std::time::SystemTime;

@@ -66,6 +66,7 @@ pub(super) struct Shared {
     pub(super) pace_interval: Arc<PaceInterval>,
     pub(super) look_interval: Duration,
     pub(super) count_interval: Duration,
+    pub(super) command_limit: Duration,
     pub(super) free_disk: Arc<FreeDisk>,
     pub(super) program_data: Option<PathBuf>,
     pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
@@ -95,6 +96,7 @@ impl Shared {
             pace_interval: options.pace_interval,
             look_interval: options.look_interval,
             count_interval: options.count_interval,
+            command_limit: options.command_limit,
             free_disk: options.free_disk,
             program_data: options.program_data,
             on_step: options.on_step,
@@ -179,6 +181,8 @@ pub(super) struct Slot {
     low_memory_run: Mutex<Option<u64>>,
     pub(super) console: Console,
     pub(super) meter: Meter,
+    /// Held by whoever changes its lists by commands, one at a time.
+    pub(super) telling: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Slot {
@@ -195,6 +199,7 @@ impl Slot {
             low_memory_run: Mutex::default(),
             console: Console::new(),
             meter: Meter::new(),
+            telling: Arc::default(),
         }
     }
 

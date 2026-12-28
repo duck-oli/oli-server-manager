@@ -24,13 +24,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use futures_util::future::join_all;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedMutexGuard, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::install::{Log4jFix, log4j_fix, write_log4j_file};
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
-use crate::model::{JAVA_OWN_MB, JavaChoice, Server};
+use crate::model::{JAVA_OWN_MB, JavaChoice, Server, ServerKind};
 use crate::net_agent::{NetAgent, NoNet};
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
@@ -55,6 +55,8 @@ const LOOK_INTERVAL: Duration = Duration::from_secs(10);
 /// How long after one look at what a server uses the next one comes.
 pub type PaceInterval = dyn Fn(Pace) -> Duration + Send + Sync;
 const COUNT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How long the files of a running server are given to show what a command did.
+const COMMAND_LIMIT: Duration = Duration::from_secs(5);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
 /// How soon it is tried again to find out what an earlier run of the app left.
@@ -174,6 +176,9 @@ pub struct Options {
     pub look_interval: Duration,
     /// How often the folder of a server that runs is counted.
     pub count_interval: Duration,
+    /// How long the files of a running server are given to show what a command
+    /// that changes its lists did.
+    pub command_limit: Duration,
     pub free_disk: Arc<FreeDisk>,
     /// The folder all users of the PC share, if there is one.
     pub program_data: Option<PathBuf>,
@@ -206,6 +211,7 @@ impl Default for Options {
             pace_interval: Arc::new(|pace| Duration::from_secs(pace.seconds())),
             look_interval: LOOK_INTERVAL,
             count_interval: COUNT_INTERVAL,
+            command_limit: COMMAND_LIMIT,
             free_disk: Arc::new(metrics::drive_free),
             program_data: std::env::var_os("ProgramData").map(PathBuf::from),
             on_step: Arc::new(|_| {}),
@@ -432,6 +438,22 @@ impl Supervisor {
             });
         }
         self.slot(id).send(command, run)
+    }
+
+    /// Waits until no one else is telling this server to change its lists, and
+    /// keeps the others waiting until what this gives is let go.
+    pub(crate) async fn turn(&self, id: &str) -> OwnedMutexGuard<()> {
+        self.slot(id).telling.clone().lock_owned().await
+    }
+
+    /// Where a listed server is and what it is.
+    pub(crate) fn folder_and_kind(&self, id: &str) -> Result<(PathBuf, ServerKind)> {
+        let of = |server: &Server| Ok((server.dir.clone(), server.config.kind));
+        self.ctx.store.with_server(id, of)
+    }
+
+    pub(crate) fn command_limit(&self) -> Duration {
+        self.shared.command_limit
     }
 
     /// How a server stands and which run it describes, now and from now on.

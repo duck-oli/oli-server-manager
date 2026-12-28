@@ -137,24 +137,28 @@ pub enum Edit {
 
 /// How a change that was made is taken back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Undo(Back);
+pub struct Undo(pub(super) Back);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Back {
+pub(super) enum Back {
     Whitelist(bool),
     List(Step),
+    /// A step that no command of a running server does: only the files can.
+    FileOnly(Step),
+    /// Of a change of several lists.
+    Each(Vec<Back>),
 }
 
 /// Whom a change of a list is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Whom {
+pub(super) enum Whom {
     Player(List, Account),
     Address(String),
 }
 
 /// What is done to the file of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
+pub(super) enum Step {
     /// Puts them on it, with an entry of these fields.
     Add(Whom, Vec<(&'static str, Value)>),
     /// Takes out every entry of theirs.
@@ -166,7 +170,7 @@ enum Step {
 }
 
 impl Whom {
-    fn list(&self) -> List {
+    pub(super) fn list(&self) -> List {
         match self {
             Whom::Player(list, _) => *list,
             Whom::Address(_) => List::BannedIps,
@@ -175,7 +179,7 @@ impl Whom {
 
     /// Whether an entry is about them: by the number, or by the name where an
     /// entry has none.
-    fn is(&self, entry: &Value) -> bool {
+    pub(super) fn is(&self, entry: &Value) -> bool {
         match self {
             Whom::Player(_, who) => {
                 match text(entry, "uuid").and_then(|uuid| Uuid::parse_str(uuid).ok()) {
@@ -192,7 +196,7 @@ impl Whom {
     }
 
     /// Whether an entry puts them on the list for the server too.
-    fn stands_for(&self, entry: &Value) -> bool {
+    pub(super) fn stands_for(&self, entry: &Value) -> bool {
         self.is(entry) && (matches!(self, Whom::Address(_)) || player(entry).is_some())
     }
 }
@@ -313,16 +317,9 @@ pub fn read(server_dir: &Path) -> Result<Lists> {
 /// Whether the server would already find in the files what `edit` asks for.
 pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
     check(edit)?;
-    let (whom, adds) = match edit {
-        Edit::WhitelistOn(on) => return Ok(whitelist_on(&config::load(server_dir)?) == *on),
-        Edit::Op(who) => (Whom::Player(List::Ops, who.clone()), true),
-        Edit::Deop(who) => (Whom::Player(List::Ops, who.clone()), false),
-        Edit::Allow(who) => (Whom::Player(List::Whitelist, who.clone()), true),
-        Edit::Disallow(who) => (Whom::Player(List::Whitelist, who.clone()), false),
-        Edit::Ban { who, .. } => (Whom::Player(List::Banned, who.clone()), true),
-        Edit::Pardon(who) => (Whom::Player(List::Banned, who.clone()), false),
-        Edit::BanIp { ip, .. } => (Whom::Address(ip.to_string()), true),
-        Edit::PardonIp(ip) => (Whom::Address(ip.clone()), false),
+    let Some((whom, adds)) = whom_of(edit) else {
+        let on = matches!(edit, Edit::WhitelistOn(true));
+        return Ok(whitelist_on(&config::load(server_dir)?) == on);
     };
     let list = whom.list();
     let bytes = bytes_of(server_dir, list)?.unwrap_or_default();
@@ -334,6 +331,51 @@ pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
     } else {
         !entries.iter().any(|entry| whom.is(entry))
     })
+}
+
+/// Whom a change of a list is about, and whether it puts them on it. `None` for
+/// the switch.
+pub(super) fn whom_of(edit: &Edit) -> Option<(Whom, bool)> {
+    let player = |list, who: &Account| Whom::Player(list, who.clone());
+    Some(match edit {
+        Edit::WhitelistOn(_) => return None,
+        Edit::Op(who) => (player(List::Ops, who), true),
+        Edit::Deop(who) => (player(List::Ops, who), false),
+        Edit::Allow(who) => (player(List::Whitelist, who), true),
+        Edit::Disallow(who) => (player(List::Whitelist, who), false),
+        Edit::Ban { who, .. } => (player(List::Banned, who), true),
+        Edit::Pardon(who) => (player(List::Banned, who), false),
+        Edit::BanIp { ip, .. } => (Whom::Address(ip.to_string()), true),
+        Edit::PardonIp(ip) => (Whom::Address(ip.clone()), false),
+    })
+}
+
+/// An entry of the file of a list.
+pub(super) struct Written {
+    pub(super) text: String,
+    pub(super) value: Value,
+    /// Whether the server takes it: a ban that ran out does not count.
+    pub(super) stands: bool,
+}
+
+/// The entries of a list as they are written.
+pub(super) fn written(server_dir: &Path, list: List) -> Result<Vec<Written>> {
+    let bytes = bytes_of(server_dir, list)?.unwrap_or_default();
+    let (_, body) = body_of(list, &bytes)?;
+    let entries = entries_of(list, body)?;
+    let standing = list.standing(&entries, SystemTime::now());
+    let stands: Vec<bool> = entries
+        .iter()
+        .map(|entry| standing.iter().any(|s| std::ptr::eq(*s, &entry.value)))
+        .collect();
+    let written = entries.into_iter().zip(stands);
+    Ok(written
+        .map(|(entry, stands)| Written {
+            text: entry.written.to_string(),
+            value: entry.value,
+            stands,
+        })
+        .collect())
 }
 
 /// Changes the files of a server, which must not run: it would write its lists
@@ -388,9 +430,18 @@ pub fn edit(server_dir: &Path, edit: &Edit, now: SystemTime) -> Result<Option<Un
 /// Takes a change back. What was added goes by its very text, and whoever was
 /// taken out and is there again meanwhile stays as they are now.
 pub fn undo(server_dir: &Path, undo: &Undo) -> Result<()> {
-    match &undo.0 {
+    take_back(server_dir, &undo.0)
+}
+
+fn take_back(server_dir: &Path, back: &Back) -> Result<()> {
+    match back {
         Back::Whitelist(on) => switch(server_dir, *on, || {}).map(drop),
-        Back::List(step) => write(server_dir, step, SystemTime::now(), || {}).map(drop),
+        Back::List(step) | Back::FileOnly(step) => {
+            write(server_dir, step, SystemTime::now(), || {}).map(drop)
+        }
+        Back::Each(backs) => backs
+            .iter()
+            .try_for_each(|back| take_back(server_dir, back)),
     }
 }
 
@@ -417,7 +468,7 @@ impl Supervisor {
 
 /// Refuses what is no name or holds what could end a line. What is only taken out
 /// of a file may be named as the file has it.
-fn check(edit: &Edit) -> Result<()> {
+pub(super) fn check(edit: &Edit) -> Result<()> {
     let bad = |key: &str, reason| {
         Err(Error::BadValue {
             key: key.to_string(),
@@ -467,7 +518,7 @@ fn whitelist_on(properties: &Properties) -> bool {
 }
 
 /// The level the server gives whom it makes an operator.
-fn op_level(server_dir: &Path) -> Result<u8> {
+pub(super) fn op_level(server_dir: &Path) -> Result<u8> {
     let properties = config::load(server_dir)?;
     let level = properties.get("op-permission-level");
     let level = level.and_then(|level| level.parse().ok());
@@ -703,7 +754,7 @@ pub(super) fn player(entry: &Value) -> Option<Account> {
     Some(Account { name, uuid })
 }
 
-fn given_reason(entry: &Value) -> Option<String> {
+pub(super) fn given_reason(entry: &Value) -> Option<String> {
     let reason = text(entry, "reason").filter(|reason| *reason != NO_REASON);
     reason.map(String::from)
 }
