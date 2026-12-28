@@ -8,8 +8,9 @@ use std::{collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyElement, Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, TestSupportExt as _, Window, div, prelude::FluentBuilder as _,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_core::{content::Kind, web_files::WebFile};
 use mcsm_ui::{
@@ -43,6 +44,9 @@ pub(crate) struct Offer {
     pub sign: Option<IconName>,
     /// The size is said with the name of the file.
     pub sizes: bool,
+    /// The room in the card with the way to the page, at its sides and above
+    /// and below.
+    pub pad: (Pixels, Pixels),
 }
 
 /// The file whose button was pressed.
@@ -126,9 +130,21 @@ impl Web {
         cx.notify();
     }
 
+    /// The finding is left for what came of it: the watching ends, and the
+    /// files that are there stay.
+    pub(crate) fn rest(&mut self, cx: &mut Context<Self>) {
+        if self.watching.take().is_some() {
+            cx.notify();
+        }
+        self.ending = None;
+    }
+
     /// The screen is left: the watching ends, and no name is kept of what was
     /// seen.
     pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+        if self.watching.is_none() && self.found.is_empty() && self.earlier.is_empty() {
+            return;
+        }
         self.watching = None;
         self.ending = None;
         self.found = Vec::new();
@@ -290,8 +306,8 @@ impl Render for Web {
             .flex_col()
             .items_start()
             .gap(size::CONTENT_GAP)
-            .px(size::WEB_PAD_X)
-            .py(size::WEB_PAD_Y)
+            .px(self.offer.pad.0)
+            .py(self.offer.pad.1)
             .child(
                 div()
                     .text(style::HEADING)
@@ -321,7 +337,7 @@ impl Render for Web {
             .track_scroll(&self.scroll)
             .child(way)
             .children(cards);
-        with_scrollbar(area, "web-bar", &self.scroll, gpui_kit::Pixels::ZERO).size_full()
+        with_scrollbar(area, "web-bar", &self.scroll, Pixels::ZERO).size_full()
     }
 }
 

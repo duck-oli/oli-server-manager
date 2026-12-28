@@ -24,6 +24,7 @@ use mcsm_core::{
     packs::{PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
     provider::GameVersion,
     run::RunState,
+    web_files::WebFile,
 };
 use tokio::sync::watch;
 
@@ -352,6 +353,19 @@ fn apply_update(
 }
 
 impl DemoBackend {
+    /// The mockup with a server pack that has just been downloaded from
+    /// CurseForge.
+    pub fn pack_web_mockup() -> DemoBackend {
+        let demo = DemoBackend::pack_mockup();
+        demo.set_came(vec![WebFile {
+            path: "SkyVillage-Server-1.12.zip".into(),
+            name: "SkyVillage-Server-1.12.zip".to_string(),
+            size: 380 << 20,
+            page: None,
+        }]);
+        demo
+    }
+
     /// What `docs/design/modpack.html` shows, for `--demo pack-*`: the
     /// contents of the demo's mockup, and a server that was made of a pack of
     /// which there is a newer version.

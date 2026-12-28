@@ -286,7 +286,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
-        "pack-find" | "pack-form" | "pack-update" => DemoBackend::pack_mockup(),
+        "pack-find" | "pack-form" | "pack-update" | "pack-web-waiting" => {
+            DemoBackend::pack_mockup()
+        }
+        "pack-web" => DemoBackend::pack_web_mockup(),
         // As the mockup has it: the server of the pack is off.
         "pack-row" | "pack-open" | "pack-settings" => {
             let demo = DemoBackend::pack_mockup();
@@ -348,6 +351,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "pack-open" => Some(PackDemo::Open),
         "pack-update" => Some(PackDemo::Update),
         "pack-settings" => Some(PackDemo::Settings),
+        "pack-web" | "pack-web-waiting" => Some(PackDemo::Web),
         _ => None,
     };
     let pack = variant.starts_with("pack");
@@ -449,7 +453,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if pack {
             model.update(cx, |model, cx| {
-                if !matches!(pack_demo, Some(PackDemo::Find | PackDemo::Form)) {
+                if !matches!(
+                    pack_demo,
+                    Some(PackDemo::Find | PackDemo::Form | PackDemo::Web)
+                ) {
                     model.select("cobble", cx);
                 }
                 match pack_demo {

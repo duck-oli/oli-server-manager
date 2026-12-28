@@ -8,8 +8,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Pixels, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
-    base::Button, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
+    Window, base::Button, div,
 };
 use mcsm_core::{
     content::modrinth::{Channel, Found, Query, Version, What},
@@ -19,7 +19,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, Chip, IconName, InputState, Surface, button, card, choice_chips,
     fields::InputEvent,
-    focus_mark, icon, select, text_input,
+    focus_mark, icon, segmented, select, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -29,10 +29,13 @@ use super::{
     narrow, progress, row_of, value, warning, wide, wide_label,
 };
 use crate::{
-    app::{Look, Narrow, PackForm, kinds_for, numbers},
+    app::{Look, Narrow, PackForm, Page, kinds_for, numbers},
     eula::eula_dialog,
     pages::{
-        content::find::{Filters, Narrowed, Pressed, Results, SearchBox, Searched, Words},
+        content::{
+            find::{Filters, Narrowed, Pressed, Results, SearchBox, Searched, Words},
+            web::{self, Chosen, Offer, Web},
+        },
         memory::{MemoryField, gigabytes, memory_control},
     },
     shell::{kind_name, line},
@@ -75,6 +78,8 @@ pub(super) struct PackView {
     loaders: Entity<Filters>,
     categories: Entity<Filters>,
     results: Entity<Results>,
+    /// While CurseForge is chosen, in place of the search.
+    web: Option<(Entity<Web>, Subscription)>,
     /// The version of the game the search is narrowed to.
     game: Option<String>,
     /// The scroll of the card of what narrows the search.
@@ -110,6 +115,10 @@ impl PackView {
             icon: None,
         };
         let results = cx.new(|cx| Results::new(backend, words, &PACK_CATEGORIES, cx));
+        let page = cx.entity().downgrade();
+        search.update(cx, |search, _| {
+            search.set_between(move || source_switch(page.clone(), false));
+        });
         let name = cx.new(|cx| InputState::new(window, cx));
         let typed = cx.subscribe(
             &name,
@@ -143,6 +152,7 @@ impl PackView {
             loaders,
             categories,
             results,
+            web: None,
             game: None,
             narrowing: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
@@ -155,6 +165,22 @@ impl PackView {
             _told: told,
         }
     }
+}
+
+/// Where packs are looked for: "Modrinth" or "CurseForge".
+fn source_switch(page: WeakEntity<AddServerPage>, curseforge: bool) -> AnyElement {
+    segmented(
+        "pack-source",
+        &["Modrinth", "CurseForge"],
+        usize::from(curseforge),
+    )
+    .name("받는 곳")
+    // It stands on the ground of the page.
+    .on(Surface::Main)
+    .on_select(move |ix, window, cx| {
+        let _ = page.update(cx, |page, cx| page.choose_pack_source(ix == 1, window, cx));
+    })
+    .into_any_element()
 }
 
 /// What a result of the narrowed search is for: "Fabric 1.21.1".
@@ -257,6 +283,72 @@ impl AddServerPage {
         form.update(cx, |form, cx| form.choose_found(hit, narrow, cx));
     }
 
+    /// Looks for packs on CurseForge, or on Modrinth again.
+    fn choose_pack_source(
+        &mut self,
+        curseforge: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.model.read(cx).backend().clone();
+        let Some(view) = &mut self.packs else {
+            return;
+        };
+        if curseforge == view.web.is_some() {
+            return;
+        }
+        view.web = curseforge.then(|| {
+            let offer = Offer {
+                take: "고르기",
+                sign: None,
+                sizes: true,
+                pad: (size::PACK_WEB_PAD_X, size::PACK_WEB_PAD_Y),
+            };
+            let web = cx.new(|cx| Web::new(backend, web::address(None), offer, cx));
+            // The way a file of the user's own takes.
+            let chosen = cx.subscribe(&web, |page, _, chosen: &Chosen, cx| {
+                let form = page.model.read(cx).pack_form().clone();
+                form.update(cx, |form, cx| form.choose_file(chosen.0.path.clone(), cx));
+            });
+            (web, chosen)
+        });
+        // The switch is drawn elsewhere now: the focus goes to what comes next.
+        self.focus_pack_finding(window, cx);
+        cx.notify();
+    }
+
+    fn focus_pack_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.packs else {
+            return;
+        };
+        match &view.web {
+            Some((web, _)) => web.update(cx, |web, cx| web.focus(window, cx)),
+            None => view
+                .search
+                .update(cx, |search, cx| search.focus(window, cx)),
+        }
+    }
+
+    /// The watching of the downloads folder ends with the finding it belongs
+    /// to. A chosen pack's form has left that, and of what came nothing is kept
+    /// once the way of adding or the page is another.
+    pub(super) fn settle_pack_web(&mut self, cx: &mut Context<Self>) {
+        let web = self.packs.as_ref().and_then(|view| view.web.as_ref());
+        let Some(web) = web.map(|(web, _)| web.clone()) else {
+            return;
+        };
+        let model = self.model.read(cx);
+        let form = model.pack_form().read(cx);
+        let away =
+            model.page() != Page::AddServer || model.watching().is_some() || !form.is_front();
+        let chosen = form.chosen().is_some();
+        if away {
+            web.update(cx, |web, cx| web.leave(cx));
+        } else if chosen {
+            web.update(cx, |web, cx| web.rest(cx));
+        }
+    }
+
     fn pick_pack_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -302,6 +394,13 @@ impl AddServerPage {
             self.packs = Some(view);
             self.search_packs(cx);
         }
+        if self.model.update(cx, |model, _| model.take_pack_web_demo()) {
+            self.choose_pack_source(true, window, cx);
+            let web = self.packs.as_ref().and_then(|view| view.web.as_ref());
+            if let Some((web, _)) = web {
+                web.update(cx, |web, cx| web.watch(cx));
+            }
+        }
         let form = self.model.read(cx).pack_form().clone();
         let chosen = form.read(cx).chosen().is_some();
         let Some(view) = &mut self.packs else {
@@ -315,8 +414,7 @@ impl AddServerPage {
                 view.scroll = ScrollHandle::new();
                 view.memory = None;
             } else {
-                view.search
-                    .update(cx, |search, cx| search.focus(window, cx));
+                self.focus_pack_finding(window, cx);
             }
         }
         if chosen {
@@ -331,6 +429,41 @@ impl AddServerPage {
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
+        let body = match &view.web {
+            Some((web, _)) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap(size::CONTENT_GAP)
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .child(source_switch(cx.entity().downgrade(), true)),
+                )
+                .child(div().flex_1().min_h_0().child(web.clone())),
+            None => self.narrowed_view(view, cx),
+        };
+        let pick = button("pack-file", "파일로 만들기", BtnStyle::Secondary)
+            .icon(IconName::Upload)
+            .on_click(cx.listener(|page, _, window, cx| page.pick_pack_file(window, cx)));
+        let note = view.no_picker.then(|| warning("no-picker", NO_PICKER));
+        let top = self.mode_line(Some(pick.into_any_element()), window, cx);
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(top)
+            .children(failed)
+            .children(note)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The search of Modrinth, with what narrows it at its left.
+    fn narrowed_view(&self, view: &PackView, cx: &mut Context<Self>) -> gpui_kit::Div {
         let games: Vec<String> = self
             .model
             .read(cx)
@@ -386,7 +519,7 @@ impl AddServerPage {
         .flex_none()
         .w(size::FOUND_FILTERS)
         .h_full();
-        let body = div()
+        div()
             .flex()
             .flex_1()
             .min_h_0()
@@ -402,22 +535,7 @@ impl AddServerPage {
                     .gap(size::CONTENT_GAP)
                     .child(view.search.clone())
                     .child(div().flex_1().min_h_0().child(view.results.clone())),
-            );
-        let pick = button("pack-file", "파일로 만들기", BtnStyle::Secondary)
-            .icon(IconName::Upload)
-            .on_click(cx.listener(|page, _, window, cx| page.pick_pack_file(window, cx)));
-        let note = view.no_picker.then(|| warning("no-picker", NO_PICKER));
-        let top = self.mode_line(Some(pick.into_any_element()), window, cx);
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(top)
-            .children(failed)
-            .children(note)
-            .child(body)
-            .into_any_element()
+            )
     }
 
     /// The fields of the chosen pack, put into the controls that keep a value

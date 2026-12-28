@@ -228,8 +228,14 @@ impl AddServerPage {
         let pack_form = model.read(cx).pack_form().clone();
         let subscriptions = vec![
             typed,
-            cx.observe(&pack_form, |_, _, cx| cx.notify()),
-            cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.observe(&pack_form, |page: &mut Self, _, cx| {
+                page.settle_pack_web(cx);
+                cx.notify();
+            }),
+            cx.observe(&model, |page: &mut Self, _, cx| {
+                page.settle_pack_web(cx);
+                cx.notify();
+            }),
             cx.observe(&form, |_, _, cx| cx.notify()),
         ];
         AddServerPage {

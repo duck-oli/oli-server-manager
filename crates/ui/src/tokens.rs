@@ -527,6 +527,9 @@ pub mod size {
     /// The card with the way to CurseForge.
     pub const WEB_PAD_X: Pixels = px(20.);
     pub const WEB_PAD_Y: Pixels = px(18.);
+    /// The same card where modpacks are found.
+    pub const PACK_WEB_PAD_X: Pixels = px(24.);
+    pub const PACK_WEB_PAD_Y: Pixels = px(22.);
     pub const FOUND_FILTERS: Pixels = px(216.);
     pub const FOUND_SORT: Pixels = px(124.);
     pub const FOUND_GAP: Pixels = px(14.);

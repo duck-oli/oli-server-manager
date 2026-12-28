@@ -148,6 +148,7 @@ impl ContentPage {
                 take: "넣기",
                 sign: Some(IconName::Plus),
                 sizes: false,
+                pad: (size::WEB_PAD_X, size::WEB_PAD_Y),
             };
             let address = web::address(Some(finding.kind));
             let web = cx.new(|cx| Web::new(backend, address, offer, cx));

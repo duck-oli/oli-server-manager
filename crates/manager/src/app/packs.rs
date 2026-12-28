@@ -60,6 +60,8 @@ pub enum PackDemo {
     Find,
     /// The first pack that is found is chosen there.
     Form,
+    /// CurseForge is waited at there for what is downloaded.
+    Web,
     /// What is in the pack of a server is listed.
     Open,
     /// The question of its update is up.
@@ -113,7 +115,9 @@ pub(super) struct PackState {
 impl AppModel {
     /// Opens what `demo` is of; the page does the rest once it has its lists.
     pub fn show_pack_demo(&mut self, demo: PackDemo, cx: &mut Context<Self>) {
-        if !matches!(demo, PackDemo::Find | PackDemo::Form) {
+        if demo == PackDemo::Web {
+            self.packs.demo = Some(demo);
+        } else if !matches!(demo, PackDemo::Find | PackDemo::Form) {
             self.packs.demo = Some(demo);
             self.open(Page::Content, cx);
             return;
@@ -149,6 +153,15 @@ impl AppModel {
 
     pub(crate) fn take_pack_demo(&mut self) -> Option<PackDemo> {
         self.packs.demo.take()
+    }
+
+    /// Whether `--demo` asks for CurseForge on the page for adding a server.
+    pub(crate) fn take_pack_web_demo(&mut self) -> bool {
+        let asked = self.packs.demo == Some(PackDemo::Web);
+        if asked {
+            self.packs.demo = None;
+        }
+        asked
     }
 
     pub(crate) fn server_pack(&self, id: &str) -> Option<&ServerPack> {

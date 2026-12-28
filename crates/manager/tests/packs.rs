@@ -21,6 +21,7 @@ use mcsm_core::{
     model::{ArclightLoader, ServerKind},
     packs::{Inside, Pack, PackChanged, Read, Source},
     run::RunState,
+    web_files::WebFile,
 };
 use mcsm_manager::{
     AppModel, Desktop, Notification, Page,
@@ -1255,4 +1256,124 @@ fn a_file_picked_after_the_user_turned_elsewhere_is_left(cx: &mut TestAppContext
     answer(cx);
     run.click(cx, "모드팩");
     assert!(run.has(cx, "Cobblemon 고르기"), "nothing was chosen");
+}
+
+// Packs from CurseForge
+
+const PACKS_PAGE: &str = "https://www.curseforge.com/minecraft/search?class=modpacks";
+const SERVER_PACK: &str = "SkyVillage-Server-1.12.zip";
+const WAITING: &str = "받은 파일을 기다리는 중";
+
+/// A server pack that has come into the downloads folder.
+fn server_pack() -> WebFile {
+    WebFile {
+        path: PathBuf::from(r"D:\받은 것").join(SERVER_PACK),
+        name: SERVER_PACK.to_string(),
+        size: 380 << 20,
+        page: None,
+    }
+}
+
+/// "모드팩" with CurseForge chosen and its page opened, after which the server
+/// pack has come.
+fn downloaded(cx: &mut TestAppContext) -> Run {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.backend.set_came(vec![server_pack()]);
+    cx.run_until_parked();
+    run
+}
+
+#[gpui_kit::test]
+fn curseforge_has_only_the_way_to_its_modpacks(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    assert!(run.has(cx, "모드팩 이름으로 찾기"));
+    run.click(cx, "CurseForge");
+    for gone in ["모드팩 이름으로 찾기", "정렬", "모험", "Fabric"] {
+        assert!(!run.has(cx, gone), "{gone}");
+    }
+    // A file of the user's own is taken from either.
+    assert!(run.has(cx, "파일로 만들기"));
+    assert_eq!(run.backend.watching(), 0);
+
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(cx.opened_url().as_deref(), Some(PACKS_PAGE));
+    assert_eq!(run.backend.watching(), 1);
+    assert!(run.shows(cx, WAITING));
+
+    run.click(cx, "Modrinth");
+    assert!(run.has(cx, "모드팩 이름으로 찾기"));
+    assert!(!run.has(cx, "CurseForge 열기"));
+    assert_eq!(run.backend.watching(), 0);
+}
+
+#[gpui_kit::test]
+fn a_pack_that_came_is_chosen_the_way_a_file_of_ones_own_is(cx: &mut TestAppContext) {
+    let run = downloaded(cx);
+    assert!(run.shows(cx, "SkyVillage-Server-1.12.zip, 380 MB"));
+    run.click(cx, "SkyVillage-Server-1.12.zip 고르기");
+    assert!(run.has(cx, "목록으로"));
+    // The finding screen is left: nothing is watched behind the form.
+    assert_eq!(run.backend.watching(), 0);
+    run.make(cx);
+    let asked: Vec<Source> = run
+        .backend
+        .pack_requests()
+        .into_iter()
+        .map(|request| request.source)
+        .collect();
+    assert_eq!(asked, [Source::File(server_pack().path)]);
+}
+
+#[gpui_kit::test]
+fn what_came_is_still_there_after_the_form_of_one_is_left(cx: &mut TestAppContext) {
+    let run = downloaded(cx);
+    run.click(cx, "SkyVillage-Server-1.12.zip 고르기");
+    run.click(cx, "목록으로");
+    assert!(run.has(cx, "SkyVillage-Server-1.12.zip 고르기"));
+    assert!(!run.shows(cx, WAITING));
+    assert_eq!(run.backend.watching(), 0);
+}
+
+#[gpui_kit::test]
+fn nothing_is_kept_of_what_came_once_the_modpack_page_is_left(cx: &mut TestAppContext) {
+    // Another way of adding a server.
+    let run = downloaded(cx);
+    run.click(cx, "새로 만들기");
+    assert_eq!(run.backend.watching(), 0);
+    run.click(cx, "모드팩");
+    assert!(run.has(cx, "CurseForge 열기"));
+    assert!(!run.has(cx, "SkyVillage-Server-1.12.zip 고르기"));
+
+    // Another page.
+    run.backend.set_came(Vec::new());
+    run.click(cx, "CurseForge 열기");
+    run.backend.set_came(vec![server_pack()]);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Content, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(run.backend.watching(), 0);
+    run.to_form(cx);
+    assert!(run.has(cx, "CurseForge 열기"));
+    assert!(!run.has(cx, "SkyVillage-Server-1.12.zip 고르기"));
+}
+
+#[gpui_kit::test]
+fn a_pack_from_curseforge_is_chosen_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.tab_to(cx, "Modrinth");
+    run.press(cx, "right");
+    // The switch moved with the search box gone: the focus is on what is next.
+    assert!(run.focused(cx, "CurseForge 열기"));
+    run.press(cx, "enter");
+    assert_eq!(cx.opened_url().as_deref(), Some(PACKS_PAGE));
+    run.backend.set_came(vec![server_pack()]);
+    cx.run_until_parked();
+    run.tab_to(cx, "SkyVillage-Server-1.12.zip 고르기");
+    run.press(cx, "enter");
+    assert!(run.focused(cx, "목록으로"));
 }
