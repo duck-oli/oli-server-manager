@@ -584,7 +584,7 @@ fn relative(name: &str) -> Option<PathBuf> {
 
 /// A path as Windows compares it: in upper case, character by character. A
 /// character whose upper case is more than one stays as it is.
-fn windows_name(path: &Path) -> PathBuf {
+pub(crate) fn windows_name(path: &Path) -> PathBuf {
     let upper = |c: char| {
         let mut upper = c.to_uppercase();
         match (upper.next(), upper.next()) {

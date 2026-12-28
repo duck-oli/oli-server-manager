@@ -339,6 +339,10 @@ pub enum Error {
     /// A `level.dat` that cannot be read as one.
     #[error("{0} cannot be read as the file of a world")]
     BadLevelFile(PathBuf),
+    /// A modpack that is damaged, or that holds or asks for what must not come
+    /// into a server. All of it is refused.
+    #[error("the modpack cannot be used")]
+    BadPack,
 }
 
 impl Error {
@@ -439,6 +443,7 @@ impl Error {
             Error::CoreUnsettled(_) => "core unsettled",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
+            Error::BadPack => "bad pack",
         }
     }
 }

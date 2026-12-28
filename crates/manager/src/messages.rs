@@ -240,6 +240,10 @@ pub fn explain(e: &Error) -> Notice {
             "고른 파일은 쓸 수 있는 Java가 아닙니다.",
             "java.exe 파일을 다시 고르세요.",
         ),
+        Error::BadPack => n(
+            "이 모드팩 파일은 쓸 수 없습니다.",
+            "파일을 다시 받거나 다른 모드팩을 고르세요.",
+        ),
         Error::BadName(_) => n(
             "Windows에서 쓸 수 없는 이름입니다.",
             "다른 이름을 적으세요.",

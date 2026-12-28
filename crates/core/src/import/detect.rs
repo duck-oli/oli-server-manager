@@ -222,7 +222,7 @@ fn names(root: &Path, relative: &str) -> Vec<String> {
 /// entries than a jar has. The room for them would be made before they are read.
 /// Only the long form of the end can claim so many, and it is looked for wherever
 /// it is, because it need not be where it should.
-fn claims_too_many(mut file: impl Read, length: u64) -> io::Result<bool> {
+pub(crate) fn claims_too_many(mut file: impl Read, length: u64) -> io::Result<bool> {
     /// Of the record, up to the number of entries.
     const RECORD: usize = 40;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -850,6 +850,16 @@ pub(super) fn scan(dir: &Path, budget: &Budget) -> Vec<Candidate> {
         )
     });
     found
+}
+
+/// What the servers that `dir` holds say they are, the most likely first: the
+/// kind, the game version and the build. For a server pack, of which `dir` holds
+/// the files that tell it.
+pub(crate) fn told(dir: &Path) -> Vec<(Option<ServerKind>, Option<String>, Option<String>)> {
+    scan(dir, &Budget::default())
+        .into_iter()
+        .map(|found| (found.kind, found.game, found.build))
+        .collect()
 }
 
 /// The Java that the jar at `file` below `dir` names itself.

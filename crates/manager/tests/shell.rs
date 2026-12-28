@@ -374,6 +374,7 @@ fn every_error() -> Vec<Error> {
             reason: "it is no number",
         },
         Error::UnknownServer(name()),
+        Error::BadPack,
         Error::OtherServer(path()),
         Error::AlreadyListed(name()),
         Error::Nested {
