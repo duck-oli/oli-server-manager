@@ -372,7 +372,10 @@ impl Step {
             },
             Some(then) => {
                 let name = || last(&then.path).to_string();
-                Waiting::Becomes(then.number.clone().unwrap_or_else(name))
+                Waiting::Becomes {
+                    number: then.number.clone().unwrap_or_else(name),
+                    on: !is_off(&then.path),
+                }
             }
         }
     }
@@ -665,6 +668,18 @@ impl Contents {
         let steps = steps.iter().flatten();
         steps
             .filter_map(|step| Some((key(&step.was.as_ref()?.path), step.waiting())))
+            .collect()
+    }
+
+    /// The projects of what waits to be put in of this kind.
+    pub(super) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
+        let held = self.held(id);
+        let next = self.read_next(id, &held);
+        let steps = next.filter(|next| next.noting.is_none());
+        let steps = steps.map(|next| next.steps).into_iter().flatten();
+        steps
+            .filter(|step| step.kind == kind)
+            .filter_map(|step| step.then?.known?.project)
             .collect()
     }
 

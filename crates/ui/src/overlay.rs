@@ -192,6 +192,8 @@ pub struct Dialog {
     title: SharedString,
     body: Option<Body>,
     cancel: SharedString,
+    cancel_style: BtnStyle,
+    aside: Option<Action>,
     actions: Vec<Action>,
     on_cancel: Option<PlainHandler>,
     wide: bool,
@@ -204,6 +206,8 @@ pub fn dialog(title: impl Into<SharedString>) -> Dialog {
         title: title.into(),
         body: None,
         cancel: "취소".into(),
+        cancel_style: BtnStyle::Secondary,
+        aside: None,
         actions: Vec::new(),
         on_cancel: None,
         wide: false,
@@ -242,6 +246,31 @@ impl Dialog {
 
     pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {
         self.cancel = label.into();
+        self
+    }
+
+    /// For a window that only shows: the button that closes it is its answer.
+    pub fn cancel_style(mut self, style: BtnStyle) -> Self {
+        self.cancel_style = style;
+        self
+    }
+
+    /// Adds something that is done from the window and is not an answer to it.
+    /// It stands apart, at the left. The dialog closes if `handler` returns
+    /// `true`.
+    pub fn aside(
+        mut self,
+        label: impl Into<SharedString>,
+        style: BtnStyle,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.aside = Some(Action {
+            label: label.into(),
+            style,
+            handler: Rc::new(handler),
+            consent: false,
+            state: None,
+        });
         self
     }
 
@@ -337,6 +366,8 @@ impl Dialog {
             title,
             body,
             cancel,
+            cancel_style,
+            aside,
             actions,
             on_cancel,
             wide,
@@ -378,8 +409,19 @@ impl Dialog {
                 .flex()
                 .justify_end()
                 .gap(size::CONTROL_GAP)
+                .children(aside.clone().map(|aside| {
+                    let close = close.clone();
+                    let aside_button = button("dialog-aside", aside.label, aside.style).on_click(
+                        move |_, window, cx| {
+                            if (aside.handler)(window, cx) {
+                                close(window, cx);
+                            }
+                        },
+                    );
+                    div().mr_auto().child(aside_button)
+                }))
                 .child(
-                    button("dialog-cancel", cancel.clone(), BtnStyle::Secondary)
+                    button("dialog-cancel", cancel.clone(), cancel_style)
                         .map(|this| match &cancel_focus {
                             Some(focus) => this.track_focus(focus),
                             None => this,
@@ -616,6 +658,11 @@ pub fn close_panel(of: EntityId, window: &mut Window, cx: &mut App) {
         }
     });
     window.refresh();
+}
+
+/// Whether a menu or a panel is shown.
+pub fn layer_open(window: &Window, cx: &App) -> bool {
+    layer_host(window, cx).is_some_and(|host| host.read(cx).open.is_some())
 }
 
 fn layer_host(window: &Window, cx: &App) -> Option<gpui_kit::Entity<LayerHost>> {

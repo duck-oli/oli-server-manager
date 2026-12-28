@@ -38,8 +38,10 @@ use mcsm_core::{
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
     content::{
-        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left, choose::Choice,
-        modrinth::Modrinth,
+        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left, Looked, OnBytes, Own,
+        choose::Choice,
+        modrinth::{self, Modrinth},
+        worlds::{self, FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
@@ -53,6 +55,10 @@ use mcsm_core::{
     layout::{Layout, LayoutChange, LayoutStore},
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
+    packs::{
+        PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
+        forget_kept_settings, kept_settings, pack_about, read_kept,
+    },
     paths::Paths,
     places::{self, Kind, Spots, can_write},
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
@@ -500,6 +506,16 @@ pub trait Backend: 'static {
     fn content_changed(&self) -> watch::Receiver<u64>;
     /// How many changes wait for the next start of a server.
     fn content_waiting(&self, id: &str) -> Fut<usize>;
+    /// One page of what Modrinth finds.
+    fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>>;
+    /// The projects of which a server has something of this kind, or is to have
+    /// once what waits is done.
+    fn content_projects(&self, id: &str, kind: content::Kind) -> Fut<Result<HashSet<String>>>;
+    /// The versions that one from Modrinth can be changed to, the newest first.
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<modrinth::Version>>>;
+    /// The picture at this address of Modrinth's, to be drawn. Fetching it is
+    /// given up once the answer is dropped.
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>>;
     /// What putting in a version of a project takes. Without a `version`, the
     /// one that fits best.
     fn choose_content(
@@ -508,6 +524,14 @@ pub trait Backend: 'static {
         kind: content::Kind,
         project: String,
         version: Option<String>,
+    ) -> Fut<Result<Choice>>;
+    /// What changing this very file to another version takes.
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
     ) -> Fut<Result<Choice>>;
     /// What updating these takes. Those without an update are passed over.
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>>;
@@ -521,6 +545,68 @@ pub trait Backend: 'static {
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
     /// Where the settings of a plugin or mod are, if it has made any.
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
+
+    // Modpacks
+    /// The versions of a modpack of Modrinth's that a server can be made of,
+    /// newest first.
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<modrinth::Version>>>;
+    /// What a modpack is, before a server is made of it: Modrinth's is
+    /// downloaded into the cache first. Dropping the future gives it up.
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>>;
+    /// Makes a server of a modpack, shown and stopped as an install is, and
+    /// gives the job's id.
+    fn make_pack(&self, request: PackRequest) -> u64;
+    /// The modpack that a server was made of, if it was made of one.
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>>;
+    /// A newer version of the modpack of a server, if Modrinth has one.
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>>;
+    /// Exchanges the modpack of a server. Without `may_stop`, a server that
+    /// is on is not stopped for it.
+    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>>;
+    /// The modpack the server had before its last update, if that can be
+    /// taken back.
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>>;
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>>;
+    /// The files of the user's own that updates of the modpack took the place
+    /// of, by their places.
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>>;
+    /// Sends them to the Recycle Bin.
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>>;
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>>;
+    // What the user puts in by hand, and the worlds
+    /// Whether what was let go of is a folder.
+    fn is_folder(&self, path: PathBuf) -> Fut<bool>;
+    /// What a file, folder or address is, before anything of the server is
+    /// changed. See [`Contents::look_at`].
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>>;
+    /// Whether the user is still to be told that a file of their own is a
+    /// program that the server runs.
+    fn must_warn(&self, id: &str) -> Fut<bool>;
+    /// Notes that the user was told.
+    fn warned(&self, id: &str) -> Fut<()>;
+    /// The worlds of a server, the one in use first.
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>>;
+    fn world_size(&self, id: &str, world: World, cancel: CancellationToken) -> Fut<Result<u64>>;
+    /// The worlds in a folder or a zip.
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>>;
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>>;
+    /// `may_stop`: the server is stopped for it if it runs.
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>>;
+    /// To the Recycle Bin.
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -659,6 +745,15 @@ fn result<T: Send + 'static, E: From<Error> + Send + 'static>(
 ) -> Fut<std::result::Result<T, E>> {
     let task = runtime.spawn_blocking(work);
     Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off().into())) })
+}
+
+/// Ends a task whose answer nobody waits for any more.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn task<T: Send + 'static, E: From<Error> + Send + 'static>(
@@ -1776,6 +1871,110 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, || 0, move || contents.waiting(&id))
     }
 
+    fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>> {
+        let contents = self.ctx.contents.clone();
+        task(&self.runtime, async move { contents.search(&query).await })
+    }
+
+    fn content_projects(&self, id: &str, kind: content::Kind) -> Fut<Result<HashSet<String>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(
+            &self.runtime,
+            async move { contents.projects(&id, kind).await },
+        )
+    }
+
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<modrinth::Version>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(
+            &self.runtime,
+            async move { contents.versions(&id, &item).await },
+        )
+    }
+
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<modrinth::Version>>> {
+        let (contents, project) = (self.ctx.contents.clone(), project.to_string());
+        task(&self.runtime, async move {
+            contents.modpack_versions(&project).await
+        })
+    }
+
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>> {
+        let contents = self.ctx.contents.clone();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let looking = self
+            .runtime
+            .spawn(async move { contents.look_at_pack(&source, &stop).await });
+        // What it downloads goes on in another task, which the token ends.
+        let looking = (AbortOnDrop(looking), cancel.drop_guard());
+        Box::pin(async move {
+            let (mut looking, _stop) = looking;
+            let done = (&mut looking.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn make_pack(&self, request: PackRequest) -> u64 {
+        let _runtime = self.runtime.enter();
+        self.ctx.jobs.start_pack(self.ctx.clone(), request)
+    }
+
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || pack_about(&ctx, &id))
+    }
+
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move { backups.newer_pack(&id).await })
+    }
+
+    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move {
+            backups.update_pack(&id, to, &[], may_stop).await
+        })
+    }
+
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || backups.undo_of_pack(&id))
+    }
+
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move {
+            backups.undo_pack(&id, &undo, may_stop).await
+        })
+    }
+
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        blocking(&self.runtime, Vec::new, move || kept_settings(&ctx, &id))
+    }
+
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || forget_kept_settings(&ctx, &id))
+    }
+
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        let (ctx, id, name) = (self.ctx.clone(), id.to_string(), name.to_string());
+        result(&self.runtime, move || read_kept(&ctx, &id, &name))
+    }
+
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        let contents = self.ctx.contents.clone();
+        let fetching = self.runtime.spawn(async move { contents.icon(&url).await });
+        let fetching = AbortOnDrop(fetching);
+        Box::pin(async move {
+            let mut fetching = fetching;
+            let done = (&mut fetching.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
     fn choose_content(
         &self,
         id: &str,
@@ -1787,6 +1986,19 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             let version = version.as_deref();
             contents.choose(&id, kind, &project, version).await
+        })
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.choose_over(&id, kind, &item, &version).await
         })
     }
 
@@ -1839,6 +2051,89 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             contents.settings_of(&id, &item).await
         })
+    }
+
+    fn is_folder(&self, path: PathBuf) -> Fut<bool> {
+        blocking(&self.runtime, || false, move || path.is_dir())
+    }
+
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.look_at(&id, own, on, cancel).await
+        })
+    }
+
+    fn must_warn(&self, id: &str) -> Fut<bool> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || true, move || contents.must_warn(&id))
+    }
+
+    fn warned(&self, id: &str) -> Fut<()> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || (), move || contents.warned(&id))
+    }
+
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            let server = store.with_server(&id, |server| Ok(server.clone()))?;
+            worlds::worlds(&server)
+        })
+    }
+
+    fn world_size(&self, id: &str, world: World, cancel: CancellationToken) -> Fut<Result<u64>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            // Not under the store: a large world takes long to count.
+            let server = store.with_server(&id, |server| Ok(server.clone()))?;
+            worlds::world_size(&server, &world, &cancel)
+        })
+    }
+
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>> {
+        result(&self.runtime, move || worlds::worlds_in(&source))
+    }
+
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>> {
+        // Not counted as work of the backups: the app waits for it by its own
+        // list, which says what it is.
+        let (id, joined) = (id.to_string(), self.joined.clone());
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            let backups = &joined.backups;
+            backups.put_world(&id, &source, &at, on, cancel).await
+        })
+    }
+
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+        let (id, name) = (id.to_string(), name.to_string());
+        let joined = self.joined.clone();
+        self.with_backups(move |backups| async move {
+            // A start that is owed for a crash is called off, as when a backup
+            // is put back: the world it would open is another by then.
+            let held = async {};
+            let changing = backups.use_world(&id, &name, may_stop);
+            joined.calling_off_start(&id, held, changing).await
+        })
+    }
+
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        let (id, name) = (id.to_string(), name.to_string());
+        self.with_backups(move |backups| async move { backups.trash_world(&id, &name).await })
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

@@ -79,12 +79,14 @@ use mcsm_core::{
     core_change::{CanChange, Concern, Why},
     jobs::JobState,
     model::ServerKind,
+    packs::PackChanged,
     paths::Paths,
     places::{self, Kind},
+    run::RunState,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, Page, ScheduleDemo, autostart,
+    Notification, PackDemo, Page, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -139,6 +141,7 @@ impl Desktop for Windows {
             Notification::ContentLeft => {
                 "콘텐츠 일부를 바꾸지 않았습니다. 구동기를 열어 확인해 주세요."
             }
+            Notification::World => "월드에 알릴 것이 있습니다. 구동기를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -260,9 +263,40 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "core-changing"
         | "kept-cores" => DemoBackend::core_mockup(),
         "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
-        "content" | "content-waiting" | "content-need" => DemoBackend::content_mockup(),
+        "content" | "content-waiting" | "content-need" | "content-put" | "content-worlds"
+        | "content-world-use" | "content-find" | "content-versions" => {
+            DemoBackend::content_mockup()
+        }
+        // More versions than the window shows at once.
+        "content-versions-many" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_older_versions(6);
+            demo
+        }
+        "content-find-offline" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_offline(true);
+            demo
+        }
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
+        "pack-find" | "pack-form" | "pack-update" => DemoBackend::pack_mockup(),
+        // As the mockup has it: the server of the pack is off.
+        "pack-row" | "pack-open" | "pack-settings" => {
+            let demo = DemoBackend::pack_mockup();
+            demo.set_state("cobble", RunState::Stopped);
+            if variant == "pack-settings" {
+                demo.set_pack_update(Ok(PackChanged {
+                    settings_kept: vec![
+                        "config/cobblemon/main.json".to_string(),
+                        "config/waystones-common.toml".to_string(),
+                    ],
+                    mods_kept: Vec::new(),
+                    mods_off: Vec::new(),
+                }));
+            }
+            demo
+        }
         _ => DemoBackend::mockup(),
     };
     let core_demo = core_demo(variant, &backend);
@@ -294,8 +328,22 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-waiting" => Some(ContentDemo::Updated),
         "content-need" => Some(ContentDemo::Need),
         "content-menu" => Some(ContentDemo::Menu),
+        "content-put" => Some(ContentDemo::Put),
+        "content-worlds" => Some(ContentDemo::Worlds),
+        "content-world-use" => Some(ContentDemo::WorldUse),
+        "content-find" | "content-find-offline" => Some(ContentDemo::Find),
+        "content-versions" | "content-versions-many" => Some(ContentDemo::Versions),
         _ => None,
     };
+    let pack_demo = match variant {
+        "pack-find" => Some(PackDemo::Find),
+        "pack-form" => Some(PackDemo::Form),
+        "pack-open" => Some(PackDemo::Open),
+        "pack-update" => Some(PackDemo::Update),
+        "pack-settings" => Some(PackDemo::Settings),
+        _ => None,
+    };
+    let pack = variant.starts_with("pack");
     let schedule_demo = match variant {
         "schedule-open" => Some(ScheduleDemo::Open),
         "schedule-add" => Some(ScheduleDemo::Add),
@@ -391,6 +439,17 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if core {
             model.update(cx, |model, cx| model.open(Page::Settings, cx));
+        }
+        if pack {
+            model.update(cx, |model, cx| {
+                if !matches!(pack_demo, Some(PackDemo::Find | PackDemo::Form)) {
+                    model.select("cobble", cx);
+                }
+                match pack_demo {
+                    Some(demo) => model.show_pack_demo(demo, cx),
+                    None => model.open(Page::Content, cx),
+                }
+            });
         }
         if content {
             model.update(cx, |model, cx| {
@@ -522,7 +581,7 @@ fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
         // A server that the app cannot stop, with the window over it.
         "core-left" | "core-dialog-left" => {
             let since = SystemTime::now();
-            backend.set_state("oak", mcsm_core::run::RunState::Left { since });
+            backend.set_state("oak", RunState::Left { since });
             (variant == "core-dialog-left").then_some(CoreDemo::Window(None, None))
         }
         _ => None,

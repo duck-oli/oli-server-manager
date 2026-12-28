@@ -287,6 +287,9 @@ pub mod size {
     pub const RING: Pixels = px(34.);
     pub const RING_LINE: Pixels = px(2.5);
     pub const RING_DOT_INSET: Pixels = px(4.);
+    /// The one in a button, in place of its icon.
+    pub const SPINNER: Pixels = px(16.);
+    pub const SPINNER_LINE: Pixels = px(2.);
 
     /// A line in the list of files, and the room in it: at its ends, between
     /// its columns, and between a name and what is said next to it.
@@ -506,8 +509,52 @@ pub mod size {
     pub const CONTENT_TABS_BELOW: Pixels = px(14.);
     /// Between a button and the menu it opens.
     pub const CONTENT_MENU_GAP: Pixels = px(4.);
+    /// The columns of a line of a world: its size, and whether it is used.
+    pub const WORLD_SIZE: Pixels = px(100.);
+    pub const WORLD_USE: Pixels = px(150.);
+    // The window for the user's own files: where to let go of them, and the
+    // name of the address field.
+    pub const PUT_PAD_Y: Pixels = px(26.);
+    pub const PUT_PAD_X: Pixels = px(16.);
+    pub const PUT_GAP: Pixels = px(12.);
+    pub const PUT_LABEL_ABOVE: Pixels = px(18.);
+    pub const PUT_LABEL_BELOW: Pixels = px(8.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
+
+    /// Finding: the card of what narrows a search, the order beside the box, a
+    /// card of a result with its picture, and the room between two of them.
+    pub const FOUND_FILTERS: Pixels = px(216.);
+    pub const FOUND_SORT: Pixels = px(124.);
+    pub const FOUND_GAP: Pixels = px(14.);
+    pub const FOUND_PAD: Pixels = px(14.);
+    pub const FOUND_PICTURE: Pixels = px(56.);
+    /// The padding, the name, two lines of what it does and its categories.
+    pub const FOUND_CARD: Pixels = px(112.);
+    pub const FOUND_DESCRIPTION_BELOW: Pixels = px(8.);
+    pub const FOUND_BETWEEN: Pixels = px(10.);
+    /// Beside lines, where a scroll bar lies.
+    pub const BAR_ROOM: Pixels = px(12.);
+    pub const FOUND_HEADING_ABOVE: Pixels = px(16.);
+    pub const FOUND_TAG_GAP: Pixels = px(6.);
+    pub const FOUND_TAG_PAD: Pixels = px(9.);
+    pub const FOUND_TAG_PAD_NO: Pixels = px(5.);
+    pub const FOUND_TAG_ICON: Pixels = px(14.);
+    /// A line of the window of versions, the room between two, and how high the
+    /// five that are seen at once are.
+    pub const VERSION_ROW: Pixels = px(40.);
+    pub const VERSION_GAP: Pixels = px(4.);
+    pub const VERSIONS_SEEN: Pixels = px(216.);
+    /// The picture of the chosen modpack.
+    pub const PACK_TILE: Pixels = px(48.);
+    /// The card of a server's pack, how high the list of what is in it can be,
+    /// and the name of a place in the window of what was replaced.
+    pub const PACK_PAD_Y: Pixels = px(8.);
+    pub const PACK_PAD_X: Pixels = px(6.);
+    pub const PACK_INSIDE: Pixels = px(236.);
+    pub const PACK_KEPT_ROW: Pixels = px(44.);
+    /// As much of the list of kept files as is shown without scrolling.
+    pub const PACK_KEPT_LIST: Pixels = px(264.);
     pub const HOME_STATE: Pixels = px(156.);
     pub const HOME_PLAYERS: Pixels = px(74.);
     pub const HOME_MEMORY: Pixels = px(84.);

@@ -21,11 +21,15 @@ use mcsm_core::{
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     content::{
-        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left,
-        Told as ContentTold, choose::Choice,
+        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left, Looked,
+        OnBytes, Own, Told as ContentTold,
+        choose::Choice,
+        modrinth::{Page as SearchPage, Query, Version, What as SearchWhat},
+        worlds::{FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
+    files::TextFile,
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
@@ -34,6 +38,7 @@ use mcsm_core::{
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
+    packs::{PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source},
     ping::Players,
     places::Kind,
     plans::{
@@ -47,6 +52,7 @@ use mcsm_core::{
     update::Release,
 };
 use tokio::sync::{broadcast, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::{
@@ -60,6 +66,8 @@ use crate::{
 mod config;
 mod content;
 mod files;
+mod own;
+mod packs;
 
 pub use config::ConfigCall;
 pub use files::FileCall;
@@ -69,8 +77,21 @@ pub use files::FileCall;
 pub enum Call {
     /// The server and what was asked to become of its contents.
     ChangeContent(String, Vec<String>),
+    /// A server of a modpack, by its name.
+    MakePack(String),
+    /// The server, and whether it may be stopped for it.
+    UpdatePack(String, bool),
+    UndoPack(String, bool),
+    ForgetKept(String),
     TakeBackContent(String),
     DropContentWaiting(String),
+    /// The server, and the name or address that was looked at.
+    LookAt(String, String),
+    /// The owner of the server was told that a file of theirs is a program.
+    Warned(String),
+    PutWorld(String, String),
+    UseWorld(String, String, bool),
+    TrashWorld(String, String),
     CleanLeftovers,
     Orphans,
     RefreshCatalog,
@@ -231,6 +252,8 @@ struct Inner {
     cards: DemoCards,
     copying: DemoCopying,
     content: content::DemoContent,
+    own: own::DemoOwn,
+    packs: packs::DemoPacks,
 }
 
 #[derive(Default)]
@@ -3214,15 +3237,87 @@ impl Backend for DemoBackend {
         ready(self.waiting_of(id))
     }
 
+    fn search_content(&self, query: Query) -> Fut<Result<SearchPage>> {
+        if matches!(query.what, SearchWhat::Pack { .. }) {
+            return self.packs_searched(query);
+        }
+        self.searched(query)
+    }
+
+    fn content_projects(&self, id: &str, kind: ContentKind) -> Fut<Result<HashSet<String>>> {
+        ready(Ok(self.projects_in(id, kind)))
+    }
+
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<Version>>> {
+        self.versions_for(id, &item)
+    }
+
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        self.icon_of(url)
+    }
+
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<Version>>> {
+        self.versions_of_pack(project)
+    }
+
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>> {
+        self.pack_looked_at(source)
+    }
+
+    fn make_pack(&self, request: PackRequest) -> u64 {
+        self.made_of_pack(request)
+    }
+
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>> {
+        self.about_of(id)
+    }
+
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<Version>>> {
+        self.newer_of(id)
+    }
+
+    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
+        self.updated(id, to, may_stop)
+    }
+
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {
+        ready(self.undo_of(id))
+    }
+
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+        ready(self.undone(id, undo, may_stop))
+    }
+
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>> {
+        ready(self.kept_of(id))
+    }
+
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+        ready(self.forgot_kept(id))
+    }
+
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        self.kept_text(id, name)
+    }
+
     fn choose_content(
         &self,
-        _: &str,
-        _: ContentKind,
-        _: String,
-        _: Option<String>,
+        id: &str,
+        kind: ContentKind,
+        project: String,
+        version: Option<String>,
     ) -> Fut<Result<Choice>> {
-        // Nothing of the demo is chosen yet: the window for it is not made.
-        ready(Err(Error::Offline))
+        self.chosen_new(id, kind, project, version)
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: ContentKind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        self.chosen_over(id, kind, &item, &version)
     }
 
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {
@@ -3247,6 +3342,60 @@ impl Backend for DemoBackend {
 
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
         self.settings_of(id, &item)
+    }
+
+    fn is_folder(&self, path: PathBuf) -> Fut<bool> {
+        ready(self.folder_at(&path))
+    }
+
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>> {
+        self.looked_at(id, own, on, cancel)
+    }
+
+    fn must_warn(&self, id: &str) -> Fut<bool> {
+        ready(!self.warned_of(id))
+    }
+
+    fn warned(&self, id: &str) -> Fut<()> {
+        self.note_warned(id);
+        ready(())
+    }
+
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
+        ready(Ok(self.worlds_of(id)))
+    }
+
+    fn world_size(&self, id: &str, world: World, _: CancellationToken) -> Fut<Result<u64>> {
+        self.size_of_world(id, &world.name)
+    }
+
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>> {
+        ready(self.found_in(&source))
+    }
+
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>> {
+        self.world_put(id, &source, &at, on, cancel)
+    }
+
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+        self.world_used(id, name, may_stop)
+    }
+
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        self.world_trashed(id, name)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
@@ -3408,8 +3557,8 @@ impl Backend for DemoBackend {
 
     fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
         self.call(Call::NewerGame(backup.to_string(), now.to_string()));
-        let newer = &self.lock().backups.newer_games;
-        ready(newer.iter().any(|game| game == backup))
+        let games = self.lock().backups.newer_games.clone();
+        self.newer_answered(games.iter().any(|game| game == backup))
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {

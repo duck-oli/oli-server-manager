@@ -264,9 +264,10 @@ pub fn explain(e: &Error) -> Notice {
             "모드팩은 바뀌었지만 그 기록을 아직 쓰지 못했습니다.",
             "잠시 뒤 다시 시도하세요. 그때까지 이 서버는 켜거나 바꿀 수 없습니다.",
         ),
+        // Where a button gives the changes up, it is asked there instead.
         Error::ContentWaits(_) => n(
             "다음에 켤 때 바뀔 콘텐츠가 있습니다.",
-            "그 변경을 버린 뒤 다시 하세요.",
+            "서버를 한 번 켠 뒤 다시 하세요.",
         ),
         Error::BadName(_) => n(
             "Windows에서 쓸 수 없는 이름입니다.",

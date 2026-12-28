@@ -552,7 +552,13 @@ async fn a_running_server_changes_right_before_its_next_start() {
     let waiting: Vec<_> = listed.iter().map(|item| item.waiting.clone()).collect();
     assert_eq!(
         waiting,
-        [Some(Waiting::Becomes("2".to_string())), Some(Waiting::Off)]
+        [
+            Some(Waiting::Becomes {
+                number: "2".to_string(),
+                on: true
+            }),
+            Some(Waiting::Off)
+        ]
     );
     // Nor is it changed while it is on, whoever asks.
     let refused = world.contents.apply(&world.backups, ID).await;
@@ -573,6 +579,28 @@ async fn a_running_server_changes_right_before_its_next_start() {
     assert_eq!(world.apply().await, Applied::default());
     world.run(ID).await;
     world.stop(ID).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_projects_that_are_there_include_those_that_wait_to_be_put_in() {
+    let files = cdn(&[("new.jar", b"new")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/own.jar", b"own");
+    world.run(ID).await;
+    let projects = || world.contents.projects(ID, Kind::Plugin);
+    assert_eq!(projects().await.unwrap(), Default::default());
+
+    let edits = vec![plugin(&files.uri(), "new", "1", "new.jar", b"new")];
+    let done = world.change(edits).await.unwrap();
+    assert_eq!(done.told, Told::AtNextStart);
+    assert_eq!(projects().await.unwrap(), ["new".to_string()].into());
+    let other = world.contents.projects(ID, Kind::DataPack).await;
+    assert_eq!(other.unwrap(), Default::default());
+
+    world.stop(ID).await;
+    world.apply().await;
+    assert_eq!(projects().await.unwrap(), ["new".to_string()].into());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3161,4 +3189,74 @@ fn ends_at(runtime: &Runtime, cdn: &str, (moment, count): (Moment, u32)) {
     let back = runtime.block_on(world.change(vec![Edit::Back(alpha.at.clone())]));
     back.unwrap_or_else(|error| panic!("{name}: {error:?}"));
     assert_eq!(fs::read(plugins.join("alpha-1.jar")).unwrap(), b"alpha one");
+}
+
+#[tokio::test]
+async fn an_update_that_waits_and_is_turned_off_or_on_is_told_as_both() {
+    let files = cdn(&[("a-2.jar", b"a two")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/a-1.jar", b"a one");
+    world.run(ID).await;
+    let a = world.item(Kind::Plugin, "a-1.jar").await;
+    let edit = plugin_over(&files.uri(), "2", "a-2.jar", b"a two", a.clone());
+    world.change(vec![edit]).await.unwrap();
+
+    for (edit, on) in [(Edit::Off(a.clone()), false), (Edit::On(a), true)] {
+        world.change(vec![edit]).await.unwrap();
+        let listed = world.list(Kind::Plugin).await;
+        let number = "2".to_string();
+        assert_eq!(listed[0].waiting, Some(Waiting::Becomes { number, on }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_version_is_chosen_for_a_file_that_waits_for_something() {
+    let files = cdn(&[("alpha-1.jar", b"alpha one")]).await;
+    let world = World::new(&files.uri());
+    world.add(ID);
+    let put = plugin(&files.uri(), "alpha", "1", "alpha-1.jar", b"alpha one");
+    world.change(vec![put]).await.unwrap();
+    world.run(ID).await;
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    world.change(vec![Edit::Off(alpha.clone())]).await.unwrap();
+
+    let refused = world
+        .contents
+        .choose_over(ID, Kind::Plugin, &alpha, "alpha-2")
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Changed { name }) if name == "alpha-1.jar"),
+        "{refused:?}"
+    );
+    world.stop(ID).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_version_is_chosen_while_another_file_of_the_project_waits() {
+    let files = cdn(&[("alpha-1.jar", b"alpha one"), ("alpha-2.jar", b"alpha two")]).await;
+    let world = World::new(&files.uri());
+    world.add(ID);
+    for (number, name, bytes) in [
+        ("1", "alpha-1.jar", &b"alpha one"[..]),
+        ("2", "alpha-2.jar", &b"alpha two"[..]),
+    ] {
+        let put = plugin(&files.uri(), "alpha", number, name, bytes);
+        world.change(vec![put]).await.unwrap();
+    }
+    world.run(ID).await;
+    let first = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let second = world.item(Kind::Plugin, "alpha-2.jar").await;
+    world.change(vec![Edit::Off(first)]).await.unwrap();
+
+    // What would be put in would be folded into what waits of the other one.
+    let refused = world
+        .contents
+        .choose_over(ID, Kind::Plugin, &second, "alpha-3")
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Changed { name }) if name == "alpha-2.jar"),
+        "{refused:?}"
+    );
+    world.stop(ID).await;
 }

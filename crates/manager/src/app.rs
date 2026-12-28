@@ -12,14 +12,20 @@ mod copy;
 use copy::Waited;
 mod core_change;
 mod layout;
+mod pack_form;
+mod packs;
 mod places;
 pub(crate) mod schedule;
 mod update;
 
 pub use backup::BackupDemo;
+pub(crate) use content::WorldPut;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
+pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
+pub(crate) use packs::ServerPack;
+pub use packs::{PackChange, PackDemo};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -171,6 +177,8 @@ pub enum Notification {
     BackupFailed,
     /// A start left some of the contents as they were.
     ContentLeft,
+    /// Something about a world.
+    World,
 }
 
 /// What the model needs of Windows.
@@ -365,6 +373,15 @@ pub enum Question {
         notices: Vec<Notice>,
         way: Instead,
     },
+    /// Changes of the contents wait, and the pack of the server is about to be
+    /// changed. Yes gives them up and goes on.
+    PackWaits {
+        id: String,
+        /// How many, or 0 where only the core knows of it.
+        count: usize,
+        change: PackChange,
+        may_stop: bool,
+    },
 }
 
 /// What the app is up to beside running.
@@ -442,6 +459,9 @@ pub struct AppModel {
     saving: Option<Task<()>>,
     /// What was chosen on the page for adding a server.
     add: Entity<AddForm>,
+    /// What was chosen there for a server that is to be made of a modpack.
+    pack_form: Entity<PackForm>,
+    packs: packs::PackState,
     /// The job that page shows instead of its form.
     watching: Option<u64>,
     /// The finished jobs whose server a list read since has, or never will.
@@ -498,6 +518,7 @@ impl AppModel {
                 },
             )
             .detach();
+            let pack_form = Self::new_pack_form(backend.clone(), cx);
             let mut model = AppModel {
                 backend,
                 desktop,
@@ -534,6 +555,8 @@ impl AppModel {
                 minimized: false,
                 saving: None,
                 add,
+                pack_form,
+                packs: Default::default(),
                 watching: None,
                 arrived: HashSet::new(),
                 copies: HashMap::new(),
@@ -1167,6 +1190,7 @@ impl AppModel {
         self.retried.insert(id);
         self.copy_tried_again(id, again);
         self.add.update(cx, |form, _| form.retried(id, again));
+        self.pack_form.update(cx, |form, _| form.retried(id, again));
         if self.watching == Some(id) {
             self.watching = Some(again);
         }
@@ -1241,6 +1265,16 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
+            Question::PackWaits {
+                id,
+                change,
+                may_stop,
+                ..
+            } => {
+                if yes {
+                    self.drop_and_change(&id, change, may_stop, cx);
+                }
+            }
             Question::NotStarted { id, way, .. } => {
                 if yes {
                     match way {
@@ -1991,7 +2025,7 @@ impl AppModel {
         if ended {
             self.settle(id, cx);
         }
-        self.contents_after(id, &state, cx);
+        self.contents_after(id, &state, last_run, cx);
         match state {
             RunState::Stopping {
                 since,
@@ -2034,6 +2068,7 @@ impl AppModel {
             .collect();
         // What was kept about a job goes with it from the list.
         self.add.update(cx, |form, _| form.keep_only(&jobs));
+        self.pack_form.update(cx, |form, _| form.keep_only(&jobs));
         for gone in &self.jobs {
             if !jobs.iter().any(|job| job.id == gone.id) {
                 self.seen.remove(&gone.id);
@@ -2046,10 +2081,12 @@ impl AppModel {
         for job in &self.jobs {
             if !matches!(job.state, JobState::Active) {
                 self.add.update(cx, |form, _| form.ended(job.id));
+                self.pack_form.update(cx, |form, _| form.ended(job.id));
             }
         }
         for job in &made {
             self.add.update(cx, |form, cx| form.made(*job, cx));
+            self.pack_form.update(cx, |form, cx| form.made(*job, cx));
         }
         if !made.is_empty() {
             self.reload(cx);
