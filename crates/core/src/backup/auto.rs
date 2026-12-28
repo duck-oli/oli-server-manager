@@ -390,7 +390,7 @@ impl Home {
             .ok_or(Error::BackupPlace(BadPlace::Missing))?;
         let root = world::resolved(&server.dir)?;
         let main = world::folder_at(&root, &worlds.level_name)?.ok_or(Error::NoWorld)?;
-        if world::Programs::of(server).loads(&main) {
+        if world::loads_programs(&main) {
             return Err(Error::WorldLoadsPrograms(main));
         }
         let at = to_millis(at);

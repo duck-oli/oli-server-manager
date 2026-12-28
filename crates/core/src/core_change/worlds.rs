@@ -5,7 +5,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::backup::world::{Programs, path_of, resolved};
+use crate::backup::world::{loads_programs, path_of, resolved};
 use crate::config::{level_name, load, world_path};
 use crate::files::handles::failed;
 use crate::level::{LevelVersion, level_version};
@@ -156,7 +156,7 @@ pub fn world_moves(
     let world = world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
     // As for a backup, such a folder is no world, whatever is in it: nothing
     // is moved into one, where the new core has its own files.
-    if Programs::default().loads(&world) {
+    if loads_programs(&world) {
         return Err(Error::WorldLoadsPrograms(level_name.to_string()));
     }
     let root = resolved(root)?;
