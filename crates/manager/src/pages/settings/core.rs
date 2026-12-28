@@ -408,7 +408,9 @@ impl SettingsPage {
                 });
                 if !opened.unwrap_or(false) {
                     let error = Error::Changing(server.clone());
-                    model.update(cx, |model, cx| model.tell_not_changed(&server, &error, cx));
+                    model.update(cx, |model, cx| {
+                        model.tell_not_changed(&server, &error, false, cx);
+                    });
                 }
             }
             CoreDone::Failed => {}
