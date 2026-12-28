@@ -187,6 +187,11 @@ pub fn explain(e: &Error) -> Notice {
             format!("파일을 주는 곳이 요청을 거절했습니다(응답 {status})."),
             "잠시 뒤 다시 시도하세요.",
         ),
+        // Only Modrinth answers so, and it counts by the minute.
+        Error::TooManyRequests => n(
+            "Modrinth에 너무 자주 물었습니다.",
+            "1분쯤 뒤에 다시 시도하세요.",
+        ),
         Error::Request(_) => n(
             "다운로드 주소로 요청하지 못했습니다.",
             "잠시 뒤 다시 시도하고, 계속되면 다른 버전을 고르세요.",

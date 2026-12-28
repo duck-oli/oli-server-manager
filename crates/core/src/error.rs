@@ -83,6 +83,9 @@ pub enum Error {
     /// The server answered with a status that is not a success.
     #[error("the server answered with status {0}")]
     HttpStatus(u16),
+    /// The service takes no more questions just now.
+    #[error("too many requests")]
+    TooManyRequests,
     /// The request could not be made at all, such as for a malformed URL.
     #[error("cannot make the request: {0}")]
     Request(String),
@@ -365,6 +368,7 @@ impl Error {
             Error::Trash { .. } => "recycle bin",
             Error::Offline => "offline",
             Error::HttpStatus(_) => "http status",
+            Error::TooManyRequests => "too many requests",
             Error::Request(_) => "request",
             Error::HashMismatch { .. } => "hash mismatch",
             Error::DiskFull { .. } => "disk full",
