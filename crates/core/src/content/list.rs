@@ -614,7 +614,7 @@ pub(super) fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
 }
 
 /// Whether what a file is made for, as far as told, is what the server takes.
-fn any_fits(loaders: &[impl AsRef<str>], fit: &Fit) -> bool {
+pub(super) fn any_fits(loaders: &[impl AsRef<str>], fit: &Fit) -> bool {
     let mut loaders = loaders.iter().map(AsRef::as_ref).peekable();
     loaders.peek().is_none() || loaders.any(|loader| fit.loaders.contains(&loader))
 }
@@ -761,7 +761,7 @@ fn name_needs(items: &mut [Item], entries: &[Entry], record: &Record) {
 }
 
 /// What the file says of itself, read again only when it changed.
-fn facts_for(held: &Held, server_dir: &Path, entry: &Entry) -> Facts {
+pub(super) fn facts_for(held: &Held, server_dir: &Path, entry: &Entry) -> Facts {
     let file = server_dir.join(&entry.path);
     // A folder is small to read, and does not tell when a file in it changed.
     if entry.folder {
@@ -903,7 +903,7 @@ fn without_off(name: &str) -> Option<&str> {
 }
 
 /// When a file was last written, as Windows counts it.
-fn written(meta: &std::fs::Metadata) -> i64 {
+pub(super) fn written(meta: &std::fs::Metadata) -> i64 {
     use std::os::windows::fs::MetadataExt;
     meta.last_write_time().try_into().unwrap_or(i64::MAX)
 }
@@ -921,7 +921,12 @@ fn sha512_of(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
 
 /// The SHA-512 of what `from` reads of the opened file, if that is all of the
 /// file of this size and time, and it stays so while it is read.
-fn sha512_as(opened: &File, mut from: impl Read, size: u64, modified: i64) -> io::Result<Sha512> {
+pub(super) fn sha512_as(
+    opened: &File,
+    mut from: impl Read,
+    size: u64,
+    modified: i64,
+) -> io::Result<Sha512> {
     let check = || {
         let meta = opened.metadata()?;
         let plain = !is_link(&meta) && meta.is_file();

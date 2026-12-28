@@ -4,6 +4,7 @@ pub mod choose;
 pub mod facts;
 mod list;
 pub mod modrinth;
+mod own;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -23,6 +24,8 @@ use crate::http::{Http, hex};
 use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_json, write_json};
+
+pub use own::{Looked, Own};
 
 use facts::Facts;
 use modrinth::{Channel, Modrinth, Need, Version};
@@ -320,8 +323,9 @@ pub struct Contents {
     /// Where the records of the app are.
     state: PathBuf,
     store: Arc<Store>,
-    #[expect(dead_code, reason = "files are downloaded with it once they can be")]
     http: Arc<Http>,
+    /// Where downloads are kept until they are put in.
+    cache: PathBuf,
     modrinth: Modrinth,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
@@ -397,6 +401,7 @@ impl Contents {
             state: paths.state.clone(),
             store,
             http,
+            cache: paths.cache.clone(),
             modrinth,
             servers: Mutex::default(),
             writing: Mutex::default(),

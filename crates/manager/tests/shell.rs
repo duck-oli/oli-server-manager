@@ -471,6 +471,8 @@ fn every_error() -> Vec<Error> {
         Error::StillRunning,
         Error::NothingToStart,
         Error::NotAServer(path()),
+        Error::NotContent,
+        Error::BadAddress,
         Error::UnsuitableFolder(path()),
         Error::OwnFolder(path()),
         Error::BackupFolder {
@@ -585,6 +587,12 @@ fn a_folder_that_is_in_the_way_is_named() {
         let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
         assert!(notice.what.contains(name), "{}", notice.what);
     }
+}
+
+#[test]
+fn a_file_that_is_no_content_says_what_to_choose() {
+    let notice = explain(&Error::NotContent);
+    assert_eq!(notice.fix, "jar나 zip 파일, 데이터팩 폴더를 고르세요.");
 }
 
 #[test]
