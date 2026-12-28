@@ -1,7 +1,7 @@
 //! The words of the page of contents: what a line says of one thing, what is
 //! asked before something is done, and what is said when it is.
 
-use mcsm_core::content::{From, Item, Kind, Waiting, choose::Choice};
+use mcsm_core::content::{From, Item, Kind, Tab, Waiting, choose::Choice};
 
 use crate::pages::{object, topic, toward, with};
 
@@ -11,6 +11,44 @@ pub(super) fn kind_name(kind: Kind) -> &'static str {
         Kind::Mod => "모드",
         Kind::Plugin => "플러그인",
         Kind::DataPack => "데이터팩",
+    }
+}
+
+pub(super) fn tab_name(tab: Tab) -> &'static str {
+    kind_of_tab(tab).map_or("월드", kind_name)
+}
+
+/// The kind that a tab lists. The worlds are none.
+pub(super) fn kind_of_tab(tab: Tab) -> Option<Kind> {
+    match tab {
+        Tab::Mods => Some(Kind::Mod),
+        Tab::Plugins => Some(Kind::Plugin),
+        Tab::DataPacks => Some(Kind::DataPack),
+        Tab::Worlds => None,
+    }
+}
+
+pub(super) fn tab_of(kind: Kind) -> Tab {
+    match kind {
+        Kind::Mod => Tab::Mods,
+        Kind::Plugin => Tab::Plugins,
+        Kind::DataPack => Tab::DataPacks,
+    }
+}
+
+/// What is said once these were put in, by hand.
+pub(super) fn added(titles: &[String]) -> String {
+    match titles {
+        [title] => format!("{title}{} 넣었습니다", object(title)),
+        many => format!("{}개를 넣었습니다", many.len()),
+    }
+}
+
+/// What is said once these worlds were put in, each by its name.
+pub(super) fn worlds_put(names: &[String]) -> String {
+    match names {
+        [name] => format!("'{name}' 월드를 넣었습니다"),
+        many => format!("월드 {}개를 넣었습니다", many.len()),
     }
 }
 

@@ -24,7 +24,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::AppModel,
+    app::{AppModel, WorldPut},
     messages::{explain, explain_warning},
     shell::{Shell, line},
 };
@@ -36,6 +36,9 @@ fn ring(model: &AppModel) -> (RingState, String) {
     let jobs: Vec<JobView> = model.downloads().cloned().collect();
     match jobs::overall(&jobs) {
         Ring::Idle if model.backing_up() => (RingState::Unknown, "다운로드, 백업 중".to_string()),
+        Ring::Idle if !model.world_puts().is_empty() => {
+            (RingState::Unknown, "다운로드, 월드 넣는 중".to_string())
+        }
         Ring::Idle => (RingState::Idle, "다운로드".to_string()),
         Ring::Unknown => (RingState::Unknown, "다운로드, 받는 중".to_string()),
         Ring::Fraction(done) => {
@@ -201,6 +204,51 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
     div().py(size::DOWNLOAD_PAD).child(row).into_any_element()
 }
 
+/// A world that is being put into a server.
+fn world_entry(shell: &Shell, put: &WorldPut, cx: &mut Context<Shell>) -> AnyElement {
+    let id = put.id;
+    let name = shell.model().read(cx).name_of(&put.server);
+    let title: SharedString = format!("{name} 월드 넣기").into();
+    let total = put.total.filter(|total| *total > 0);
+    let doing = match total {
+        Some(total) => format!("넣는 중, {}", amounts(put.done, total)),
+        None => "넣는 중".to_string(),
+    };
+    let fraction = total.map(|total| put.done as f32 / total as f32);
+    let text_block = div()
+        .flex_1()
+        .min_w_0()
+        .child(div().text(text::LABEL).truncate().child(title.clone()))
+        .child(
+            div()
+                .text(text::CAPTION)
+                .opacity(tokens::POPUP_CAPTION_OPACITY)
+                .child(line(SharedString::from(format!("world-{id}")), doing)),
+        );
+    let model = shell.model().clone();
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(size::DOWNLOAD_GAP)
+        .child(text_block)
+        .child(
+            icon_button(
+                SharedString::from(format!("cancel-world-{id}")),
+                IconName::X,
+                &format!("{title} 취소"),
+            )
+            .tiny()
+            .on_raised()
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.cancel_world_put(id, cx));
+            }),
+        )
+        .into_any_element()
+        .pipe_bar(fraction.map(|f| (f, format!("{title} 진행"), u64::MAX / 2 - id)));
+    div().py(size::DOWNLOAD_PAD).child(row).into_any_element()
+}
+
 /// The second line of an entry: what it does, or how it ended.
 fn second_lines(model: &AppModel, job: &JobView) -> Vec<String> {
     let mut lines = match &job.state {
@@ -360,10 +408,12 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
     let jobs: Arc<[JobView]> = model.downloads().cloned().collect();
     let finished = jobs.iter().any(|j| !matches!(j.state, JobState::Active));
     let backups: Vec<BackupJob> = model.backup_jobs().to_vec();
+    let puts = model.world_puts().to_vec();
     let backups = backups
         .iter()
         .filter(|job| matches!(job.state, JobState::Active));
     let mut entries: Vec<_> = backups.map(|job| backup_entry(shell, job, cx)).collect();
+    entries.extend(puts.iter().map(|put| world_entry(shell, put, cx)));
     entries.extend(jobs.iter().map(|job| entry(shell, job, window, cx)));
     // A list that scrolls cuts at its edges, and the mark of the focus reaches
     // past a row: the list gets that much room and gives it back.
