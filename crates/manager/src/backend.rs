@@ -3158,6 +3158,8 @@ mod tests {
         let (temp, _runtime, backend) = core();
         let dir = temp.path().join("a");
         add(&backend, &dir, "a");
+        // The start of the app looks for such a record too, and would see to it.
+        started(&backend);
         std::fs::write(dir.join("server.properties"), "motd=then\n").unwrap();
         let outside = temp.path().join("new.txt");
         std::fs::write(&outside, "new").unwrap();
