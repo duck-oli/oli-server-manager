@@ -24,7 +24,7 @@ use mcsm_core::{
     store::{CloseBehavior, Pace},
 };
 use mcsm_manager::{
-    AppModel, BrokenWhy, Desktop, Notification, Page, ParentFolder, Place,
+    AppModel, Backend as _, BrokenWhy, Desktop, Notification, Page, ParentFolder, Place,
     demo::{Call, ConfigCall, DemoBackend},
     open_main_window,
 };
@@ -3575,6 +3575,31 @@ fn the_switch_of_windows_cannot_be_used_until_the_answer_is_there(cx: &mut TestA
     assert!(!run.disabled(cx, WITH_WINDOWS));
     run.click(cx, WITH_WINDOWS);
     assert_eq!(count_of(&run, &Call::StartWithWindows(true)), 1);
+}
+
+#[gpui_kit::test]
+fn the_switch_of_windows_cannot_be_used_while_it_is_read_again(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(DemoBackend::settings_mockup()));
+    assert!(!run.checked(cx, WITH_WINDOWS));
+    // Changed outside the page while it was away.
+    gpui_kit::block_on(run.backend.set_starts_with_windows(true)).unwrap();
+    run.backend.hold_autostart();
+    open_again(&run, cx);
+    assert!(run.disabled(cx, WITH_WINDOWS));
+    run.click(cx, WITH_WINDOWS);
+    assert_eq!(count_of(&run, &Call::StartWithWindows(false)), 0);
+
+    run.backend.release_autostart();
+    cx.run_until_parked();
+    assert!(!run.disabled(cx, WITH_WINDOWS));
+    assert!(run.checked(cx, WITH_WINDOWS));
+
+    // What a refusal puts back is what was read last.
+    run.backend.fail_next_backup(refused());
+    run.click(cx, WITH_WINDOWS);
+    assert_eq!(count_of(&run, &Call::StartWithWindows(false)), 1);
+    run.answer(cx, "닫기");
+    assert!(run.checked(cx, WITH_WINDOWS));
 }
 
 #[gpui_kit::test]
