@@ -280,14 +280,29 @@ impl Cores {
         on: &dyn Fn(u64, u64),
         cancel: &CancellationToken,
     ) -> Result<CoreList> {
-        self.copy_into_with(key, to, on, cancel, || {})
+        self.copy_into_with((key, None), to, on, cancel, || {})
+    }
+
+    /// [`Self::copy_into`] for whoever knows what the publisher has by now:
+    /// only a core of that publication is copied. Another one may have been
+    /// kept since [`Self::has`] was asked, and stays: [`Error::CoreDamaged`]
+    /// then too, with nothing copied.
+    pub fn copy_as(
+        &self,
+        key: &CoreKey,
+        published: Option<&str>,
+        to: &Path,
+        on: &dyn Fn(u64, u64),
+        cancel: &CancellationToken,
+    ) -> Result<CoreList> {
+        self.copy_into_with((key, published), to, on, cancel, || {})
     }
 
     /// `after` runs once the claim on a damaged core has ended, so that a test
     /// can do what another thread may do then.
     fn copy_into_with(
         &self,
-        key: &CoreKey,
+        (key, published): (&CoreKey, Option<&str>),
         to: &Path,
         on: &dyn Fn(u64, u64),
         cancel: &CancellationToken,
@@ -303,6 +318,11 @@ impl Cores {
         let copied = read(&folder, &patience).and_then(|entry| {
             if entry.list.key != *key {
                 return Err(Fault::Store);
+            }
+            // Asked under the claim: until here another install could put
+            // its own in the place of the one that was looked at.
+            if !will_do(&entry.list, key, published) {
+                return Err(Fault::Other(Error::CoreDamaged));
             }
             let files = folder.join(FILES_DIR);
             copy_files(&files, to, &entry.list.files, on, cancel, &patience)?;
@@ -1014,7 +1034,7 @@ mod tests {
             let to = tempfile::tempdir_in(self.root.path()).unwrap();
             let cancel = CancellationToken::new();
             self.cores
-                .copy_into_with(&key(game), to.path(), &|_, _| {}, &cancel, after)
+                .copy_into_with((&key(game), None), to.path(), &|_, _| {}, &cancel, after)
         }
     }
 

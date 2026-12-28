@@ -2188,7 +2188,7 @@ fn again(error: &Error) -> Error {
             reason,
         },
         Error::NoWorldInBackup => Error::NoWorldInBackup,
-        Error::WorldOfOtherKind => Error::WorldOfOtherKind,
+        Error::WorldOfOtherKind(instead) => Error::WorldOfOtherKind(*instead),
         Error::RestoreUnfinished(id) => Error::RestoreUnfinished(id.clone()),
         Error::CommandsWaiting(id) => Error::CommandsWaiting(id.clone()),
         Error::ConsoleClosed(id) => Error::ConsoleClosed(id.clone()),

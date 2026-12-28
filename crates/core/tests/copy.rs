@@ -1181,17 +1181,11 @@ async fn a_copy_without_its_whole_core_fails() {
 }
 
 #[tokio::test]
-async fn what_the_jvm_options_name_goes_along_and_what_is_not_there_is_not_missed() {
+async fn what_the_jvm_options_name_goes_along() {
     let world = World::new();
-    let dir = world.add_with(
-        "a",
-        "-Xss1m @flags/mine.txt @\"more flags.txt\" @gone.txt",
-        "",
-    );
+    let dir = world.add_with("a", "-Xss1m @flags/mine.txt @\"more flags.txt\"", "");
     write(&dir, "flags/mine.txt", "-Dmine=1");
     write(&dir, "more flags.txt", "-Dmore=1");
-    // What the server itself lacks is no reason to fail.
-    fs::remove_file(dir.join("server.jar")).unwrap();
     // A link to what never goes along is not told of.
     let elsewhere = world.paths.servers.parent().unwrap().join("elsewhere");
     fs::remove_dir_all(dir.join("logs")).unwrap();
@@ -1200,8 +1194,113 @@ async fn what_the_jvm_options_name_goes_along_and_what_is_not_there_is_not_misse
 
     let (made, job) = world.copy("a", NONE).await;
 
-    let mut expected = set(&[&ALWAYS, &["flags/mine.txt", "more flags.txt"]]);
-    expected.remove("server.jar");
+    let expected = set(&[&ALWAYS, &["flags/mine.txt", "more flags.txt"]]);
     assert_eq!(names(&made.dir), expected);
     assert_eq!(warnings(&job), []);
+}
+
+#[tokio::test]
+async fn a_server_that_lacks_what_it_is_started_from_is_not_copied() {
+    let world = World::new();
+    // The jar is gone, or a file of arguments that Java is told to read: the
+    // copy would be listed and would not start.
+    let gone = world.add("jar");
+    fs::remove_file(gone.join("server.jar")).unwrap();
+    world.add_with("arguments", "@gone.txt", "");
+    for id in ["jar", "arguments"] {
+        let error = world.fail(world.request(id, ALL)).await;
+        let is_missing = matches!(&*error, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+        assert!(is_missing, "{id}: {error:?}");
+    }
+    world.assert_nothing_left(&["jar", "arguments"]);
+}
+
+#[tokio::test]
+async fn a_link_that_holds_settings_is_counted_for_a_copy_of_the_settings() {
+    let world = World::new();
+    let dir = world.add("a");
+    let elsewhere = world.paths.servers.parent().unwrap().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::rename(dir.join("config"), elsewhere.join("config of a")).unwrap();
+    junction(&dir.join("config"), &elsewhere.join("config of a"));
+    let pick = CopyPick {
+        settings: true,
+        ..NONE
+    };
+    let (made, job) = world.copy("a", pick).await;
+    // The settings of Paper behind it did not come along, and that is told.
+    assert!(!made.dir.join("config").exists());
+    assert_eq!(warnings(&job), [InstallWarning::LinksLeftOut(1)]);
+    // Nothing of what was asked for is behind it.
+    let (_, job) = world.copy("a", NONE).await;
+    assert_eq!(warnings(&job), []);
+}
+
+#[tokio::test]
+async fn a_copy_opens_the_world_it_holds() {
+    let world = World::new();
+    let dir = world.add("a");
+    world.run("a").await;
+    // Set for the next start, while it runs with the world it was started with.
+    let port = settings(&dir).get("server-port").unwrap().to_string();
+    let next = format!("server-ip=127.0.0.1\nserver-port={port}\nlevel-name=next\n");
+    write(&dir, "server.properties", &next);
+
+    let (made, _) = world.copy("a", ALL).await;
+    assert!(made.dir.join("world/level.dat").is_file());
+    assert_eq!(settings(&made.dir).get("level-name"), Some("world"));
+
+    // Its data packs wait where the copy makes its world.
+    let pick = CopyPick {
+        world: false,
+        ..ALL
+    };
+    let (made, _) = world.copy("a", pick).await;
+    assert!(made.dir.join("world/datapacks/pack.zip").is_file());
+    assert_eq!(settings(&made.dir).get("level-name"), Some("world"));
+    world.supervisor.stop("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn the_plans_of_a_copy_are_in_its_folder_until_they_are_written_down() {
+    let world = World::new();
+    world.add("a");
+    let waiting = |dir: &Path| dir.join(".mcsm-plans.json").is_file();
+    // Written down: nothing waits in the folder.
+    let (made, job) = world.copy("a", NONE).await;
+    assert!(!waiting(&made.dir));
+    assert_eq!(warnings(&job), []);
+    let plans = world.ctx.plans.get(&made.config.id).unwrap();
+    assert_eq!(plans, Plans::for_new_server());
+
+    // They cannot be written down, as when the app ends right after the copy
+    // is listed: they are with the copy, and are taken up at the next start.
+    let record = world.paths.state.join("plans");
+    fs::rename(&record, record.with_extension("aside")).unwrap();
+    fs::write(&record, "").unwrap();
+    let (made, job) = world.copy("a", NONE).await;
+    assert_eq!(warnings(&job), [InstallWarning::NoBackupPlan]);
+    assert!(waiting(&made.dir));
+    fs::remove_file(&record).unwrap();
+    fs::rename(record.with_extension("aside"), &record).unwrap();
+    assert_eq!(
+        world.ctx.plans.get(&made.config.id).unwrap(),
+        Plans::default()
+    );
+
+    mcsm_core::copy::take_up_plans(&world.ctx.store, &world.ctx.plans);
+    assert!(!waiting(&made.dir));
+    let plans = world.ctx.plans.get(&made.config.id).unwrap();
+    assert_eq!(plans, Plans::for_new_server());
+    // Never over plans that are there: what waits in a folder is older.
+    let kept = world.ctx.plans.change("a", |plans| {
+        plans.backup.keep_days = Some(9);
+        Ok(())
+    });
+    let kept = kept.unwrap();
+    let a = world.server("a").dir;
+    fs::write(a.join(".mcsm-plans.json"), "{}").unwrap();
+    mcsm_core::copy::take_up_plans(&world.ctx.store, &world.ctx.plans);
+    assert_eq!(world.ctx.plans.get("a").unwrap(), kept);
+    assert!(!waiting(&a));
 }

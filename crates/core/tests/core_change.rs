@@ -33,7 +33,7 @@ use mcsm_core::jobs::{JobState, JobView, Jobs};
 use mcsm_core::model::{LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::provider::{Build, Channel, GameVersion, InstallPlan, Method, Provider};
 use mcsm_core::run::{RunState, StartError};
-use mcsm_core::{Error, Result};
+use mcsm_core::{Error, Instead, Result};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -923,6 +923,91 @@ async fn the_nether_of_paper_is_found_by_vanilla() {
     );
 }
 
+fn junction(link: &Path, to: &Path) {
+    // `mklink` takes a `/` for the start of an option.
+    let plain = |path: &Path| path.components().collect::<PathBuf>();
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([plain(link), plain(to)])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[tokio::test]
+async fn a_folder_beside_the_world_that_stays_refuses_worlds_that_paper_would_not_take() {
+    for (beside, dimension) in [("world_nether", "DIM-1"), ("world_the_end", "DIM1")] {
+        let world = World::new();
+        world.keep(ServerKind::Vanilla, &NEW);
+        world.keep(ServerKind::Paper, &NEW);
+        let backups = world.backups();
+        // A backup as Vanilla keeps a world from before 26.1: no folder
+        // beside it.
+        let dir = world.add("a");
+        fs::remove_dir_all(dir.join("world_nether")).unwrap();
+        write(&dir, "world/level.dat", &level(Some("1.20.1")));
+        let config = |config: &mut ServerConfig| config.kind = ServerKind::Vanilla;
+        world.place.ctx.store.change("a", config).unwrap();
+        write(
+            &dir,
+            &format!("world/{dimension}/region/r.0.0.mca"),
+            b"then",
+        );
+        let auto = worlds_backed_up(&world, "a").await;
+        let whole = backups.manual("a", "").await.unwrap().info.id;
+
+        // Paper has it since, with a link in its folder beside the world,
+        // which no restore takes away: the folder stays.
+        world.change("a", ServerKind::Paper).await.unwrap();
+        fs::remove_dir_all(dir.join("world").join(dimension)).unwrap();
+        write(
+            &dir,
+            &format!("{beside}/{dimension}/region/r.0.0.mca"),
+            b"since",
+        );
+        let maps = tempfile::tempdir().unwrap();
+        junction(&dir.join(beside).join("maps"), maps.path());
+        let before = all_in(&dir);
+
+        // Paper takes a dimension out of the world only into a folder it can
+        // make: with this one left, what was put back would look lost.
+        for (tab, backup) in [(Tab::Auto, &auto), (Tab::Manual, &whole)] {
+            let refused = backups.restore("a", tab, backup, What::World, true).await;
+            assert!(
+                matches!(refused, Err(Error::WorldOfOtherKind(_))),
+                "{beside} {tab:?}: {refused:?}"
+            );
+            assert_eq!(differing(&all_in(&dir), &before), Vec::<String>::new());
+            assert!(!dir.join(SCRATCH).exists());
+            assert!(!world.place.record("a").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_is_not_stopped_for_worlds_that_its_kind_never_takes() {
+    let world = World::new();
+    let dir = world.add_fake("a");
+    write(&dir, "world/level.dat", &level(Some("1.20.1")));
+    write(&dir, "world/DIM-1/region/r.0.0.mca", b"the nether");
+    let auto = worlds_backed_up(&world, "a").await;
+    let spigot = |config: &mut ServerConfig| config.kind = ServerKind::Spigot;
+    world.place.ctx.store.change("a", spigot).unwrap();
+    world.run("a").await;
+
+    let refused = world
+        .backups()
+        .restore("a", Tab::Auto, &auto, What::World, true);
+    let refused = refused.await;
+    assert!(
+        matches!(refused, Err(Error::WorldOfOtherKind(_))),
+        "{refused:?}"
+    );
+    let now = world.state("a");
+    assert!(matches!(now, RunState::Running { .. }), "{now:?}");
+    world.place.supervisor.stop("a").await.unwrap();
+}
+
 /// Makes an automatic backup of the worlds of a server and gives its name.
 async fn worlds_backed_up(world: &World, id: &str) -> String {
     match world.backups().auto(id, Cause::Manual).await.unwrap() {
@@ -1003,7 +1088,7 @@ async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_se
     let world = World::new();
     world.keep(ServerKind::Vanilla, &NEW);
     let backups = world.backups();
-    let only_whole = |refused: &Result<()>| matches!(refused, Err(Error::WorldOfOtherKind));
+    let only = |refused: &Result<()>, instead: Instead| matches!(refused, Err(Error::WorldOfOtherKind(told)) if *told == instead);
 
     // The backup has a Nether at both places, so one is in the way of the other.
     let both = world.add("both");
@@ -1019,7 +1104,13 @@ async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_se
         let refused = backups
             .restore("both", tab, backup, What::World, true)
             .await;
-        assert!(only_whole(&refused), "{tab:?}: {refused:?}");
+        // An automatic backup has no "all of the server": the change is
+        // taken back first.
+        let instead = match tab {
+            Tab::Auto => Instead::UndoFirst,
+            Tab::Manual => Instead::Whole,
+        };
+        assert!(only(&refused, instead), "{tab:?}: {refused:?}");
         assert_eq!(differing(&all_in(&both), &before), Vec::<String>::new());
         assert!(!both.join(SCRATCH).exists());
         assert!(!world.place.record("both").exists());
@@ -1033,8 +1124,23 @@ async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_se
     let before = all_in(&untried);
     let refused = backups.restore("untried", Tab::Auto, &auto, What::World, true);
     let refused = refused.await;
-    assert!(only_whole(&refused), "{refused:?}");
+    // No change of the core can be taken back here.
+    assert!(only(&refused, Instead::Export), "{refused:?}");
     assert_eq!(all_in(&untried), before);
+
+    // Nothing to move is nothing to refuse: a world from before 26.1 that
+    // has only its overworld lies alike for every kind.
+    let plain = world.add("plain");
+    fs::remove_dir_all(plain.join("world_nether")).unwrap();
+    write(&plain, "world/level.dat", &level(Some("1.20.1")));
+    write(&plain, "world/region/r.0.0.mca", b"then");
+    let auto = worlds_backed_up(&world, "plain").await;
+    world.place.ctx.store.change("plain", spigot).unwrap();
+    write(&plain, "world/region/r.0.0.mca", b"since");
+    let put_back = backups.restore("plain", Tab::Auto, &auto, What::World, true);
+    put_back.await.unwrap();
+    let now = all_in(&plain);
+    assert_eq!(bytes_of(&now, "world/region/r.0.0.mca").unwrap(), b"then");
 
     // All of the server goes back, with the kind it had.
     let put_back = backups.restore("both", Tab::Manual, &whole, What::Whole, true);
@@ -1350,6 +1456,52 @@ async fn a_server_of_another_program_or_in_another_job_is_refused() {
         matches!(asked, CanChange::No(Error::UnknownServer(_))),
         "{asked:?}"
     );
+}
+
+#[tokio::test]
+async fn a_server_whose_start_file_no_backup_would_hold_is_not_changed() {
+    let no_way_back = |refused: &Error, at: &str| matches!(refused, Error::CoreChangeRefused(Why::NoWayBack(file)) if file == at);
+    // The jar is gone: the backup of before the change could not bring back
+    // a server that starts, so the change could not be taken back.
+    let world = World::new();
+    let dir = world.add("gone");
+    fs::remove_file(dir.join("server.jar")).unwrap();
+    // It is started through a link in its folder, which no backup follows.
+    let linked = world.add("linked");
+    let elsewhere = tempfile::tempdir().unwrap();
+    write(elsewhere.path(), "server.jar", b"the old jar");
+    junction(&linked.join("bin"), elsewhere.path());
+    let through = |config: &mut ServerConfig| {
+        config.launch = LaunchSpec::Jar {
+            file: "bin/server.jar".to_string(),
+        }
+    };
+    world.place.ctx.store.change("linked", through).unwrap();
+
+    for (id, at) in [("gone", "server.jar"), ("linked", "bin/server.jar")] {
+        let before = all_in(&world.place.dir(id));
+        let backups = world.backups();
+        let asked = backups.can_change_core(id, &wish(ServerKind::Purpur)).await;
+        assert!(
+            matches!(&asked, CanChange::No(error) if no_way_back(error, at)),
+            "{id}: {asked:?}"
+        );
+        let seen = mcsm_core::core_change::Seen::stand_in(0);
+        let refused = backups.change_core(id, wish(ServerKind::Purpur), seen, true);
+        let refused = refused.await.unwrap_err();
+        assert!(
+            no_way_back(&refused, at) || matches!(refused, Error::Changing(_)),
+            "{id}: {refused:?}"
+        );
+        assert_eq!(
+            differing(&all_in(&world.place.dir(id)), &before),
+            Vec::<String>::new()
+        );
+        assert!(
+            world.listed(id).await.is_empty(),
+            "nothing was backed up for it"
+        );
+    }
 }
 
 #[tokio::test]
