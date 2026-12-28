@@ -26,7 +26,7 @@ use crate::paths::is_file_name;
 use crate::{Error, Result};
 
 pub use neoforge::neoforge_game;
-pub use vanilla::mojang_java;
+pub use vanilla::{mojang_client_sha1, mojang_java};
 
 /// Whether a version or build id can be put into an address as it is.
 pub(crate) use mcsm_link::is_url_segment;

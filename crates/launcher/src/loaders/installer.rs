@@ -5,13 +5,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use mcsm_core::install::{Progress, Step, java_command, run_command};
 use mcsm_core::job::Stragglers;
 use mcsm_core::model::ServerKind;
-use mcsm_core::provider::provider;
+use mcsm_core::provider::{mojang_client_sha1, provider};
 use mcsm_link::{LoaderKind, is_file_name};
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,7 +19,7 @@ use tempfile::TempDir;
 
 use super::lay::{Made, MadeLibrary};
 use super::version::{Library, MAX_VERSION, VersionFile, has_sha1, maven_path};
-use super::{Job, failed};
+use super::{Job, blocking, failed};
 use crate::{Error, Result};
 
 /// What begins the names of the folders installers run in.
@@ -138,7 +138,7 @@ pub(super) async fn make(
     // Without a list of installations it takes the folder for none of a launcher's.
     let list = target.join("launcher_profiles.json");
     std::fs::write(&list, r#"{"profiles":{}}"#).map_err(failed(&list))?;
-    lend_game(&job.minecraft, &target, game);
+    lend_game(job, &target, game).await?;
 
     let mut command = java_command(&java, &folder);
     // Relative ones, as Java loses the letters of a path that the code page of Windows
@@ -162,7 +162,7 @@ pub(super) async fn make(
     let (id, game) = (id.to_owned(), game.to_owned());
     // Hashing a large game takes a while. The folder goes along, so that it is not
     // removed while it is read.
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let made = look(&work.path().join(TARGET), &profile, id, game)?;
         Ok(Made {
             _work: Some(work),
@@ -170,25 +170,40 @@ pub(super) async fn make(
         })
     })
     .await
-    .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
 }
 
 /// Puts the game of the user, if it is there, where the installer would fetch it to,
-/// which saves fetching it once more. The installer checks it against Mojang's hash
-/// as it does one of its own, so without it nothing is lost.
-fn lend_game(minecraft: &Path, target: &Path, game: &str) {
+/// which saves fetching it once more. Only if it is Mojang's own: an installer takes
+/// a jar that is there without looking at it, and NeoForge names no hash for what it
+/// makes of it.
+async fn lend_game(job: &Job, target: &Path, game: &str) -> Result<()> {
     let file = Path::new("versions").join(game).join(format!("{game}.jar"));
-    let theirs = minecraft.join(&file);
-    if theirs.is_file() {
-        let ours = target.join(&file);
+    let theirs = job.minecraft.join(&file);
+    if !theirs.is_file() {
+        return Ok(());
+    }
+    // Without the hash the installer fetches the game itself.
+    let Ok(sha1) = mojang_client_sha1(&*job.outside, game).await else {
+        return Ok(());
+    };
+    let ours = target.join(&file);
+    blocking(move || {
         let folder = ours
             .parent()
             .expect("it has the name of a version before it");
-        let lent = std::fs::create_dir_all(folder).and_then(|()| std::fs::copy(&theirs, &ours));
-        if let Err(error) = lent {
-            tracing::warn!(kind = %error.kind(), "cannot lend the installer the game");
+        std::fs::create_dir_all(folder).map_err(failed(folder))?;
+        // The copy is looked at, as theirs may be written to meanwhile.
+        if std::fs::copy(&theirs, &ours).is_err() || !has_sha1(&ours, &sha1) {
+            match std::fs::remove_file(&ours) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(failed(&ours)(error).into());
+                }
+                _ => {}
+            }
         }
-    }
+        Ok(())
+    })
+    .await
 }
 
 fn profile(jar: &Path) -> Result<Profile> {

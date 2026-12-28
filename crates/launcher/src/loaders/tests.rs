@@ -325,10 +325,31 @@ fn mojang(pc: &Pc, game: &str, java: u32) {
         MANIFEST,
         json!({"versions": [{"id": game, "type": "release", "url": url}]}),
     );
+    let jar =
+        json!({"sha1": sha1("vanilla"), "size": 7, "url": "https://piston-data.mojang.com/a.jar"});
     pc.fake.json(
         url,
-        json!({"id": game, "downloads": {}, "javaVersion": {"majorVersion": java}}),
+        json!({"id": game, "downloads": {"client": jar}, "javaVersion": {"majorVersion": java}}),
     );
+}
+
+#[tokio::test]
+async fn the_installer_is_lent_the_game_of_the_user_only_if_it_is_mojangs() {
+    let jar = "versions/26.4.1/26.4.1.jar";
+    // Fails where there is no jar to take away: an installer takes one that is there
+    // without looking at it.
+    let mut orders = vec![format!("remove=mc/{jar}")];
+    orders.extend(work());
+    for (theirs, lent) in [("vanilla", true), ("changed", false)] {
+        let mut pc = Pc::with_java();
+        forge(&pc, &profile(), &orders);
+        pc.put(jar, theirs);
+
+        let made = pc.ready("26.4.1", LoaderKind::Forge, None).await;
+
+        assert_eq!(made.is_ok(), lent, "{theirs}: {made:?}");
+        assert_eq!(pc.read(jar), theirs);
+    }
 }
 
 #[tokio::test]
@@ -905,11 +926,12 @@ async fn the_newest_of_the_four_real_loaders_are_made_ready() {
     std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
     std::fs::write(&theirs, "not the game").unwrap();
     let mut seen = BTreeMap::new();
+    // The ones with an installer first, where most can go wrong.
     for kind in [
-        LoaderKind::Fabric,
-        LoaderKind::Quilt,
         LoaderKind::NeoForge,
         LoaderKind::Forge,
+        LoaderKind::Fabric,
+        LoaderKind::Quilt,
     ] {
         let (tx, mut rx) = unbounded_channel();
         let job = Job {
