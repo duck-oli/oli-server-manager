@@ -35,7 +35,7 @@ use crate::{Error, Result};
 /// What the app is started with to put rules in: this, the path of the
 /// `java.exe`, and the ports as `tcp:25565`. Nothing else is taken.
 const ALLOW: &str = "--allow-in-firewall";
-/// The same, and the user agreed to rules being taken away that block this
+/// The same, and the user agreed to rules being switched off that block this
 /// `java.exe`.
 const ALLOW_OVER_BLOCK: &str = "--allow-in-firewall-over-block";
 /// More ports than any server has.
@@ -144,38 +144,47 @@ fn command_line(java: &str, ports: &[PortKey], over_block: bool) -> String {
 
 /// The firewall, as far as putting rules in goes. The tests have one of their own.
 pub(super) trait Site {
-    type Rule;
+    type Rule: Clone;
 
     /// What there is now, with the rules beside those of the policy.
     fn read(&self) -> Option<(Policy, Vec<Self::Rule>)>;
-    /// Puts in a rule for the `java.exe`, all of it or nothing.
-    fn add(&self, port: PortKey, profiles: i32) -> Option<Self::Rule>;
-    /// Gives a rule a name that no other has, by which it can be found.
-    fn set_aside(&self, rule: &Self::Rule) -> Option<Aside>;
-    /// Whether the rule of that name blocks what comes in to exactly this
-    /// `java.exe`.
-    fn still_blocks(&self, aside: &Aside) -> bool;
-    /// Gives it the name back that it had.
-    fn give_back(&self, rule: &Self::Rule, aside: &Aside) -> bool;
-    fn remove(&self, aside: &Aside) -> bool;
+    /// Puts in a rule for the `java.exe` that is off, under a name that no other
+    /// has. It can be there although this fails.
+    fn add(&self, own: &str, port: PortKey, profiles: i32) -> Option<Self::Rule>;
+    fn rename(&self, rule: &Self::Rule, name: &str) -> bool;
+    fn switch(&self, rule: &Self::Rule, on: bool) -> bool;
+    /// Whether it is on and blocks what comes in to exactly this `java.exe`.
+    fn still_blocks(&self, rule: &Self::Rule) -> bool;
+    /// Removes the rule of this name. Windows knows no other way to say which.
+    fn remove(&self, own: &str) -> bool;
 }
 
-/// The names of a rule that was set aside.
-#[derive(Clone)]
-pub(super) struct Aside {
-    pub(super) own: String,
-    pub(super) before: String,
-}
-
-/// What was done so far.
+/// The way back. All is noted here before it is done.
 struct Done<R> {
-    added: Vec<R>,
-    aside: Vec<(R, Aside)>,
+    /// The rules that were put in: the name of its own that each had first, and the
+    /// rule once it was found.
+    added: Vec<(String, Option<R>)>,
+    /// Rules that were there, and whether they were on.
+    switched: Vec<(R, bool)>,
 }
 
-/// Lets the ports be reached, or leaves the rules as they were. Only a rule that
-/// blocked this `java.exe` and is removed already does not come back, which the
-/// user had agreed to. That is why those are removed last.
+/// The name a rule has that lets `port` in. The rule of another Java can have the
+/// same.
+fn name_of(port: PortKey) -> String {
+    let proto = match port.proto {
+        Proto::Tcp => "TCP",
+        Proto::Udp => "UDP",
+    };
+    format!("{}: {proto} {}", crate::APP_NAME, port.number)
+}
+
+/// A name that no other rule has.
+pub(super) fn own_name(port: PortKey) -> String {
+    format!("{} {}", name_of(port), uuid::Uuid::new_v4())
+}
+
+/// Lets the ports be reached, or leaves the rules as they were. No rule that was
+/// there is ever deleted, only switched, so that all can be taken back.
 pub(super) fn change<S: Site>(
     site: &S,
     ports: &[PortKey],
@@ -184,7 +193,7 @@ pub(super) fn change<S: Site>(
 ) -> Result<(), NotAllowed> {
     let mut done = Done {
         added: Vec::new(),
-        aside: Vec::new(),
+        switched: Vec::new(),
     };
     let went = go_through(site, ports, over_block, late, &mut done);
     if went.is_ok() || take_back(site, &done) {
@@ -201,66 +210,69 @@ fn go_through<S: Site>(
     late: &dyn Fn() -> bool,
     done: &mut Done<S::Rule>,
 ) -> Result<(), NotAllowed> {
-    let in_time = || {
-        if late() {
-            Err(NotAllowed::Failed)
-        } else {
-            Ok(())
-        }
-    };
+    let sure = |went: bool| went.then_some(()).ok_or(NotAllowed::Failed);
     let (policy, rules) = site.read().ok_or(NotAllowed::Failed)?;
     let steps = plan(&policy, ports, over_block)?;
     if steps.is_empty() {
         return Ok(());
     }
-    // The new ones first: as long as what blocks is there, they open nothing. They
-    // are for the kinds of network that are on, so that a PC that is carried
+    // They are for the kinds of network that are on, so that a PC that is carried
     // elsewhere does not stay open there.
     for port in steps.add {
-        in_time()?;
-        let rule = site.add(port, policy.guarded());
-        done.added.push(rule.ok_or(NotAllowed::Failed)?);
-    }
-    for (at, rule) in rules.into_iter().enumerate() {
-        if !steps.remove.contains(&at) {
-            continue;
+        sure(!late())?;
+        let own = own_name(port);
+        done.added.push((own.clone(), None));
+        let rule = site.add(&own, port, policy.guarded());
+        let rule = rule.ok_or(NotAllowed::Failed)?;
+        if let Some((_, noted)) = done.added.last_mut() {
+            *noted = Some(rule.clone());
         }
-        in_time()?;
-        // Rules could be put in, so it is this one that cannot be changed.
-        let aside = site.set_aside(&rule).ok_or(NotAllowed::Managed)?;
-        done.aside.push((rule, aside));
+        sure(site.rename(&rule, &name_of(port)))?;
     }
-    // It may have been changed since it was read.
-    if !done.aside.iter().all(|(_, aside)| site.still_blocks(aside)) {
-        return Err(NotAllowed::Failed);
+    // Only now that all are there. What blocks is still on, and goes before them.
+    for (_, rule) in &done.added {
+        sure(!late())?;
+        sure(rule.as_ref().is_some_and(|rule| site.switch(rule, true)))?;
     }
-    while let Some((_, aside)) = done.aside.last() {
-        in_time()?;
-        if !site.remove(aside) {
+    let mut blocks = Vec::new();
+    for (at, rule) in rules.into_iter().enumerate() {
+        if steps.off.contains(&at) {
+            blocks.push(rule);
+        } else if steps.on.contains(&at) {
+            sure(!late())?;
+            done.switched.push((rule.clone(), false));
+            sure(site.switch(&rule, true))?;
+        }
+    }
+    for rule in blocks {
+        sure(!late())?;
+        // It may have been changed since it was read.
+        sure(site.still_blocks(&rule))?;
+        done.switched.push((rule.clone(), true));
+        if !site.switch(&rule, false) {
+            // Rules could be put in, so it is this one that cannot be changed.
             return Err(NotAllowed::Managed);
         }
-        done.aside.pop();
     }
     // Windows says that a rule was put in also where it does not count.
-    in_time()?;
     let (policy, _) = site.read().ok_or(NotAllowed::Failed)?;
-    if reckon(&policy, ports) == Wall::Open {
-        Ok(())
-    } else {
-        Err(NotAllowed::Failed)
-    }
+    sure(reckon(&policy, ports) == Wall::Open && !late())
 }
 
-/// Whether all could be taken back. Goes on where one could not.
+/// Whether all could be taken back. Goes on where one could not, and first with
+/// what blocks.
 fn take_back<S: Site>(site: &S, done: &Done<S::Rule>) -> bool {
     let mut all = true;
-    for rule in &done.added {
-        all &= site
-            .set_aside(rule)
-            .is_some_and(|aside| site.remove(&aside));
+    for (rule, was_on) in done.switched.iter().rev() {
+        all &= site.switch(rule, *was_on);
     }
-    for (rule, aside) in &done.aside {
-        all &= site.give_back(rule, aside);
+    for (own, rule) in &done.added {
+        if let Some(rule) = rule {
+            // Should it stay, it is at least off.
+            all &= site.switch(rule, false);
+            all &= site.rename(rule, own);
+        }
+        all &= site.remove(own);
     }
     all
 }
@@ -539,15 +551,16 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         rules: RefCell<Vec<Named>>,
-        made: Cell<usize>,
         steps: Cell<usize>,
         breaks: Cell<Option<usize>>,
         /// The run is over at that step, as when the PC loses its power.
         ends: bool,
-        /// Someone changes the rule that is set aside.
+        /// Someone changes the rules that block once they were read.
         meddled: bool,
         /// New rules are taken and do not count.
         deaf: bool,
+        /// Nothing can be removed.
+        keeps: bool,
     }
 
     impl Fake {
@@ -560,9 +573,10 @@ mod tests {
         }
 
         fn push(&self, name: &str, rule: Rule) -> usize {
-            let id = self.made.replace(self.made.get() + 1);
+            let mut rules = self.rules.borrow_mut();
+            let id = rules.iter().map(|rule| rule.id + 1).max().unwrap_or(0);
             let name = name.to_string();
-            self.rules.borrow_mut().push(Named { id, name, rule });
+            rules.push(Named { id, name, rule });
             id
         }
 
@@ -575,21 +589,22 @@ mod tests {
             !breaks
         }
 
-        fn names(&self) -> Vec<String> {
+        /// The names of all rules, and which are on.
+        fn state(&self) -> Vec<(String, bool)> {
             let rules = self.rules.borrow();
-            rules.iter().map(|rule| rule.name.clone()).collect()
+            let state = rules.iter().map(|rule| (rule.name.clone(), rule.rule.on));
+            state.collect()
         }
 
         fn wall(&self) -> Wall {
             let rules = self.rules.borrow();
             let rules = rules.iter().map(|rule| rule.rule.clone());
-            reckon(&policy(rules.collect()), &[GAME, VOICE])
+            reckon(&policy(rules.collect()), &PORTS)
         }
 
-        fn rename(&self, id: usize, name: &str) -> String {
+        fn edit(&self, id: usize, edit: impl FnOnce(&mut Named)) {
             let mut rules = self.rules.borrow_mut();
-            let rule = rules.iter_mut().find(|rule| rule.id == id).unwrap();
-            std::mem::replace(&mut rule.name, name.to_string())
+            edit(rules.iter_mut().find(|rule| rule.id == id).unwrap());
         }
     }
 
@@ -603,47 +618,51 @@ mod tests {
             self.works().then(|| (policy(told), ids))
         }
 
-        fn add(&self, port: PortKey, profiles: i32) -> Option<usize> {
+        fn add(&self, own: &str, port: PortKey, profiles: i32) -> Option<usize> {
             let app = if self.deaf { App::Other } else { App::This };
             let new = rule(false, app, Some(port.proto), &port.number.to_string());
-            let add = || self.push(&port_text(port), on(new, profiles));
-            self.works().then(add)
+            let id = self.push(own, on(Rule { on: false, ..new }, profiles));
+            self.works().then_some(id)
         }
 
-        fn set_aside(&self, id: &usize) -> Option<Aside> {
-            if !self.works() {
-                return None;
+        fn rename(&self, id: &usize, name: &str) -> bool {
+            let works = self.works();
+            if works {
+                self.edit(*id, |rule| rule.name = name.to_string());
             }
-            let own = format!("own {}", self.steps.get());
-            let before = self.rename(*id, &own);
-            Some(Aside { own, before })
+            works
         }
 
-        fn still_blocks(&self, aside: &Aside) -> bool {
-            let mut rules = self.rules.borrow_mut();
-            let mut rules = rules.iter_mut().filter(|rule| rule.name == aside.own);
-            let rule = &mut rules.next().unwrap().rule;
-            if self.meddled {
-                rule.app = App::Other;
+        fn switch(&self, id: &usize, on: bool) -> bool {
+            let works = self.works();
+            if works {
+                self.edit(*id, |rule| rule.rule.on = on);
             }
-            self.works() && rule.blocks && rule.app == App::This
+            works
         }
 
-        fn give_back(&self, id: &usize, aside: &Aside) -> bool {
-            self.rename(*id, &aside.before);
-            true
+        fn still_blocks(&self, id: &usize) -> bool {
+            let mut blocks = self.works();
+            self.edit(*id, |rule| {
+                if self.meddled {
+                    rule.rule.app = App::Other;
+                }
+                let rule = &rule.rule;
+                blocks &= rule.on && rule.blocks && rule.app == App::This;
+            });
+            blocks
         }
 
-        fn remove(&self, aside: &Aside) -> bool {
-            if !self.works() {
-                return false;
+        fn remove(&self, own: &str) -> bool {
+            let works = self.works() && !self.keeps;
+            if works {
+                self.rules.borrow_mut().retain(|rule| rule.name != own);
             }
-            self.rules
-                .borrow_mut()
-                .retain(|rule| rule.name != aside.own);
-            true
+            works
         }
     }
+
+    const PORTS: [PortKey; 2] = [GAME, VOICE];
 
     /// Two that block this Java, as Windows makes them, and one of another.
     fn blocked() -> Fake {
@@ -655,56 +674,116 @@ mod tests {
         ])
     }
 
-    const PORTS: [PortKey; 2] = [GAME, VOICE];
-    const OPEN: [&str; 3] = ["Java", "tcp:25565", "udp:24454"];
+    /// `blocked` with the voice chat let in once, which was switched off.
+    fn half_done() -> Fake {
+        let fake = blocked();
+        let own = rule(false, App::This, Some(Proto::Udp), "24454");
+        let own = Rule { on: false, ..own };
+        fake.push("oli server manager: UDP 24454", on(own, 2));
+        fake
+    }
+
+    /// `blocked` once the ports are let in.
+    fn opened() -> Vec<(String, bool)> {
+        let state = [
+            ("Java", false),
+            ("Java", true),
+            ("Java", false),
+            ("oli server manager: TCP 25565", true),
+            ("oli server manager: UDP 24454", true),
+        ];
+        state.map(|(name, on)| (name.to_string(), on)).to_vec()
+    }
+
+    fn run(fake: &Fake) -> Result<(), NotAllowed> {
+        change(fake, &PORTS, true, &|| false)
+    }
 
     #[test]
-    fn what_blocks_goes_once_the_new_rules_are_there() {
+    fn what_blocks_is_switched_off_and_stays_in_the_list() {
         let fake = blocked();
-        assert_eq!(change(&fake, &PORTS, true, &|| false), Ok(()));
-        assert_eq!(fake.names(), OPEN);
+        assert_eq!(run(&fake), Ok(()));
+        assert_eq!(fake.state(), opened());
         assert_eq!(fake.wall(), Wall::Open);
     }
 
     #[test]
-    fn a_step_that_fails_leaves_nothing_of_the_run_behind() {
+    fn a_rule_that_was_switched_off_is_switched_on_and_not_put_in_again() {
+        let fake = half_done();
+        assert_eq!(run(&fake), Ok(()));
+        let (mut state, mut wanted) = (fake.state(), opened());
+        state.sort();
+        wanted.sort();
+        assert_eq!(state, wanted);
+    }
+
+    #[test]
+    fn a_step_that_fails_leaves_the_rules_as_they_were() {
+        for make in [blocked, half_done] {
+            let fake = make();
+            run(&fake).unwrap();
+            let steps = fake.steps.get();
+            assert!(steps > 7, "{steps}");
+            for at in 0..steps {
+                let fake = make();
+                let before = fake.state();
+                fake.breaks.set(Some(at));
+                assert!(run(&fake).is_err(), "step {at}");
+                assert_eq!(fake.state(), before, "step {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_rule_that_cannot_be_removed_is_at_least_off() {
         let steps = {
             let fake = blocked();
-            change(&fake, &PORTS, true, &|| false).unwrap();
+            run(&fake).unwrap();
             fake.steps.get()
         };
-        assert!(steps > 7, "{steps}");
-        for at in 0..steps {
-            let fake = blocked();
+        // After the first reading, with which nothing was done yet.
+        for at in 1..steps {
+            let fake = Fake {
+                keeps: true,
+                ..blocked()
+            };
             fake.breaks.set(Some(at));
-            assert!(change(&fake, &PORTS, true, &|| false).is_err(), "step {at}");
-            // At most a rule that blocked is gone.
-            let names = fake.names();
-            assert!(names.iter().all(|name| name == "Java"), "{at}: {names:?}");
-            assert_ne!(fake.wall(), Wall::Open, "step {at}");
+            assert_eq!(run(&fake), Err(NotAllowed::Failed), "step {at}");
+            let state = fake.state();
+            assert!(state.len() > 3, "step {at}");
+            assert!(state[..3].iter().all(|(_, on)| *on), "{at}: {state:?}");
+            assert!(state[3..].iter().all(|(_, on)| !on), "{at}: {state:?}");
         }
     }
 
     #[test]
     fn a_run_that_is_late_puts_back_what_it_did() {
-        for steps in 0..4 {
+        // Two are put in and switched on, two that block are switched off, and the
+        // last look at the time is after the last reading.
+        for steps in 0..=7 {
             let left = Cell::new(steps);
             let late = || left.replace(left.get().max(1) - 1) == 0;
             let fake = blocked();
-            assert_eq!(change(&fake, &PORTS, true, &late), Err(NotAllowed::Failed));
-            assert_eq!(fake.names(), ["Java"; 3], "after {steps}");
+            let before = fake.state();
+            let went = change(&fake, &PORTS, true, &late);
+            if steps == 7 {
+                assert_eq!((went, fake.state()), (Ok(()), opened()));
+            } else {
+                assert_eq!(went, Err(NotAllowed::Failed), "after {steps}");
+                assert_eq!(fake.state(), before, "after {steps}");
+            }
         }
     }
 
     #[test]
-    fn a_rule_that_was_changed_meanwhile_stays_under_its_old_name() {
+    fn a_rule_that_was_changed_meanwhile_is_not_switched_off() {
         let fake = Fake {
             meddled: true,
             ..blocked()
         };
-        let went = change(&fake, &PORTS, true, &|| false);
-        assert_eq!(went, Err(NotAllowed::Failed));
-        assert_eq!(fake.names(), ["Java"; 3]);
+        let before = fake.state();
+        assert_eq!(run(&fake), Err(NotAllowed::Failed));
+        assert_eq!(fake.state(), before);
     }
 
     #[test]
@@ -713,25 +792,30 @@ mod tests {
             deaf: true,
             ..Fake::default()
         };
-        let went = change(&fake, &PORTS, false, &|| false);
-        assert_eq!(went, Err(NotAllowed::Failed));
-        assert!(fake.names().is_empty());
+        assert_eq!(run(&fake), Err(NotAllowed::Failed));
+        assert_eq!(fake.state(), []);
     }
 
     #[test]
     fn the_next_run_brings_an_interrupted_one_to_its_end() {
-        for at in 1..8 {
+        let steps = {
+            let fake = blocked();
+            run(&fake).unwrap();
+            fake.steps.get()
+        };
+        for at in 0..steps {
             let fake = Fake {
                 ends: true,
                 ..blocked()
             };
             fake.breaks.set(Some(at));
-            let run = || change(&fake, &PORTS, true, &|| false);
-            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&fake)));
             assert!(ended.is_err(), "step {at}");
             fake.breaks.set(None);
-            assert_eq!(run(), Ok(()), "step {at}");
-            assert_eq!(fake.names(), OPEN, "step {at}");
+            assert_eq!(run(&fake), Ok(()), "step {at}");
+            assert_eq!(fake.wall(), Wall::Open);
+            // One for each port, whatever was left.
+            assert_eq!(fake.state().len(), 5, "step {at}");
         }
     }
 
@@ -747,12 +831,13 @@ mod tests {
             (blocked(), false, NotAllowed::ThisJava),
             (foreign(), true, NotAllowed::OtherRule),
         ] {
-            let names = fake.names();
+            let before = fake.state();
             assert_eq!(change(&fake, &PORTS, over_block, &|| false), Err(why));
-            assert_eq!((fake.names(), fake.steps.get()), (names, 1));
+            assert_eq!((fake.state(), fake.steps.get()), (before, 1));
         }
         let open = Fake::with(vec![("mine", lets(App::This, "*"))]);
         assert_eq!(change(&open, &[GAME], false, &|| false), Ok(()));
-        assert_eq!((open.names(), open.steps.get()), (vec!["mine".into()], 1));
+        let mine = vec![("mine".to_string(), true)];
+        assert_eq!((open.state(), open.steps.get()), (mine, 1));
     }
 }

@@ -11,7 +11,8 @@ pub(super) struct Policy {
     pub(super) changes: Changes,
     /// There are rules of a company, which may not be in `rules`.
     pub(super) company_rules: bool,
-    /// The rules for what comes in that are on.
+    /// The rules for what comes in that are on, and those of this `java.exe` that
+    /// are off.
     pub(super) rules: Vec<Rule>,
 }
 
@@ -43,6 +44,8 @@ pub(super) enum Changes {
 
 #[derive(Clone)]
 pub(super) struct Rule {
+    /// One that is off does nothing.
+    pub(super) on: bool,
     pub(super) app: App,
     pub(super) blocks: bool,
     /// `None` for both.
@@ -114,7 +117,7 @@ impl Rule {
     fn hits(&self, port: PortKey, profile: i32) -> Hit {
         let within = |(first, last): &(u16, u16)| (*first..=*last).contains(&port.number);
         let of_proto = self.proto.is_none_or(|proto| proto == port.proto);
-        if self.profiles & profile == 0 || !of_proto || self.scope == Scope::NoServer {
+        if !self.on || self.profiles & profile == 0 || !of_proto || self.scope == Scope::NoServer {
             return Hit::No;
         }
         match (self.ports.ranges.iter().any(within), self.scope) {
@@ -123,6 +126,20 @@ impl Rule {
             (false, _) if self.ports.more => Hit::Maybe,
             (false, _) => Hit::No,
         }
+    }
+
+    /// Whether it is off and just what would be put in for this port: one that an
+    /// interrupted run left, or that the user switched off. One that lets in more
+    /// is not switched on for it.
+    fn is_off_for(&self, port: PortKey, profiles: i32) -> bool {
+        !self.on
+            && !self.blocks
+            && self.app == App::This
+            && self.proto == Some(port.proto)
+            && self.ports.ranges == [(port.number, port.number)]
+            && !self.ports.more
+            && self.profiles == profiles
+            && self.scope == Scope::Everyone
     }
 
     /// Whether it surely lets this `java.exe` be reached there by everyone.
@@ -195,18 +212,20 @@ fn reckon_one(policy: &Policy, profile: Profile, port: PortKey) -> Wall {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Steps {
     pub(super) add: Vec<PortKey>,
-    /// Which of the rules go.
-    pub(super) remove: Vec<usize>,
+    /// Which of the rules are to be switched on, instead of putting in the same.
+    pub(super) on: Vec<usize>,
+    /// Which are to be switched off.
+    pub(super) off: Vec<usize>,
 }
 
 impl Steps {
     pub(super) fn is_empty(&self) -> bool {
-        self.add.is_empty() && self.remove.is_empty()
+        self.add.is_empty() && self.on.is_empty() && self.off.is_empty()
     }
 }
 
 /// Only rules for exactly this `java.exe` that surely block one of the ports now
-/// are ever among those to go. Once all steps are done, [`reckon`] says `Open`:
+/// are ever among those to be switched off. Once all steps are done, [`reckon`] says `Open`:
 /// where it could not, that is an error here already.
 pub(super) fn plan(
     policy: &Policy,
@@ -224,7 +243,7 @@ pub(super) fn plan(
     if guarded().any(|profile| profile.blocks_all || all_blocked) {
         return Err(NotAllowed::AllBlocked);
     }
-    let mut remove = Vec::new();
+    let mut off = Vec::new();
     for (at, rule) in policy.rules.iter().enumerate() {
         let hits = guarded().flat_map(|profile| {
             let hits = ports.iter().map(|port| rule.hits(*port, profile.bit));
@@ -237,21 +256,27 @@ pub(super) fn plan(
         if rule.app != App::This || hits.contains(&Hit::Maybe) {
             return Err(NotAllowed::OtherRule);
         }
-        remove.push(at);
+        off.push(at);
     }
-    if !remove.is_empty() && !over_block {
+    if !off.is_empty() && !over_block {
         return Err(NotAllowed::ThisJava);
     }
-    let add = ports.iter().copied().filter(|port| {
-        !guarded().all(|profile| {
+    let (mut add, mut on) = (Vec::new(), Vec::new());
+    for port in ports {
+        let open = guarded().all(|profile| {
             let mut rules = policy.rules.iter();
             profile.lets_by_default || rules.any(|rule| rule.lets_in(*port, profile.bit))
-        })
-    });
-    Ok(Steps {
-        add: add.collect(),
-        remove,
-    })
+        });
+        if open {
+            continue;
+        }
+        let mut rules = policy.rules.iter();
+        match rules.position(|rule| rule.is_off_for(*port, policy.guarded())) {
+            Some(at) => on.push(at),
+            None => add.push(*port),
+        }
+    }
+    Ok(Steps { add, on, off })
 }
 
 #[cfg(test)]
@@ -300,6 +325,7 @@ pub(super) mod tests {
         ports: &str,
     ) -> Rule {
         Rule {
+            on: true,
             app,
             blocks,
             proto,
@@ -486,10 +512,11 @@ pub(super) mod tests {
         assert_eq!(with(lets_all), Wall::Open);
     }
 
-    fn steps(add: &[PortKey], remove: &[usize]) -> Result<Steps, NotAllowed> {
+    fn steps(add: &[PortKey], off: &[usize]) -> Result<Steps, NotAllowed> {
         Ok(Steps {
             add: add.to_vec(),
-            remove: remove.to_vec(),
+            on: Vec::new(),
+            off: off.to_vec(),
         })
     }
 
@@ -554,6 +581,38 @@ pub(super) mod tests {
         assert_eq!(offline, Err(NotAllowed::Failed));
     }
 
+    fn switched_off(rule: Rule) -> Rule {
+        Rule { on: false, ..rule }
+    }
+
+    #[test]
+    fn a_rule_that_is_off_does_nothing_and_is_switched_on_before_another_is_put_in() {
+        let own = || switched_off(on(lets(App::This, "25565"), PRIVATE));
+        let left = policy(vec![switched_off(blocks(App::This, "*")), own(), own()]);
+        assert_eq!(reckon(&left, &[GAME]), SHUT);
+        let on_again = Steps {
+            add: vec![VOICE],
+            on: vec![1],
+            off: Vec::new(),
+        };
+        assert_eq!(plan(&left, &[GAME, VOICE], false), Ok(on_again));
+        // None of these is what would be put in.
+        for other in [
+            lets(App::This, "*"),
+            lets(App::This, "25565,80"),
+            lets(App::This, "25565,RPC"),
+            lets(App::Any, "25565"),
+            blocks(App::This, "25565"),
+            rule(false, App::This, None, "25565"),
+            within(lets(App::This, "25565"), Scope::Some),
+        ] {
+            let policy = policy(vec![switched_off(on(other, PRIVATE))]);
+            assert_eq!(plan(&policy, &[GAME], true), steps(&[GAME], &[]));
+        }
+        let wider = policy(vec![switched_off(lets(App::This, "25565"))]);
+        assert_eq!(plan(&wider, &[GAME], true), steps(&[GAME], &[]));
+    }
+
     #[test]
     fn what_may_block_is_not_taken_for_done() {
         for rule in [
@@ -606,6 +665,13 @@ pub(super) mod tests {
                     }
                 }
             }
+            for port in ports {
+                let number = port.number.to_string();
+                let own = rule(false, App::This, Some(port.proto), &number);
+                some.push(on(own, PRIVATE));
+            }
+            let off = some.clone().into_iter().map(switched_off);
+            some.extend(off.collect::<Vec<_>>());
             some
         };
         let mut open = 0;
@@ -617,8 +683,11 @@ pub(super) mod tests {
                     continue;
                 };
                 assert_eq!(steps.is_empty(), reckon(&policy, &ports) == Wall::Open);
-                for at in steps.remove.iter().rev() {
-                    policy.rules.remove(*at);
+                for at in steps.off {
+                    policy.rules[at].on = false;
+                }
+                for at in steps.on {
+                    policy.rules[at].on = true;
                 }
                 for port in steps.add {
                     let number = port.number.to_string();

@@ -540,7 +540,7 @@ fn explain_firewall(why: NotAllowed) -> Notice {
         ),
         NotAllowed::ThisJava => n(
             "Windows 방화벽에 이 서버의 Java를 막는 규칙이 있습니다.",
-            "막는 규칙을 치우고 허용하세요.",
+            "막는 규칙을 끄고 허용하세요.",
         ),
         NotAllowed::JavaPlace => n(
             "이 서버의 Java가 있는 곳은 방화벽 규칙에 넣을 수 없습니다.",

@@ -30,8 +30,8 @@ pub enum Wall {
     Open,
     Blocked {
         /// A rule blocks just this `java.exe`, as Windows makes one when its
-        /// question at the first start is cancelled. It has to go for friends to
-        /// come in, which the user is asked about first.
+        /// question at the first start is cancelled. It has to be switched off for
+        /// friends to come in, which the user is asked about first.
         by_rule: bool,
     },
     /// It cannot be told.
@@ -46,9 +46,9 @@ pub enum NotAllowed {
     /// The firewall is set to let nobody in, whatever the rules say.
     AllBlocked,
     /// A rule that is not about this `java.exe` alone blocks a port. It is not
-    /// the app's to take away.
+    /// the app's to switch off.
     OtherRule,
-    /// A rule blocks this `java.exe`, and taking it away was not asked for.
+    /// A rule blocks this `java.exe`, and switching it off was not asked for.
     ThisJava,
     /// The `java.exe` is where no rule can be made for it: not on a drive of this
     /// PC, or in a folder with a `%` in its name, which a rule reads otherwise.
@@ -97,18 +97,21 @@ pub fn look(java: &Path, ports: &[Port]) -> Wall {
     let Some(java) = java else {
         return Wall::Unknown;
     };
-    let firewall = with_com(|| read(&java).map_err(|_| NotAllowed::Failed));
-    firewall.map_or(Wall::Unknown, |firewall| {
-        reckon(&firewall.policy, &keys(ports))
-    })
+    // The rules themselves stay in there: they end before COM does.
+    let policy = with_com(|| match read(&java) {
+        Ok(firewall) => Ok(firewall.policy),
+        Err(_) => Err(NotAllowed::Failed),
+    });
+    policy.map_or(Wall::Unknown, |policy| reckon(&policy, &keys(ports)))
 }
 
 /// Lets this `java.exe` be reached at the ports of `ports` that are to be open.
 /// Windows asks the user for administrator rights, unless all is in place
 /// already, and this waits for the end of it: not for the thread that draws.
 ///
-/// A rule that blocks this `java.exe` goes only with `over_block`, which the user
-/// is asked about first. Without it such a rule is [`NotAllowed::ThisJava`].
+/// A rule that blocks this `java.exe` is switched off only with `over_block`, which
+/// the user is asked about first. Without it such a rule is
+/// [`NotAllowed::ThisJava`]. No rule that was there is deleted.
 /// `Error::Cancelled` if the user said no to Windows.
 ///
 /// What Windows starts is the file this app itself runs from, as [`note_app`] saw it

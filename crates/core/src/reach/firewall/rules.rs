@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_TRUE};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_FALSE};
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, INetFwRule3, INetFwRules, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK,
     NET_FW_MODIFY_STATE_INBOUND_BLOCKED, NET_FW_MODIFY_STATE_OK, NET_FW_PROFILE_TYPE2,
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW,
 };
 
-use super::admin::{Aside, Site};
+use super::admin::Site;
 use super::place::{Stop, hold, is_java};
 use super::policy::{App, Changes, Policy, Profile, Rule, Scope, ports_of};
 use super::{NotAllowed, wide};
@@ -46,6 +46,12 @@ const COMPANY_RULES: &[&str] = &[
 pub(super) struct Java {
     pub(super) path: PathBuf,
     pub(super) id: Identity,
+}
+
+impl Java {
+    fn is_at(&self, path: &str) -> bool {
+        self.path.to_str().is_some_and(|java| same_name(path, java))
+    }
 }
 
 /// The firewall as it was read, with the rules themselves beside what
@@ -172,15 +178,20 @@ unsafe fn rule_in(item: &VARIANT) -> windows::core::Result<INetFwRule> {
     object.as_ref().ok_or_else(wrong)?.cast()
 }
 
-/// What counts of a rule, or `None` if it says nothing about a server: it is off,
-/// or for what goes out, or for neither TCP nor UDP.
+/// What counts of a rule, or `None` if it says nothing about a server: it is for
+/// what goes out, or for neither TCP nor UDP, or off and not for this `java.exe`.
 ///
 /// # Safety
 /// COM is on.
 unsafe fn rule_of(rule: &INetFwRule, java: &Java) -> windows::core::Result<Option<Rule>> {
     // SAFETY: as in `read`.
     unsafe {
-        if rule.Direction()? != NET_FW_RULE_DIR_IN || !rule.Enabled()?.as_bool() {
+        if rule.Direction()? != NET_FW_RULE_DIR_IN {
+            return Ok(None);
+        }
+        let on = rule.Enabled()?.as_bool();
+        let name = rule.ApplicationName()?.to_string();
+        if !on && !java.is_at(&name) {
             return Ok(None);
         }
         let proto = match rule.Protocol()? {
@@ -190,7 +201,8 @@ unsafe fn rule_of(rule: &INetFwRule, java: &Java) -> windows::core::Result<Optio
             _ => return Ok(None),
         };
         Ok(Some(Rule {
-            app: app_of(&rule.ApplicationName()?.to_string(), java),
+            on,
+            app: app_of(&name, java),
             blocks: rule.Action()? == NET_FW_ACTION_BLOCK,
             proto,
             // Without a protocol there are no ports either, which is all of them.
@@ -234,7 +246,7 @@ fn app_of(name: &str, java: &Java) -> App {
     if name.is_empty() {
         return App::Any;
     }
-    if java.path.to_str().is_some_and(|java| same_name(name, java)) {
+    if java.is_at(name) {
         return App::This;
     }
     // A share is not on this PC, and asking for it would tell another one.
@@ -327,61 +339,49 @@ impl Site for OfThisPc<'_> {
         Some((firewall.policy, firewall.rules))
     }
 
-    fn add(&self, port: PortKey, profiles: i32) -> Option<INetFwRule> {
+    fn add(&self, own: &str, port: PortKey, profiles: i32) -> Option<INetFwRule> {
         // SAFETY: COM is on.
-        unsafe { add(self.java.path.to_str()?, port, profiles) }.ok()
+        unsafe { add(self.java.path.to_str()?, own, port, profiles) }.ok()
     }
 
-    fn set_aside(&self, rule: &INetFwRule) -> Option<Aside> {
-        let own = own_name();
+    fn rename(&self, rule: &INetFwRule, name: &str) -> bool {
         // SAFETY: COM is on.
-        unsafe {
-            let before = rule.Name().ok()?.to_string();
-            rule.SetName(&BSTR::from(&own)).ok()?;
-            Some(Aside { own, before })
-        }
+        unsafe { rule.SetName(&BSTR::from(name)) }.is_ok()
     }
 
-    fn still_blocks(&self, aside: &Aside) -> bool {
-        // Asked for anew: the one at hand could still say what it said before.
+    fn switch(&self, rule: &INetFwRule, on: bool) -> bool {
         // SAFETY: COM is on.
-        let told = unsafe {
-            list()
-                .and_then(|list| list.Item(&BSTR::from(&aside.own)))
-                .and_then(|rule| rule_of(&rule, self.java))
-        };
-        matches!(told, Ok(Some(rule)) if rule.blocks && rule.app == App::This)
+        unsafe { rule.SetEnabled(on.into()) }.is_ok()
     }
 
-    fn give_back(&self, rule: &INetFwRule, aside: &Aside) -> bool {
+    fn still_blocks(&self, rule: &INetFwRule) -> bool {
         // SAFETY: COM is on.
-        unsafe { rule.SetName(&BSTR::from(&aside.before)) }.is_ok()
+        let told = unsafe { rule_of(rule, self.java) };
+        matches!(told, Ok(Some(rule)) if rule.on && rule.blocks && rule.app == App::This)
     }
 
-    fn remove(&self, aside: &Aside) -> bool {
+    fn remove(&self, own: &str) -> bool {
         // SAFETY: COM is on.
-        unsafe { list().and_then(|list| list.Remove(&BSTR::from(&aside.own))) }.is_ok()
+        unsafe { list().and_then(|list| list.Remove(&BSTR::from(own))) }.is_ok()
     }
 }
 
-/// A name no other rule has. Windows finds and removes rules by name, and those it
-/// makes for one Java are named like those for every other.
-fn own_name() -> String {
-    format!("{}: {}", crate::APP_NAME, uuid::Uuid::new_v4())
-}
-
-/// Lets `java` be reached at `port` on the kinds of network in `profiles`, and
-/// gives back the rule that was made.
+/// Puts in a rule that lets `java` be reached at `port` on the kinds of network in
+/// `profiles`, switched off, and gives back the one that is in the list then.
 ///
 /// # Safety
 /// COM is on.
-unsafe fn add(java: &str, port: PortKey, profiles: i32) -> windows::core::Result<INetFwRule> {
-    let (name, proto) = match port.proto {
-        Proto::Tcp => ("TCP", TCP),
-        Proto::Udp => ("UDP", UDP),
+unsafe fn add(
+    java: &str,
+    own: &str,
+    port: PortKey,
+    profiles: i32,
+) -> windows::core::Result<INetFwRule> {
+    let proto = match port.proto {
+        Proto::Tcp => TCP,
+        Proto::Udp => UDP,
     };
-    let name = format!("{}: {name} {}", crate::APP_NAME, port.number);
-    let own = BSTR::from(own_name());
+    let own = BSTR::from(own);
     // SAFETY: as in `read`.
     unsafe {
         let list = list()?;
@@ -394,28 +394,19 @@ unsafe fn add(java: &str, port: PortKey, profiles: i32) -> windows::core::Result
         rule.SetDirection(NET_FW_RULE_DIR_IN)?;
         rule.SetProfiles(profiles)?;
         rule.SetAction(NET_FW_ACTION_ALLOW)?;
-        rule.SetEnabled(VARIANT_TRUE)?;
+        rule.SetEnabled(VARIANT_FALSE)?;
         list.Add(&rule)?;
-        // The one in the list, by the name that only it has. Then it gets the one
-        // the user reads, which another Java's rule may have too.
-        let made = list.Item(&own).and_then(|made| {
-            made.SetName(&BSTR::from(name))?;
-            Ok(made)
-        });
-        if made.is_err() {
-            let _ = list.Remove(&own);
-        }
-        made
+        list.Item(&own)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Foundation::S_FALSE;
+    use windows::Win32::Foundation::{S_FALSE, VARIANT_TRUE};
     use windows::Win32::System::Com::COINIT_MULTITHREADED;
 
     use super::super::Wall;
-    use super::super::admin::change;
+    use super::super::admin::{change, own_name};
     use super::super::place::tests::{java_in, junction};
     use super::super::policy::reckon;
     use super::*;
@@ -505,7 +496,7 @@ mod tests {
     /// from a terminal with administrator rights, and only after asking the user.
     #[test]
     #[ignore = "changes the firewall of this PC, as an administrator"]
-    fn real_rules_are_put_in_and_only_those_of_this_java_go() {
+    fn real_rules_are_put_in_and_only_those_of_this_java_are_switched() {
         const SHUT: Wall = Wall::Blocked { by_rule: true };
         let temp = tempfile::tempdir().unwrap();
         let javas = ["one", "two"].map(|name| {
@@ -513,14 +504,14 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             java_at(java_in(&dir))
         });
-        // The names of the rules for it, and what they come to.
+        // The names of the rules for it, which are on, and what they come to.
         let of = |java: &Java| {
             let firewall = read(java).unwrap();
             let rules = firewall.policy.rules.iter().zip(&firewall.rules);
             let own = rules.filter(|(rule, _)| rule.app == App::This);
             // SAFETY: COM is on.
             let mut names: Vec<_> = own
-                .map(|(_, rule)| unsafe { rule.Name() }.unwrap().to_string())
+                .map(|(rule, real)| (unsafe { real.Name() }.unwrap().to_string(), rule.on))
                 .collect();
             names.sort();
             (reckon(&firewall.policy, &PORTS), names)
@@ -530,7 +521,8 @@ mod tests {
             let site = OfThisPc { java };
             for (rule, real) in firewall.policy.rules.iter().zip(&firewall.rules) {
                 if rule.app == App::This {
-                    assert!(site.remove(&site.set_aside(real).unwrap()));
+                    let own = own_name(PORTS[0]);
+                    assert!(site.rename(real, &own) && site.remove(&own));
                 }
             }
         };
@@ -554,18 +546,31 @@ mod tests {
         let run = |java, over_block, late: &dyn Fn() -> bool| {
             change(&OfThisPc { java }, &PORTS, over_block, late)
         };
-        let ours = ["TCP 49321", "UDP 49322"].map(|port| format!("oli server manager: {port}"));
-        let blocked = (SHUT, vec!["oli server manager: test".to_string()]);
-        let open = (Wall::Open, ours.to_vec());
+        let named = |name: &str, on| (format!("oli server manager: {name}"), on);
+        let blocked = (SHUT, vec![named("test", true)]);
+        let ours = [named("TCP 49321", true), named("UDP 49322", true)];
+        let open = (Wall::Open, [&ours[..], &[named("test", false)]].concat());
         let [one, two] = &javas;
+        let mine = |firewall: &Firewall| {
+            let mut rules = firewall.policy.rules.iter();
+            rules.position(|rule| rule.app == App::This).unwrap()
+        };
         with_com(|| {
             let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 block(one);
                 block(two);
                 assert_eq!((of(one), of(two)), (blocked.clone(), blocked.clone()));
                 assert_eq!(run(one, false, &|| false), Err(NotAllowed::ThisJava));
-                // Out of time once all is put in and the block has its own name.
-                for steps in 0..4 {
+                // A rule that is at hand says what was done to it by another way.
+                let (by_one, by_other) = (read(one).unwrap(), read(one).unwrap());
+                let site = OfThisPc { java: one };
+                assert!(site.still_blocks(&by_other.rules[mine(&by_other)]));
+                assert!(site.switch(&by_one.rules[mine(&by_one)], false));
+                assert!(!site.still_blocks(&by_other.rules[mine(&by_other)]));
+                assert!(site.switch(&by_other.rules[mine(&by_other)], true));
+                assert_eq!(of(one), blocked);
+                // Out of time before each step, and at last once all is done.
+                for steps in 0..6 {
                     let left = std::cell::Cell::new(steps);
                     let late = || left.replace(left.get().max(1) - 1) == 0;
                     assert_eq!(run(one, true, &late), Err(NotAllowed::Failed));
