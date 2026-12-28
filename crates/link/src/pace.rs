@@ -21,6 +21,9 @@ const SLACK: f64 = 0.005;
 /// Of the bytes on their way when a game begins, no more than what takes this many
 /// seconds is waited for. With friends who do not read, the rest may not go at all.
 const MOST_BEFORE: f64 = 2.0;
+/// The shortest wait: a clock does not tell less apart, and one that does not move on
+/// would be looked at for ever.
+const TICK: f64 = 0.001;
 /// The longest wait before the clock is looked at again.
 const LOOK: f64 = 3600.0;
 
@@ -47,6 +50,11 @@ impl Line {
         let passed = (now - self.at).as_secs_f64() * self.rate;
         self.owed = (self.owed - passed).max(-SLACK * self.rate);
         self.at = now;
+    }
+
+    /// How long until nothing is owed.
+    fn wait(&self) -> Duration {
+        Duration::from_secs_f64((self.owed / self.rate).clamp(TICK, LOOK))
     }
 }
 
@@ -99,11 +107,10 @@ impl Pace {
                         bytes: bytes as f64,
                     };
                 }
-                (line.owed / line.rate).min(LOOK)
+                line.wait()
             };
             // Sooner if the line turns out to be another. A change since the look
             // above is not missed.
-            let wait = Duration::from_secs_f64(wait);
             timeout(wait, self.changed.notified()).await.ok();
         }
     }
@@ -224,6 +231,19 @@ mod tests {
         let began = Instant::now();
         pace.take(PIECE).await.sent();
         assert!(began.elapsed() < Duration::from_millis(2100));
+    }
+
+    #[test]
+    fn a_wait_is_never_nothing_and_never_without_end() {
+        let wait = |owed, rate| {
+            let at = Instant::now();
+            Line { rate, owed, at }.wait()
+        };
+        // What is left of a byte by the rounding: without a wait it would be asked
+        // again and again.
+        assert_eq!(wait(1e-10, 1e6), Duration::from_millis(1));
+        assert_eq!(wait(1e6, 1e6), Duration::from_secs(1));
+        assert_eq!(wait(1e9, 0.8), Duration::from_secs(3600));
     }
 
     #[tokio::test(start_paused = true)]
