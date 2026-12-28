@@ -54,6 +54,9 @@ pub enum Moment {
     /// Of one that was broken off, something that someone made or wrote since
     /// is kept beside, and what was there before is not back yet.
     KeptBeside,
+    /// It was looked at which change of contents is to be taken back, and
+    /// nobody is kept from exchanging the folder yet.
+    ContentAsked,
     /// It is written down what is to become of contents of a server, and
     /// nothing of it is done yet.
     ContentWaits,

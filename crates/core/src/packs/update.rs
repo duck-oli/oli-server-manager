@@ -348,8 +348,6 @@ impl Backups {
         let turn = self.turn_now(id);
         let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         settle(self, id)?;
-        // Nor by what a whole backup brought of what is noted.
-        self.ctx.contents.adopt_carried(id)?;
         drop(turn);
         let state = &self.ctx.paths.state;
         let contents = &self.ctx.contents;
@@ -401,6 +399,21 @@ pub(crate) fn claiming_what_is_there(mut record: Record, dir: &Path) -> Record {
     note.projects.retain(|at, _| note.files.contains_key(at));
     record.pack = serde_json::to_value(&note).ok();
     record
+}
+
+/// Whether what `record` says of a modpack is what this app writes: every
+/// file at a place below the server folder that is none of the app's own,
+/// and a project only of a file of the pack.
+pub(crate) fn claims_soundly(record: &Record) -> bool {
+    let Some(pack) = &record.pack else {
+        return true;
+    };
+    let Ok(note) = serde_json::from_value::<PackNote>(pack.clone()) else {
+        return false;
+    };
+    let is_place = |at: &String| check_place(at).is_ok() && !crate::exchange::is_own(at);
+    note.files.keys().chain(&note.of_core).all(is_place)
+        && note.projects.keys().all(|at| note.files.contains_key(at))
 }
 
 /// The modpack that is noted of a server.
@@ -573,15 +586,14 @@ async fn opened(
         loader: config.loader.filter(|_| pack.kind == config.kind),
         game: pack.game.clone(),
     };
-    // The file is what was chosen: of that project, and for a mod loader
-    // that the version is listed for.
+    // The file is what was chosen: of that project, and the version is
+    // listed for the very mod loader and game that the file names, whatever
+    // else that loader runs.
     if let Source::Modrinth { project, version } = to {
-        let loaders = fit(wish.kind, wish.loader, &wish.game, Kind::Mod);
-        let is_listed = version.loaders.is_empty()
-            || loaders.is_none_or(|fit| {
-                let mut listed = version.loaders.iter();
-                listed.any(|loader| fit.loaders.contains(&loader.as_str()))
-            });
+        let fit = fit(wish.kind, wish.loader, &wish.game, Kind::Mod);
+        let own = fit.and_then(|fit| fit.loaders.first().copied());
+        let is_listed = own.is_none_or(|own| version.loaders.iter().any(|loader| loader == own))
+            && version.games.contains(&wish.game);
         if version.project != *project || !is_listed {
             return Err(Error::PackOfAnother);
         }
@@ -1159,6 +1171,7 @@ fn exchanged(
             new: begun.folder(),
             had,
             core: &units,
+            kept: kept::kept_name(&root)?,
         };
         let laid = laying.lay()?;
         units.extend(laid.units);
@@ -1277,6 +1290,8 @@ struct Laying<'a> {
     had: &'a Fetched,
     /// What is exchanged for the core, which goes first.
     core: &'a [Unit],
+    /// The folder in which files of the user's own are kept.
+    kept: String,
 }
 
 impl Laying<'_> {
@@ -1623,7 +1638,7 @@ impl Laying<'_> {
         let pack = dir_name(left.number.as_deref().unwrap_or(&left.name), &|_| false);
         let mut nth = 1;
         let (to, found) = loop {
-            let to = format!("{KEPT_DIR}/{pack}/{}", numbered(at, nth));
+            let to = format!("{}/{pack}/{}", self.kept, numbered(at, nth));
             let found = spot(self.root, &to)?;
             let comes = std::fs::symlink_metadata(path_of(self.new, &to)).is_ok();
             if !found.is_there && !comes {

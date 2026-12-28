@@ -1,9 +1,11 @@
 //! The files of the user's own that an update of a modpack takes the place
 //! of. They are kept in the folder of the server itself, in `kept-files`,
 //! under the pack that was left and at the place they had: they come with the
-//! exchange that lays the pack, and go back with it.
+//! exchange that lays the pack, and go back with it. A folder of that name
+//! that is a world is not the app's: then it is `kept-files-2`, and so on.
 
 use super::*;
+use crate::backup::world::is_below;
 
 /// The folder in a server's own in which the files of the user's are kept
 /// that a pack took the place of.
@@ -13,8 +15,33 @@ pub const KEPT_DIR: &str = "kept-files";
 const MAX_KEPT: usize = 10_000;
 
 /// Where the kept files of a server are, whether or not there are any.
+/// `None` if the folder that is listed is not that server's by now, or nobody
+/// can tell which folder in it is the app's.
 pub fn kept_dir(ctx: &CoreCtx, id: &str) -> Option<PathBuf> {
-    Some(ctx.store.dir(id)?.join(KEPT_DIR))
+    let kept = |server: &Server| Ok(server.dir.join(kept_name(&server.dir)?));
+    ctx.store.with_server(id, kept).ok()
+}
+
+/// The name of the folder in the server folder `dir` in which kept files
+/// are: the first of `kept-files`, `kept-files-2` and so on that is no world,
+/// neither by a `level.dat` in it nor by what the settings name. Fails if
+/// the settings cannot be read.
+pub(super) fn kept_name(dir: &Path) -> Result<String> {
+    let settings = config::load(dir)?;
+    let level = world_path(level_name(&settings)).unwrap_or_default();
+    let level = level.to_lowercase();
+    let is_world = |name: &String| {
+        is_below(&level, name)
+            || std::fs::symlink_metadata(dir.join(name).join("level.dat")).is_ok()
+    };
+    let names = (1u32..).map(|nth| match nth {
+        1 => KEPT_DIR.to_string(),
+        nth => format!("{KEPT_DIR}-{nth}"),
+    });
+    Ok(names
+        .into_iter()
+        .find(|name| !is_world(name))
+        .unwrap_or_default())
 }
 
 /// The files of the user's own that updates of the modpack took the place of,
@@ -59,12 +86,15 @@ fn files_below(folder: &Path, limit: usize) -> Vec<String> {
 
 /// Sends the kept files of the user's own to the Recycle Bin, once the user
 /// has looked at them: that folder, and nothing else.
+///
+/// Fails, and sends nothing away, if the folder that is listed is not that
+/// server's by now: it is held as that server's until all is done.
 pub fn forget_kept_settings(ctx: &CoreCtx, id: &str) -> Result<()> {
-    let Some(kept) = kept_dir(ctx, id) else {
-        return Ok(());
-    };
-    forget_kept_with(&kept, &|folder| {
-        trash::delete(folder).map_err(|error| io::Error::other(error.to_string()))
+    ctx.store.with_server(id, |server| {
+        let kept = server.dir.join(kept_name(&server.dir)?);
+        forget_kept_with(&kept, &|folder| {
+            trash::delete(folder).map_err(|error| io::Error::other(error.to_string()))
+        })
     })
 }
 

@@ -1643,10 +1643,3 @@ fn a_junction_on_the_way_is_found_and_a_folder_is_none() {
     assert!(handles::has_link(&root.join("through").join("inside")).unwrap());
     std::fs::remove_dir(root.join("through")).unwrap();
 }
-
-#[test]
-fn what_a_whole_backup_carries_of_what_is_noted_is_the_apps_and_not_shown() {
-    let key = [crate::content::CARRIED.to_string()];
-    assert!(is_hidden(&key));
-    assert!(!is_hidden(&["mods".to_string(), key[0].clone()]));
-}

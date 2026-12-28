@@ -27,6 +27,7 @@ use super::world::{
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{Properties, basic_entries, level_name, world_path};
+use crate::content::{CARRIED, MAX_CARRIED};
 use crate::core_change::worlds::{dimension_places, is_plain_old, never_tried, taken_into};
 use crate::core_change::{Move, Verdict, Why, world_moves};
 use crate::error::Instead;
@@ -142,9 +143,17 @@ pub(crate) fn restore(
         }
     }
     drop(contents);
+    // All of the folder is another's once this is done, and so is what is
+    // noted of its contents, which the backup holds. A change that is taken
+    // back sees to that itself.
+    let whole = (tab, what) == (Tab::Manual, What::Whole) && asked.of_core.is_none();
     // Before the server is stopped: a backup is put back whatever is noted
     // of the core, but not past a note that would offer an older way back.
-    crate::core_change::settle_or_drop(this, id)?;
+    crate::core_change::settle_or_drop(this, id, whole)?;
+    // The way back that was chosen may have gone with what was settled.
+    if let Some(of_core) = &asked.of_core {
+        (of_core.chosen)()?;
+    }
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
@@ -171,25 +180,27 @@ pub(crate) fn restore(
     }
     // Once more for what was taken back just now: the next exchange takes
     // away what tells how that ended.
-    crate::core_change::settle_or_drop(this, id)?;
-    // All of the folder is another's once this is done, and so is what is
-    // noted of its contents, which the backup carries. A change that is
-    // taken back sees to that itself.
-    let whole = (tab, what) == (Tab::Manual, What::Whole) && asked.of_core.is_none();
-    this.ctx.contents.adopt_carried(id)?;
-    let done = this.ctx.store.with_server(id, |server| {
+    crate::core_change::settle_or_drop(this, id, whole)?;
+    this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
         let begun = swap.new_folder(asked.purpose())?;
         let prepared = prepared(this, job, &home, server, &root, begun.folder(), &asked);
-        let prepared = prepared.and_then(|prepared| {
-            if let Some(of_core) = &asked.of_core {
-                (of_core.begun)(begun.mark())?;
+        let prepared = prepared.and_then(|(units, files, held, carried)| {
+            match &asked.of_core {
+                Some(of_core) => (of_core.begun)(begun.mark())?,
+                // What the backup says of the contents, to be noted once
+                // it has come: on the disk before the first file is moved.
+                None if whole => {
+                    let contents = &this.ctx.contents;
+                    contents.note_restored(id, begun.mark(), carried.as_deref())?;
+                }
+                None => {}
             }
             reached(Moment::Unrecorded);
             job.check()?;
-            Ok(prepared)
+            Ok((units, files, held))
         });
         let (units, files, held) = match prepared {
             Ok(prepared) => prepared,
@@ -207,15 +218,7 @@ pub(crate) fn restore(
             step => told(this, step),
         };
         begun.run(units, files, &may_go, &on_step)
-    });
-    if whole
-        && done.is_ok()
-        && let Err(error) = this.ctx.contents.adopt_carried(id)
-    {
-        // Tried again before anything else is done with the contents.
-        tracing::warn!(server = %id, kind = error.kind(), "what is noted of the contents stays");
-    }
-    done
+    })
 }
 
 /// What is exchanged in the folder `root` of the server `id`.
@@ -406,6 +409,9 @@ pub(crate) struct OfCore<'a> {
     pub(crate) begun: &'a dyn Fn(&str) -> Result<()>,
     /// The change that is taken back is an update of the modpack.
     pub(crate) pack: bool,
+    /// Asked before anything is stopped: fails if the way back is not the
+    /// one that was chosen any more.
+    pub(crate) chosen: &'a dyn Fn() -> Result<()>,
 }
 
 impl Asked<'_> {
@@ -468,6 +474,9 @@ struct Coming {
     config: Option<ServerConfig>,
     /// The kind of server it is of, if it says.
     kind: Option<ServerKind>,
+    /// What it holds of what the app noted of the contents, when the whole
+    /// server goes back: as anyone could have written it.
+    carried: Option<Vec<u8>>,
 }
 
 /// What of the folder is in a backup by now, so that it may be taken away.
@@ -564,6 +573,10 @@ fn is_game_lock(at: &str, held: &Held) -> bool {
         && files.any(|(path, _)| is_level(path))
 }
 
+/// What is exchanged, what the backup of what is there holds, and what the
+/// backup that is put back holds of what the app noted of the contents.
+type Prepared = (Vec<Unit>, Vec<Rewritten>, Held, Option<Vec<u8>>);
+
 /// Unpacks the backup into `.mcsm-restore`, which was just made, backs up what is
 /// there and tells what is to be exchanged, and what the backup of what is there
 /// holds. Nothing of the server is changed.
@@ -575,7 +588,7 @@ fn prepared(
     root: &Path,
     new: &Path,
     asked: &Asked,
-) -> Result<(Vec<Unit>, Vec<Rewritten>, Held)> {
+) -> Result<Prepared> {
     let id = &server.config.id;
     let scratch = root.join(RESTORE_DIR);
     job.stage(Stage::Copying);
@@ -597,15 +610,6 @@ fn prepared(
     if let Some(config) = &coming.config {
         check_config(config, &server.dir, new)?;
     }
-    // What is noted of the contents comes with all of a server: what the
-    // backup carries of it, or that it carries none. Whoever takes a change
-    // back notes it themselves.
-    match (asked.what, &asked.of_core) {
-        (What::Whole, None) => crate::content::Contents::check_carried(new, id)?,
-        (What::Whole, Some(_)) => crate::content::Contents::drop_carried(new)?,
-        (What::World, _) => {}
-    }
-
     let whole = || {
         let made = this.whole_now(job, id, Cause::BeforeRestore, "")?;
         Ok((Kept::All, held_in(&*home.full_contents(&made.info.id)?)))
@@ -650,7 +654,7 @@ fn prepared(
         What::World => level_named(root, &coming.level_name, &server.config.game)?,
         What::Whole => merged(server, root, coming.config.as_ref())?,
     };
-    Ok((units, files.into_iter().collect(), held))
+    Ok((units, files.into_iter().collect(), held, coming.carried))
 }
 
 /// Moves the worlds that were unpacked into `new` to where the kind of server
@@ -810,14 +814,25 @@ fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Res
     let total: u64 = wanted().map(size).sum();
     let mut done = 0;
     let mut config = None;
+    let mut carried = None;
     let mut folders = HashSet::new();
     for (number, entry) in entries.iter().enumerate() {
         job.check()?;
-        let is_config = entry.path.eq_ignore_ascii_case(SERVER_FILE);
-        if what == What::Whole && is_config && size(entry) <= MAX_CONFIG {
+        // Neither is unpacked, and neither is read if it is too long.
+        let mut read = |limit: u64| -> Result<Option<Vec<u8>>> {
             let mut bytes = Vec::new();
-            contents.copy(number, &mut bytes)?;
-            config = serde_json::from_slice(&bytes).ok();
+            let fits = what == What::Whole && size(entry) <= limit;
+            let is_file = matches!(entry.kind, EntryKind::File { .. });
+            if fits && is_file {
+                contents.copy(number, &mut bytes)?;
+            }
+            Ok((fits && is_file).then_some(bytes))
+        };
+        if entry.path.eq_ignore_ascii_case(SERVER_FILE) {
+            config = read(MAX_CONFIG)?.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        }
+        if entry.path == CARRIED {
+            carried = read(MAX_CARRIED)?;
         }
         if !is_wanted(&entry.path) {
             continue;
@@ -864,6 +879,7 @@ fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Res
         left_out: contents.left_out().to_vec(),
         config,
         kind: contents.kind(),
+        carried,
     })
 }
 

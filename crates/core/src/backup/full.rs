@@ -31,6 +31,7 @@ use super::place::{BadPlace, Home};
 use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
+use crate::content::CARRIED;
 use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
@@ -157,6 +158,10 @@ impl Home {
     /// and gives the worlds as `world::find` does. What a server only appends to,
     /// its logs, is taken as far as it went when it was opened. The progress
     /// counts every byte twice: when it is packed and when it is read back.
+    ///
+    /// `carried` is what the app notes of the contents of the server, which
+    /// the zip holds under a name of its own: nothing of the server folder
+    /// has that name in the zip, and nothing is written into the folder.
     #[expect(clippy::too_many_arguments)]
     pub fn back_up_whole(
         &self,
@@ -166,6 +171,7 @@ impl Home {
         cause: Cause,
         note: &str,
         at: SystemTime,
+        carried: Option<&[u8]>,
         p: &Progress,
     ) -> Result<FullMade> {
         if server.config.id != self.server {
@@ -194,7 +200,7 @@ impl Home {
             note: shortened(note),
         };
         let left = LeftOut::new(running, &worlds.folders);
-        in_background(|| pack_server(&folder, &root, worlds, left, about, p))
+        in_background(|| pack_server(&folder, &root, worlds, left, about, carried, p))
     }
 
     /// The whole backups, and what they take with what is left of unfinished ones.
@@ -466,6 +472,7 @@ fn pack_server(
     worlds: &Worlds,
     mut left: LeftOut,
     mut about: About,
+    carried: Option<&[u8]>,
     p: &Progress,
 ) -> Result<FullMade> {
     let part = part_in(folder, UNFINISHED)?;
@@ -481,9 +488,13 @@ fn pack_server(
         dirs = walked.dirs.into_iter().collect();
         links = walked.links.into_iter().collect();
         packing.follow(root, all, &walked.files)?;
-        walked
-            .files
-            .retain(|(path, _)| !packing.put.contains_key(path) && !left.names.contains(path));
+        // The name of what the app notes of the contents is the app's in the
+        // zip: what the user has under that name stays where it is.
+        let is_free = |path: &String| !is_below(&path.to_lowercase(), CARRIED);
+        dirs.retain(is_free);
+        walked.files.retain(|(path, _)| {
+            !packing.put.contains_key(path) && !left.names.contains(path) && is_free(path)
+        });
         if walked.files.is_empty() {
             return Ok((false, Vec::new()));
         }
@@ -522,6 +533,9 @@ fn pack_server(
     for path in &dirs {
         packing.check()?;
         packing.dir(path)?;
+    }
+    if let Some(carried) = carried {
+        packing.add(CARRIED, carried, about.at)?;
     }
     about.worlds = worlds.folders.clone();
     about.bytes = packing.put.values().flatten().sum();
@@ -740,6 +754,17 @@ impl<'a> Packing<'a> {
             .add_extra_field(NTFS_TIMES, times, false)
             .and_then(|()| self.zip.start_file(path, options))
             .map_err(|error| unzipped(self.path, error))
+    }
+
+    /// Puts `bytes` in as the file `path`, which is none of the server folder.
+    fn add(&mut self, path: &str, bytes: &[u8], at: u64) -> Result<()> {
+        self.check()?;
+        self.start(path, bytes.len() as u64, to_ticks(from_millis(at)))?;
+        self.zip
+            .write_all(bytes)
+            .map_err(|error| unwritten(self.path, error))?;
+        self.put.insert(path.to_string(), Some(bytes.len() as u64));
+        Ok(())
     }
 
     /// Forgets the files that are not among `files` any more, which are there now,
