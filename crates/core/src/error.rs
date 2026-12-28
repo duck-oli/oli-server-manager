@@ -133,6 +133,10 @@ pub enum Error {
     /// for one, so that a backup could not put both back.
     #[error("{0:?} and another name are one to the app")]
     NamesAlike(String),
+    /// A folder a server loads programs from, named as the world it opens: putting
+    /// back worlds would bring programs with them.
+    #[error("{0:?} holds programs of the server and is no world")]
+    WorldLoadsPrograms(String),
     /// The server folder itself can be neither renamed nor trashed.
     #[error("the server folder itself cannot be changed")]
     RootFolder,
@@ -349,6 +353,7 @@ impl Error {
             Error::BadName(_) => "bad name",
             Error::NameUnkept(_) => "name unkept",
             Error::NamesAlike(_) => "names alike",
+            Error::WorldLoadsPrograms(_) => "world loads programs",
             Error::RootFolder => "root folder",
             Error::Link { .. } => "link",
             Error::Exists { .. } => "exists",

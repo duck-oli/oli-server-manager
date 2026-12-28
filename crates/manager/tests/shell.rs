@@ -420,6 +420,7 @@ fn every_error() -> Vec<Error> {
         Error::BadName("con".into()),
         Error::NameUnkept("world/a.".into()),
         Error::NamesAlike("world/i.dat".into()),
+        Error::WorldLoadsPrograms("plugins".into()),
         Error::RootFolder,
         Error::Link { name: name() },
         Error::Exists { name: name() },

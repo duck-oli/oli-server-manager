@@ -20,7 +20,9 @@ use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
 use super::service::{Backups, Job, Stage, Step, Tab};
-use super::world::{LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
+use super::world::{
+    LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, loads_programs, path_of, resolved, walk,
+};
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{Properties, level_name, world_path};
@@ -429,9 +431,9 @@ fn prepared(
                         )
                     }
                     Ok(Auto::Nobody) => return Err(Error::NoWorld),
-                    // The world that the settings name is gone or empty, and the
-                    // others are still not to be lost.
-                    Err(Error::NoWorld) => whole()?,
+                    // The world that the settings name is gone or empty, or is
+                    // none, and the others are still not to be lost.
+                    Err(Error::NoWorld | Error::WorldLoadsPrograms(_)) => whole()?,
                     Err(error) => return Err(error),
                 }
             };
@@ -455,7 +457,14 @@ fn prepared(
 /// returns.
 fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Result<Coming> {
     let entries = contents.entries().to_vec();
-    let worlds = contents.worlds().to_vec();
+    // A backup can come from anyone. A folder the server loads programs from is
+    // left out: the worlds go back without it. Not so the world the server is to
+    // open, without which there would be none.
+    let is_world = |world: &&String| !loads_programs(world);
+    let worlds: Vec<String> = contents.worlds().iter().filter(is_world).cloned().collect();
+    if what == What::World && loads_programs(contents.level_name()) {
+        return Err(Error::WorldLoadsPrograms(contents.level_name().to_string()));
+    }
     let is_wanted = |path: &str| match what {
         What::World => worlds.iter().any(|world| is_below(path, world)),
         What::Whole => !is_own(path),
@@ -694,7 +703,12 @@ fn plan(
     match what {
         What::World => {
             for world in coming.worlds.iter().chain(going) {
-                places.push(spot(root, world).map_err(world_link)?);
+                let place = spot(root, world).map_err(world_link)?;
+                // By the name the folder has on the disk.
+                if loads_programs(&place.at) {
+                    return Err(Error::WorldLoadsPrograms(place.at));
+                }
+                places.push(place);
             }
         }
         What::Whole => {

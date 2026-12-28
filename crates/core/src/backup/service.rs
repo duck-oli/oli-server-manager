@@ -557,6 +557,9 @@ impl Backups {
         }
         self.ctx.store.with_server(id, |server| {
             let worlds = self.worlds_of(server)?;
+            if world::loads_programs(&worlds.level_name) {
+                return Err(Error::WorldLoadsPrograms(worlds.level_name));
+            }
             if worlds.folders.is_empty() {
                 return Err(Error::NoWorld);
             }
@@ -1826,6 +1829,7 @@ fn again(error: &Error) -> Error {
         Error::BadName(name) => Error::BadName(name.clone()),
         Error::NameUnkept(name) => Error::NameUnkept(name.clone()),
         Error::NamesAlike(name) => Error::NamesAlike(name.clone()),
+        Error::WorldLoadsPrograms(name) => Error::WorldLoadsPrograms(name.clone()),
         Error::InUse { name } => Error::InUse { name: name.clone() },
         Error::Exists { name } => Error::Exists { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },
