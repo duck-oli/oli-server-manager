@@ -56,6 +56,10 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 
+/// The trials of backups and schedules.
+#[path = "live/stage2.rs"]
+mod stage2;
+
 /// How long a server may take to get ready, which can include making a world.
 const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 const STOP_LIMIT: Duration = Duration::from_secs(2 * 60);
