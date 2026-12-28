@@ -329,6 +329,8 @@ impl Home {
                     (format!("{id}.json"), false)
                 }
                 Named::List(_) => return Err(damaged()),
+                // It says all it has to say by being there, and is made anew.
+                Named::Mark(_) if bytes != 0 || !is_mark(&source) => return Err(damaged()),
                 Named::Mark(id) => (format!("{id}.keep"), true),
                 Named::Unfinished | Named::Unknown => continue,
             };
@@ -940,6 +942,27 @@ fn free_id(at: u64, ids: &[String]) -> Result<String> {
     Ok(format!("{moment}{number}"))
 }
 
+/// Whether an empty file that is no link is at `path`, as a mark is.
+pub(super) fn is_mark(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| keep_marker(&meta))
+}
+
+/// All of the list at `path` as it is on the disk, to be written somewhere else:
+/// no more than a list is, and only what is one. `name` is its file's.
+pub(super) fn list_to_move(path: &Path, name: &str) -> Result<Vec<u8>> {
+    list_within(path, name, MAX_LIST)
+}
+
+fn list_within(path: &Path, name: &str, limit: u64) -> Result<Vec<u8>> {
+    let damaged = || Error::BackupDamaged(name.to_string());
+    let bytes = match pieces::read_within(path, limit) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(damaged()),
+        Err(error) => return Err(failed(path, error)),
+    };
+    List::from_bytes(&bytes).map(|_| bytes).ok_or_else(damaged)
+}
+
 fn read_list(path: &Path, id: &str) -> Result<List> {
     read_list_within(path, id, MAX_LIST)
 }
@@ -1497,6 +1520,9 @@ mod tests {
         let path = home.list_path(id);
         let length = std::fs::metadata(&path).unwrap().len();
         assert!(read_list_within(&path, id, length).is_ok());
+        assert!(list_within(&path, "a.json", length).is_ok());
+        let unmoved = list_within(&path, "a.json", length - 1);
+        assert!(matches!(unmoved, Err(Error::BackupDamaged(_))));
         let refused = read_list_within(&path, id, length - 1).map(drop);
         assert!(
             matches!(&refused, Err(Error::BackupDamaged(name)) if *name == format!("{id}.json")),

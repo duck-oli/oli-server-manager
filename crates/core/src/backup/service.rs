@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::auto::{ToMove, locked};
+use super::auto::{ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, in_background, part_in};
 use super::keep::{Weighed, Weight, made, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
@@ -1495,8 +1495,20 @@ impl Parts {
             let folder = lists_of(&to);
             new.make_folder(&folder)?;
             let (source, target) = (&list.source, folder.join(&list.name));
-            if !is_there(&target) {
-                let bytes = std::fs::read(source).map_err(|error| unwritten(source, error))?;
+            if list.is_mark {
+                // Made anew: what the one here holds is not read.
+                match is_there(&target) {
+                    true if !is_mark(&target) => {
+                        let name = list.name.clone();
+                        return Err(Error::Exists { name });
+                    }
+                    true => {}
+                    false => self.put(&target, b"", new)?,
+                }
+            } else if !is_there(&target) {
+                // No more than a list is, and only what is one, whatever has
+                // become of the file since it was looked at.
+                let bytes = list_to_move(source, &list.name)?;
                 self.put(&target, &bytes, new)?;
             } else if !is_same_file(source, &target)? {
                 let name = list.name.clone();
@@ -1541,7 +1553,11 @@ impl Parts {
         }
         for list in &self.lists {
             let copied = lists_of(home.dir()).join(&list.name);
-            if !is_same_file(&list.source, &copied)? {
+            let arrived = match list.is_mark {
+                true => is_mark(&copied),
+                false => is_same_file(&list.source, &copied)?,
+            };
+            if !arrived {
                 return Err(Error::BackupDamaged(list.name.clone()));
             }
         }

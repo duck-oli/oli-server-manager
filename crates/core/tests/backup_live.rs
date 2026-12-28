@@ -1678,3 +1678,38 @@ async fn a_move_takes_along_what_is_named_in_other_letters() {
     // And nothing of them is left behind.
     assert!(!old.join("auto").exists());
 }
+
+/// A mark says that a backup is kept by being there: it holds nothing, and
+/// whatever one holds is not read.
+#[tokio::test]
+async fn a_mark_that_holds_something_is_not_taken_along() {
+    let world = World::new();
+    world.add_off("a");
+    let first = world.make("a", EVERY).await;
+    world.backups.keep("a", &first.id, true).await.unwrap();
+    let old = world.plan("a").dir.unwrap();
+    let mark = old.join("auto/lists").join(format!("{}.keep", first.id));
+    let new = world.dir.path().join("other");
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+
+    fs::write(&mark, "not ours").unwrap();
+    let (before, there) = (world.plan("a"), all_in(&old));
+    let failed = world.backups.set_plan("a", plan.clone(), true).await;
+    assert!(
+        matches!(&failed, Err(Error::BackupDamaged(name)) if name.ends_with(".keep")),
+        "{failed:?}"
+    );
+    assert_eq!(world.plan("a"), before);
+    assert_eq!(all_in(&old), there);
+    assert!(!new.exists());
+
+    // An empty one is made anew there.
+    fs::write(&mark, "").unwrap();
+    world.backups.set_plan("a", plan, true).await.unwrap();
+    let moved = new.join("auto/lists").join(format!("{}.keep", first.id));
+    assert_eq!(fs::read(moved).unwrap(), b"");
+    assert!(world.listing("a").await.backups[0].kept);
+}
