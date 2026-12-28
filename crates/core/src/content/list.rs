@@ -98,7 +98,8 @@ impl Contents {
     pub async fn recognise(&self, id: &str) -> Result<()> {
         let held = self.held(id);
         let _turn = held.asking.lock().await;
-        self.recognise_in_turn(id, &held).await.map(drop)
+        let (_, unusable) = self.recognise_in_turn(id, &held).await?;
+        unusable.map_or(Ok(()), Err)
     }
 
     /// Asks Modrinth for newer versions of what it knows, after `recognise`. A
@@ -107,12 +108,13 @@ impl Contents {
     pub async fn look_for_updates(&self, id: &str) -> Result<()> {
         let held = self.held(id);
         let _turn = held.asking.lock().await;
-        let look = self.recognise_in_turn(id, &held).await?;
+        let (look, mut unusable) = self.recognise_in_turn(id, &held).await?;
         for (kind, entries) in &look.found {
             let Some(fit) = fit_of(&look.server, *kind) else {
                 continue;
             };
-            self.ask_newest(id, &held, &fit, entries).await?;
+            let asked = self.ask_newest(id, &held, &fit, entries).await;
+            put_off(asked, &mut unusable)?;
         }
 
         let mut memory = lock(&held.memory);
@@ -137,7 +139,7 @@ impl Contents {
             *updates = counts;
             self.tell();
         }
-        Ok(())
+        unusable.map_or(Ok(()), Err)
     }
 
     async fn blocking<T: Send + 'static>(
@@ -191,8 +193,9 @@ impl Contents {
         items
     }
 
-    /// `recognise`, for whoever holds the server's turn to ask.
-    async fn recognise_in_turn(&self, id: &str, held: &Arc<Held>) -> Result<Look> {
+    /// `recognise`, for whoever holds the server's turn to ask. With what was
+    /// found comes an answer that could not be used, if there was one.
+    async fn recognise_in_turn(&self, id: &str, held: &Arc<Held>) -> Result<(Look, Option<Error>)> {
         let (of, kept) = (id.to_string(), held.clone());
         let (look, unhashed) = self
             .blocking(move |contents| contents.take_stock(&of, &kept))
@@ -221,9 +224,10 @@ impl Contents {
             self.write(id, held).await;
         }
 
-        self.ask_what(id, held, &look).await?;
-        self.ask_names(id, held, &look).await?;
-        Ok(look)
+        let mut unusable = None;
+        put_off(self.ask_what(id, held, &look).await, &mut unusable)?;
+        put_off(self.ask_names(id, held, &look).await, &mut unusable)?;
+        Ok((look, unusable))
     }
 
     /// Looks into the folders, drops from the record what is there no more, and
@@ -387,17 +391,32 @@ impl Contents {
             }
         }
 
+        // What an unusable answer was about stays unasked, and the rest is noted.
+        let mut unusable = None;
         let mut newest = HashMap::new();
         if !releases.is_empty() {
             let asked: Vec<Sha512> = releases.iter().copied().collect();
-            newest = within(self.modrinth.newest(&asked, fit, false)).await?;
+            let answer = within(self.modrinth.newest(&asked, fit, false)).await;
+            match put_off(answer, &mut unusable)? {
+                Some(found) => newest = found,
+                None => releases.clear(),
+            }
         }
         let without = releases
             .iter()
             .filter(|hash| unfit.contains(hash) && !newest.contains_key(hash));
         let asked: Vec<Sha512> = early.iter().chain(without).copied().collect();
         if !asked.is_empty() {
-            newest.extend(within(self.modrinth.newest(&asked, fit, true)).await?);
+            let answer = within(self.modrinth.newest(&asked, fit, true)).await;
+            match put_off(answer, &mut unusable)? {
+                Some(found) => newest.extend(found),
+                None => {
+                    for hash in &asked {
+                        releases.remove(hash);
+                        early.remove(hash);
+                    }
+                }
+            }
         }
 
         let mut told = false;
@@ -422,7 +441,7 @@ impl Contents {
         if told {
             self.tell();
         }
-        Ok(())
+        unusable.map_or(Ok(()), Err)
     }
 }
 
@@ -756,6 +775,20 @@ fn sha512_of(file: &Path) -> io::Result<Sha512> {
             0 => return Ok(Sha512(digest.finalize().into())),
             read => digest.update(&buffer[..read]),
         }
+    }
+}
+
+/// An answer of Modrinth's that cannot be used says nothing of what it was asked
+/// about, and the other questions are still asked: it is kept in `unusable` for
+/// the end, and `None` is given. Any other error ends the asking at once.
+fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<T>> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(error @ Error::BadAnswer { .. }) => {
+            unusable.get_or_insert(error);
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 

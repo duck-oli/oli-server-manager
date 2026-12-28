@@ -711,11 +711,93 @@ async fn what_does_not_fit_the_server_says_so() {
     world.contents.recognise(ID).await.unwrap();
 
     let items = world.list(Kind::Plugin).await;
-    // A plugin does not tell what it runs on.
+    // A `plugin.yml` is what Spigot reads, and Paper reads it too.
     assert!(named(&items, "mine.jar").fits);
     assert!(!named(&items, "theirs.jar").fits);
     assert!(!named(&items, "older.jar").fits);
     assert!(!named(&items, "fabric.jar").fits);
+}
+
+#[tokio::test]
+async fn a_plugin_made_for_paper_alone_does_not_fit_spigot() {
+    let world = World::new(ServerKind::Spigot, NOWHERE);
+    let paper = ("paper-plugin.yml", "name: New\nversion: 1\n");
+    let spigot = ("plugin.yml", "name: Both\nversion: 1\n");
+    world.put("plugins/paper.jar", &zipped(&[paper]));
+    world.put("plugins/both.jar", &zipped(&[paper, spigot]));
+    world.put("plugins/silent.jar", b"tells nothing");
+
+    let items = world.list(Kind::Plugin).await;
+    assert!(!named(&items, "paper.jar").fits);
+    assert!(named(&items, "both.jar").fits);
+    assert!(named(&items, "silent.jar").fits);
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_used_does_not_keep_the_others_from_being_asked_about() {
+    let (good, odd) = (plugin("Good", "1"), plugin("Odd", "1"));
+    let known = Known {
+        files: [
+            (hex(&good), version("proj1", "v1", "1", "release", 1)),
+            (hex(&odd), json!({ "nothing": "a version has" })),
+        ]
+        .into(),
+        projects: vec![project("proj1", "good", "Good of Modrinth", &[])],
+        releases: [(hex(&good), version("proj1", "v2", "2", "release", 5))].into(),
+        ..Known::default()
+    };
+    let (server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Paper, &address);
+    world.put("plugins/good.jar", &good);
+    world.contents.recognise(ID).await.unwrap();
+    world.put("plugins/odd.jar", &odd);
+
+    let told = world.contents.look_for_updates(ID).await;
+    assert!(matches!(told, Err(Error::BadAnswer { .. })), "{told:?}");
+    let items = world.list(Kind::Plugin).await;
+    assert_eq!(
+        named(&items, "good.jar").newer.as_ref().unwrap().number,
+        "2"
+    );
+    assert_eq!(world.contents.updates(ID), 1);
+    let odd = named(&items, "odd.jar");
+    assert_eq!((odd.name.as_str(), &odd.from), ("Odd", &From::Own));
+    // It is not noted as unknown: the next look asks again.
+    let again = world.contents.recognise(ID).await;
+    assert!(matches!(again, Err(Error::BadAnswer { .. })), "{again:?}");
+    assert_eq!(asked(&server, "/v2/version_files").await.len(), 3);
+}
+
+#[tokio::test]
+async fn betas_that_cannot_be_read_do_not_lose_the_newer_releases() {
+    let (stable, early) = (plugin("Stable", "1"), plugin("Early", "1"));
+    let known = Known {
+        files: [
+            (hex(&stable), version("proj1", "s1", "1", "release", 1)),
+            (hex(&early), version("proj2", "e1", "1", "beta", 1)),
+        ]
+        .into(),
+        projects: vec![
+            project("proj1", "stable", "Stable", &[]),
+            project("proj2", "early", "Early", &[]),
+        ],
+        releases: [(hex(&stable), version("proj1", "s2", "2", "release", 5))].into(),
+        betas: [(hex(&early), json!({ "nothing": "a version has" }))].into(),
+    };
+    let (_server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Paper, &address);
+    world.put("plugins/stable.jar", &stable);
+    world.put("plugins/early.jar", &early);
+
+    let told = world.contents.look_for_updates(ID).await;
+    assert!(matches!(told, Err(Error::BadAnswer { .. })), "{told:?}");
+    assert_eq!(world.contents.updates(ID), 1);
+    let items = world.list(Kind::Plugin).await;
+    assert_eq!(
+        named(&items, "stable.jar").newer.as_ref().unwrap().number,
+        "2"
+    );
+    assert_eq!(named(&items, "early.jar").newer, None);
 }
 
 #[tokio::test]
