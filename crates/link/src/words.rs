@@ -1,15 +1,19 @@
 //! What is said: a JSON body with its length before it. What is read is checked
 //! as a stranger's: its length, its counts, its names and its addresses.
 
-use serde::de::DeserializeOwned;
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
 
 use crate::jvm;
 use crate::names::{MODRINTH_FILES, is_file_name, is_url_segment};
 
+mod read;
+
 /// The version of the words. One apart still speaks with each other.
 pub const VERSION: u32 = 1;
+/// The oldest version there has been.
+const FIRST_VERSION: u32 = 1;
 /// The longest body that is sent or taken.
 pub const MAX_FRAME: usize = 4 << 20;
 pub const MAX_SERVERS: usize = 200;
@@ -21,14 +25,16 @@ pub const MAX_PORTS: usize = 32;
 pub const MAX_SIZE: u64 = 2 << 30;
 /// How many options for Java one server recommends.
 pub const MAX_OPTIONS: usize = 100;
+/// What the recommended memory is held to, in MB. The launcher holds it to what
+/// the friend's PC has besides.
+const MIN_MEMORY_MB: u32 = 512;
+const MAX_MEMORY_MB: u32 = 65536;
 /// The longest address of a file or a page.
 const MAX_LINK: usize = 2000;
 /// The longest version of a game or a loader, or id of Modrinth's.
 const MAX_VERSION: usize = 64;
 /// Where a page of CurseForge's is.
 const PAGES: [&str; 2] = ["https://www.curseforge.com/", "https://curseforge.com/"];
-/// What `Source` calls its kinds.
-const SOURCES: [&str; 3] = ["modrinth", "host", "web"];
 
 /// Which of the two is to be updated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +68,7 @@ pub struct Told {
     pub left_out: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServerCard {
     pub id: String,
     pub name: String,
@@ -95,7 +101,7 @@ pub enum Kind {
     Arclight,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Loader {
     pub kind: LoaderKind,
     /// `None` for the newest there is for the game's version.
@@ -120,7 +126,7 @@ pub enum State {
     On,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Port {
     pub number: u16,
     pub proto: Proto,
@@ -147,20 +153,23 @@ pub struct Pack {
     /// `Told::left_out`.
     #[serde(skip_serializing)]
     pub left_out: usize,
+    /// Whether something the game may not be without was among them.
+    #[serde(skip_serializing)]
+    pub left_out_needed: bool,
 }
 
 /// The modpack the server was made of, whose settings the friend takes over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Modpack {
     pub title: String,
     pub number: Option<String>,
     pub size: u64,
-    #[serde(with = "hex")]
+    #[serde(serialize_with = "hex::serialize")]
     pub sha512: [u8; 64],
     pub from: Source,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct File {
     pub place: Place,
     pub name: String,
@@ -168,14 +177,14 @@ pub struct File {
     /// The version, as its maker names it.
     pub number: Option<String>,
     pub size: u64,
-    #[serde(with = "hex")]
+    #[serde(serialize_with = "hex::serialize")]
     pub sha512: [u8; 64],
     /// Whether the game may not be without it.
     pub must: bool,
     pub from: Source,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Place {
     Mod,
@@ -184,7 +193,7 @@ pub enum Place {
 }
 
 /// Where a file is taken from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "at", rename_all = "lowercase")]
 pub enum Source {
     Modrinth {
@@ -199,7 +208,7 @@ pub enum Source {
 }
 
 /// What the launcher asks, one on each stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "ask", rename_all = "lowercase")]
 pub enum Ask {
     Servers,
@@ -210,7 +219,7 @@ pub enum Ask {
     },
     /// The bytes of a listed file, from this one on.
     Bytes {
-        #[serde(with = "hex")]
+        #[serde(serialize_with = "hex::serialize")]
         sha512: [u8; 64],
         from: u64,
     },
@@ -239,63 +248,19 @@ pub fn body_length(head: [u8; 4]) -> Result<usize> {
 impl Told {
     /// The head and the body that are sent.
     pub fn frame(&self) -> Result<Vec<u8>> {
-        limit(self.servers.len(), MAX_SERVERS)?;
-        self.servers.iter().try_for_each(ServerCard::check)?;
+        self.check()?;
         framed(self)
     }
 
-    pub fn read(body: &[u8]) -> Result<Told> {
-        #[derive(Deserialize)]
-        struct Version {
-            version: u32,
-        }
-        #[derive(Deserialize)]
-        struct Raw {
-            version: u32,
-            servers: Vec<Value>,
-        }
-        // Before the rest, whose shape a newer version may have changed.
-        let Version { version } = parsed(body)?;
-        if let Some(who) = outdated(version, VERSION) {
-            return Err(Error::Outdated { who });
-        }
-        let raw: Raw = parsed(body)?;
-        limit(raw.servers.len(), MAX_SERVERS)?;
-        let mut left_out = 0;
-        let mut servers = Vec::new();
-        for value in raw.servers {
-            servers.extend(ServerCard::of(value, &mut left_out)?);
-        }
-        Ok(Told {
-            version: raw.version,
-            servers,
-            left_out,
-        })
+    fn check(&self) -> Result<()> {
+        limit(self.servers.len(), MAX_SERVERS)?;
+        self.servers.iter().try_for_each(ServerCard::check)?;
+        let ids = self.servers.iter().map(|card| folded(&card.id));
+        ensure(all_apart(ids), "two servers of one id")
     }
 }
 
 impl ServerCard {
-    /// `None` for one whose kind this program does not know.
-    fn of(mut value: Value, left_out: &mut usize) -> Result<Option<ServerCard>> {
-        let loader = value.get("loader").and_then(|loader| loader.get("kind"));
-        if unknown::<Kind>(value.get("kind")) || unknown::<LoaderKind>(loader) {
-            *left_out += 1;
-            return Ok(None);
-        }
-        if unknown::<State>(value.get("state")) {
-            value["state"] = "off".into();
-        }
-        if let Some(Value::Array(ports)) = value.get_mut("ports") {
-            let all = ports.len();
-            limit(all, MAX_PORTS)?;
-            ports.retain(|port| !unknown::<Proto>(port.get("proto")));
-            *left_out += all - ports.len();
-        }
-        let card: ServerCard = of_value(value)?;
-        card.check()?;
-        Ok(Some(card))
-    }
-
     fn check(&self) -> Result<()> {
         ensure(is_id(&self.id), "an id")?;
         ensure(is_shown(&self.name), "a name")?;
@@ -313,54 +278,20 @@ impl Pack {
     /// The head and the body that are sent.
     pub fn frame(&self) -> Result<Vec<u8>> {
         limit(jvm::allowed(&self.jvm).len(), MAX_OPTIONS)?;
-        limit(self.files.len(), MAX_FILES)?;
-        self.modpack.iter().try_for_each(Modpack::check)?;
-        self.files.iter().try_for_each(File::check)?;
+        self.check()?;
         framed(self)
     }
 
-    pub fn read(body: &[u8]) -> Result<Pack> {
-        #[derive(Deserialize)]
-        struct Raw {
-            list: u64,
-            memory_mb: u32,
-            jvm: Vec<String>,
-            modpack: Option<Value>,
-            files: Vec<Value>,
-        }
-        let raw: Raw = parsed(body)?;
-        let jvm = jvm::allowed(&raw.jvm);
-        limit(jvm.len(), MAX_OPTIONS)?;
-        limit(raw.files.len(), MAX_FILES)?;
-        let mut left_out = 0;
-        let mut modpack = None;
-        if let Some(value) = raw.modpack {
-            if unknown_source(&value) {
-                left_out += 1;
-            } else {
-                let one: Modpack = of_value(value)?;
-                one.check()?;
-                modpack = Some(one);
-            }
-        }
-        let mut files = Vec::new();
-        for value in raw.files {
-            if unknown::<Place>(value.get("place")) || unknown_source(&value) {
-                left_out += 1;
-                continue;
-            }
-            let file: File = of_value(value)?;
-            file.check()?;
-            files.push(file);
-        }
-        Ok(Pack {
-            list: raw.list,
-            memory_mb: raw.memory_mb,
-            jvm,
-            modpack,
-            files,
-            left_out,
-        })
+    /// All but the options, which are sieved rather than refused.
+    fn check(&self) -> Result<()> {
+        limit(self.files.len(), MAX_FILES)?;
+        self.modpack.iter().try_for_each(Modpack::check)?;
+        self.files.iter().try_for_each(File::check)?;
+        let names = self
+            .files
+            .iter()
+            .map(|file| (file.place, folded(&file.name)));
+        ensure(all_apart(names), "two files of one name")
     }
 }
 
@@ -376,7 +307,11 @@ impl Modpack {
 impl File {
     fn check(&self) -> Result<()> {
         let name = &self.name;
-        ensure(is_file_name(name) && is_shown(name), "a name of a file")?;
+        let plain = !name.contains(turns);
+        ensure(
+            is_file_name(name) && is_shown(name) && plain,
+            "a name of a file",
+        )?;
         ensure(is_shown(&self.title), "a title")?;
         ensure(self.number.as_deref().is_none_or(is_shown), "a number")?;
         ensure(self.size <= MAX_SIZE, "a file too large")?;
@@ -392,10 +327,7 @@ impl Source {
                 project,
                 version,
             } => {
-                let file = url.starts_with(MODRINTH_FILES)
-                    && url.len() <= MAX_LINK
-                    && !url.chars().any(char::is_control);
-                ensure(file, "an address of a file")?;
+                ensure(is_file_of(url, project), "an address of a file")?;
                 let ids = [project, version];
                 let ids = ids
                     .iter()
@@ -423,12 +355,6 @@ impl Ask {
         framed(self)
     }
 
-    pub fn read(body: &[u8]) -> Result<Ask> {
-        let ask: Ask = parsed(body)?;
-        ask.check()?;
-        Ok(ask)
-    }
-
     fn check(&self) -> Result<()> {
         match self {
             Ask::Servers | Ask::Watch => Ok(()),
@@ -444,7 +370,9 @@ impl Ask {
 
 /// Who is to be updated, where the manager says `theirs` and the launcher `ours`.
 fn outdated(theirs: u32, ours: u32) -> Option<Who> {
-    if theirs.abs_diff(ours) <= 1 {
+    if theirs < FIRST_VERSION {
+        Some(Who::Manager)
+    } else if theirs.abs_diff(ours) <= 1 {
         None
     } else if theirs > ours {
         Some(Who::Launcher)
@@ -464,31 +392,6 @@ fn framed(message: &impl Serialize) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-fn parsed<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
-    if body.len() > MAX_FRAME {
-        return Err(Error::TooLong);
-    }
-    // What serde says of it may quote it.
-    serde_json::from_slice(body).map_err(|_| Error::Bad("not the words"))
-}
-
-fn of_value<T: DeserializeOwned>(value: Value) -> Result<T> {
-    T::deserialize(value).map_err(|_| Error::Bad("not the words"))
-}
-
-/// Whether `value` is a word that is none of those of `T`. What is no word at
-/// all is not of a newer version, and is refused when it is read.
-fn unknown<'a, T: Deserialize<'a>>(value: Option<&'a Value>) -> bool {
-    value.is_some_and(|value| value.is_string() && T::deserialize(value).is_err())
-}
-
-/// As `unknown`, for the `from` of a file or a modpack.
-fn unknown_source(holder: &Value) -> bool {
-    let at = holder.get("from").and_then(|from| from.get("at"));
-    at.and_then(Value::as_str)
-        .is_some_and(|at| !SOURCES.contains(&at))
-}
-
 fn only_allowed<S: Serializer>(options: &[String], serializer: S) -> Result<S::Ok, S::Error> {
     jvm::allowed(options).serialize(serializer)
 }
@@ -506,9 +409,65 @@ fn is_shown(text: &str) -> bool {
     text.chars().count() <= MAX_NAME && !text.chars().any(char::is_control)
 }
 
+/// Whether a character turns the direction of writing, so that what follows is
+/// not shown in the order it is in.
+fn turns(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// A text that is only shown, without what `turns`.
+fn unturned(text: &str) -> String {
+    text.chars().filter(|&c| !turns(c)).collect()
+}
+
+/// A name as Windows compares it: each character by itself in upper case.
+fn folded(name: &str) -> String {
+    let upper = |c: char| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(one), None) => one,
+            // Windows has no two letters for one.
+            _ => c,
+        }
+    };
+    name.chars().map(upper).collect()
+}
+
+fn all_apart<T: Eq + std::hash::Hash>(mut items: impl Iterator<Item = T>) -> bool {
+    let mut seen = HashSet::new();
+    items.all(|item| seen.insert(item))
+}
+
 /// Whether the id of a server can be part of the name of a folder.
 fn is_id(id: &str) -> bool {
-    is_file_name(id) && is_shown(id)
+    is_file_name(id) && is_shown(id) && !id.contains(turns)
+}
+
+/// Whether `url` is that of a file of `project` on Modrinth:
+/// `data/<project>/versions/<version>/<file>` on its host. In old files what
+/// stands for the version is not its id, so it is not compared.
+fn is_file_of(url: &str, project: &str) -> bool {
+    let Some(path) = url.strip_prefix(MODRINTH_FILES) else {
+        return false;
+    };
+    // What reads an address cuts a space off its end.
+    if url.len() > MAX_LINK || url.ends_with(' ') || url.chars().any(char::is_control) {
+        return false;
+    }
+    // A part that leads up, or ends the path, would make it that of another.
+    let is_part = |part: &str| {
+        let plain = part.to_ascii_lowercase().replace("%2e", ".");
+        !matches!(plain.as_str(), "" | "." | "..") && !part.contains(['\\', '?', '#'])
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(
+        parts[..],
+        ["data", of, "versions", version, file]
+            if of == project && is_part(version) && is_part(file)
+    )
 }
 
 /// Whether a version can be part of the name of a folder and of an address.

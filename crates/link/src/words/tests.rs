@@ -32,6 +32,14 @@ fn card() -> ServerCard {
     }
 }
 
+/// A card with an id of its own.
+fn numbered_card(at: usize) -> ServerCard {
+    ServerCard {
+        id: at.to_string(),
+        ..card()
+    }
+}
+
 fn told() -> Told {
     Told {
         version: VERSION,
@@ -89,6 +97,7 @@ fn pack() -> Pack {
             },
         ],
         left_out: 0,
+        left_out_needed: false,
     }
 }
 
@@ -344,21 +353,16 @@ fn more_than_the_limit_is_refused() {
     let name = |length: usize| "가".repeat(length);
 
     let mut many = told();
-    many.servers = vec![card(); MAX_SERVERS];
+    many.servers = (0..MAX_SERVERS).map(numbered_card).collect();
     assert!(many.frame().is_ok());
-    many.servers.push(card());
+    many.servers.push(numbered_card(MAX_SERVERS));
     refused(many.frame());
 
     let mut many = pack();
-    many.files = vec![
-        File {
-            from: Source::Host,
-            ..file()
-        };
-        MAX_FILES
-    ];
+    let numbered = |at: usize| named(Place::Mod, &format!("{at}.jar"), true);
+    many.files = (0..MAX_FILES).map(numbered).collect();
     assert!(many.frame().is_ok());
-    many.files.push(file());
+    many.files.push(numbered(MAX_FILES));
     refused(many.frame());
 
     for at in ["/servers/0/name", "/servers/0/id"] {
@@ -430,10 +434,16 @@ fn a_body_longer_than_the_limit_is_refused_by_its_head_alone() {
     let long_url = format!("{URL}{}", "a".repeat(1900));
     let from = Source::Modrinth {
         url: long_url,
-        project: "a".to_string(),
+        project: "AANobbMI".to_string(),
         version: "b".to_string(),
     };
-    big.files = vec![File { from, ..file() }; 2000];
+    big.files = (0..2000)
+        .map(|at| File {
+            name: format!("{at}.jar"),
+            from: from.clone(),
+            ..file()
+        })
+        .collect();
     assert_eq!(big.frame(), Err(Error::TooLong));
 }
 
@@ -452,6 +462,10 @@ fn the_words_of_a_newer_one_are_told_as_outdated() {
     assert_eq!(outdated(6, 3), Some(Who::Launcher));
     assert_eq!(outdated(u32::MAX, 1), Some(Who::Launcher));
     assert_eq!(outdated(0, u32::MAX), Some(Who::Manager));
+    // There was none before the first.
+    assert_eq!(outdated(0, 1), Some(Who::Manager));
+    let none = Err(Error::Outdated { who: Who::Manager });
+    assert_eq!(told_with("/version", json!(0)), none);
 }
 
 #[test]
@@ -462,4 +476,324 @@ fn options_that_start_a_program_are_neither_sent_nor_taken() {
     let mut sent = pack();
     sent.jvm = both.map(String::from).to_vec();
     assert_eq!(json_of(sent.frame())["jvm"], json!(["-XX:+UseG1GC"]));
+}
+
+/// The body of a message as text, with `old` in it, once, turned into `new`.
+fn body_with(frame: Result<Vec<u8>>, old: &str, new: &str) -> Vec<u8> {
+    let text = String::from_utf8(body(frame.unwrap())).unwrap();
+    assert!(text.contains(old), "{old} in {text}");
+    text.replacen(old, new, 1).into_bytes()
+}
+
+fn named(place: Place, name: &str, must: bool) -> File {
+    File {
+        place,
+        name: name.to_string(),
+        must,
+        from: Source::Host,
+        ..file()
+    }
+}
+
+#[test]
+fn a_file_under_a_short_name_is_left_out() {
+    let mut sent = pack();
+    let kept = named(Place::Mod, "kept.jar", true);
+    sent.files = vec![named(Place::Mod, "SODIUM~1.JAR", false), kept.clone()];
+    let read = Pack::read(&body(sent.frame().unwrap())).unwrap();
+    assert_eq!(read.files, [kept]);
+    assert_eq!((read.left_out, read.left_out_needed), (1, false));
+
+    sent.files[0].must = true;
+    let read = Pack::read(&body(sent.frame().unwrap())).unwrap();
+    assert_eq!((read.left_out, read.left_out_needed), (1, true));
+}
+
+#[test]
+fn names_that_windows_takes_for_one_are_refused() {
+    let twice = |one: (Place, &str), two: (Place, &str)| {
+        let mut sent = pack();
+        sent.files = vec![named(one.0, one.1, true), named(two.0, two.1, true)];
+        let mut json = json_of(pack().frame());
+        json["files"] = serde_json::to_value(&sent.files).unwrap();
+        (sent.frame(), read_pack(&json))
+    };
+    for (one, two) in [
+        ("a.jar", "a.jar"),
+        ("a.jar", "A.JAR"),
+        ("모드ä.jar", "모드Ä.jar"),
+    ] {
+        let (sent, read) = twice((Place::Mod, one), (Place::Mod, two));
+        assert!(matches!(sent, Err(Error::Bad(_))), "{one} {two}");
+        assert!(matches!(read, Err(Error::Bad(_))), "{one} {two}: {read:?}");
+    }
+    // Other folders, and names that Windows keeps apart.
+    for ((place, one), (other, two)) in [
+        ((Place::ResourcePack, "a.zip"), (Place::Shader, "A.zip")),
+        ((Place::Mod, "ß.jar"), (Place::Mod, "SS.jar")),
+    ] {
+        let (sent, read) = twice((place, one), (other, two));
+        assert!(sent.is_ok() && read.is_ok(), "{one} {two}: {read:?}");
+    }
+
+    let mut sent = told();
+    let mut other = card();
+    other.id = other.id.to_ascii_uppercase();
+    sent.servers.push(other);
+    assert!(matches!(sent.frame(), Err(Error::Bad(_))));
+    let mut json = json_of(told().frame());
+    json["servers"] = serde_json::to_value(&sent.servers).unwrap();
+    let read = read_told(&json);
+    assert!(matches!(read, Err(Error::Bad(_))), "{read:?}");
+}
+
+#[test]
+fn the_address_of_a_file_of_modrinth_names_its_project() {
+    let at = "https://cdn.modrinth.com/data/AANobbMI";
+    let url = |url: &str| pack_with("/files/0/from/url", json!(url));
+    for bad in [
+        "https://cdn.modrinth.com/".to_string(),
+        "https://cdn.modrinth.com/data/OTHERpro/versions/x1/a.jar".to_string(),
+        "https://cdn.modrinth.com/data/aanobbmi/versions/x1/a.jar".to_string(),
+        at.to_string(),
+        format!("{at}/a.jar"),
+        format!("{at}/x1/a.jar"),
+        format!("{at}/versions/x1"),
+        format!("{at}/versions/x1/"),
+        format!("{at}/versions//a.jar"),
+        format!("{at}/versions/x1/b/a.jar"),
+        format!("{at}/versions/../a.jar"),
+        format!("{at}/versions/%2E%2e/a.jar"),
+        format!("{at}/versions/x1/.."),
+        format!("{at}/versions/x1/.%2e"),
+        // A space at the end of an address is cut off, which leaves `..`.
+        format!("{at}/versions/x1/.. "),
+        format!("{at}/versions/x1/a.jar?b"),
+        format!("{at}/versions/x1/a.jar#b"),
+        format!("{at}/versions/x1/..\\a.jar"),
+    ] {
+        let read = url(&bad);
+        assert!(matches!(read, Err(Error::Bad(_))), "{bad:?}: {read:?}");
+    }
+    // Old files do not have the id of their version there.
+    for good in [
+        format!("{at}/versions/0.5.8%2Bmc1.20/a..b.jar"),
+        format!("{at}/versions/mc1.20.1-0.5.8/a.jar"),
+    ] {
+        assert!(url(&good).is_ok(), "{good}");
+    }
+}
+
+#[test]
+fn the_memory_is_held_to_what_a_game_can_have() {
+    for (said, held) in [
+        (0, 512),
+        (511, 512),
+        (512, 512),
+        (4096, 4096),
+        (65536, 65536),
+        (65537, 65536),
+        (u32::MAX, 65536),
+    ] {
+        let read = pack_with("/memory_mb", json!(said)).unwrap();
+        assert_eq!(read.memory_mb, held, "{said}");
+    }
+}
+
+/// A body of about `MAX_FRAME` with `entry` over and over, after `start`. Its
+/// last entry is a number that nothing can hold: who reads as far as that says
+/// that the words are not taken, and who stops at the limit that there are too
+/// many.
+fn full_of(start: &str, entry: &str, end: &str) -> Vec<u8> {
+    let mut body = start.to_string();
+    while body.len() + entry.len() + end.len() + 16 < MAX_FRAME {
+        body.push_str(entry);
+        body.push(',');
+    }
+    body.push_str("1e999");
+    body.push_str(end);
+    assert!(body.len() > MAX_FRAME - 1024 && body.len() <= MAX_FRAME);
+    body.into_bytes()
+}
+
+#[test]
+fn a_frame_of_tiny_entries_stops_at_the_limit() {
+    let too_many = Error::Bad("too many");
+    let card = serde_json::to_string(&card()).unwrap();
+    let file = serde_json::to_string(&file()).unwrap();
+    let port = r#"{"number":1,"proto":"tcp"}"#;
+
+    let body = full_of(r#"{"version":1,"servers":["#, &card, "]}");
+    assert_eq!(Told::read(&body), Err(too_many));
+    let start = r#"{"version":1,"servers":[{"ports":["#;
+    let body = full_of(start, port, "]}]}");
+    assert_eq!(Told::read(&body), Err(too_many));
+    let start = r#"{"list":1,"memory_mb":1,"jvm":[],"files":["#;
+    assert_eq!(Pack::read(&full_of(start, &file, "]}")), Err(too_many));
+    let start = r#"{"list":1,"memory_mb":1,"files":[],"jvm":["#;
+    assert_eq!(Pack::read(&full_of(start, r#""""#, "]}")), Err(too_many));
+}
+
+#[test]
+fn options_are_counted_before_they_are_sieved() {
+    let junk = vec!["-javaagent:a.jar"; MAX_OPTIONS + 1];
+    let read = pack_with("/jvm", json!(junk));
+    assert_eq!(read, Err(Error::Bad("too many")));
+    let read = pack_with("/jvm", json!(junk[1..])).unwrap();
+    assert!(read.jvm.is_empty());
+}
+
+#[test]
+fn what_is_not_known_is_passed_over_without_being_read() {
+    // A number nothing can hold: it is refused by whoever reads it.
+    let new = r#"{"new":1e999,"#;
+    for old in [r#"{"id":"#, r#"{"kind":"#, r#"{"number":"#] {
+        let text = body_with(told().frame(), old, &old.replacen('{', new, 1));
+        assert_eq!(Told::read(&text), Ok(told()), "{old}");
+    }
+    for old in [r#"{"place":"#, r#"{"at":"#, r#"{"title":"#] {
+        let text = body_with(pack().frame(), old, &old.replacen('{', new, 1));
+        assert_eq!(Pack::read(&text), Ok(pack()), "{old}");
+    }
+    let text = body_with(Ask::Servers.frame(), "{", new);
+    assert_eq!(Ask::read(&text), Ok(Ask::Servers));
+}
+
+#[test]
+fn what_is_new_may_nest_as_deeply_as_the_frame_lets_it() {
+    // Complete, and far deeper than a stack would bear.
+    let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    for old in [r#"{"version":"#, r#"{"id":"#, r#"{"number":"#] {
+        let new = old.replacen('{', &format!(r#"{{"new":{deep},"#), 1);
+        let text = body_with(told().frame(), old, &new);
+        assert_eq!(Told::read(&text), Ok(told()), "{old}");
+    }
+    // Where something is known, nothing deeper than it is read.
+    for old in [r#""name":"#, r#""ports":"#, r#""kind":"#] {
+        let text = body_with(told().frame(), old, &format!("{old}{deep},\"new\":"));
+        let read = Told::read(&text);
+        assert!(matches!(read, Err(Error::Bad(_))), "{old}: {read:?}");
+    }
+    let url = format!(r#""url":"{URL}""#);
+    let text = body_with(pack().frame(), &url, &format!(r#""url":{deep}"#));
+    let read = Pack::read(&text);
+    assert!(matches!(read, Err(Error::Bad(_))), "{read:?}");
+    // As a part of a new kind of source it is passed over.
+    let text = String::from_utf8(text).unwrap();
+    let text = text.replacen(r#""at":"modrinth""#, r#""at":"new""#, 1);
+    assert_eq!(Pack::read(text.as_bytes()).unwrap().left_out, 1);
+}
+
+#[test]
+fn a_field_that_is_said_twice_is_refused() {
+    for old in [r#""name":"#, r#""number":"#, r#""kind":"#, r#""version":"#] {
+        let text = body_with(told().frame(), old, &format!("{old}null,{old}"));
+        let read = Told::read(&text);
+        assert!(matches!(read, Err(Error::Bad(_))), "{old}: {read:?}");
+    }
+    for old in [r#""at":"#, r#""url":"#, r#""must":"#, r#""jvm":"#] {
+        let text = body_with(pack().frame(), old, &format!("{old}null,{old}"));
+        let read = Pack::read(&text);
+        assert!(matches!(read, Err(Error::Bad(_))), "{old}: {read:?}");
+    }
+}
+
+#[test]
+fn what_is_left_out_says_whether_it_is_needed() {
+    let new = json!("from the future");
+    // The first file is one the game may not be without, the second not.
+    let mut sent = pack();
+    sent.files[1].must = false;
+    let with = |at: &str| {
+        let mut json = json_of(sent.frame());
+        *json.pointer_mut(at).unwrap() = new.clone();
+        read_pack(&json).unwrap()
+    };
+    for at in ["/files/1/place", "/files/1/from/at"] {
+        let read = with(at);
+        assert_eq!((read.left_out, read.left_out_needed), (1, false), "{at}");
+    }
+    for at in ["/files/0/place", "/files/0/from/at", "/modpack/from/at"] {
+        let read = with(at);
+        assert_eq!((read.left_out, read.left_out_needed), (1, true), "{at}");
+    }
+}
+
+#[test]
+fn a_new_kind_of_source_may_have_parts_of_any_shape() {
+    let from = json!({"at": "new", "url": 3, "project": [1], "version": {"a": 1}, "page": null});
+    let read = pack_with("/files/0/from", from).unwrap();
+    assert_eq!(read.left_out, 1);
+    // What is known has all of its parts, each as it should be.
+    for from in [
+        json!({"at": "web"}),
+        json!({"at": "web", "page": 3}),
+        json!({"at": "modrinth", "url": URL, "project": "AANobbMI"}),
+        json!({"at": 3}),
+        json!({}),
+    ] {
+        let read = pack_with("/files/0/from", from.clone());
+        assert!(matches!(read, Err(Error::Bad(_))), "{from}: {read:?}");
+    }
+}
+
+#[test]
+fn every_kind_of_source_and_question_is_read_as_it_was_written() {
+    let sources = [
+        file().from,
+        Source::Host,
+        Source::Web {
+            page: PAGE.to_string(),
+        },
+    ];
+    for source in sources {
+        // A new one does not build until it is added here.
+        match &source {
+            Source::Modrinth { .. } | Source::Host | Source::Web { .. } => {}
+        }
+        let mut sent = pack();
+        sent.files = vec![File {
+            from: source,
+            ..file()
+        }];
+        assert_eq!(Pack::read(&body(sent.frame().unwrap())), Ok(sent));
+    }
+    for body in [
+        r#"{"ask":"pack"}"#,
+        r#"{"ask":"bytes","from":1}"#,
+        r#"{"ask":"game","id":"a"}"#,
+        r#"{"ask":"udp","port":1}"#,
+        r#"{"id":"a"}"#,
+    ] {
+        let read = Ask::read(body.as_bytes());
+        assert!(matches!(read, Err(Error::Bad(_))), "{body}: {read:?}");
+    }
+}
+
+#[test]
+fn what_turns_the_direction_of_writing_is_not_shown() {
+    let turned = "a\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}b";
+    let read = told_with("/servers/0/name", json!(turned)).unwrap();
+    assert_eq!(read.servers[0].name, "ab");
+    let mut json = json_of(pack().frame());
+    for at in ["/files/0/title", "/files/0/number", "/modpack/title"] {
+        *json.pointer_mut(at).unwrap() = json!(turned);
+    }
+    json["modpack"]["number"] = json!(turned);
+    let read = read_pack(&json).unwrap();
+    assert_eq!(read.files[0].title, "ab");
+    assert_eq!(read.files[0].number.as_deref(), Some("ab"));
+    let modpack = read.modpack.unwrap();
+    assert_eq!(
+        (modpack.title.as_str(), modpack.number.as_deref()),
+        ("ab", Some("ab"))
+    );
+
+    // A name of a file or an id is used as it is, so it cannot be changed.
+    for name in ["a\u{202e}raj.exe", "a\u{200f}.jar", "a\u{2067}.jar"] {
+        let read = pack_with("/files/0/name", json!(name));
+        assert!(matches!(read, Err(Error::Bad(_))), "{name:?}: {read:?}");
+        let read = told_with("/servers/0/id", json!(name));
+        assert!(matches!(read, Err(Error::Bad(_))), "{name:?}: {read:?}");
+    }
 }

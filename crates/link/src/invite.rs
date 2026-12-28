@@ -3,8 +3,10 @@
 use std::fmt;
 use std::hint::black_box;
 
-/// The page that opens the launcher.
-const PAGE: &str = "https://duck-oli.github.io/oli-server-manager/join#";
+/// The page that opens the launcher: its server, whose name is read in any case,
+/// and its path, which is not.
+const ORIGIN: &str = "https://duck-oli.github.io";
+const PATH: &str = "/oli-server-manager/join#";
 /// What the launcher is registered for, which the page opens.
 const SCHEME: &str = "oli-launcher:";
 /// The number of the shape of what follows, its first byte.
@@ -62,13 +64,14 @@ impl Invite {
         let mut bytes = [SHAPE; BYTES];
         bytes[1..33].copy_from_slice(&self.host);
         bytes[33..].copy_from_slice(self.secret.bytes());
-        format!("{PAGE}{}", base32(&bytes))
+        format!("{ORIGIN}{PATH}{}", base32(&bytes))
     }
 
     /// Reads a link as it was copied, from the page or from what the page opens.
     pub fn read(text: &str) -> Option<Invite> {
         let text = text.trim();
-        let letters = after(text, PAGE).or_else(|| after(text, SCHEME))?;
+        let page = after(text, ORIGIN).and_then(|rest| rest.strip_prefix(PATH));
+        let letters = page.or_else(|| after(text, SCHEME))?;
         let bytes = from_base32(letters)?;
         if bytes[0] != SHAPE {
             return None;
@@ -225,6 +228,21 @@ mod tests {
             let mut other = [7; 32];
             other[at] ^= 1;
             assert_ne!(one, Secret::new(other), "{at}");
+        }
+    }
+
+    #[test]
+    fn only_the_scheme_the_host_and_the_letters_are_read_in_any_case() {
+        let content = content(&invite());
+        let page = "HTTPS://Duck-Oli.GitHub.IO/oli-server-manager/join#";
+        assert_eq!(Invite::read(&format!("{page}{content}")), Some(invite()));
+        for path in [
+            "/OLI-server-manager/join#",
+            "/oli-server-manager/JOIN#",
+            "/Oli-Server-Manager/Join#",
+        ] {
+            let link = format!("https://duck-oli.github.io{path}{content}");
+            assert_eq!(Invite::read(&link), None, "{link}");
         }
     }
 }

@@ -2,10 +2,12 @@
 //!
 //! Java has many ways to start a program, to load code and to write a file, and
 //! more with every version. So what passes is listed, not what is refused: flags
-//! that tune the memory and the collector, and a few properties. The memory
-//! itself has a field of its own, which the friend may change, so `-Xmx` and
-//! `-Xms` do not pass.
+//! that tune the memory and the collector, and a few properties, each with the
+//! values that Java takes. The memory itself has a field of its own, which the
+//! friend may change, so `-Xmx` and `-Xms` do not pass.
 
+/// Only `-XX:+Name`: turned off, it has Java keep a file of what it measures.
+const ON_ONLY: &[&str] = &["PerfDisableSharedMem"];
 /// `-XX:+Name` and `-XX:-Name`.
 const SWITCHES: &[&str] = &[
     "AlwaysActAsServerClassMachine",
@@ -15,7 +17,6 @@ const SWITCHES: &[&str] = &[
     "ClassUnloading",
     "DisableExplicitGC",
     "DoEscapeAnalysis",
-    "EagerJVMCI",
     "EliminateLocks",
     "ExitOnOutOfMemoryError",
     "ExplicitGCInvokesConcurrent",
@@ -24,7 +25,6 @@ const SWITCHES: &[&str] = &[
     "OmitStackTraceInFastThrow",
     "OptimizeStringConcat",
     "ParallelRefProcEnabled",
-    "PerfDisableSharedMem",
     "RangeCheckElimination",
     "ScavengeBeforeFullGC",
     "SegmentedCodeCache",
@@ -46,8 +46,6 @@ const SWITCHES: &[&str] = &[
     "UseFastAccessorMethods",
     "UseG1GC",
     "UseInlineCaches",
-    "UseJVMCICompiler",
-    "UseJVMCINativeLibrary",
     "UseLargePages",
     "UseLoopPredicate",
     "UseNUMA",
@@ -55,7 +53,6 @@ const SWITCHES: &[&str] = &[
     "UseParNewGC",
     "UseParallelGC",
     "UseParallelOldGC",
-    "UsePerfData",
     "UseSerialGC",
     "UseShenandoahGC",
     "UseStringCache",
@@ -69,52 +66,71 @@ const SWITCHES: &[&str] = &[
     "ZProactive",
     "ZUncommit",
 ];
-/// `-XX:Name=` with a size.
-const SIZES: &[&str] = &[
-    "AllocatePrefetchStyle",
-    "CMSInitiatingOccupancyFraction",
-    "ConcGCThreads",
-    "FreqInlineSize",
-    "G1HeapRegionSize",
-    "G1HeapWastePercent",
-    "G1MaxNewSizePercent",
-    "G1MixedGCCountTarget",
-    "G1MixedGCLiveThresholdPercent",
-    "G1NewSizePercent",
-    "G1RSetUpdatingPauseTimePercent",
-    "G1ReservePercent",
-    "GCPauseIntervalMillis",
-    "GCTimeRatio",
-    "InitiatingHeapOccupancyPercent",
-    "MaxDirectMemorySize",
-    "MaxGCPauseMillis",
-    "MaxHeapFreeRatio",
-    "MaxInlineLevel",
-    "MaxInlineSize",
-    "MaxMetaspaceSize",
-    "MaxNewSize",
-    "MaxTenuringThreshold",
-    "MetaspaceSize",
-    "MinHeapFreeRatio",
-    "NewRatio",
-    "NewSize",
-    "NmethodSweepActivity",
-    "NonNMethodCodeHeapSize",
-    "NonProfiledCodeHeapSize",
-    "ParallelGCThreads",
-    "ProfiledCodeHeapSize",
-    "ReservedCodeCacheSize",
-    "SoftMaxHeapSize",
-    "SoftRefLRUPolicyMSPerMB",
-    "SurvivorRatio",
-    "TargetSurvivorRatio",
-    "ThreadPriorityPolicy",
-    "ZAllocationSpikeTolerance",
-    "ZCollectionInterval",
-    "ZUncommitDelay",
+const K: u64 = 1 << 10;
+const M: u64 = 1 << 20;
+const G: u64 = 1 << 30;
+
+/// `-XX:Name=` with a count, a percentage or a time, and the least and the most
+/// it is taken with.
+const COUNTS: &[(&str, u64, u64)] = &[
+    ("AllocatePrefetchStyle", 0, 3),
+    ("CMSInitiatingOccupancyFraction", 0, 100),
+    ("ConcGCThreads", 1, 64),
+    ("FreqInlineSize", 1, 10_000),
+    ("G1HeapWastePercent", 0, 100),
+    ("G1MaxNewSizePercent", 0, 100),
+    ("G1MixedGCCountTarget", 1, 1_000),
+    ("G1MixedGCLiveThresholdPercent", 0, 100),
+    ("G1NewSizePercent", 0, 100),
+    ("G1RSetUpdatingPauseTimePercent", 0, 100),
+    ("G1ReservePercent", 0, 50),
+    ("GCPauseIntervalMillis", 1, 100_000),
+    ("GCTimeRatio", 0, 1_000),
+    ("InitiatingHeapOccupancyPercent", 0, 100),
+    ("MaxGCPauseMillis", 1, 10_000),
+    ("MaxHeapFreeRatio", 0, 100),
+    ("MaxInlineLevel", 1, 64),
+    ("MaxInlineSize", 1, 2_000),
+    ("MaxTenuringThreshold", 0, 15),
+    ("MinHeapFreeRatio", 0, 100),
+    ("NewRatio", 1, 100),
+    ("NmethodSweepActivity", 1, 2_000),
+    ("ParallelGCThreads", 1, 64),
+    ("SoftRefLRUPolicyMSPerMB", 0, 100_000),
+    ("SurvivorRatio", 1, 1_000),
+    ("TargetSurvivorRatio", 0, 100),
+    ("ThreadPriorityPolicy", 0, 1),
+    ("ZAllocationSpikeTolerance", 1, 100),
+    ("ZCollectionInterval", 0, 3_600),
+    ("ZUncommitDelay", 0, 86_400),
 ];
-/// `-XX:Name=` with a word of small letters.
-const WORDS: &[&str] = &["ShenandoahGCHeuristics", "ShenandoahGCMode"];
+/// `-XX:Name=` with a size, and the least and the most bytes of it.
+const SIZES: &[(&str, u64, u64)] = &[
+    ("G1HeapRegionSize", M, 32 * M),
+    ("MaxDirectMemorySize", 64 * M, 16 * G),
+    ("MaxMetaspaceSize", 128 * M, 4 * G),
+    ("MaxNewSize", M, 16 * G),
+    ("MetaspaceSize", 16 * M, 2 * G),
+    ("NewSize", M, 16 * G),
+    ("NonNMethodCodeHeapSize", 5 * M, 64 * M),
+    ("NonProfiledCodeHeapSize", 32 * M, 512 * M),
+    ("ProfiledCodeHeapSize", 32 * M, 512 * M),
+    ("ReservedCodeCacheSize", 48 * M, G),
+    ("SoftMaxHeapSize", 256 * M, 64 * G),
+];
+/// The young generation and the stack of a thread.
+const SHORT_SIZES: &[(&str, u64, u64)] = &[("-Xmn", M, 16 * G), ("-Xss", 256 * K, 16 * M)];
+/// `-XX:Name=` with a word, and the words there are.
+const WORDS: &[(&str, &[&str])] = &[
+    (
+        "ShenandoahGCHeuristics",
+        &["adaptive", "static", "compact", "aggressive"],
+    ),
+    (
+        "ShenandoahGCMode",
+        &["satb", "iu", "passive", "generational"],
+    ),
+];
 
 /// Whether a friend's game may be given this option from the manager.
 ///
@@ -129,44 +145,51 @@ pub fn jvm_allowed(option: &str) -> bool {
             .split_once('=')
             .is_some_and(|(name, value)| is_allowed_property(name, value));
     }
-    // The young generation and the stack of a thread.
-    if let Some(size) = option
-        .strip_prefix("-Xmn")
-        .or_else(|| option.strip_prefix("-Xss"))
-    {
-        return is_size(size);
-    }
-    matches!(option, "-server" | "--add-modules=jdk.incubator.vector")
+    let short = SHORT_SIZES.iter().find_map(|&(start, least, most)| {
+        let value = option.strip_prefix(start)?;
+        Some(is_within(size(value), least, most))
+    });
+    short.unwrap_or(matches!(
+        option,
+        "-server" | "--add-modules=jdk.incubator.vector"
+    ))
 }
 
 fn is_allowed_flag(flag: &str) -> bool {
-    if let Some(name) = flag.strip_prefix(['+', '-']) {
+    if let Some(name) = flag.strip_prefix('+') {
+        return SWITCHES.contains(&name) || ON_ONLY.contains(&name);
+    }
+    if let Some(name) = flag.strip_prefix('-') {
         return SWITCHES.contains(&name);
     }
-    flag.split_once('=').is_some_and(|(name, value)| {
-        if WORDS.contains(&name) {
-            !value.is_empty() && value.bytes().all(|b| b.is_ascii_lowercase())
-        } else {
-            SIZES.contains(&name) && is_size(value)
-        }
-    })
+    let Some((name, value)) = flag.split_once('=') else {
+        return false;
+    };
+    let within = |table: &[(&str, u64, u64)], number| {
+        table
+            .iter()
+            .any(|&(one, least, most)| one == name && is_within(number, least, most))
+    };
+    within(COUNTS, count(value))
+        || within(SIZES, size(value))
+        || WORDS
+            .iter()
+            .any(|&(one, words)| one == name && words.contains(&value))
 }
 
 fn is_allowed_property(name: &str, value: &str) -> bool {
-    let is_word = |longest: usize| {
-        (1..=longest).contains(&value.len())
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    };
     let is_truth = matches!(value, "true" | "false");
+    let all = |of: fn(&u8) -> bool| value.bytes().all(|b| of(&b));
     match name {
-        "file.encoding" => is_word(32),
-        "user.language" | "user.country" => is_word(8),
-        "java.net.preferIPv4Stack"
-        | "fml.ignoreInvalidMinecraftCertificates"
-        | "fml.ignorePatchDiscrepancies" => is_truth,
-        "fml.readTimeout" => is_size(value),
+        "file.encoding" => matches!(value, "UTF-8" | "COMPAT" | "MS949"),
+        // As ISO writes them, and the regions by number.
+        "user.language" => matches!(value.len(), 2 | 3) && all(u8::is_ascii_lowercase),
+        "user.country" => {
+            (value.len() == 2 && all(u8::is_ascii_uppercase))
+                || (value.len() == 3 && all(u8::is_ascii_digit))
+        }
+        "java.net.preferIPv4Stack" => is_truth,
+        "fml.readTimeout" => is_within(count(value), 1, 3_600),
         // Only the value that closes a hole.
         "log4j2.formatMsgNoLookups" | "aikars.new.flags" => value == "true",
         "using.aikars.flags" => value == "https://mcflags.emc.gg",
@@ -174,12 +197,26 @@ fn is_allowed_property(name: &str, value: &str) -> bool {
     }
 }
 
-/// Digits, with the letter of a unit or none.
-fn is_size(value: &str) -> bool {
-    let digits = value
-        .strip_suffix(['k', 'K', 'm', 'M', 'g', 'G', 't', 'T'])
-        .unwrap_or(value);
-    (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+fn is_within(number: Option<u64>, least: u64, most: u64) -> bool {
+    number.is_some_and(|number| (least..=most).contains(&number))
+}
+
+/// Digits and nothing else.
+fn count(value: &str) -> Option<u64> {
+    let digits = (1..=12).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| value.parse().ok()).flatten()
+}
+
+/// The bytes of a count with the letter of a unit, or without.
+fn size(value: &str) -> Option<u64> {
+    let (digits, unit) = match value.as_bytes().last()? {
+        b'k' | b'K' => (&value[..value.len() - 1], K),
+        b'm' | b'M' => (&value[..value.len() - 1], M),
+        b'g' | b'G' => (&value[..value.len() - 1], G),
+        b't' | b'T' => (&value[..value.len() - 1], G * K),
+        _ => (value, 1),
+    };
+    count(digits)?.checked_mul(unit)
 }
 
 /// What of `options` a friend's game is given.
@@ -335,8 +372,7 @@ mod tests {
             -XX:ReservedCodeCacheSize=400M -XX:+UseStringDeduplication -XX:ConcGCThreads=2 \
             --add-modules=jdk.incubator.vector -Dfile.encoding=UTF-8 -Duser.language=en \
             -Duser.country=US -Djava.net.preferIPv4Stack=true \
-            -Dlog4j2.formatMsgNoLookups=true -Dfml.readTimeout=180 \
-            -Dfml.ignoreInvalidMinecraftCertificates=true -Dfml.ignorePatchDiscrepancies=true";
+            -Dlog4j2.formatMsgNoLookups=true -Dfml.readTimeout=180";
         for option in aikar.split_whitespace().chain(others.split_whitespace()) {
             assert!(jvm_allowed(option), "{option}");
         }
@@ -348,5 +384,87 @@ mod tests {
             ]),
             ["-XX:+UseG1GC", "-Xss1M"]
         );
+    }
+
+    #[test]
+    fn a_check_of_the_game_cannot_be_turned_off() {
+        for name in [
+            "ignoreInvalidMinecraftCertificates",
+            "ignorePatchDiscrepancies",
+        ] {
+            for value in ["true", "false"] {
+                let option = format!("-Dfml.{name}={value}");
+                assert!(!jvm_allowed(&option), "{option}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_java_provides_of_its_own_is_left_to_the_friend() {
+        for option in [
+            "-XX:+UseJVMCICompiler",
+            "-XX:+EagerJVMCI",
+            "-XX:+UseJVMCINativeLibrary",
+            "-XX:+UsePerfData",
+            "-XX:-UsePerfData",
+            "-XX:-PerfDisableSharedMem",
+        ] {
+            assert!(!jvm_allowed(option), "{option}");
+        }
+        assert!(jvm_allowed("-XX:+PerfDisableSharedMem"));
+    }
+
+    #[test]
+    fn a_value_that_java_would_not_take_does_not_pass() {
+        for option in [
+            "-Xss1k",
+            "-Xss2g",
+            "-Xss0",
+            "-Xmn1k",
+            "-Xmn100g",
+            "-XX:G1HeapRegionSize=1k",
+            "-XX:G1HeapRegionSize=1g",
+            "-XX:ParallelGCThreads=0",
+            "-XX:ParallelGCThreads=100000",
+            "-XX:ConcGCThreads=0",
+            "-XX:MaxTenuringThreshold=99",
+            "-XX:G1NewSizePercent=101",
+            "-XX:G1ReservePercent=90",
+            "-XX:ReservedCodeCacheSize=999g",
+            "-XX:ReservedCodeCacheSize=1m",
+            "-XX:MaxMetaspaceSize=1m",
+            "-XX:MaxGCPauseMillis=0",
+            "-XX:MaxGCPauseMillis=1k",
+            "-XX:SoftMaxHeapSize=999999999999t",
+            "-XX:AllocatePrefetchStyle=9",
+            "-XX:ShenandoahGCMode=fast",
+            "-XX:ShenandoahGCHeuristics=abc",
+            "-XX:ShenandoahGCMode=compact",
+            "-Dfile.encoding=nonsense",
+            "-Duser.language=english",
+            "-Duser.country=a",
+            "-Dfml.readTimeout=0",
+            "-Dfml.readTimeout=999999",
+        ] {
+            assert!(!jvm_allowed(option), "{option}");
+        }
+        for option in [
+            "-Xss256k",
+            "-Xss2m",
+            "-Xss2097152",
+            "-Xmn2g",
+            "-XX:G1HeapRegionSize=32M",
+            "-XX:ReservedCodeCacheSize=1g",
+            "-XX:NonNMethodCodeHeapSize=12M",
+            "-XX:ProfiledCodeHeapSize=194M",
+            "-XX:NonProfiledCodeHeapSize=194M",
+            "-XX:MaxTenuringThreshold=15",
+            "-XX:ShenandoahGCMode=generational",
+            "-XX:ShenandoahGCHeuristics=adaptive",
+            "-Dfile.encoding=COMPAT",
+            "-Duser.country=419",
+        ] {
+            assert!(jvm_allowed(option), "{option}");
+        }
     }
 }

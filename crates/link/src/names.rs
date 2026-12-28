@@ -44,6 +44,19 @@ pub fn is_device(stem: &str) -> bool {
     })
 }
 
+/// Whether the name has the shape of a short name, which Windows gives a file
+/// beside its own: it can stand for another file of the same folder.
+pub(crate) fn is_short_name(name: &str) -> bool {
+    let (stem, ending) = name.split_once('.').unwrap_or((name, ""));
+    // At most 8 and 3, with one dot, and a number after the last `~`.
+    stem.chars().count() <= 8
+        && ending.chars().count() <= 3
+        && !ending.contains('.')
+        && stem.rsplit_once('~').is_some_and(|(_, number)| {
+            !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 /// Whether a version or build id can be put into an address as it is.
 pub fn is_url_segment(id: &str) -> bool {
     !id.is_empty()
@@ -123,6 +136,33 @@ mod tests {
             "", ".", "..", ".a", "a/b", "a?b", "a#b", "a%2e", "a b", "한",
         ] {
             assert!(!is_url_segment(id), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_name_of_windows_is_known_by_its_shape() {
+        for name in [
+            "SODIUM~1.JAR",
+            "a~12.zip",
+            "ab1f2c~1",
+            "~1",
+            "한글~1.jar",
+            "A~1.",
+        ] {
+            assert!(is_short_name(name), "{name:?}");
+        }
+        for name in [
+            "a.jar",
+            "a~.jar",
+            "a~1b.jar",
+            "abcdefg~1.jar",
+            "a~1.jarx",
+            "a~1.b.c",
+            "sodium~1.20.jar",
+            "a.~1",
+            "a-1.jar",
+        ] {
+            assert!(!is_short_name(name), "{name:?}");
         }
     }
 }
