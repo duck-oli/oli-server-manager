@@ -12,8 +12,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
-    WeakEntity, Window, base::ElementExt as _, div, point, prelude::FluentBuilder as _, px,
-    uniform_list,
+    WeakEntity, Window, base::ElementExt as _, component::WindowExt as _, div, point,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use mcsm_core::{
     content::{
@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{
     BtnStyle, IconName, TabItem, ToastId, button, card, close_toast, context_menu, dialog,
-    focus_mark, icon_button, keyed_focus, menu_entry, switch, tabs as tab_row, toast,
+    focus_mark, icon_button, keyed_focus, layer_open, menu_entry, switch, tabs as tab_row, toast,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
     with_scrollbar,
@@ -70,6 +70,8 @@ pub struct ContentPage {
     busy: HashMap<String, Vec<ItemId>>,
     /// The line the keyboard stands at.
     cursor: Option<ItemId>,
+    /// Around all of the page, to tell what is of it.
+    root: FocusHandle,
     focus: FocusHandle,
     /// Of the tab that is chosen.
     tab_focus: FocusHandle,
@@ -91,6 +93,7 @@ fn wished_on(item: &Item) -> bool {
     match item.waiting {
         Some(Waiting::On) => true,
         Some(Waiting::Off) => false,
+        Some(Waiting::Becomes { on, .. }) => on,
         _ => item.on,
     }
 }
@@ -138,6 +141,7 @@ impl ContentPage {
             again: false,
             busy: HashMap::new(),
             cursor: None,
+            root: cx.focus_handle(),
             focus: cx.focus_handle().tab_stop(true),
             tab_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -299,13 +303,25 @@ impl ContentPage {
         }
     }
 
-    /// Gives the focus that nothing has to the list, or to the tab if there is
-    /// no line in it.
+    /// Gives the focus that a control of the page had, and that nothing has
+    /// now, to the list, or to the tab if there is no line in it.
     fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(list) = self.kind(cx).and_then(|kind| self.lists.get(&kind)) else {
             return;
         };
-        if !self.shown {
+        let taken = window.focused(cx);
+        let covered = window.has_active_dialog(cx) || window.has_active_sheet(cx);
+        if !self.shown
+            || taken.is_some_and(|focus| focus.is_rendered(window))
+            || covered
+            || layer_open(window, cx)
+        {
+            return;
+        }
+        // Only what was inside the page: a dialog that closes, or what is
+        // around the page, gives its own focus where it belongs.
+        let near = window.focus_lost_restore_target(cx);
+        if !near.is_some_and(|near| self.root.contains(&near, window)) {
             return;
         }
         let to = if list.is_empty() {
@@ -1035,8 +1051,18 @@ impl ContentPage {
                 .right(out)
                 .children(focus_mark(&self.focus, radius::CONTROL, window))
         });
-        let is_on = if item.on { "켜짐" } else { "꺼짐" };
-        let described = format!("{}, {is_on}", said.whole());
+        // The line says "off" and "on" of what waits to be turned, but not of
+        // a new version that waits: there the switch is what is said.
+        let is_on = match item.waiting {
+            Some(Waiting::Becomes { on, .. }) => on,
+            _ => item.on,
+        };
+        let is_on = if is_on { "켜짐" } else { "꺼짐" };
+        let whole = said.whole();
+        let described = match whole.is_empty() {
+            true => is_on.to_string(),
+            false => format!("{whole}, {is_on}"),
+        };
         let row = div()
             .id(("content-row", ix))
             .test_support()
@@ -1219,15 +1245,22 @@ impl Render for ContentPage {
         let Some(kind) = self.kind(cx) else {
             return div().into_any_element();
         };
-        div()
+        let page = div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
+            // A press beside everything leaves the focus where it is.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .child(self.tab_bar(kind, cx))
             .children(self.waiting_card(cx))
             .children(self.updates_card(cx))
-            .child(self.list(kind, window, cx))
+            .child(self.list(kind, window, cx));
+        div()
+            .track_focus(&self.root)
+            .size_full()
+            .min_h_0()
+            .child(page)
             .into_any_element()
     }
 }

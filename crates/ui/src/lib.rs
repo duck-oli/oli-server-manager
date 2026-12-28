@@ -31,7 +31,7 @@ pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use overlay::{
     ContextMenu, Dialog, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
-    menu_entry, open_panel, popover, toast,
+    layer_open, menu_entry, open_panel, popover, toast,
 };
 pub use rail::{Mini, folder_face, folder_tile, server_face, server_tile};
 pub use ring::{RingArc, RingState, progress_ring, ring_arc};

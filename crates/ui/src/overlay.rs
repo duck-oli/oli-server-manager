@@ -618,6 +618,11 @@ pub fn close_panel(of: EntityId, window: &mut Window, cx: &mut App) {
     window.refresh();
 }
 
+/// Whether a menu or a panel is shown.
+pub fn layer_open(window: &Window, cx: &App) -> bool {
+    layer_host(window, cx).is_some_and(|host| host.read(cx).open.is_some())
+}
+
 fn layer_host(window: &Window, cx: &App) -> Option<gpui_kit::Entity<LayerHost>> {
     Root::read(window, cx).plugin::<LayerHost>()
 }

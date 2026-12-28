@@ -551,7 +551,13 @@ async fn a_running_server_changes_right_before_its_next_start() {
     let waiting: Vec<_> = listed.iter().map(|item| item.waiting.clone()).collect();
     assert_eq!(
         waiting,
-        [Some(Waiting::Becomes("2".to_string())), Some(Waiting::Off)]
+        [
+            Some(Waiting::Becomes {
+                number: "2".to_string(),
+                on: true
+            }),
+            Some(Waiting::Off)
+        ]
     );
     // Nor is it changed while it is on, whoever asks.
     let refused = world.contents.apply(&world.backups, ID).await;
@@ -2276,4 +2282,23 @@ fn ends_at(runtime: &Runtime, cdn: &str, (moment, count): (Moment, u32)) {
     let back = runtime.block_on(world.change(vec![Edit::Back(alpha.at.clone())]));
     back.unwrap_or_else(|error| panic!("{name}: {error:?}"));
     assert_eq!(fs::read(plugins.join("alpha-1.jar")).unwrap(), b"alpha one");
+}
+
+#[tokio::test]
+async fn an_update_that_waits_and_is_turned_off_or_on_is_told_as_both() {
+    let files = cdn(&[("a-2.jar", b"a two")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/a-1.jar", b"a one");
+    world.run(ID).await;
+    let a = world.item(Kind::Plugin, "a-1.jar").await;
+    let edit = plugin_over(&files.uri(), "2", "a-2.jar", b"a two", a.clone());
+    world.change(vec![edit]).await.unwrap();
+
+    for (edit, on) in [(Edit::Off(a.clone()), false), (Edit::On(a), true)] {
+        world.change(vec![edit]).await.unwrap();
+        let listed = world.list(Kind::Plugin).await;
+        let number = "2".to_string();
+        assert_eq!(listed[0].waiting, Some(Waiting::Becomes { number, on }));
+    }
 }

@@ -10,6 +10,7 @@ use std::{
 
 use gpui_kit::Context;
 use mcsm_core::{
+    Error,
     content::{ChangeId, Left, Why},
     files::RelPath,
     run::RunState,
@@ -62,6 +63,8 @@ pub(super) struct ContentState {
     looking: bool,
     /// The last change of each server that ended before it was on since.
     failed: HashMap<String, ChangeId>,
+    /// The run of each server that ended in its last crash.
+    crashed: HashMap<String, Option<u64>>,
     /// The servers of which such a change is being taken back.
     taking: HashSet<String>,
     files_at: Option<FilesAt>,
@@ -286,7 +289,17 @@ impl AppModel {
                             kind = kind_of(&error),
                             "cannot take a change back"
                         );
-                        model.fail("되돌리지 못했습니다", vec![explain(&error)], cx);
+                        // What is not the last change any more stays so.
+                        if matches!(error, Error::NoSuchChange)
+                            && model.content.failed.get(&id) == Some(&change)
+                        {
+                            model.content.failed.remove(&id);
+                        }
+                        let mut title = "되돌리지 못했습니다".to_string();
+                        if model.selected.as_deref() != Some(id.as_str()) {
+                            title = format!("'{}'에서 {title}", model.name_of(&id));
+                        }
+                        model.fail(&title, vec![explain(&error)], cx);
                     }
                 }
             });
@@ -299,16 +312,22 @@ impl AppModel {
         self.content.failed.get(id)
     }
 
-    /// The number of the run of a server that ended in a crash, while that is
-    /// what it last did.
-    fn crashed_run(&self, id: &str) -> Option<Option<u64>> {
-        let item = self.servers.iter().find(|item| item.id == id)?;
-        let view = item.view()?;
-        matches!(view.state, RunState::Crashed { .. }).then_some(view.run)
+    /// Whether the last that this server did is to crash at the end of `run`.
+    fn crashed_at_the_end_of(&self, id: &str, run: Option<u64>) -> bool {
+        let item = self.servers.iter().find(|item| item.id == id);
+        let view = item.and_then(|item| item.view());
+        view.is_some_and(|view| matches!(view.state, RunState::Crashed { .. }))
+            && self.content.crashed.get(id) == Some(&run)
     }
 
     /// Follows what the run of a server means for its contents.
-    pub(super) fn contents_after(&mut self, id: &str, state: &RunState, cx: &mut Context<Self>) {
+    pub(super) fn contents_after(
+        &mut self,
+        id: &str,
+        state: &RunState,
+        last_run: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         match state {
             RunState::Starting { .. } | RunState::Running { .. } => {
                 self.content.failed.remove(id);
@@ -316,15 +335,15 @@ impl AppModel {
             }
             RunState::Crashed { .. } => {
                 let failed = self.backend.content_failed_after(id);
-                let run = self.crashed_run(id);
                 let id = id.to_string();
+                self.content.crashed.insert(id.clone(), last_run);
                 cx.spawn(async move |this, cx| {
                     let Some(change) = failed.await else {
                         return;
                     };
                     let _ = this.update(cx, |model, cx| {
                         // Not for a later run than the one that was asked about.
-                        if model.crashed_run(&id) == run {
+                        if model.crashed_at_the_end_of(&id, last_run) {
                             model.content.failed.insert(id, change);
                             cx.notify();
                         }

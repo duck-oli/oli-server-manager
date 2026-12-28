@@ -53,7 +53,7 @@ pub(super) fn subtitle(item: &Item, receiving: bool) -> Subtitle {
         Subtitle::plain(format!("{version}{said}"))
     };
     match &item.waiting {
-        Some(Waiting::Becomes(new)) => return turns(new, ", 다음에 켤 때 바뀜"),
+        Some(Waiting::Becomes { number, .. }) => return turns(number, ", 다음에 켤 때 바뀜"),
         Some(Waiting::On) => return then("다음에 켤 때 켜짐"),
         Some(Waiting::Off) => return then("다음에 켤 때 꺼짐"),
         Some(Waiting::Out) => return then("다음에 켤 때 빠짐"),

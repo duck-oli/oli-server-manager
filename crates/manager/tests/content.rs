@@ -6,8 +6,8 @@
 use std::{cell::Cell, rc::Rc, time::Duration, time::SystemTime};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, ScrollDelta, TestAppContext, VisualTestContext,
-    Window, point, px,
+    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, PlatformInput, ScrollDelta, TestAppContext, VisualTestContext, Window, point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -189,6 +189,36 @@ impl Run {
         cx.run_until_parked();
     }
 
+    fn right_click(&self, cx: &mut TestAppContext, name: &str) {
+        self.step(cx, |window, cx| {
+            let position = window.find_by_label(name).bounds().center();
+            let down = MouseDownEvent {
+                button: MouseButton::Right,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            let up = MouseUpEvent {
+                button: MouseButton::Right,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            };
+            window.dispatch_event(PlatformInput::MouseUp(up), cx);
+        });
+    }
+
+    /// Lets what moves come to its end, with animations on as in the app.
+    fn settle(&self, cx: &mut TestAppContext) {
+        for _ in 0..3 {
+            self.step(cx, |_, _| {});
+            cx.executor().advance_clock(motion::ARM * 2);
+            cx.run_until_parked();
+        }
+    }
+
     fn changes(&self) -> Vec<Vec<String>> {
         self.backend
             .calls()
@@ -355,6 +385,16 @@ fn what_is_turned_off_after_an_update_goes_for_the_new_version(cx: &mut TestAppC
         run.shows(cx, "5.5.2 → 5.5.4, 다음에 켤 때 바뀜"),
         "the update stays"
     );
+    // The switch shows what will be, and turns it over.
+    assert!(!run.checked(cx, "LuckPerms 켜기"));
+    assert_eq!(
+        run.description(cx, "LuckPerms"),
+        "5.5.2 → 5.5.4, 다음에 켤 때 바뀜, 꺼짐"
+    );
+    run.click(cx, "LuckPerms 켜기");
+    assert_eq!(run.changes().last().unwrap(), &["on LuckPerms"]);
+    assert!(run.checked(cx, "LuckPerms 켜기"));
+    run.click(cx, "LuckPerms 켜기");
 
     run.click(cx, "다시 시작해 적용");
     assert!(!run.checked(cx, "LuckPerms 켜기"));
@@ -1029,4 +1069,189 @@ fn only_the_button_itself_turns_off_what_another_needs(cx: &mut TestAppContext) 
     run.click(cx, "Vault 켜기");
     run.answer(cx, "끄기");
     assert_eq!(run.changes(), [["off Vault"]]);
+}
+
+#[gpui_kit::test]
+fn a_question_cancelled_with_escape_gives_the_focus_back_to_its_switch(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+
+    run.click(cx, "Vault 켜기");
+    run.settle(cx);
+    run.press(cx, "escape");
+    run.settle(cx);
+    assert!(!run.shows(cx, "Vault를 끌까요?"));
+    assert!(run.focused(cx, "Vault 켜기"));
+}
+
+#[gpui_kit::test]
+fn a_dialog_over_the_page_keeps_the_focus_it_loses(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.right_click(cx, "참나무 마을, 켜짐");
+    run.step(cx, |window, cx| window.click("menu-copy", cx));
+    run.settle(cx);
+    assert!(run.shows(cx, "서버 복사"));
+
+    // As when the control that has the focus goes.
+    run.step(cx, |window, cx| window.blur(cx));
+    run.settle(cx);
+    assert!(!run.focused(cx, "플러그인 목록"), "behind the veil");
+    run.press(cx, "escape");
+    run.settle(cx);
+    assert!(!run.shows(cx, "서버 복사"), "Escape reached the dialog");
+}
+
+#[gpui_kit::test]
+fn what_goes_outside_the_page_does_not_move_the_focus_into_it(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    // The tile of the server that is being made.
+    let at_tile = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let found = window.try_find("job-1");
+            found.is_some_and(|found| found.focused() == Some(true))
+        })
+    };
+    for _ in 0..80 {
+        run.press(cx, "tab");
+        if at_tile(cx) {
+            break;
+        }
+    }
+    assert!(at_tile(cx), "the tile has the focus");
+
+    run.backend.finish_job(1, Vec::new());
+    run.settle(cx);
+    assert!(run.step(cx, |window, _| window.try_find("job-1").is_none()));
+    assert!(!run.focused(cx, "플러그인 목록"));
+}
+
+#[gpui_kit::test]
+fn the_list_has_the_focus_of_a_line_that_went_after_a_question(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    let run = shown(cx, backend);
+    cx.update(|cx| cx.set_reduce_motion(false));
+
+    run.click(cx, "Vault 메뉴");
+    run.settle(cx);
+    run.click(cx, "빼기");
+    run.settle(cx);
+    run.answer(cx, "빼기");
+    run.settle(cx);
+    assert!(!run.has(cx, "Vault 메뉴"));
+    assert!(run.focused(cx, "플러그인 목록"));
+}
+
+#[gpui_kit::test]
+fn a_crash_that_is_answered_after_the_next_one_offers_nothing(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_content_failed_after(OAK, true);
+    let run = launch(cx, backend);
+    let crashed = || RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+    let runs_and_crashes = |cx: &mut TestAppContext| {
+        let since = SystemTime::now();
+        run.backend.set_state(OAK, RunState::Running { since });
+        cx.run_until_parked();
+        run.backend.set_state(OAK, crashed());
+        cx.run_until_parked();
+    };
+
+    run.backend.hold_content_failed_after();
+    runs_and_crashes(cx);
+    run.backend.set_content_failed_after(OAK, false);
+    runs_and_crashes(cx);
+    // What the first one was answered comes last.
+    run.backend.release_content_failed_after(1);
+    cx.run_until_parked();
+    run.backend.release_content_failed_after(0);
+    cx.run_until_parked();
+    assert!(!run.has(cx, "바꾼 것 되돌리기"));
+}
+
+/// A server that crashed after its contents were changed, with the offer.
+fn crashed_after_a_change(cx: &mut TestAppContext) -> Run {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_content_failed_after(OAK, true);
+    let run = launch(cx, backend);
+    let crashed = RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+    run.backend.set_state(OAK, crashed);
+    cx.run_until_parked();
+    run
+}
+
+#[gpui_kit::test]
+fn what_cannot_be_taken_back_any_more_is_not_offered_again(cx: &mut TestAppContext) {
+    let run = crashed_after_a_change(cx);
+    run.backend.fail_content_take_back(Error::NoSuchChange);
+    run.click(cx, "바꾼 것 되돌리기");
+    assert!(run.shows(cx, "되돌리지 못했습니다"));
+    run.answer(cx, "닫기");
+    assert!(!run.has(cx, "바꾼 것 되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_late_error_of_the_banner_names_its_server(cx: &mut TestAppContext) {
+    let run = crashed_after_a_change(cx);
+    run.backend.hold_content_changes();
+    run.backend
+        .fail_content_take_back(Error::Changing(OAK.into()));
+    run.click(cx, "바꾼 것 되돌리기");
+    run.select(cx, "lab");
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "'참나무 마을'에서 되돌리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn nothing_stands_before_on_or_off_where_nothing_is_said(cx: &mut TestAppContext) {
+    let mut bare = own("plugins/bare.jar", "Bare");
+    bare.from = From::Modrinth {
+        project: "bare".to_string(),
+        slug: "bare".to_string(),
+        version: "bare-1".to_string(),
+    };
+    let backend = DemoBackend::content_mockup();
+    backend.set_content(OAK, vec![(Kind::Plugin, bare)]);
+    let run = shown(cx, backend);
+    assert_eq!(run.description(cx, "Bare"), "켜짐");
+}
+
+#[gpui_kit::test]
+fn a_press_beside_everything_leaves_the_focus_in_the_list(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.click(cx, "데이터팩");
+    run.tab_to(cx, "데이터팩 목록");
+
+    // Beside the tabs, where nothing is.
+    run.step(cx, |window, cx| {
+        let list = window.find("content-list").bounds();
+        let tabs = window.find("content-tabs").bounds();
+        let position = point(list.right() - px(20.), tabs.center().y);
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        let down = MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        let up = MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+        };
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+    });
+    assert!(run.focused(cx, "데이터팩 목록"));
 }

@@ -112,9 +112,10 @@ fn waits_for(wanted: &[(Kind, Item)], item: &Item) -> Option<Waiting> {
     };
     if then.version != item.version || then.file != item.file {
         let version = then.version.clone();
-        return Some(Waiting::Becomes(
-            version.unwrap_or_else(|| then.file.clone()),
-        ));
+        return Some(Waiting::Becomes {
+            number: version.unwrap_or_else(|| then.file.clone()),
+            on: then.on,
+        });
     }
     match (item.on, then.on) {
         (false, true) => Some(Waiting::On),

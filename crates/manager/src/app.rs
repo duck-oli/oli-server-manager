@@ -1948,7 +1948,12 @@ impl AppModel {
     }
 
     fn apply_state(&mut self, id: &str, snapshot: RunSnapshot, cx: &mut Context<Self>) {
-        let RunSnapshot { state, run, .. } = snapshot;
+        let RunSnapshot {
+            state,
+            run,
+            last_run,
+            ..
+        } = snapshot;
         let Some(view) = self.view_of(id) else {
             return;
         };
@@ -1971,7 +1976,7 @@ impl AppModel {
         if ended {
             self.settle(id, cx);
         }
-        self.contents_after(id, &state, cx);
+        self.contents_after(id, &state, last_run, cx);
         match state {
             RunState::Stopping {
                 since,
