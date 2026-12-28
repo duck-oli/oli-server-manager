@@ -11,12 +11,13 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Instant;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::Error;
 use crate::http::{Http, hex};
@@ -349,7 +350,32 @@ struct Memory {
     record: Option<Record>,
     /// What the files say of themselves, by id, size and time of writing.
     facts: HashMap<String, (u64, i64, Facts)>,
-    newer: HashMap<Sha512, Offer>,
+    newer: HashMap<(Kind, Sha512), Offer>,
+    /// What gave nothing usable when Modrinth was asked, and until when it is
+    /// not asked about again.
+    waits: HashMap<Wait, Instant>,
+}
+
+/// Something that is asked of Modrinth about one file or project.
+#[derive(PartialEq, Eq, Hash)]
+enum Wait {
+    /// Which version a file is.
+    Version(Sha512),
+    Project(String),
+    Newest(Kind, Sha512),
+}
+
+impl Memory {
+    fn waits(&self, on: &Wait) -> bool {
+        self.waits
+            .get(on)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn hold_off(&mut self, on: impl IntoIterator<Item = Wait>, so_long: Duration) {
+        let until = Instant::now() + so_long;
+        self.waits.extend(on.into_iter().map(|on| (on, until)));
+    }
 }
 
 /// What Modrinth answered about the newest version of one file.

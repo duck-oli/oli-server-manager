@@ -16,7 +16,7 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use super::facts::{Facts, facts_of, facts_of_folder};
-use super::list::{any_fits, facts_for, known, scan, sha512_of, within};
+use super::list::{any_fits, facts_for, known, scan, sha512_of, within, written};
 use super::modrinth::Version;
 use super::{Contents, ItemId, Kind, OnBytes, Sha512, fit, lock, tab, tabs};
 use crate::files::handles::{is_link, open_plain};
@@ -388,7 +388,8 @@ fn read_file(file: &Path, name: &str) -> Result<(Facts, Sha512)> {
     if ZipArchive::new(opened).is_err() {
         return Err(Error::NotContent);
     }
-    Ok((facts_of(file)?, sha512_of(file).map_err(failed)?))
+    let sha512 = sha512_of(file, meta.len(), written(&meta)).map_err(failed)?;
+    Ok((facts_of(file)?, sha512))
 }
 
 /// What a folder says of itself, which has to be that it is a data pack. One

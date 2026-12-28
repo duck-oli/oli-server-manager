@@ -61,9 +61,9 @@ const LOADERS: [&str; 29] = [
 /// How many results one page of a search holds.
 const PAGE: u32 = 20;
 /// How many hashes are asked about at once. 900 were taken on 2026-12-28.
-const HASHES: usize = 500;
+pub(super) const HASHES: usize = 500;
 /// How many ids are asked for at once: they go into the address.
-const IDS: usize = 100;
+pub(super) const IDS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
