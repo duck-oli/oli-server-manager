@@ -206,6 +206,8 @@ pub struct Item {
     pub name: String,
     pub version: Option<String>,
     pub on: bool,
+    /// It is a folder, as a data pack can be, and not a file.
+    pub folder: bool,
     pub from: From,
     pub newer: Option<Newer>,
     /// False only when it is told that it does not run in this server.

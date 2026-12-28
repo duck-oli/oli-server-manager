@@ -23,15 +23,20 @@ use tokio::sync::watch;
 use super::{Call, DemoBackend, Inner};
 use crate::backend::{Fut, Settings};
 
-/// What is in the folders of a server, and what waits to become of it.
-type Held = (Vec<(Kind, Item)>, Vec<Edit>);
-
 #[derive(Default)]
 pub(super) struct DemoContent {
     folders: HashMap<String, Folder>,
     offline: bool,
     held_lists: Option<watch::Sender<bool>>,
     held_changes: Option<watch::Sender<bool>>,
+    held_choices: Option<watch::Sender<bool>>,
+    /// Once they are held, each question about settings and about the change
+    /// that failed has a gate of its own, in the order they were asked.
+    held_settings: Option<Vec<watch::Sender<bool>>>,
+    held_failed: Option<Vec<watch::Sender<bool>>>,
+    /// What the next change and the next taking back answer.
+    change_error: Option<Error>,
+    take_back_error: Option<Error>,
     /// What every choice is said to take along, to clash with and to miss.
     along: Vec<String>,
     clashes: Vec<Clash>,
@@ -46,18 +51,48 @@ pub(super) struct DemoContent {
     changes: u64,
 }
 
+type Items = Vec<(Kind, Item)>;
+
+/// What is in the folders of a server, and what waits to become of it.
 #[derive(Default, Clone)]
 struct Folder {
-    items: Vec<(Kind, Item)>,
-    waiting: Vec<Edit>,
-    /// The last change, and the folder and what waited as they were before it.
-    last: Option<(ChangeId, Box<Held>)>,
+    items: Items,
+    next: Option<Waits>,
+    /// The last change that was done, and the folders before it.
+    last: Option<(ChangeId, Items)>,
+}
+
+/// What waits for the next start.
+#[derive(Clone)]
+struct Waits {
+    /// The change that was asked for last.
+    change: ChangeId,
+    /// The folders as they are to be.
+    wanted: Items,
+    /// What waited before that change, to be had back once: `None` when it
+    /// has been, and `Some(None)` when nothing did.
+    earlier: Option<Option<(ChangeId, Items)>>,
 }
 
 impl DemoContent {
+    /// The name of one more change.
+    fn next_change(&mut self) -> ChangeId {
+        self.changes += 1;
+        ChangeId::stand_in(&format!("change-{}", self.changes))
+    }
+
     fn tell(&self) {
         self.changed.send_modify(|count| *count += 1);
     }
+}
+
+/// A gate of its own for one more question, if they are held.
+fn gate_of(held: &mut Option<Vec<watch::Sender<bool>>>) -> Option<watch::Receiver<bool>> {
+    let gates = held.as_mut()?;
+    let gate = watch::Sender::new(true);
+    let waits = gate.subscribe();
+    gates.push(gate);
+    Some(waits)
 }
 
 /// What a wish is about, if it is about something that is there.
@@ -69,34 +104,65 @@ fn about(edit: &Edit) -> Option<&ItemId> {
     }
 }
 
-fn waits_for(waiting: &[Edit], item: &Item) -> Option<Waiting> {
-    let edit = waiting.iter().find(|edit| about(edit) == Some(&item.at))?;
-    Some(match edit {
-        Edit::On(_) => Waiting::On,
-        Edit::Off(_) => Waiting::Off,
-        Edit::Out(_) => Waiting::Out,
-        Edit::Back(_) => Waiting::Becomes(item.before.clone().unwrap_or_default()),
-        Edit::Put(put) => Waiting::Becomes(put.version.number.clone()),
-        Edit::PutFile { name, .. } => Waiting::Becomes(name.clone()),
-    })
+/// What is to become of `item`, if the folders are to be `wanted`.
+fn waits_for(wanted: &[(Kind, Item)], item: &Item) -> Option<Waiting> {
+    let found = wanted.iter().find(|(_, then)| then.at == item.at);
+    let Some((_, then)) = found else {
+        return Some(Waiting::Out);
+    };
+    if then.version != item.version || then.file != item.file {
+        let version = then.version.clone();
+        return Some(Waiting::Becomes(
+            version.unwrap_or_else(|| then.file.clone()),
+        ));
+    }
+    match (item.on, then.on) {
+        (false, true) => Some(Waiting::On),
+        (true, false) => Some(Waiting::Off),
+        _ => None,
+    }
 }
 
-/// Notes a wish in what waits: the last one for a thing counts, and a wish back
-/// to how it is drops out.
-fn wish(folder: &mut Folder, edit: Edit) {
-    if let Some(at) = about(&edit) {
-        folder.waiting.retain(|old| about(old) != Some(at));
-        let now = folder.items.iter().find(|(_, item)| item.at == *at);
-        let as_it_is = match (&edit, now) {
-            (Edit::On(_), Some((_, item))) => item.on,
-            (Edit::Off(_), Some((_, item))) => !item.on,
-            _ => false,
+impl Folder {
+    /// What waits of one of the things that are there.
+    fn waiting_for(&self, item: &Item) -> Option<Waiting> {
+        waits_for(&self.next.as_ref()?.wanted, item)
+    }
+
+    /// How many things are not as they are to be.
+    fn waiting(&self) -> usize {
+        let Some(next) = &self.next else {
+            return 0;
         };
-        if as_it_is {
-            return;
+        let changed = self.items.iter();
+        let changed = changed.filter(|(_, item)| waits_for(&next.wanted, item).is_some());
+        let is_new = |(_, then): &&(Kind, Item)| {
+            let there = self.items.iter().any(|(_, item)| item.at == then.at);
+            !there
+        };
+        changed.count() + next.wanted.iter().filter(is_new).count()
+    }
+
+    /// What waits from now on, if it is anything at all.
+    fn wait_for(&mut self, next: Option<Waits>) {
+        self.next = next;
+        if self.waiting() == 0 {
+            self.next = None;
         }
     }
-    folder.waiting.push(edit);
+
+    /// Does `edits` to `wanted`. What was to go comes back for a wish about it.
+    fn wish(&self, wanted: &mut Items, edits: Vec<Edit>) {
+        for edit in edits {
+            if let Some(at) = about(&edit)
+                && !wanted.iter().any(|(_, item)| item.at == *at)
+                && let Some(there) = self.items.iter().find(|(_, item)| item.at == *at)
+            {
+                wanted.push(there.clone());
+            }
+            carry_out(wanted, edit);
+        }
+    }
 }
 
 fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
@@ -142,6 +208,7 @@ fn put_in(put: Put) -> Item {
         name: put.title,
         version: Some(put.version.number),
         on: true,
+        folder: false,
         from: From::Modrinth {
             project: put.version.project,
             slug: put.slug,
@@ -199,12 +266,11 @@ pub(super) fn apply(inner: &mut Inner, id: &str) {
     let Some(folder) = content.folders.get_mut(id) else {
         return;
     };
-    if folder.waiting.is_empty() {
+    let Some(next) = folder.next.take() else {
         return;
-    }
-    for edit in std::mem::take(&mut folder.waiting) {
-        carry_out(&mut folder.items, edit);
-    }
+    };
+    let before = std::mem::replace(&mut folder.items, next.wanted);
+    folder.last = Some((next.change, before));
     content.tell();
 }
 
@@ -282,6 +348,60 @@ impl DemoBackend {
         }
     }
 
+    /// Holds back what is chosen from now on, until it is released.
+    pub fn hold_content_choices(&self) {
+        self.lock().content.held_choices = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_content_choices(&self) {
+        if let Some(held) = self.lock().content.held_choices.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Holds back what is told of settings from now on, each answer until it is
+    /// released by its number, counted from 0.
+    pub fn hold_content_settings(&self) {
+        self.lock().content.held_settings = Some(Vec::new());
+    }
+
+    pub fn release_content_settings(&self, asked: usize) {
+        let content = &self.lock().content;
+        let gate = content
+            .held_settings
+            .as_ref()
+            .and_then(|held| held.get(asked));
+        if let Some(gate) = gate {
+            gate.send_replace(false);
+        }
+    }
+
+    /// The same for what is told of the change after which nothing ran.
+    pub fn hold_content_failed_after(&self) {
+        self.lock().content.held_failed = Some(Vec::new());
+    }
+
+    pub fn release_content_failed_after(&self, asked: usize) {
+        let content = &self.lock().content;
+        let gate = content
+            .held_failed
+            .as_ref()
+            .and_then(|held| held.get(asked));
+        if let Some(gate) = gate {
+            gate.send_replace(false);
+        }
+    }
+
+    /// The next change does not work.
+    pub fn fail_content_change(&self, error: Error) {
+        self.lock().content.change_error = Some(error);
+    }
+
+    /// The next taking back does not work.
+    pub fn fail_content_take_back(&self, error: Error) {
+        self.lock().content.take_back_error = Some(error);
+    }
+
     /// The servers that updates were looked for, in that order.
     pub fn content_looks(&self) -> Vec<String> {
         self.lock().content.looks.clone()
@@ -294,7 +414,7 @@ impl DemoBackend {
             let of_kind = folder.items.iter().filter(|(of, _)| *of == kind);
             of_kind
                 .map(|(_, item)| Item {
-                    waiting: waits_for(&folder.waiting, item),
+                    waiting: folder.waiting_for(item),
                     ..item.clone()
                 })
                 .collect()
@@ -321,7 +441,7 @@ impl DemoBackend {
         let left = folder
             .items
             .iter()
-            .filter(|(_, item)| item.newer.is_some() && waits_for(&folder.waiting, item).is_none());
+            .filter(|(_, item)| item.newer.is_some() && folder.waiting_for(item).is_none());
         left.count()
     }
 
@@ -332,10 +452,18 @@ impl DemoBackend {
     pub(super) fn waiting_of(&self, id: &str) -> usize {
         let inner = self.lock();
         let folder = inner.content.folders.get(id);
-        folder.map_or(0, |folder| folder.waiting.len())
+        folder.map_or(0, Folder::waiting)
     }
 
-    pub(super) fn chosen(&self, id: &str, items: &[ItemId]) -> Result<Choice> {
+    pub(super) fn chosen(&self, id: &str, items: &[ItemId]) -> Fut<Result<Choice>> {
+        let chosen = self.choice_of(id, items);
+        let inner = self.lock();
+        let held = inner.content.held_choices.as_ref();
+        let gate = held.map(watch::Sender::subscribe);
+        later(gate, move || chosen)
+    }
+
+    fn choice_of(&self, id: &str, items: &[ItemId]) -> Result<Choice> {
         let inner = self.lock();
         let content = &inner.content;
         if content.offline {
@@ -384,19 +512,26 @@ impl DemoBackend {
         let (inner, id) = (self.inner.clone(), id.to_string());
         later(gate, move || {
             let content = &mut locked(&inner).content;
-            content.changes += 1;
-            let change = ChangeId::stand_in(&format!("change-{}", content.changes));
+            if let Some(error) = content.change_error.take() {
+                return Err(error);
+            }
+            let change = content.next_change();
             let folder = content.folders.entry(id).or_default();
-            let before = Box::new((folder.items.clone(), folder.waiting.clone()));
-            folder.last = Some((change.clone(), before));
+            let prev = folder.next.take();
+            let mut wanted = match &prev {
+                Some(prev) => prev.wanted.clone(),
+                None => folder.items.clone(),
+            };
+            folder.wish(&mut wanted, edits);
             if off {
-                for edit in std::mem::take(&mut folder.waiting).into_iter().chain(edits) {
-                    carry_out(&mut folder.items, edit);
-                }
+                let before = std::mem::replace(&mut folder.items, wanted);
+                folder.last = Some((change.clone(), before));
             } else {
-                for edit in edits {
-                    wish(folder, edit);
-                }
+                folder.wait_for(Some(Waits {
+                    change: change.clone(),
+                    wanted,
+                    earlier: Some(prev.map(|prev| (prev.change, prev.wanted))),
+                }));
             }
             content.tell();
             Ok(Done {
@@ -407,56 +542,90 @@ impl DemoBackend {
         })
     }
 
-    pub(super) fn taken_back(&self, id: &str, change: &ChangeId) -> Result<Told> {
+    pub(super) fn taken_back(&self, id: &str, change: ChangeId) -> Fut<Result<Told>> {
         self.call(Call::TakeBackContent(id.to_string()));
-        let content = &mut self.lock().content;
-        let failed = content.failed_after.remove(id);
-        let folder = content.folders.entry(id.to_string()).or_default();
-        match folder.last.take() {
-            // What still waits is given up as a whole, as the real one does.
-            Some((last, before)) if last == *change => {
-                if folder.waiting.is_empty() {
-                    folder.items = before.0;
-                } else {
-                    folder.waiting.clear();
-                }
-            }
-            _ if failed => {}
-            other => {
-                folder.last = other;
-                return Err(Error::NoSuchChange);
-            }
-        }
-        content.tell();
-        Ok(Told::Now)
-    }
-
-    pub(super) fn failed_change(&self, id: &str) -> Option<ChangeId> {
-        let inner = self.lock();
-        let failed = inner.content.failed_after.contains(id);
-        failed.then(|| {
-            let folder = inner.content.folders.get(id);
-            let last = folder.and_then(|folder| folder.last.as_ref());
-            last.map_or_else(|| ChangeId::stand_in("earlier"), |(id, _)| id.clone())
+        let gate = {
+            let inner = self.lock();
+            let held = inner.content.held_changes.as_ref();
+            held.map(watch::Sender::subscribe)
+        };
+        let off = self.is_off(id);
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        later(gate, move || {
+            take_back(&mut locked(&inner).content, &id, &change, off)
         })
     }
 
+    pub(super) fn failed_change(&self, id: &str) -> Fut<Option<ChangeId>> {
+        let mut inner = self.lock();
+        let failed = inner.content.failed_after.contains(id);
+        let change = failed.then(|| {
+            let folder = inner.content.folders.get(id);
+            let last = folder.and_then(|folder| folder.last.as_ref());
+            last.map_or_else(|| ChangeId::stand_in("earlier"), |(id, _)| id.clone())
+        });
+        let gate = gate_of(&mut inner.content.held_failed);
+        later(gate, move || change)
+    }
+}
+
+/// As the real one does: of what waits the last change alone, once; of what
+/// was done the last change alone.
+fn take_back(content: &mut DemoContent, id: &str, change: &ChangeId, off: bool) -> Result<Told> {
+    if let Some(error) = content.take_back_error.take() {
+        return Err(error);
+    }
+    let again = content.next_change();
+    let failed = content.failed_after.contains(id);
+    let folder = content.folders.entry(id.to_string()).or_default();
+    let mut told = Told::Now;
+    if let Some(next) = folder.next.as_ref().filter(|next| next.change == *change) {
+        let earlier = next.earlier.clone().ok_or(Error::NoSuchChange)?;
+        folder.wait_for(earlier.map(|(change, wanted)| Waits {
+            change,
+            wanted,
+            earlier: None,
+        }));
+    } else if folder.last.as_ref().is_some_and(|(last, _)| last == change) {
+        let (_, before) = folder.last.take().expect("seen above");
+        let prev = folder.next.take();
+        if off {
+            folder.items = before;
+        } else {
+            folder.wait_for(Some(Waits {
+                change: again,
+                wanted: before,
+                earlier: Some(prev.map(|prev| (prev.change, prev.wanted))),
+            }));
+            told = Told::AtNextStart;
+        }
+    } else if !failed {
+        return Err(Error::NoSuchChange);
+    }
+    content.failed_after.remove(id);
+    content.tell();
+    Ok(told)
+}
+
+impl DemoBackend {
     pub(super) fn dropped_waiting(&self, id: &str) -> Result<()> {
         self.call(Call::DropContentWaiting(id.to_string()));
         let content = &mut self.lock().content;
         if let Some(folder) = content.folders.get_mut(id) {
-            folder.waiting.clear();
+            folder.next = None;
         }
         content.tell();
         Ok(())
     }
 
-    pub(super) fn settings_of(&self, id: &str, at: &ItemId) -> Result<Option<Settings>> {
-        let inner = self.lock();
+    pub(super) fn settings_of(&self, id: &str, at: &ItemId) -> Fut<Result<Option<Settings>>> {
+        let mut inner = self.lock();
         let folder = inner.content.folders.get(id);
         let item = folder.and_then(|folder| folder.items.iter().find(|(_, item)| item.at == *at));
         let settings = item.and_then(|(_, item)| inner.content.settings.get(&item.name));
-        Ok(settings.cloned())
+        let settings = settings.cloned();
+        let gate = gate_of(&mut inner.content.held_settings);
+        later(gate, move || Ok(settings))
     }
 
     /// What `docs/design/content.html` shows, for `--demo content`: the mockup
@@ -517,6 +686,7 @@ fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
         name: name.to_string(),
         version: Some(version.to_string()),
         on: true,
+        folder: false,
         from: From::Modrinth {
             project: slug.clone(),
             version: format!("{slug}-{version}"),
@@ -547,6 +717,7 @@ fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
         name: name.to_string(),
         version: version.map(str::to_string),
         on: true,
+        folder: false,
         from: From::Own,
         newer: None,
         fits: true,

@@ -3,11 +3,14 @@
 //! and what is offered when a server does not start after a change. The page
 //! of contents reads and changes them itself.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use gpui_kit::Context;
 use mcsm_core::{
-    content::{ChangeId, Left},
+    content::{ChangeId, Left, Why},
     files::RelPath,
     run::RunState,
 };
@@ -59,6 +62,8 @@ pub(super) struct ContentState {
     looking: bool,
     /// The last change of each server that ended before it was on since.
     failed: HashMap<String, ChangeId>,
+    /// The servers of which such a change is being taken back.
+    taking: HashSet<String>,
     files_at: Option<FilesAt>,
     asked: u64,
     demo: Option<ContentDemo>,
@@ -191,9 +196,19 @@ impl AppModel {
             return;
         }
         let title = format!("'{}'에서 바꾸지 않은 것이 있습니다", self.name_of(server));
-        let names: Vec<String> = left.into_iter().map(|left| left.title).collect();
-        let notice = Notice::new(names.join(", "), "파일이 바뀌었는지 확인하세요.");
-        self.tell(Notification::ContentLeft, &title, vec![notice], cx);
+        // A line for each reason, with all that it is the reason of.
+        let mut reasons: Vec<(Why, Vec<String>)> = Vec::new();
+        for Left { title, why } in left {
+            match reasons.iter_mut().find(|(of, _)| *of == why) {
+                Some((_, names)) => names.push(title),
+                None => reasons.push((why, vec![title])),
+            }
+        }
+        let notices = reasons
+            .into_iter()
+            .map(|(why, names)| Notice::new(names.join(", "), what_to_do(&why)))
+            .collect();
+        self.tell(Notification::ContentLeft, &title, notices, cx);
     }
 
     /// Says that a server did not start, and offers what can be done about its
@@ -248,26 +263,48 @@ impl AppModel {
 
     /// Takes a change of the contents back, after which a server did not start.
     pub fn take_back_change(&mut self, id: &str, change: ChangeId, cx: &mut Context<Self>) {
-        // Offered once.
-        self.content.failed.remove(id);
-        let taken = self.backend.take_back_content(id, change);
         let id = id.to_string();
+        if !self.content.taking.insert(id.clone()) {
+            return;
+        }
+        let taken = self.backend.take_back_content(&id, change.clone());
         cx.spawn(async move |this, cx| {
-            let Err(error) = taken.await else {
-                return;
-            };
-            tracing::warn!(server = %id, kind = kind_of(&error), "cannot take a change back");
+            let taken = taken.await;
             let _ = this.update(cx, |model, cx| {
-                model.fail("되돌리지 못했습니다", vec![explain(&error)], cx);
+                model.content.taking.remove(&id);
+                match taken {
+                    // Offered until it has worked.
+                    Ok(_) => {
+                        if model.content.failed.get(&id) == Some(&change) {
+                            model.content.failed.remove(&id);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            server = %id,
+                            kind = kind_of(&error),
+                            "cannot take a change back"
+                        );
+                        model.fail("되돌리지 못했습니다", vec![explain(&error)], cx);
+                    }
+                }
             });
         })
         .detach();
-        cx.notify();
     }
 
     /// The change that can be taken back where the server's crash is told.
     pub(crate) fn failed_change(&self, id: &str) -> Option<&ChangeId> {
         self.content.failed.get(id)
+    }
+
+    /// The number of the run of a server that ended in a crash, while that is
+    /// what it last did.
+    fn crashed_run(&self, id: &str) -> Option<Option<u64>> {
+        let item = self.servers.iter().find(|item| item.id == id)?;
+        let view = item.view()?;
+        matches!(view.state, RunState::Crashed { .. }).then_some(view.run)
     }
 
     /// Follows what the run of a server means for its contents.
@@ -279,19 +316,34 @@ impl AppModel {
             }
             RunState::Crashed { .. } => {
                 let failed = self.backend.content_failed_after(id);
+                let run = self.crashed_run(id);
                 let id = id.to_string();
                 cx.spawn(async move |this, cx| {
                     let Some(change) = failed.await else {
                         return;
                     };
                     let _ = this.update(cx, |model, cx| {
-                        model.content.failed.insert(id, change);
-                        cx.notify();
+                        // Not for a later run than the one that was asked about.
+                        if model.crashed_run(&id) == run {
+                            model.content.failed.insert(id, change);
+                            cx.notify();
+                        }
                     });
                 })
                 .detach();
             }
             _ => {}
         }
+    }
+}
+
+/// What is said under the names of what was not done for this reason.
+fn what_to_do(why: &Why) -> &'static str {
+    match why {
+        Why::Changed => "파일이 바뀌었는지 확인하세요.",
+        Why::NotHad => "받아 둔 파일이 없습니다. 다시 시도하세요.",
+        Why::Needs => "함께 필요한 것이 빠졌습니다.",
+        Why::NoRecycleBin => "이 드라이브에는 휴지통이 없습니다.",
+        Why::NotTakenOut => "빼지 못했습니다. 다시 시도하세요.",
     }
 }

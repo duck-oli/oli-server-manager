@@ -753,6 +753,7 @@ fn item(
             .and_then(|known| known.number.clone())
             .or_else(|| facts.version.clone()),
         on: entry.on,
+        folder: entry.folder,
         from,
         newer: offered.filter(|_| !in_pack),
         fits,

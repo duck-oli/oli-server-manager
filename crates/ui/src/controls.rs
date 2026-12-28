@@ -1192,6 +1192,7 @@ pub struct TabRow {
     selected: usize,
     none: bool,
     name: Option<SharedString>,
+    focus: Option<FocusHandle>,
     on_select: Option<SelectHandler>,
 }
 
@@ -1204,11 +1205,19 @@ pub fn tabs(id: impl Into<ElementId>, items: &[TabItem], selected: usize) -> Tab
         selected,
         none: false,
         name: None,
+        focus: None,
         on_select: None,
     }
 }
 
 impl TabRow {
+    /// Has the chosen tab take the focus of this handle, so that it can be
+    /// given to it.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
     /// What the tabs are of, for a screen reader.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
@@ -1245,6 +1254,9 @@ impl RenderOnce for TabRow {
         );
         if self.none {
             place = place.unset();
+        }
+        if let Some(focus) = self.focus {
+            place.focus = focus.tab_index(0).tab_stop(true);
         }
         let scroll: Entity<TabScroll> =
             window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| TabScroll {

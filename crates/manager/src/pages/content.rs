@@ -12,7 +12,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
-    WeakEntity, Window, base::ElementExt as _, div, point, uniform_list,
+    WeakEntity, Window, base::ElementExt as _, div, point, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use mcsm_core::{
     content::{
@@ -37,15 +38,6 @@ use crate::{
 };
 
 pub const TITLE: &str = "콘텐츠";
-
-/// How a change that was made can be undone.
-#[derive(Clone)]
-enum WayBack {
-    /// The change as a whole.
-    TakeBack(ChangeId),
-    /// Only what it did: taking it back would give up what waited before it.
-    Edits(Vec<Edit>),
-}
 
 /// What is said of a change once it is made.
 enum Said {
@@ -79,6 +71,8 @@ pub struct ContentPage {
     /// The line the keyboard stands at.
     cursor: Option<ItemId>,
     focus: FocusHandle,
+    /// Of the tab that is chosen.
+    tab_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     /// Where the ⋯ of each line that was drawn is.
     dots: Rc<RefCell<HashMap<ItemId, Bounds<Pixels>>>>,
@@ -88,6 +82,8 @@ pub struct ContentPage {
     seen_changes: u64,
     /// Whether the page was in front at the last look.
     shown: bool,
+    /// The number of the latest menu that was asked for.
+    menu_asked: u64,
 }
 
 /// What the switch of a line shows: how it is to be.
@@ -97,6 +93,11 @@ fn wished_on(item: &Item) -> bool {
         Some(Waiting::Off) => false,
         _ => item.on,
     }
+}
+
+/// Whether there is a newer one to put in its place, and nothing waits for it.
+fn can_update(item: &Item) -> bool {
+    item.newer.is_some() && item.waiting.is_none()
 }
 
 /// What a change is about.
@@ -122,6 +123,9 @@ impl ContentPage {
             }
         })
         .detach();
+        // A control of a line can go while it has the focus: its line goes, or
+        // there is nothing left for it to do.
+        cx.on_focus_lost(window, Self::focus_lost).detach();
         let mut page = ContentPage {
             model,
             server: None,
@@ -135,11 +139,13 @@ impl ContentPage {
             busy: HashMap::new(),
             cursor: None,
             focus: cx.focus_handle().tab_stop(true),
+            tab_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             dots: Rc::default(),
             toast: None,
             seen_changes: 0,
             shown: false,
+            menu_asked: 0,
         };
         page.sync(window, cx);
         page
@@ -162,6 +168,7 @@ impl ContentPage {
             self.again = false;
             self.cursor = None;
             self.scroll = UniformListScrollHandle::new();
+            self.dots.borrow_mut().clear();
             // A notice does not stay over another server.
             if let Some((of, shown)) = self.toast.take() {
                 if self.server.as_ref() == Some(&of) {
@@ -248,6 +255,8 @@ impl ContentPage {
                 }
                 page.reading = false;
                 page.waiting = waiting;
+                let at_cursor = page.cursor_place(cx);
+                page.dots.borrow_mut().clear();
                 for (kind, list) in read {
                     match list {
                         Ok(items) => {
@@ -261,6 +270,7 @@ impl ContentPage {
                         }
                     }
                 }
+                page.keep_cursor_by(at_cursor, cx);
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
                 }
@@ -269,6 +279,42 @@ impl ContentPage {
             });
         })
         .detach();
+    }
+
+    /// Which line of the tab the cursor is at, if it was put at one.
+    fn cursor_place(&self, cx: &App) -> Option<usize> {
+        let cursor = self.cursor.as_ref()?;
+        self.items(cx).iter().position(|item| item.at == *cursor)
+    }
+
+    /// Moves the cursor on to the neighbour of a line that is gone.
+    fn keep_cursor_by(&mut self, was_at: Option<usize>, cx: &App) {
+        if self.cursor_place(cx).is_some() {
+            return;
+        }
+        if let Some(was_at) = was_at {
+            let items = self.items(cx);
+            let at = was_at.min(items.len().saturating_sub(1));
+            self.cursor = items.get(at).map(|item| item.at.clone());
+        }
+    }
+
+    /// Gives the focus that nothing has to the list, or to the tab if there is
+    /// no line in it.
+    fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = self.kind(cx).and_then(|kind| self.lists.get(&kind)) else {
+            return;
+        };
+        if !self.shown {
+            return;
+        }
+        let to = if list.is_empty() {
+            &self.tab_focus
+        } else {
+            &self.focus
+        };
+        to.focus(window, cx);
+        cx.notify();
     }
 
     /// Asks Modrinth, which the list never waits for. What comes of it is told
@@ -298,6 +344,7 @@ impl ContentPage {
         }
         self.cursor = None;
         self.scroll = UniformListScrollHandle::new();
+        self.dots.borrow_mut().clear();
         cx.notify();
     }
 
@@ -338,8 +385,7 @@ impl ContentPage {
         };
         let title = format!("{}{} 뺄까요?", item.name, object(&item.name));
         let name = item.name.clone();
-        let zip = item.file.to_lowercase().ends_with(".zip");
-        let folder = self.kind(cx) == Some(Kind::DataPack) && !zip;
+        let folder = item.folder;
         self.ask(
             title,
             reasons,
@@ -381,7 +427,7 @@ impl ContentPage {
                         .map(|(ix, reason)| line(("content-line", ix), reason.clone())),
                 )
             })
-            .action(yes, BtnStyle::Primary, move |window, cx| {
+            .careful_action(yes, BtnStyle::Primary, move |window, cx| {
                 let _ = page.update(cx, |page, cx| {
                     // Not over another server than the one that was asked about.
                     if page.server == server {
@@ -391,33 +437,6 @@ impl ContentPage {
                 true
             })
             .open(window, cx);
-    }
-
-    /// How what `edits` do can be undone without giving up what waited before
-    /// them, if it can.
-    fn undoing(&self, edits: &[Edit], cx: &App) -> Option<Vec<Edit>> {
-        let items = self.items(cx);
-        edits
-            .iter()
-            .map(|edit| {
-                let at = match edit {
-                    Edit::On(at) | Edit::Off(at) | Edit::Out(at) | Edit::Back(at) => at,
-                    Edit::Put(put) => put.over.as_ref()?,
-                    Edit::PutFile { .. } => return None,
-                };
-                let item = items.iter().find(|item| item.at == *at)?;
-                let at = at.clone();
-                match item.waiting {
-                    Some(Waiting::On) => Some(Edit::On(at)),
-                    Some(Waiting::Off) => Some(Edit::Off(at)),
-                    Some(Waiting::Out) => Some(Edit::Out(at)),
-                    Some(Waiting::Becomes(_)) => None,
-                    // A wish back to how it is: nothing waits for it then.
-                    None if item.on => Some(Edit::On(at)),
-                    None => Some(Edit::Off(at)),
-                }
-            })
-            .collect()
     }
 
     fn change(
@@ -433,29 +452,24 @@ impl ContentPage {
         if self.busy.contains_key(&server) {
             return;
         }
-        let undoing = self.undoing(&edits, cx);
         // What was said before is of a change that is not the last any more.
         if let Some((_, shown)) = self.toast.take() {
             close_toast(shown, window, cx);
         }
         self.busy.insert(server.clone(), about(&edits));
         let backend = self.model.read(cx).backend().clone();
-        let waiting = backend.content_waiting(&server);
         cx.spawn_in(window, async move |page, cx| {
-            // How much waited before says how this can be taken back. It is
-            // asked now: the count on the page can be of a moment ago.
-            let waited = waiting.await;
             let made = backend.change_content(&server, edits).await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 match made {
-                    Ok(done) => page.done(server, done, said, waited, undoing, window, cx),
+                    Ok(done) => page.done(server, done, said, window, cx),
                     Err(error) => {
                         let title = match said {
                             Said::Updated(..) => "업데이트하지 못했습니다",
                             _ => "바꾸지 못했습니다",
                         };
-                        page.fail(title, &error, cx);
+                        page.fail(&server, title, &error, cx);
                     }
                 }
                 page.load(window, cx);
@@ -466,22 +480,27 @@ impl ContentPage {
         cx.notify();
     }
 
-    fn fail(&self, title: &str, error: &mcsm_core::Error, cx: &mut Context<Self>) {
+    /// Tells what did not work, by the name of its server if another one is in
+    /// front by now.
+    fn fail(&self, server: &str, title: &str, error: &mcsm_core::Error, cx: &mut Context<Self>) {
         tracing::warn!(kind = kind_of(error), "cannot change the contents");
         let notice = explain(error);
-        self.model
-            .update(cx, |model, cx| model.fail(title, vec![notice], cx));
+        let another = self.server.as_deref() != Some(server);
+        self.model.update(cx, |model, cx| {
+            let title = match another {
+                true => format!("'{}'에서 {title}", model.name_of(server)),
+                false => title.to_string(),
+            };
+            model.fail(&title, vec![notice], cx);
+        });
     }
 
     /// Says what was done, with the way back.
-    #[allow(clippy::too_many_arguments)]
     fn done(
         &mut self,
         server: String,
         done: Done,
         said: Said,
-        waited: usize,
-        undoing: Option<Vec<Edit>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -502,19 +521,15 @@ impl ContentPage {
                 (text::taken_out(&name, !at_once), folder && at_once)
             }
         };
-        let way = match at_once || waited == 0 {
-            true => Some(WayBack::TakeBack(done.change)),
-            false => undoing.map(WayBack::Edits),
-        };
         let mut shown = toast(message);
-        if let Some(way) = way.filter(|_| !gone_for_good) {
+        if !gone_for_good {
             let page = cx.entity().downgrade();
-            let server = server.clone();
+            let (server, change) = (server.clone(), done.change);
             shown = shown.action("되돌리기", move |window, cx| {
                 let _ = page.update(cx, |page, cx| {
                     // The notice closes itself, and is being worked on now.
                     page.toast = None;
-                    page.undo(&server, way.clone(), window, cx);
+                    page.take_back(&server, change.clone(), window, cx);
                 });
             });
         }
@@ -522,35 +537,33 @@ impl ContentPage {
         self.toast = number.map(|number| (server, number));
     }
 
-    fn undo(&mut self, server: &str, way: WayBack, window: &mut Window, cx: &mut Context<Self>) {
+    fn take_back(
+        &mut self,
+        server: &str,
+        change: ChangeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.server.as_deref() != Some(server) || self.busy.contains_key(server) {
             return;
         }
-        match way {
-            WayBack::Edits(edits) => self.change(edits, Said::Nothing, window, cx),
-            WayBack::TakeBack(change) => {
-                let server = server.to_string();
-                self.busy.insert(server.clone(), Vec::new());
-                let taken = self
-                    .model
-                    .read(cx)
-                    .backend()
-                    .take_back_content(&server, change);
-                cx.spawn_in(window, async move |page, cx| {
-                    let taken = taken.await;
-                    let _ = page.update_in(cx, |page, window, cx| {
-                        page.busy.remove(&server);
-                        if let Err(error) = taken {
-                            page.fail("되돌리지 못했습니다", &error, cx);
-                        }
-                        page.load(window, cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
+        let server = server.to_string();
+        self.busy.insert(server.clone(), Vec::new());
+        let backend = self.model.read(cx).backend().clone();
+        let taken = backend.take_back_content(&server, change);
+        cx.spawn_in(window, async move |page, cx| {
+            let taken = taken.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                page.busy.remove(&server);
+                if let Err(error) = taken {
+                    page.fail(&server, "되돌리지 못했습니다", &error, cx);
+                }
+                page.load(window, cx);
                 cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Asks what updating these takes, and puts them in.
@@ -561,6 +574,7 @@ impl ContentPage {
         if items.is_empty() || self.busy.contains_key(&server) {
             return;
         }
+        let kind = self.kind(cx);
         self.busy.insert(server.clone(), items.clone());
         let chosen = self.model.read(cx).backend().choose_updates(&server, items);
         cx.spawn_in(window, async move |page, cx| {
@@ -568,10 +582,13 @@ impl ContentPage {
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 cx.notify();
+                // What was asked from there is not there to be seen any more:
+                // nothing is put in unseen, and nothing is said of it.
+                if page.server.as_ref() != Some(&server) || !page.shown || page.kind(cx) != kind {
+                    return;
+                }
                 match chosen {
-                    Err(error) => page.fail("업데이트하지 못했습니다", &error, cx),
-                    // Another server is in front: nothing is put in unseen.
-                    Ok(_) if page.server.as_ref() != Some(&server) => {}
+                    Err(error) => page.fail(&server, "업데이트하지 못했습니다", &error, cx),
                     Ok(choice) if choice.puts.is_empty() => page.load(window, cx),
                     Ok(choice) => page.put(choice, window, cx),
                 }
@@ -610,7 +627,7 @@ impl ContentPage {
     fn updatable(&self, cx: &App) -> Vec<ItemId> {
         let items = self.items(cx).iter();
         items
-            .filter(|item| item.newer.is_some() && item.waiting.is_none())
+            .filter(|item| can_update(item))
             .map(|item| item.at.clone())
             .collect()
     }
@@ -626,6 +643,8 @@ impl ContentPage {
         let Some(server) = self.server.clone() else {
             return;
         };
+        self.menu_asked += 1;
+        let asked = self.menu_asked;
         let settings = self
             .model
             .read(cx)
@@ -634,7 +653,8 @@ impl ContentPage {
         cx.spawn_in(window, async move |page, cx| {
             let settings = settings.await.ok().flatten();
             let _ = page.update_in(cx, |page, window, cx| {
-                if page.server.as_ref() == Some(&server) && page.shown {
+                // Not over the menu of another line that was asked for since.
+                if page.menu_asked == asked && page.server.as_ref() == Some(&server) && page.shown {
                     page.show_menu(&at, place, settings, window, cx);
                 }
             });
@@ -660,21 +680,20 @@ impl ContentPage {
             return;
         };
         let page = cx.entity().downgrade();
+        let busy = self.busy().is_some().then_some("바꾸는 중입니다");
         let mut menu = context_menu(item.name.clone());
         if let (Some(before), None) = (&item.before, &item.waiting) {
             let (page, at) = (page.clone(), at.clone());
             let label = format!("{before}{} 되돌리기", toward(before));
-            menu = menu.entry(menu_entry(
-                "content-back",
-                label,
-                IconName::Undo2,
-                move |window, cx| {
+            menu = menu.entry(
+                menu_entry("content-back", label, IconName::Undo2, move |window, cx| {
                     let _ = page.update(cx, |page, cx| {
                         let edits = vec![Edit::Back(at.clone())];
                         page.change(edits, Said::Nothing, window, cx);
                     });
-                },
-            ));
+                })
+                .reason(busy),
+            );
         }
         let none = settings.is_none().then_some("아직 설정 파일이 없습니다");
         let server = self.server.clone();
@@ -708,7 +727,6 @@ impl ContentPage {
             ));
         }
         let at = at.clone();
-        let busy = self.busy().is_some().then_some("바꾸는 중입니다");
         menu.split()
             .entry(
                 menu_entry(
@@ -859,17 +877,21 @@ impl ContentPage {
     }
 
     fn updates_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let items = self.updatable(cx);
-        if items.is_empty() {
+        let items = self.items(cx).iter();
+        let count = items.filter(|item| can_update(item)).count();
+        if count == 0 {
             return None;
         }
-        let words = format!("업데이트 {}개", items.len());
+        let words = format!("업데이트 {count}개");
         let page = cx.entity().downgrade();
         let all = button("content-update-all", "모두 업데이트", BtnStyle::Secondary)
             .compact()
             .disabled(self.busy().is_some())
             .on_click(move |_, window, cx| {
-                let _ = page.update(cx, |page, cx| page.update(items.clone(), window, cx));
+                let _ = page.update(cx, |page, cx| {
+                    let items = page.updatable(cx);
+                    page.update(items, window, cx);
+                });
             });
         Some(self.notice_card("content-updates", words, Some(all.into_any_element())))
     }
@@ -888,6 +910,7 @@ impl ContentPage {
         let page = cx.entity().downgrade();
         let row = tab_row("content-tabs", &items, selected)
             .name("콘텐츠 종류")
+            .track_focus(&self.tab_focus)
             .on_select(move |ix, _, cx| {
                 if let Some(kind) = kinds.get(ix).copied() {
                     let _ = page.update(cx, |page, cx| page.choose_tab(kind, cx));
@@ -903,10 +926,18 @@ impl ContentPage {
             .child(div().flex_1().min_w_0().child(row))
     }
 
-    fn row(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The line at `ix` of the tab, with the cursor at `cursor_at`.
+    fn row(
+        &self,
+        ix: usize,
+        cursor_at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let items = self.items(cx);
+        let count = items.len();
         let item = items.get(ix)?.clone();
-        let cursor = self.cursor_at(items) == ix;
+        let cursor = cursor_at == ix;
         let busy = self.busy();
         let receiving = item.waiting.is_none() && busy.is_some_and(|ids| ids.contains(&item.at));
         let busy = busy.is_some();
@@ -941,7 +972,7 @@ impl ContentPage {
                     .child(said.new.clone()),
             )
             .child(div().min_w_0().truncate().child(said.after.clone()));
-        let update = (item.newer.is_some() && item.waiting.is_none()).then(|| {
+        let update = can_update(&item).then(|| {
             let (page, at) = (page.clone(), at.clone());
             button(
                 SharedString::from(format!("content-update-{}", at.as_str())),
@@ -1004,8 +1035,19 @@ impl ContentPage {
                 .right(out)
                 .children(focus_mark(&self.focus, radius::CONTROL, window))
         });
+        let is_on = if item.on { "켜짐" } else { "꺼짐" };
+        let described = format!("{}, {is_on}", said.whole());
         let row = div()
             .id(("content-row", ix))
+            .test_support()
+            .role(Role::ListBoxOption)
+            .aria_label(SharedString::from(item.name.clone()))
+            .aria_description(SharedString::from(described))
+            .aria_selected(cursor)
+            .aria_position_in_set(ix + 1)
+            .aria_size_of_set(count)
+            // The list has the focus; this is what is read.
+            .when(cursor, |this| this.aria_active_descendant())
             .relative()
             .h(size::CONTENT_ROW)
             .w_full()
@@ -1071,6 +1113,15 @@ impl ContentPage {
         Some(row.into_any_element())
     }
 
+    /// Whether the line the keyboard stands at is one of those on the screen.
+    fn cursor_seen(&self, items: &[Item]) -> bool {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let height = handle.bounds().size.height;
+        let top = size::CONTENT_ROW * self.cursor_at(items) as f32 + handle.offset().y;
+        // Before the first frame nothing is scrolled.
+        height <= px(0.) || (top + size::CONTENT_ROW > px(0.) && top < height)
+    }
+
     fn list(&self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(notice) = self.unreadable.get(&kind).cloned() {
             let page = cx.entity().downgrade();
@@ -1115,8 +1166,9 @@ impl ContentPage {
             "content-rows",
             count,
             cx.processor(|page, range: std::ops::Range<usize>, window, cx| {
+                let cursor = page.cursor_at(page.items(cx));
                 range
-                    .filter_map(|ix| page.row(ix, window, cx))
+                    .filter_map(|ix| page.row(ix, cursor, window, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -1135,12 +1187,18 @@ impl ContentPage {
             .child(rows);
         // As high as its lines, and no higher than there is room for.
         let height = size::CONTENT_ROW * count as f32 + size::FILE_LIST_PAD * 2.;
+        // The list shows the focus where no line can.
+        let marked = !self.cursor_seen(items);
         let area = card()
+            .relative()
             .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
-            .child(list);
-        let _ = window;
+            .child(list)
+            .when(marked, |this| {
+                let mark = focus_mark(&self.focus, radius::CARD, window);
+                this.children(mark.map(|mark| mark.id("list-mark").test_support()))
+            });
         with_scrollbar(area, "content-bar", &self.scroll, size::FILE_LIST_PAD)
             .h(height)
             .flex_shrink(1.0)
