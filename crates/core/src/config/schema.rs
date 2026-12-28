@@ -170,6 +170,115 @@ static OTHERS: &[Field] = &[
     entry("use-native-transport", "Linux 통신 최적화", "Linux에서만 효과가 있습니다", Bool),
 ];
 
+/// A run of entries under one small heading, if it has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Group {
+    pub title: Option<&'static str>,
+    pub keys: &'static [&'static str],
+}
+
+/// A part of the game settings, listed at the left of the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Section {
+    /// Stays the same when the title is reworded.
+    pub id: &'static str,
+    pub title: &'static str,
+    pub groups: &'static [Group],
+}
+
+/// The section of [`common_fields`], which are also in their own section.
+pub const COMMON_TITLE: &str = "자주 쓰는 것";
+/// Below the last section: the entries that [`field`] does not know, which
+/// [`sections`] cannot name.
+pub const OTHERS_TITLE: &str = "그 밖의 항목";
+
+const fn group(title: Option<&'static str>, keys: &'static [&'static str]) -> Group {
+    Group { title, keys }
+}
+
+#[rustfmt::skip]
+static SECTIONS: [Section; 5] = [
+    Section {
+        id: "join",
+        title: "접속과 보안",
+        groups: &[
+            group(Some("접속"), &[
+                "server-port", "max-players", "motd", "enable-status", "hide-online-players",
+                "player-idle-timeout", "accepts-transfers", "server-ip",
+            ]),
+            group(Some("보안"), &[
+                "white-list", "enforce-whitelist", "online-mode", "enforce-secure-profile",
+                "prevent-proxy-connections", "log-ips", "chat-spam-threshold-seconds",
+                "command-spam-threshold-seconds", "rate-limit", "enable-code-of-conduct",
+            ]),
+            group(Some("리소스 팩"), &[
+                "resource-pack", "resource-pack-sha1", "require-resource-pack",
+                "resource-pack-prompt", "resource-pack-id", "resource-pack-hash",
+            ]),
+        ],
+    },
+    Section {
+        id: "world",
+        title: "월드",
+        groups: &[
+            group(None, &["allow-nether", "spawn-protection", "max-world-size", "max-build-height"]),
+            group(Some("새 월드"), &[
+                "level-name", "level-seed", "level-type", "generate-structures", "hardcore",
+                "generator-settings", "initial-enabled-packs", "initial-disabled-packs",
+            ]),
+        ],
+    },
+    Section {
+        id: "play",
+        title: "몹과 플레이",
+        groups: &[
+            group(Some("플레이"), &[
+                "difficulty", "gamemode", "force-gamemode", "pvp", "allow-flight",
+                "announce-player-achievements", "enable-command-block",
+            ]),
+            group(Some("몹"), &["spawn-monsters", "spawn-animals", "spawn-npcs"]),
+            group(Some("권한"), &["op-permission-level", "function-permission-level"]),
+        ],
+    },
+    Section {
+        id: "speed",
+        title: "성능",
+        groups: &[group(None, &[
+            "view-distance", "simulation-distance", "entity-broadcast-range-percentage",
+            "pause-when-empty-seconds", "sync-chunk-writes", "region-file-compression",
+            "network-compression-threshold", "max-chained-neighbor-updates", "max-tick-time",
+            "use-native-transport",
+        ])],
+    },
+    Section {
+        id: "more",
+        title: "고급",
+        groups: &[
+            group(Some("원격 콘솔"), &[
+                "enable-rcon", "rcon.port", "rcon.password", "broadcast-rcon-to-ops",
+            ]),
+            group(Some("관리 연결"), &[
+                "management-server-enabled", "management-server-host", "management-server-port",
+                "management-server-secret", "management-server-tls-enabled",
+                "management-server-tls-keystore", "management-server-tls-keystore-password",
+                "management-server-allowed-origins", "status-heartbeat-interval",
+            ]),
+            group(Some("정보 조회"), &["enable-query", "query.port"]),
+            group(Some("기타"), &[
+                "broadcast-console-to-ops", "allowed-connection-ids", "bug-report-link",
+                "status-contact-details", "enable-legacy-status", "key-rotation-period-seconds",
+                "previews-chat", "text-filtering-config", "text-filtering-version",
+                "snooper-enabled", "debug", "enable-jmx-monitoring",
+            ]),
+        ],
+    },
+];
+
+/// The game settings by what they are about, in the order of the list.
+pub fn sections() -> &'static [Section] {
+    &SECTIONS
+}
+
 /// The entries shown first, in this order.
 pub fn common_fields() -> &'static [Field] {
     &COMMON
@@ -389,5 +498,37 @@ mod tests {
         );
         assert_eq!(guess_kind("12a"), FieldKind::Text);
         assert_eq!(guess_kind(""), FieldKind::Text);
+    }
+
+    #[test]
+    fn every_known_field_is_in_one_section_once() {
+        let listed: Vec<&str> = sections()
+            .iter()
+            .flat_map(|section| section.groups)
+            .flat_map(|group| group.keys)
+            .copied()
+            .collect();
+        for f in common_fields().iter().chain(OTHERS) {
+            let times = listed.iter().filter(|key| **key == f.key).count();
+            assert_eq!(times, 1, "{}", f.key);
+        }
+        for key in &listed {
+            assert!(field(key).is_some(), "no field for {key}");
+        }
+    }
+
+    #[test]
+    fn the_sections_come_in_their_order() {
+        let got: Vec<(&str, &str)> = sections().iter().map(|s| (s.id, s.title)).collect();
+        assert_eq!(
+            got,
+            [
+                ("join", "접속과 보안"),
+                ("world", "월드"),
+                ("play", "몹과 플레이"),
+                ("speed", "성능"),
+                ("more", "고급"),
+            ]
+        );
     }
 }

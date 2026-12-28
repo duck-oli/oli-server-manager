@@ -247,6 +247,17 @@ pub mod size {
     pub const TAB_GAP: Pixels = px(4.);
     pub const TAB_BADGE_GAP: Pixels = px(7.);
 
+    /// The list at the left of the settings pages: how wide it is on a server's
+    /// page and on the app's, a line of it, the room at the sides of a line,
+    /// between two, and above and below a small heading.
+    pub const SIDE_WIDTH: Pixels = px(168.);
+    pub const SIDE_WIDTH_APP: Pixels = px(200.);
+    pub const SIDE_ROW: Pixels = px(34.);
+    pub const SIDE_PAD_X: Pixels = px(12.);
+    pub const SIDE_GAP: Pixels = px(2.);
+    pub const SIDE_HEADING_ABOVE: Pixels = px(16.);
+    pub const SIDE_HEADING_BELOW: Pixels = px(4.);
+
     pub const CHECKBOX: Pixels = px(18.);
     pub const CHECK_ICON: Pixels = px(12.);
     pub const CHECK_GAP: Pixels = px(8.);
