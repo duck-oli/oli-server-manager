@@ -252,32 +252,31 @@ impl Backups {
     /// After one that was made, what the backups of all servers take over their
     /// limit goes too, if there is one.
     pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
-        // Otherwise the one that is put back could be among those that go.
-        let tidies = cause != Cause::BeforeRestore;
-        self.auto_with(id, cause, tidies).await
+        self.auto_of(id, cause, true).await
     }
 
-    async fn auto_with(self: &Arc<Self>, id: &str, cause: Cause, tidies: bool) -> Result<Auto> {
+    async fn auto_of(self: &Arc<Self>, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let server = id.to_string();
+        // Otherwise the one that is put back could be among those that go.
+        let tidies_all = cause != Cause::BeforeRestore;
         let made = self
             .run(id, Work::Auto, move |this, job| {
-                let made = this.auto_now(job, &server, cause, tidies)?;
+                let made = this.auto_now(job, &server, cause, clean)?;
                 if made == Auto::Nobody {
                     job.forget();
                 }
                 Ok(made)
             })
             .await?;
-        if tidies && matches!(made, Auto::Made(_)) {
+        if tidies_all && matches!(made, Auto::Made(_)) {
             self.tidy_all().await;
         }
         Ok(made)
     }
 
-    /// `auto`, after which none of the others is deleted: for a world that may be half
-    /// written.
-    pub async fn auto_keeping(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
-        self.auto_with(id, cause, false).await
+    /// `auto` of a server that did not end in order, which its list then says.
+    pub async fn auto_unclean(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
+        self.auto_of(id, cause, false).await
     }
 
     /// Makes a whole backup.
@@ -411,11 +410,13 @@ impl Backups {
             let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
                 return Ok(0);
             };
+            let clean = newest.clean;
             all.push(Weighed {
                 id: String::new(),
                 at: now,
                 number: Some(newest.number.map_or(1, |number| number.saturating_add(1))),
                 kept: false,
+                clean,
                 pieces: Vec::new(),
             });
             let old: HashSet<String> = match plan.keep_days {
@@ -547,8 +548,9 @@ impl Backups {
     }
 
     /// Makes an automatic backup now. The caller has the turn of the server and that
-    /// of copying. What is too old or too much goes then, if it `tidies`.
-    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause, tidies: bool) -> Result<Auto> {
+    /// of copying. If it is not `clean` the server did not end in order; that of a
+    /// run of now is known here.
+    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let home = self.home(id)?;
         if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
             return Ok(Auto::Nobody);
@@ -565,11 +567,13 @@ impl Backups {
             id,
             &Copying {
                 reads_back: false,
-                take: &|server, worlds, _, at, p| {
+                take: &|server, worlds, running, at, p| {
+                    let ended = self.supervisor.state(id).borrow().clone();
+                    let is_bad = ended.killed || matches!(ended.state, RunState::Crashed { .. });
                     home.back_up_with(
                         server,
                         worlds,
-                        cause.clone(),
+                        (cause.clone(), running || clean && !is_bad),
                         at,
                         p,
                         &*self.options.settle_auto,
@@ -579,7 +583,8 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, false);
-        if tidies {
+        // Otherwise the one that is put back could be among those that go.
+        if cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
             if let Err(error) = self.tidy(id, &home) {
                 tracing::warn!(server = %id, kind = kind(&error), "cannot tidy the backups");
@@ -1229,7 +1234,10 @@ impl Backups {
         // One from later than now says that the clock was set back. Then their
         // dates tell neither which is the newest nor which was made before the
         // last restore, so all are counted and none of them goes.
-        if weight.latest.is_some_and(|latest| latest > SystemTime::now()) {
+        if weight
+            .latest
+            .is_some_and(|latest| latest > SystemTime::now())
+        {
             weight.may_go.clear();
         }
         Some(weight)

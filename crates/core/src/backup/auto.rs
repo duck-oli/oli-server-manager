@@ -77,6 +77,10 @@ struct List {
     kind: ServerKind,
     game: String,
     level_name: String,
+    /// The server was off and had not ended in order, so the world may be half
+    /// written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unclean: bool,
     worlds: Vec<String>,
     /// When every file was last read, whatever its time said, like `at`.
     all_read: u64,
@@ -158,6 +162,7 @@ impl List {
             id,
             at: self.at,
             number: self.number,
+            unclean: self.unclean,
             cause: self.cause.clone(),
             kind: self.kind,
             game: self.game.clone(),
@@ -195,6 +200,7 @@ struct Head {
     id: String,
     at: u64,
     number: Option<u64>,
+    unclean: bool,
     cause: Cause,
     kind: ServerKind,
     game: String,
@@ -225,6 +231,7 @@ impl Head {
             at: from_millis(self.at),
             number: self.number,
             kept,
+            clean: !self.unclean,
             pieces: Vec::new(),
         }
     }
@@ -299,16 +306,18 @@ impl Home {
         at: SystemTime,
         p: &Progress,
     ) -> Result<Made> {
-        self.back_up_with(server, worlds, cause, at, p, File::sync_all)
+        self.back_up_with(server, worlds, (cause, true), at, p, File::sync_all)
     }
 
+    /// `clean`: the server runs or has ended in order.
+    ///
     /// `settle` puts the list on the disk once it has its name, so that a test can
     /// have that fail.
     pub(super) fn back_up_with(
         &self,
         server: &Server,
         worlds: &Worlds,
-        cause: Cause,
+        (cause, clean): (Cause, bool),
         at: SystemTime,
         p: &Progress,
         settle: impl FnOnce(&File) -> io::Result<()>,
@@ -382,6 +391,7 @@ impl Home {
                     kind: server.config.kind,
                     game: server.config.game.clone(),
                     level_name: worlds.level_name.clone(),
+                    unclean: !clean,
                     worlds: worlds.folders.clone(),
                     all_read: previous.map_or(at, |list| list.all_read),
                     new_bytes: 0,
@@ -470,7 +480,9 @@ impl Home {
     /// their age alone.
     pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
         let heads = self.scan(|_, _| {})?.readable;
-        let weighed = heads.iter().map(|head| head.weighed(self.is_kept(&head.id)));
+        let weighed = heads
+            .iter()
+            .map(|head| head.weighed(self.is_kept(&head.id)));
         Ok(weighed.collect())
     }
 
@@ -536,8 +548,13 @@ impl Home {
             all.push(Weighed {
                 id: String::new(),
                 at: now,
-                number: Some(all[last].number.map_or(1, |number| number.saturating_add(1))),
+                number: Some(
+                    all[last]
+                        .number
+                        .map_or(1, |number| number.saturating_add(1)),
+                ),
                 kept: false,
+                clean: all[last].clean,
                 pieces: Vec::new(),
             });
         }
@@ -1287,6 +1304,7 @@ impl Home {
             kind: ServerKind::Paper,
             game: "26.4.1".to_string(),
             level_name: "world".to_string(),
+            unclean: false,
             worlds: vec!["world".to_string()],
             all_read: at,
             new_bytes: 0,
@@ -1356,7 +1374,14 @@ mod tests {
         };
         let at = SystemTime::now();
         let unsettled = |_: &File| Err(ErrorKind::Other.into());
-        let made = home.back_up_with(&server, &worlds, Cause::Manual, at, &progress, unsettled);
+        let made = home.back_up_with(
+            &server,
+            &worlds,
+            (Cause::Manual, true),
+            at,
+            &progress,
+            unsettled,
+        );
         assert!(matches!(made, Err(Error::BackupUnsettled(_))));
 
         // It is most likely whole, so nothing that it uses is taken back.

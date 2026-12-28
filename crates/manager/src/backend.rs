@@ -1764,8 +1764,8 @@ impl Again {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Owed {
     id: String,
-    /// It ended in order. Otherwise its world may be half written, and no other
-    /// backup is deleted for this one.
+    /// It ended in order. Otherwise its world may be half written, which the list
+    /// of the backup then says.
     clean: bool,
 }
 
@@ -2230,7 +2230,7 @@ impl Joined {
     async fn back_up_stopped(&self, id: &str, clean: bool) {
         let made = match clean {
             true => self.backups.auto(id, Cause::OnStop).await,
-            false => self.backups.auto_keeping(id, Cause::OnStop).await,
+            false => self.backups.auto_unclean(id, Cause::OnStop).await,
         };
         match made {
             Ok(_) | Err(Error::Cancelled) => self.note(id, None).await,
@@ -3852,11 +3852,13 @@ mod tests {
         assert_eq!(count(), 1);
         end(2, 1, (true, false));
         assert_eq!(count(), 2, "and the good one before is not pushed out");
-        end(3, 1, (false, false));
+        end(6, 1, (true, false));
+        assert_eq!(count(), 2, "nor by a second one, but the first goes");
+        end(7, 1, (false, false));
         assert_eq!(count(), 2, "it crashed");
-        end(4, 1, (true, true));
+        end(8, 1, (true, true));
         assert_eq!(count(), 2, "it was ended by force");
-        end(5, 0, (true, false));
+        end(9, 0, (true, false));
         assert_eq!(count(), 1, "tidied as ever");
     }
 

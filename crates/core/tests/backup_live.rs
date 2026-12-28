@@ -559,8 +559,11 @@ async fn a_backup_can_be_stopped_while_the_server_saves() {
     let job = world.until_stage(Stage::Saving).await;
     world.backups.cancel(job);
     assert!(matches!(backup.await.unwrap(), Err(Error::Cancelled)));
-    let told = told(&dir, 2).await;
-    assert_eq!(told.last().unwrap(), "save-on", "{told:?}");
+    let start = Instant::now();
+    while saves(&dir).last().is_none_or(|last| last != "save-on") {
+        assert!(start.elapsed() < PATIENCE, "only {:?}", saves(&dir));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     world.assert_no_mark();
 }
 
@@ -931,24 +934,85 @@ async fn a_server_without_a_world_has_nothing_to_back_up() {
 }
 
 #[tokio::test]
-async fn one_that_may_be_half_written_pushes_no_other_out() {
+async fn one_that_may_be_half_written_never_pushes_the_last_good_one_out() {
     let world = World::with(|options| options.gigabyte = 1000);
     let dir = world.add_off("a");
     let change = |seed| fs::write(dir.join("world/region"), noise(seed, 20_000)).unwrap();
+    let unclean = async || match world.backups.auto_unclean("a", Cause::OnStop).await {
+        Ok(Auto::Made(made)) => made.id,
+        other => panic!("{other:?}"),
+    };
     world.change_plan("a", |plan| plan.limit_gb = Some(55));
+    let mut good = String::new();
     for seed in [1, 2] {
         change(seed);
-        world.make("a", EVERY).await;
+        good = world.make("a", EVERY).await.id;
     }
-    assert_eq!(world.listing("a").await.backups.len(), 2);
-    change(3);
-    let made = world.backups.auto_keeping("a", Cause::OnStop).await;
-    assert!(matches!(made, Ok(Auto::Made(_))), "{made:?}");
-    assert_eq!(world.listing("a").await.backups.len(), 3);
-    // The next one tidies as ever.
-    change(4);
-    world.make("a", EVERY).await;
-    assert_eq!(world.listing("a").await.backups.len(), 2);
+    // Room for two: the oldest goes, as ever.
+    for seed in [3, 4, 5] {
+        change(seed);
+        let last = unclean().await;
+        let left = world.listing("a").await;
+        assert_eq!(world.ids(&left), [&last, &good]);
+    }
+    change(6);
+    let next = world.make("a", EVERY).await.id;
+    let left = world.listing("a").await;
+    assert_eq!(left.backups.len(), 2);
+    assert_eq!(world.ids(&left)[0], &next);
+}
+
+#[tokio::test]
+async fn a_server_that_always_ends_with_another_code_keeps_to_its_limit() {
+    let world = World::with(|options| options.gigabyte = 1000);
+    let dir = world.add_off("a");
+    let mut made = Vec::new();
+    for (seed, limit) in [(1, 95), (2, 95), (3, 95), (4, 95), (5, 95), (6, 45)] {
+        fs::write(dir.join("world/region"), noise(seed, 20_000)).unwrap();
+        world.change_plan("a", |plan| plan.limit_gb = Some(limit));
+        // What the page says before it asks is what goes.
+        let plan = world.plan("a");
+        let said = world.backups.would_delete("a", &plan).await.unwrap();
+        let before = world.listing("a").await.backups.len();
+        let backup = world.backups.auto_unclean("a", Cause::OnStop).await;
+        let Ok(Auto::Made(backup)) = backup else {
+            panic!("{backup:?}");
+        };
+        made.insert(0, backup.id);
+        let left = world.listing("a").await;
+        let count = if limit == 45 { 3 } else { made.len().min(4) };
+        assert_eq!(world.ids(&left), made[..count], "{seed}");
+        if limit == 45 {
+            assert_eq!(said, before + 1 - count);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_list_says_when_the_server_did_not_end_in_order() {
+    let world = World::new();
+    world.add("a", "--world");
+    let says = |id: &str| {
+        let lists = world.plan("a").dir.unwrap().join("auto").join("lists");
+        let list = fs::read_to_string(lists.join(format!("{id}.json"))).unwrap();
+        list.contains(r#""unclean":true"#)
+    };
+    world.run("a").await;
+    assert!(!says(&world.make("a", EVERY).await.id), "it runs");
+    world.supervisor.stop("a").await.unwrap();
+    assert!(!says(&world.make("a", EVERY).await.id), "it ended with 0");
+    for command in ["exit 3", ""] {
+        world.run("a").await;
+        match command {
+            "" => world.supervisor.kill("a").unwrap(),
+            command => world.supervisor.send("a", command).unwrap(),
+        }
+        let mut state = world.supervisor.state("a");
+        state.wait_for(|now| now.state.is_off()).await.unwrap();
+        assert!(says(&world.make("a", EVERY).await.id), "{command}");
+    }
+    world.run("a").await;
+    assert!(!says(&world.make("a", EVERY).await.id), "it runs again");
 }
 
 #[tokio::test]

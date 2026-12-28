@@ -1129,6 +1129,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         at,
         number: None,
         kept,
+        clean: true,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -1152,6 +1153,33 @@ fn old_ones_go_but_never_the_kept_or_the_newest() {
     assert!(too_old(&all, day(0), 14).is_empty());
     assert!(too_old(&all[..1], day(400), 14).is_empty());
     assert!(too_old(&[], day(400), 14).is_empty());
+}
+
+#[test]
+fn the_newest_of_a_server_that_ended_in_order_stays_too() {
+    let unclean = |id: &str, at| Weighed {
+        clean: false,
+        ..weighed(id, day(at), false, &[(id, 100)])
+    };
+    let clean = |id: &str, at| weighed(id, day(at), false, &[(id, 100)]);
+    let gone = |all: &[Weighed]| {
+        let old = too_old(all, day(400), 14);
+        assert_eq!(old, over_limit(all, 0, 0));
+        old
+    };
+    let once = [
+        clean("a", 0),
+        clean("b", 1),
+        unclean("c", 2),
+        unclean("d", 3),
+    ];
+    assert_eq!(gone(&once), ["a", "c"]);
+    let since = [clean("a", 0), unclean("b", 1), clean("c", 2)];
+    assert_eq!(gone(&since), ["a", "b"]);
+    // One that never ends in order.
+    let never = [0, 1, 2, 3, 4].map(|at| unclean(["a", "b", "c", "d", "e"][at], at as u64));
+    assert_eq!(gone(&never), ["a", "b"]);
+    assert!(gone(&never[..3]).is_empty());
 }
 
 #[test]
@@ -1204,7 +1232,10 @@ fn shared_pieces(world: &World, home: &Home, seed: u64) -> Vec<String> {
     let mut ids = Vec::new();
     for number in 0..8u64 {
         let file = format!("world/r{}", number % 3);
-        world.write(&file, &noise(seed + number, PIECE / 8 + 1000 * number as usize));
+        world.write(
+            &file,
+            &noise(seed + number, PIECE / 8 + 1000 * number as usize),
+        );
         if number == 5 {
             fs::remove_file(world.path("world/r0")).unwrap();
         }
@@ -1252,7 +1283,8 @@ fn a_limit_takes_the_same_however_the_pieces_are_counted() {
     }
     // The kept one, the last from before a restore and the newest stay.
     assert_eq!(most, 5);
-    let of = |places: &[usize]| -> Vec<String> { places.iter().map(|at| ids[*at].clone()).collect() };
+    let of =
+        |places: &[usize]| -> Vec<String> { places.iter().map(|at| ids[*at].clone()).collect() };
     assert_eq!(weight.over(0, 0), of(&[0, 1, 2, 5, 6]));
 
     // With some of them gone, and one more that is made then and has nothing new.
@@ -1265,11 +1297,16 @@ fn a_limit_takes_the_same_however_the_pieces_are_counted() {
         at: day(30),
         number: Some(newest.number.unwrap() + 1),
         kept: false,
+        clean: true,
         pieces: newest.pieces.clone(),
     });
     let weight = home.weight(&without, Some(day(30))).unwrap().unwrap();
     for limit in (0..40).map(|number| number * step) {
-        assert_eq!(weight.over(0, limit), over_limit(&rest, 0, limit), "{limit}");
+        assert_eq!(
+            weight.over(0, limit),
+            over_limit(&rest, 0, limit),
+            "{limit}"
+        );
     }
     assert_eq!(weight.over(0, 0), of(&[1, 5, 6, 7]));
 

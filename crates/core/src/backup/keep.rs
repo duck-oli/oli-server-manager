@@ -15,6 +15,9 @@ pub struct Weighed {
     /// which was made before all that have one.
     pub number: Option<u64>,
     pub kept: bool,
+    /// Its server was running, or had ended in order. Otherwise the world in it may
+    /// be half written.
+    pub clean: bool,
     /// Each with what it takes on the disk.
     pub pieces: Vec<(PieceId, u64)>,
 }
@@ -182,15 +185,27 @@ pub fn over_total(
     gone
 }
 
-/// All but the kept ones and the one made last, the oldest first. The one with
-/// the highest number may be the last, and so may the one with the latest time:
-/// both stay.
+/// How many of the newest stay if the server never ended in order: any of them may
+/// be half written.
+const NEVER_CLEAN: usize = 3;
+
+/// All but the kept ones, the one made last and the last clean one, the oldest
+/// first. The one with the highest number may be the last, and so may the one with
+/// the latest time: both stay.
 pub(super) fn removable(all: &[Weighed]) -> Vec<&Weighed> {
-    let last = [
-        all.iter().max_by_key(|backup| made(backup)),
-        all.iter().max_by_key(|backup| latest(backup)),
-    ];
-    let is_last = |backup: &Weighed| last.iter().flatten().any(|last| last.id == backup.id);
+    let last = |clean: bool, count: usize| {
+        let mut some: Vec<&Weighed> = all.iter().filter(|one| one.clean || !clean).collect();
+        some.sort_by(|a, b| made(b).cmp(&made(a)));
+        let mut last: Vec<&str> = some.iter().take(count).map(|one| one.id.as_str()).collect();
+        some.sort_by(|a, b| latest(b).cmp(&latest(a)));
+        last.extend(some.iter().take(count).map(|one| one.id.as_str()));
+        last
+    };
+    let last = match all.iter().any(|backup| backup.clean) {
+        true => [last(false, 1), last(true, 1)].concat(),
+        false => last(false, NEVER_CLEAN),
+    };
+    let is_last = |backup: &Weighed| last.contains(&backup.id.as_str());
     let mut oldest_first: Vec<&Weighed> = all.iter().collect();
     oldest_first.sort_by(|a, b| latest(a).cmp(&latest(b)));
     oldest_first.retain(|backup| !backup.kept && !is_last(backup));
