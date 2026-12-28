@@ -28,6 +28,8 @@ use crate::import::Seen;
 use crate::install::{HOLDER, forget_core};
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
+use crate::reach::forget_reach;
+use crate::rights;
 use crate::run::{DEFAULT_PORT, Records, can_start_in, listed_port};
 use crate::{Error, Result};
 
@@ -310,12 +312,26 @@ impl NewFolders {
     /// Only what this call saw itself make is remembered: what someone else made
     /// meanwhile is never removed.
     pub(crate) fn make(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.make_by(dir, |folder| std::fs::create_dir(folder))
+    }
+
+    /// [`Self::make`] on the way to a folder the user chose: a folder right
+    /// below a drive is made for this user and administrators alone.
+    pub(crate) fn make_chosen(&mut self, paths: &Paths, dir: &Path) -> std::io::Result<()> {
+        self.make_by(dir, |folder| rights::make_folder(paths, folder))
+    }
+
+    fn make_by(
+        &mut self,
+        dir: &Path,
+        create: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let missing: Vec<&Path> = dir
             .ancestors()
             .take_while(|folder| is_missing(folder))
             .collect();
         for folder in missing.into_iter().rev() {
-            match std::fs::create_dir(folder) {
+            match create(folder) {
                 Ok(()) => self.0.push(folder.to_path_buf()),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -484,7 +500,8 @@ impl Store {
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
         check_not_ours(&self.paths, &dir)?;
         let mut made = NewFolders::default();
-        made.make(&dir).map_err(io_error(&dir))?;
+        made.make_chosen(&self.paths, &dir)
+            .map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
         check_not_ours(&self.paths, &dir)?;
@@ -593,6 +610,8 @@ impl Store {
         let mut with_new_id = None;
         let result = (|| {
             crate::import::check_suitable(&self.paths, &self.settings().servers_dir, &dir)?;
+            // A server in a folder that cannot be written to could not run.
+            rights::check(&self.paths, &dir, rights::Use::Import)?;
             let config: ServerConfig = parse_json(&file, &before)?;
             if !can_start_in(&dir, &config.launch) {
                 return Err(Error::PathTooLong(dir.clone()));
@@ -657,6 +676,13 @@ impl Store {
     pub(crate) fn unless_has<T>(&self, id: &str, work: impl FnOnce() -> T) -> Option<T> {
         let state = self.lock();
         (!state.entries.iter().any(|entry| same_id(&entry.id, id))).then(work)
+    }
+
+    /// Runs `work` if a listed server has the id. It stays listed until `work`
+    /// is done.
+    pub(crate) fn if_listed<T>(&self, id: &str, work: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        state.entries.iter().any(|entry| entry.id == id).then(work)
     }
 
     /// Whether a server could be listed at `dir`, a resolved path that need not
@@ -976,6 +1002,7 @@ impl Store {
         // noted anew.
         let _ = forget_core(&self.paths.state, &removed.id);
         forget_undo(&self.paths.state, &removed.id);
+        forget_reach(&self.paths.state, &removed.id);
         Ok(())
     }
 

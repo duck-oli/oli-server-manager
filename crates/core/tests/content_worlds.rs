@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{Unwritable, config, fake_server, free_port, java_exe};
 use restore::{PATIENCE, Place, all_in, differences, noise, write};
 
 struct Sandbox {
@@ -706,6 +706,29 @@ async fn a_server_that_is_on_is_stopped_only_if_that_was_said() {
     let ended = fs::read(dir.join("world/region.mca")).unwrap();
     let held = sandbox.held("a", &backups[0].id, "world/region.mca");
     assert_eq!(held, Some(ended));
+}
+
+/// Without a folder for its backups yet, and with none that could be made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_is_not_stopped_for_a_backup_folder_that_cannot_be_made() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add_fake("a");
+    write(&dir, "other/level.dat", b"the other one");
+    sandbox.run("a", &dir).await;
+    // Where the backups go unless the user chooses.
+    let servers = sandbox.dir.path().join("locked");
+    let _locked = Unwritable::new(&servers);
+    let store = &sandbox.place.ctx.store;
+    let mut app = store.settings();
+    app.servers_dir = servers;
+    store.save_settings(&app).unwrap();
+
+    let used = sandbox.place.backups.use_world("a", "other", true).await;
+
+    assert!(matches!(used, Err(Error::NoRights(_))), "{used:?}");
+    let state = sandbox.state("a");
+    assert!(matches!(state, RunState::Running { .. }), "{state:?}");
+    assert!(!settings(&dir).contains("level-name"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

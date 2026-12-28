@@ -31,7 +31,7 @@ pub use init::{InitLimits, SettingsSource, init_settings};
 pub use properties::{Properties, load, save_changes};
 
 /// The largest settings file that is read.
-const MAX_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// How deep maps and lists may be inside one another.
 const MAX_DEPTH: usize = 64;
 /// The longest key.
@@ -972,7 +972,7 @@ fn missing(path: &Path) -> Error {
 
 /// `read_file` for a file that is shown or edited: one that is a link, or behind
 /// one, is refused.
-fn read_own(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_own(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     match reach(dir, name) {
         Ok(_kept) => read_with(dir, name, open_plain),
         // The folder it would be in is not there either.
@@ -1032,6 +1032,18 @@ fn rewrite<T>(
     dir: &Path,
     relative: &str,
     mut make: impl FnMut(Option<&[u8]>) -> Result<(T, Vec<u8>)>,
+    before_replace: impl FnMut(),
+) -> Result<T> {
+    let make = |before: Option<&[u8]>| make(before).map(|(made, after)| (made, Some(after)));
+    rewrite_or_leave(dir, relative, make, before_replace)
+}
+
+/// [`rewrite`] where `make` may find nothing to write: then the file is left as
+/// it is, also one that is not there.
+pub(crate) fn rewrite_or_leave<T>(
+    dir: &Path,
+    relative: &str,
+    mut make: impl FnMut(Option<&[u8]>) -> Result<(T, Option<Vec<u8>>)>,
     mut before_replace: impl FnMut(),
 ) -> Result<T> {
     // Nothing is left half done when a holder panics, so poison is ignored.
@@ -1053,6 +1065,9 @@ fn rewrite<T>(
     for _ in 0..ATTEMPTS {
         let before = read_own(dir, relative)?;
         let (made, after) = make(before.as_deref())?;
+        let Some(after) = after else {
+            return Ok(made);
+        };
         if before.as_ref() == Some(&after) {
             return Ok(made);
         }

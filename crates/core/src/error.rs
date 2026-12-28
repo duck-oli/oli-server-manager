@@ -7,6 +7,8 @@ use crate::config::ParseError;
 use crate::files::LockReason;
 use crate::places::{Kind, Refused};
 use crate::plans::BadSchedule;
+use crate::reach::NotAllowed;
+use crate::rights::{Never, Use};
 
 /// What helps where the worlds of a backup do not go back alone, see
 /// [`Error::WorldOfOtherKind`].
@@ -365,6 +367,9 @@ pub enum Error {
     /// A `level.dat` that cannot be read as one.
     #[error("{0} cannot be read as the file of a world")]
     BadLevelFile(PathBuf),
+    /// A list of players that cannot be read, which nothing is written to.
+    #[error("the list {file} cannot be read")]
+    ListUnreadable { file: &'static str },
     /// A world the settings have the server open, or that is open now, so it is
     /// not deleted.
     #[error("the world is in use")]
@@ -404,6 +409,27 @@ pub enum Error {
     /// written yet. Nothing else is changed in the server before it is.
     #[error("what is noted of the modpack of {0} is not settled")]
     PackUnsettled(String),
+    /// The firewall of Windows was not told to let friends in.
+    #[error("the firewall was not changed: {0:?}")]
+    Firewall(NotAllowed),
+    /// Only an administrator may write in the folder, and can give it to the
+    /// user: see [`crate::rights::allow`]. Nothing was begun.
+    #[error("a folder needs rights")]
+    NeedsRights { folder: PathBuf, what: Use },
+    /// The folder is one that is never given to a user.
+    #[error("a folder is never given: {0:?}")]
+    NoRights(Never),
+    /// The folder cannot be written to although an administrator agreed, as when
+    /// a virus scanner guards it.
+    #[error("the rights of a folder were not changed")]
+    RightsNotTaken,
+    /// As [`Error::RightsNotTaken`], and what was begun could not be taken back:
+    /// a new folder is left, or an entry in the list of one that was there.
+    #[error("the rights of a folder were not put back")]
+    RightsNotPutBack,
+    /// The user said no when Windows asked about a folder.
+    #[error("rights for a folder were not allowed")]
+    RightsDeclined,
 }
 
 impl Error {
@@ -507,6 +533,7 @@ impl Error {
             Error::CoreUnsettled(_) => "core unsettled",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
+            Error::ListUnreadable { .. } => "list unreadable",
             Error::WorldInUse => "world in use",
             Error::BadArchive(_) => "bad archive",
             Error::BadPack => "bad pack",
@@ -516,6 +543,19 @@ impl Error {
             Error::PackOfAnother => "pack of another",
             Error::ContentWaits(_) => "content waits",
             Error::PackUnsettled(_) => "pack unsettled",
+            Error::Firewall(why) => match why {
+                NotAllowed::Managed => "firewall is managed",
+                NotAllowed::AllBlocked => "firewall blocks all",
+                NotAllowed::OtherRule => "firewall has another rule",
+                NotAllowed::ThisJava => "firewall blocks this java",
+                NotAllowed::JavaPlace => "no firewall rule for this java",
+                NotAllowed::Failed => "firewall",
+            },
+            Error::NeedsRights { .. } => "needs rights",
+            Error::NoRights(_) => "no rights",
+            Error::RightsNotTaken => "rights not taken",
+            Error::RightsNotPutBack => "rights not put back",
+            Error::RightsDeclined => "rights declined",
         }
     }
 }

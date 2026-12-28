@@ -28,11 +28,13 @@ use crate::files::handles::{
 use crate::http::long_path;
 use crate::install::private;
 use crate::paths::{Paths, simplified};
+use crate::rights::{self, Need, Never, Use};
 use crate::run::Records;
 use crate::store::{
     AppSettings, Listed, NewFolders, RUN_FILE, Relation, SETTINGS_FILE, Store, find_related,
     folder_key, holds_server, listed_in, log_kept, read_json, write_json,
 };
+use crate::update::EXE;
 use crate::{Error, Result};
 
 /// The app's own folder where the user has it keep Java.
@@ -44,6 +46,9 @@ pub const CACHE_FOLDER: &str = "cache";
 const LONG_JAVA_FOLDER: &str = "oli-server-manager-java";
 const LONG_CACHE_FOLDER: &str = "oli-server-manager-cache";
 const FILE: &str = "places.json";
+/// The folders the installer's one folder has the program and new servers in.
+const PROGRAM_FOLDER: &str = "app";
+const SERVERS_FOLDER: &str = "servers";
 /// What the app writes beside its folders, see the manager's `notices`.
 const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 /// How long what something holds is waited for. Virus scanners do that for a while.
@@ -642,6 +647,47 @@ fn has_content(path: &Path) -> bool {
     }
 }
 
+/// Whether the folder at `path` is not one of another program: it is not there,
+/// is empty, holds the program, or holds a folder of the app's own already.
+fn is_nobody_elses(path: &Path) -> bool {
+    let own = [
+        JAVA_FOLDER,
+        CACHE_FOLDER,
+        LONG_JAVA_FOLDER,
+        LONG_CACHE_FOLDER,
+    ];
+    is_apps_folder(path) || own.iter().any(|name| path.join(name).is_dir())
+}
+
+/// Whether the folder at `one` is the app's as the one folder of the installer, or
+/// can become it: it holds the program, or nothing but folders under the names the
+/// app gives its own, as after a removal that left the worlds. A link is none of
+/// them, and an `app` without the program in it is another program's.
+fn is_apps_folder(one: &Path) -> bool {
+    if one.join(PROGRAM_FOLDER).join(EXE).is_file() {
+        return true;
+    }
+    let laid = [
+        PROGRAM_FOLDER,
+        SERVERS_FOLDER,
+        JAVA_FOLDER,
+        CACHE_FOLDER,
+        LONG_JAVA_FOLDER,
+        LONG_CACHE_FOLDER,
+    ];
+    let ours = |entry: std::fs::DirEntry| {
+        let name = entry.file_name();
+        laid.iter().any(|laid| name.eq_ignore_ascii_case(laid))
+            && std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|found| found.is_dir() && !is_link(&found))
+            && !(name.eq_ignore_ascii_case(PROGRAM_FOLDER) && has_content(&entry.path()))
+    };
+    match std::fs::read_dir(one) {
+        Ok(mut entries) => entries.all(|entry| entry.is_ok_and(ours)),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    }
+}
+
 /// A pre-existing directory may be replaced only if it is empty. A second
 /// process that wins creation of the new name never grants us ownership.
 fn clear_empty(path: &Path, kind: Kind) -> Result<()> {
@@ -759,6 +805,10 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     if let Some(server) = running(paths)? {
         return Err(Error::BadPlace(Refused::Runs(server)));
     }
+    // Before anything is moved or made.
+    if let Some(to) = &to {
+        rights::check(paths, to, kind.into())?;
+    }
     let source_roots = roots(app, kind, current.as_deref());
     let leaves = chosen.owned(kind).map_or_else(
         || -> Result<Vec<Owned>> {
@@ -833,7 +883,7 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     let destination = &comes[0];
     let above = destination.parent().unwrap_or(app);
     let mut parents = NewFolders::default();
-    parents.make(above).map_err(io_error(above))?;
+    parents.make_chosen(paths, above).map_err(io_error(above))?;
     let _above = Owned::read(above)?.pin()?;
     clear_empty(destination, kind)?;
     if let Some(source) = source {
@@ -1041,6 +1091,15 @@ fn running(paths: &Paths) -> Result<Option<String>> {
     Ok(Some(name.unwrap_or(id)))
 }
 
+impl From<Kind> for Use {
+    fn from(kind: Kind) -> Use {
+        match kind {
+            Kind::Java => Use::Java,
+            Kind::Cache => Use::Cache,
+        }
+    }
+}
+
 impl From<Kind> for Spot {
     fn from(kind: Kind) -> Spot {
         match kind {
@@ -1086,6 +1145,21 @@ impl Spots {
             Kind::Cache => &self.cache,
         }
     }
+
+    /// These, where an empty place stays as it is in `present`: what the installer
+    /// hands over for an installation that is there.
+    pub fn keeping(mut self, present: &Spots) -> Spots {
+        for (place, now) in [
+            (&mut self.servers, &present.servers),
+            (&mut self.java, &present.java),
+            (&mut self.cache, &present.cache),
+        ] {
+            if place.as_os_str().is_empty() {
+                place.clone_from(now);
+            }
+        }
+        self
+    }
 }
 
 /// The places when the installer is given one folder: the program in `app`, new servers
@@ -1103,15 +1177,23 @@ pub fn in_one_folder(folder: &Path, name: &str) -> Result<Spots> {
     // Without a slash at the end.
     let one: PathBuf = one.components().collect();
     Ok(Spots {
-        program: Some(one.join("app")),
-        servers: one.join("servers"),
+        program: Some(one.join(PROGRAM_FOLDER)),
+        servers: one.join(SERVERS_FOLDER),
         java: one.clone(),
         cache: one,
     })
 }
 
-/// Fails if the places in `wanted` cannot be taken: `BadPlace` says why. Only what
-/// differs from `present` is looked at, so that what the user has is never refused.
+/// Fails if the places in `wanted` cannot be taken: `BadPlace` says why, and
+/// `NeedsRights` or `NoRights` that it takes an administrator to write where a
+/// place is to go. Only what differs from `present` is looked at, so that what the
+/// user has is never refused.
+///
+/// The one folder of the installer is the one the program's folder is in. Where it
+/// lies right among the programs or right below a drive, the places in it are taken
+/// as Java and the cache are, and it is the folder an administrator can give. A new
+/// or empty one among the programs takes that also where this process has
+/// administrator rights itself, see `rights::check_elevated`.
 pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
     let refuse = |why| Err(Error::BadPlace(why));
     // Each with the folder that is really used, and whether it is another one.
@@ -1153,18 +1235,81 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         }
     }
 
+    // The one folder of the installer.
+    let one = wanted.program.as_deref().and_then(Path::parent);
+    let is_one = |folder: &Path| one.is_some_and(|one| same_name(one, folder));
+    // As the installer wrote it, however a place in it was resolved since.
+    let one_if = |named: &Path| one.filter(|one| same_name(one, named));
+    // Where a place is to go and Windows denies it.
+    let mut denied = Vec::new();
     for (spot, path, _) in spots.iter().filter(|(.., other)| *other) {
         if !path.is_absolute() {
             return refuse(Refused::NotFull(*spot));
         }
+        // For Java and the cache the app makes a folder of its own in the one the
+        // user chose, which is the one an administrator can give. So it is for the
+        // program and the servers in the one folder of the installer.
+        let given = match spot {
+            Spot::Java => path
+                .parent()
+                .map(|parent| (one_if(&wanted.java).unwrap_or(parent), Use::Java)),
+            Spot::Cache => path
+                .parent()
+                .map(|parent| (one_if(&wanted.cache).unwrap_or(parent), Use::Cache)),
+            Spot::Program | Spot::Servers => path
+                .parent()
+                .filter(|parent| is_one(parent))
+                .map(|parent| (parent, Use::Program)),
+            _ => None,
+        };
         let locked: Vec<&Path> = base.protected.locked.iter().map(PathBuf::as_path).collect();
         let inside = |_, relation| relation != Relation::Within;
-        if find_related(path, &locked, usize::MAX, inside).is_some() {
+        // Among the programs a folder can be given, and one that is nobody
+        // else's taken. One that cannot be written to is for the question of
+        // rights below.
+        if find_related(path, &locked, usize::MAX, inside).is_some()
+            && !given.is_some_and(|(parent, what)| {
+                let ours = match what {
+                    // Only right among the programs, and only the app's own.
+                    Use::Program => {
+                        rights::is_right_among_programs(base, parent)
+                            && (is_apps_folder(parent) || rights::is_denied(parent, what))
+                    }
+                    _ => is_nobody_elses(parent) || rights::is_denied(parent, what),
+                };
+                rights::is_among_programs(base, parent) && ours
+            })
+        {
+            // Of a one folder that is never given, the words of that say better why.
+            // Asked without trying anything in a folder of Windows.
+            if let Some((parent, _)) = given
+                && is_one(parent)
+            {
+                match rights::need(base, parent, Use::Program) {
+                    Need::Never(why) => return Err(Error::NoRights(why)),
+                    // What could be given is a folder on the way to it: it lies
+                    // deeper among the programs than what is given.
+                    Need::Rights => return Err(Error::NoRights(Never::Deeper)),
+                    Need::Nothing => {}
+                }
+            }
             return refuse(Refused::Locked(*spot));
         }
         match path.ancestors().find(|folder| folder.exists()) {
             None => return refuse(Refused::NoDrive(*spot)),
-            Some(there) if !can_write(there) => return refuse(Refused::Locked(*spot)),
+            Some(there) if !can_write(there) => {
+                let Some((parent, what)) = given else {
+                    return refuse(Refused::Locked(*spot));
+                };
+                match rights::try_folder(there) {
+                    // The top of a drive takes folders from a user, and no files.
+                    Ok(()) if rights::is_drive(base, there) && !same_name(there, parent) => {}
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                        denied.push((*spot, parent.to_path_buf(), what));
+                    }
+                    _ => return refuse(Refused::Locked(*spot)),
+                }
+            }
             Some(_) => {}
         }
         // The app would go to the Recycle Bin with the server.
@@ -1199,10 +1344,9 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         }
     }
 
-    if moved.is_empty() {
-        return Ok(());
-    }
-    if let Some(server) = running(base)? {
+    if !moved.is_empty()
+        && let Some(server) = running(base)?
+    {
         return refuse(Refused::Runs(server));
     }
     for kind in moved {
@@ -1223,7 +1367,26 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
             Owned::read(&root)?;
         }
     }
-    Ok(())
+    // Last, so that Windows is not asked about a folder that is refused anyway.
+    // The installer has it asked about its one folder alone: what another takes
+    // rights for is refused, before anyone is asked anything.
+    if one.is_some()
+        && let Some((spot, folder, what)) = denied.iter().find(|(_, folder, _)| !is_one(folder))
+    {
+        if let Err(never @ Error::NoRights(_)) = rights::check(base, folder, *what) {
+            return Err(never);
+        }
+        return refuse(Refused::Locked(*spot));
+    }
+    if let Some((spot, folder, what)) = denied.first() {
+        rights::check(base, folder, *what)?;
+        // Not a matter of rights, such as on a share.
+        return refuse(Refused::Locked(*spot));
+    }
+    match one {
+        Some(one) => rights::check_elevated(base, one),
+        None => Ok(()),
+    }
 }
 
 /// Takes the places the user chose in the installer, with what is in those of before.
@@ -1254,19 +1417,17 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
     }
     let mut present = Spots::present(base);
     let given = wanted;
-    let mut wanted = wanted.clone();
-    for (place, now) in [
-        (&mut wanted.servers, &present.servers),
-        (&mut wanted.java, &present.java),
-        (&mut wanted.cache, &present.cache),
-    ] {
-        if place.as_os_str().is_empty() {
-            place.clone_from(now);
-        }
-    }
-    let wanted = &wanted;
+    let wanted = &wanted.clone().keeping(&present);
     present.program.clone_from(&wanted.program);
     check(base, &present, wanted)?;
+    // The one folder is made before the program is laid into it: right below a
+    // drive every account of the PC could change it otherwise.
+    let mut made = NewFolders::default();
+    if let Some(one) = wanted.program.as_deref().and_then(Path::parent)
+        && one.is_absolute()
+    {
+        made.make_chosen(base, one).map_err(io_error(one))?;
+    }
     if matches!(Chosen::read(&base.app), Err(Error::PlacesDamaged)) {
         // What was chosen here counts, and the other one is kept to be looked at.
         let file = file_of(&base.app);
@@ -1285,7 +1446,7 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
         let parent = wanted.of(kind);
         let same = same_name(present.of(kind), parent);
         if same {
-            make_parent_again(&base.app, kind);
+            make_parent_again(base, kind);
         }
         match change(base, kind, parent) {
             // A drive that is away now is no reason not to install.
@@ -1299,14 +1460,15 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
         settings.servers_dir.clone_from(&wanted.servers);
         store.save_settings(&settings)?;
     }
+    made.done();
     Ok(())
 }
 
 /// A chosen folder that was empty after a removal goes with it, such as the one folder
 /// of the installer. It is made again, but only on the drive the app's folder was on:
 /// the drive can be away, and another can have its letter.
-fn make_parent_again(app: &Path, kind: Kind) {
-    let Ok(chosen) = Chosen::read(app) else {
+fn make_parent_again(base: &Paths, kind: Kind) {
+    let Ok(chosen) = Chosen::read(&base.app) else {
         return;
     };
     let Some(choice) = chosen.choice(kind) else {
@@ -1316,10 +1478,12 @@ fn make_parent_again(app: &Path, kind: Kind) {
         return;
     }
     let there = choice.parent.ancestors().find(|there| there.exists());
-    if there.is_some_and(|there| Owned::read(there).is_ok_and(|there| there.id.0 == choice.id.0))
-        && std::fs::create_dir_all(&choice.parent).is_err()
-    {
-        tracing::warn!("cannot make a folder the user chose again");
+    if there.is_some_and(|there| Owned::read(there).is_ok_and(|there| there.id.0 == choice.id.0)) {
+        let mut made = NewFolders::default();
+        match made.make_chosen(base, &choice.parent) {
+            Ok(()) => made.done(),
+            Err(_) => tracing::warn!("cannot make a folder the user chose again"),
+        }
     }
 }
 
@@ -1550,8 +1714,13 @@ fn program_link_target(path: &Path) -> Result<PathBuf> {
     Err(Error::UnsafeFolder(path))
 }
 
-/// Makes a file that Windows removes as soon as it is closed.
+/// Whether files can be made in `folder`.
 pub fn can_write(folder: &Path) -> bool {
+    try_write(folder).is_ok()
+}
+
+/// Makes a file that Windows removes as soon as it is closed.
+pub(crate) fn try_write(folder: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt as _;
     // GENERIC_WRITE and DELETE, and FILE_FLAG_DELETE_ON_CLOSE.
     const ACCESS: u32 = 0x4000_0000 | 0x0001_0000;
@@ -1563,8 +1732,8 @@ pub fn can_write(folder: &Path) -> bool {
         .create_new(true)
         .access_mode(ACCESS)
         .custom_flags(DELETE_ON_CLOSE)
-        .open(folder.join(name))
-        .is_ok()
+        .open(folder.join(name))?;
+    Ok(())
 }
 
 #[cfg(test)]

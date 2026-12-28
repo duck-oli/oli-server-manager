@@ -26,6 +26,8 @@ use mcsm_core::{
     model::JavaVendor,
     places::{Kind, Refused, Spot},
     plans::BadSchedule,
+    reach::NotAllowed,
+    rights::{Never, Use},
     run::{Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -534,8 +536,30 @@ fn every_error() -> Vec<Error> {
         Error::CoreUnsettled("oak".into()),
         Error::CoreDamaged,
         Error::BadLevelFile(path()),
+        Error::ListUnreadable { file: "ops.json" },
         Error::WorldInUse,
         Error::BadArchive(name()),
+        Error::Firewall(NotAllowed::Managed),
+        Error::Firewall(NotAllowed::AllBlocked),
+        Error::Firewall(NotAllowed::OtherRule),
+        Error::Firewall(NotAllowed::ThisJava),
+        Error::Firewall(NotAllowed::JavaPlace),
+        Error::Firewall(NotAllowed::Failed),
+        Error::NeedsRights {
+            folder: path(),
+            what: Use::Servers,
+        },
+        Error::NoRights(Never::Drive),
+        Error::NoRights(Never::System),
+        Error::NoRights(Never::OtherUser),
+        Error::NoRights(Never::OthersFiles),
+        Error::NoRights(Never::Link),
+        Error::NoRights(Never::NotThisPc),
+        Error::NoRights(Never::Deeper),
+        Error::NoRights(Never::Server),
+        Error::RightsNotTaken,
+        Error::RightsNotPutBack,
+        Error::RightsDeclined,
     ]
     .into_iter()
     .chain(
@@ -600,6 +624,53 @@ fn a_folder_that_is_in_the_way_is_named() {
         let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
         assert!(notice.what.contains(name), "{}", notice.what);
     }
+}
+
+#[test]
+fn what_is_said_about_the_rights_of_a_folder_is_the_table_of_the_design() {
+    let said = |error: Error| {
+        let notice = explain(&error);
+        format!("{} {}", notice.what, notice.fix)
+    };
+    let not_allowed = Error::NeedsRights {
+        folder: PathBuf::from(SECRET),
+        what: Use::Java,
+    };
+    assert_eq!(
+        said(not_allowed),
+        "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다. 다시 시도하거나 다른 폴더를 고르세요."
+    );
+    for why in [
+        Never::Drive,
+        Never::System,
+        Never::OtherUser,
+        Never::OthersFiles,
+        Never::Link,
+        Never::NotThisPc,
+        Never::Deeper,
+    ] {
+        assert_eq!(
+            said(Error::NoRights(why)),
+            "Windows가 쓰는 폴더입니다. 다른 폴더를 고르세요."
+        );
+    }
+    assert_eq!(
+        said(Error::NoRights(Never::Server)),
+        "이 폴더에는 쓸 수 없습니다. 서버를 다른 폴더로 옮긴 뒤 불러오세요."
+    );
+    // What the run could not take back is told by the same words.
+    for error in [Error::RightsNotTaken, Error::RightsNotPutBack] {
+        assert_eq!(
+            said(error),
+            "이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요."
+        );
+    }
+    // A no to Windows is not any stop of a piece of work.
+    assert_eq!(
+        said(Error::RightsDeclined),
+        "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다. 다시 시도하거나 다른 폴더를 고르세요."
+    );
+    assert_ne!(said(Error::RightsDeclined), said(Error::Cancelled));
 }
 
 #[test]

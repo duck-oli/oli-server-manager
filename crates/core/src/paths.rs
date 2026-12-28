@@ -14,6 +14,8 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::GUID;
 
 use crate::places::Chosen;
+#[cfg(test)]
+use crate::rights::Elevation;
 use crate::{APP_ID, Error, Result};
 
 /// Longest folder name made from a server name, in characters. Server folders
@@ -53,6 +55,14 @@ pub struct Paths {
     pub(crate) chosen: Chosen,
     /// Folders of the user and of Windows that are never a server's.
     pub protected: Protected,
+    /// A folder that stands for a drive of a PC of its own where rights are
+    /// asked about: a temporary folder is never right on one. In the tests only,
+    /// so that no setting and no command line reaches it.
+    #[cfg(test)]
+    pub(crate) stand_in: Option<PathBuf>,
+    /// How setup runs on that PC: with administrator rights or without.
+    #[cfg(test)]
+    pub(crate) elevation: Elevation,
 }
 
 /// Trashing a server takes its whole folder along, so these cannot be one.
@@ -141,6 +151,10 @@ impl Paths {
                 trees: Vec::new(),
                 locked: Vec::new(),
             },
+            #[cfg(test)]
+            stand_in: None,
+            #[cfg(test)]
+            elevation: Elevation::AsUsual,
         }
     }
 }
@@ -258,7 +272,7 @@ pub(crate) fn simplified(path: PathBuf) -> PathBuf {
 }
 
 /// Whether Windows reads this name, before any extension, as a device.
-fn is_device(stem: &str) -> bool {
+pub(crate) fn is_device(stem: &str) -> bool {
     let stem = stem.trim_end().to_ascii_uppercase();
     if matches!(
         stem.as_str(),

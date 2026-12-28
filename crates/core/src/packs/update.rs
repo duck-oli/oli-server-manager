@@ -355,7 +355,7 @@ impl Backups {
         let contents = &self.ctx.contents;
         // Not over what waits for the next start.
         drop(contents.refuse_waiting(id)?);
-        self.ctx.store.with_server(id, |server| {
+        let looked = self.ctx.store.with_server(id, |server| {
             if is_unfinished(state, id, &server.dir) {
                 return Err(Error::RestoreUnfinished(id.to_string()));
             }
@@ -370,7 +370,11 @@ impl Backups {
                 servers: self.ctx.store.settings().servers_dir,
                 dir: server.dir.clone(),
             })
-        })
+        })?;
+        // All of the server is backed up before its pack is exchanged: nothing
+        // is fetched or stopped if that takes rights.
+        self.ask_for_backup_folder(id)?;
+        Ok(looked)
     }
 }
 

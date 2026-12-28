@@ -900,6 +900,7 @@ fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
         layout: Arc::new(LayoutStore::open(paths)),
         plans: Arc::new(PlanStore::open(paths)),
         cores: Cores::open(paths),
+        reach: mcsm_core::reach::Reach::open(paths),
         paths: paths.clone(),
         http,
     })
@@ -3531,6 +3532,12 @@ impl Hands for Joined {
 
     fn restart_over(&self, id: &str) {
         self.stays_off(id);
+    }
+
+    async fn ask_before_stop(&self, id: &str) -> Result<()> {
+        let _in_hand = InHand::of(self);
+        self.until_ready().await;
+        self.backups.check_before_stop(id).await
     }
 
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {

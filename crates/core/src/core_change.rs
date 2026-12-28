@@ -315,6 +315,9 @@ impl Backups {
         if looked.seen != seen {
             return Err(Error::Changing(id.to_string()));
         }
+        // All of the server is backed up before its core is exchanged: nothing
+        // is fetched if that takes rights.
+        self.ask_ahead(id).await?;
         let tools = Tools::from(&self.ctx);
         let want = CoreWant {
             kind: wish.kind,

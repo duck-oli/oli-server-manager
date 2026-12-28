@@ -14,6 +14,7 @@ pub mod content;
 pub mod copy;
 pub mod core_change;
 pub mod cores;
+pub mod elevated;
 pub mod error;
 mod exchange;
 pub mod files;
@@ -31,10 +32,13 @@ pub mod net_agent;
 mod output;
 pub mod packs;
 pub mod paths;
+pub mod people;
 pub mod ping;
 pub mod places;
 pub mod plans;
 pub mod provider;
+pub mod reach;
+pub mod rights;
 pub mod run;
 pub mod schedule;
 pub mod store;
@@ -56,4 +60,5 @@ pub struct CoreCtx {
     pub plans: Arc<plans::PlanStore>,
     pub cores: Arc<cores::Cores>,
     pub contents: Arc<content::Contents>,
+    pub reach: Arc<reach::Reach>,
 }

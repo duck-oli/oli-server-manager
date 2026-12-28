@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::keep::{copy_checked, keep};
-use super::{Applied, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at};
+use super::{
+    Applied, Draft, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at,
+};
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
 use crate::backup::world::{path_of, resolved};
@@ -132,6 +134,29 @@ impl Contents {
             .await;
         self.tell();
         applied
+    }
+
+    /// A change is backed up for when it is done, now or before the next
+    /// start. Where the folder for that takes rights, this says so before
+    /// anything is fetched or noted, unless nothing would be left to do.
+    pub(super) async fn ask_for_backup(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+        drafts: &[Draft],
+    ) -> Result<()> {
+        // A plan that cannot be read is told when the change is done.
+        if drafts.is_empty() || !self.backs_up(backups, id).await.unwrap_or(false) {
+            return Ok(());
+        }
+        let Err(why) = backups.ask_ahead(id).await else {
+            return Ok(());
+        };
+        let held = self.held(id);
+        let _changing = held.changing.lock().await;
+        let (of, kept, drafts) = (id.to_string(), held.clone(), drafts.to_vec());
+        let waits = self.blocking(move |contents| contents.leaves_waiting(&of, &kept, drafts));
+        if waits.await { Err(why) } else { Ok(()) }
     }
 
     /// Whether the server makes automatic backups. A plan that is there and

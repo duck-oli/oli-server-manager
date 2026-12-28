@@ -32,6 +32,7 @@ use crate::jobs::JobState;
 use crate::model::Server;
 use crate::paths::{BACKUPS_DIR, simplified};
 use crate::plans::BackupPlan;
+use crate::rights::{self, Use};
 use crate::run::{FreeDisk, RunState, Supervisor};
 use crate::store::{Changing, NewFolders, persist, write_atomic};
 use crate::{CoreCtx, Error, Result, exchange, metrics};
@@ -370,6 +371,26 @@ impl Backups {
         self.auto_of(id, cause, false).await
     }
 
+    /// [`Self::ask_for_backup_folder`] before a server is stopped that is to be
+    /// backed up while it is off. Fails only for lack of rights, which is told
+    /// as the backup it stands for, and nothing is to be stopped then. What
+    /// else is wrong the backup tells itself.
+    pub async fn check_before_stop(self: &Arc<Self>, id: &str) -> Result<()> {
+        match self.ask_ahead(id).await {
+            Err(error @ (Error::NeedsRights { .. } | Error::NoRights(_))) => {
+                Job::begin(&self.board, id, Work::Auto).end(Some(&error));
+                Err(error)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::ask_for_backup_folder`] for a task.
+    pub(crate) async fn ask_ahead(self: &Arc<Self>, id: &str) -> Result<()> {
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || this.ask_for_backup_folder(&id)).await
+    }
+
     /// Makes a whole backup.
     pub async fn manual(self: &Arc<Self>, id: &str, note: &str) -> Result<FullMade> {
         let (server, note) = (id.to_string(), note.to_string());
@@ -559,7 +580,12 @@ impl Backups {
             let now = this.ctx.plans.get(&server)?.backup.dir;
             let stays_in = |to: &Path| now.as_ref().is_some_and(|now| is_same_folder(to, now));
             match plan.dir.clone() {
-                Some(to) if is_moving || !stays_in(&to) => Ok(Some((plan, to))),
+                Some(to) if is_moving || !stays_in(&to) => {
+                    // Asked here too, so that no job is begun for a folder that
+                    // takes rights.
+                    this.check_new_folder(&to)?;
+                    Ok(Some((plan, to)))
+                }
                 _ => {
                     // This does not wait for a backup that is being made.
                     this.write_plan(&server, &plan, None)?;
@@ -1199,6 +1225,30 @@ impl Backups {
         }
     }
 
+    /// Asks for the folder the next backup of a server is made in, so that
+    /// work which backs up on the way can say that it takes rights before it
+    /// stops or fetches anything. Nothing is made. Of a server that has its
+    /// folder nothing is asked: with backups in it that one is never given, and
+    /// the backup fails as it would.
+    pub(crate) fn ask_for_backup_folder(&self, id: &str) -> Result<()> {
+        if self.ctx.plans.get(id)?.backup.dir.is_some() {
+            return Ok(());
+        }
+        self.ctx.store.with_server(id, |server| {
+            let servers = self.ctx.store.settings().servers_dir;
+            self.check_new_folder(&place::default_dir(&servers, &server.config.name))
+        })
+    }
+
+    /// Whether a new backup folder at `dir` takes rights. One that is refused
+    /// anyway is refused, and not asked about.
+    fn check_new_folder(&self, dir: &Path) -> Result<()> {
+        rights::check(&self.ctx.paths, dir, Use::Backups).or_else(|why| {
+            place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+            Err(why)
+        })
+    }
+
     /// Makes the default folder and notes it in the plan.
     fn first_home(&self, id: &str) -> Result<Arc<Home>> {
         self.ctx.store.with_server(id, |server| {
@@ -1214,12 +1264,17 @@ impl Backups {
     /// Makes a backup folder, which goes again unless it is moved into.
     fn make_home(&self, server: &Server, dir: &Path) -> Result<NewHome> {
         place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+        // Before the folder is made, and before a server is told anything for a
+        // backup that could not be kept.
+        rights::check(&self.ctx.paths, dir, Use::Backups)?;
         let mut folders = NewFolders::default();
-        folders.make(dir).map_err(|error| match error.kind() {
-            ErrorKind::StorageFull => Error::DiskFull { need: None },
-            ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),
-            _ => Error::BackupPlace(BadPlace::NotWritable),
-        })?;
+        folders
+            .make_chosen(&self.ctx.paths, dir)
+            .map_err(|error| match error.kind() {
+                ErrorKind::StorageFull => Error::DiskFull { need: None },
+                ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),
+                _ => Error::BackupPlace(BadPlace::NotWritable),
+            })?;
         let had_record = std::fs::symlink_metadata(dir.join(RECORD)).is_ok();
         let home = Home::create(dir, server)?;
         Ok(NewHome {
@@ -2336,6 +2391,12 @@ fn again(error: &Error) -> Error {
         Error::NotSaved(id) => Error::NotSaved(id.clone()),
         Error::SavingMayBeOff(id) => Error::SavingMayBeOff(id.clone()),
         Error::BackupPlace(why) => Error::BackupPlace(*why),
+        // With the folder, for whoever offers to have it given.
+        Error::NeedsRights { folder, what } => Error::NeedsRights {
+            folder: folder.clone(),
+            what: *what,
+        },
+        Error::NoRights(why) => Error::NoRights(*why),
         Error::NoWorld => Error::NoWorld,
         Error::WorldIsLink(name) => Error::WorldIsLink(name.clone()),
         Error::WorldChanging(name) => Error::WorldChanging(name.clone()),
@@ -2370,7 +2431,7 @@ fn again(error: &Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc;
 
     use super::*;
@@ -2381,10 +2442,15 @@ mod tests {
     use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
     use crate::paths::Paths;
     use crate::plans::PlanStore;
+    use crate::rights::testing::{self, Locked};
     use crate::store::Store;
 
     fn one_server(root: &Path) -> Arc<Backups> {
-        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        one_server_with(Paths::with_roots(&root.join("home"), &root.join("local")))
+    }
+
+    /// An app with the server `a` in the folder for new servers.
+    pub(crate) fn one_server_with(paths: Paths) -> Arc<Backups> {
         let http = Arc::new(Http::new(&paths).unwrap());
         let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
@@ -2402,6 +2468,7 @@ mod tests {
             layout: Arc::new(crate::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
             cores: crate::cores::Cores::open(&paths),
+            reach: crate::reach::Reach::open(&paths),
             http,
         };
         let config = ServerConfig {
@@ -2464,5 +2531,121 @@ mod tests {
         }
         runtime.block_on(reading).unwrap().unwrap();
         assert!(!backups.busy("a"));
+    }
+
+    #[tokio::test]
+    async fn a_backup_folder_says_that_rights_are_needed_before_anything_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = testing::stand_in(dir.path(), &mut paths);
+        let backups = one_server_with(paths);
+        let before = backups.ctx.plans.get("a").unwrap().backup;
+        let to = drive.join("backups");
+        let plan = BackupPlan {
+            dir: Some(to.clone()),
+            ..before.clone()
+        };
+        let _locked = Locked::new(&drive);
+
+        let told = backups.set_plan("a", plan, false).await;
+
+        assert!(
+            matches!(&told, Err(Error::NeedsRights { folder, what: Use::Backups }) if *folder == to),
+            "{told:?}"
+        );
+        // No job was begun for it, and the plan is as it was.
+        assert!(backups.jobs().borrow().is_empty());
+        assert_eq!(backups.ctx.plans.get("a").unwrap().backup, before);
+        assert!(!to.exists());
+    }
+
+    #[tokio::test]
+    async fn an_automatic_backup_keeps_that_rights_are_needed_with_what_it_tells() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = testing::stand_in(dir.path(), &mut paths);
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = drive.join("servers");
+        backups.ctx.store.save_settings(&settings).unwrap();
+        // Where the backups go unless the user chooses.
+        let to = settings.servers_dir.join(r"_backups\a");
+        let _locked = Locked::new(&drive);
+
+        let told = backups.auto("a", Cause::OnStop).await;
+
+        let needs = |error: &Error| matches!(error, Error::NeedsRights { folder, what: Use::Backups } if *folder == to);
+        assert!(told.as_ref().is_err_and(needs), "{told:?}");
+        let failed = backups.take_failed();
+        let [job] = failed.as_slice() else {
+            panic!("{failed:?}");
+        };
+        assert!(
+            matches!(&job.state, JobState::Failed(error) if needs(error)),
+            "{:?}",
+            job.state
+        );
+    }
+
+    #[tokio::test]
+    async fn before_a_stop_it_is_told_like_a_backup_that_takes_rights() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = testing::stand_in(dir.path(), &mut paths);
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = drive.join("servers");
+        backups.ctx.store.save_settings(&settings).unwrap();
+        let to = settings.servers_dir.join(r"_backups\a");
+        {
+            let _locked = Locked::new(&drive);
+
+            let told = backups.check_before_stop("a").await;
+
+            let needs = |error: &Error| matches!(error, Error::NeedsRights { folder, what: Use::Backups } if *folder == to);
+            assert!(told.as_ref().is_err_and(needs), "{told:?}");
+            let failed = backups.take_failed();
+            let [job] = failed.as_slice() else {
+                panic!("{failed:?}");
+            };
+            assert_eq!(job.work, Work::Auto);
+            assert!(
+                matches!(&job.state, JobState::Failed(error) if needs(error)),
+                "{:?}",
+                job.state
+            );
+        }
+        // Nothing was made, and nothing is said where it can be.
+        assert!(!settings.servers_dir.exists());
+        backups.check_before_stop("a").await.unwrap();
+        assert!(backups.take_failed().is_empty());
+        assert_eq!(backups.ctx.plans.get("a").unwrap().backup.dir, None);
+    }
+
+    #[tokio::test]
+    async fn only_lack_of_rights_keeps_a_server_from_being_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let file = paths.servers.join(r"a\server.json");
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = dir.path().join("locked");
+        std::fs::create_dir(&settings.servers_dir).unwrap();
+        backups.ctx.store.save_settings(&settings).unwrap();
+        {
+            let _locked = Locked::new(&settings.servers_dir);
+
+            let told = backups.check_before_stop("a").await;
+
+            // One that is never given stops it as one that could be given does.
+            assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+            assert_eq!(backups.take_failed().len(), 1);
+        }
+        // The stop never needed this file, and the backup says what is wrong
+        // with it as it always did.
+        std::fs::write(file, "{").unwrap();
+        assert!(backups.ask_ahead("a").await.is_err());
+        backups.check_before_stop("a").await.unwrap();
+        assert!(backups.take_failed().is_empty());
     }
 }

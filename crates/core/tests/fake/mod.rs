@@ -70,3 +70,34 @@ pub fn config(id: &str, jvm_args: &str) -> ServerConfig {
         settings_ready: false,
     }
 }
+
+/// A folder in which nothing can be made, until dropped; also if the test fails.
+#[allow(dead_code)]
+pub struct Unwritable(PathBuf);
+
+#[allow(dead_code)]
+impl Unwritable {
+    pub fn new(folder: &Path) -> Unwritable {
+        std::fs::create_dir_all(folder).unwrap();
+        // Everyone may make neither files nor folders.
+        icacls(folder, &["/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"]);
+        Unwritable(folder.to_path_buf())
+    }
+}
+
+impl Drop for Unwritable {
+    fn drop(&mut self) {
+        icacls(&self.0, &["/remove:d", "*S-1-1-0", "/T"]);
+    }
+}
+
+#[allow(dead_code)]
+fn icacls(folder: &Path, told: &[&str]) {
+    let done = Command::new("icacls")
+        .arg(folder)
+        .args(told)
+        .arg("/Q")
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}

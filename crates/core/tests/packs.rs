@@ -1728,6 +1728,7 @@ mod making {
                 layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
                 plans: Arc::new(PlanStore::open(&paths)),
                 cores: Cores::open(&paths),
+                reach: mcsm_core::reach::Reach::open(&paths),
                 http,
             };
             let exe = paths.java.join("mojang-25-jre/bin/java.exe");
@@ -2735,6 +2736,7 @@ mod updating {
                 layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
                 plans: Arc::new(PlanStore::open(&paths)),
                 cores: Cores::open(&paths),
+                reach: mcsm_core::reach::Reach::open(&paths),
                 http,
             };
             let exe = fake::java_exe(&paths);
@@ -3583,6 +3585,46 @@ mod updating {
         assert!(world.state(&id).is_off());
         assert_eq!(places(&files_in(&dir, &["mods"])), ["mods/a-2.jar"]);
         assert_eq!(world.noted(&id)["number"], "2.0.0");
+    }
+
+    /// Without a folder for its backups yet, and with none that could be made.
+    #[tokio::test]
+    async fn nothing_is_fetched_or_stopped_for_a_pack_without_a_folder_for_its_backup() {
+        let world = World::new().await;
+        let one = mrpack(
+            &index_of("1.0.0", vec![world.hosted("mods/a-1.jar", b"a one").await]),
+            &[],
+        );
+        let (id, dir) = world.make(&one).await;
+        let two = mrpack(
+            &index_of("2.0.0", vec![world.hosted("mods/a-2.jar", b"a two").await]),
+            &[],
+        );
+        let to = version_of(&world, "2.0.0", &two).await;
+        world.run(&id).await;
+        // Where the backups go unless the user chooses.
+        let servers = world.root.join("locked");
+        let _locked = fake::Unwritable::new(&servers);
+        let mut app = world.ctx.store.settings();
+        app.servers_dir = servers;
+        world.ctx.store.save_settings(&app).unwrap();
+        let asked = async || world.server.received_requests().await.unwrap().len();
+        let before = asked().await;
+
+        // The question before it has the file of the pack too.
+        let told = world.backups.can_update_pack(&id, &to).await;
+        assert!(
+            matches!(told, CanUpdate::No(Error::NoRights(_))),
+            "{told:?}"
+        );
+        let refused = world.backups.update_pack(&id, to, &[], true).await;
+        assert!(matches!(refused, Err(Error::NoRights(_))), "{refused:?}");
+
+        assert_eq!(asked().await, before);
+        assert!(matches!(world.state(&id), RunState::Running { .. }));
+        assert_eq!(places(&files_in(&dir, &["mods"])), ["mods/a-1.jar"]);
+        assert!(world.backups.jobs().borrow().is_empty());
+        world.ends(&id).await;
     }
 
     #[tokio::test]

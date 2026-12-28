@@ -281,6 +281,7 @@ struct LastChange {
 }
 
 /// What one edit asks for, by what is on the disk.
+#[derive(Clone)]
 struct Draft {
     kind: Kind,
     title: String,
@@ -297,6 +298,7 @@ struct Draft {
     back: bool,
 }
 
+#[derive(Clone)]
 enum Op {
     On,
     Off,
@@ -443,6 +445,7 @@ impl Contents {
         let (drafts, fetches) = self
             .blocking(move |contents| contents.drafts(&of, edits))
             .await?;
+        self.ask_for_backup(backups, id, &drafts).await?;
         self.fetch(fetches, &on, &cancel).await?;
         self.note_and_do(backups, id, drafts, since, false).await
     }
@@ -526,6 +529,7 @@ impl Contents {
         let drafts = self
             .blocking(move |contents| contents.drafts_back(&of, &change))
             .await?;
+        self.ask_for_backup(backups, id, &drafts).await?;
         let done = self.note_and_do(backups, id, drafts, since, true).await?;
         Ok(done.told)
     }
@@ -1032,15 +1036,7 @@ impl Contents {
         });
         (next.change, next.undo) = (change, undo);
         let root = self.store.with_server(id, |server| resolved(&server.dir))?;
-        // The bytes of the file that is at a place now, `None` if there is
-        // none, and nothing if nobody can tell.
-        let look = |at: &str| {
-            let found = spot(&root, at).ok()?;
-            if !found.is_there {
-                return Some(None);
-            }
-            sha512_of(&path_of(&root, &found.at)).ok().map(Some)
-        };
+        let look = |at: &str| bytes_at(&root, at);
         let mut touched = Vec::new();
         // The steps that this very request makes.
         let mut made = Vec::new();
@@ -1095,6 +1091,29 @@ impl Contents {
         self.write_next(id, held, (waits > 0).then_some(&next))?;
         reached(Moment::ContentWaits);
         Ok(Noted { before, waits })
+    }
+
+    /// Whether anything would wait with the drafts written down as `note`
+    /// does it. Writes nothing. What cannot be told counts as waiting.
+    fn leaves_waiting(&self, id: &str, held: &Held, drafts: Vec<Draft>) -> bool {
+        let Ok(before) = self.read_next_anew(id, held) else {
+            return true;
+        };
+        if before.as_ref().is_some_and(|before| before.is_underway()) {
+            return true;
+        }
+        let Ok(root) = self.store.with_server(id, |server| resolved(&server.dir)) else {
+            return true;
+        };
+        let mut steps = before.map_or_else(Vec::new, |before| before.steps);
+        let look = |at: &str| bytes_at(&root, at);
+        let mut made = Vec::new();
+        for draft in drafts {
+            if merge(&mut steps, draft, &look, &mut made).is_err() {
+                return true;
+            }
+        }
+        steps.iter().any(|step| !step.is_nothing())
     }
 
     fn next_file(&self, id: &str) -> Option<PathBuf> {
@@ -1176,6 +1195,16 @@ impl Contents {
         *lock(&held.next) = Some(next.cloned());
         Ok(())
     }
+}
+
+/// The bytes of the file that is at a place of the server folder `root` now,
+/// `None` if there is none, and nothing if nobody can tell.
+fn bytes_at(root: &Path, at: &str) -> Option<Option<Sha512>> {
+    let found = spot(root, at).ok()?;
+    if !found.is_there {
+        return Some(None);
+    }
+    sha512_of(&path_of(root, &found.at)).ok().map(Some)
 }
 
 /// What writing a change down left.

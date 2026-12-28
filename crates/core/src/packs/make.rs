@@ -788,6 +788,14 @@ fn broke_off() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::InitLimits;
+    use crate::content::modrinth::{Channel, Modrinth, Version, VersionFile};
+    use crate::cores::Cores;
+    use crate::http::Http;
+    use crate::java::JavaStore;
+    use crate::paths::Paths;
+    use crate::plans::PlanStore;
+    use crate::store::Store;
 
     #[test]
     fn the_settings_of_a_pack_lie_over_those_the_server_listed() {
@@ -969,5 +977,71 @@ mod tests {
                 (10, None)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_of_a_modpack_says_that_rights_are_needed_before_anything_is_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = crate::rights::testing::stand_in(dir.path(), &mut paths);
+        let http = Arc::new(Http::new(&paths).unwrap());
+        let store = Arc::new(Store::open(&paths).unwrap());
+        let modrinth = Modrinth::at(http.clone(), server.uri());
+        let with = PackTools {
+            contents: Contents::new(&paths, store.clone(), http.clone(), modrinth),
+            free_disk: Arc::new(crate::metrics::drive_free),
+        };
+        let tools = Tools {
+            providers: Arc::new(crate::provider::provider),
+            init_limits: InitLimits::default(),
+            http,
+            store,
+            java: Arc::new(JavaStore::new(&paths)),
+            plans: Arc::new(PlanStore::open(&paths)),
+            cores: Cores::open(&paths),
+            paths,
+        };
+        let version = Version {
+            id: "v".to_string(),
+            project: "p".to_string(),
+            number: "1".to_string(),
+            channel: Channel::Release,
+            published: std::time::SystemTime::UNIX_EPOCH,
+            games: Vec::new(),
+            loaders: Vec::new(),
+            environment: None,
+            needs: Vec::new(),
+            files: vec![VersionFile {
+                name: "a.mrpack".to_string(),
+                url: format!("{}/a.mrpack", server.uri()),
+                sha512: Sha512([0; 64]),
+                size: 1,
+            }],
+        };
+        let parent = drive.join("servers");
+        let req = PackRequest {
+            source: Source::Modrinth {
+                project: "p".to_string(),
+                version,
+            },
+            kind: None,
+            loader: None,
+            name: "a".to_string(),
+            memory_mb: 1024,
+            java: JavaChoice::Auto,
+            parent_dir: Some(parent.clone()),
+            eula_accepted: true,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let _locked = crate::rights::testing::Locked::new(&drive);
+
+        let told = make_from(&tools, &with, req, tx, CancellationToken::new()).await;
+
+        assert!(
+            matches!(&told, Err(Error::NeedsRights { folder, .. }) if *folder == parent),
+            "{told:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
