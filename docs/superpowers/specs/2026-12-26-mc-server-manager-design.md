@@ -338,7 +338,7 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 |---|---|---|
 | Simple Voice Chat | UDP 24454. `port=-1`이면 서버 포트와 같은 번호 | `config/voicechat/` 또는 `plugins/voicechat/`의 `voicechat-server.properties` |
 | Plasmo Voice | UDP, 서버 포트와 같은 번호(설정값 0) | `config/plasmovoice/config.toml` 또는 `plugins/PlasmoVoice/config.toml` |
-| Geyser | UDP 19132 | `config/Geyser-Fabric/`, `config/Geyser-NeoForge/`, `plugins/Geyser-Spigot/`의 `config.yml` |
+| Geyser | TCP와 UDP 19132(`bedrock.port`). `webrtc-port`가 있으면 NetherNet의 UDP는 그 번호. `transport`가 없는 그 전 버전은 UDP만 | `config/Geyser-Fabric/`, `config/Geyser-NeoForge/`, `plugins/Geyser-Spigot/`의 `config.yml` |
 | 웹 지도(BlueMap, Dynmap) | TCP 8100, TCP 8123 | 4단계 설계의 표 |
 
 - **직접 추가:** 모르는 플러그인은 이름, 번호, TCP/UDP를 적어 넣는다. 목록에서 끄거나 뺄 수 있다.

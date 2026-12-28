@@ -531,10 +531,13 @@ impl Trial {
         self.stop().await;
     }
 
-    /// A command as this kind of server is told it.
+    /// A command as the trial types it itself: with `minecraft:` on Paper, where
+    /// a plugin could stand in its place, and bare everywhere else. Arclight
+    /// 26.1.2 drops the form with it, which the trial has to get past to see how
+    /// the game writes.
     fn typed(&self, command: &str) -> String {
         match self.kind {
-            ServerKind::Paper | ServerKind::Arclight => format!("minecraft:{command}"),
+            ServerKind::Paper => format!("minecraft:{command}"),
             _ => command.to_string(),
         }
     }
@@ -546,23 +549,55 @@ impl Trial {
         config::save(&self.dir, &file, &changes).unwrap();
     }
 
+    /// OP by the app for a name that the running server, which has no accounts,
+    /// has not seen.
+    async fn op_without_accounts(&self, name: &str) {
+        let who = Account {
+            name: name.to_string(),
+            uuid: offline_uuid(name),
+        };
+        let edit = Edit::Op(who.clone());
+        let told = self.world.supervisor.tell_lists(&self.id, &edit).await;
+        self.check(
+            matches!(told, Ok(Told::Done(Some(_)))),
+            format!("without accounts the app gives {name} OP on the running server: {told:?}"),
+        );
+        let left: Vec<(String, Uuid)> = self
+            .read()
+            .ops
+            .into_iter()
+            .filter(|op| op.who.name.eq_ignore_ascii_case(name))
+            .map(|op| (op.who.name, op.who.uuid))
+            .collect();
+        self.note(format!("operators of the name {name}: {left:?}"));
+        self.check(
+            left.iter().all(|(_, uuid)| *uuid == who.uuid),
+            format!("no other number keeps OP by the name {name}"),
+        );
+    }
+
     /// A server without accounts: the numbers it makes of names against the
     /// app's.
     async fn without_accounts(&self) {
         self.set("online-mode", "false");
         self.start().await;
+        // What the game itself makes of a name with capitals that nobody had.
         let command = self.typed(&format!("op {NOBODY_TOO}"));
         self.say(&command).await;
-        let by_game = self
-            .read()
-            .ops
-            .into_iter()
-            .find(|op| op.who.name == NOBODY_TOO);
-        let by_app = offline_uuid(NOBODY_TOO);
-        self.check(
-            by_game.as_ref().is_some_and(|op| op.who.uuid == by_app),
-            format!("without accounts the game gives {NOBODY_TOO} {by_game:?}, the app {by_app}"),
-        );
+        for op in self.read().ops {
+            if op.who.name.eq_ignore_ascii_case(NOBODY_TOO) {
+                self.note(format!(
+                    "the game lists {} as {}; the number of {NOBODY_TOO} is {}",
+                    op.who.name,
+                    op.who.uuid,
+                    offline_uuid(NOBODY_TOO)
+                ));
+            }
+        }
+        // The app's own way: such a name, and one that an account has.
+        for name in ["mcsm_Nobody_3", "Dinnerbone"] {
+            self.op_without_accounts(name).await;
+        }
         let who = Account {
             name: NOBODY.to_string(),
             uuid: offline_uuid(NOBODY),
@@ -827,22 +862,89 @@ async fn lists_fabric() {
 #[ignore = "downloads and runs a real server"]
 async fn lists_arclight() {
     live4("lists-arclight", false, async |world| {
-        // The loader that has the newest game version.
-        let mut best: Option<(Vec<u32>, ArclightLoader, String)> = None;
-        for loader in [
-            ArclightLoader::Forge,
-            ArclightLoader::NeoForge,
-            ArclightLoader::Fabric,
-        ] {
-            let game = newest(&world.ctx.http, ServerKind::Arclight, Some(loader)).await;
-            world.note(format!("Arclight {loader:?} has {game}"));
-            let numbers: Vec<u32> = game.split('.').map(|part| part.parse().unwrap()).collect();
-            if best.as_ref().is_none_or(|(most, ..)| *most < numbers) {
-                best = Some((numbers, loader, game));
-            }
-        }
-        let (_, loader, game) = best.unwrap();
+        let (loader, game) = newest_arclight(&world).await;
         lists_of(world, ServerKind::Arclight, Some(loader), &game).await;
+    })
+    .await;
+}
+
+/// The loader of Arclight that has the newest game version, and that version.
+async fn newest_arclight(world: &World) -> (ArclightLoader, String) {
+    let mut best: Option<(Vec<u32>, ArclightLoader, String)> = None;
+    for loader in [
+        ArclightLoader::Forge,
+        ArclightLoader::NeoForge,
+        ArclightLoader::Fabric,
+    ] {
+        let game = newest(&world.ctx.http, ServerKind::Arclight, Some(loader)).await;
+        world.note(format!("Arclight {loader:?} has {game}"));
+        let numbers: Vec<u32> = game.split('.').map(|part| part.parse().unwrap()).collect();
+        if best.as_ref().is_none_or(|(most, ..)| *most < numbers) {
+            best = Some((numbers, loader, game));
+        }
+    }
+    let (_, loader, game) = best.unwrap();
+    (loader, game)
+}
+
+/// Which form of a command an Arclight server takes: the one with `minecraft:`,
+/// as the app types it, or the bare one. Each form names another player, so
+/// that the files tell which was taken.
+async fn commands_of_arclight(world: Arc<World>, loader: ArclightLoader, game: &str) {
+    let trial = Trial::new(world, ServerKind::Arclight, Some(loader), game).await;
+    trial.start().await;
+    // It goes on saying how it starts after it says that it is done.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    for (command, list, key, is) in [
+        ("minecraft:op Notch", List::Ops, "name", "Notch"),
+        ("op jeb_", List::Ops, "name", "jeb_"),
+        (
+            "minecraft:whitelist add Notch",
+            List::Whitelist,
+            "name",
+            "Notch",
+        ),
+        ("whitelist add jeb_", List::Whitelist, "name", "jeb_"),
+        ("minecraft:ban Notch 시험", List::Banned, "name", "Notch"),
+        ("ban jeb_ 시험", List::Banned, "name", "jeb_"),
+        ("minecraft:ban-ip 192.0.2.1", List::BannedIps, "ip", IP),
+        ("ban-ip 192.0.2.9", List::BannedIps, "ip", OTHER_IP),
+    ] {
+        trial.say(command).await;
+        trial.note(format!(
+            "`{command}` changes {}: {}",
+            list.file(),
+            trial.entry_of(list, key, is).is_some()
+        ));
+    }
+    trial.say("minecraft:list").await;
+    trial.say("list").await;
+    trial.say("minecraft:help op").await;
+    let edit = Edit::Deop(account(JEB));
+    let told = trial.world.supervisor.tell_lists(&trial.id, &edit).await;
+    trial.check(
+        matches!(told, Ok(Told::Done(_))),
+        format!("what the app sends takes OP away: {told:?}"),
+    );
+    trial.stop().await;
+    trial.end();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn commands_of_arclight_newest() {
+    live4("arclight-commands", false, async |world| {
+        let (loader, game) = newest_arclight(&world).await;
+        commands_of_arclight(world, loader, &game).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn commands_of_arclight_1_21_1() {
+    live4("arclight-commands-1.21.1", false, async |world| {
+        commands_of_arclight(world, ArclightLoader::NeoForge, "1.21.1").await;
     })
     .await;
 }
@@ -1237,12 +1339,9 @@ fn processes_of(trial: &Trial) -> BTreeSet<u32> {
 async fn start_with_geyser(trial: &Trial) {
     let before = trial.last_line();
     trial.start().await;
+    // Its "done" is in the language of the PC: only the command in it is not.
     let done = trial
-        .line(
-            before,
-            "Run /geyser help for help",
-            Duration::from_secs(180),
-        )
+        .line(before, "/geyser help", Duration::from_secs(180))
         .await;
     trial.check(done.is_some(), "Geyser says that it is done");
     let lines = trial.lines_since(before).into_iter();
