@@ -1094,6 +1094,44 @@ async fn backups_are_used_though_a_server_lies_in_their_folder() {
 }
 
 #[tokio::test]
+async fn the_folders_of_both_places_are_held_while_the_backups_move() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(7, 300_000)).unwrap();
+    world.make("a", EVERY).await;
+    let old = world.plan("a").dir.unwrap();
+    let new = world.dir.path().join("other");
+    // What whoever puts a link in the place of a folder has to do first.
+    let folders: Vec<PathBuf> = [&old, &new]
+        .into_iter()
+        .flat_map(|place| ["auto", "auto/lists", "auto/pieces"].map(|name| place.join(name)))
+        .collect();
+    let loose: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let (tried, found) = (folders.clone(), loose.clone());
+    world.on_step(move |step| {
+        if step != Step::Moved {
+            return;
+        }
+        for folder in tried.iter().rev() {
+            let aside = folder.with_extension("aside");
+            if fs::rename(folder, &aside).is_ok() {
+                fs::rename(&aside, folder).unwrap();
+                found.lock().unwrap().push(folder.clone());
+            }
+        }
+    });
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    world.backups.set_plan("a", plan, true).await.unwrap();
+    assert_eq!(*loose.lock().unwrap(), Vec::<PathBuf>::new());
+    assert_eq!(world.listing("a").await.backups.len(), 2);
+    assert!(!old.join("auto").exists());
+}
+
+#[tokio::test]
 async fn moving_the_folder_takes_all_or_nothing() {
     let world = World::new();
     let dir = world.add_off("a");
