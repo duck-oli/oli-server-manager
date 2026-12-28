@@ -827,11 +827,21 @@ impl Store {
     /// being taken back.
     pub(crate) fn reserve_write(&self, id: &str) -> Result<Writing<'_>> {
         let kept = self.reserve_change(id)?;
+        self.register_writer(id, kept)
+    }
+
+    /// Counts whoever has `kept` among those that write into the folder.
+    fn register_writer<'a>(&'a self, id: &str, kept: Changing<'a>) -> Result<Writing<'a>> {
         let mut state = self.lock();
         state.writable(id)?;
         *state.writing.entry(id.to_string()).or_default() += 1;
         drop(state);
-        Ok(Writing { kept })
+        let writing = Writing { kept };
+        // Once more, now that an exchange waits for this one: one that began
+        // and broke off since the first look has left its record, and waits
+        // for nobody any more.
+        self.refuse_unfinished(id, &self.dir(id).unwrap_or_default())?;
+        Ok(writing)
     }
 
     /// Keeps everyone from writing into the folder of a server for the user
@@ -2396,6 +2406,29 @@ mod tests {
         drop(exchanging);
         store.with_server_to_write("a", |_| Ok(())).unwrap();
         store.change("a", |config| config.memory_mb = 1).unwrap();
+    }
+
+    #[test]
+    fn a_writer_that_was_let_in_before_an_exchange_broke_off_is_refused_after_it() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        store.add(&resolved(&tmp).join("a"), &config("a")).unwrap();
+        // Nothing was exchanged when it was let in. Before it is counted as a
+        // writer, an exchange begins and breaks off, so that nothing waits for
+        // it any more and a record is open.
+        let kept = store.reserve_change("a").unwrap();
+        drop(store.reserve_exchange("a", || Ok(())).unwrap());
+        let record = paths.state.join("restoring").join("a.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let id = Uuid::new_v4();
+        let unfinished =
+            format!(r#"{{"schema":1,"id":"{id}","done":false,"units":[],"files":[]}}"#);
+        std::fs::write(&record, unfinished).unwrap();
+
+        let writing = store.register_writer("a", kept).map(drop);
+        assert!(matches!(writing, Err(Error::RestoreUnfinished(id)) if id == "a"));
+        // And it is not counted: the next exchange does not wait for it.
+        drop(store.reserve_exchange("a", || Ok(())).unwrap());
     }
 
     #[test]
