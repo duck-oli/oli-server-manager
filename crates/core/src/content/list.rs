@@ -631,6 +631,7 @@ impl Known {
             channel: None,
             environment: None,
             page: None,
+            curseforge: false,
             needs: Vec::new(),
             asked: None,
             games: Vec::new(),
@@ -850,6 +851,7 @@ fn item(
         page: known
             .and_then(|known| known.page.as_deref())
             .and_then(curseforge_page),
+        curseforge: known.is_some_and(|known| known.curseforge),
         makes_terrain: match kind {
             Kind::DataPack => facts.makes_terrain,
             Kind::Mod | Kind::Plugin => known.is_some_and(|known| known.terrain),
@@ -1177,6 +1179,17 @@ mod tests {
     use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
     use crate::paths::Paths;
     use crate::store::Store;
+
+    #[test]
+    fn a_record_of_before_curseforge_was_noted_reads_as_it_did() {
+        let page = "https://www.curseforge.com/minecraft/mc-mods/jei";
+        let mut written = serde_json::to_value(Known::new(1, 2, Sha512([0; 64]))).unwrap();
+        let fields = written.as_object_mut().unwrap();
+        fields.remove("curseforge");
+        fields.insert("page".into(), page.into());
+        let read: Known = serde_json::from_value(written).unwrap();
+        assert_eq!((read.curseforge, read.page.as_deref()), (false, Some(page)));
+    }
 
     /// A file that is written to while it is read.
     struct WrittenMeanwhile<'a>(&'a File, &'a Path);

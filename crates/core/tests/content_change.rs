@@ -1351,6 +1351,7 @@ fn own_file(world: &World, name: &str, bytes: &[u8]) -> Edit {
         name: name.to_string(),
         kind: Kind::Plugin,
         page: None,
+        curseforge: false,
         over: None,
     }
 }
@@ -1939,6 +1940,7 @@ async fn nothing_is_written_down_that_would_not_be_read_again() {
         name: "pack.zip".to_string(),
         kind: Kind::DataPack,
         page: None,
+        curseforge: false,
         over: Some(a),
     };
     let refused = world.change(vec![pack]).await;
@@ -2407,6 +2409,7 @@ async fn what_waits_for_a_place_that_the_server_has_no_more_is_left() {
         name: "pack.zip".to_string(),
         kind: Kind::DataPack,
         page: None,
+        curseforge: false,
         over: None,
     };
     let done = world.change(vec![pack]).await.unwrap();
@@ -2582,6 +2585,7 @@ async fn a_copy_takes_along_the_kept_files_that_wait_to_come_back() {
         name: "own.jar".to_string(),
         kind: Kind::Plugin,
         page: None,
+        curseforge: false,
         over: Some(own),
     };
     world.change(vec![newer]).await.unwrap();
@@ -2616,6 +2620,7 @@ async fn what_waits_is_never_written_larger_than_it_is_read() {
         // More than half of what the app reads of what waits: the forms
         // it takes later, while it is done, have to fit as well.
         page: Some("p".repeat(9 * 1024 * 1024)),
+        curseforge: false,
         over: None,
     };
     let refused = world.change(vec![big]).await;
@@ -2721,6 +2726,7 @@ async fn a_copy_that_cannot_take_a_kept_file_along_is_none() {
         name: "own.jar".to_string(),
         kind: Kind::Plugin,
         page: None,
+        curseforge: false,
         over: Some(own),
     };
     world.change(vec![newer]).await.unwrap();

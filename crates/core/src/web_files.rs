@@ -1,6 +1,6 @@
 //! Files that are downloaded in the browser, as from CurseForge, which the app
 //! cannot ask itself: what has come into the downloads folder since it began to
-//! look, and the page a file was downloaded from.
+//! look, whether a file was downloaded from CurseForge, and from what page.
 //!
 //! The folder is the user's own. Of it, only jars, zips and modpacks are looked
 //! at: their names, their sizes and what Windows noted of where they came from.
@@ -27,6 +27,12 @@ const ENDINGS: [&str; 3] = [".jar", ".zip", ".mrpack"];
 
 /// How an address of CurseForge begins.
 const CURSEFORGE: [&str; 2] = ["https://www.curseforge.com/", "https://curseforge.com/"];
+
+/// The hosts of the pages of CurseForge, and the one under which its files lie:
+/// a browser says no more of where a file of another site came from than the
+/// front page of that site and the address of the file.
+const CURSEFORGE_PAGES: [&str; 2] = ["www.curseforge.com", "curseforge.com"];
+const CURSEFORGE_FILES: &str = "forgecdn.net";
 
 /// The longest address that is noted, and how much is read of what Windows
 /// keeps of a download: a few lines.
@@ -172,21 +178,70 @@ fn opens(file: &Path) -> bool {
         .is_ok()
 }
 
-/// The page of CurseForge a file was downloaded from, as far as Windows was
-/// told: the browser writes it beside the file, in its stream
-/// `Zone.Identifier`. That is text like any that comes from outside.
+/// What Windows was told of where a file was downloaded from, as far as that is
+/// CurseForge.
+#[derive(Debug, Default)]
+pub(crate) struct Origin {
+    /// It was downloaded from there.
+    pub(crate) curseforge: bool,
+    /// The page of it there, if so much was told.
+    pub(crate) page: Option<String>,
+}
+
+/// The page of CurseForge a file was downloaded from, if Windows was told.
 pub fn came_from(file: &Path) -> Option<String> {
+    origin(file).page
+}
+
+/// What the browser wrote beside a file, in its stream `Zone.Identifier`. That
+/// is text like any that comes from outside.
+pub(crate) fn origin(file: &Path) -> Origin {
     let mut stream = file.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
     let mut bytes = Vec::new();
-    let mut read = File::open(stream).ok()?.take(MAX_STREAM);
-    read.read_to_end(&mut bytes).ok()?;
+    let read = File::open(stream).and_then(|read| read.take(MAX_STREAM).read_to_end(&mut bytes));
+    if read.is_err() {
+        return Origin::default();
+    }
     let text = String::from_utf8_lossy(&bytes);
-    // The page that led to the file, or else where the file itself was.
-    ["ReferrerUrl=", "HostUrl="].iter().find_map(|key| {
+    let address = |key| {
         let address = text.lines().find_map(|line| line.strip_prefix(key))?;
-        curseforge_page(address.trim_end_matches(['\0', ' ']))
-    })
+        Some(address.trim_end_matches(['\0', ' ']))
+    };
+    // The page that led to the file, and where the file itself was.
+    let (referrer, host) = (address("ReferrerUrl="), address("HostUrl="));
+    let page = [referrer, host]
+        .into_iter()
+        .flatten()
+        .find_map(curseforge_page);
+    let led_from_there = referrer
+        .and_then(https_host)
+        .is_some_and(|host| CURSEFORGE_PAGES.contains(&host.as_str()));
+    let lay_there = host.and_then(https_host).is_some_and(|host| {
+        let before = host.strip_suffix(CURSEFORGE_FILES);
+        before.is_some_and(|before| before.is_empty() || before.ends_with('.'))
+    });
+    Origin {
+        curseforge: page.is_some() || led_from_there || lay_there,
+        page,
+    }
+}
+
+/// The host of an https address.
+fn https_host(address: &str) -> Option<String> {
+    let url = Url::parse(address).ok()?;
+    let host = url.host_str().filter(|_| url.scheme() == "https")?;
+    Some(host.to_string())
+}
+
+/// The address of the search of CurseForge at `search`, narrowed to what is
+/// called `name`, for a file of which no page is known.
+pub fn search_for(search: &str, name: &str) -> String {
+    let Ok(mut url) = Url::parse(search) else {
+        return search.to_string();
+    };
+    url.query_pairs_mut().append_pair("search", name);
+    url.into()
 }
 
 /// The address as it is noted, and opened: only a page of CurseForge, without

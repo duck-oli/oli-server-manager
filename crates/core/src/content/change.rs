@@ -83,12 +83,14 @@ pub enum Edit {
     /// A version of Modrinth's is put in.
     Put(Put),
     /// A file of this PC is put in under `name`, in the place of `over` if
-    /// that names something. `page` is where it was downloaded from.
+    /// that names something. `page` and `curseforge` are what `look_at` told
+    /// of where it was downloaded from.
     PutFile {
         from: PathBuf,
         name: String,
         kind: Kind,
         page: Option<String>,
+        curseforge: bool,
         over: Option<ItemId>,
     },
     On(ItemId),
@@ -852,11 +854,13 @@ impl Contents {
                         name,
                         kind,
                         page,
+                        curseforge,
                         over,
                     } => {
                         let sha512 = sha512_of(&from).map_err(|error| failed(&from, error))?;
                         let mut known = Known::new(0, 0, sha512);
                         known.page = page;
+                        known.curseforge = curseforge;
                         let thing = Thing {
                             path: name.clone(),
                             sha512: Some(sha512),

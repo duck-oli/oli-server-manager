@@ -737,6 +737,7 @@ fn a_file_the_pack_brought_already_is_asked_about_by_its_name(cx: &mut TestAppCo
             has: Some(brought),
             fits: true,
             page: None,
+            curseforge: false,
         },
     );
     let run = contents(cx, backend);

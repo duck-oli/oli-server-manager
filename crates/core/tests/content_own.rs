@@ -273,6 +273,7 @@ async fn a_file_goes_to_the_folder_of_its_kind() {
             has: None,
             fits: true,
             page: None,
+            curseforge: false,
         }
     );
     // It stays where it is, and nothing is put anywhere.

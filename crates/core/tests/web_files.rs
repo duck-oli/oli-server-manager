@@ -313,6 +313,7 @@ impl World {
             name: looked.name.clone(),
             kind: Kind::Plugin,
             page: looked.page.clone(),
+            curseforge: looked.curseforge,
             over: None,
         };
         self.contents
@@ -382,6 +383,70 @@ async fn the_page_is_read_when_the_file_is_looked_at_however_it_is_put_in() {
 
     let plain = write(&world.downloads, "Own-1.0.jar", &plugin("Own"));
     assert_eq!(world.look(&plain).await.page, None);
+}
+
+/// What Chrome noted of a real download from CurseForge, word for word: the
+/// file lies at another site, so only the front page is told.
+const SENT_BY_ANOTHER_SITE: &str = "ReferrerUrl=https://www.curseforge.com/\r\n\
+    HostUrl=https://mediafilez.forgecdn.net/files/10271/460/cloth-config-26.1.170.jar\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_known_to_be_from_curseforge_where_no_page_of_it_is_told() {
+    let world = World::new(NOWHERE);
+    let file = write(&world.downloads, "Shop-4.0.jar", &plugin("Shop"));
+    for (lines, of_curseforge) in [
+        (SENT_BY_ANOTHER_SITE, true),
+        ("ReferrerUrl=https://www.curseforge.com/", true),
+        ("ReferrerUrl=https://curseforge.com/", true),
+        ("HostUrl=https://forgecdn.net/files/1/a.jar", true),
+        (
+            "ReferrerUrl=https://example.com/\r\nHostUrl=https://edge.forgecdn.net/a.jar",
+            true,
+        ),
+        ("HostUrl=HTTPS://Mediafilez.ForgeCDN.net/a.jar", true),
+        ("", false),
+        ("HostUrl=https://forgecdn.net.example.com/a.jar", false),
+        ("HostUrl=https://evilforgecdn.net/a.jar", false),
+        ("HostUrl=http://mediafilez.forgecdn.net/a.jar", false),
+        (
+            "HostUrl=https://mediafilez.forgecdn.net@example.com/a.jar",
+            false,
+        ),
+        (
+            "HostUrl=https://example.com/?u=https://mediafilez.forgecdn.net/",
+            false,
+        ),
+        ("ReferrerUrl=https://www.curseforge.com.example.com/", false),
+        ("ReferrerUrl=http://www.curseforge.com/", false),
+        ("ReferrerUrl=https://mediafilez.forgecdn.net/", false),
+    ] {
+        came(&file, lines);
+        let looked = world.look(&file).await;
+        assert_eq!(
+            (looked.curseforge, looked.page),
+            (of_curseforge, None),
+            "{lines}"
+        );
+    }
+    came(&file, &format!("ReferrerUrl={PAGE}\r\n"));
+    let looked = world.look(&file).await;
+    assert_eq!(
+        (looked.curseforge, looked.page.as_deref()),
+        (true, Some(PAGE))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn that_a_file_is_from_curseforge_is_noted_with_it() {
+    let world = World::new(NOWHERE);
+    let file = world.download("Shop-4.0.jar", &plugin("Shop"), PAGE);
+    came(&file.path, SENT_BY_ANOTHER_SITE);
+
+    world.put(&file).await;
+
+    let items = world.list().await;
+    assert!(items[0].curseforge);
+    assert_eq!(items[0].page, None);
 }
 
 fn version(number: &str, bytes: &[u8]) -> Value {

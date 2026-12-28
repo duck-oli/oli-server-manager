@@ -235,6 +235,8 @@ pub struct Item {
     pub made_for: Option<String>,
     /// The page of CurseForge it was downloaded from, if that is told.
     pub page: Option<String>,
+    /// It was downloaded from CurseForge, whether or not the page is told.
+    pub curseforge: bool,
 }
 
 /// Where a file is from, as far as it is known.
@@ -376,6 +378,9 @@ pub(crate) struct Known {
     pub(crate) environment: Option<String>,
     /// The page it was downloaded from, where that is not Modrinth.
     pub(crate) page: Option<String>,
+    /// It was downloaded from CurseForge.
+    #[serde(default, deserialize_with = "if_understood")]
+    pub(crate) curseforge: bool,
     #[serde(default, deserialize_with = "if_understood")]
     pub(crate) needs: Vec<Need>,
     /// When Modrinth was last asked what file this is, in seconds since 1970.

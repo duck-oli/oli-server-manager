@@ -275,6 +275,7 @@ fn own(path: &str, name: &str) -> Item {
         before: None,
         in_pack: false,
         page: None,
+        curseforge: false,
         makes_terrain: false,
         icon: None,
         beta: false,
@@ -1316,6 +1317,7 @@ fn looked(name: &str, kinds: Vec<Kind>) -> Looked {
         has: None,
         fits: true,
         page: None,
+        curseforge: false,
     }
 }
 
@@ -3137,6 +3139,43 @@ fn the_page_a_file_came_from_can_be_looked_at_from_its_line(cx: &mut TestAppCont
     run.click(cx, "by-hand.jar 메뉴");
     assert!(run.has(cx, "빼기"));
     assert!(!run.has(cx, "CurseForge에서 보기"));
+}
+
+#[gpui_kit::test]
+fn where_no_page_is_told_curseforge_is_searched_for_the_name_in_the_list(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let item = Item {
+        curseforge: true,
+        ..own("plugins/shop.jar", "상점 & 거래 #2")
+    };
+    backend.set_content(OAK, vec![(Kind::Plugin, item)]);
+    let run = shown(cx, backend);
+    run.click(cx, "상점 & 거래 #2 메뉴");
+    run.click(cx, "CurseForge에서 보기");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some(
+            "https://www.curseforge.com/minecraft/search?class=bukkit-plugins\
+             &search=%EC%83%81%EC%A0%90+%26+%EA%B1%B0%EB%9E%98+%232"
+        )
+    );
+}
+
+#[gpui_kit::test]
+fn a_file_dropped_that_came_from_curseforge_is_searched_for_there(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_content(OAK, Vec::new());
+    backend.set_warned(OAK);
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_from_curseforge("Shop.jar");
+    let run = shown(cx, backend);
+    drop_on(&run, cx, "콘텐츠 종류", &["Shop.jar"]);
+    run.click(cx, "Shop.jar 메뉴");
+    run.click(cx, "CurseForge에서 보기");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://www.curseforge.com/minecraft/search?class=bukkit-plugins&search=Shop.jar")
+    );
 }
 
 #[gpui_kit::test]

@@ -31,6 +31,7 @@ use mcsm_core::{
         ChangeId, Done, Edit, From, Item, ItemId, Kind, Tab, Told, Waiting, choose::Choice, tabs,
     },
     run::RunState,
+    web_files,
 };
 use mcsm_ui::{
     BtnStyle, IconName, TabItem, ToastId, button, card, close_toast, context_menu, dialog,
@@ -911,7 +912,10 @@ impl ContentPage {
             )
             .reason(none),
         );
-        let downloaded = item.page.clone();
+        // The page it came from; where that was not told, only that it is from
+        // CurseForge, which is then searched for its name.
+        let downloaded = (item.page.is_some() || item.curseforge)
+            .then(|| (item.page.clone(), item.name.clone()));
         let web = match &item.from {
             From::Modrinth { slug, .. } => text::page_at(kind, slug),
             From::Own => None,
@@ -924,12 +928,15 @@ impl ContentPage {
                 move |_, cx| cx.open_url(&web),
             ));
         }
-        if let Some(page) = downloaded {
+        if let Some((page, name)) = downloaded {
             menu = menu.entry(menu_entry(
                 "content-downloaded",
                 "CurseForge에서 보기",
                 IconName::Globe,
-                move |_, cx| cx.open_url(&page),
+                move |_, cx| match &page {
+                    Some(page) => cx.open_url(page),
+                    None => cx.open_url(&web_files::search_for(web::address(Some(kind)), &name)),
+                },
             ));
         }
         let at = at.clone();

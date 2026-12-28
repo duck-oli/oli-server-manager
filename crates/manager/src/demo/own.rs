@@ -65,6 +65,8 @@ pub(super) struct DemoOwn {
     gone: HashSet<String>,
     /// The page noted beside a file, by its name.
     noted: HashMap<String, String>,
+    /// The names of those that are noted to be from CurseForge.
+    from_curseforge: HashSet<String>,
     watchers: Vec<watch::Sender<Vec<WebFile>>>,
     watches: usize,
     unwatchable: bool,
@@ -128,6 +130,7 @@ fn taken_for(kind: ServerKind, from: PathBuf, name: String, folder: bool) -> Res
         has: None,
         fits: true,
         page: None,
+        curseforge: false,
     })
 }
 
@@ -288,6 +291,12 @@ impl DemoBackend {
         }
     }
 
+    /// Windows was told that the file of this name came from CurseForge, and
+    /// no page of it.
+    pub fn set_from_curseforge(&self, name: &str) {
+        self.lock().own.from_curseforge.insert(name.to_string());
+    }
+
     /// A file of the downloads folder is deleted or moved away: whoever watches
     /// the folder now is told.
     pub fn remove_download(&self, name: &str) {
@@ -403,7 +412,10 @@ impl DemoBackend {
         // As the core reads it beside a file.
         let noted = (!url && !folder).then(|| inner.own.noted.get(&key));
         let noted = noted.flatten().cloned();
+        let curseforge =
+            noted.is_some() || (!url && !folder && inner.own.from_curseforge.contains(&key));
         let answer = answer.map(|looked| Looked {
+            curseforge: curseforge || looked.curseforge,
             page: noted.or(looked.page.clone()),
             ..looked
         });

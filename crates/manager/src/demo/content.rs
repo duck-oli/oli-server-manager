@@ -175,10 +175,21 @@ fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
         match edit {
             Edit::Put(put) => items.push((put.kind, put_in(put))),
             Edit::PutFile {
-                name, kind, page, ..
+                name,
+                kind,
+                page,
+                curseforge,
+                ..
             } => {
                 let item = own(dir_of(kind), &name, &name, None);
-                items.push((kind, Item { page, ..item }));
+                items.push((
+                    kind,
+                    Item {
+                        page,
+                        curseforge,
+                        ..item
+                    },
+                ));
             }
             _ => {}
         }
@@ -202,8 +213,14 @@ fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
                 *version = put.version.id;
             }
         }
-        Edit::PutFile { name, page, .. } => {
+        Edit::PutFile {
+            name,
+            page,
+            curseforge,
+            ..
+        } => {
             item.page = page;
+            item.curseforge = curseforge;
             item.version = None;
             item.from = From::Own;
             item.file = name;
@@ -243,6 +260,7 @@ fn put_in(put: Put) -> Item {
         before: None,
         in_pack: false,
         page: None,
+        curseforge: false,
         makes_terrain: false,
         icon: put.icon,
         beta: put.version.channel != Channel::Release,
@@ -755,6 +773,7 @@ pub(super) fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -
         before: None,
         in_pack: false,
         page: None,
+        curseforge: false,
         makes_terrain: false,
         icon: None,
         beta: false,
@@ -779,6 +798,7 @@ pub(super) fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> I
         before: None,
         in_pack: false,
         page: None,
+        curseforge: false,
         makes_terrain: false,
         icon: None,
         beta: false,

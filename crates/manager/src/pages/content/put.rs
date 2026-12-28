@@ -427,6 +427,7 @@ impl Flow {
             name: looked.name,
             kind,
             page: looked.page,
+            curseforge: looked.curseforge,
             over: there.map(|there| there.at),
         });
         Ok(())
