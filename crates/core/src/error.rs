@@ -309,6 +309,11 @@ pub enum Error {
     /// The backup holds no world with a `level.dat`, so none is put back from it.
     #[error("the backup holds no world")]
     NoWorldInBackup,
+    /// The worlds of the backup are as another kind of server keeps them, and
+    /// cannot be moved to where the kind the server has now looks for them.
+    /// Only all of the server goes back from it, with the kind it had.
+    #[error("the worlds of the backup are of another kind of server")]
+    WorldOfOtherKind,
     /// Something was being exchanged in the folder of the server when that broke
     /// off, a backup that was put back or another core, and what was there could
     /// not be put back yet. The server is not started as it is.
@@ -424,6 +429,7 @@ impl Error {
             Error::NotSaved(_) => "not saved",
             Error::SavingMayBeOff(_) => "saving may be off",
             Error::NoWorldInBackup => "no world in the backup",
+            Error::WorldOfOtherKind => "world of another kind",
             Error::RestoreUnfinished(_) => "restore unfinished",
             Error::CoreChangeRefused(_) => "core change refused",
             Error::CoreUnsettled(_) => "core unsettled",

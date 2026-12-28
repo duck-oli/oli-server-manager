@@ -22,7 +22,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::backup::service::{Options, Step};
-use mcsm_core::backup::{BackupInfo, Backups, Cause, EntryKind, Stage, Tab, TakenBack, Work};
+use mcsm_core::backup::{
+    Auto, BackupInfo, Backups, Cause, EntryKind, Stage, Tab, TakenBack, What, Work,
+};
 use mcsm_core::copy::{CopyPick, CopyRequest};
 use mcsm_core::core_change::{CanChange, Concern, CoreWish, Why};
 use mcsm_core::cores::{CoreFile, CoreKey, CoreList};
@@ -902,6 +904,152 @@ async fn the_nether_of_paper_is_found_by_vanilla() {
         ),
         "{asked:?}"
     );
+}
+
+/// Makes an automatic backup of the worlds of a server and gives its name.
+async fn worlds_backed_up(world: &World, id: &str) -> String {
+    match world.backups().auto(id, Cause::Manual).await.unwrap() {
+        Auto::Made(made) => made.id,
+        Auto::Nobody => panic!("nothing was backed up"),
+    }
+}
+
+#[tokio::test]
+async fn worlds_from_before_a_change_go_back_to_where_the_core_of_now_looks() {
+    let world = World::new();
+    world.keep(ServerKind::Vanilla, &NEW);
+    let backups = world.backups();
+    let held = |now: &Snapshot, at: &str| bytes_of(now, at);
+
+    // A world from before 26.1, as Paper kept it then, in an automatic backup
+    // and in a whole one.
+    let old = world.add("old");
+    write(&old, "world/level.dat", &level(Some("1.20.1")));
+    write(&old, "world/region/r.0.0.mca", b"then");
+    write(&old, "world_nether/DIM-1/region/r.0.0.mca", b"the nether");
+    write(&old, "world_the_end/DIM1/region/r.0.0.mca", b"the end");
+    let auto = worlds_backed_up(&world, "old").await;
+    let whole = backups.manual("old", "").await.unwrap().info.id;
+    world.change("old", ServerKind::Vanilla).await.unwrap();
+    for (tab, backup) in [(Tab::Auto, &auto), (Tab::Manual, &whole)] {
+        // It is played on with the new core.
+        write(&old, "world/region/r.0.0.mca", b"since");
+        write(&old, "world/DIM-1/region/r.0.0.mca", b"since");
+        write(&old, "world/DIM-1/region/r.1.1.mca", b"since");
+        let put_back = backups.restore("old", tab, backup, What::World, true);
+        put_back.await.unwrap();
+        let now = all_in(&old);
+        let name = format!("{tab:?}: {:?}", now.keys().collect::<Vec<_>>());
+        assert_eq!(world.config("old").kind, ServerKind::Vanilla, "{name}");
+        assert_eq!(held(&now, "world/region/r.0.0.mca").unwrap(), b"then");
+        let nether = held(&now, "world/DIM-1/region/r.0.0.mca");
+        assert_eq!(nether.as_deref(), Some(&b"the nether"[..]), "{name}");
+        let end = held(&now, "world/DIM1/region/r.0.0.mca");
+        assert_eq!(end.as_deref(), Some(&b"the end"[..]), "{name}");
+        assert!(!now.contains_key("world/DIM-1/region/r.1.1.mca"), "{name}");
+        // Nothing of them is where only Paper looks, as after the change.
+        assert!(!now.contains_key("world_nether/DIM-1"), "{name}");
+        assert!(!now.contains_key("world_the_end/DIM1"), "{name}");
+        assert!(!old.join(SCRATCH).exists(), "{name}");
+    }
+
+    // One of 26.1 or later.
+    let new = world.add("new");
+    let of_paper = "world/dimensions/minecraft/overworld/data/minecraft";
+    for name in ["game_rules.dat", "weather.dat", "world_gen_settings.dat"] {
+        write(&new, &format!("{of_paper}/{name}"), name.as_bytes());
+    }
+    write(&new, &format!("{of_paper}/raids.dat"), b"stays");
+    let auto = worlds_backed_up(&world, "new").await;
+    world.change("new", ServerKind::Vanilla).await.unwrap();
+    write(&new, "world/data/minecraft/weather.dat", b"since");
+    let put_back = backups.restore("new", Tab::Auto, &auto, What::World, true);
+    put_back.await.unwrap();
+    let now = all_in(&new);
+    for name in ["game_rules.dat", "weather.dat", "world_gen_settings.dat"] {
+        let moved = held(&now, &format!("world/data/minecraft/{name}"));
+        assert_eq!(moved.as_deref(), Some(name.as_bytes()), "{name}");
+        assert!(!now.contains_key(&format!("{of_paper}/{name}")), "{name}");
+    }
+    assert!(now.contains_key(&format!("{of_paper}/raids.dat")));
+}
+
+#[tokio::test]
+async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_server() {
+    let world = World::new();
+    world.keep(ServerKind::Vanilla, &NEW);
+    let backups = world.backups();
+    let only_whole = |refused: &Result<()>| matches!(refused, Err(Error::WorldOfOtherKind));
+
+    // The backup has a Nether at both places, so one is in the way of the other.
+    let both = world.add("both");
+    write(&both, "world/level.dat", &level(Some("1.20.1")));
+    write(&both, "world_nether/DIM-1/region/r.0.0.mca", b"of Paper");
+    write(&both, "world/DIM-1/region/r.0.0.mca", b"of Vanilla");
+    let auto = worlds_backed_up(&world, "both").await;
+    let whole = backups.manual("both", "").await.unwrap().info.id;
+    fs::remove_dir_all(both.join("world/DIM-1")).unwrap();
+    world.change("both", ServerKind::Vanilla).await.unwrap();
+    let before = all_in(&both);
+    for (tab, backup) in [(Tab::Auto, &auto), (Tab::Manual, &whole)] {
+        let refused = backups
+            .restore("both", tab, backup, What::World, true)
+            .await;
+        assert!(only_whole(&refused), "{tab:?}: {refused:?}");
+        assert_eq!(differing(&all_in(&both), &before), Vec::<String>::new());
+        assert!(!both.join(SCRATCH).exists());
+        assert!(!world.place.record("both").exists());
+    }
+
+    // A pair of kinds that nobody has tried with a real server.
+    let untried = world.add("untried");
+    let auto = worlds_backed_up(&world, "untried").await;
+    let spigot = |config: &mut ServerConfig| config.kind = ServerKind::Spigot;
+    world.place.ctx.store.change("untried", spigot).unwrap();
+    let before = all_in(&untried);
+    let refused = backups.restore("untried", Tab::Auto, &auto, What::World, true);
+    let refused = refused.await;
+    assert!(only_whole(&refused), "{refused:?}");
+    assert_eq!(all_in(&untried), before);
+
+    // All of the server goes back, with the kind it had.
+    let put_back = backups.restore("both", Tab::Manual, &whole, What::Whole, true);
+    put_back.await.unwrap();
+    assert_eq!(world.config("both").kind, ServerKind::Paper);
+    let now = all_in(&both);
+    let nether = bytes_of(&now, "world_nether/DIM-1/region/r.0.0.mca");
+    assert_eq!(nether.as_deref(), Some(&b"of Paper"[..]));
+}
+
+#[tokio::test]
+async fn an_older_nether_of_the_server_is_not_read_in_place_of_the_one_that_came() {
+    let world = World::new();
+    world.keep(ServerKind::Vanilla, &NEW);
+    world.keep(ServerKind::Paper, &NEW);
+    let backups = world.backups();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", &level(Some("1.20.1")));
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", b"the nether");
+    world.change("a", ServerKind::Vanilla).await.unwrap();
+    let auto = worlds_backed_up(&world, "a").await;
+
+    // Back to Paper by another change, which then has a Nether of its own.
+    world.change("a", ServerKind::Paper).await.unwrap();
+    write(
+        &dir,
+        "world_nether/DIM-1/region/r.0.0.mca",
+        b"of Paper since",
+    );
+    fs::remove_dir_all(dir.join("world/DIM-1")).unwrap();
+
+    // Paper takes a Nether in the world along by itself, which the table
+    // says: nothing is moved, and the one that is there does not stay.
+    let put_back = backups.restore("a", Tab::Auto, &auto, What::World, true);
+    put_back.await.unwrap();
+    let now = all_in(&dir);
+    let nether = bytes_of(&now, "world/DIM-1/region/r.0.0.mca");
+    assert_eq!(nether.as_deref(), Some(&b"the nether"[..]));
+    assert!(!now.contains_key("world_nether/DIM-1"), "{:?}", now.keys());
 }
 
 #[tokio::test]
@@ -1988,6 +2136,8 @@ const ENDED: u32 = 77;
 const AMONG: &str = "MCSM_TEST_CORE_CRASH_AMONG";
 /// The file in which a child that ends so says at which of them.
 const ENDED_AT: &str = "ended-at";
+/// The file that names the backup a child puts back.
+const BACKUP: &str = "backup-id";
 
 /// Ends this process where it stands. Unlike `abort` it leaves no report of a
 /// crash with Windows, which would be in the profile of whoever runs the tests.
@@ -2045,6 +2195,13 @@ fn child() {
         "same" => runtime
             .block_on(world.change("a", ServerKind::Paper))
             .unwrap(),
+        "restore" => {
+            let backup = fs::read_to_string(Path::new(&root).join(BACKUP)).unwrap();
+            let restoring = world
+                .backups()
+                .restore("a", Tab::Auto, &backup, What::World, true);
+            runtime.block_on(restoring).unwrap();
+        }
         "undo" => {
             let undo = world.backups().undo_of_core("a").unwrap();
             let undoing = world.backups().undo_core("a", &undo);
@@ -2326,6 +2483,145 @@ fn changed_since_and_taken_back(ending: bool) {
     ] {
         assert_eq!(now.get(at), Some(&Some(held.to_vec())), "{at}: {name}");
     }
+}
+
+/// A server that was Paper with a world from before 26.1 when its worlds were
+/// backed up, has the core of Vanilla since, and was played on with it.
+fn about_to_restore(root: &Path) -> World {
+    let world = World::open(root.to_path_buf());
+    let dir = world.add("a");
+    world.keep(ServerKind::Vanilla, &NEW);
+    write(&dir, "world/level.dat", &level(Some("1.20.1")));
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", b"the nether");
+    write(&dir, "world_the_end/DIM1/region/r.0.0.mca", b"the end");
+    let runtime = Runtime::new().unwrap();
+    let backup = runtime.block_on(worlds_backed_up(&world, "a"));
+    fs::write(root.join(BACKUP), backup).unwrap();
+    runtime
+        .block_on(world.change("a", ServerKind::Vanilla))
+        .unwrap();
+    write(&dir, "world/region/r.0.0.mca", b"since");
+    write(&dir, "world/DIM-1/region/r.0.0.mca", b"since");
+    write(&dir, "world/DIM1/region/r.1.1.mca", b"since");
+    world
+}
+
+#[test]
+fn whenever_a_restore_of_worlds_of_another_kind_ends_the_folder_is_whole() {
+    // How the folder is once such a backup is put back.
+    let done = tempfile::tempdir().unwrap();
+    let world = about_to_restore(done.path());
+    let dir = world.place.dir("a");
+    let before = holds(&dir);
+    let backup = fs::read_to_string(done.path().join(BACKUP)).unwrap();
+    let restoring = world
+        .backups()
+        .restore("a", Tab::Auto, &backup, What::World, true);
+    Runtime::new().unwrap().block_on(restoring).unwrap();
+    let after = holds(&dir);
+    assert_ne!(before, after);
+    assert_eq!(
+        after["world/DIM-1/region/r.0.0.mca"].as_deref(),
+        Some(&b"the nether"[..])
+    );
+    drop(world);
+
+    // Every moment at which it matters what is on the disk, each as often as
+    // it comes: while it is unpacked, while what was unpacked is moved to
+    // where Vanilla looks, and while the worlds are exchanged.
+    let moments = [
+        Moment::Begun,
+        Moment::Noting,
+        Moment::Owned,
+        Moment::Unpacked,
+        Moment::Unrecorded,
+        Moment::Recorded,
+        Moment::Moving,
+        Moment::Moved,
+        Moment::Unmarked,
+        Moment::Marked,
+        Moment::PartCleared,
+        Moment::Cleared,
+    ];
+    let mut ends: Vec<(Moment, u32, Option<u32>)> = Vec::new();
+    for moment in moments {
+        // More often than any of them comes: those that never do are passed.
+        for count in 1..=9 {
+            ends.push((moment, count, None));
+            if moment == Moment::Moved {
+                ends.push((moment, count, Some(count.div_ceil(2))));
+            }
+        }
+    }
+    let next = AtomicU32::new(0);
+    let came = AtomicU32::new(0);
+    let unpacked = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst) as usize;
+                    let Some((moment, count, back)) = ends.get(at) else {
+                        break;
+                    };
+                    if restore_ends_at(*moment, *count, *back, &before, &after) {
+                        came.fetch_add(1, Ordering::SeqCst);
+                        let is_unpacked = *moment == Moment::Unpacked;
+                        unpacked.fetch_add(u32::from(is_unpacked), Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert!(came.load(Ordering::SeqCst) > 30, "{came:?}");
+    // The five files of the backup, and the Nether and the End that are moved.
+    assert_eq!(unpacked.load(Ordering::SeqCst), 7);
+}
+
+/// Tells whether the moment came. If it did, the folder is as it was or as it
+/// is once the backup is back, and nothing is left of the exchange.
+fn restore_ends_at(
+    moment: Moment,
+    count: u32,
+    back: Option<u32>,
+    before: &BTreeMap<String, Option<Vec<u8>>>,
+    after: &BTreeMap<String, Option<Vec<u8>>>,
+) -> bool {
+    let name = format!("{moment:?} {count}, taken back to {back:?}");
+    let root = tempfile::tempdir().unwrap();
+    drop(about_to_restore(root.path()));
+    if !ended(root.path(), "restore", moment, count) {
+        return false;
+    }
+    if let Some(back) = back {
+        ended(root.path(), "recover", Moment::MovedBack, back);
+    }
+    let world = World::open(root.path().to_path_buf());
+    let dir = world.place.dir("a");
+    let recovered = world.backups().recover_telling();
+    assert!(
+        recovered.iter().all(|(_, _, done)| done.is_ok()),
+        "{name}: {recovered:?}"
+    );
+    let now = holds(&dir);
+    let is_back = now["world/region/r.0.0.mca"].as_deref() != Some(&b"since"[..]);
+    assert_eq!(&now, if is_back { after } else { before }, "{name}");
+    for (id, told, _) in &recovered {
+        assert_eq!((id.as_str(), *told), ("a", TakenBack::Restore), "{name}");
+        assert!(!is_back, "{name}");
+    }
+    assert_eq!(world.config("a").kind, ServerKind::Vanilla, "{name}");
+    assert!(!dir.join(SCRATCH).exists(), "{name}");
+    assert!(!world.place.record("a").exists(), "{name}");
+
+    // And from there the backup goes back.
+    let backup = fs::read_to_string(root.path().join(BACKUP)).unwrap();
+    let restoring = world
+        .backups()
+        .restore("a", Tab::Auto, &backup, What::World, true);
+    Runtime::new().unwrap().block_on(restoring).unwrap();
+    assert_eq!(&holds(&dir), after, "{name}");
+    true
 }
 
 type Left = (BTreeMap<String, Option<Vec<u8>>>, ServerConfig);

@@ -119,6 +119,11 @@ pub trait Contents: Send {
     fn worlds(&self) -> &[String];
     /// What `level-name` was then.
     fn level_name(&self) -> &str;
+    /// The kind of server it was then, which tells where its worlds keep the
+    /// Nether and the End. `None` if it does not say.
+    fn kind(&self) -> Option<crate::model::ServerKind> {
+        None
+    }
     /// All that is in it, a folder before what is in it.
     fn entries(&self) -> &[Entry];
     /// What was there and could not be taken, with `/` between the names. When

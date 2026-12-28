@@ -510,6 +510,7 @@ fn every_error() -> Vec<Error> {
         Error::NotSaved(name()),
         Error::SavingMayBeOff(name()),
         Error::NoWorldInBackup,
+        Error::WorldOfOtherKind,
         Error::RestoreUnfinished(name()),
         Error::CoreChangeRefused(Why::SpigotWorld),
         Error::CoreChangeRefused(Why::NotTried),

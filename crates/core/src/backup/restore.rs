@@ -27,6 +27,7 @@ use super::world::{
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{Properties, level_name, world_path};
+use crate::core_change::{Move, Verdict, world_moves};
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
     in_place, is_own, is_there, last, name_of, purpose_of, read_whole, recorded, spot, unwritten,
@@ -406,6 +407,8 @@ struct Coming {
     left_out: Vec<String>,
     /// Its `server.json`, when the whole server goes back.
     config: Option<ServerConfig>,
+    /// The kind of server it is of, if it says.
+    kind: Option<ServerKind>,
 }
 
 /// What of the folder is in a backup by now, so that it may be taken away.
@@ -526,7 +529,11 @@ fn prepared(
         };
         // On the one that is unpacked from: it is opened once.
         asked.is_the_one(&*contents)?;
-        unpack(&mut *contents, asked.what, new, job)?
+        let coming = unpack(&mut *contents, asked.what, new, job)?;
+        if asked.what == What::World {
+            moved_for_kind(this, server, new, &coming)?;
+        }
+        coming
     };
     if let Some(config) = &coming.config {
         check_config(config, &server.dir, new)?;
@@ -574,6 +581,43 @@ fn prepared(
         What::Whole => merged(server, root, coming.config.as_ref())?,
     };
     Ok((units, files.into_iter().collect(), held))
+}
+
+/// Moves the worlds that were unpacked into `new` to where the kind of server
+/// that is there now looks for them, if the backup is of another kind: without
+/// its core the server would not find the Nether and the End of the backup and
+/// would make them anew, which looks like a lost world. The one table of
+/// [`world_moves`] says what goes where, by the version in the `level.dat`
+/// that was unpacked.
+///
+/// Where it says that the kind cannot take such a world, or something of the
+/// backup lies where something has to go, that is [`Error::WorldOfOtherKind`]
+/// and nothing of the server is touched: all of the server can go back
+/// instead, with the kind it had. A backup that does not say its kind is put
+/// back as it is.
+fn moved_for_kind(this: &Backups, server: &Server, new: &Path, coming: &Coming) -> Result<()> {
+    let now = server.config.kind;
+    let Some(then) = coming.kind.filter(|then| *then != now) else {
+        return Ok(());
+    };
+    let versions = this.ctx.catalog.versions(ServerKind::Vanilla, None).items;
+    let moves = match world_moves(new, &coming.level_name, then, now, &versions)? {
+        Verdict::Fine => return Ok(()),
+        Verdict::Moves(moves) => moves,
+        Verdict::Refused(_) => return Err(Error::WorldOfOtherKind),
+    };
+    let mut made = HashSet::new();
+    for Move { from, to } in moves {
+        if let Some((folder, _)) = to.rsplit_once('/') {
+            make_folders(new, folder, &mut made)?;
+        }
+        let (from, to) = (path_of(new, &from), path_of(new, &to));
+        std::fs::rename(&from, &to).map_err(|error| failed(&from, error))?;
+        // Nothing is written down yet: an end here leaves what is tidied
+        // away at the next start, as while it was unpacked.
+        reached(Moment::Unpacked);
+    }
+    Ok(())
 }
 
 /// Unpacks into `new` what is to be put back, each file read to its end, which
@@ -666,6 +710,7 @@ fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Res
         level_name: contents.level_name().to_string(),
         left_out: contents.left_out().to_vec(),
         config,
+        kind: contents.kind(),
     })
 }
 

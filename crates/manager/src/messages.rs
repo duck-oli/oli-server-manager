@@ -468,6 +468,10 @@ pub fn explain(e: &Error) -> Notice {
             "서버를 다시 시작하세요.",
         ),
         Error::NoWorldInBackup => n("이 백업에는 월드가 없습니다.", "다른 백업을 고르세요."),
+        Error::WorldOfOtherKind => n(
+            "서버 종류가 바뀌기 전의 백업이라 월드만 되살릴 수 없습니다.",
+            "\"서버 전체\"로 되살리세요.",
+        ),
         Error::RestoreUnfinished(_) => n(
             "하던 일이 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
             "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요. 그래도 같으면 서버 폴더의 .mcsm-restore 폴더를 다른 곳으로 옮기세요.",
@@ -922,6 +926,7 @@ pub fn explain_run_failure(kind: &str) -> &'static str {
         "NotSaved" => "월드 저장 확인 못 함",
         "SavingMayBeOff" => "월드 저장이 꺼져 있을 수 있음",
         "RestoreUnfinished" => "되살리기가 끝나지 않음",
+        "WorldOfOtherKind" => "서버 종류가 다른 백업",
         "NameUnkept" => "백업할 수 없는 이름이 있음",
         "NamesAlike" => "같은 이름으로 다뤄지는 파일이 있음",
         "EulaNotAccepted" => "EULA 미동의",
