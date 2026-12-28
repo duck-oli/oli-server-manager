@@ -868,14 +868,18 @@ impl CoreBackend {
         Ok(CoreBackend::new(ctx_of(paths)?, runtime))
     }
 
+    /// Runs `work` on the folder of a server. What `writes` is not run on one
+    /// that a backup is being put back into, or was when the app ended.
     fn config<T: Send + 'static>(
         &self,
         id: &str,
+        writes: bool,
         work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
     ) -> Fut<Result<T>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
-        result(&self.runtime, move || {
-            store.with_server(&id, |server| work(&server.dir))
+        result(&self.runtime, move || match writes {
+            true => store.with_server_to_write(&id, |server| work(&server.dir)),
+            false => store.with_server(&id, |server| work(&server.dir)),
         })
     }
 }
@@ -1173,7 +1177,7 @@ impl Backend for CoreBackend {
 
     fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, move |dir| config::read(dir, &file))
+        self.config(id, false, move |dir| config::read(dir, &file))
     }
 
     fn save_config(
@@ -1183,7 +1187,7 @@ impl Backend for CoreBackend {
         changes: Vec<Change>,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, move |dir| config::save(dir, &file, &changes))
+        self.config(id, true, move |dir| config::save(dir, &file, &changes))
     }
 
     fn save_config_raw(
@@ -1194,7 +1198,7 @@ impl Backend for CoreBackend {
         edited: String,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, move |dir| {
+        self.config(id, true, move |dir| {
             config::save_raw(dir, &file, &original, &edited)
         })
     }
@@ -2274,12 +2278,21 @@ impl CoreFiles {
     }
 
     fn look<T>(&self, work: impl FnOnce(&ServerFiles) -> Result<T>) -> Result<T> {
+        self.look_to(false, work)
+    }
+
+    /// `look`, which for what `adds` something to the folder is not run on a
+    /// server that a backup is being put back into, or was when the app ended.
+    fn look_to<T>(&self, adds: bool, work: impl FnOnce(&ServerFiles) -> Result<T>) -> Result<T> {
         // Before the list is looked at, so that a change after this counts
         // the next time.
         let anew = self.anew.load(Ordering::SeqCst);
-        self.store.with_server(&self.id, |server| {
-            work(&self.opened(anew, server, self.supervisor.in_use(server)))
-        })
+        let work =
+            |server: &Server| work(&self.opened(anew, server, self.supervisor.in_use(server)));
+        match adds {
+            true => self.store.with_server_to_write(&self.id, work),
+            false => self.store.with_server(&self.id, work),
+        }
     }
 
     fn change_now<T>(
@@ -2329,7 +2342,10 @@ impl FilesApi for CoreFiles {
     }
 
     fn create_dir(&self, at: RelPath) -> Fut<Result<()>> {
-        self.with(move |files| files.create_dir(&at))
+        let this = self.clone();
+        result(&self.runtime, move || {
+            this.look_to(true, |files| files.create_dir(&at))
+        })
     }
 
     fn rename(&self, from: RelPath, name: String) -> Fut<Result<()>> {
@@ -2363,7 +2379,9 @@ impl FilesApi for CoreFiles {
         result(&self.runtime, move || {
             // The copying can take long, and the server may be used meanwhile.
             let shown = confirmed.entries.as_deref();
-            let copied = this.look(|files| files.copy_in(&sources, &into, on_conflict, shown))?;
+            let copied = this.look_to(true, |files| {
+                files.copy_in(&sources, &into, on_conflict, shown)
+            })?;
             let import = match copied {
                 CopiedIn::Conflicts(names) => return Ok(Imported::Conflicts(names)),
                 CopiedIn::Ready(import) => import,
@@ -2647,6 +2665,71 @@ mod tests {
         }))
         .unwrap();
         backend.ctx.store.add(dir, &config).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_written_for_the_user_into_a_server_whose_restore_is_unfinished() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        std::fs::write(dir.join("server.properties"), "motd=then\n").unwrap();
+        let outside = temp.path().join("new.txt");
+        std::fs::write(&outside, "new").unwrap();
+        // A backup was being put back into its folder when the app ended, or is
+        // being put back now.
+        let record = backend.ctx.paths.state.join("restoring").join("a.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let unfinished = r#"{"schema":1,"id":"8e5a4b0e-3f0b-4c57-9d0c-6a1f5a1f0c11","done":false,"units":[],"files":[]}"#;
+        std::fs::write(&record, unfinished).unwrap();
+
+        let settings = gpui_kit::block_on(backend.config_files("a"));
+        let is_settings = |file: &ConfigFile| file.path == "server.properties";
+        let settings = settings.into_iter().find(is_settings).unwrap();
+        let files = backend.files("a");
+        let written = || {
+            let (then, now) = ("motd=then\n".to_string(), "motd=now\n".to_string());
+            let confirmed = Confirmed {
+                off: true,
+                last_run: None,
+                entries: None,
+            };
+            let saved = backend.save_config("a", &settings, Vec::new());
+            let saved_raw = backend.save_config_raw("a", &settings, then, now);
+            let made = files.create_dir(RelPath::parse("new").unwrap());
+            let put_in = files.import(
+                vec![outside.clone()],
+                RelPath::root(),
+                OnConflict::Ask,
+                confirmed,
+            );
+            [
+                ("save", gpui_kit::block_on(saved).map(drop)),
+                ("save as text", gpui_kit::block_on(saved_raw).map(drop)),
+                ("new folder", gpui_kit::block_on(made)),
+                ("put in", gpui_kit::block_on(put_in).map(drop)),
+            ]
+        };
+        for (what, written) in written() {
+            assert!(
+                matches!(written, Err(Error::RestoreUnfinished(_))),
+                "{what}: {written:?}"
+            );
+        }
+        // Nothing of it is there, not even a copy that waits beside.
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["server.json", "server.properties"]);
+        let settings_now = std::fs::read_to_string(dir.join("server.properties"));
+        assert_eq!(settings_now.unwrap(), "motd=then\n");
+
+        std::fs::remove_file(&record).unwrap();
+        for (what, written) in written() {
+            assert!(written.is_ok(), "{what}: {written:?}");
+        }
+        assert!(dir.join("new").is_dir() && dir.join("new.txt").is_file());
     }
 
     #[test]
