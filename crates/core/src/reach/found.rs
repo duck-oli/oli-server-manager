@@ -1,0 +1,150 @@
+//! What one press of the page came to, and what of it is kept: the rules by
+//! which a check becomes the address to give and the words about it.
+
+use std::net::Ipv4Addr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::reach::{Answer, Checked, Kept, OwnPort, PortKey};
+
+/// The port of the game, which an address does not say.
+const GAME_PORT: u16 = 25565;
+
+/// Why a domain does not lead to the home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Astray {
+    /// It points to another address, or to none of the kind the home has.
+    Elsewhere,
+    /// Where it points could not be found: it may not exist.
+    Unfound,
+}
+
+impl Astray {
+    /// `points` is where the domain points, `None` if that cannot be told.
+    pub fn of(points: Option<&[Ipv4Addr]>, home: Ipv4Addr) -> Option<Astray> {
+        match points {
+            None => Some(Astray::Unfound),
+            Some(points) if points.contains(&home) => None,
+            Some(_) => Some(Astray::Elsewhere),
+        }
+    }
+}
+
+/// What a check found. `Debug` of `Kept` names no address, and nothing of this
+/// is for the log either.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The address of the home, if it could be learned.
+    pub at_home: Option<Ipv4Addr>,
+    /// The port that was asked about.
+    pub port: u16,
+    pub checked: Checked,
+    /// Of a domain that was asked about, where the address of the home is
+    /// known.
+    pub astray: Option<Astray>,
+}
+
+impl std::fmt::Debug for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Found")
+            .field("at_home", &self.at_home.is_some())
+            .field("port", &self.port)
+            .field("checked", &self.checked)
+            .field("astray", &self.astray)
+            .finish()
+    }
+}
+
+impl Kept {
+    /// The port a check asks about for a server of this port: the one written
+    /// with the domain, if one is.
+    pub fn asked_port(&self, server_port: u16) -> u16 {
+        self.domain
+            .as_ref()
+            .and(self.domain_port)
+            .unwrap_or(server_port)
+    }
+
+    /// The last check, if it is of the address and port that would be asked
+    /// about now.
+    pub fn checked(&self, server_port: u16) -> Option<&Checked> {
+        let of = self.asked_port(server_port);
+        self.last.as_ref().filter(|_| self.asked_port == Some(of))
+    }
+
+    /// What to give to friends: the domain, else the address of the home, with
+    /// the port where it is not that of the game.
+    pub fn address(&self, server_port: u16) -> Option<String> {
+        let host = match &self.domain {
+            Some(domain) => domain.clone(),
+            None => self.outside?.to_string(),
+        };
+        Some(match self.asked_port(server_port) {
+            GAME_PORT => host,
+            port => format!("{host}:{port}"),
+        })
+    }
+
+    /// The address, only where the last check found friends to get in by it.
+    pub fn confirmed(&self, server_port: u16) -> Option<String> {
+        let open = self
+            .checked(server_port)
+            .is_some_and(|checked| checked.java == Answer::Open);
+        open.then(|| self.address(server_port)).flatten()
+    }
+
+    /// Keeps what a check found. `inside` is the address of this PC at home.
+    pub fn note(&mut self, found: &Found, inside: Option<Ipv4Addr>) {
+        self.outside = found.at_home.or(self.outside);
+        self.last = Some(found.checked.clone());
+        self.asked_port = Some(found.port);
+        self.astray = found.astray;
+        self.moved = false;
+        match found.checked.java {
+            Answer::Open => {
+                self.fails = 0;
+                self.inside = inside.or(self.inside);
+            }
+            Answer::Closed => self.fails = self.fails.saturating_add(1),
+            // It says nothing either way.
+            Answer::Unknown => {}
+        }
+    }
+
+    /// Sets the domain, or takes it away. What was found was of the address
+    /// given before.
+    pub fn set_domain(&mut self, domain: Option<(String, Option<u16>)>) {
+        (self.domain, self.domain_port) = match domain {
+            Some((host, port)) => (Some(host), port),
+            None => (None, None),
+        };
+        self.last = None;
+        self.asked_port = None;
+        self.astray = None;
+        self.moved = false;
+        self.fails = 0;
+    }
+
+    /// Adds a port of the user's, unless one of the same number and kind was
+    /// added already.
+    pub fn add_port(&mut self, port: OwnPort) -> bool {
+        let same = |own: &OwnPort| own.number == port.number && own.proto == port.proto;
+        if self.extra.iter().any(same) {
+            return false;
+        }
+        self.extra.push(port);
+        true
+    }
+
+    /// Takes away a port the user added, with what was said of opening it.
+    pub fn remove_port(&mut self, key: PortKey) {
+        let before = self.extra.len();
+        self.extra
+            .retain(|own| (own.number, own.proto) != (key.number, key.proto));
+        if self.extra.len() != before {
+            self.closed.retain(|other| *other != key);
+            self.opened.retain(|other| *other != key);
+        }
+    }
+}

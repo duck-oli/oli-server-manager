@@ -14,6 +14,7 @@ mod core_change;
 mod layout;
 mod people;
 mod places;
+mod reach;
 pub(crate) mod schedule;
 mod update;
 
@@ -23,6 +24,8 @@ pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
 pub use people::PeopleDemo;
 pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
+pub use reach::ReachDemo;
+pub(crate) use reach::Told;
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -90,6 +93,8 @@ pub enum Page {
     Settings,
     Backup,
     Schedule,
+    /// How friends reach the server.
+    Connection,
     AddServer,
     AppSettings,
     Home,
@@ -235,6 +240,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         look_pace,
         restart_after_crash,
         backups_limit_gb,
+        asked_outside,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -259,6 +265,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *backups_limit_gb != before.backups_limit_gb {
         onto.backups_limit_gb = *backups_limit_gb;
+    }
+    if *asked_outside != before.asked_outside {
+        onto.asked_outside = *asked_outside;
     }
 }
 
@@ -477,6 +486,7 @@ pub struct AppModel {
     layout: layout::LayoutState,
     content: content::ContentState,
     people: people::PeopleState,
+    reach: reach::ReachState,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -558,6 +568,7 @@ impl AppModel {
                 layout: layout::LayoutState::default(),
                 content: content::ContentState::default(),
                 people: people::PeopleState::default(),
+                reach: reach::ReachState::default(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -1016,6 +1027,9 @@ impl AppModel {
         if moves && self.hold_back(Leave::Select(id.to_string()), cx) {
             return;
         }
+        if self.selected.as_deref() != Some(id) {
+            self.leave_reach();
+        }
         self.selected = Some(id.to_string());
         self.watching = None;
         if !self.page.of_a_server() {
@@ -1060,6 +1074,9 @@ impl AppModel {
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page && self.hold_back(Leave::Open(page), cx) {
             return;
+        }
+        if page != Page::Connection {
+            self.leave_reach();
         }
         self.page = page;
         self.watching = None;
@@ -2420,6 +2437,8 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
         let handle = window.window_handle();
         model.update(cx, |model, cx| {
             model.window = Some(handle);
+            // Nor do they wait for anything asked before.
+            model.leave_reach();
             // The pages are new, so they hold no text.
             model.edited = false;
             model.leaving = None;

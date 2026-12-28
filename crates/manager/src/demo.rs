@@ -42,6 +42,7 @@ use mcsm_core::{
         Step as ScheduleStep, TimeOfDay, When,
     },
     provider::{Build, Channel, GameVersion},
+    reach::Found as FoundOutside,
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
     store::{AppSettings, CloseBehavior},
@@ -51,8 +52,9 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{
-        Backend, BrokenWhy, Changed, CoreSeen, FilesApi, Fut, KeptIn, NoAddress, ParentFolder,
-        ScheduleChange, ServerChanges, ServerEntry, Settings, WayBack, apply_schedule_change,
+        Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreSeen, FilesApi, Fut, KeptIn,
+        NoAddress, ParentFolder, ScheduleChange, ServerChanges, ServerEntry, Settings, WayBack,
+        apply_schedule_change,
     },
     messages::explain,
     open::{OpenError, Place},
@@ -62,6 +64,8 @@ mod config;
 mod content;
 mod files;
 mod people;
+mod reach;
+pub use reach::DEMO_OUTSIDE;
 
 pub use config::ConfigCall;
 pub use files::FileCall;
@@ -69,6 +73,12 @@ pub use files::FileCall;
 /// What the backend was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
+    /// The two services outside are asked about the server.
+    CheckOutside(String),
+    NoteCheck(String),
+    ChangeConnection(String, ConnectionChange),
+    /// The last says whether rules that block the Java are switched off.
+    Allow(String, bool),
     /// The server and what was asked to become of its contents.
     ChangeContent(String, Vec<String>),
     TakeBackContent(String),
@@ -241,6 +251,7 @@ struct Inner {
     copying: DemoCopying,
     content: content::DemoContent,
     people: people::DemoPeople,
+    reach: reach::DemoReach,
 }
 
 #[derive(Default)]
@@ -726,6 +737,7 @@ impl DemoBackend {
                 look_pace: Default::default(),
                 restart_after_crash: false,
                 backups_limit_gb: None,
+                asked_outside: false,
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
@@ -2815,14 +2827,38 @@ impl Backend for DemoBackend {
         ready(self.lock().open_error.take().map_or(Ok(()), Err))
     }
 
-    fn address(&self, _: &str) -> Fut<std::result::Result<String, NoAddress>> {
+    fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
+        // As from the core: what was found to work outside goes before.
+        let outside = self.kept(id).confirmed(25565);
         let inner = self.lock();
         let address = inner.address.clone();
         let gate = inner.held_address.as_ref().map(watch::Sender::subscribe);
-        past(
-            gate,
-            address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string())),
-        )
+        let address = address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string()));
+        let address = match address {
+            Err(NoAddress::OnlyThisPc) => address,
+            other => outside.map_or(other, Ok),
+        };
+        past(gate, address)
+    }
+
+    fn connection(&self, id: &str) -> Fut<Result<Connection>> {
+        reach::connection(self, id)
+    }
+
+    fn check_outside(&self, id: &str) -> Fut<Result<FoundOutside>> {
+        reach::check_outside(self, id)
+    }
+
+    fn note_check(&self, id: &str, found: FoundOutside) -> Fut<Result<()>> {
+        reach::note_check(self, id, found)
+    }
+
+    fn change_connection(&self, id: &str, change: ConnectionChange) -> Fut<Result<()>> {
+        reach::change(self, id, change)
+    }
+
+    fn allow_in_firewall(&self, id: &str, over_block: bool, _: Option<isize>) -> Fut<Result<()>> {
+        reach::allow(self, id, over_block)
     }
 
     fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {

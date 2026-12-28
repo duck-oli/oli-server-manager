@@ -63,6 +63,33 @@ pub fn restore_window() {
     }
 }
 
+/// The window of this thread that is seen, which what Windows asks comes in
+/// front of. `None` without one.
+pub(crate) fn own_window() -> Option<isize> {
+    unsafe extern "system" fn first(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: Windows passes a window of this thread, and `found` is what
+        // the call below gave, which outlives it.
+        unsafe {
+            if IsWindowVisible(window) != 0 {
+                *(found as *mut isize) = window as isize;
+                return FALSE;
+            }
+        }
+        TRUE
+    }
+    let mut found = 0isize;
+    // SAFETY: the function lives as long as the program, and writes `found`
+    // only during the call.
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(first),
+            (&raw mut found) as LPARAM,
+        );
+    }
+    (found != 0).then_some(found)
+}
+
 /// Whether the user has animations in windows on, which they are unless
 /// turned off.
 pub fn animations_enabled() -> bool {

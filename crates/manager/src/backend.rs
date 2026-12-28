@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     io::Read as _,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -20,7 +21,7 @@ use std::{
 
 use crate::{
     autostart, installed,
-    lan::join_address,
+    lan::{join_address, lan_ip},
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
@@ -58,6 +59,10 @@ use mcsm_core::{
     places::{self, Kind, Spots, can_write},
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
     provider::{Build, GameVersion},
+    reach::{
+        self, Answer, Found as FoundOutside, Kept, NotAllowed, Outside, OwnPort, Port, PortKey,
+        ServerSays, Wall, firewall,
+    },
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
@@ -319,11 +324,61 @@ pub enum Changed {
     NotTaken { said: Vec<String>, sent: bool },
 }
 
+/// What the page of the connection shows of a server, read anew each time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub kept: Kept,
+    pub says: ServerSays,
+    /// The ports of the server, that of the game first.
+    pub ports: Vec<Port>,
+    /// The port of Geyser that is asked about, where it can be.
+    pub bedrock: Option<u16>,
+    /// For each port, the name of another server that runs and has it, where
+    /// this one does not run.
+    pub taken: Vec<Option<String>>,
+    /// The addresses of this PC at home and of its router.
+    pub lan: Option<Ipv4Addr>,
+    pub gateway: Option<Ipv4Addr>,
+    /// Whether there is a Java of this server that the firewall can be told of.
+    pub java: bool,
+    /// What the firewall does, where the page asks: `None` otherwise.
+    pub wall: Option<Wall>,
+}
+
+/// What the user changes of what is kept of a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionChange {
+    /// The domain to give out, or `None` for the address of the home.
+    Domain(Option<(String, Option<u16>)>),
+    AddPort(OwnPort),
+    RemovePort(PortKey),
+    /// Whether a port is one of those to open.
+    OpenPort(PortKey, bool),
+}
+
 pub trait Backend: 'static {
     /// Every listed server, also those that cannot be read.
     fn servers(&self) -> Fut<Vec<ServerEntry>>;
     fn settings(&self) -> Fut<AppSettings>;
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
+
+    /// What is shown of how friends reach the server. Reads files and asks
+    /// Windows, and nobody outside.
+    fn connection(&self, id: &str) -> Fut<Result<Connection>>;
+    /// Asks the two services outside, and keeps nothing. Dropping it ends the
+    /// requests.
+    fn check_outside(&self, id: &str) -> Fut<Result<FoundOutside>>;
+    /// Keeps what [`Backend::check_outside`] found.
+    fn note_check(&self, id: &str, found: FoundOutside) -> Fut<Result<()>>;
+    fn change_connection(&self, id: &str, change: ConnectionChange) -> Fut<Result<()>>;
+    /// Lets the server's Java through the firewall of Windows, which asks the
+    /// user, in front of the window `owner`.
+    fn allow_in_firewall(
+        &self,
+        id: &str,
+        over_block: bool,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>>;
 
     /// Who is there, who was there and who is on a list of the server.
     fn people(&self, id: &str) -> Fut<Result<People>>;
@@ -644,6 +699,126 @@ pub trait Backend: 'static {
     // Layout
     fn layout(&self) -> Fut<Layout>;
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
+}
+
+/// Ends a task whose answer nobody waits for any more.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn server_of(store: &Store, id: &str) -> Result<Server> {
+    let server = store.servers().into_iter().find_map(|listed| match listed {
+        Listed::Ok(server) if server.config.id == id => Some(server),
+        _ => None,
+    });
+    server.ok_or_else(|| Error::UnknownServer(id.to_string()))
+}
+
+/// The ports of the server: that of the game as it listens, not as the file
+/// says now.
+fn ports_of(server: &Server, kept: &Kept, supervisor: &Supervisor) -> Vec<Port> {
+    let mut ports = reach::ports(&server.dir, kept);
+    let listening = supervisor.listening(&server.config.id).ok();
+    let listening = listening.map(|(port, _)| port).filter(|port| *port > 0);
+    if let (Some(port), Some(first)) = (listening, ports.first_mut()) {
+        first.number = port;
+    }
+    ports
+}
+
+/// The Java of the server that the firewall can be told of: none before it was
+/// ever fetched.
+fn java_of(ctx: &CoreCtx, config: &ServerConfig) -> Option<PathBuf> {
+    if let JavaChoice::Custom { path } = &config.java {
+        return path.is_file().then(|| path.clone());
+    }
+    let default = ctx.store.settings().java_vendor;
+    let vendor = java::resolve(&config.java, default, config.java_major).unwrap_or(default);
+    let found = ctx.java.find(vendor, config.java_major, JavaNeed::Run);
+    found.map(|java| java.exe)
+}
+
+/// Reads what is shown of a connection. Files and Windows are asked: not for
+/// the thread that draws.
+fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Connection> {
+    let server = server_of(&ctx.store, id)?;
+    let kept = ctx.reach.get(id);
+    let ports = ports_of(&server, &kept, supervisor);
+    let server_port = ports.first().map_or(25565, |port| port.number);
+    // Only before it is started is it told that another has a port of its.
+    let others = match supervisor.state(id).borrow().state.is_off() {
+        true => ports_of_the_running(ctx, supervisor, id),
+        false => Vec::new(),
+    };
+    let taken = ports.iter().map(|port| reach::taken(port, &others));
+    let taken = taken.collect();
+    // The firewall is read only where the page says something of it.
+    let looks = kept
+        .checked(server_port)
+        .is_some_and(|checked| checked.java != Answer::Open);
+    let java = java_of(ctx, &server.config);
+    let wall = java.as_deref().filter(|_| looks);
+    let wall = wall.map(|java| firewall::look(java, &ports));
+    Ok(Connection {
+        says: ServerSays::of(&server.dir),
+        bedrock: reach::bedrock_ping(&server.dir),
+        lan: lan_ip(),
+        gateway: reach::gateway(),
+        java: java.is_some(),
+        wall,
+        taken,
+        ports,
+        kept,
+    })
+}
+
+/// The names and ports of the servers that run, but `id`.
+fn ports_of_the_running(
+    ctx: &CoreCtx,
+    supervisor: &Supervisor,
+    id: &str,
+) -> Vec<(String, Vec<Port>)> {
+    let running = ctx
+        .store
+        .servers()
+        .into_iter()
+        .filter_map(|listed| match listed {
+            Listed::Ok(server) if server.config.id != id => Some(server),
+            _ => None,
+        });
+    running
+        .filter(|other| !supervisor.state(&other.config.id).borrow().state.is_off())
+        .map(|other| {
+            let kept = ctx.reach.get(&other.config.id);
+            let ports = ports_of(&other, &kept, supervisor);
+            (other.config.name.clone(), ports)
+        })
+        .collect()
+}
+
+/// What a check asks about.
+struct Asks {
+    domain: Option<String>,
+    port: u16,
+    bedrock: Option<u16>,
+    answers: bool,
+}
+
+fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
+    let server = server_of(&ctx.store, id)?;
+    let kept = ctx.reach.get(id);
+    let ports = ports_of(&server, &kept, supervisor);
+    let server_port = ports.first().map_or(25565, |port| port.number);
+    Ok(Asks {
+        port: kept.asked_port(server_port),
+        bedrock: reach::bedrock_ping(&server.dir),
+        answers: ServerSays::of(&server.dir).answers,
+        domain: kept.domain,
+    })
 }
 
 /// The error of a task that broke off.
@@ -1103,6 +1278,7 @@ impl Backend for CoreBackend {
             look_pace: Default::default(),
             restart_after_crash: false,
             backups_limit_gb: None,
+            asked_outside: false,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
@@ -1113,6 +1289,76 @@ impl Backend for CoreBackend {
             store.save_settings(&settings)?;
             supervisor.set_pace(settings.look_pace);
             Ok(())
+        })
+    }
+
+    fn connection(&self, id: &str) -> Fut<Result<Connection>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || connection_of(&ctx, &supervisor, &id))
+    }
+
+    fn check_outside(&self, id: &str) -> Fut<Result<FoundOutside>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        let task = self.runtime.spawn(async move {
+            let http = ctx.http.clone();
+            let asks = tokio::task::spawn_blocking(move || asks_of(&ctx, &supervisor, &id));
+            let asks = asks.await.unwrap_or_else(|_| Err(broke_off()))?;
+            let outside = Outside::new(http);
+            let domain = asks.domain.as_deref();
+            Ok(outside
+                .look(domain, asks.port, asks.bedrock, asks.answers)
+                .await)
+        });
+        // Nobody waits for the answer of one that is let go.
+        let ends = AbortOnDrop(task.abort_handle());
+        Box::pin(async move {
+            let _ends = ends;
+            task.await.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn note_check(&self, id: &str, found: FoundOutside) -> Fut<Result<()>> {
+        let (store, reach) = (self.ctx.store.clone(), self.ctx.reach.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            let inside = lan_ip();
+            reach.change(&store, &id, |kept| kept.note(&found, inside))?;
+            Ok(())
+        })
+    }
+
+    fn change_connection(&self, id: &str, change: ConnectionChange) -> Fut<Result<()>> {
+        let (store, reach) = (self.ctx.store.clone(), self.ctx.reach.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            reach.change(&store, &id, |kept| match change {
+                ConnectionChange::Domain(domain) => kept.set_domain(domain),
+                ConnectionChange::AddPort(port) => {
+                    kept.add_port(port);
+                }
+                ConnectionChange::RemovePort(key) => kept.remove_port(key),
+                ConnectionChange::OpenPort(key, open) => kept.set_open(key, open),
+            })?;
+            Ok(())
+        })
+    }
+
+    fn allow_in_firewall(
+        &self,
+        id: &str,
+        over_block: bool,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            let server = server_of(&ctx.store, &id)?;
+            let java = java_of(&ctx, &server.config).ok_or(Error::Firewall(NotAllowed::Failed))?;
+            let kept = ctx.reach.get(&id);
+            let ports = ports_of(&server, &kept, &supervisor);
+            firewall::allow(&java, &ports, over_block, owner)
         })
     }
 
@@ -1661,13 +1907,18 @@ impl Backend for CoreBackend {
     }
 
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
-        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        let (supervisor, reach) = (self.supervisor.clone(), self.ctx.reach.clone());
+        let id = id.to_string();
         blocking(
             &self.runtime,
             || Err(NoAddress::Unknown),
             move || match supervisor.listening(&id) {
                 Ok((0, _)) => Err(NoAddress::RandomPort),
-                Ok((port, ip)) => join_address(port, ip),
+                Ok((port, ip)) => match join_address(port, ip) {
+                    Err(NoAddress::OnlyThisPc) => Err(NoAddress::OnlyThisPc),
+                    // What was found to work from outside goes before.
+                    at_home => reach.get(&id).confirmed(port).map_or(at_home, Ok),
+                },
                 Err(_) => Err(NoAddress::Unknown),
             },
         )
@@ -3509,6 +3760,7 @@ impl FilesApi for CoreFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mcsm_core::reach::{Answer, Checked, Proto};
     use mcsm_core::{
         backup::Work,
         jobs::JobState,
@@ -5750,5 +6002,92 @@ mod tests {
             "{state:?}"
         );
         assert_eq!(backend.ctx.store.servers().len(), 1);
+    }
+
+    /// What a check of the server `port` found, outside at a made-up home.
+    fn found(java: Answer, port: u16) -> FoundOutside {
+        FoundOutside {
+            at_home: Some(Ipv4Addr::new(93, 184, 216, 34)),
+            port,
+            checked: Checked {
+                at: SystemTime::now(),
+                java,
+                bedrock: None,
+                again_in: None,
+            },
+            astray: None,
+        }
+    }
+
+    fn server_with(backend: &CoreBackend, dir: &Path, properties: &str) {
+        add(backend, dir, "a");
+        std::fs::write(dir.join("server.properties"), properties).unwrap();
+    }
+
+    #[test]
+    fn what_is_shown_of_a_connection_is_read_from_the_folder_and_what_is_kept() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        server_with(&backend, &dir, "server-port=25570\nenable-status=false\n");
+        let own = OwnPort {
+            name: "지도".to_string(),
+            number: 8100,
+            proto: Proto::Tcp,
+        };
+        let add = ConnectionChange::AddPort(own.clone());
+        gpui_kit::block_on(backend.change_connection("a", add)).unwrap();
+
+        let shown = gpui_kit::block_on(backend.connection("a")).unwrap();
+        let ports: Vec<_> = shown.ports.iter().map(|p| (p.number, p.open)).collect();
+        assert_eq!(ports, [(25570, true), (8100, true)]);
+        assert_eq!(shown.kept.extra, [own]);
+        assert!(!shown.says.answers);
+        assert_eq!(shown.taken, [None, None]);
+        // Nothing is known of it outside, so the firewall is not looked at.
+        assert_eq!((shown.wall, shown.java), (None, false));
+    }
+
+    #[test]
+    fn the_address_above_is_the_one_outside_once_a_check_found_it_open() {
+        let (temp, _runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        let address = || gpui_kit::block_on(backend.address("a"));
+        let outside = "93.184.216.34:25570";
+        let note = |java| gpui_kit::block_on(backend.note_check("a", found(java, 25570)));
+
+        assert_ne!(address(), Ok(outside.to_string()));
+        note(Answer::Closed).unwrap();
+        assert_ne!(address(), Ok(outside.to_string()));
+        note(Answer::Open).unwrap();
+        assert_eq!(address(), Ok(outside.to_string()));
+        // Of another port it was not found.
+        std::fs::write(
+            temp.path().join("a").join("server.properties"),
+            "server-port=25571\n",
+        )
+        .unwrap();
+        assert_ne!(address(), Ok("93.184.216.34:25571".to_string()));
+    }
+
+    #[test]
+    fn a_server_that_listens_to_this_pc_only_has_no_address_to_give() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        server_with(&backend, &dir, "server-ip=127.0.0.1\n");
+        gpui_kit::block_on(backend.note_check("a", found(Answer::Open, 25565))).unwrap();
+        let address = gpui_kit::block_on(backend.address("a"));
+        assert_eq!(address, Err(NoAddress::OnlyThisPc));
+    }
+
+    #[test]
+    fn nothing_is_kept_of_a_server_that_is_not_listed_and_no_rules_are_put_in() {
+        let (temp, _runtime, backend) = core();
+        let kept = gpui_kit::block_on(backend.note_check("x", found(Answer::Open, 25565)));
+        assert!(matches!(kept, Err(Error::UnknownServer(_))), "{kept:?}");
+        // Without a Java there is nothing the firewall can be told of, and
+        // Windows is not asked for anything.
+        server_with(&backend, &temp.path().join("a"), "");
+        let allowed = gpui_kit::block_on(backend.allow_in_firewall("a", false, None));
+        assert!(matches!(allowed, Err(Error::Firewall(_))), "{allowed:?}");
     }
 }

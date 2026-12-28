@@ -38,6 +38,11 @@
 //! `--demo users-off`, `-starting`, `-many` and `-unread` how the page looks
 //! then. `--demo users-add`, `-add-wrong`, `-ban-add`, `-ban-ask`, `-op-ask`
 //! and `-w-ask` are the windows of the page.
+//! `--demo reach` is the page of the connection before anything was asked,
+//! `--demo reach-ok`, `-bad`, `-moved`, `-unknown`, `-cached`, `-lan`, `-off`,
+//! `-anyone` and `-allowing` how it looks then, and `--demo reach-ask`,
+//! `-guide`, `-domain`, `-add`, `-menu`, `-web` and `-block` its windows and
+//! menu.
 //! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
@@ -92,12 +97,12 @@ use mcsm_core::{
     paths::Paths,
     people::lists::List,
     places::{self, Kind},
-    reach::firewall,
+    reach::{Answer, Wall, firewall},
     run::RunState,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, Page, PeopleDemo, ScheduleDemo, autostart,
+    Notification, Page, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -285,6 +290,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
         players if players.starts_with("users") => players_demo(players),
+        reach if reach.starts_with("reach") => reach_demo(reach),
         _ => DemoBackend::mockup(),
     };
     let core_demo = core_demo(variant, &backend);
@@ -316,6 +322,18 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-waiting" => Some(ContentDemo::Updated),
         "content-need" => Some(ContentDemo::Need),
         "content-menu" => Some(ContentDemo::Menu),
+        _ => None,
+    };
+    let reach = variant.starts_with("reach");
+    let connection_demo = match variant {
+        "reach-ask" => Some(ReachDemo::Ask),
+        "reach-guide" => Some(ReachDemo::Guide),
+        "reach-domain" => Some(ReachDemo::Domain),
+        "reach-add" => Some(ReachDemo::AddPort),
+        "reach-menu" => Some(ReachDemo::Menu),
+        "reach-web" => Some(ReachDemo::WebMap),
+        "reach-block" => Some(ReachDemo::Block),
+        "reach-allowing" => Some(ReachDemo::Allowing),
         _ => None,
     };
     let players = variant.starts_with("users");
@@ -450,6 +468,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                 model.open(page, cx);
             });
         }
+        if reach {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = connection_demo {
+                    model.set_reach_demo(demo);
+                }
+                model.open(Page::Connection, cx);
+            });
+        }
         if schedule {
             model.update(cx, |model, cx| {
                 if let Some(demo) = schedule_demo {
@@ -517,6 +543,59 @@ fn point_at_the_cpu_curve(model: &Entity<AppModel>, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// The server of a `--demo reach*` variant.
+fn reach_demo(variant: &str) -> DemoBackend {
+    let backend = DemoBackend::reach_mockup();
+    let moment = Duration::from_secs(5);
+    // Else the question comes, or nothing was asked yet.
+    if !matches!(variant, "reach" | "reach-ask") {
+        let mut settings = backend.settings_now();
+        settings.asked_outside = true;
+        backend.set_settings(settings);
+    }
+    match variant {
+        "reach-ok" | "reach-domain" => backend.found_before("oak", Answer::Open, moment),
+        "reach-bad" | "reach-guide" | "reach-allowing" => {
+            backend.found_before("oak", Answer::Closed, moment);
+            backend.change_kept("oak", |kept| {
+                kept.fails = if variant == "reach-guide" { 3 } else { 1 };
+            });
+            if variant == "reach-allowing" {
+                backend.hold_allows();
+            }
+        }
+        "reach-block" => {
+            backend.set_wall("oak", Wall::Blocked { by_rule: true });
+            backend.found_before("oak", Answer::Closed, moment);
+        }
+        "reach-moved" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.change_kept("oak", |kept| kept.moved = true);
+        }
+        "reach-unknown" => backend.found_before("oak", Answer::Unknown, moment),
+        "reach-cached" => {
+            backend.found_before("oak", Answer::Closed, Duration::from_secs(20));
+        }
+        "reach-lan" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.set_lan("oak", Some([192, 168, 0, 24].into()));
+        }
+        "reach-off" => {
+            backend.found_before("oak", Answer::Open, Duration::from_secs(3600 * 5));
+            backend.set_state("oak", RunState::Stopped);
+        }
+        "reach-anyone" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.set_says("oak", |says| {
+                says.whitelist_on = Some(false);
+                says.online_mode = false;
+            });
+        }
+        _ => {}
+    }
+    backend
 }
 
 /// The server of a `--demo users*` variant.

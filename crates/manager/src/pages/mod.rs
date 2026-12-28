@@ -13,6 +13,7 @@ pub type Left = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
 pub mod add_server;
 pub mod app_settings;
 pub mod backup;
+pub mod connection;
 pub mod content;
 pub mod files;
 pub mod home;
@@ -92,6 +93,7 @@ pub struct Pages {
     settings: Entity<settings::SettingsPage>,
     backup: Entity<backup::BackupPage>,
     schedule: Entity<schedule::SchedulePage>,
+    connection: Entity<connection::ConnectionPage>,
     add_server: Entity<add_server::AddServerPage>,
     app_settings: Entity<app_settings::AppSettingsPage>,
     home: Entity<home::HomePage>,
@@ -108,6 +110,7 @@ impl Pages {
             settings: cx.new(|cx| settings::SettingsPage::new(model.clone(), window, cx)),
             backup: cx.new(|cx| backup::BackupPage::new(model.clone(), window, cx)),
             schedule: cx.new(|cx| schedule::SchedulePage::new(model.clone(), window, cx)),
+            connection: cx.new(|cx| connection::ConnectionPage::new(model.clone(), window, cx)),
             add_server: cx.new(|cx| add_server::AddServerPage::new(model.clone(), window, cx)),
             app_settings: cx
                 .new(|cx| app_settings::AppSettingsPage::new(model.clone(), window, cx)),
@@ -125,6 +128,7 @@ impl Pages {
             Page::Settings => settings::TITLE,
             Page::Backup => backup::TITLE,
             Page::Schedule => schedule::TITLE,
+            Page::Connection => connection::TITLE,
             Page::AddServer => add_server::TITLE,
             Page::AppSettings => app_settings::TITLE,
             Page::Home => home::TITLE,
@@ -155,6 +159,7 @@ impl Pages {
             Page::Settings => self.settings.clone().into_any_element(),
             Page::Backup => self.backup.clone().into_any_element(),
             Page::Schedule => self.schedule.clone().into_any_element(),
+            Page::Connection => self.connection.clone().into_any_element(),
             Page::AddServer => self.add_server.clone().into_any_element(),
             Page::AppSettings => self.app_settings.clone().into_any_element(),
             Page::Home => self.home.clone().into_any_element(),

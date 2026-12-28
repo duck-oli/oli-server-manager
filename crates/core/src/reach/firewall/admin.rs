@@ -328,7 +328,12 @@ impl Drop for Alone {
 /// question until the new process is there, and compared with what
 /// [`note_app`] saw. A program of the user that exchanged it before the app was
 /// started is not found out, as with every app that is installed for one user.
-pub(super) fn run(java: &str, ports: &[PortKey], over_block: bool) -> Result<()> {
+pub(super) fn run(
+    java: &str,
+    ports: &[PortKey],
+    over_block: bool,
+    owner: Option<isize>,
+) -> Result<()> {
     let failed = || Error::Firewall(NotAllowed::Failed);
     let noted = APP.get().copied().flatten().ok_or_else(failed)?;
     let app = std::env::current_exe().ok().and_then(|app| resolved(&app));
@@ -347,6 +352,7 @@ pub(super) fn run(java: &str, ports: &[PortKey], over_block: bool) -> Result<()>
     let mut start = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner.map_or(std::ptr::null_mut(), |window| window as _),
         lpVerb: verb.as_ptr(),
         lpFile: app.as_ptr(),
         lpParameters: line.as_ptr(),

@@ -1,0 +1,422 @@
+//! The card of the address to give to friends: what it is, whether it was found
+//! to work, and what may be in the way where it was not.
+
+use std::time::{Duration, SystemTime};
+
+use gpui_kit::{
+    AnyElement, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, base::ElementExt as _, div, prelude::FluentBuilder as _,
+};
+use mcsm_core::reach::Wall;
+use mcsm_ui::{
+    BtnStyle, IconName, button, card, icon, icon_button, keyed_focus, menu_entry, status_dot,
+    tokens::{StyledText as _, color, radius, size, text},
+    turning,
+};
+
+use super::{ConnectionPage, state::Headline, state::Now};
+use crate::{app::Page, backend::ConnectionChange, shell::line, win};
+
+/// How long the button says that the address was copied.
+const SAID: Duration = Duration::from_secs(2);
+
+const ONLY_HERE: &str = "server-ip 때문에 이 PC에서만 접속됩니다";
+const NO_STATUS: &str = "서버 상태 응답이 꺼져 있어 접속이 되어도 확인할 수 없습니다";
+const HOME_MOVED: &str = "이 PC의 주소가 바뀌었습니다. 공유기의 포트포워딩도 고쳐야 합니다";
+
+/// What a line of the card says of one thing that may be in the way.
+enum Found {
+    Fine,
+    Wrong,
+    /// It cannot be told.
+    Unsure,
+}
+
+/// A line of what may be in the way.
+fn why(
+    id: &'static str,
+    found: Found,
+    name: &'static str,
+    said: impl Into<SharedString>,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    let mark = match found {
+        Found::Fine => Some((IconName::Check, color::RUN)),
+        Found::Wrong => Some((IconName::X, color::FAIL)),
+        Found::Unsure => None,
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(size::WHY_COLUMNS)
+        .min_h(size::WHY_ROW)
+        .pl(size::WHY_PAD_LEFT)
+        .pr(size::WHY_PAD_RIGHT)
+        .rounded(radius::CONTROL)
+        .bg(color::MAIN)
+        .child(
+            div()
+                .flex_none()
+                .w(size::WHY_ICON)
+                .children(mark.map(|(name, color)| icon(name, size::ICON, color))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(size::WHY_NAME)
+                .text(text::LABEL)
+                .child(line((id, 0usize), name)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(color::DIM)
+                .child(line((id, 1usize), said)),
+        )
+        .children(action)
+        .into_any_element()
+}
+
+impl ConnectionPage {
+    pub(super) fn address_card(
+        &mut self,
+        now: &Now<'_>,
+        game: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let server = self.server.clone().unwrap_or_default();
+        let headline = now.headline();
+        let port = now.server_port();
+        let address = now.connection.kept.address(port);
+        let known = address.is_some();
+        let bad = headline == Headline::Closed;
+
+        let big = match &address {
+            Some(address) => div()
+                .text(text::NUMBER)
+                .tabular()
+                .child(line("reach-address", address.clone())),
+            None => div()
+                .text(text::SERVER_NAME)
+                .text_color(color::DIM)
+                .child(line("reach-address", "확인하면 나옵니다")),
+        };
+
+        let copy = known.then(|| {
+            let copied = self.copied.is_some();
+            let (label, icon) = match copied {
+                true => ("복사했습니다", IconName::Check),
+                false => ("복사", IconName::Copy),
+            };
+            let style = match bad {
+                true => BtnStyle::Secondary,
+                false => BtnStyle::Primary,
+            };
+            button("reach-copy", label, style)
+                .icon(icon)
+                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.copy(cx)))
+        });
+
+        let label = match now.connection.kept.checked(port) {
+            Some(_) => "다시 확인",
+            None => "확인",
+        };
+        let style = match known && !bad {
+            true => BtnStyle::Secondary,
+            false => BtnStyle::Primary,
+        };
+        let check = {
+            let id = server.clone();
+            let why = match headline {
+                Headline::Checking => Some("확인하는 중"),
+                Headline::NotOn(why) => Some(why),
+                _ if !now.on => Some("서버를 켜면 확인할 수 있습니다"),
+                _ => None,
+            };
+            let check = button("reach-check", label, style)
+                .disabled(why.is_some() || now.waits.is_some())
+                .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                    page.press_check(&id, window, cx);
+                }));
+            match why {
+                Some(why) => check.reason(why),
+                None => check,
+            }
+        };
+
+        let place = self.menu_place.clone();
+        let menu = {
+            let id = server.clone();
+            let own_domain = now.connection.kept.domain.is_some();
+            let focus = keyed_focus(&"reach-address-menu".into(), window, cx);
+            div()
+                .flex_none()
+                .on_prepaint(move |bounds, _, _| place.set(bounds))
+                .child(
+                    icon_button("reach-address-menu", IconName::Ellipsis, "주소 메뉴")
+                        .track_focus(&focus)
+                        .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                            page.open_address_menu(&id, own_domain, window, cx);
+                        })),
+                )
+        };
+
+        let said = {
+            let dot = headline.dot();
+            let when = now.when(SystemTime::now());
+            let after = match headline {
+                Headline::Moved => Some("친구에게 새 주소를 알려 주세요".to_string()),
+                _ => when,
+            };
+            let waits = now.waits.map(|left| format!("{left}초 뒤 다시 확인"));
+            div()
+                .flex()
+                .items_center()
+                .gap(size::CHIP_GAP)
+                .min_h(size::REACH_SAID)
+                .children(dot.map(status_dot))
+                .child(
+                    div()
+                        .min_w_0()
+                        .when(dot.is_some(), |this| this.text(text::LABEL))
+                        .when(dot.is_none(), |this| this.text_color(color::DIM))
+                        .child(line("reach-status", headline.words())),
+                )
+                .children(
+                    after
+                        .into_iter()
+                        .chain(waits)
+                        .enumerate()
+                        .map(|(ix, said)| {
+                            div()
+                                .text(text::CAPTION)
+                                .text_color(color::DIM)
+                                .child(line(("reach-when", ix), said))
+                        }),
+                )
+        };
+
+        let notes = now
+            .astray()
+            .into_iter()
+            .chain(now.moved_at_home().then_some(HOME_MOVED))
+            .enumerate()
+            .map(|(ix, note)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::CHIP_GAP)
+                    .min_h(size::REACH_SAID)
+                    .child(status_dot(mcsm_ui::Dot::Wait))
+                    .child(div().min_w_0().child(line(("reach-note", ix), note)))
+            });
+
+        let anyone = now.anyone(game).map(|words| {
+            let model = self.model.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(size::CHIP_GAP)
+                .mt(size::WHY_ABOVE)
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_color(color::WAIT)
+                        .child(line("reach-anyone", words)),
+                )
+                .child(
+                    button("reach-whitelist", "화이트리스트", BtnStyle::Secondary)
+                        .compact()
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |model, cx| model.open_whitelist(cx));
+                        }),
+                )
+        });
+
+        let rows = now.shows_why().then(|| self.why_rows(now, &server, cx));
+
+        card()
+            .flex_none()
+            .p(size::REACH_PAD)
+            .mb(size::CARD_GAP)
+            .child(
+                div()
+                    .text(text::HEADING)
+                    .child(line("reach-title", "친구에게 줄 주소")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::ACTIONS_GAP)
+                    .mt(size::REACH_LINE_ABOVE)
+                    .mb(size::REACH_LINE_BELOW)
+                    .child(div().flex_1().min_w_0().truncate().child(big))
+                    .children(copy)
+                    .child(check)
+                    .child(menu),
+            )
+            .child(said)
+            .children(notes)
+            .children(anyone)
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn why_rows(&self, now: &Now<'_>, server: &str, cx: &mut Context<Self>) -> AnyElement {
+        let says = now.connection.says;
+        let settings = || {
+            let model = self.model.clone();
+            button("reach-settings", "설정 열기", BtnStyle::Secondary)
+                .compact()
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.open(Page::Settings, cx));
+                })
+                .into_any_element()
+        };
+        let (found, said, action) = if says.only_here {
+            (Found::Wrong, ONLY_HERE, Some(settings()))
+        } else if !says.answers {
+            (Found::Wrong, NO_STATUS, Some(settings()))
+        } else {
+            (Found::Fine, "켜져 있습니다", None)
+        };
+        let server_row = why("reach-why-server", found, "서버", said, action);
+
+        let router = now.router().map(|said| {
+            let guide = button("reach-why-guide", "여는 방법", BtnStyle::Secondary)
+                .compact()
+                .on_click(cx.listener(|page, _: &ClickEvent, window, cx| {
+                    page.open_guide(window, cx);
+                }))
+                .into_any_element();
+            why(
+                "reach-why-router",
+                Found::Wrong,
+                "공유기",
+                said,
+                Some(guide),
+            )
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(size::WHY_GAP)
+            .mt(size::WHY_ABOVE)
+            .child(server_row)
+            .child(self.firewall_row(now, server, cx))
+            .children(router)
+            .into_any_element()
+    }
+
+    fn firewall_row(&self, now: &Now<'_>, server: &str, cx: &mut Context<Self>) -> AnyElement {
+        const NAME: &str = "Windows 방화벽";
+        let connection = now.connection;
+        let (found, said) = match connection.wall {
+            _ if !connection.java => (Found::Unsure, "Java를 찾을 수 없습니다"),
+            None => (Found::Unsure, "확인하는 중"),
+            Some(Wall::Open) => (Found::Fine, "허용되어 있습니다"),
+            Some(Wall::Blocked { .. }) => (Found::Wrong, "막고 있습니다"),
+            Some(Wall::Unknown) => (Found::Unsure, "알 수 없습니다"),
+        };
+        let by_rule = connection.wall == Some(Wall::Blocked { by_rule: true });
+        let offers = matches!(connection.wall, Some(Wall::Blocked { .. } | Wall::Unknown))
+            && connection.java;
+        let model = self.model.read(cx);
+        let allowing = model.reach_allowing(server);
+        let any = model.reach_any_allowing();
+        let action = (offers || allowing).then(|| {
+            let id = server.to_string();
+            let label = match allowing {
+                true => "허용하는 중",
+                false => "허용하기",
+            };
+            let allow = button("reach-allow", label, BtnStyle::Secondary)
+                .compact()
+                .disabled(any)
+                .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                    if by_rule {
+                        page.ask_to_switch_off(&id, window, cx);
+                    } else {
+                        let owner = win::own_window();
+                        page.model.update(cx, |model, cx| {
+                            model.allow_in_firewall(&id, false, owner, cx);
+                        });
+                    }
+                }));
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(size::CHIP_GAP)
+                .children(
+                    allowing.then(|| turning("reach-turning", "Windows의 확인을 기다리는 중")),
+                )
+                .child(allow)
+                .into_any_element()
+        });
+        why("reach-why-wall", found, NAME, said, action)
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let port = self.server_port();
+        let address = self
+            .connection()
+            .and_then(|connection| connection.kept.address(port));
+        let Some(address) = address else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(address));
+        self.copied = Some(cx.spawn(async move |page, cx| {
+            cx.background_executor().timer(SAID).await;
+            let _ = page.update(cx, |page, cx| {
+                page.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn open_address_menu(
+        &mut self,
+        server: &str,
+        own_domain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.menu_place.get();
+        let place = gpui_kit::point(
+            at.right() - size::CONTEXT_MENU,
+            at.bottom() + size::CONTENT_MENU_GAP,
+        );
+        let entry = if own_domain {
+            let (model, server) = (self.model.clone(), server.to_string());
+            menu_entry(
+                "reach-domain-off",
+                "인터넷 주소 쓰기",
+                IconName::Undo2,
+                move |_, cx| {
+                    model.update(cx, |model, cx| {
+                        model.change_connection(&server, ConnectionChange::Domain(None), cx);
+                    });
+                },
+            )
+        } else {
+            let (page, server) = (cx.entity().downgrade(), server.to_string());
+            menu_entry(
+                "reach-domain-on",
+                "내 도메인 쓰기",
+                IconName::Globe,
+                move |window, cx| {
+                    let _ = page.update(cx, |page, cx| page.ask_domain(&server, window, cx));
+                },
+            )
+        };
+        mcsm_ui::context_menu("주소 메뉴")
+            .entry(entry)
+            .open(place, window, cx);
+    }
+}

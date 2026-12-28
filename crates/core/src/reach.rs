@@ -3,8 +3,10 @@
 //! no address along. `outside` asks the two services.
 
 pub mod firewall;
+mod found;
 mod outside;
 mod ports;
+mod says;
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -17,8 +19,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use firewall::{NotAllowed, Wall};
+pub use found::{Astray, Found};
 pub use outside::{Answer, Checked, Outside, split_domain};
 pub use ports::{Port, What, bedrock_ping, gateway, ports, taken};
+pub use says::ServerSays;
 
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_up_to, write_json};
@@ -77,6 +81,13 @@ pub struct Kept {
     pub inside: Option<Ipv4Addr>,
     /// How many checks in a row found the server not reachable.
     pub fails: u8,
+    /// The port the last check asked about.
+    pub asked_port: Option<u16>,
+    /// Where the last check found the domain to lead, if not home.
+    pub astray: Option<Astray>,
+    /// The address of the home is not the one friends were last told: the look
+    /// at a start of the server notes it, and a check takes it back.
+    pub moved: bool,
 }
 
 impl Kept {
@@ -116,6 +127,9 @@ impl fmt::Debug for Kept {
             .field("outside", &self.outside.is_some())
             .field("inside", &self.inside.is_some())
             .field("fails", &self.fails)
+            .field("asked_port", &self.asked_port)
+            .field("astray", &self.astray)
+            .field("moved", &self.moved)
             .finish()
     }
 }

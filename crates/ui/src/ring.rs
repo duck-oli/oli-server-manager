@@ -4,8 +4,8 @@ use std::{f32::consts::TAU, rc::Rc, time::Instant};
 
 use gpui_kit::{
     App, Bounds, ClickEvent, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    Path, PathBuilder, Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    Path, PathBuilder, Pixels, Point, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::{Button, Selectable, Transition, transition},
     canvas, div, point,
     prelude::FluentBuilder as _,
@@ -174,7 +174,15 @@ impl RenderOnce for ProgressRing {
                 this.child(
                     canvas(
                         |_, _, _| {},
-                        move |bounds, _, window, _| paint(bounds, arc, window),
+                        move |bounds, _, window, _| {
+                            paint(
+                                bounds,
+                                arc,
+                                size::RING + size::RING_LINE,
+                                size::RING_LINE,
+                                window,
+                            )
+                        },
                     )
                     .absolute()
                     .inset_0()
@@ -203,28 +211,70 @@ impl RenderOnce for ProgressRing {
     }
 }
 
-fn paint(bounds: Bounds<Pixels>, arc: RingArc, window: &mut Window) {
+/// A small ring that turns: something goes on whose length nobody knows. It
+/// stands still for a user who turned animations off.
+#[derive(IntoElement)]
+pub struct Turning {
+    id: ElementId,
+    name: SharedString,
+}
+
+/// `name` says what goes on.
+pub fn turning(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Turning {
+    Turning {
+        id: id.into(),
+        name: name.into(),
+    }
+}
+
+impl RenderOnce for Turning {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let arc = ring_arc(RingState::Unknown, window, cx);
+        div()
+            .id(self.id)
+            .test_support()
+            .role(Role::ProgressIndicator)
+            .aria_label(self.name)
+            .flex_none()
+            .size(size::SPINNER)
+            .when_some(arc, |this, arc| {
+                this.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
+                        },
+                    )
+                    .size_full(),
+                )
+            })
+    }
+}
+
+/// The empty ring and on it the filled part, `side` wide with the line.
+fn paint(bounds: Bounds<Pixels>, arc: RingArc, side: Pixels, line: Pixels, window: &mut Window) {
     let full = RingArc {
         start: 0.,
         sweep: 1.,
     };
     for (arc, color) in [(full, color::OVER), (arc, color::BAR)] {
-        if let Some(path) = arc_path(bounds.center(), arc) {
+        if let Some(path) = arc_path(bounds.center(), arc, side, line) {
             window.paint_path(path, color);
         }
     }
 }
 
-fn arc_path(center: Point<Pixels>, arc: RingArc) -> Option<Path> {
+fn arc_path(center: Point<Pixels>, arc: RingArc, side: Pixels, width: Pixels) -> Option<Path> {
     if arc.sweep <= 0. {
         return None;
     }
-    let radius = size::RING / 2.;
+    // The line is inside what was given to it.
+    let radius = (side - width) / 2.;
     let at = |turn: f32| {
         let (sin, cos) = (turn * TAU).sin_cos();
         point(center.x + radius * sin, center.y - radius * cos)
     };
-    let mut line = PathBuilder::stroke(size::RING_LINE);
+    let mut line = PathBuilder::stroke(width);
     line.move_to(at(arc.start));
     // An arc cannot end where it starts, so a full ring needs two.
     for part in [0.5, 1.] {

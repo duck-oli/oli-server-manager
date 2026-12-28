@@ -11,7 +11,8 @@ use mcsm_core::http::Http;
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::reach::{
-    Answer, Checked, Kept, Outside, OwnPort, PortKey, Proto, Reach, ports, split_domain,
+    Answer, Astray, Checked, Found, Kept, Outside, OwnPort, PortKey, Proto, Reach, ServerSays,
+    ports, split_domain,
 };
 use mcsm_core::store::Store;
 use serde_json::{Value, json};
@@ -961,4 +962,336 @@ fn what_a_newer_version_added_is_left_out_and_the_rest_is_kept() {
     assert_eq!(last.java, Answer::Unknown);
     assert_eq!(last.bedrock, Some(Answer::Closed));
     assert_eq!(kept.fails, 2);
+}
+
+// What one press of the page comes to
+
+/// A home whose address is `HOME`, and the server `port` of it as asked.
+fn found(java: Answer, port: u16) -> Found {
+    Found {
+        at_home: Some(HOME.parse().unwrap()),
+        port,
+        checked: Checked {
+            at: UNIX_EPOCH + seconds(1_798_000_000),
+            java,
+            bedrock: None,
+            again_in: None,
+        },
+        astray: None,
+    }
+}
+
+const INSIDE: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 10);
+
+#[test]
+fn a_check_that_found_the_server_open_keeps_the_address_and_that_of_the_home() {
+    let mut kept = Kept::default();
+    kept.moved = true;
+    kept.fails = 2;
+    kept.note(&found(Answer::Open, 25565), Some(INSIDE));
+    assert_eq!(kept.outside, Some(HOME.parse().unwrap()));
+    assert_eq!(kept.inside, Some(INSIDE));
+    assert_eq!(kept.last.as_ref().unwrap().java, Answer::Open);
+    assert_eq!(kept.fails, 0);
+    assert!(!kept.moved);
+    assert_eq!(kept.confirmed(25565).as_deref(), Some(HOME));
+}
+
+#[test]
+fn only_checks_that_say_not_reachable_are_counted_and_only_open_ends_the_count() {
+    let mut kept = Kept::default();
+    for (java, fails) in [
+        (Answer::Closed, 1),
+        (Answer::Closed, 2),
+        // What could not be found out says nothing either way.
+        (Answer::Unknown, 2),
+        (Answer::Closed, 3),
+        (Answer::Open, 0),
+    ] {
+        kept.note(&found(java, 25565), Some(INSIDE));
+        assert_eq!(kept.fails, fails, "{java:?}");
+    }
+}
+
+#[test]
+fn the_address_at_home_is_only_taken_where_friends_could_connect() {
+    let mut kept = Kept::default();
+    kept.note(&found(Answer::Closed, 25565), Some(INSIDE));
+    assert_eq!(kept.inside, None);
+    assert_eq!(kept.confirmed(25565), None);
+    // Nor is what was known lost when a later check cannot tell this PC's.
+    kept.note(&found(Answer::Open, 25565), Some(INSIDE));
+    kept.note(&found(Answer::Open, 25565), None);
+    assert_eq!(kept.inside, Some(INSIDE));
+}
+
+#[test]
+fn a_check_that_could_not_learn_the_address_keeps_the_one_known() {
+    let mut kept = Kept::default();
+    kept.note(&found(Answer::Open, 25565), None);
+    let mut lost = found(Answer::Unknown, 25565);
+    lost.at_home = None;
+    kept.note(&lost, None);
+    assert_eq!(kept.outside, Some(HOME.parse().unwrap()));
+}
+
+#[test]
+fn an_address_has_its_port_only_where_it_is_not_that_of_the_game() {
+    let mut kept = Kept::default();
+    assert_eq!(kept.address(25565), None);
+    kept.outside = Some(HOME.parse().unwrap());
+    assert_eq!(kept.address(25565).as_deref(), Some(HOME));
+    assert_eq!(kept.address(25570), Some(format!("{HOME}:25570")));
+}
+
+#[test]
+fn a_domain_stands_for_the_address_with_the_port_written_with_it() {
+    let mut kept = Kept::default();
+    kept.outside = Some(HOME.parse().unwrap());
+    kept.set_domain(Some(("play.example.com".to_string(), None)));
+    assert_eq!(kept.address(25565).as_deref(), Some("play.example.com"));
+    assert_eq!(
+        kept.address(25570).as_deref(),
+        Some("play.example.com:25570")
+    );
+    kept.set_domain(Some(("play.example.com".to_string(), Some(30000))));
+    assert_eq!(
+        kept.address(25565).as_deref(),
+        Some("play.example.com:30000")
+    );
+    assert_eq!(kept.asked_port(25565), 30000);
+    kept.set_domain(None);
+    assert_eq!(kept.address(25565).as_deref(), Some(HOME));
+}
+
+#[test]
+fn another_address_to_give_has_not_been_looked_at_yet() {
+    let mut kept = Kept::default();
+    kept.note(&found(Answer::Closed, 25565), None);
+    kept.astray = Some(Astray::Elsewhere);
+    kept.moved = true;
+    for domain in [Some(("play.example.com".to_string(), None)), None] {
+        kept.set_domain(domain);
+        assert_eq!((kept.last.clone(), kept.fails), (None, 0));
+        assert_eq!((kept.astray, kept.moved), (None, false));
+        kept.note(&found(Answer::Closed, 25565), None);
+        kept.astray = Some(Astray::Elsewhere);
+        kept.moved = true;
+    }
+}
+
+#[test]
+fn what_was_found_of_another_port_is_not_shown() {
+    let mut kept = Kept::default();
+    kept.note(&found(Answer::Open, 25565), None);
+    assert!(kept.checked(25565).is_some());
+    assert!(kept.checked(25570).is_none());
+    assert_eq!(kept.confirmed(25570), None);
+}
+
+#[test]
+fn a_port_is_added_once_and_only_one_that_was_added_can_be_removed() {
+    let mut kept = Kept::default();
+    let own = |number, proto| OwnPort {
+        name: "지도".to_string(),
+        number,
+        proto,
+    };
+    assert!(kept.add_port(own(8100, Proto::Tcp)));
+    assert!(!kept.add_port(own(8100, Proto::Tcp)));
+    assert!(kept.add_port(own(8100, Proto::Udp)));
+    let key = PortKey {
+        number: 8100,
+        proto: Proto::Tcp,
+    };
+    kept.set_open(key, false);
+    kept.remove_port(key);
+    assert_eq!(kept.extra, vec![own(8100, Proto::Udp)]);
+    assert!(kept.closed().is_empty());
+}
+
+#[test]
+fn a_domain_points_elsewhere_or_nowhere_or_home() {
+    let home: Ipv4Addr = HOME.parse().unwrap();
+    let other = Ipv4Addr::new(93, 184, 216, 35);
+    assert_eq!(Astray::of(None, home), Some(Astray::Unfound));
+    assert_eq!(Astray::of(Some(&[]), home), Some(Astray::Elsewhere));
+    assert_eq!(Astray::of(Some(&[other]), home), Some(Astray::Elsewhere));
+    assert_eq!(Astray::of(Some(&[other, home]), home), None);
+}
+
+#[test]
+fn what_a_check_keeps_is_there_when_the_app_is_opened_again() {
+    let (reach, store, paths, _dir) = kept();
+    let mut astray = found(Answer::Closed, 30000);
+    astray.astray = Some(Astray::Unfound);
+    reach
+        .change(&store, "a", |kept| {
+            kept.note(&astray, None);
+            kept.moved = true;
+        })
+        .unwrap();
+    let again = Reach::open(&paths).get("a");
+    assert_eq!(again.astray, Some(Astray::Unfound));
+    assert_eq!(again.asked_port, Some(30000));
+    assert!(again.moved);
+}
+
+/// The services on this computer, and a lookup of names that asks nobody.
+async fn looking(names: fn(&str) -> Option<Vec<Ipv4Addr>>) -> (MockServer, Outside, TempDir) {
+    let (server, outside, dir) = services().await;
+    (server, outside.with_names(names), dir)
+}
+
+fn no_names(_: &str) -> Option<Vec<Ipv4Addr>> {
+    None
+}
+
+fn elsewhere(_: &str) -> Option<Vec<Ipv4Addr>> {
+    Some(vec![Ipv4Addr::new(93, 184, 216, 35)])
+}
+
+async fn home_is(server: &MockServer, address: &str) {
+    answer_at(
+        server,
+        "/",
+        ResponseTemplate::new(200).set_body_string(address),
+    )
+    .await;
+}
+
+async fn paths_asked(server: &MockServer) -> Vec<String> {
+    let requests = asked(server).await;
+    requests
+        .iter()
+        .map(|at| at.url.path().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_address_is_learned_first_and_then_the_site_is_asked_about_it() {
+    let (server, outside, _dir) = looking(no_names).await;
+    home_is(&server, HOME).await;
+    answer_at(&server, JAVA, fresh(true, 25565)).await;
+    let found = outside.look(None, 25565, None, true).await;
+    assert_eq!(found.at_home, Some(HOME.parse().unwrap()));
+    assert_eq!(found.port, 25565);
+    assert_eq!(found.checked.java, Answer::Open);
+    assert_eq!(found.astray, None);
+    assert_eq!(paths_asked(&server).await, ["/", JAVA]);
+}
+
+#[tokio::test]
+async fn where_the_address_cannot_be_learned_nothing_is_asked_about_and_nothing_known() {
+    let (server, outside, _dir) = looking(no_names).await;
+    answer_at(&server, "/", ResponseTemplate::new(500)).await;
+    let found = outside.look(None, 25565, Some(19132), true).await;
+    assert_eq!(found.at_home, None);
+    assert_eq!(found.checked.java, Answer::Unknown);
+    assert_eq!(found.checked.bedrock, Some(Answer::Unknown));
+    assert_eq!(paths_asked(&server).await, ["/"]);
+}
+
+#[tokio::test]
+async fn a_domain_is_asked_about_and_compared_with_the_address_of_the_home() {
+    let (server, outside, _dir) = looking(elsewhere).await;
+    home_is(&server, HOME).await;
+    let at = "/v2/status/java/play.example.com:30000";
+    answer_at(&server, at, fresh(false, 30000)).await;
+    let found = outside
+        .look(Some("play.example.com"), 30000, None, true)
+        .await;
+    assert_eq!(found.checked.java, Answer::Closed);
+    assert_eq!(found.astray, Some(Astray::Elsewhere));
+
+    let (server, outside, _dir) = looking(no_names).await;
+    home_is(&server, HOME).await;
+    answer_at(&server, at, fresh(false, 30000)).await;
+    let found = outside
+        .look(Some("play.example.com"), 30000, None, true)
+        .await;
+    assert_eq!(found.astray, Some(Astray::Unfound));
+}
+
+#[tokio::test]
+async fn where_the_address_of_the_home_is_not_known_a_domain_is_still_checked() {
+    let (server, outside, _dir) = looking(elsewhere).await;
+    answer_at(&server, "/", ResponseTemplate::new(500)).await;
+    let at = "/v2/status/java/play.example.com:25565";
+    answer_at(&server, at, fresh(true, 25565)).await;
+    let found = outside
+        .look(Some("play.example.com"), 25565, None, true)
+        .await;
+    assert_eq!(found.checked.java, Answer::Open);
+    // It cannot be said that it points elsewhere.
+    assert_eq!(found.astray, None);
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_tell_of_itself_is_not_said_to_be_unreachable() {
+    let (server, outside, _dir) = looking(no_names).await;
+    home_is(&server, HOME).await;
+    answer_at(&server, JAVA, fresh(false, 25565)).await;
+    let found = outside.look(None, 25565, None, false).await;
+    assert_eq!(found.checked.java, Answer::Unknown);
+
+    // What does answer is taken for it all the same.
+    let (server, outside, _dir) = looking(no_names).await;
+    home_is(&server, HOME).await;
+    answer_at(&server, JAVA, fresh(true, 25565)).await;
+    let found = outside.look(None, 25565, None, false).await;
+    assert_eq!(found.checked.java, Answer::Open);
+}
+
+// What the settings of a server say of friends
+
+fn says_of(properties: Option<&str>) -> ServerSays {
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(properties) = properties {
+        std::fs::write(dir.path().join("server.properties"), properties).unwrap();
+    }
+    ServerSays::of(dir.path())
+}
+
+#[test]
+fn a_server_without_settings_is_as_the_game_begins() {
+    let says = says_of(None);
+    assert_eq!(
+        says,
+        ServerSays {
+            only_here: false,
+            answers: true,
+            online_mode: true,
+            whitelist_on: None,
+        }
+    );
+    assert_eq!(says, says_of(Some("server-ip=\nmotd=hi\n")));
+}
+
+#[test]
+fn an_address_of_this_pc_only_is_told() {
+    for only_here in ["127.0.0.1", "127.0.0.5", "localhost", "\\:\\:1"] {
+        let says = says_of(Some(&format!("server-ip={only_here}\n")));
+        assert!(says.only_here, "{only_here}");
+    }
+    for elsewhere in ["192.168.0.10", "0.0.0.0", "play.example.com"] {
+        let says = says_of(Some(&format!("server-ip={elsewhere}\n")));
+        assert!(!says.only_here, "{elsewhere}");
+    }
+}
+
+#[test]
+fn the_switches_are_read_as_the_game_reads_them() {
+    let says = says_of(Some(
+        "enable-status=false\nonline-mode=FALSE\nwhite-list=true\n",
+    ));
+    assert_eq!(
+        (says.answers, says.online_mode, says.whitelist_on),
+        (false, false, Some(true))
+    );
+    let says = says_of(Some("enable-status=TRUE\nonline-mode=no\nwhite-list=yes\n"));
+    assert_eq!(
+        (says.answers, says.online_mode, says.whitelist_on),
+        (true, false, Some(false))
+    );
 }
