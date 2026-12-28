@@ -1,5 +1,10 @@
 //! What is kept for a change and how long: the files that were fetched, and
 //! those that others took the place of.
+//!
+//! Nothing is deleted here but what the app put there itself, by the names
+//! it gives: a file named by its hash, and `own-<uuid>` with its `.part` for
+//! one that is being written. A folder that is a link, or is reached through
+//! one, is not looked through and not written into.
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -9,6 +14,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::{Before, Fetch, KEPT_FOR, Thing, last_change};
 use crate::backup::world::path_of;
@@ -20,12 +26,13 @@ use crate::{Error, Result, places};
 
 impl Contents {
     /// Removes what was kept for thirty days: the files that others took the
-    /// place of, and what the cache has that nothing used. Once when the app
-    /// starts.
+    /// place of, and what the cache has that nothing used. Only what the app
+    /// put there, by its names, in folders that are no links. Once when the
+    /// app starts.
     pub fn expire(&self) {
         let now = SystemTime::now();
         let is_old = |file: &Path| {
-            let written = std::fs::metadata(file).and_then(|meta| meta.modified());
+            let written = std::fs::symlink_metadata(file).and_then(|meta| meta.modified());
             written.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > KEPT_FOR))
         };
         // What waits is not taken away from under it.
@@ -40,25 +47,28 @@ impl Contents {
             let things = steps.filter_map(|step| step.then.as_ref());
             needed.extend(things.filter_map(|then| then.sha512).map(|sha| sha.hex()));
         }
-        for id in self.store.ids() {
-            let Some(old) = self.old_dir(&id) else {
-                continue;
-            };
-            for file in files_in(&old) {
+        let expire = |folder: &Path| {
+            for file in own_files(folder) {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 if is_old(&file) && !needed.contains(&*name) {
                     let _ = std::fs::remove_file(&file);
                 }
             }
+        };
+        for id in self.store.ids() {
+            let Some(old) = self.old_dir(&id) else {
+                continue;
+            };
+            if is_plain(&old, OLD_DEPTH) {
+                expire(&old);
+            }
             self.forget_gone(&id, &old, now);
         }
         // Nothing of a cache that is away.
-        let cache = self.cache_dir().ok();
-        for file in cache.iter().flat_map(|cache| files_in(cache)) {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            if is_old(&file) && !needed.contains(&*name) {
-                let _ = std::fs::remove_file(&file);
-            }
+        if let Ok(cache) = self.cache_dir()
+            && is_plain(&cache, 1)
+        {
+            expire(&cache);
         }
     }
 
@@ -127,9 +137,6 @@ impl Contents {
                 if is_it {
                     // It is used, which is what keeps it.
                     touch(&had);
-                } else {
-                    // Half of one, or not what its name says.
-                    let _ = std::fs::remove_file(&had);
                 }
                 is_it
             });
@@ -138,7 +145,11 @@ impl Contents {
                 Fetch::Download(artifact, _) => {
                     let (on, base) = (on.clone(), before);
                     let each = move |bytes: u64, _: Option<u64>| on(base + bytes, Some(total));
-                    self.http.download(&artifact, &dest, &each, cancel).await?;
+                    // Under a name of its own, and to its place when it is
+                    // whole: another change may fetch the same just now.
+                    let own = cache.join(format!("own-{}", Uuid::new_v4()));
+                    self.http.download(&artifact, &own, &each, cancel).await?;
+                    self.blocking(move |_| publish(&own, &dest, &sha)).await?;
                 }
                 Fetch::Copy(from, _) => {
                     self.blocking(move |_| copy_checked(&from, &dest, &sha, None))
@@ -174,16 +185,47 @@ pub(super) fn keep(root: &Path, was: &Thing, old: &Path) -> Result<()> {
         return Ok(());
     };
     std::fs::create_dir_all(old).map_err(|error| failed(old, error))?;
+    // Nothing is written through a link, to wherever that leads.
+    if !is_plain(old, OLD_DEPTH) {
+        return Err(Error::Link {
+            name: crate::exchange::name_of(old),
+        });
+    }
     let kept = old.join(sha512.hex());
     if sha512_of(&kept).is_ok_and(|found| found == sha512) {
         touch(&kept);
         return Ok(());
     }
-    let _ = std::fs::remove_file(&kept);
     copy_checked(&path_of(root, &was.path), &kept, &sha512, None)?;
     // Kept from now on, whenever the file itself was written.
     touch(&kept);
     Ok(())
+}
+
+/// How many folders from `old` upwards are the app's own to make: `old`,
+/// that of the server, and `content`.
+pub(super) const OLD_DEPTH: usize = 3;
+
+/// Whether `folder` is a folder and no link, and so are the `depth - 1`
+/// folders above it.
+pub(super) fn is_plain(folder: &Path, depth: usize) -> bool {
+    let mut folders = folder.ancestors().take(depth);
+    folders.all(|folder| {
+        let meta = std::fs::symlink_metadata(folder);
+        meta.is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+    })
+}
+
+/// Whether a file of this name is one the app puts where it keeps files: one
+/// named by its hash, or one that is being written.
+fn is_own_name(name: &str) -> bool {
+    let is_hash = name.len() == 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    let own = name.strip_prefix("own-");
+    let own = own.map(|own| own.strip_suffix(".part").unwrap_or(own));
+    is_hash || own.is_some_and(|own| own.len() == 36 && Uuid::parse_str(own).is_ok())
 }
 
 /// Notes that a file was used now.
@@ -194,22 +236,25 @@ fn touch(file: &Path) {
     }
 }
 
-/// Copies a file that is no link to a new one, which is on the disk and has
-/// this hash when this returns, or is not there. With `written`, it was last
-/// written then.
+/// Copies a file that is no link to `to`, which is on the disk and has this
+/// hash when this returns. With `written`, it was last written then. It is
+/// written under a name of its own and moved to its place when it is whole:
+/// whoever comes second takes what is there, and nothing but one's own file
+/// is ever deleted.
 pub(super) fn copy_checked(
     from: &Path,
     to: &Path,
     sha512: &Sha512,
     written: Option<SystemTime>,
 ) -> Result<()> {
+    let own = to.with_file_name(format!("own-{}.part", Uuid::new_v4()));
     let copied = (|| -> io::Result<()> {
         let mut source = open_plain(from)?;
         let meta = source.metadata()?;
         if is_link(&meta) || !meta.is_file() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let mut made = OpenOptions::new().write(true).create_new(true).open(to)?;
+        let mut made = OpenOptions::new().write(true).create_new(true).open(&own)?;
         io::copy(&mut source, &mut made)?;
         if let Some(written) = written {
             made.set_modified(written)?;
@@ -218,7 +263,7 @@ pub(super) fn copy_checked(
     })();
     let checked = copied
         .map_err(|error| crate::exchange::unwritten(to, error))
-        .and_then(|()| match sha512_of(to) {
+        .and_then(|()| match sha512_of(&own) {
             Ok(found) if found == *sha512 => Ok(()),
             Ok(_) => Err(Error::HashMismatch {
                 file: crate::exchange::name_of(from),
@@ -226,16 +271,71 @@ pub(super) fn copy_checked(
             Err(error) => Err(failed(to, error)),
         });
     if checked.is_err() {
-        let _ = std::fs::remove_file(to);
+        let _ = std::fs::remove_file(&own);
+        return checked;
     }
-    checked
+    publish(&own, to, sha512)
 }
 
-/// The files in a folder, none if it cannot be read.
-pub(super) fn files_in(folder: &Path) -> Vec<PathBuf> {
+/// Moves the file `own`, which has this hash, to `to`. If the very file is
+/// there already, that one stays and `own` goes. Something else at `to`
+/// gives way.
+pub(super) fn publish(own: &Path, to: &Path, sha512: &Sha512) -> Result<()> {
+    let is_there = || sha512_of(to).is_ok_and(|found| found == *sha512);
+    if is_there() {
+        let _ = std::fs::remove_file(own);
+        return Ok(());
+    }
+    match std::fs::rename(own, to) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(own);
+            // Another one was faster.
+            match is_there() {
+                true => Ok(()),
+                false => Err(crate::exchange::unwritten(to, error)),
+            }
+        }
+    }
+}
+
+/// The files in a folder that the app put there, by their names. None if the
+/// folder cannot be read.
+pub(super) fn own_files(folder: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     entries
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_own_name))
         .map(|entry| entry.path())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::Digest;
+
+    fn sha512(bytes: &[u8]) -> Sha512 {
+        Sha512(sha2::Sha512::digest(bytes).into())
+    }
+
+    #[test]
+    fn whoever_comes_second_takes_what_is_there_and_deletes_nothing_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from.jar");
+        std::fs::write(&from, b"the bytes").unwrap();
+        let sha = sha512(b"the bytes");
+        let to = dir.path().join(sha.hex());
+        copy_checked(&from, &to, &sha, None).unwrap();
+        // Another one fetched the same meanwhile.
+        copy_checked(&from, &to, &sha, None).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"the bytes");
+        // What is there and is not it gives way.
+        std::fs::write(&to, b"half").unwrap();
+        copy_checked(&from, &to, &sha, None).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"the bytes");
+        // And nothing else is left beside it.
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 2);
+    }
 }

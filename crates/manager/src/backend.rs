@@ -37,7 +37,7 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
-    content::{Contents, Left, modrinth::Modrinth},
+    content::{ChangeId, Contents, Left, modrinth::Modrinth},
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
@@ -813,6 +813,7 @@ impl CoreBackend {
             recovered: Mutex::default(),
             core_recovered: Mutex::default(),
             content_left: Mutex::default(),
+            content_last: Mutex::default(),
             restarted: Mutex::default(),
             restored: watch::Sender::default(),
             seen_to: Mutex::default(),
@@ -2156,6 +2157,10 @@ struct Joined {
     /// What was not changed of the contents of a server before a start of
     /// it, until the window was told.
     content_left: Mutex<Vec<(String, Vec<Left>)>>,
+    /// The change of contents that was the last of a server when it was
+    /// started, if it was not on since: a run that comes to be on says that
+    /// of this one, and of no later one.
+    content_last: Mutex<HashMap<String, ChangeId>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
     /// The restores of each server since its latest run began: once one is done, the
@@ -2419,6 +2424,20 @@ impl Joined {
                 }
                 // It is not started as half of what it is to be.
                 Err(error) => return Err(error.into()),
+            }
+            // The change that this run is a trial of.
+            let contents = self.ctx.contents.clone();
+            let of = id.to_string();
+            let last = self
+                .runtime
+                .spawn_blocking(move || contents.failed_after(&of));
+            let last = last.await.ok().flatten();
+            {
+                let mut tried = locked(&self.content_last);
+                match last {
+                    Some(change) => tried.insert(id.to_string(), change),
+                    None => tried.remove(id),
+                };
             }
             match self.supervisor.start(id, ignore_low_memory).await {
                 // A backup took the folder in between.
@@ -2901,8 +2920,13 @@ async fn see_to_ends(
             // The last change of its contents did not keep it from starting.
             let is_on = matches!(now.state, RunState::Running { .. });
             if is_on && !was_on {
-                let (contents, id) = (joined.ctx.contents.clone(), id.clone());
-                joined.runtime.spawn_blocking(move || contents.ran(&id));
+                let tried = locked(&joined.content_last).remove(&id);
+                if let Some(change) = tried {
+                    let (contents, id) = (joined.ctx.contents.clone(), id.clone());
+                    joined
+                        .runtime
+                        .spawn_blocking(move || contents.ran(&id, &change));
+                }
             }
             was_on = is_on;
         }
@@ -4120,11 +4144,15 @@ mod tests {
         let wait = || {
             std::fs::create_dir_all(&on).unwrap();
             std::fs::write(on.join("pack.mcmeta"), "{}").unwrap();
+            // Which folder it is: one of that name is not enough.
+            let id = mcsm_core::content::folder_id(&on).unwrap();
             let next = serde_json::json!({
                 "schema": 1, "change": "c", "steps": [{
                     "kind": "datapack", "title": "pack",
-                    "was": { "path": "world/datapacks/pack", "sha512": null },
-                    "then": { "path": "world/datapacks-disabled/pack", "sha512": null },
+                    "was": { "path": "world/datapacks/pack", "sha512": null, "id": id },
+                    "then": {
+                        "path": "world/datapacks-disabled/pack", "sha512": null, "id": id,
+                    },
                 }],
             });
             std::fs::create_dir_all(waits.parent().unwrap()).unwrap();
