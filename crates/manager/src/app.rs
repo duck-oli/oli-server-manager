@@ -12,6 +12,7 @@ mod copy;
 use copy::Waited;
 mod core_change;
 mod layout;
+mod pack_form;
 mod packs;
 mod places;
 pub(crate) mod schedule;
@@ -22,8 +23,9 @@ pub(crate) use content::WorldPut;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
+pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
 pub use packs::PackDemo;
-pub(crate) use packs::{Look, Narrow, PackForm, ServerPack, kinds_for, numbers};
+pub(crate) use packs::ServerPack;
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
