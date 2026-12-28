@@ -20,7 +20,7 @@ use mcsm_core::catalog::Catalog;
 use mcsm_core::content::choose::Put;
 use mcsm_core::content::modrinth::{Channel, How, Modrinth, Need, Version, VersionFile};
 use mcsm_core::content::{
-    Applied, ChangeId, Contents, Edit, From, Item, ItemId, Kind, Sha512, Told, Waiting,
+    Applied, ChangeId, Contents, Edit, From, Item, ItemId, Kind, Left, Sha512, Told, Waiting, Why,
 };
 use mcsm_core::copy::{CopyPick, CopyRequest};
 use mcsm_core::http::Http;
@@ -648,12 +648,23 @@ async fn a_file_the_user_changed_meanwhile_is_left_alone_and_told() {
     world.stop(ID).await;
     let applied = world.apply().await;
     assert_eq!(applied.changed, 1);
-    let mut left = applied.left.clone();
-    left.sort();
-    // What needs the one that was not put in is not put in either.
+    let mut left: Vec<(&str, Why)> = applied
+        .left
+        .iter()
+        .map(|left| (&*left.title, left.why))
+        .collect();
+    left.sort_by_key(|(title, _)| *title);
+    // Each with its reason. What needs the one that was not put in is not
+    // put in either.
     assert_eq!(
         left,
-        ["The alpha", "The lib", "The needy", "beta.jar", "gamma.jar"]
+        [
+            ("The alpha", Why::Changed),
+            ("The lib", Why::Changed),
+            ("The needy", Why::Needs),
+            ("beta.jar", Why::Changed),
+            ("gamma.jar", Why::Changed),
+        ]
     );
     let now = files_below(&dir.join("plugins"));
     assert_eq!(
@@ -781,8 +792,36 @@ async fn what_was_taken_out_is_in_the_recycle_bin_and_can_be_put_back() {
     world.bin_works.store(false, Ordering::SeqCst);
     let own = world.item(Kind::Plugin, "own.jar").await;
     let done = world.change(vec![Edit::Out(own.clone())]).await.unwrap();
-    assert_eq!(done.left, ["own.jar"]);
+    let left = |why| {
+        vec![Left {
+            title: "own.jar".to_string(),
+            why,
+        }]
+    };
+    assert_eq!(done.left, left(Why::NoRecycleBin));
     assert!(dir.join("plugins/own.jar").exists());
+    // At a start it is told as well, and keeps the server from nothing: the
+    // folder is whole.
+    world.run(ID).await;
+    let waits = world.change(vec![Edit::Out(own.clone())]).await.unwrap();
+    assert_eq!(waits.told, Told::AtNextStart);
+    world.stop(ID).await;
+    let applied = world.apply().await;
+    assert_eq!(
+        (applied.changed, applied.left),
+        (0, left(Why::NoRecycleBin))
+    );
+    assert!(dir.join("plugins/own.jar").exists());
+    assert_eq!(world.contents.waiting(ID), 0);
+    // And so is any other way in which it cannot be taken out.
+    let again = world.again();
+    again
+        .contents
+        .trash_with(Arc::new(|_, _| Err(Error::Cancelled)));
+    let done = again.change(vec![Edit::Out(own.clone())]).await.unwrap();
+    assert_eq!(done.left, left(Why::NotTakenOut));
+    assert!(dir.join("plugins/own.jar").exists());
+    drop(again);
     world.bin_works.store(true, Ordering::SeqCst);
 
     let alpha = world.item(Kind::Plugin, "alpha.jar").await;
@@ -790,7 +829,7 @@ async fn what_was_taken_out_is_in_the_recycle_bin_and_can_be_put_back() {
         .change(vec![Edit::Out(alpha), Edit::Out(own)])
         .await
         .unwrap();
-    assert_eq!(done.left, Vec::<String>::new());
+    assert_eq!(done.left, Vec::new());
     let bin = world.bin();
     assert_eq!(names(&bin), ["alpha.jar", "own.jar"]);
     assert_eq!(bin["own.jar"], b"my own");
@@ -1185,6 +1224,526 @@ async fn what_waits_and_cannot_be_read_is_set_aside_and_the_server_starts() {
     world.stop(ID).await;
 }
 
+/// A file of this PC that is put in under `name`.
+fn own_file(world: &World, name: &str, bytes: &[u8]) -> Edit {
+    let from = world.root.join("from").join(name);
+    write(&world.root, &format!("from/{name}"), bytes);
+    Edit::PutFile {
+        from,
+        name: name.to_string(),
+        kind: Kind::Plugin,
+        page: None,
+        over: None,
+    }
+}
+
+/// Holds a file as a program does that reads it: it cannot be moved.
+fn held(file: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(file)
+        .unwrap()
+}
+
+/// Does the edits, each as a change of its own. For a server that is on they
+/// wait, and are done as at its next start.
+async fn each(world: &World, on: bool, edits: Vec<Edit>) -> Vec<mcsm_core::Result<Told>> {
+    let mut told = Vec::new();
+    for edit in edits {
+        told.push(world.change(vec![edit]).await.map(|done| done.told));
+    }
+    if on {
+        world.stop(ID).await;
+        world.apply().await;
+    }
+    told
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_put_in_where_one_waits_to_go_takes_its_place() {
+    for (on, same) in [(false, true), (false, false), (true, true), (true, false)] {
+        let name = format!("on: {on}, same: {same}");
+        let world = World::new(NOWHERE);
+        let dir = world.add(ID);
+        write(&dir, "plugins/pack.jar", b"old");
+        if on {
+            world.run(ID).await;
+        }
+        let new: &[u8] = if same { b"old" } else { b"new" };
+        let out = Edit::Out(world.item(Kind::Plugin, "pack.jar").await);
+        let put = own_file(&world, "pack.jar", new);
+        if on {
+            let told = each(&world, on, vec![out, put]).await;
+            assert!(told.iter().all(|told| told.is_ok()), "{name}: {told:?}");
+        } else {
+            let done = world.change(vec![out, put]).await.unwrap();
+            assert_eq!(done.told, Told::Now, "{name}");
+        }
+        // Whatever was said of it: the file is there, and nothing went.
+        let now = files_below(&dir.join("plugins"));
+        assert_eq!(names(&now), ["pack.jar"], "{name}");
+        assert_eq!(now["pack.jar"], new, "{name}");
+        assert!(world.bin().is_empty(), "{name}");
+        assert_eq!(world.contents.waiting(ID), 0, "{name}");
+        let old = world.paths.state.join("content").join(ID).join("old");
+        let kept = old.join(sha512(b"old").hex());
+        assert_eq!(kept.exists(), !same, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_comes_to_a_place_that_another_is_only_to_leave() {
+    for on in [false, true] {
+        // A file that is turned off, and a new one under its name.
+        let world = World::new(NOWHERE);
+        let dir = world.add(ID);
+        write(&dir, "plugins/x.jar", b"x");
+        if on {
+            world.run(ID).await;
+        }
+        let off = Edit::Off(world.item(Kind::Plugin, "x.jar").await);
+        let put = own_file(&world, "x.jar", b"another");
+        let now = if on {
+            let told = each(&world, on, vec![off, put]).await;
+            assert!(told[0].is_ok(), "{told:?}");
+            assert!(matches!(told[1], Err(Error::Exists { .. })), "{told:?}");
+            // What was asked first is done.
+            "x.jar.disabled"
+        } else {
+            let refused = world.change(vec![off, put]).await;
+            assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
+            "x.jar"
+        };
+        let files = files_below(&dir.join("plugins"));
+        assert_eq!(names(&files), [now], "on: {on}");
+        assert_eq!(files[now], b"x", "on: {on}");
+
+        // Two of one name, of which one is on: they do not change places.
+        for first_on in [true, false] {
+            let world = World::new(NOWHERE);
+            let dir = world.add(ID);
+            write(&dir, "plugins/x.jar", b"on");
+            write(&dir, "plugins/x.jar.disabled", b"off");
+            if on {
+                world.run(ID).await;
+            }
+            let turn_on = Edit::On(world.item(Kind::Plugin, "x.jar.disabled").await);
+            let turn_off = Edit::Off(world.item(Kind::Plugin, "x.jar").await);
+            let edits = match first_on {
+                true => vec![turn_on, turn_off],
+                false => vec![turn_off, turn_on],
+            };
+            let refused = world.change(edits).await;
+            assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
+            if on {
+                world.stop(ID).await;
+                assert_eq!(world.apply().await, Applied::default());
+            }
+            let files = files_below(&dir.join("plugins"));
+            assert_eq!(names(&files), ["x.jar", "x.jar.disabled"]);
+            assert_eq!(
+                (&*files["x.jar"], &*files["x.jar.disabled"]),
+                (&b"on"[..], &b"off"[..])
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_back_the_change_that_waits_leaves_the_ones_before_it() {
+    let files = cdn(&[("b.jar", b"b")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/a.jar", b"a");
+    write(&dir, "plugins/c.jar", b"c");
+    world.run(ID).await;
+    let a = world.item(Kind::Plugin, "a.jar").await;
+    let c = world.item(Kind::Plugin, "c.jar").await;
+    world.change(vec![Edit::Off(a)]).await.unwrap();
+    let b = plugin(&files.uri(), "b", "1", "b.jar", b"b");
+    let second = world.change(vec![b]).await.unwrap();
+    let third = world.change(vec![Edit::Off(c)]).await.unwrap();
+    assert_eq!(world.contents.waiting(ID), 3);
+
+    // The one before it is not the last, and cannot be taken back yet.
+    let early = world
+        .contents
+        .take_back(&world.backups, ID, second.change.clone());
+    assert!(matches!(early.await, Err(Error::NoSuchChange)));
+    let told = world.contents.take_back(&world.backups, ID, third.change);
+    assert_eq!(told.await.unwrap(), Told::Now);
+    assert_eq!(world.contents.waiting(ID), 2);
+
+    world.stop(ID).await;
+    let applied = world.apply().await;
+    assert_eq!(applied.changed, 2);
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["a.jar.disabled", "b.jar", "c.jar"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_earlier_version_wrote_down_as_waiting_is_done() {
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "plugins/a.jar", b"a");
+    let sha = sha512(b"a").hex();
+    // Without what waited before it.
+    let next = serde_json::json!({
+        "schema": 1, "change": "c", "steps": [{
+            "kind": "plugin", "title": "a.jar",
+            "was": { "path": "plugins/a.jar", "sha512": sha },
+            "then": { "path": "plugins/a.jar.disabled", "sha512": sha },
+        }],
+    });
+    fs::create_dir_all(world.waits_file().parent().unwrap()).unwrap();
+    fs::write(world.waits_file(), next.to_string()).unwrap();
+    let world = world.again();
+    assert_eq!(world.contents.waiting(ID), 1);
+    assert_eq!(world.apply().await.changed, 1);
+    assert_eq!(
+        names(&files_below(&dir.join("plugins"))),
+        ["a.jar.disabled"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_that_fails_is_told_and_what_waits_stays_for_the_next_start() {
+    let files = cdn(&[("alpha-2.jar", b"alpha two")]).await;
+    let uri = files.uri();
+
+    // A server that is off: the change fails, and nothing of it waits.
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let reading = held(&dir.join("plugins/alpha-1.jar"));
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha.clone());
+    let refused = world.change(vec![newer]).await;
+    assert!(matches!(refused, Err(Error::InUse { .. })), "{refused:?}");
+    assert_eq!(names(&files_below(&dir.join("plugins"))), ["alpha-1.jar"]);
+    assert_eq!(world.contents.waiting(ID), 0);
+    assert!(!dir.join(".mcsm-restore").exists());
+    drop(reading);
+
+    // One that is on: at its start it fails, all of it still waits, and the
+    // next start does it.
+    world.run(ID).await;
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha);
+    world.change(vec![newer]).await.unwrap();
+    world.stop(ID).await;
+    let reading = held(&dir.join("plugins/alpha-1.jar"));
+    for _ in 0..2 {
+        let refused = world.contents.apply(&world.backups, ID).await;
+        assert!(matches!(refused, Err(Error::InUse { .. })), "{refused:?}");
+        assert_eq!(names(&files_below(&dir.join("plugins"))), ["alpha-1.jar"]);
+        assert_eq!(world.contents.waiting(ID), 1);
+        assert!(world.waits_file().exists());
+        assert!(!dir.join(".mcsm-restore").exists());
+    }
+    drop(reading);
+    assert_eq!(world.apply().await.changed, 1);
+    assert_eq!(names(&files_below(&dir.join("plugins"))), ["alpha-2.jar"]);
+
+    // Or what waits is given up, and it starts as it is.
+    world.run(ID).await;
+    let two = world.item(Kind::Plugin, "alpha-2.jar").await;
+    world.change(vec![Edit::Off(two)]).await.unwrap();
+    world.stop(ID).await;
+    let reading = held(&dir.join("plugins/alpha-2.jar"));
+    assert!(world.contents.apply(&world.backups, ID).await.is_err());
+    world.contents.drop_waiting(ID).unwrap();
+    assert_eq!(world.apply().await, Applied::default());
+    drop(reading);
+    assert_eq!(names(&files_below(&dir.join("plugins"))), ["alpha-2.jar"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_that_is_away_keeps_what_waits_and_a_file_that_is_missing_is_left() {
+    use mcsm_core::places;
+    let files = cdn(&[("one.jar", b"one"), ("two.jar", b"two")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    // The user keeps the cache on another drive.
+    let drive = world.root.join("drive");
+    fs::create_dir_all(&drive).unwrap();
+    places::change(&world.paths, places::Kind::Cache, &drive).unwrap();
+    world.run(ID).await;
+    let edits = vec![
+        plugin(&uri, "one", "1", "one.jar", b"one"),
+        plugin(&uri, "two", "1", "two.jar", b"two"),
+    ];
+    world.change(edits).await.unwrap();
+    world.stop(ID).await;
+
+    // The drive is not plugged in.
+    let away = world.root.join("away");
+    fs::rename(&drive, &away).unwrap();
+    let refused = world.contents.apply(&world.backups, ID).await;
+    assert!(matches!(refused, Err(Error::PlaceAway(_))), "{refused:?}");
+    assert_eq!(world.contents.waiting(ID), 2);
+    assert!(files_below(&dir.join("plugins")).is_empty());
+
+    // It is back, without one of the files.
+    fs::rename(&away, &drive).unwrap();
+    let cached = files_below(&drive);
+    let one = cached
+        .keys()
+        .find(|name| name.ends_with(&sha512(b"one").hex()));
+    fs::remove_file(drive.join(one.expect("it was fetched"))).unwrap();
+    let applied = world.apply().await;
+    assert_eq!(applied.changed, 1);
+    let left = vec![Left {
+        title: "The one".to_string(),
+        why: Why::NotHad,
+    }];
+    assert_eq!(applied.left, left);
+    assert_eq!(names(&files_below(&dir.join("plugins"))), ["two.jar"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_over_one_that_is_off_and_turned_on_with_it_ends_on() {
+    let files = cdn(&[("a-2.jar", b"a two"), ("b-2.jar", b"b two")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/a-1.jar.disabled", b"a one");
+    write(&dir, "plugins/b-1.jar.disabled", b"b one");
+    let a = world.item(Kind::Plugin, "a-1.jar.disabled").await;
+    let b = world.item(Kind::Plugin, "b-1.jar.disabled").await;
+    let put_a = put(
+        Kind::Plugin,
+        version(&uri, "a", "2", "a-2.jar", b"a two"),
+        Some(a.clone()),
+    );
+    let put_b = put(
+        Kind::Plugin,
+        version(&uri, "b", "2", "b-2.jar", b"b two"),
+        Some(b.clone()),
+    );
+    // In either order.
+    world.change(vec![put_a, Edit::On(a)]).await.unwrap();
+    world.change(vec![Edit::On(b), put_b]).await.unwrap();
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["a-2.jar", "b-2.jar"]);
+    assert_eq!(now["b-2.jar"], b"b two");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_are_kept_do_not_go_with_a_record_that_could_not_be_read() {
+    let files = cdn(&[("alpha-2.jar", b"alpha two"), ("new.jar", b"new")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha);
+    world.change(vec![newer]).await.unwrap();
+    let old = world.paths.state.join("content").join(ID).join("old");
+    let kept = old.join(sha512(b"alpha one").hex());
+    assert!(kept.exists());
+
+    let record = world.paths.state.join("content").join(format!("{ID}.json"));
+    fs::write(&record, "{ half of it").unwrap();
+    let world = world.again();
+    let new = plugin(&uri, "new", "1", "new.jar", b"new");
+    world.change(vec![new]).await.unwrap();
+    assert!(dir.join("plugins/new.jar").exists());
+    assert_eq!(fs::read(&kept).unwrap(), b"alpha one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_that_is_no_content_is_never_touched() {
+    let files = cdn(&[("alpha-2.jar", b"alpha two")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    write(&dir, "plugins/notes.txt", b"notes");
+    fs::create_dir_all(world.waits_file().parent().unwrap()).unwrap();
+    let step = |kind: &str, was: serde_json::Value| {
+        serde_json::json!({
+            "schema": 1, "change": "c",
+            "steps": [{ "kind": kind, "title": "t", "was": was, "then": null }],
+        })
+    };
+    let text = sha512(b"notes").hex();
+    for unsound in [
+        step(
+            "datapack",
+            serde_json::json!({ "path": "world", "sha512": null }),
+        ),
+        step(
+            "datapack",
+            serde_json::json!({ "path": "world/level.dat", "sha512": null }),
+        ),
+        step(
+            "plugin",
+            serde_json::json!({ "path": "plugins", "sha512": null }),
+        ),
+        step(
+            "plugin",
+            serde_json::json!({ "path": "plugins/notes.txt", "sha512": text }),
+        ),
+        step(
+            "mod",
+            serde_json::json!({ "path": "plugins/alpha-1.jar", "sha512": null }),
+        ),
+    ] {
+        fs::write(world.waits_file(), unsound.to_string()).unwrap();
+        let world = world.again();
+        assert_eq!(world.apply().await, Applied::default(), "{unsound}");
+        assert!(world.bin().is_empty(), "{unsound}");
+    }
+
+    // Nor by what the record says was changed last, or was there before.
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha);
+    world.change(vec![newer]).await.unwrap();
+    let file = world.paths.state.join("content").join(format!("{ID}.json"));
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let nothing = world.change_id_of_nothing();
+    record["last_change"] = serde_json::json!({
+        "id": nothing.as_str(), "at": 1_900_000_000, "ran": true,
+        "parts": [{
+            "kind": "datapack", "title": "w", "was": null,
+            "then": { "path": "world", "sha512": null },
+        }],
+    });
+    record["files"]["plugins/alpha-2.jar"]["before"]["file"] = "../../alpha-1.jar".into();
+    fs::write(&file, record.to_string()).unwrap();
+    let world = world.again();
+    let _ = world.contents.take_back(&world.backups, ID, nothing).await;
+    let two = world.item(Kind::Plugin, "alpha-2.jar").await;
+    let refused = world.change(vec![Edit::Back(two)]).await;
+    assert!(matches!(refused, Err(Error::NoSuchChange)), "{refused:?}");
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    assert!(world.bin().is_empty());
+    assert_eq!(
+        names(&files_below(&dir.join("plugins"))),
+        ["alpha-2.jar", "notes.txt"]
+    );
+    assert_eq!(world.contents.waiting(ID), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_changed_by_hand_and_chosen_again_is_done() {
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "plugins/beta.jar", b"beta");
+    world.run(ID).await;
+    let beta = world.item(Kind::Plugin, "beta.jar").await;
+    world.change(vec![Edit::Off(beta.clone())]).await.unwrap();
+    // A build of the user's own, and the same wish once more.
+    write(&dir, "plugins/beta.jar", b"beta, by hand");
+    world.change(vec![Edit::Off(beta)]).await.unwrap();
+    assert_eq!(world.contents.waiting(ID), 1);
+    world.stop(ID).await;
+    let applied = world.apply().await;
+    assert_eq!((applied.changed, applied.left.len()), (1, 0));
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["beta.jar.disabled"]);
+    assert_eq!(now["beta.jar.disabled"], b"beta, by hand");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_needs_one_that_is_only_turned_on_is_left_with_it() {
+    let files = cdn(&[("lib.jar", b"lib"), ("needy.jar", b"needy")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    let lib = plugin(&uri, "lib", "1", "lib.jar", b"lib");
+    world.change(vec![lib]).await.unwrap();
+    let lib = world.item(Kind::Plugin, "lib.jar").await;
+    world.change(vec![Edit::Off(lib)]).await.unwrap();
+    world.run(ID).await;
+
+    let lib = world.item(Kind::Plugin, "lib.jar.disabled").await;
+    let mut needing = version(&uri, "needy", "1", "needy.jar", b"needy");
+    needing.needs = vec![Need {
+        project: Some("lib".to_string()),
+        version: None,
+        how: How::Required,
+    }];
+    let edits = vec![Edit::On(lib), put(Kind::Plugin, needing, None)];
+    world.change(edits).await.unwrap();
+    // The one it needs is gone by the time of the start.
+    fs::remove_file(dir.join("plugins/lib.jar.disabled")).unwrap();
+    world.stop(ID).await;
+    let applied = world.apply().await;
+    assert_eq!((applied.changed, applied.left.len()), (0, 2));
+    assert!(files_below(&dir.join("plugins")).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_back_leaves_a_part_whose_old_place_the_user_filled() {
+    let files = cdn(&[("alpha-2.jar", b"alpha two"), ("new.jar", b"new")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let edits = vec![
+        plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha),
+        plugin(&uri, "new", "1", "new.jar", b"new"),
+    ];
+    let done = world.change(edits).await.unwrap();
+    write(&dir, "plugins/alpha-1.jar", b"my own again");
+
+    let told = world.contents.take_back(&world.backups, ID, done.change);
+    assert_eq!(told.await.unwrap(), Told::Now);
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["alpha-1.jar", "alpha-2.jar"]);
+    assert_eq!(now["alpha-1.jar"], b"my own again");
+    assert_eq!(names(&world.bin()), ["new.jar"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_replaced_by_hand_does_not_keep_what_was_known_of_the_old_one() {
+    let files = cdn(&[("alpha.jar", b"alpha")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    let alpha = plugin(&uri, "alpha", "1", "alpha.jar", b"alpha");
+    world.change(vec![alpha]).await.unwrap();
+    let alpha = world.item(Kind::Plugin, "alpha.jar").await;
+    // Not looked at since it was written by hand.
+    write(&dir, "plugins/alpha.jar", b"something of my own");
+    world.change(vec![Edit::Off(alpha)]).await.unwrap();
+    let listed = world.list(Kind::Plugin).await;
+    assert_eq!(listed[0].file, "alpha.jar.disabled");
+    assert_eq!(listed[0].from, From::Own);
+    assert_eq!((&*listed[0].name, &listed[0].version), ("alpha.jar", &None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_among_the_folders_that_are_off_is_turned_on() {
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world/datapacks-disabled/zipped.zip", b"a zip");
+    let zipped = world.item(Kind::DataPack, "zipped.zip").await;
+    world.change(vec![Edit::On(zipped)]).await.unwrap();
+    assert!(!dir.join("world/datapacks-disabled/zipped.zip").exists());
+    assert_eq!(
+        fs::read(dir.join("world/datapacks/zipped.zip")).unwrap(),
+        b"a zip"
+    );
+    let listed = world.list(Kind::DataPack).await;
+    assert!(listed[0].on);
+    // And off again it is where a file that is off is.
+    world
+        .change(vec![Edit::Off(listed[0].at.clone())])
+        .await
+        .unwrap();
+    assert!(dir.join("world/datapacks/zipped.zip.disabled").exists());
+}
+
 /// Ends this process where it stands. Unlike `abort` it leaves no report of a
 /// crash with Windows, which would be in the profile of whoever runs the tests.
 fn end() -> ! {
@@ -1276,7 +1835,11 @@ fn whenever_the_app_ends_all_is_changed_or_nothing() {
         ends.push((Moment::Moved, number));
     }
     let runtime = Runtime::new().unwrap();
-    let files = runtime.block_on(cdn(&[("alpha-2.jar", b"alpha two"), ("new.jar", b"new")]));
+    let files = runtime.block_on(cdn(&[
+        ("alpha-2.jar", b"alpha two"),
+        ("beta.jar", b"beta"),
+        ("new.jar", b"new"),
+    ]));
     let next = AtomicU32::new(0);
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -1300,6 +1863,10 @@ fn ends_at(runtime: &Runtime, cdn: &str, (moment, count): (Moment, u32)) {
         for (file, bytes) in before_the_change() {
             write(&dir, &format!("plugins/{file}"), &bytes);
         }
+        // One of them is known to be of Modrinth.
+        fs::remove_file(dir.join("plugins/beta.jar")).unwrap();
+        let beta = plugin(cdn, "beta", "1", "beta.jar", b"beta");
+        runtime.block_on(world.change(vec![beta])).unwrap();
         dir.join("plugins")
     };
     let ended = Command::new(std::env::current_exe().unwrap())
@@ -1338,13 +1905,16 @@ fn ends_at(runtime: &Runtime, cdn: &str, (moment, count): (Moment, u32)) {
     // Before the server is started the next time, all of it is done.
     let applied = runtime.block_on(world.contents.apply(&world.backups, ID));
     let applied = applied.unwrap_or_else(|error| panic!("{name}: {error:?}"));
-    assert_eq!(applied.left, Vec::<String>::new(), "{name}");
+    assert_eq!(applied.left, Vec::new(), "{name}");
     assert_eq!(files_below(&plugins), after, "{name}");
     assert_eq!(in_bin(&world).as_deref(), Some(&b"gamma"[..]), "{name}");
     assert_eq!(world.contents.waiting(ID), 0, "{name}");
     assert!(!plugins.with_file_name(".mcsm-restore").exists(), "{name}");
     // And the file that another took the place of can still be had back.
     let listed = runtime.block_on(world.list(Kind::Plugin));
+    // What was known of the one that was turned off is known of it still.
+    let beta = listed.iter().find(|item| item.file == "beta.jar.disabled");
+    assert_eq!(beta.unwrap().name, "The beta", "{name}");
     let alpha = listed
         .iter()
         .find(|item| item.file == "alpha-2.jar")

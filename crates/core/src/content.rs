@@ -25,7 +25,7 @@ use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_json, write_json};
 
 pub(crate) use change::copy_notes;
-pub use change::{Applied, Bin, ChangeId, Done, Edit, Told};
+pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
 
 use change::{Before, Next};
 use facts::Facts;
@@ -361,6 +361,9 @@ struct Held {
 struct Memory {
     /// Read when first needed. It counts even where it cannot be written.
     record: Option<Record>,
+    /// The record could not be read and was begun anew: it does not say what
+    /// was noted before.
+    unread: bool,
     /// What the files say of themselves, by id, size and time of writing.
     facts: HashMap<String, (u64, i64, Facts)>,
     newer: HashMap<Sha512, Offer>,
@@ -448,6 +451,7 @@ impl Contents {
     /// The record of the server, read if it is not in memory yet. One that cannot
     /// be read is begun anew.
     fn record<'a>(&self, id: &str, memory: &'a mut Memory) -> &'a mut Record {
+        let unread = &mut memory.unread;
         memory.record.get_or_insert_with(|| {
             let read = self.record_file(id).map(|file| read_json(&file));
             match read {
@@ -459,23 +463,24 @@ impl Contents {
                         server = id,
                         "the record of content is begun anew, the old one is {why}"
                     );
+                    *unread = true;
                     Record::default()
                 }
             }
         })
     }
 
-    /// Writes the record as it is in memory now. A failure is only logged: the
-    /// list goes by what is in memory.
-    fn save(&self, id: &str, held: &Held) {
+    /// Writes the record as it is in memory now, and tells whether it is
+    /// written. A failure is only logged: the list goes by what is in memory.
+    fn save(&self, id: &str, held: &Held) -> bool {
         let _writing = lock(&self.writing);
         // Not for a server that was taken off the list meanwhile.
         if !self.store.ids().iter().any(|listed| listed == id) {
-            return;
+            return false;
         }
         let record = lock(&held.memory).record.clone();
         let (Some(record), Some(file)) = (record, self.record_file(id)) else {
-            return;
+            return false;
         };
         let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
         let written = made
@@ -484,10 +489,11 @@ impl Contents {
                 source,
             })
             .and_then(|()| write_json(&file, &record));
-        if let Err(error) = written {
-            let why = kind_of(&error);
+        if let Err(error) = &written {
+            let why = kind_of(error);
             tracing::warn!(server = id, "the record of content was not written: {why}");
         }
+        written.is_ok()
     }
 }
 

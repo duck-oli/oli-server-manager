@@ -104,18 +104,39 @@ pub enum Told {
 pub struct Done {
     pub change: ChangeId,
     pub told: Told,
-    /// With [`Told::Now`]: the names of what was not done, as
-    /// [`Applied::left`].
-    pub left: Vec<String>,
+    /// With [`Told::Now`]: what was not done, as [`Applied::left`].
+    pub left: Vec<Left>,
 }
 
 /// What came of doing what waited.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
     pub changed: usize,
-    /// The names of what was not done and is given up: the user changed the
-    /// file meanwhile, something is in the place, or it could not be moved.
-    pub left: Vec<String>,
+    /// What was not done and is given up.
+    pub left: Vec<Left>,
+}
+
+/// One thing that was not done, by the name the user knows it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    pub title: String,
+    pub why: Why,
+}
+
+/// Why something was not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// The file is not as it was when this was asked for, or something is in
+    /// the place it was to have.
+    Changed,
+    /// What was fetched for it is not there any more.
+    NotHad,
+    /// It does not work without something that was left.
+    Needs,
+    /// The drive has no Recycle Bin, and nothing is deleted for good unasked.
+    NoRecycleBin,
+    /// It could not be taken out.
+    NotTakenOut,
 }
 
 /// Sends what is at this place of a server folder to the Recycle Bin.
@@ -132,8 +153,22 @@ pub(crate) struct Next {
     #[serde(default)]
     undo: bool,
     steps: Vec<Step>,
+    /// What waited before the last change, which taking that one back
+    /// leaves. `None` if nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    earlier: Option<Earlier>,
     #[serde(flatten)]
     later: Map<String, Value>,
+}
+
+/// What waited before the last change was asked for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Earlier {
+    /// `None` if nothing waited.
+    change: Option<ChangeId>,
+    #[serde(default)]
+    undo: bool,
+    steps: Vec<Step>,
 }
 
 /// What becomes of one file or folder. Nothing was there, or nothing is to be.
@@ -195,6 +230,11 @@ struct Draft {
     /// What it is about, as it is now.
     was: Option<Thing>,
     op: Op,
+    /// What comes takes the place of what is there, and is off or on as that
+    /// is to be: its own place says nothing of it.
+    over: bool,
+    /// The project that the record knows what is there as.
+    project: Option<String>,
 }
 
 enum Op {
@@ -215,7 +255,7 @@ enum Fetch {
 enum Standing {
     Todo,
     Done,
-    Left,
+    Left(Why),
 }
 
 /// What is at a place, measured by what was written down.
@@ -292,6 +332,8 @@ fn turned(path: &str, folder: bool, on: bool) -> String {
         };
     }
     let name = without_off(name).unwrap_or(name);
+    // A file among the folders that are off is on beside those that are on.
+    let parent = parent.strip_suffix("-disabled").unwrap_or(parent);
     match on {
         true => format!("{parent}/{name}"),
         false => format!("{parent}/{name}{OFF}"),
@@ -303,8 +345,12 @@ impl Contents {
     /// one of them cannot be had. A server that is off is changed at once; one
     /// that is on is changed right before its next start. Where an edit names
     /// something that waits already, the last one counts, and what is asked
-    /// back to how it is waits no more.
+    /// back to how it is waits no more. A new file under the name of one that
+    /// waits to be taken out takes its place; nothing else comes to a place
+    /// that something has, which is [`Error::Exists`].
     ///
+    /// If a server that is off cannot be changed, as with a file that a
+    /// program holds, the error is returned and nothing of it stays waiting.
     /// [`Error::Changing`] while a backup is put back into the server, it gets
     /// another core or is copied.
     pub async fn change(
@@ -328,8 +374,12 @@ impl Contents {
     /// one file if nothing waits. The internet is not asked.
     ///
     /// `Err` leaves what waits as it is, and the server as it was: it is not
-    /// to be started then. What cannot be done for what is on the disk is
-    /// given up and named, and does not keep the rest from being done. If the
+    /// to be started then, and the next start tries again. So it is when the
+    /// exchange fails, as with a file that a program holds or a full disk,
+    /// and when the folder of the cache cannot be reached;
+    /// [`Contents::drop_waiting`] is the way out. What cannot be done for
+    /// what is on the disk is given up and named with the reason, and does
+    /// not keep the rest from being done. If the
     /// server makes automatic backups, its worlds are backed up first, and
     /// nothing is done if that fails.
     pub async fn apply(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<Applied> {
@@ -342,9 +392,12 @@ impl Contents {
 
     /// Takes a change back: what it put in goes, and what it took away comes
     /// again, by the same way as any change. A file that was changed since is
-    /// left alone. A change that still waits is given up, with all that waits.
+    /// left alone, and so is a part whose old place something else has by now.
+    /// A change that still waits is given up, and what waited before it waits
+    /// again as it did.
     ///
-    /// [`Error::NoSuchChange`] unless it is the last one of the server.
+    /// [`Error::NoSuchChange`] unless it is the last one of the server, and
+    /// for one that waits if nobody knows what waited before it.
     pub async fn take_back(
         self: &Arc<Self>,
         backups: &Arc<Backups>,
@@ -357,13 +410,23 @@ impl Contents {
         let waits = async {
             let _changing = held.changing.lock().await;
             self.blocking(move |contents| {
-                let waits = contents
-                    .read_next(&of, &kept)
-                    .is_some_and(|next| next.change == asked);
-                if waits {
-                    contents.write_next(&of, &kept, None)?;
-                }
-                Ok::<bool, Error>(waits)
+                let next = contents.read_next_anew(&of, &kept)?;
+                let Some(next) = next.filter(|next| next.change == asked) else {
+                    return Ok(false);
+                };
+                // Not all that waits is given up for the one that is asked for.
+                let earlier = next.earlier.ok_or(Error::NoSuchChange)?;
+                let before = earlier.change.map(|change| Next {
+                    schema: SCHEMA,
+                    change,
+                    undo: earlier.undo,
+                    steps: earlier.steps,
+                    earlier: None,
+                    later: next.later,
+                });
+                let before = before.filter(|before| !before.steps.is_empty());
+                contents.write_next(&of, &kept, before.as_ref())?;
+                Ok::<bool, Error>(true)
             })
             .await
         };
@@ -430,8 +493,12 @@ impl Contents {
         let mut needed = HashSet::new();
         for id in self.store.ids() {
             let held = self.held(&id);
-            let steps = self.read_next(&id, &held).map(|next| next.steps);
-            let things = steps.iter().flatten().filter_map(|step| step.then.as_ref());
+            let Some(next) = self.read_next(&id, &held) else {
+                continue;
+            };
+            let earlier = next.earlier.iter().flat_map(|earlier| &earlier.steps);
+            let steps = next.steps.iter().chain(earlier);
+            let things = steps.filter_map(|step| step.then.as_ref());
             needed.extend(things.filter_map(|then| then.sha512).map(|sha| sha.hex()));
         }
         for id in self.store.ids() {
@@ -446,7 +513,9 @@ impl Contents {
             }
             self.forget_gone(&id, &old, now);
         }
-        for file in files_in(&self.cache_dir()) {
+        // Nothing of a cache that is away.
+        let cache = self.cache_dir().ok();
+        for file in cache.iter().flat_map(|cache| files_in(cache)) {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             if is_old(&file) && !needed.contains(&*name) {
                 let _ = std::fs::remove_file(&file);
@@ -563,8 +632,8 @@ impl Contents {
                 Ok(done(Told::AtNextStart, Vec::new()))
             }
             Err(error) => {
-                // What was asked for is not left to be tried at a start, of
-                // which the user would not know why it fails.
+                // The folder is as it was, and the user is told why: nothing
+                // of what was asked for stays to be tried at a start.
                 let _changing = held.changing.lock().await;
                 let (of, kept) = (id.to_string(), held.clone());
                 let before = noted.before;
@@ -673,10 +742,14 @@ impl Contents {
         let old = self
             .old_dir(id)
             .ok_or_else(|| Error::BadName(id.to_string()))?;
-        let cache = self.cache_dir();
+        let (cache, mut away) = match self.cache_dir() {
+            Ok(cache) => (Some(cache), None),
+            Err(error) => (None, Some(error)),
+        };
         // Where the bytes of what comes are, if they are had.
         let source = |sha: &Sha512| {
-            let had = [cache.join(sha.hex()), old.join(sha.hex())];
+            let cached = cache.as_ref().map(|cache| cache.join(sha.hex()));
+            let had = cached.into_iter().chain([old.join(sha.hex())]);
             had.into_iter()
                 .find(|file| sha512_of(file).is_ok_and(|found| found == *sha))
         };
@@ -696,10 +769,22 @@ impl Contents {
             let lacks = comes
                 .and_then(|then| then.sha512)
                 .is_some_and(|sha| source(&sha).is_none());
+            if lacks {
+                // Not given up while the drive of the cache is away: all of
+                // it waits for a start that has it.
+                if let Some(error) = away.take() {
+                    tracing::warn!(server = %id, kind = error.kind(), "the cache cannot be reached");
+                    return Err(error);
+                }
+                *standing = Standing::Left(Why::NotHad);
+                continue;
+            }
             let goes = step.was.as_ref().filter(|_| !step.is_renamed());
-            let unkept = goes.is_some_and(|was| keep(&root, was, &old).is_err());
-            if lacks || unkept {
-                *standing = Standing::Left;
+            match goes.map_or(Ok(()), |was| keep(&root, was, &old)) {
+                Ok(()) => {}
+                // It was changed since it was looked at.
+                Err(Error::HashMismatch { .. }) => *standing = Standing::Left(Why::Changed),
+                Err(error) => return Err(error),
             }
         }
         leave_what_needs(&next.steps, &mut standing);
@@ -714,33 +799,25 @@ impl Contents {
         let exchanged = todo(&standing);
         let has_units = exchanged.iter().any(|step| step.then.is_some());
         if has_units {
-            let swapped = exchange(backups, id, &root, &exchanged, &source);
-            match swapped {
-                Ok(()) => {}
-                // The folder is not whole, or nobody knows: nothing is given
-                // up, and the server is not started.
-                Err(error @ (Error::RestoreUnfinished(_) | Error::Changed { .. })) => {
-                    return Err(error);
-                }
-                // The folder is as it was. What cannot be done now is not
-                // tried at every start: the server starts as it is.
-                Err(error) => {
-                    tracing::warn!(server = %id, kind = error.kind(), "the contents were not changed");
-                    for at in &mut standing {
-                        if *at == Standing::Todo {
-                            *at = Standing::Left;
-                        }
-                    }
-                }
-            }
+            // Nothing is given up if it fails, with the folder as it was or
+            // not whole: all of it waits, the server is not started, and the
+            // user is told why.
+            exchange(backups, id, &root, &exchanged, &source).inspect_err(|error| {
+                tracing::warn!(server = %id, kind = error.kind(), "the contents were not changed");
+            })?;
         }
         reached(Moment::ContentSwapped);
         for (step, standing) in next.steps.iter().zip(&mut standing) {
             if let (Standing::Todo, Some(was), None) = (*standing, &step.was, &step.then)
                 && let Err(error) = self.trash(server, &was.path)
             {
+                // The folder is whole, and the thing is where it was: this
+                // keeps the server from nothing.
                 tracing::warn!(server = %id, kind = error.kind(), "cannot take something out");
-                *standing = Standing::Left;
+                *standing = Standing::Left(match error {
+                    Error::NoRecycleBin { .. } => Why::NoRecycleBin,
+                    _ => Why::NotTakenOut,
+                });
             }
         }
 
@@ -748,13 +825,18 @@ impl Contents {
             .steps
             .iter()
             .zip(&standing)
-            .filter(|(_, at)| **at != Standing::Left)
+            .filter(|(_, at)| !matches!(at, Standing::Left(_)))
             .map(|(step, _)| step)
             .collect();
         let left = next.steps.iter().zip(&standing);
-        let left: Vec<String> = left
-            .filter(|(_, at)| **at == Standing::Left)
-            .map(|(step, _)| step.title.clone())
+        let left: Vec<Left> = left
+            .filter_map(|(step, at)| match at {
+                Standing::Left(why) => Some(Left {
+                    title: step.title.clone(),
+                    why: *why,
+                }),
+                _ => None,
+            })
             .collect();
         if !done.is_empty() {
             self.note_done(id, held, server, &next, &done, &ids, &old);
@@ -796,8 +878,24 @@ impl Contents {
             let mut part = (*step).clone();
             part.needs.clear();
             let had = step.was.as_ref().and_then(|was| {
-                let at = ids.get(&key(&was.path))?;
-                record.files.remove(at)
+                let sha512 = was.sha512?;
+                let is_it = |known: &Known| known.sha512 == sha512;
+                let noted = match ids.get(&key(&was.path)) {
+                    Some(at) => record.files.remove(at),
+                    // The app ended after the exchange, and the folder was
+                    // looked at with the file at its new place: it was noted
+                    // by its place while on, or by its own.
+                    None => {
+                        let places = [turned(&was.path, false, true), was.path.clone()];
+                        let at = places
+                            .into_iter()
+                            .find(|at| record.files.get(at).is_some_and(is_it));
+                        at.and_then(|at| record.files.remove(&at))
+                    }
+                };
+                // Only of this very file: one that was put there by hand
+                // since is not what the record knows.
+                noted.filter(is_it)
             });
             if let Some(was) = &mut part.was {
                 was.known = had.clone().map(Box::new);
@@ -854,14 +952,19 @@ impl Contents {
             .filter_map(|part| part.was.as_ref()?.sha512);
         kept.extend(gone.map(|sha| sha.hex()));
         record.last_change = serde_json::to_value(last).ok();
+        let whole = !memory.unread;
         drop(memory);
+        // Nothing that was kept goes before the record that names it is
+        // written, nor by a record that was begun anew: that one names none.
+        if !self.save(id, held) || !whole {
+            return;
+        }
         for file in files_in(old) {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             if !kept.contains(&*name) {
                 let _ = std::fs::remove_file(&file);
             }
         }
-        self.save(id, held);
     }
 
     fn trash(&self, server: &Server, at: &str) -> Result<()> {
@@ -896,6 +999,10 @@ impl Contents {
                             list::known(record, &entry).and_then(|known| known.before.clone())
                         };
                         let before = before.ok_or(Error::NoSuchChange)?;
+                        // A name out of the record names a file of the folder.
+                        if !is_file_name(&before.file) || !ends_in(&before.file, ending(kind)) {
+                            return Err(Error::NoSuchChange);
+                        }
                         let has = self
                             .old_dir(id)
                             .is_some_and(|old| old.join(before.sha512.hex()).is_file());
@@ -911,7 +1018,7 @@ impl Contents {
                             known: before.known.clone(),
                         };
                         let mut draft = found.draft(self, id, &held, &item, Op::Become(then))?;
-                        draft.kind = kind;
+                        (draft.kind, draft.over) = (kind, true);
                         draft
                     }
                     Edit::Put(put) => {
@@ -1009,7 +1116,12 @@ impl Contents {
                         || was.sha512.is_some_and(|sha| old.join(sha.hex()).is_file())
                         || (was.sha512.is_none() && part.then.is_some())
                 });
-                if !is_left || !had {
+                // Nor over what the user put where it was meanwhile.
+                let taken = part.was.as_ref().filter(|_| !part.is_in_place());
+                let taken = taken
+                    .filter(|_| part.then.is_some())
+                    .is_some_and(|was| spot(&root, &was.path).map_or(true, |found| found.is_there));
+                if !is_left || !had || taken {
                     continue;
                 }
                 let mut was = part.then.clone();
@@ -1025,6 +1137,8 @@ impl Contents {
                     title: part.title.clone(),
                     was,
                     op,
+                    over: false,
+                    project: None,
                 });
             }
             Ok(drafts)
@@ -1041,7 +1155,7 @@ impl Contents {
         if fetches.is_empty() {
             return Ok(());
         }
-        let cache = self.cache_dir();
+        let cache = self.cache_dir()?;
         let made = cache.clone();
         self.blocking(move |_| {
             std::fs::create_dir_all(&made).map_err(|error| failed(&made, error))
@@ -1109,22 +1223,37 @@ impl Contents {
             change: change.clone(),
             undo,
             steps: Vec::new(),
+            earlier: None,
             later: Map::new(),
+        });
+        // As it waited, for when this change is taken back.
+        next.earlier = Some(Earlier {
+            change: before.as_ref().map(|before| before.change.clone()),
+            undo: before.as_ref().is_some_and(|before| before.undo),
+            steps: before
+                .as_ref()
+                .map_or_else(Vec::new, |before| before.steps.clone()),
         });
         (next.change, next.undo) = (change, undo);
         let root = self.store.with_server(id, |server| resolved(&server.dir))?;
         let mut touched = Vec::new();
+        // The project of what is only turned on or off, which carries none.
+        let mut named: HashMap<usize, String> = HashMap::new();
         for draft in drafts {
+            let project = draft.project.clone();
             let at = merge(&mut next.steps, draft)?;
+            if let Some(project) = project {
+                named.insert(at, project);
+            }
             touched.push(at);
         }
         // What one of them does not work without, of this change.
         let projects: Vec<(Option<String>, String)> = touched
             .iter()
-            .filter_map(|at| next.steps[*at].then.as_ref())
-            .map(|then| {
+            .filter_map(|at| Some((at, next.steps[*at].then.as_ref()?)))
+            .map(|(at, then)| {
                 let project = then.known.as_ref().and_then(|known| known.project.clone());
-                (project, key(&then.path))
+                (project.or_else(|| named.get(at).cloned()), key(&then.path))
             })
             .collect();
         for at in &touched {
@@ -1163,16 +1292,11 @@ impl Contents {
                     .is_some_and(|then| key(&then.path) == place)
             };
             let twice = next.steps.iter().filter(|other| taken(other)).count() > 1;
-            // What goes from there by another step makes room.
-            let leaves = |other: &Step| {
-                other
-                    .was
-                    .as_ref()
-                    .is_some_and(|was| key(&was.path) == place)
-                    && !other.is_in_place()
-            };
+            // Nor does what another step is to take away from there make
+            // room: each step is done by what is on the disk before any of
+            // them, and would take the other's file for its own.
             let is_there = spot(&root, &then.path).map_or(true, |found| found.is_there);
-            if twice || (is_there && !next.steps.iter().any(leaves)) {
+            if twice || is_there {
                 return Err(Error::Exists {
                     name: last(&then.path).to_string(),
                 });
@@ -1196,10 +1320,13 @@ impl Contents {
     }
 
     /// Where what was fetched is kept, in the cache as it is chosen now.
-    fn cache_dir(&self) -> PathBuf {
-        let now = places::at_present(&self.paths, |now| Ok(now.cache.clone()));
-        now.unwrap_or_else(|_| self.paths.cache.clone())
-            .join("content")
+    /// Fails if the folder that the user chose for the cache is not there,
+    /// such as while its drive is away.
+    fn cache_dir(&self) -> Result<PathBuf> {
+        places::at_present(&self.paths, |now| {
+            now.kind_present(places::Kind::Cache)?;
+            Ok(now.cache.join("content"))
+        })
     }
 
     /// What waits, as it was read last. For whoever only shows it: what
@@ -1229,7 +1356,10 @@ impl Contents {
             Err(error) => return Err(failed(&file, error)),
         };
         let next: Option<Next> = read.and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let next = next.filter(|next| next.schema == SCHEMA && next.steps.iter().all(is_sound));
+        let next = next.filter(|next| {
+            let earlier = next.earlier.iter().flat_map(|earlier| &earlier.steps);
+            next.schema == SCHEMA && next.steps.iter().chain(earlier).all(is_sound)
+        });
         if next.is_none() {
             tracing::warn!(
                 server = id,
@@ -1276,14 +1406,44 @@ struct Noted {
 
 /// The last change that the record notes, if this version of the app wrote it.
 fn last_change(record: &Record) -> Option<LastChange> {
-    serde_json::from_value(record.last_change.clone()?).ok()
+    let last: Option<LastChange> = serde_json::from_value(record.last_change.clone()?).ok();
+    last.filter(|last| last.parts.iter().all(is_sound))
 }
 
-/// Whether every place of a step is one below the server folder, and none of
-/// the app's own.
+/// Whether every place of a step is one that contents of its kind have: by
+/// what is written down nothing else of a server is ever moved or taken out.
 fn is_sound(step: &Step) -> bool {
     let mut things = step.was.iter().chain(&step.then);
-    things.all(|thing| RelPath::parse(&thing.path).is_ok() && !crate::exchange::is_own(&thing.path))
+    things.all(|thing| is_content(step.kind, thing))
+}
+
+/// The end of the name of a file of this kind.
+fn ending(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mod | Kind::Plugin => ".jar",
+        Kind::DataPack => ".zip",
+    }
+}
+
+/// Whether the thing is in the folder of its kind, below the server folder,
+/// and is a file with the ending of the kind or a folder of data packs.
+fn is_content(kind: Kind, thing: &Thing) -> bool {
+    if RelPath::parse(&thing.path).is_err() || crate::exchange::is_own(&thing.path) {
+        return false;
+    }
+    let Some((folder, name)) = thing.path.rsplit_once('/') else {
+        return false;
+    };
+    let in_folder = match kind {
+        Kind::Mod => folder.eq_ignore_ascii_case("mods"),
+        Kind::Plugin => folder.eq_ignore_ascii_case("plugins"),
+        Kind::DataPack => ends_in(folder, "/datapacks") || ends_in(folder, "/datapacks-disabled"),
+    };
+    let is_kind = match thing.sha512 {
+        None => kind == Kind::DataPack,
+        Some(_) => ends_in(without_off(name).unwrap_or(name), ending(kind)),
+    };
+    in_folder && is_kind
 }
 
 /// What is in the folders of a server, looked at once for all edits.
@@ -1344,17 +1504,20 @@ impl FoundIn {
         op: Op,
     ) -> Result<Draft> {
         let (kind, entry) = self.entry(item)?;
-        let title = {
+        let (title, project) = {
             let mut memory = lock(&held.memory);
             let record = contents.record(id, &mut memory);
             let known = list::known(record, &entry);
-            known.and_then(|known| known.title.clone())
+            let title = known.and_then(|known| known.title.clone());
+            (title, known.and_then(|known| known.project.clone()))
         };
         Ok(Draft {
             kind,
             title: title.unwrap_or_else(|| entry.name_on().to_string()),
             was: Some(self.thing(&entry)?),
             op,
+            over: false,
+            project,
         })
     }
 
@@ -1374,13 +1537,9 @@ impl FoundIn {
     ) -> Result<Draft> {
         let name = thing.path.clone();
         let bad = || Error::BadName(name.clone());
-        let ending = match kind {
-            Kind::Mod | Kind::Plugin => ".jar",
-            Kind::DataPack => ".zip",
-        };
         // A name from outside names a file of the folder, and one that is
         // listed there afterwards.
-        if !is_file_name(&name) || !ends_in(&name, ending) {
+        if !is_file_name(&name) || !ends_in(&name, ending(kind)) {
             return Err(bad());
         }
         if !tabs(server.config.kind).contains(&tab(kind)) {
@@ -1402,6 +1561,8 @@ impl FoundIn {
                 title,
                 was: None,
                 op: Op::Become(thing),
+                over: false,
+                project: None,
             });
         };
         let mut draft = self.draft(contents, id, held, over, Op::Out)?;
@@ -1416,6 +1577,7 @@ impl FoundIn {
             thing.path = turned(&thing.path, false, false);
         }
         (draft.kind, draft.title, draft.op) = (kind, title, Op::Become(thing));
+        draft.over = true;
         Ok(draft)
     }
 }
@@ -1443,10 +1605,30 @@ fn merge(steps: &mut Vec<Step>, draft: Draft) -> Result<usize> {
             steps[waiting].then = None;
         } else {
             let step = &mut steps[waiting];
-            step.then = Some(thing.clone());
+            let mut thing = thing.clone();
+            // Off or on as the one that gives way was to be.
+            if let Some(then) = &step.then {
+                thing.path = turned(&thing.path, false, !is_off(&then.path));
+            }
+            step.then = Some(thing);
             step.title = draft.title;
             step.needs.clear();
             return Ok(waiting);
+        }
+    }
+    // A new file for the place of one that waits to go takes its place: one
+    // exchange, in which the old one is kept.
+    if let (Op::Become(thing), None) = (&draft.op, &place) {
+        let goes = |step: &Step| {
+            let file = step.was.as_ref().filter(|was| was.sha512.is_some());
+            step.then.is_none() && file.map(|was| key(&was.path)) == coming
+        };
+        if let Some(at) = steps.iter().position(goes) {
+            let step = &mut steps[at];
+            (step.kind, step.then) = (draft.kind, Some(thing.clone()));
+            step.title = draft.title;
+            step.needs.clear();
+            return Ok(at);
         }
     }
     let at = steps.iter().position(|step| match (&step.was, &place) {
@@ -1478,10 +1660,33 @@ fn merge(steps: &mut Vec<Step>, draft: Draft) -> Result<usize> {
         steps.len() - 1
     });
     let step = &mut steps[at];
+    // The file as it is now is what goes: it may have been changed by hand
+    // since something was asked of it first.
+    if let Some(was) = draft.was
+        && step
+            .was
+            .as_ref()
+            .is_some_and(|had| had.sha512 != was.sha512)
+    {
+        if step.is_renamed() {
+            // It is the file itself that waits to go to another name.
+            if let Some(then) = &mut step.then {
+                then.sha512 = was.sha512;
+            }
+        }
+        step.was = Some(was);
+    }
     // What it would be without this: what waits, or what is there.
     let now = step.then.clone().or_else(|| step.was.clone());
     step.then = match draft.op {
         Op::Out => None,
+        // What takes the place of something is off or on as that is to be.
+        Op::Become(mut thing) if draft.over => {
+            if let Some(now) = &now {
+                thing.path = turned(&thing.path, false, !is_off(&now.path));
+            }
+            Some(thing)
+        }
         Op::Become(thing) => Some(thing),
         Op::On | Op::Off => {
             let on = matches!(draft.op, Op::On);
@@ -1540,24 +1745,24 @@ fn stand(root: &Path, step: &Step) -> Standing {
                 // Also what is to be there already.
                 (Is, _) => Standing::Done,
                 (_, Is) => Standing::Todo,
-                _ => Standing::Left,
+                _ => Standing::Left(Why::Changed),
             }
         }
         (Some(was), Some(then)) => match (find(root, was), find(root, then)) {
             (Missing, Is) => Standing::Done,
             (Is, Missing) => Standing::Todo,
             // Changed or gone, or something is in the place.
-            _ => Standing::Left,
+            _ => Standing::Left(Why::Changed),
         },
         (None, Some(then)) => match find(root, then) {
             Is => Standing::Done,
             Missing => Standing::Todo,
-            Found::Other => Standing::Left,
+            Found::Other => Standing::Left(Why::Changed),
         },
         (Some(was), None) => match find(root, was) {
             Missing => Standing::Done,
             Is => Standing::Todo,
-            Found::Other => Standing::Left,
+            Found::Other => Standing::Left(Why::Changed),
         },
     }
 }
@@ -1568,13 +1773,13 @@ fn leave_what_needs(steps: &[Step], standing: &mut [Standing]) {
         let left: HashSet<String> = steps
             .iter()
             .zip(standing.iter())
-            .filter(|(_, at)| **at == Standing::Left)
+            .filter(|(_, at)| matches!(at, Standing::Left(_)))
             .filter_map(|(step, _)| Some(key(&step.then.as_ref()?.path)))
             .collect();
         let mut changed = false;
         for (step, at) in steps.iter().zip(standing.iter_mut()) {
             if *at == Standing::Todo && step.needs.iter().any(|need| left.contains(need)) {
-                *at = Standing::Left;
+                *at = Standing::Left(Why::Needs);
                 changed = true;
             }
         }

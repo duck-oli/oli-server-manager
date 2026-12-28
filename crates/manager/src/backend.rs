@@ -37,7 +37,7 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
-    content::{Contents, modrinth::Modrinth},
+    content::{Contents, Left, modrinth::Modrinth},
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
@@ -479,9 +479,9 @@ pub trait Backend: 'static {
     /// Those that failed since this was asked last, whatever is listed by now.
     fn take_failed_backups(&self) -> Vec<BackupJob>;
     /// The mods, plugins and data packs that were to be changed before a
-    /// server was started and were left as they are, by the id of the server
-    /// and their names, since this was asked last.
-    fn take_content_left(&self) -> Vec<(String, Vec<String>)>;
+    /// server was started and were left as they are, by the id of the server,
+    /// each with its name and the reason, since this was asked last.
+    fn take_content_left(&self) -> Vec<(String, Vec<Left>)>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -1707,7 +1707,7 @@ impl Backend for CoreBackend {
         self.joined.backups.take_failed()
     }
 
-    fn take_content_left(&self) -> Vec<(String, Vec<String>)> {
+    fn take_content_left(&self) -> Vec<(String, Vec<Left>)> {
         std::mem::take(&mut *locked(&self.joined.content_left))
     }
 
@@ -2155,7 +2155,7 @@ struct Joined {
     core_recovered: Mutex<Vec<(String, Result<Vec<String>>)>>,
     /// What was not changed of the contents of a server before a start of
     /// it, until the window was told.
-    content_left: Mutex<Vec<(String, Vec<String>)>>,
+    content_left: Mutex<Vec<(String, Vec<Left>)>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
     /// The restores of each server since its latest run began: once one is done, the
@@ -4161,7 +4161,11 @@ mod tests {
             matches!(started, Err(StartError::Problems(_))),
             "{started:?}"
         );
-        let left = vec![("a".to_string(), vec!["pack".to_string()])];
+        let pack = Left {
+            title: "pack".to_string(),
+            why: mcsm_core::content::Why::Changed,
+        };
+        let left = vec![("a".to_string(), vec![pack])];
         assert_eq!(backend.take_content_left(), left);
         assert_eq!(backend.take_content_left(), Vec::new());
     }
