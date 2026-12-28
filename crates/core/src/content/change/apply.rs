@@ -260,7 +260,6 @@ impl Contents {
             // Written down before anything is moved: these are the steps
             // that the app does. After a break only they count as done by
             // it, where they are as they should be.
-            let had: Vec<bool> = next.steps.iter().map(|step| step.begun).collect();
             for at in &todo {
                 next.steps[*at].begun = true;
             }
@@ -282,9 +281,11 @@ impl Contents {
                 // that is left unfinished may have moved something.
                 let is_as_it_was = !matches!(error, Error::RestoreUnfinished(_));
                 if is_as_it_was {
-                    // So nothing of it was begun.
-                    for (step, had) in next.steps.iter_mut().zip(had) {
-                        step.begun = had;
+                    // So none of these is begun, also if it was marked at
+                    // an earlier try that broke off: each was still to do,
+                    // and is known not to be done.
+                    for at in &todo {
+                        next.steps[*at].begun = false;
                     }
                     if self.write_next(id, held, Some(&next)).is_err() {
                         tracing::warn!(server = %id, "cannot write down that nothing was begun");

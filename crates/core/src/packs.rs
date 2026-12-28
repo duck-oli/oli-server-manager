@@ -4,6 +4,7 @@ mod archive;
 mod make;
 pub mod read;
 mod tell;
+mod update;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,6 +18,8 @@ use crate::model::ServerKind;
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use read::read;
+pub use update::{PackChanged, PackUndo, forget_kept_settings, kept_settings};
+pub(crate) use update::{keep_mine, unkeep};
 
 /// Where a modpack is had from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,4 +106,13 @@ pub(crate) struct PackNote {
     /// or none.
     #[serde(default)]
     pub of_core: Vec<String>,
+    /// What the pack itself said of `server.properties`, as far as a pack may:
+    /// by this an update tells which of it the pack changed. `None` of a server
+    /// that was made before this was noted.
+    #[serde(default)]
+    pub settings: Option<BTreeMap<String, String>>,
+    /// The project of Modrinth's that a file of the pack is of, where its
+    /// address told: by this an update knows a mod again under another name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, String>,
 }

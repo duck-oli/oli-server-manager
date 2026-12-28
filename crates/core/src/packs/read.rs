@@ -90,18 +90,6 @@ pub(super) fn read_zip(zip: &mut Zip, stem: &str, mrpack: bool) -> Result<Read> 
 /// there, so that is a folder of the app's own making and no server in use.
 /// `server.properties` is written without what would let the maker of the pack in.
 /// A call that does not succeed leaves what it has written.
-#[cfg_attr(not(test), expect(dead_code, reason = "for updating a pack"))]
-pub(crate) fn unpack(
-    file: &Path,
-    pack: &Pack,
-    into: &Path,
-    on: OnBytes,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    unpack_from(&mut open(file)?, pack, into, on, cancel)
-}
-
-/// `unpack` from a file that is open.
 pub(super) fn unpack_from(
     zip: &mut Zip,
     pack: &Pack,
@@ -639,7 +627,8 @@ mod tests {
             let said = said.clone();
             Arc::new(move |done, total| said.lock().unwrap().push((done, total)))
         };
-        let result = unpack(path, pack, into, on, &CancellationToken::new());
+        let cancel = CancellationToken::new();
+        let result = open(path).and_then(|mut zip| unpack_from(&mut zip, pack, into, on, &cancel));
         let said = said.lock().unwrap().clone();
         (result, said)
     }
@@ -820,7 +809,8 @@ mod tests {
         let stop = cancel.clone();
         let on: OnBytes = Arc::new(move |_, _| stop.cancel());
 
-        let result = unpack(&path, &pack, &into, on, &cancel);
+        let result =
+            open(&path).and_then(|mut zip| unpack_from(&mut zip, &pack, &into, on, &cancel));
 
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         assert!(into.join("a").exists() && !into.join("b").exists());

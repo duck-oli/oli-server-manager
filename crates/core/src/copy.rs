@@ -268,15 +268,17 @@ impl Copy<'_> {
         // the new id, and as the plans before the copy is listed: a copy
         // that lacks some of it is not listed.
         let state = &tools.paths.state;
-        let from = store.dir(&req.from);
-        let from = from.ok_or_else(|| Error::UnknownServer(req.from.clone()))?;
-        let copied = |id, dir| Copied { id, dir };
-        let (from, to) = (copied(&req.from, &from), copied(&config.id, stage.dir()));
-        if req.pick.content
-            && let Err(error) = copy_notes(state, &from, &to)
-        {
-            drop_notes(state, &config.id);
-            return Err(error);
+        if req.pick.content {
+            // Asked for only here: without the contents the server it is of
+            // may be taken off the list by now.
+            let from = store.dir(&req.from);
+            let from = from.ok_or_else(|| Error::UnknownServer(req.from.clone()))?;
+            let copied = |id, dir| Copied { id, dir };
+            let (from, to) = (copied(&req.from, &from), copied(&config.id, stage.dir()));
+            if let Err(error) = copy_notes(state, &from, &to) {
+                drop_notes(state, &config.id);
+                return Err(error);
+            }
         }
         let id = (&*tools.plans, config.id.as_str());
         let listed = list(stage, store, id, &req.name, self.cancel, |_| {}).await;

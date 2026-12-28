@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::archive::{Zip, check_place, hold, open_file};
 use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from, version};
+use super::update::projects_of;
 use super::{Pack, PackFile, PackNote, Read, Source};
 use crate::config::{Properties, world_path};
 use crate::content::{Contents, OnBytes, Record, Sha512, drop_notes};
@@ -35,15 +36,15 @@ use crate::run::FreeDisk;
 use crate::{Error, Result};
 
 /// How many files of a pack are downloaded at once.
-const AT_ONCE: usize = 4;
+pub(super) const AT_ONCE: usize = 4;
 /// What is to stay free beside the server.
 const SPARE: u64 = 256 << 20;
 /// The room that is kept for the core, whose size is known only once it is there:
 /// more than the largest of them takes.
-const CORE: u64 = 512 << 20;
+pub(super) const CORE: u64 = 512 << 20;
 const CHUNK: usize = 64 * 1024;
 /// What an error calls the file of a pack that Modrinth has.
-const PACK_NAME: &str = "modpack";
+pub(super) const PACK_NAME: &str = "modpack";
 /// From how many mods on a server begins with more memory, and with how much.
 const MANY_MODS: usize = 100;
 const MEMORY_FOR_MANY: u32 = 6144;
@@ -120,6 +121,8 @@ struct Came {
     files: BTreeMap<String, Sha512>,
     /// Where the settings of the pack are, if it has some.
     settings: Option<String>,
+    /// What the pack says in them.
+    said: BTreeMap<String, String>,
     /// The places the core keeps.
     of_core: Vec<String>,
 }
@@ -419,11 +422,13 @@ impl Making<'_> {
                 unpack_into(stage.dir(), &mut zip, &inside, settings, on, &cancel)
             }
         });
-        files.extend(unpacked.await?);
+        let (hashes, said) = unpacked.await?;
+        files.extend(hashes);
         count.over();
         Ok(Came {
             files,
             settings,
+            said,
             of_core,
         })
     }
@@ -500,6 +505,8 @@ impl Making<'_> {
             number,
             files,
             of_core: came.of_core,
+            settings: Some(came.said),
+            projects: projects_of(pack),
         };
         let record = Record::of_pack(dir, &note);
         self.with.contents.note_new(&config.id, &record)
@@ -573,7 +580,8 @@ impl Count {
 }
 
 /// Unpacks what the pack holds into the stage `dir`, lays its settings over those
-/// that are there, and tells the hash of every file but the settings.
+/// that are there, and tells the hash of every file but the settings, and what
+/// the pack says in those.
 fn unpack_into(
     dir: &Path,
     zip: &mut Zip,
@@ -581,7 +589,7 @@ fn unpack_into(
     settings: Option<&str>,
     on: OnBytes,
     cancel: &CancellationToken,
-) -> Result<BTreeMap<String, Sha512>> {
+) -> Result<(BTreeMap<String, Sha512>, BTreeMap<String, String>)> {
     let listed = dir.join("server.properties");
     // What the server listed, before the pack's are written in their place.
     let before = match std::fs::read(&listed) {
@@ -590,16 +598,17 @@ fn unpack_into(
         Err(source) => return Err(file_error(&listed, source)),
     };
     unpack_from(zip, pack, dir, on, cancel)?;
-    if let Some(at) = settings {
-        lay_settings(&dir.join(at), before.as_deref(), pack.kind, cancel)?;
-    }
+    let said = match settings {
+        Some(at) => lay_settings(&dir.join(at), before.as_deref(), pack.kind, cancel)?,
+        None => BTreeMap::new(),
+    };
     let mut hashes = BTreeMap::new();
     for one in pack.inside.iter().filter(|one| Some(&*one.at) != settings) {
         let written = dir.join(&one.at);
         let mut file = open_plain(&written).map_err(|source| file_error(&written, source))?;
         hashes.insert(one.at.clone(), sha512_of(&mut file, &written, cancel)?);
     }
-    Ok(hashes)
+    Ok((hashes, said))
 }
 
 /// Makes the settings at `file`, which are what a pack may say of them, those
@@ -607,12 +616,13 @@ fn unpack_into(
 /// they are the pack's alone: the server adds the rest when it first runs.
 /// Each of the two is gone through once, however many keys they have, and a
 /// cancel stops it.
+/// Tells what the pack says.
 fn lay_settings(
     file: &Path,
     listed: Option<&[u8]>,
     kind: ServerKind,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     let unusable = |source| file_error(file, source);
     let theirs = Properties::parse(&std::fs::read(file).map_err(unusable)?);
     let mut merged = Properties::parse(listed.unwrap_or_default());
@@ -626,7 +636,13 @@ fn lay_settings(
     if !merged.lay_over(&theirs, takes, || !cancel.is_cancelled()) {
         return Err(Error::Cancelled);
     }
-    std::fs::write(file, merged.to_bytes()).map_err(unusable)
+    std::fs::write(file, merged.to_bytes()).map_err(unusable)?;
+    Ok(said_in(&theirs))
+}
+
+/// What settings say, key by key.
+pub(super) fn said_in(settings: &Properties) -> BTreeMap<String, String> {
+    settings.said()
 }
 
 /// The places of a server's folder that are the core's, whatever it has there:
@@ -677,7 +693,7 @@ impl CorePlaces {
 /// Copies the file `from` of the cache to `to`, over what is there, if it is
 /// `size` bytes of this hash: the cache is a folder that others can write to.
 /// `name` is what an error calls it.
-fn copy_in(
+pub(super) fn copy_in(
     from: &Path,
     to: &Path,
     name: &str,
@@ -720,7 +736,11 @@ fn copy_in(
 
 /// The SHA-512 of all that the open file `source` holds, which is at `path`.
 /// A cancel stops it.
-fn sha512_of(source: &mut File, path: &Path, cancel: &CancellationToken) -> Result<Sha512> {
+pub(super) fn sha512_of(
+    source: &mut File,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Sha512> {
     let unread = |error| file_error(path, error);
     source.rewind().map_err(unread)?;
     let mut digest = sha2::Sha512::new();
@@ -740,7 +760,7 @@ fn sha512_of(source: &mut File, path: &Path, cancel: &CancellationToken) -> Resu
 
 /// Fails unless the drive of `dir` has room for `bytes` and some to spare, as far
 /// as Windows tells.
-fn check_free(free: &FreeDisk, dir: &Path, bytes: u64) -> Result<()> {
+pub(super) fn check_free(free: &FreeDisk, dir: &Path, bytes: u64) -> Result<()> {
     let need = bytes.saturating_add(SPARE);
     match free(dir) {
         Some(free) if free < need => Err(Error::DiskFull { need: Some(need) }),
@@ -749,7 +769,7 @@ fn check_free(free: &FreeDisk, dir: &Path, bytes: u64) -> Result<()> {
 }
 
 /// The drive or share a folder is on, as far as its path tells.
-fn drive_of(dir: &Path) -> Option<PathBuf> {
+pub(super) fn drive_of(dir: &Path) -> Option<PathBuf> {
     let full = std::path::absolute(dir).ok()?;
     let prefix = match full.components().next()? {
         std::path::Component::Prefix(prefix) => prefix,

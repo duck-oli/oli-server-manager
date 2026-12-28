@@ -92,11 +92,20 @@ pub(crate) enum Purpose {
     Core,
     /// Mods, plugins or data packs of the server are changed.
     Content,
+    /// The modpack of the server is exchanged for another version of it, with
+    /// the core if that names another, or that is taken back. What comes of it
+    /// is written down as for another core.
+    Pack,
 }
 
 impl Purpose {
     fn is_restore(&self) -> bool {
         *self == Purpose::Restore
+    }
+
+    /// Whether it is written down what came of it, see [`concluded`].
+    fn is_concluded(&self) -> bool {
+        matches!(self, Purpose::Core | Purpose::Pack)
     }
 }
 
@@ -492,7 +501,9 @@ fn intend(state: &Path, id: &str, purpose: Purpose) -> Result<()> {
             content.as_deref().map_or(Ok(()), remove_file)?;
             remove_file(&file)
         }
-        Purpose::Core => {
+        // Of a modpack the same is noted: until its record says which it
+        // is, what is put together is only removed.
+        Purpose::Core | Purpose::Pack => {
             content.as_deref().map_or(Ok(()), remove_file)?;
             noted(&file)
         }
@@ -547,7 +558,7 @@ fn forget_intent(state: &Path, id: &str) {
     }
 }
 
-/// What came of an exchange for another core.
+/// What came of an exchange for another core, or for another modpack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// All of it is in its place.
@@ -567,12 +578,12 @@ const UNKNOWN: &str = "?";
 
 /// Writes down what came of the exchange of `record`, before the record says
 /// that the folder is whole: from then on nothing else tells which of the two
-/// it is. Only of one for another core, in the note that said so: whoever
+/// it is. Only of one for another core or modpack, in the note that said so: whoever
 /// asked for it brings its own notes up to that, also at a later start of the
 /// app, and takes it away then. Of a backup that is put back nothing is
 /// written.
 fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result<()> {
-    let Some(file) = intent_file(state, id).filter(|_| record.purpose == Purpose::Core) else {
+    let Some(file) = intent_file(state, id).filter(|_| record.purpose.is_concluded()) else {
         return Ok(());
     };
     let word = match outcome {
@@ -594,7 +605,10 @@ fn conclude_lost(state: &Path, id: &str, record: &Path) -> Result<()> {
     let Some(file) = intent_file(state, id) else {
         return Ok(());
     };
-    if purpose.unwrap_or_else(|| intended(state, id)) != Purpose::Core {
+    if !purpose
+        .unwrap_or_else(|| intended(state, id))
+        .is_concluded()
+    {
         return Ok(());
     }
     let mark = record.map_or(UNKNOWN.to_string(), |record| record.id);

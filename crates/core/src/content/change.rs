@@ -459,6 +459,10 @@ impl Contents {
         });
         if begun.await? {
             self.apply_or_give_up(backups, id, true).await?;
+            // What was done of it is in the record before it is turned back.
+            // While the record cannot be written this is refused, to be
+            // tried again: nothing is told as taken back that is not.
+            self.settle(backups, id).await?;
             let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
             let done = self.blocking(move |contents| {
                 let mut memory = lock(&kept.memory);
@@ -585,6 +589,21 @@ impl Contents {
         }
         self.tell();
         Ok(())
+    }
+
+    /// Keeps the contents of the server from being changed until what this
+    /// gives is let go of, for whoever exchanges its folder as a whole:
+    /// [`Error::Changing`] if they are being changed just now, and
+    /// [`Error::ContentWaits`] if something waits to be done with them or is
+    /// not brought to its end. What cannot be read says neither, and fails.
+    pub(crate) fn hold_for_exchange(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let held = self.held(id);
+        let alone = held.changing.clone().try_lock_owned();
+        let alone = alone.map_err(|_| Error::Changing(id.to_string()))?;
+        match self.read_next_anew(id, &held)? {
+            Some(_) => Err(Error::ContentWaits(id.to_string())),
+            None => Ok(alone),
+        }
     }
 
     /// Has `bin` take what is taken out, in place of the Recycle Bin.

@@ -80,6 +80,9 @@ pub enum TakenBack {
     Restore,
     /// The server was getting another core.
     CoreChange,
+    /// The modpack of the server was being updated, or that was being taken
+    /// back.
+    PackChange,
 }
 
 /// Whether a backup of the game version `backup_game` is from a later one than
@@ -240,6 +243,7 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
             // backup is: the folder is between two states in the same way.
             Purpose::Restore | Purpose::Content => TakenBack::Restore,
             Purpose::Core => TakenBack::CoreChange,
+            Purpose::Pack => TakenBack::PackChange,
         };
         match recover_one(this, &id) {
             // Also if only what was unpacked was left, as it was told before.
@@ -256,9 +260,14 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
                 tracing::info!(server = %id, kept_beside, "took back a change of the core that was not finished");
                 told.push((id, TakenBack::CoreChange, Ok(kept)));
             }
+            Ok((Recovered::TakenBack(Purpose::Pack), kept)) => {
+                let kept_beside = kept.len();
+                tracing::info!(server = %id, kept_beside, "took back a change of the modpack that was not finished");
+                told.push((id, TakenBack::PackChange, Ok(kept)));
+            }
             // Nothing of the server had been touched for it, and the user was
             // told then that it failed, if the app lived to tell.
-            Ok((Recovered::Tidied(Purpose::Core), _)) => {
+            Ok((Recovered::Tidied(Purpose::Core | Purpose::Pack), _)) => {
                 tracing::info!(server = %id, "removed what was put together for another core");
             }
             // What was to change waits as it did, and is changed before the
@@ -376,12 +385,15 @@ pub(crate) struct OfCore<'a> {
     /// Told which exchange it is right before that begins, when nothing of
     /// the server is moved yet. If it fails nothing is.
     pub(crate) begun: &'a dyn Fn(&str) -> Result<()>,
+    /// The change that is taken back is an update of the modpack.
+    pub(crate) pack: bool,
 }
 
 impl Asked<'_> {
     /// What the exchange is for, which whoever finds it broken off is told.
     fn purpose(&self) -> Purpose {
-        match self.of_core {
+        match &self.of_core {
+            Some(of_core) if of_core.pack => Purpose::Pack,
             Some(_) => Purpose::Core,
             None => Purpose::Restore,
         }

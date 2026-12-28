@@ -378,6 +378,7 @@ fn every_error() -> Vec<Error> {
         Error::PackWithoutMods,
         Error::PackKindUnknown,
         Error::BuildGone,
+        Error::ContentWaits(name()),
         Error::OtherServer(path()),
         Error::AlreadyListed(name()),
         Error::Nested {
