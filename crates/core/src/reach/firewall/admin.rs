@@ -175,7 +175,12 @@ fn name_of(port: PortKey) -> String {
         Proto::Tcp => "TCP",
         Proto::Udp => "UDP",
     };
-    format!("{}: {proto} {}", crate::APP_NAME, port.number)
+    our_name(&format!("{proto} {}", port.number))
+}
+
+/// The beginning by which the rules of the app are known, and `rest`.
+pub(super) fn our_name(rest: &str) -> String {
+    format!("{}: {rest}", crate::APP_NAME)
 }
 
 /// A name that no other rule has.
