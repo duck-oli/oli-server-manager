@@ -134,9 +134,32 @@ impl Pages {
 pub(crate) const OWN_FOLDER: &str =
     "구동기가 쓰는 폴더라 서버를 둘 수 없습니다. 다른 폴더를 고르세요";
 
+/// How long ago `seconds` was, as the curves say it: "40초 전", "3분 전",
+/// "3분 10초 전".
+pub(crate) fn time_ago(seconds: u32) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, seconds) => format!("{seconds}초 전"),
+        (minutes, 0) => format!("{minutes}분 전"),
+        (minutes, seconds) => format!("{minutes}분 {seconds}초 전"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_ago_reads_seconds_and_minutes() {
+        for (seconds, expected) in [
+            (10, "10초 전"),
+            (50, "50초 전"),
+            (60, "1분 전"),
+            (70, "1분 10초 전"),
+            (590, "9분 50초 전"),
+        ] {
+            assert_eq!(time_ago(seconds), expected);
+        }
+    }
 
     #[test]
     fn particles_fit_the_last_letter() {

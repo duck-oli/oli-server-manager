@@ -28,7 +28,7 @@ struct Gallery {
     find: Entity<InputState>,
     command: Entity<InputState>,
     memory: Entity<SliderState>,
-    minute: Option<usize>,
+    step: Option<usize>,
 }
 
 impl Gallery {
@@ -59,7 +59,7 @@ impl Gallery {
                     .step(1.)
                     .default_value(6.)
             }),
-            minute: None,
+            step: None,
         }
     }
 
@@ -450,8 +450,8 @@ impl Gallery {
         });
         let received = sent.map(|value| Some(value * 0.3 + 0.05));
 
-        let mark = |minute, label: &'static str| CurveMark {
-            minute,
+        let mark = |step, label: &'static str| CurveMark {
+            step,
             label: label.into(),
         };
         let marks = vec![
@@ -462,17 +462,23 @@ impl Gallery {
             mark(58, "이끼돌 접속"),
         ];
         let this = cx.entity();
-        let on_hover = move |minute, _: &mut Window, cx: &mut App| {
+        let on_hover = move |step, _: &mut Window, cx: &mut App| {
             this.update(cx, |this, cx| {
-                this.minute = minute;
+                this.step = step;
                 cx.notify();
             })
         };
-        let number = match self.minute {
-            Some(minute) if minute < 59 => {
-                format!("{:.0}%, {}분 전", cpu[minute], 59 - minute)
+        let number = match self.step {
+            Some(step) if step < 59 => {
+                let secs = (59 - step) * 10;
+                let ago = match (secs / 60, secs % 60) {
+                    (0, secs) => format!("{secs}초 전"),
+                    (mins, 0) => format!("{mins}분 전"),
+                    (mins, secs) => format!("{mins}분 {secs}초 전"),
+                };
+                format!("{:.0}%, {ago}", cpu[step])
             }
-            _ => "23%, 최근 1시간".into(),
+            _ => "23%, 최근 10분".into(),
         };
         let titled = |title: gpui_kit::SharedString, curve: mcsm_ui::usage_curve::UsageCurve| {
             card()
@@ -501,7 +507,7 @@ impl Gallery {
                     ))
                     .child(titled(
                         "메모리".into(),
-                        usage_curve("memory", memory.map(Some), None, vec![]).hovered(self.minute),
+                        usage_curve("memory", memory.map(Some), None, vec![]).hovered(self.step),
                     )),
             )
             .child(

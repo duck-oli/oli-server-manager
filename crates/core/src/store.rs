@@ -1,6 +1,7 @@
 //! The server list, each server's `server.json`, and the app settings.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Deref;
@@ -901,14 +902,31 @@ pub(crate) fn check_not_ours(paths: &Paths, dir: &Path) -> Result<()> {
     }
 }
 
-/// Whether a server is in the folder at `tree`, or is that folder: a listed one, or
-/// anything with a `server.json`. Asked before the app removes a folder of its own
-/// with all that is in it. No link is followed. An error means that it cannot be
-/// told, and that nothing is to be removed for now.
+/// Whether a server is in the folder at `tree`, or is that folder: a listed one,
+/// anything with a `server.json`, or a world, which somebody may have put there by
+/// hand. Asked before the app removes or moves a folder of its own with all that is
+/// in it. No link is followed. An error means that it cannot be told, and that
+/// nothing is to be removed for now.
 ///
-/// `state` is where the list is. `unfinished`: the `server.json` of `tree` itself is
-/// that of a server the app is still making.
-pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Result<bool> {
+/// `state` is where the list is.
+pub(crate) fn holds_server(state: &Path, tree: &Path) -> Result<bool> {
+    find_server(state, tree, false, true)
+}
+
+/// `holds_server` for a folder the app has filled itself for what it is doing: for a
+/// run, an install or copies. A world in it is one of that work, and goes with it.
+/// `unfinished`: the `server.json` of `tree` itself is that of a server the app is
+/// still making.
+pub(crate) fn holds_made_server(state: &Path, tree: &Path, unfinished: bool) -> Result<bool> {
+    find_server(state, tree, unfinished, false)
+}
+
+fn find_server(state: &Path, tree: &Path, unfinished: bool, worlds: bool) -> Result<bool> {
+    let is_world = |name: &OsStr| {
+        worlds
+            && (name.eq_ignore_ascii_case("level.dat")
+                || name.eq_ignore_ascii_case("level.dat_old"))
+    };
     let list = state.join(LIST_FILE);
     let listed: Vec<Entry> = if list.is_dir() {
         Vec::new()
@@ -936,6 +954,7 @@ pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Resul
                 left.push(entry.path());
             } else if entry.file_name().eq_ignore_ascii_case(SERVER_FILE)
                 && !(unfinished && folder == root)
+                || is_world(&entry.file_name())
             {
                 return Ok(true);
             }
@@ -944,10 +963,10 @@ pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Resul
     Ok(false)
 }
 
-/// `holds_server` for one who only wants to know whether to remove the folder, and
-/// leaves it for a later time if not. What it leaves for a server is logged.
-pub(crate) fn may_remove(state: &Path, tree: &Path, unfinished: bool) -> bool {
-    match holds_server(state, tree, unfinished) {
+/// `holds_made_server` for one who only wants to know whether to remove the folder,
+/// and leaves it for a later time if not. What it leaves for a server is logged.
+pub(crate) fn may_remove(state: &Path, tree: &Path) -> bool {
+    match holds_made_server(state, tree, false) {
         Ok(false) => true,
         Ok(true) => {
             log_kept();

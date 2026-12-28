@@ -26,7 +26,7 @@ pub use controls::{
     status_dot, switch, tabs, with_scrollbar,
 };
 pub use controls::{focus_mark, keyed_focus, tip};
-pub use curve::{BLEND_MINUTES, FULL_AT, WARN_AT};
+pub use curve::{BLEND_STEPS, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use overlay::{

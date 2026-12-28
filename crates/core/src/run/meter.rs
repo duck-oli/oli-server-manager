@@ -42,6 +42,8 @@ pub(super) struct Meter {
 struct State {
     history: History,
     usage: Option<Usage>,
+    /// The PC's time awake, as `awake` counts it, when `usage` was read.
+    awake_at_read: Option<u64>,
     space: Space,
     run: Option<Run>,
     /// When someone was on it last, unless someone is.
@@ -155,7 +157,7 @@ impl Meter {
     /// A process of the server has been started in `dir`. Gives the number of this
     /// run.
     ///
-    /// The history goes on: it is of the server, not of a process. The minute in which
+    /// The history goes on: it is of the server, not of a process. The step in which
     /// one ended and the next began has the average of both, of the network as of the
     /// processor and the memory, and the end is marked if it was a crash. What is said
     /// of the network now is of the new process alone.
@@ -262,6 +264,7 @@ impl Meter {
             let history = &mut state.history;
             history.push(Instant::now(), Some(usage), over, net_over);
             state.usage = Some(usage);
+            state.awake_at_read = awake();
             let free = &mut state.space.pc_memory_free_mb;
             *free = memory_mb.unwrap_or(*free);
             self.publish(&state);
@@ -284,7 +287,7 @@ impl Meter {
         let space = &mut state.space;
         space.pc_memory_free_mb = memory_mb.unwrap_or(space.pc_memory_free_mb);
         space.drive_free = drive.or(space.drive_free);
-        // Also when neither has changed: the minutes go on.
+        // Also when neither has changed: the steps go on.
         self.publish(&state);
     }
 
@@ -404,11 +407,27 @@ impl Meter {
     fn publish(&self, state: &State) {
         let now = Instant::now();
         let run = state.run.as_ref();
+        let mut history = state.history.steps(now);
+        // The last place goes on and may have no reading yet, and the one before may
+        // be over before the next reading has come.
+        if run.is_some()
+            && let Some(usage) = state.usage
+        {
+            let [.., before, last] = &mut history;
+            last.get_or_insert(usage);
+            // Windows counts it in units of 100 ns.
+            let awake = state.awake_at_read.zip(awake()).map(|(then, now)| {
+                Duration::from_nanos(now.saturating_sub(then).saturating_mul(100))
+            });
+            if awake.is_some_and(|awake| state.history.awaits_reading(now, awake)) {
+                before.get_or_insert(usage);
+            }
+        }
         let overview = Overview {
             run: run.map(|run| run.number),
             usage: state.usage,
             space: state.space,
-            history: state.history.minutes(now),
+            history,
             marks: state.history.marks(now),
             players: run.map_or_else(Players::default, |run| run.attendance.players()),
             net: run.map_or(NetState::Waiting, |run| match &run.net {
@@ -760,5 +779,130 @@ mod tests {
             over <= start.elapsed() + Duration::from_millis(20),
             "{over:?}"
         );
+    }
+
+    #[test]
+    fn the_last_step_is_not_empty_while_a_running_server_has_a_value() {
+        let process = Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let meter = Meter::new();
+        let past = Usage {
+            cpu: 10.0,
+            memory_mb: 256,
+            net: None,
+        };
+        let current = Usage {
+            cpu: 25.0,
+            memory_mb: 512,
+            net: None,
+        };
+        let settings = AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        meter.begin(&process, Path::new("."), settings, Err(NoNet::Failed));
+        {
+            let mut state = meter.lock();
+            let before = Instant::now() - Duration::from_secs(15);
+            state.history.push(
+                before,
+                Some(past),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            );
+            state.usage = Some(current);
+        }
+        // Something else is published before the next reading arrives.
+        meter.has_room(Some(1024), None);
+        let overview = meter.overview.borrow().clone();
+        assert_eq!(overview.history[58], Some(past));
+        assert_eq!(overview.history[59], Some(current));
+
+        meter.end(&process, false);
+        let after = meter.overview.borrow().clone();
+        assert_eq!(after.history[58], Some(past));
+        assert_eq!(after.history[59], None);
+    }
+
+    /// A meter whose process runs and was read at these times, in milliseconds since
+    /// the first moment of the history, over so long, with something else published
+    /// 20.05 s after that moment. The PC has been awake for `awake_since` ms of the
+    /// time since the last reading.
+    fn published(readings: &[(u64, u64)], awake_since: u64) -> (Meter, Arc<Process>) {
+        let process = Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let meter = Meter::new();
+        let settings = AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        meter.begin(&process, Path::new("."), settings, Err(NoNet::Failed));
+        {
+            let mut state = meter.lock();
+            let start = Instant::now() - Duration::from_millis(20_050);
+            state
+                .history
+                .push(start, None, Duration::ZERO, Duration::ZERO);
+            for &(at, over) in readings {
+                let usage = Usage {
+                    cpu: 10.0,
+                    memory_mb: 256,
+                    net: None,
+                };
+                let at = start + Duration::from_millis(at);
+                let over = Duration::from_millis(over);
+                state.history.push(at, Some(usage), over, over);
+                state.usage = Some(usage);
+            }
+            // Windows counts it in units of 100 ns.
+            state.awake_at_read = awake().map(|now| now - awake_since * 10_000);
+        }
+        meter.has_room(Some(1024), None);
+        (meter, process)
+    }
+
+    /// Whether the place that is over last shows something.
+    fn is_shown(meter: &Meter) -> bool {
+        meter.overview.borrow().history[58].is_some()
+    }
+
+    #[test]
+    fn a_place_that_is_over_shows_the_last_reading_until_the_next_comes() {
+        // The next one, ten seconds after this, is at 20.15 s.
+        let (meter, process) = published(&[(9_950, 10_200)], 10_100);
+        assert!(is_shown(&meter));
+        // So is a restart, until the new process has been read.
+        let (restarted, again) = published(&[(9_950, 10_200)], 10_100);
+        let settings = AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        restarted.begin(&again, Path::new("."), settings, Err(NoNet::Failed));
+        assert!(!is_shown(&restarted));
+        // A stop is a gap again.
+        meter.end(&process, false);
+        assert!(!is_shown(&meter));
+    }
+
+    #[test]
+    fn a_reading_that_is_overdue_leaves_its_place_empty() {
+        // One a second, and none for longer than that and a step: stopped short,
+        // held up or asleep.
+        assert!(!is_shown(&published(&[(8_000, 1_000)], 12_050).0));
+        // What is empty before the last reading stays so.
+        assert!(!is_shown(&published(&[(20_040, 30)], 10).0));
+    }
+
+    #[test]
+    fn a_sleep_since_the_last_reading_is_a_gap() {
+        // Read at 9.95 s and awake for a tenth of a second since: the rest it slept.
+        assert!(!is_shown(&published(&[(9_950, 10_200)], 100).0));
     }
 }

@@ -11,7 +11,7 @@ use mcsm_core::{
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
-    places::{Kind, Refused, Spot},
+    places::{self, Kind, Refused, Spot},
     plans::BadSchedule,
     run::{Problem, StartError},
 };
@@ -127,7 +127,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::ConfigExists(_) => n(
             "이 폴더에는 이미 구동기의 서버 정보가 있습니다.",
-            "\"있는 폴더 추가\"로 다시 추가하세요.",
+            "\"서버 불러오기\"로 다시 넣으세요.",
         ),
         Error::Busy(_) => n(
             "서버를 휴지통으로 보내는 중입니다.",
@@ -541,11 +541,17 @@ fn explain_place(why: &Refused) -> Notice {
             format!("{} 위치가 {} 위치와 겹칩니다.", spot(*inner), spot(*outer)),
             "서로의 안에 들어가지 않는 폴더를 고르세요.",
         ),
-        Refused::Taken(what) => of(
-            *what,
-            "위치에 구동기가 만든 폴더가 이미 있습니다.",
-            "다른 폴더를 고르세요.",
-        ),
+        Refused::Taken(what) => {
+            let name = match what {
+                Spot::Java => places::JAVA_FOLDER,
+                _ => places::CACHE_FOLDER,
+            };
+            of(
+                *what,
+                &format!("위치에 {name} 폴더가 이미 있습니다."),
+                "다른 폴더를 고르세요.",
+            )
+        }
         Refused::Runs(server) => Notice::new(
             format!("'{server}' 서버가 켜져 있습니다."),
             "서버를 끈 뒤 다시 하세요.",

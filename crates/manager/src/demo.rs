@@ -1443,7 +1443,7 @@ impl DemoBackend {
         demo
     }
 
-    /// The mockup with its first server gone by itself some minutes ago, and
+    /// The mockup with its first server gone by itself a minute ago, and
     /// its report there.
     pub fn crashed_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
@@ -1473,7 +1473,7 @@ impl DemoBackend {
         );
         let mut overview = ended(mockup_overview(), 6);
         overview.marks.push(Mark {
-            minutes_ago: 6,
+            steps_ago: 6,
             kind: MarkKind::Crashed,
         });
         demo.set_overview("oak", overview);
@@ -1668,13 +1668,13 @@ const MOCKUP_LINES: [(u64, Level, &str); 7] = [
     (0, Level::Info, "<이끼돌> 지금 가는 중"),
 ];
 
-/// How a server looks that ended `minutes_ago`: nothing since then, and no one
+/// How a server looks that ended `steps_ago`: nothing since then, and no one
 /// there.
-fn ended(mut overview: Overview, minutes_ago: usize) -> Overview {
+fn ended(mut overview: Overview, steps_ago: usize) -> Overview {
     overview.usage = None;
     overview.players = Players::default();
     overview.net = NetState::Waiting;
-    let gone = overview.history.len() - minutes_ago;
+    let gone = overview.history.len() - steps_ago;
     overview.history[gone..].fill(None);
     overview
 }
@@ -1711,8 +1711,8 @@ fn mockup_overview() -> Overview {
             }),
         })
     });
-    let joined = |minutes_ago, name: &str| Mark {
-        minutes_ago,
+    let joined = |steps_ago, name: &str| Mark {
+        steps_ago,
         kind: MarkKind::Joined(name.to_string()),
     };
     Overview {
@@ -1741,7 +1741,7 @@ fn mockup_overview() -> Overview {
             joined(51, "민들레"),
             joined(39, "도토리"),
             Mark {
-                minutes_ago: 20,
+                steps_ago: 20,
                 kind: MarkKind::Backup { manual: false },
             },
         ],

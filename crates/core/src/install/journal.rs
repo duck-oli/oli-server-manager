@@ -19,7 +19,7 @@ use crate::files::handles::{
 };
 use crate::http::handle;
 use crate::paths::simplified;
-use crate::store::{holds_server, log_kept, read_json, write_json};
+use crate::store::{holds_made_server, log_kept, read_json, write_json};
 use crate::{Error, Result};
 
 pub(super) const RECORD: &str = "installing.json";
@@ -212,10 +212,10 @@ fn read(record: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-/// `holds_server`, which is logged.
+/// `holds_made_server`, which is logged.
 fn has_server(record: &Path, dir: &Path, unfinished: bool) -> Result<bool> {
     let state = record.parent().unwrap_or(record);
-    let holds = holds_server(state, dir, unfinished)?;
+    let holds = holds_made_server(state, dir, unfinished)?;
     if holds {
         log_kept();
     }

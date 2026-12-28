@@ -211,10 +211,10 @@ impl Run {
         cx.run_until_parked();
     }
 
-    /// Goes to "있는 폴더 추가" and chooses `dir`.
+    /// Goes to "서버 불러오기" and chooses `dir`.
     fn add_folder(&self, cx: &mut TestAppContext, dir: &str) {
         self.add_page(cx);
-        self.click(cx, "있는 폴더 추가");
+        self.click(cx, "서버 불러오기");
         self.pick_folder(cx, dir);
     }
 
@@ -1044,7 +1044,7 @@ fn existing_folder_mode(cx: &mut TestAppContext) {
     run.add_page(cx);
     assert!(run.has(cx, "새로 만들기"));
     assert!(!run.has(cx, "폴더 고르기"));
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     assert!(run.has(cx, "폴더 고르기"));
     // The button says what it does: nothing more is said of the folder.
     assert!(!run.shows(cx, "그대로 씁니다"));
@@ -1858,7 +1858,7 @@ fn the_keyboard_scrolls_what_is_only_read(cx: &mut TestAppContext) {
         panic!("the keyboard does not reach {name}");
     };
     // From above it, so that nothing in it has the focus yet.
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     reach(cx, "저장된 설정");
     run.press(cx, "end");
     assert!(inside(&run, cx, java, Some("add-form")));
@@ -2105,7 +2105,7 @@ fn an_error_stays_with_the_form_it_came_from(cx: &mut TestAppContext) {
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\notes.txt")]));
     cx.run_until_parked();
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     run.pick_folder(cx, OLD);
     gate.send_replace(false);
     cx.run_until_parked();
@@ -2113,7 +2113,7 @@ fn an_error_stays_with_the_form_it_came_from(cx: &mut TestAppContext) {
     run.click(cx, "새로 만들기");
     assert!(run.shows(cx, NO_JAVA));
     // And looking at the other one does not take it away.
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     run.click(cx, "새로 만들기");
     assert!(run.shows(cx, NO_JAVA));
 }
