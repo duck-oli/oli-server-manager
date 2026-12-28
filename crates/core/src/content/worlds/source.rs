@@ -1,19 +1,20 @@
 //! What a world is taken from, a folder or a zip: which worlds are in it, and
 //! unpacking one of them. Nothing of it is trusted.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Globalization::{CP_OEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
 use zip::{ExtraField, ZipArchive};
 
-use super::{BESIDE, LEVEL_FILE, LOCK_FILE, OLD_LEVEL_FILE, OnBytes, STAGED, is_own};
+use super::{BESIDE, LEVEL_FILE, LOCK_FILE, OnBytes, STAGED, is_beside, is_own};
 use crate::backup::world::path_of;
-use crate::files::handles::failed;
-use crate::level::{LevelVersion, level_version, version_of};
+use crate::files::handles::{failed, is_at, is_link, open_plain};
+use crate::level::{LevelVersion, version_of};
 use crate::paths::is_file_name;
 use crate::{Error, Result};
 
@@ -65,6 +66,7 @@ pub(super) struct Spotted {
     pub(super) at: String,
     pub(super) name: String,
     pub(super) size: u64,
+    pub(super) version: Option<LevelVersion>,
     /// The folders there that are beside it, each with what its name adds.
     pub(super) beside: Vec<(&'static str, String)>,
 }
@@ -90,76 +92,72 @@ impl Source {
         let zip = ZipArchive::new(BufReader::new(file));
         let mut zip = zip.map_err(|_| Error::BadArchive(name.clone()))?;
         Ok(Source {
-            items: entries(&mut zip, &name)?,
+            items: entries(&mut zip, &name, CP_OEMCP)?,
             from: Origin::Zip(Box::new(zip)),
             name: named(path.file_stem()),
         })
     }
 
-    /// The folders with a `level.dat`, those beside one counted to it. One that
-    /// is in another is part of that.
-    pub(super) fn worlds(&self) -> Vec<Spotted> {
+    /// The folders with a `level.dat` that can be read as one, those beside one
+    /// counted to it. One that is in another is part of that.
+    pub(super) fn worlds(&mut self, cancel: &CancellationToken) -> Result<Vec<Spotted>> {
         // Every folder there is, by its name in small letters.
-        let mut folders: HashMap<String, &str> = HashMap::new();
-        let mut files: HashSet<String> = HashSet::new();
-        let mut levels = HashSet::new();
-        for item in &self.items {
+        let mut folders: HashMap<String, String> = HashMap::new();
+        let mut marked = Vec::new();
+        for (number, item) in self.items.iter().enumerate() {
             let is_dir = item.kind == ItemKind::Dir;
             let own = is_dir.then_some(item.path.as_str());
             for folder in own.into_iter().chain(above(&item.path)) {
-                folders.insert(folder.to_lowercase(), folder);
+                folders.insert(folder.to_lowercase(), folder.to_string());
             }
-            if matches!(item.kind, ItemKind::File(_)) {
-                files.insert(item.path.to_lowercase());
-                let (folder, name) = split(&item.path);
-                if name.eq_ignore_ascii_case(LEVEL_FILE) {
-                    levels.insert(folder);
-                }
+            let is_level = split(&item.path).1.eq_ignore_ascii_case(LEVEL_FILE);
+            if is_level && matches!(item.kind, ItemKind::File(_)) {
+                marked.push(number);
             }
         }
-        let is_world = |folder: &str| levels.contains(folder);
-        let mut bases: Vec<&str> = levels
+        // The worlds, by their folders in small letters.
+        let mut levels = HashMap::new();
+        for number in marked {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if let Some(version) = self.level(number) {
+                let folder = split(&self.items[number].path).0.to_string();
+                levels.insert(folder.to_lowercase(), (folder, version));
+            }
+        }
+        let is_world = |folder: &str| levels.contains_key(folder);
+        let has = |folder: &str, inner: &str| {
+            folders.contains_key(&format!("{folder}/{}", inner.to_lowercase()))
+        };
+        let mut bases: Vec<_> = levels
             .iter()
-            .copied()
-            .filter(|at| {
-                !above(at)
-                    .chain([""])
-                    .any(|up| !at.is_empty() && is_world(up))
-            })
-            .filter(|at| {
-                !BESIDE.iter().any(|(suffix, _)| {
-                    let lower = at.to_lowercase();
-                    let base = lower.strip_suffix(suffix);
-                    base.and_then(|base| folders.get(base))
-                        .is_some_and(|base| is_world(base))
-                })
+            .filter(|(key, (at, _))| {
+                let mut ups = above(key).chain([""]);
+                let is_within = !at.is_empty() && ups.any(is_world);
+                !is_within && !is_beside(key, &is_world, &has)
             })
             .collect();
-        bases.sort_unstable();
+        bases.sort_unstable_by(|(_, (a, _)), (_, (b, _))| a.cmp(b));
         let mut found: Vec<Spotted> = bases
             .into_iter()
-            .map(|at| {
+            .map(|(key, (at, version))| {
                 let mut beside = Vec::new();
-                for (suffix, dimension) in BESIDE.iter().filter(|_| !at.is_empty()) {
-                    let Some(other) = folders.get(&format!("{}{suffix}", at.to_lowercase())) else {
-                        continue;
-                    };
-                    let lower = other.to_lowercase();
-                    let is_part = is_world(other)
-                        || files.contains(&format!("{lower}/{OLD_LEVEL_FILE}"))
-                        || folders.contains_key(&format!("{lower}/{}", dimension.to_lowercase()));
-                    if is_part {
-                        beside.push((*suffix, other.to_string()));
+                for (suffix, ..) in BESIDE.iter().filter(|_| !at.is_empty()) {
+                    let other = format!("{key}{suffix}");
+                    if is_beside(&other, &is_world, &has) {
+                        beside.extend(folders.get(&other).map(|name| (*suffix, name.clone())));
                     }
                 }
-                let name = match at {
+                let name = match at.as_str() {
                     "" => self.name.clone(),
                     at => split(at).1.to_string(),
                 };
                 Spotted {
-                    at: at.to_string(),
+                    at: at.clone(),
                     name,
                     size: 0,
+                    version: version.clone(),
                     beside,
                 }
             })
@@ -176,33 +174,34 @@ impl Source {
             let ItemKind::File(size) = item.kind else {
                 continue;
             };
-            if split(&item.path).1.eq_ignore_ascii_case(LOCK_FILE) {
+            let mut ups = above(&item.path).chain([""]);
+            let Some((folder, number)) = ups.find_map(|folder| Some((folder, of.get(folder)?)))
+            else {
                 continue;
-            }
-            let mut up = above(&item.path).chain([""]);
-            if let Some(number) = up.find_map(|folder| of.get(folder)) {
+            };
+            if !is_locked(&item.path[folder.len()..]) {
                 found[*number].size += size;
             }
         }
-        found
+        Ok(found)
     }
 
-    /// The version in the `level.dat` of a world there, if it can be read.
-    pub(super) fn version(&mut self, world: &Spotted) -> Option<LevelVersion> {
-        let is_level = |item: &&Item| {
-            let (folder, name) = split(&item.path);
-            folder == world.at && name.eq_ignore_ascii_case(LEVEL_FILE)
-        };
-        let item = self.items.iter().find(is_level)?;
+    /// The version in the `level.dat` that is the item `number`, or `None` if it
+    /// cannot be read as one.
+    fn level(&mut self, number: usize) -> Option<Option<LevelVersion>> {
+        let item = &self.items[number];
+        let mut bytes = Vec::new();
         match &mut self.from {
-            Origin::Folder(folder) => level_version(&path_of(folder, &item.path)).ok().flatten(),
+            Origin::Folder(folder) => {
+                let file = open_unlinked(&path_of(folder, &item.path)).ok()?;
+                file.take(MAX_LEVEL).read_to_end(&mut bytes).ok()?;
+            }
             Origin::Zip(zip) => {
-                let mut bytes = Vec::new();
                 let entry = zip.by_index(item.number).ok()?;
                 entry.take(MAX_LEVEL).read_to_end(&mut bytes).ok()?;
-                version_of(&bytes).flatten()
             }
         }
+        version_of(&bytes)
     }
 
     /// Writes the world and what is beside it into the empty folder `to`, as
@@ -239,6 +238,9 @@ impl Source {
             let Some((suffix, below)) = within else {
                 continue;
             };
+            if is_locked(below) {
+                continue;
+            }
             let mut target = to.join(format!("{STAGED}{suffix}"));
             target.extend(below.split('/').filter(|name| !name.is_empty()));
             let size = match item.kind {
@@ -254,9 +256,6 @@ impl Source {
                 }
                 ItemKind::File(size) => size,
             };
-            if split(&item.path).1.eq_ignore_ascii_case(LOCK_FILE) {
-                continue;
-            }
             let folder = target.parent().unwrap_or(to);
             std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
             let mut file = OpenOptions::new()
@@ -269,7 +268,7 @@ impl Source {
             let (mut reader, modified): (Box<dyn Read + '_>, _) = match &mut self.from {
                 Origin::Folder(folder) => {
                     let source = path_of(folder, &item.path);
-                    let from = File::open(&source).map_err(|error| failed(&source, error))?;
+                    let from = open_unlinked(&source)?;
                     let modified = from.metadata().and_then(|meta| meta.modified()).ok();
                     (Box::new(from), modified)
                 }
@@ -332,6 +331,66 @@ fn written<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<SystemTime> {
     ))
 }
 
+/// Whether a path in a world is what the game locks it by, or is in that,
+/// whether it is a file or a folder.
+fn is_locked(below: &str) -> bool {
+    below
+        .split('/')
+        .any(|name| name.eq_ignore_ascii_case(LOCK_FILE))
+}
+
+/// Whether `path` can be made in a folder as it is written: no name in it leads
+/// out of there, and none is one that Windows cannot keep.
+fn is_kept(path: &str) -> bool {
+    let parts = path.split('/');
+    path.len() <= MAX_PATH && parts.clone().count() <= MAX_DEPTH && { parts }.all(is_file_name)
+}
+
+/// Opens a file of a folder that a world is taken from, if no link is on the way
+/// to it by now: that would lead who knows where.
+fn open_unlinked(path: &Path) -> Result<File> {
+    let unread = |error| failed(path, error);
+    let mut file = open_plain(path).map_err(unread)?;
+    let meta = file.metadata().map_err(unread)?;
+    let is_symlink = meta.file_type().is_symlink();
+    if is_link(&meta) && !is_symlink {
+        // What OneDrive has to fetch first is only read when it is not opened as
+        // the reparse point it is.
+        file = File::open(path).map_err(unread)?;
+    }
+    if is_symlink || !is_at(&file, path).map_err(unread)? {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return Err(Error::Link {
+            name: name.into_owned(),
+        });
+    }
+    Ok(file)
+}
+
+/// The name of an entry of a zip. One that is not UTF-8 is in the code page
+/// `code_page`, as programs of Windows write it, such as 949 in Korea.
+fn decoded(name: &[u8], code_page: u32) -> Option<String> {
+    if let Ok(name) = std::str::from_utf8(name) {
+        return Some(name.to_string());
+    }
+    let length = i32::try_from(name.len()).ok()?;
+    // No code page makes more of a name than it has bytes.
+    let mut wide = vec![0u16; name.len()];
+    // SAFETY: both have the length that is given.
+    let made = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            name.as_ptr(),
+            length,
+            wide.as_mut_ptr(),
+            length,
+        )
+    };
+    let made = usize::try_from(made).ok().filter(|made| *made > 0)?;
+    String::from_utf16(&wide[..made]).ok()
+}
+
 /// The folder of a path and its last name.
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -369,12 +428,12 @@ fn walked(root: &Path, cancel: &CancellationToken) -> Result<Vec<Item>> {
                 "" => name.to_string(),
                 at => format!("{at}/{name}"),
             };
+            if !is_kept(&path) {
+                return Err(Error::BadName(path));
+            }
             let kind = if kind.is_symlink() {
                 ItemKind::Link
             } else if kind.is_dir() {
-                if path.split('/').count() >= MAX_DEPTH {
-                    return Err(Error::BadName(path));
-                }
                 left.push(path.clone());
                 ItemKind::Dir
             } else {
@@ -396,7 +455,7 @@ fn walked(root: &Path, cancel: &CancellationToken) -> Result<Vec<Item>> {
 
 /// What is in a zip that is called `id`, if all of it can be unpacked into a
 /// folder as it is named.
-fn entries(zip: &mut ZipArchive<BufReader<File>>, id: &str) -> Result<Vec<Item>> {
+fn entries(zip: &mut ZipArchive<BufReader<File>>, id: &str, code_page: u32) -> Result<Vec<Item>> {
     let damaged = || Error::BadArchive(id.to_string());
     if zip.len() > MAX_ENTRIES {
         return Err(damaged());
@@ -412,15 +471,17 @@ fn entries(zip: &mut ZipArchive<BufReader<File>>, id: &str) -> Result<Vec<Item>>
     let mut places: HashMap<String, (String, bool)> = HashMap::new();
     for number in 0..zip.len() {
         let entry = zip.by_index_raw(number).map_err(|_| damaged())?;
-        let name = entry.name().map_err(|_| damaged())?;
+        let raw = entry.name_raw();
+        let name = decoded(raw, code_page)
+            .ok_or_else(|| Error::BadName(String::from_utf8_lossy(raw).into_owned()))?;
+        // Windows PowerShell writes one so. Every check comes after this.
+        let name = name.replace('\\', "/");
         let (path, is_dir) = match name.strip_suffix('/') {
             Some(path) => (path, true),
-            None => (&*name, false),
+            None => (name.as_str(), false),
         };
-        let parts = path.split('/');
-        let is_long = path.len() > MAX_PATH || parts.clone().count() > MAX_DEPTH;
-        if is_long || !parts.clone().all(is_file_name) {
-            return Err(Error::BadName(name.to_string()));
+        if !is_kept(path) {
+            return Err(Error::BadName(name.clone()));
         }
         if entry.is_symlink() {
             return Err(Error::Link {
@@ -474,5 +535,46 @@ fn unwritten(path: &Path, error: io::Error) -> Error {
             Error::NamesAlike(name.to_string_lossy().into_owned())
         }
         _ => failed(path, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    #[test]
+    fn a_name_that_is_not_marked_as_utf8_is_read_as_the_code_page_writes_it() {
+        // Two Korean words, one as Windows in Korea writes it and one as UTF-8,
+        // neither with the mark: the writer here puts it on every such name.
+        let in_949: &[u8] = &[0xBF, 0xF9, 0xB5, 0xE5];
+        let in_utf8: &[u8] = &[0xEB, 0x84, 0xA4, 0xEB, 0x8D, 0x94];
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["QQQQ/level.dat", "UUUUUU/level.dat"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"x").unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        for (from, to) in [(&b"QQQQ"[..], in_949), (&b"UUUUUU"[..], in_utf8)] {
+            let found: Vec<usize> = (0..bytes.len() - from.len())
+                .filter(|at| bytes[*at..].starts_with(from))
+                .collect();
+            for at in found {
+                bytes[at..at + to.len()].copy_from_slice(to);
+            }
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let mut zip = ZipArchive::new(BufReader::new(file)).unwrap();
+        let items = entries(&mut zip, "x", 949).unwrap();
+        let paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["\u{c6d4}\u{b4dc}/level.dat", "\u{b124}\u{b354}/level.dat"]
+        );
     }
 }

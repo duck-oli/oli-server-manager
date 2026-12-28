@@ -231,13 +231,16 @@ fn zipped(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-/// The zip with every file said to unpack to one byte.
-fn understated(mut zip: Vec<u8>) -> Vec<u8> {
-    let marks: [(&[u8], usize); 2] = [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)];
-    for (mark, size_at) in marks {
+/// The zip with the file `name` said to unpack to one byte.
+fn understated(mut zip: Vec<u8>, name: &str) -> Vec<u8> {
+    // Where the size and the name are in the two headers of an entry.
+    let marks: [(&[u8], usize, usize); 2] = [(b"PK\x03\x04", 22, 30), (b"PK\x01\x02", 24, 46)];
+    for (mark, size_at, name_at) in marks {
         let found: Vec<usize> = (0..zip.len() - 4)
             .filter(|at| zip[*at..].starts_with(mark))
+            .filter(|at| zip[at + name_at..].starts_with(name.as_bytes()))
             .collect();
+        assert_eq!(found.len(), 1);
         for at in found {
             zip[at + size_at..at + size_at + 4].copy_from_slice(&1u32.to_le_bytes());
         }
@@ -446,10 +449,8 @@ async fn a_zip_that_leads_out_or_swells_leaves_nothing() {
     zip.finish().unwrap();
     let swells = sandbox.outside().join("swells.zip");
     let large = noise(2, 100_000);
-    let lying = understated(zipped(&[
-        ("world/level.dat", &level),
-        ("world/big", &large),
-    ]));
+    let lying = zipped(&[("world/level.dat", &level), ("world/big", &large)]);
+    let lying = understated(lying, "world/big");
     fs::write(&swells, lying).unwrap();
 
     let before = all_in(&dir);
@@ -590,6 +591,8 @@ async fn a_world_of_another_kind_is_put_as_this_kind_reads_it() {
     let spigots = sandbox.outside().join("spigots");
     write(&spigots, "world/level.dat", &level_dat("26.1"));
     write(&spigots, "world_nether/level.dat", &level_dat("26.1"));
+    let nether = "world_nether/dimensions/minecraft/the_nether/region/r.mca";
+    write(&spigots, nether, b"nether");
     let put = sandbox
         .place
         .backups
@@ -620,6 +623,7 @@ async fn the_world_is_changed_only_after_a_backup_of_the_one_before() {
     let dir = sandbox.add("a", ServerKind::Paper);
     write(&dir, "world/level.dat", b"the one before");
     write(&dir, "world_nether/level.dat", b"its nether");
+    write(&dir, "world_nether/DIM-1/region/r.mca", b"nether");
     write(&dir, "other/level.dat", b"the other one");
 
     // No room for the backup: nothing is changed.
@@ -709,7 +713,7 @@ async fn the_world_in_use_cannot_be_deleted() {
     let dir = sandbox.add_fake("a");
     write(&dir, "new/level.dat", b"named by now");
     write(&dir, "spare/level.dat", b"of nobody");
-    write(&dir, "spare_nether/level.dat", b"its nether");
+    write(&dir, "spare_nether/DIM-1/region/r.mca", b"its nether");
     write(&dir, "plugged/level.dat", b"opened by a plugin");
     write(&dir, "plugged/session.lock", b"held");
     let in_use = |deleted: mcsm_core::Result<()>| {
@@ -795,4 +799,368 @@ async fn putting_in_that_is_cancelled_leaves_nothing() {
         assert!(matches!(put, Err(Error::Cancelled)), "{put:?}");
         assert_eq!(differences(&all_in(&dir), &before), Vec::<String>::new());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_world_a_running_server_was_started_with_is_what_is_backed_up() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add_fake("a");
+    // No world of its own without the one it is beside.
+    write(&dir, "world_nether/DIM-1/region/r.mca", b"its nether");
+    write(&dir, "other/level.dat", &level_dat("1.21.4"));
+    sandbox.run("a", &dir).await;
+    // By now the settings name a world that is not made yet.
+    names_world(&dir, "not yet");
+
+    // What cannot be backed up is not changed.
+    sandbox.free.store(0, Ordering::SeqCst);
+    let used = sandbox.place.backups.use_world("a", "other", true).await;
+    assert!(matches!(used, Err(Error::NoRoom { .. })), "{used:?}");
+    assert!(settings(&dir).contains("level-name=not yet"));
+    sandbox.free.store(1 << 40, Ordering::SeqCst);
+
+    names_world(&dir, "world");
+    sandbox.run("a", &dir).await;
+    names_world(&dir, "not yet");
+    sandbox
+        .place
+        .backups
+        .use_world("a", "other", true)
+        .await
+        .unwrap();
+    assert!(settings(&dir).contains("level-name=other"));
+    let backups = sandbox.auto_backups("a").await;
+    assert_eq!(backups.len(), 1);
+    assert_eq!(backups[0].cause, Cause::BeforeWorld);
+    let ended = fs::read(dir.join("world/region.mca")).unwrap();
+    let held = sandbox.held("a", &backups[0].id, "world/region.mca");
+    assert_eq!(held, Some(ended));
+    let held = sandbox.held("a", &backups[0].id, "world_nether/DIM-1/region/r.mca");
+    assert_eq!(held.as_deref(), Some(&b"its nether"[..]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_world_whose_lock_cannot_be_looked_at_is_not_deleted() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add("a", ServerKind::Paper);
+    write(&dir, "odd/level.dat", &level_dat("1.21.4"));
+    // A folder, which cannot be opened as the lock is.
+    write(&dir, "odd/session.lock/in-it", b"x");
+    let deleted = sandbox.place.backups.trash_world("a", "odd").await;
+    assert!(
+        matches!(deleted, Err(Error::Io { .. } | Error::InUse { .. })),
+        "{deleted:?}"
+    );
+    assert!(dir.join("odd/level.dat").is_file());
+    assert_eq!(fs::read_dir(&sandbox.bin).unwrap().count(), 0);
+}
+
+#[test]
+fn a_zip_of_very_many_worlds_is_looked_through_once() {
+    let sandbox = Sandbox::new();
+    let level = level_dat("1.21.4");
+    let names: Vec<String> = (0..30_000).map(|n| format!("w{n}/level.dat")).collect();
+    let entries: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), &level[..]))
+        .collect();
+    let zip = sandbox.zip("many.zip", &entries);
+    let from = std::time::Instant::now();
+    assert_eq!(worlds_in(&zip).unwrap().len(), 30_000);
+    // Looked through once for each world, it takes many times as long.
+    let took = from.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_level_dat_that_cannot_be_read_makes_no_world() {
+    let sandbox = Sandbox::new();
+    let level = level_dat("1.21.4");
+    let entries: [(&str, &[u8]); 4] = [
+        ("level.dat", b"a marker of something else"),
+        ("notes.txt", b"not of a world"),
+        ("maps/world/level.dat", &level),
+        ("maps/world/session.lock/in-it", b"of nobody"),
+    ];
+    let zip = sandbox.zip("marked.zip", &entries);
+    let folder = sandbox.outside().join("marked");
+    for (name, bytes) in entries {
+        write(&folder, name, bytes);
+    }
+    let expected = vec![found("maps/world", "world", level.len(), "1.21.4")];
+    assert_eq!(said(worlds_in(&zip).unwrap()), expected);
+    assert_eq!(said(worlds_in(&folder).unwrap()), expected);
+
+    // What the game locks is left out, whatever it is.
+    let dir = sandbox.add("a", ServerKind::Paper);
+    for source in [&zip, &folder] {
+        let name = sandbox.put("a", source, "maps/world").await.unwrap();
+        assert!(dir.join(&name).join("level.dat").is_file());
+        assert!(!dir.join(&name).join("session.lock").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_from_a_folder_is_checked_as_one_from_a_zip() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add("a", ServerKind::Paper);
+    let level = level_dat("1.21.4");
+    let before = all_in(&dir);
+    for (number, bad) in ["CON.mca", "trailing."].into_iter().enumerate() {
+        let folder = sandbox.outside().join(format!("bad{number}"));
+        write(&folder, "world/level.dat", &level);
+        // Windows makes such a name only where it takes it as it is written.
+        let real = fs::canonicalize(&folder).unwrap();
+        fs::write(real.join("world").join(bad), b"x").unwrap();
+        let listed = worlds_in(&folder);
+        assert!(matches!(listed, Err(Error::BadName(_))), "{listed:?}");
+        let put = sandbox.put("a", &folder, "world").await;
+        assert!(matches!(put, Err(Error::BadName(_))), "{put:?}");
+    }
+    assert_eq!(differences(&all_in(&dir), &before), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_became_a_link_is_not_read_through() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add("a", ServerKind::Paper);
+    let folder = sandbox.outside().join("given");
+    write(&folder, "world/level.dat", &level_dat("1.21.4"));
+    write(&folder, "world/region/r.mca", b"of this world");
+    let elsewhere = sandbox.outside().join("elsewhere");
+    write(&elsewhere, "r.mca", b"of nothing that was chosen");
+    let region = folder.join("world/region");
+    let aside = sandbox.outside().join("aside");
+    let done = Arc::new(Mutex::new(false));
+    // Once the folder was looked through and the copy began.
+    let on: OnBytes = Arc::new(move |_, _| {
+        let mut done = done.lock().unwrap();
+        if !*done {
+            fs::rename(&region, &aside).unwrap();
+            junction(&region, &elsewhere);
+            *done = true;
+        }
+    });
+    let before = all_in(&dir);
+    let put = sandbox
+        .place
+        .backups
+        .put_world("a", &folder, "world", on, CancellationToken::new())
+        .await;
+    assert!(matches!(put, Err(Error::Link { .. })), "{put:?}");
+    assert_eq!(differences(&all_in(&dir), &before), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_beside_a_world_is_of_it_only_as_the_games_make_one() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add("a", ServerKind::Vanilla);
+    let level = level_dat("1.21.4");
+    for world in [
+        "old",
+        "new",
+        "apart",
+        "apart_nether",
+        "full_nether",
+        "full",
+        "swapped",
+        "x",
+        "x_nether_the_end",
+    ] {
+        write(&dir, &format!("{world}/level.dat"), &level);
+    }
+    write(&dir, "old_nether/DIM-1/region/r.mca", b"nether");
+    write(&dir, "old_the_end/DIM1/region/r.mca", b"end");
+    write(
+        &dir,
+        "new_nether/dimensions/minecraft/the_nether/region/r.mca",
+        b"n",
+    );
+    write(
+        &dir,
+        "new_the_end/dimensions/minecraft/the_end/region/r.mca",
+        b"e",
+    );
+    // A world someone called so, with an overworld of its own.
+    write(&dir, "apart_nether/region/r.mca", b"an overworld");
+    write(&dir, "apart_nether/DIM-1/region/r.mca", b"its own nether");
+    write(&dir, "full_nether/DIM-1/region/r.mca", b"its own nether");
+    write(
+        &dir,
+        "full_nether/dimensions/minecraft/overworld/region/r.mca",
+        b"an overworld",
+    );
+    // Each only for its own name.
+    write(&dir, "swapped_nether/DIM1/region/r.mca", b"an end");
+    write(
+        &dir,
+        "swapped_the_end/dimensions/minecraft/the_nether/r.mca",
+        b"n",
+    );
+    // Three in a row: each folder is of one world.
+    write(&dir, "x_nether/level.dat", &level);
+    write(&dir, "x_nether/DIM-1/region/r.mca", b"nether");
+    write(&dir, "x_nether_the_end/DIM1/region/r.mca", b"end");
+    names_world(&dir, "elsewhere");
+
+    let folders: Vec<Vec<String>> = sandbox
+        .worlds("a")
+        .into_iter()
+        .map(|world| world.folders)
+        .collect();
+    let expected: [&[&str]; 9] = [
+        &["apart"],
+        &["apart_nether"],
+        &["full"],
+        &["full_nether"],
+        &["new", "new_nether", "new_the_end"],
+        &["old", "old_nether", "old_the_end"],
+        &["swapped"],
+        &["x", "x_nether"],
+        &["x_nether_the_end"],
+    ];
+    assert_eq!(folders, expected);
+
+    // Deleting one takes nothing of the other with it.
+    let backups = &sandbox.place.backups;
+    backups.trash_world("a", "apart").await.unwrap();
+    assert!(dir.join("apart_nether/level.dat").is_file());
+
+    // A folder that only shares the name is a world that can be used.
+    names_world(&dir, "full");
+    backups.use_world("a", "full_nether", false).await.unwrap();
+    assert!(settings(&dir).contains("level-name=full_nether"));
+
+    // The same in a zip.
+    let entries: [(&str, &[u8]); 6] = [
+        ("w/level.dat", &level),
+        ("w_nether/level.dat", &level),
+        ("w_nether/region/r.mca", b"an overworld"),
+        ("w_nether/DIM-1/region/r.mca", b"its own nether"),
+        ("w_the_end/dimensions/minecraft/the_end/r.mca", b"end"),
+        ("notes.txt", b"not of a world"),
+    ];
+    let zip = sandbox.zip("apart.zip", &entries);
+    let names: Vec<String> = worlds_in(&zip)
+        .unwrap()
+        .into_iter()
+        .map(|world| world.name)
+        .collect();
+    assert_eq!(names, ["w", "w_nether"]);
+    let put = sandbox.put("a", &zip, "w").await.unwrap();
+    assert_eq!(put, "w");
+    assert!(dir.join("w/level.dat").is_file());
+    assert!(!dir.join("w_nether").exists());
+}
+
+/// The zip with every `from` among its names written as `to`, which is as long:
+/// for names that the writer of these tests does not make.
+fn renamed(path: &Path, from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let mut bytes = fs::read(path).unwrap();
+    let found: Vec<usize> = (0..=bytes.len() - from.len())
+        .filter(|at| bytes[*at..].starts_with(from))
+        .collect();
+    assert!(!found.is_empty());
+    for at in found {
+        bytes[at..at + to.len()].copy_from_slice(to);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backslash_in_a_name_of_a_zip_counts_as_a_slash() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add("a", ServerKind::Paper);
+    let level = level_dat("1.21.4");
+    // As Windows PowerShell writes a zip.
+    let zip = sandbox.zip(
+        "ps.zip",
+        &[
+            ("world/level.dat", &level),
+            ("world/region/r.mca", b"region"),
+            ("world/data/", b""),
+        ],
+    );
+    renamed(&zip, b"world/level.dat", br"world\level.dat");
+    renamed(&zip, b"world/region/r.mca", br"world\region\r.mca");
+    renamed(&zip, b"world/data/", br"world\data\");
+    let expected = vec![found("world", "world", level.len() + 6, "1.21.4")];
+    assert_eq!(said(worlds_in(&zip).unwrap()), expected);
+    assert_eq!(sandbox.put("a", &zip, "world").await.unwrap(), "world");
+    let region = fs::read(dir.join("world/region/r.mca")).unwrap();
+    assert_eq!(region, b"region");
+    assert!(dir.join("world/data").is_dir());
+
+    // Every check comes after that.
+    let leads_out = [
+        ("xx/evil.txt", r"..\evil.txt"),
+        ("world/aa/bb/evil", r"world\..\..\evil"),
+    ];
+    for (number, (from, to)) in leads_out.into_iter().enumerate() {
+        let name = format!("out{number}.zip");
+        let zip = sandbox.zip(&name, &[("world/level.dat", &level), (from, b"evil")]);
+        renamed(&zip, from.as_bytes(), to.as_bytes());
+        let listed = worlds_in(&zip);
+        assert!(matches!(listed, Err(Error::BadName(_))), "{listed:?}");
+    }
+    let twice = sandbox.zip(
+        "twice.zip",
+        &[
+            ("world/level.dat", &level),
+            ("world/a.mca", b"one"),
+            ("world_a.mca", b"two"),
+        ],
+    );
+    renamed(&twice, b"world_a.mca", br"world\a.mca");
+    let listed = worlds_in(&twice);
+    assert!(matches!(listed, Err(Error::NamesAlike(_))), "{listed:?}");
+    assert!(!sandbox.dir.path().join("evil").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_logged_of_a_world_that_stays_in_the_bin_names_neither_it_nor_a_folder() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // What is moved to the bin is moved on a thread of its own.
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let moved = AtomicU64::new(0);
+    let place = Place::open(dir.path(), |options: &mut Options| {
+        options.free_disk = Arc::new(|_| Some(1 << 40));
+        // The first folder goes and cannot come back, the second does not go.
+        options.bin = Some(Arc::new(move |path: &Path| {
+            match moved.fetch_add(1, Ordering::SeqCst) {
+                0 => fs::rename(path, path.with_file_name("gone")),
+                _ => Err(std::io::ErrorKind::PermissionDenied.into()),
+            }
+        }));
+    });
+    let server = place.add(&config("srv-7", ""));
+    write(&server, "secretsauce/level.dat", &level_dat("1.21.4"));
+    write(&server, "secretsauce_nether/DIM-1/r.mca", b"nether");
+    let deleted = place.backups.trash_world("srv-7", "secretsauce").await;
+    assert!(
+        matches!(deleted, Err(Error::LeftInRecycleBin { .. })),
+        "{deleted:?}"
+    );
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("srv-7"), "{log}");
+    assert!(!log.contains("secretsauce"), "{log}");
 }

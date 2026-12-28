@@ -293,6 +293,8 @@ struct Entered<'a> {
 
 pub struct ServerFiles {
     dir: PathBuf,
+    /// The id of the server, by which the log names it.
+    id: String,
     /// What `dir` led to when this was opened.
     root: std::io::Result<Root>,
     running: bool,
@@ -334,6 +336,7 @@ impl ServerFiles {
             .collect();
         ServerFiles {
             dir: server.dir.clone(),
+            id: server.config.id.clone(),
             root: Root::find(&server.dir),
             running,
             launch,
@@ -1143,9 +1146,12 @@ impl ServerFiles {
     fn bring_back(&self, items: Vec<Trashed>) -> Vec<String> {
         let mut left = Vec::new();
         for trashed in items.into_iter().rev() {
-            if self.restore(&trashed).is_err() {
-                let name = trashed.at.name();
-                tracing::warn!(file = %name, "cannot bring back from the Recycle Bin");
+            if let Err(error) = self.restore(&trashed) {
+                let kind = match &error {
+                    Error::Io { source, .. } => source.kind().to_string(),
+                    _ => "not of the disk".to_string(),
+                };
+                tracing::warn!(server = %self.id, %kind, "cannot bring back from the Recycle Bin");
                 left.push(trashed.at.as_str().to_string());
             }
         }

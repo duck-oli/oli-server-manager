@@ -721,6 +721,7 @@ impl Backups {
             let _ = crate::core_change::settle(&this, &id);
             let copying = Copying {
                 reads_back: false,
+                ran: None,
                 take: &|server, worlds, running, _, p| take(server, worlds, running, p),
                 discard: &|_| Ok(()),
             };
@@ -738,12 +739,25 @@ impl Backups {
     /// of copying. If it is not `clean` the server did not end in order, which is known
     /// here of its last run.
     pub(crate) fn auto_now(&self, job: &Job, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
+        self.auto_of_world(job, id, cause, clean, None)
+    }
+
+    /// [`Backups::auto_now`] of the world `ran` that a server was started with,
+    /// which the settings need not name any more once it is stopped.
+    pub(crate) fn auto_of_world(
+        &self,
+        job: &Job,
+        id: &str,
+        cause: Cause,
+        clean: bool,
+        ran: Option<&str>,
+    ) -> Result<Auto> {
         let home = self.home(id)?;
         if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
             return Ok(Auto::Nobody);
         }
         self.ctx.store.with_server(id, |server| {
-            let worlds = self.worlds_of(server)?;
+            let worlds = self.worlds_for(server, ran)?;
             if world::loads_programs(&worlds.level_name) {
                 return Err(Error::WorldLoadsPrograms(worlds.level_name));
             }
@@ -757,6 +771,7 @@ impl Backups {
             id,
             &Copying {
                 reads_back: false,
+                ran,
                 take: &|server, worlds, running, at, p| {
                     let is_bad = self.supervisor.ended_badly(id);
                     home.back_up_with(
@@ -805,6 +820,7 @@ impl Backups {
             id,
             &Copying {
                 reads_back: true,
+                ran: None,
                 take: &|server, worlds, running, at, p| {
                     home.back_up_whole(server, worlds, running, cause.clone(), note, at, p)
                 },
@@ -872,7 +888,7 @@ impl Backups {
             if self.supervisor.in_use(server) || runs_elsewhere(&server.dir) {
                 return Err(Error::CannotPauseSaving(id.to_string()));
             }
-            let worlds = self.worlds_of(server)?;
+            let worlds = self.worlds_for(server, copying.ran)?;
             job.stage(Stage::Copying);
             (self.options.on_step)(Step::Copying);
             let reads_back = copying.reads_back;
@@ -994,6 +1010,14 @@ impl Backups {
             None => level_name(&load(&server.dir)?).to_string(),
         };
         world::find(&server.dir, &level)
+    }
+
+    /// [`Backups::worlds_of`], or those of the world `ran` where that is known.
+    fn worlds_for(&self, server: &Server, ran: Option<&str>) -> Result<Worlds> {
+        match ran {
+            Some(level) => world::find(&server.dir, level),
+            None => self.worlds_of(server),
+        }
     }
 
     /// Whether it is certain that nobody was on the server since its last automatic
@@ -1553,6 +1577,8 @@ type Take<'a, T> = dyn Fn(&Server, &Worlds, bool, SystemTime, &Progress) -> Resu
 struct Copying<'a, T> {
     /// Whether its progress counts every byte twice.
     reads_back: bool,
+    /// The world a server that was stopped for this was started with.
+    ran: Option<&'a str>,
     /// Makes it, being told whether the server runs and when it began.
     take: &'a Take<'a, T>,
     /// Deletes it.

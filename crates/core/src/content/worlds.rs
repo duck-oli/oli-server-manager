@@ -36,13 +36,17 @@ use source::Source;
 pub type OnBytes = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
 const LEVEL_FILE: &str = "level.dat";
-/// What the game writes a world to before it takes the place of the other.
-const OLD_LEVEL_FILE: &str = "level.dat_old";
 /// The game holds a lock on this file in a world that is open.
 const LOCK_FILE: &str = "session.lock";
-/// What a server may keep beside a world, and the folder in it that holds what
-/// it is for.
-const BESIDE: [(&str, &str); 2] = [("_nether", "DIM-1"), ("_the_end", "DIM1")];
+/// What a server may keep beside a world: what its name adds to that of the
+/// world, and the folder in it that holds what it is for, as it was made before
+/// 26.1 and as it is since then.
+const BESIDE: [(&str, &str, &str); 2] = [
+    ("_nether", "DIM-1", "dimensions/minecraft/the_nether"),
+    ("_the_end", "DIM1", "dimensions/minecraft/the_end"),
+];
+/// What a folder holds that has an overworld of its own.
+const OVERWORLD: [&str; 2] = ["region", "dimensions/minecraft/overworld"];
 /// The name of a world while it is put together.
 const STAGED: &str = "world";
 /// What is to stay free beside what is put in.
@@ -86,7 +90,8 @@ pub struct PutWorld {
 
 /// The worlds right in the server folder, the one in use first. A folder is one
 /// if it has a `level.dat`; links, what the app puts together and the folders a
-/// server loads programs from are none.
+/// server loads programs from are none. The Nether and the End beside a world
+/// are part of it where they are made as the games make them.
 pub fn worlds(server: &Server) -> Result<Vec<World>> {
     let root = resolved(&server.dir)?;
     let level = level_name(&load(&server.dir)?).to_string();
@@ -107,28 +112,24 @@ pub fn worlds(server: &Server) -> Result<Vec<World>> {
             folders.insert(name.to_lowercase(), name);
         }
     }
-    let has = |name: &str, file: &str| root.join(name).join(file).is_file();
-    let is_world = |name: &str| has(name, LEVEL_FILE);
+    let is_world = |key: &str| {
+        let name = folders.get(key);
+        name.is_some_and(|name| root.join(name).join(LEVEL_FILE).is_file())
+    };
+    let has = |key: &str, folder: &str| {
+        let name = folders.get(key);
+        name.is_some_and(|name| root.join(name).join(folder).is_dir())
+    };
     let mut found = Vec::new();
-    for (key, name) in folders.iter().filter(|(_, name)| is_world(name)) {
-        let of_another = BESIDE.iter().any(|(suffix, _)| {
-            let base = key.strip_suffix(suffix);
-            base.and_then(|base| folders.get(base))
-                .is_some_and(|base| is_world(base))
-        });
-        if of_another {
+    for (key, name) in &folders {
+        if !is_world(key) || is_beside(key, &is_world, &has) {
             continue;
         }
         let mut parts = vec![name.clone()];
-        for (suffix, dimension) in BESIDE {
-            let Some(beside) = folders.get(&format!("{key}{suffix}")) else {
-                continue;
-            };
-            let is_part = is_world(beside)
-                || has(beside, OLD_LEVEL_FILE)
-                || root.join(beside).join(dimension).is_dir();
-            if is_part {
-                parts.push(beside.clone());
+        for (suffix, ..) in BESIDE {
+            let other = format!("{key}{suffix}");
+            if is_beside(&other, &is_world, &has) {
+                parts.extend(folders.get(&other).cloned());
             }
         }
         let level = root.join(name).join(LEVEL_FILE);
@@ -182,12 +183,12 @@ pub fn world_size(server: &Server, world: &World, cancel: &CancellationToken) ->
 /// out of itself, holds a link or a name Windows cannot keep, or two that it
 /// takes for one, is refused as a whole.
 pub fn worlds_in(source: &Path) -> Result<Vec<FoundWorld>> {
-    let mut source = Source::open(source, &CancellationToken::new())?;
-    let found = source.worlds();
+    let cancel = CancellationToken::new();
+    let found = Source::open(source, &cancel)?.worlds(&cancel)?;
     Ok(found
         .into_iter()
         .map(|world| FoundWorld {
-            version: source.version(&world),
+            version: world.version,
             at: world.at,
             name: world.name,
             size: world.size,
@@ -285,24 +286,46 @@ fn opened(server_dir: &Path, level_names: &[String]) -> Result<Vec<PathBuf>> {
     let mut opened = Vec::new();
     for name in level_names {
         for suffix in ["", BESIDE[0].0, BESIDE[1].0] {
-            let written = format!("{name}{suffix}");
-            let path = match world_path(&written) {
-                Some(place) => path_of(server_dir, &place),
-                // It leads elsewhere, maybe back.
-                None => server_dir.join(&written),
-            };
-            match std::fs::canonicalize(&path) {
-                Ok(real) => opened.push(real),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
-                    ) => {}
-                Err(error) => return Err(failed(&path, error)),
-            }
+            opened.extend(real_place(server_dir, &format!("{name}{suffix}"))?);
         }
     }
     Ok(opened)
+}
+
+/// Where what is `written` as a `level-name` really is, if anything is there.
+fn real_place(server_dir: &Path, written: &str) -> Result<Option<PathBuf>> {
+    let path = match world_path(written) {
+        Some(place) => path_of(server_dir, &place),
+        // It leads elsewhere, maybe back.
+        None => server_dir.join(written),
+    };
+    match std::fs::canonicalize(&path) {
+        Ok(real) => Ok(Some(real)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(failed(&path, error)),
+    }
+}
+
+/// Whether the folder `key`, its name in small letters, belongs to the world
+/// beside it: it is made as the Nether or the End of one, and what its name adds
+/// is added to that of a world which belongs to none itself. `has` tells whether
+/// a folder is in one of them.
+fn is_beside(key: &str, is_world: &dyn Fn(&str) -> bool, has: &dyn Fn(&str, &str) -> bool) -> bool {
+    BESIDE.iter().any(|(suffix, old, new)| {
+        key.strip_suffix(suffix).is_some_and(|base| {
+            (has(key, old) || has(key, new))
+                && !OVERWORLD.iter().any(|folder| has(key, folder))
+                && is_world(base)
+                && !is_beside(base, is_world, has)
+        })
+    })
 }
 
 /// Whether the folder `path`, a resolved one, is one of the `opened`, in one, or
@@ -314,10 +337,16 @@ fn overlaps(path: &Path, opened: &[PathBuf]) -> bool {
 }
 
 /// Whether a program has the lock of the world in `folder`, as a server does for
-/// every world it has open.
-fn is_open(folder: &Path) -> bool {
-    let read = File::open(folder.join(LOCK_FILE)).and_then(|mut file| file.read(&mut [0]));
-    read.is_err_and(|error| is_sharing_violation(&error))
+/// every world it has open. One that cannot be looked at may be open: that is an
+/// error.
+fn is_open(folder: &Path) -> Result<bool> {
+    let lock = folder.join(LOCK_FILE);
+    match File::open(&lock).and_then(|mut file| file.read(&mut [0])) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) if is_sharing_violation(&error) => Ok(true),
+        Err(error) => Err(failed(&lock, error)),
+    }
 }
 
 /// Whether `name` is one of what the app puts together in a server folder.
@@ -335,8 +364,9 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
         let world = listed(server, name)?;
         let level = level_name(&load(&server.dir)?).to_string();
         let root = resolved(&server.dir)?;
-        let used = opened(&server.dir, &[level])?;
-        let is_used = used.contains(&root.join(&world.name));
+        // Only what the settings name: one beside it may be a world of its own.
+        let used = real_place(&server.dir, &level)?;
+        let is_used = used == Some(root.join(&world.name));
         Ok((!is_used).then_some(world.name))
     })?;
     let Some(name) = other else {
@@ -345,19 +375,24 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
     if this.restore_unfinished(id) {
         return Err(Error::RestoreUnfinished(id.to_string()));
     }
+    // Before it is stopped: afterwards nothing tells what it was started with.
+    let ran = this.supervisor.world(id);
     let _stopped = stopped(this, job, id, may_stop)?;
     let _kept = this.ctx.store.reserve_change(id)?;
     job.stage(Stage::Waiting);
     // A world that is not made yet has nothing to lose.
     let has_world = this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
-        let level = level_name(&load(&server.dir)?).to_string();
+        let level = match &ran {
+            Some(level) => level.clone(),
+            None => level_name(&load(&server.dir)?).to_string(),
+        };
         let beside = ["", BESIDE[0].0, BESIDE[1].0];
         let is_there = |suffix: &&str| server.dir.join(format!("{level}{suffix}")).is_dir();
         Ok(!loads_programs(&level) && beside.iter().any(is_there))
     })?;
     if has_world {
-        this.auto_now(job, id, Cause::BeforeWorld, true)?;
+        this.auto_of_world(job, id, Cause::BeforeWorld, true, ran.as_deref())?;
     }
     job.check()?;
     this.ctx.store.with_server_to_write(id, |server| {
@@ -379,12 +414,11 @@ fn trash_now(this: &Backups, id: &str, name: &str) -> Result<()> {
         named.extend(this.supervisor.world(id));
         let opened = opened(&server.dir, &named)?;
         let root = resolved(&server.dir)?;
-        let is_used = |folder: &String| {
+        for folder in &world.folders {
             let path = root.join(folder);
-            overlaps(&path, &opened) || is_open(&path)
-        };
-        if world.folders.iter().any(is_used) {
-            return Err(Error::WorldInUse);
+            if overlaps(&path, &opened) || is_open(&path)? {
+                return Err(Error::WorldInUse);
+            }
         }
         let folders = world.folders.iter().map(|folder| RelPath::parse(folder));
         let folders = folders.collect::<Result<Vec<_>>>()?;
@@ -417,7 +451,8 @@ fn unpacked(
     cancel: &CancellationToken,
 ) -> Result<Staged> {
     let mut source = Source::open(source, cancel)?;
-    let found = source.worlds().into_iter().find(|world| world.at == at);
+    let found = source.worlds(cancel)?.into_iter();
+    let found = { found }.find(|world| world.at == at);
     let world = found.ok_or_else(|| Error::Changed {
         name: at.rsplit('/').next().unwrap_or(at).to_string(),
     })?;
@@ -518,7 +553,7 @@ fn arranged(this: &Backups, dir: &Path, to: ServerKind) -> Result<Option<Why>> {
     let versions = this.ctx.catalog.versions(Kind::Vanilla, None).items;
     let is_split = BESIDE
         .iter()
-        .any(|(suffix, _)| dir.join(format!("{STAGED}{suffix}")).is_dir());
+        .any(|(suffix, ..)| dir.join(format!("{STAGED}{suffix}")).is_dir());
     let data = dir
         .join(STAGED)
         .join("dimensions/minecraft/overworld/data/minecraft");
