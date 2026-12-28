@@ -1460,7 +1460,7 @@ impl Backend for CoreBackend {
     fn clean_leftovers(&self) -> Fut<()> {
         let paths = self.ctx.paths.clone();
         self.runtime.spawn(clean_after_update());
-        blocking(
+        let tidied = blocking(
             &self.runtime,
             || (),
             move || {
@@ -1471,7 +1471,13 @@ impl Backend for CoreBackend {
                 clean_leftovers(&paths);
                 places::clean(&paths);
             },
-        )
+        );
+        let (cores, runtime) = (self.ctx.cores.clone(), self.runtime.clone());
+        Box::pin(async move {
+            tidied.await;
+            // After that, and waited for by nobody: it can be much to delete.
+            expire_cores(&runtime, cores);
+        })
     }
 
     fn orphans(&self) -> Fut<Vec<Orphan>> {
@@ -2136,6 +2142,14 @@ struct Joined {
     /// How often all servers were told to stop.
     #[cfg(test)]
     stops_begun: AtomicU64,
+}
+
+/// Removes, in the background, the kept cores that nothing has used for 30
+/// days, those that are damaged, and what was left half made. One that is in
+/// use stays. Once at the start of the app: otherwise every core stays until
+/// the user empties the store.
+fn expire_cores(runtime: &Handle, cores: Arc<Cores>) {
+    runtime.spawn_blocking(move || cores.expire(SystemTime::now()));
 }
 
 /// Returns once a change of the core of this server has the new core and
@@ -4431,6 +4445,36 @@ mod tests {
         gpui_kit::block_on(restore("none")).unwrap_err();
         states.send_replace(crashed(3));
         goes_on(runtime.block_on(start(3)).unwrap());
+    }
+
+    #[test]
+    fn the_kept_cores_are_looked_through_at_the_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        let cores = backend.ctx.cores.clone();
+        // One that is good and was kept just now, and what an app that ended
+        // left half made beside it.
+        let from = temp.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("server.jar"), "a jar").unwrap();
+        let key = mcsm_core::cores::CoreKey {
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "26.4.1".to_string(),
+            build: "7".to_string(),
+        };
+        let launch = mcsm_core::model::LaunchSpec::Jar {
+            file: "server.jar".to_string(),
+        };
+        cores.keep(&from, &key, &launch, 25, None).unwrap();
+        let left = backend.ctx.paths.cores().join("tmp-left");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("server.jar"), "half").unwrap();
+
+        expire_cores(runtime.handle(), cores.clone());
+        until("what was left over is gone", || !left.exists());
+        assert_eq!(cores.totals().0, 1, "the one that is used stays");
     }
 
     #[test]
