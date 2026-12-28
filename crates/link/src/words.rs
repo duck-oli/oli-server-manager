@@ -1,0 +1,524 @@
+//! What is said: a JSON body with its length before it. What is read is checked
+//! as a stranger's: its length, its counts, its names and its addresses.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::jvm;
+use crate::names::{MODRINTH_FILES, is_file_name, is_url_segment};
+
+mod read;
+
+/// The version of the words. One apart still speaks with each other.
+pub const VERSION: u32 = 1;
+/// The oldest version there has been.
+const FIRST_VERSION: u32 = 1;
+/// The longest body that is sent or taken.
+pub const MAX_FRAME: usize = 4 << 20;
+pub const MAX_SERVERS: usize = 200;
+pub const MAX_FILES: usize = 5000;
+/// In characters, of every name and shown text.
+pub const MAX_NAME: usize = 200;
+pub const MAX_PORTS: usize = 32;
+/// The largest file.
+pub const MAX_SIZE: u64 = 2 << 30;
+/// How many options for Java one server recommends.
+pub const MAX_OPTIONS: usize = 100;
+/// What the recommended memory is held to, in MB. The launcher holds it to what
+/// the friend's PC has besides.
+const MIN_MEMORY_MB: u32 = 512;
+const MAX_MEMORY_MB: u32 = 65536;
+/// The longest address of a file or a page.
+const MAX_LINK: usize = 2000;
+/// The longest version of a game or a loader, or id of Modrinth's.
+const MAX_VERSION: usize = 64;
+/// Where a page of CurseForge's is.
+const PAGES: [&str; 2] = ["https://www.curseforge.com/", "https://curseforge.com/"];
+
+/// Which of the two is to be updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Manager,
+    Launcher,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("the other side speaks another version")]
+    Outdated { who: Who },
+    #[error("the message is longer than may be sent")]
+    TooLong,
+    /// What of it, never what was in it.
+    #[error("the message is not taken: {0}")]
+    Bad(&'static str),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// The servers of a manager, as they are now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Told {
+    /// `VERSION` of the manager.
+    pub version: u32,
+    pub servers: Vec<ServerCard>,
+    /// How many servers or ports of what was read this program does not know.
+    /// A newer version says them; so the user is told to update.
+    #[serde(skip_serializing)]
+    pub left_out: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServerCard {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
+    pub game: String,
+    /// The mod loader a friend's game needs.
+    pub loader: Option<Loader>,
+    pub state: State,
+    pub online: u32,
+    /// Where the game can go without this connection, if that is confirmed.
+    pub address: Option<String>,
+    /// What the game and the mods connect to. The first for TCP is the game's.
+    pub ports: Vec<Port>,
+    /// The number of `Pack::list`, which is larger whenever that list changes.
+    pub list: u64,
+}
+
+/// What a server is, as the manager names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Vanilla,
+    Fabric,
+    Forge,
+    NeoForge,
+    Quilt,
+    Paper,
+    Spigot,
+    Purpur,
+    Arclight,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Loader {
+    pub kind: LoaderKind,
+    /// `None` for the newest there is for the game's version.
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoaderKind {
+    Fabric,
+    Quilt,
+    Forge,
+    NeoForge,
+}
+
+/// One this program does not know is read as `Off`: nothing is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Off,
+    Starting,
+    On,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Port {
+    pub number: u16,
+    pub proto: Proto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+/// What a friend's game needs for one server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pack {
+    pub list: u64,
+    pub memory_mb: u32,
+    /// Only what `jvm_allowed` lets through is sent and taken.
+    #[serde(serialize_with = "only_allowed")]
+    pub jvm: Vec<String>,
+    pub modpack: Option<Modpack>,
+    pub files: Vec<File>,
+    /// How many files of what was read this program does not know, as
+    /// `Told::left_out`.
+    #[serde(skip_serializing)]
+    pub left_out: usize,
+    /// Whether something the game may not be without was among them.
+    #[serde(skip_serializing)]
+    pub left_out_needed: bool,
+}
+
+/// The modpack the server was made of, whose settings the friend takes over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Modpack {
+    pub title: String,
+    pub number: Option<String>,
+    pub size: u64,
+    #[serde(serialize_with = "hex::serialize")]
+    pub sha512: [u8; 64],
+    pub from: Source,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct File {
+    pub place: Place,
+    pub name: String,
+    pub title: String,
+    /// The version, as its maker names it.
+    pub number: Option<String>,
+    pub size: u64,
+    #[serde(serialize_with = "hex::serialize")]
+    pub sha512: [u8; 64],
+    /// Whether the game may not be without it.
+    pub must: bool,
+    pub from: Source,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
+    Mod,
+    ResourcePack,
+    Shader,
+}
+
+/// Where a file is taken from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "at", rename_all = "lowercase")]
+pub enum Source {
+    Modrinth {
+        url: String,
+        project: String,
+        version: String,
+    },
+    /// The manager sends it, by its SHA-512.
+    Host,
+    /// The friend takes it from this page of CurseForge's.
+    Web { page: String },
+}
+
+/// What the launcher asks, one on each stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "ask", rename_all = "lowercase")]
+pub enum Ask {
+    Servers,
+    /// `Servers`, and again whenever they change.
+    Watch,
+    Pack {
+        id: String,
+    },
+    /// The bytes of a listed file, from this one on.
+    Bytes {
+        #[serde(serialize_with = "hex::serialize")]
+        sha512: [u8; 64],
+        from: u64,
+    },
+    /// A TCP connection to a port of a server.
+    Game {
+        id: String,
+        port: u16,
+    },
+    /// The datagrams to and from a UDP port of a server.
+    Udp {
+        id: String,
+        port: u16,
+    },
+}
+
+/// The length of the body after this head, which is looked at before anything of
+/// that size is taken from the memory.
+pub fn body_length(head: [u8; 4]) -> Result<usize> {
+    let length = u32::from_be_bytes(head) as usize;
+    if length > MAX_FRAME {
+        return Err(Error::TooLong);
+    }
+    Ok(length)
+}
+
+impl Told {
+    /// The head and the body that are sent.
+    pub fn frame(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        framed(self)
+    }
+
+    fn check(&self) -> Result<()> {
+        limit(self.servers.len(), MAX_SERVERS)?;
+        self.servers.iter().try_for_each(ServerCard::check)?;
+        let ids = self.servers.iter().map(|card| folded(&card.id));
+        ensure(all_apart(ids), "two servers of one id")
+    }
+}
+
+impl ServerCard {
+    fn check(&self) -> Result<()> {
+        ensure(is_id(&self.id), "an id")?;
+        ensure(is_shown(&self.name), "a name")?;
+        ensure(is_version(&self.game), "a version of the game")?;
+        let loader = self.loader.as_ref().and_then(|one| one.version.as_deref());
+        ensure(loader.is_none_or(is_version), "a version of a loader")?;
+        let address = self.address.as_deref();
+        ensure(address.is_none_or(is_address), "an address")?;
+        limit(self.ports.len(), MAX_PORTS)?;
+        ensure(self.ports.iter().all(|port| port.number != 0), "a port")
+    }
+}
+
+impl Pack {
+    /// The head and the body that are sent.
+    pub fn frame(&self) -> Result<Vec<u8>> {
+        limit(jvm::allowed(&self.jvm).len(), MAX_OPTIONS)?;
+        self.check()?;
+        framed(self)
+    }
+
+    /// All but the options, which are sieved rather than refused.
+    fn check(&self) -> Result<()> {
+        limit(self.files.len(), MAX_FILES)?;
+        self.modpack.iter().try_for_each(Modpack::check)?;
+        self.files.iter().try_for_each(File::check)?;
+        let names = self
+            .files
+            .iter()
+            .map(|file| (file.place, folded(&file.name)));
+        ensure(all_apart(names), "two files of one name")
+    }
+}
+
+impl Modpack {
+    fn check(&self) -> Result<()> {
+        ensure(is_shown(&self.title), "a title")?;
+        ensure(self.number.as_deref().is_none_or(is_shown), "a number")?;
+        ensure(self.size <= MAX_SIZE, "a file too large")?;
+        self.from.check()
+    }
+}
+
+impl File {
+    fn check(&self) -> Result<()> {
+        let name = &self.name;
+        let plain = !name.contains(turns);
+        ensure(
+            is_file_name(name) && is_shown(name) && plain,
+            "a name of a file",
+        )?;
+        ensure(is_shown(&self.title), "a title")?;
+        ensure(self.number.as_deref().is_none_or(is_shown), "a number")?;
+        ensure(self.size <= MAX_SIZE, "a file too large")?;
+        self.from.check()
+    }
+}
+
+impl Source {
+    fn check(&self) -> Result<()> {
+        match self {
+            Source::Modrinth {
+                url,
+                project,
+                version,
+            } => {
+                ensure(is_file_of(url, project), "an address of a file")?;
+                let ids = [project, version];
+                let ids = ids
+                    .iter()
+                    .all(|id| is_url_segment(id) && id.len() <= MAX_VERSION);
+                ensure(ids, "an id of Modrinth's")
+            }
+            Source::Host => Ok(()),
+            // It is opened by the shell: nothing that could end the address there.
+            Source::Web { page } => {
+                let page_of_curseforge = PAGES.iter().any(|start| page.starts_with(start))
+                    && page.len() <= MAX_LINK
+                    && page
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && !br#""<>\^`{|}"#.contains(&b));
+                ensure(page_of_curseforge, "an address of a page")
+            }
+        }
+    }
+}
+
+impl Ask {
+    /// The head and the body that are sent.
+    pub fn frame(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        framed(self)
+    }
+
+    fn check(&self) -> Result<()> {
+        match self {
+            Ask::Servers | Ask::Watch => Ok(()),
+            Ask::Pack { id } => ensure(is_id(id), "an id"),
+            Ask::Bytes { from, .. } => ensure(*from <= MAX_SIZE, "a place in a file"),
+            Ask::Game { id, port } | Ask::Udp { id, port } => {
+                ensure(is_id(id), "an id")?;
+                ensure(*port != 0, "a port")
+            }
+        }
+    }
+}
+
+/// Who is to be updated, where the manager says `theirs` and the launcher `ours`.
+fn outdated(theirs: u32, ours: u32) -> Option<Who> {
+    if theirs < FIRST_VERSION {
+        Some(Who::Manager)
+    } else if theirs.abs_diff(ours) <= 1 {
+        None
+    } else if theirs > ours {
+        Some(Who::Launcher)
+    } else {
+        Some(Who::Manager)
+    }
+}
+
+fn framed(message: &impl Serialize) -> Result<Vec<u8>> {
+    let mut frame = vec![0; 4];
+    serde_json::to_writer(&mut frame, message).map_err(|_| Error::Bad("what cannot be written"))?;
+    let length = frame.len() - 4;
+    if length > MAX_FRAME {
+        return Err(Error::TooLong);
+    }
+    frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    Ok(frame)
+}
+
+fn only_allowed<S: Serializer>(options: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    jvm::allowed(options).serialize(serializer)
+}
+
+fn ensure(good: bool, what: &'static str) -> Result<()> {
+    if good { Ok(()) } else { Err(Error::Bad(what)) }
+}
+
+fn limit(count: usize, most: usize) -> Result<()> {
+    ensure(count <= most, "too many")
+}
+
+/// Whether a text can be shown as it is.
+fn is_shown(text: &str) -> bool {
+    text.chars().count() <= MAX_NAME && !text.chars().any(char::is_control)
+}
+
+/// Whether a character turns the direction of writing, so that what follows is
+/// not shown in the order it is in.
+fn turns(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// A text that is only shown, without what `turns`.
+fn unturned(text: &str) -> String {
+    text.chars().filter(|&c| !turns(c)).collect()
+}
+
+/// A name as Windows compares it: each character by itself in upper case, and
+/// then in lower case, which brings together two that are upper case alike.
+fn folded(name: &str) -> String {
+    let upper = |c: char| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(one), None) => one,
+            // Windows has no two letters for one.
+            _ => c,
+        }
+    };
+    name.chars()
+        .map(upper)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn all_apart<T: Eq + std::hash::Hash>(mut items: impl Iterator<Item = T>) -> bool {
+    let mut seen = HashSet::new();
+    items.all(|item| seen.insert(item))
+}
+
+/// Whether the id of a server can be part of the name of a folder.
+fn is_id(id: &str) -> bool {
+    is_file_name(id) && is_shown(id) && !id.contains(turns)
+}
+
+/// Whether `url` is that of a file of `project` on Modrinth:
+/// `data/<project>/versions/<version>/<file>` on its host. In old files what
+/// stands for the version is not its id, so it is not compared.
+fn is_file_of(url: &str, project: &str) -> bool {
+    let Some(path) = url.strip_prefix(MODRINTH_FILES) else {
+        return false;
+    };
+    // What reads an address cuts a space off its end.
+    if url.len() > MAX_LINK || url.ends_with(' ') || url.chars().any(char::is_control) {
+        return false;
+    }
+    // A part that leads up, or ends the path, would make it that of another.
+    let is_part = |part: &str| {
+        let plain = part.to_ascii_lowercase().replace("%2e", ".");
+        !matches!(plain.as_str(), "" | "." | "..") && !part.contains(['\\', '?', '#'])
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(
+        parts[..],
+        ["data", of, "versions", version, file]
+            if of == project && is_part(version) && is_part(file)
+    )
+}
+
+/// Whether a version can be part of the name of a folder and of an address.
+fn is_version(version: &str) -> bool {
+    version.len() <= MAX_VERSION
+        && is_file_name(version)
+        && version.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+- ".contains(&b))
+}
+
+/// A host name or an address, with a port or without. It is given to the game
+/// as an argument, so it cannot begin as an option does.
+fn is_address(address: &str) -> bool {
+    address.len() <= MAX_NAME
+        && address.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
+}
+
+/// A SHA-512 as 128 hex digits.
+mod hex {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut text = String::with_capacity(128);
+        for byte in bytes {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        serializer.serialize_str(&text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let no = || de::Error::custom("not a SHA-512");
+        if text.len() != 128 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(no());
+        }
+        let mut bytes = [0; 64];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).map_err(|_| no())?;
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests;

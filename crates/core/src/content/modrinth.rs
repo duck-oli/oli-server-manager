@@ -24,7 +24,7 @@ use crate::{Error, Result};
 
 const API: &str = "https://api.modrinth.com/v2";
 /// The host files and images are downloaded from.
-const CDN: &str = "https://cdn.modrinth.com/";
+const CDN: &str = mcsm_link::MODRINTH_FILES;
 /// What `/tag/loader` listed on 2026-12-28. A search names the loaders of a
 /// project among its categories.
 const LOADERS: [&str; 29] = [

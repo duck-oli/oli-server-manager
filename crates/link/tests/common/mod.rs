@@ -1,0 +1,261 @@
+//! A manager and friends on this PC, which reach nothing outside of it.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::HashMap,
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
+};
+use mcsm_link::{
+    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Port, Proto, Reachable, Secret,
+    ServerCard, State, Told, VERSION,
+};
+use tokio::{sync::watch, time::timeout};
+
+/// Longer than anything here takes on a busy PC.
+pub const LONG: Duration = Duration::from_secs(20);
+
+pub fn tcp(number: u16) -> Port {
+    Port {
+        number,
+        proto: Proto::Tcp,
+    }
+}
+
+pub fn udp(number: u16) -> Port {
+    Port {
+        number,
+        proto: Proto::Udp,
+    }
+}
+
+pub fn card(id: &str, ports: Vec<Port>) -> ServerCard {
+    ServerCard {
+        id: id.into(),
+        name: id.into(),
+        kind: Kind::Vanilla,
+        game: "1.21.1".into(),
+        loader: None,
+        state: State::On,
+        online: 0,
+        address: None,
+        ports,
+        list: 1,
+    }
+}
+
+pub fn told(servers: Vec<ServerCard>) -> Told {
+    Told {
+        version: VERSION,
+        servers,
+        left_out: 0,
+    }
+}
+
+/// What the manager would answer.
+pub struct TestDoor {
+    pub secret: Mutex<Secret>,
+    pub told: watch::Sender<Told>,
+    pub packs: Mutex<HashMap<String, Pack>>,
+    pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
+    pub reach: Mutex<HashMap<String, Reachable>>,
+    pub kept: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
+    /// A port is named once, and is gone when it is asked again.
+    pub once: AtomicBool,
+    /// Each look for a file waits for a word from here, if there is one.
+    pub hold: Mutex<Option<Arc<Mutex<mpsc::Receiver<()>>>>>,
+    /// How many look for a file, and how many did at most.
+    pub looking: AtomicUsize,
+    pub most: AtomicUsize,
+}
+
+impl TestDoor {
+    pub fn new() -> Arc<TestDoor> {
+        Arc::new(TestDoor {
+            secret: Mutex::new(Secret::new([7; 32])),
+            told: watch::Sender::new(told(vec![])),
+            packs: Mutex::default(),
+            files: Mutex::default(),
+            reach: Mutex::default(),
+            kept: Mutex::default(),
+            once: AtomicBool::new(false),
+            hold: Mutex::default(),
+            looking: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        })
+    }
+
+    /// With one server that has these ports.
+    pub fn with(ports: Vec<Port>) -> Arc<TestDoor> {
+        let door = TestDoor::new();
+        door.told
+            .send_replace(told(vec![card("one", ports.clone())]));
+        let reachable = Reachable::new(1, None, ports);
+        door.reach.lock().unwrap().insert("one".into(), reachable);
+        door
+    }
+
+    pub fn list(&self, sha512: [u8; 64], path: PathBuf) {
+        self.files.lock().unwrap().insert(sha512, path);
+    }
+}
+
+#[async_trait::async_trait]
+impl Door for TestDoor {
+    fn secret(&self) -> Secret {
+        *self.secret.lock().unwrap()
+    }
+
+    fn servers(&self) -> watch::Receiver<Told> {
+        self.told.subscribe()
+    }
+
+    async fn pack(&self, id: &str) -> Option<Pack> {
+        self.packs.lock().unwrap().get(id).cloned()
+    }
+
+    fn bytes(&self, sha512: [u8; 64]) -> Option<fs::File> {
+        let now = self.looking.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(hold) = hold {
+            hold.lock().unwrap().recv().ok();
+        }
+        self.looking.fetch_sub(1, Ordering::SeqCst);
+        let path = self.files.lock().unwrap().get(&sha512).cloned()?;
+        fs::File::open(path).ok()
+    }
+
+    fn ports(&self, id: &str) -> Option<Reachable> {
+        let mut reach = self.reach.lock().unwrap();
+        let reachable = reach.get(id).cloned();
+        if self.once.load(Ordering::SeqCst) {
+            reach.remove(id);
+        }
+        reachable
+    }
+
+    fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {
+        self.kept.lock().unwrap().clone()
+    }
+
+    fn keep_address(&self, friend: [u8; 32], address: Ipv4Addr) {
+        self.kept.lock().unwrap().insert(friend, address);
+    }
+}
+
+pub fn host_key() -> Key {
+    Key::new([1; 32])
+}
+
+pub async fn open(door: &Arc<TestDoor>) -> Host {
+    open_at(door, 0).await
+}
+
+pub async fn open_at(door: &Arc<TestDoor>, port: u16) -> Host {
+    Host::open(host_key(), door.clone(), Net::Here { host: port })
+        .await
+        .unwrap()
+}
+
+pub fn invite(door: &TestDoor) -> Invite {
+    Invite {
+        host: host_key().id(),
+        secret: *door.secret.lock().unwrap(),
+    }
+}
+
+pub fn dial(seed: u8, invite: Invite, host: &Host) -> Friend {
+    let net = Net::Here { host: host.port() };
+    Friend::dial(Key::new([seed; 32]), invite, net)
+}
+
+/// A friend who is in.
+pub async fn join(seed: u8, door: &TestDoor, host: &Host) -> Friend {
+    let friend = dial(seed, invite(door), host);
+    until(&friend, Linked::Direct).await;
+    friend
+}
+
+pub async fn until(friend: &Friend, wanted: Linked) {
+    let mut state = friend.state();
+    let seen = timeout(LONG, state.wait_for(|state| *state == wanted)).await;
+    let Ok(Ok(_)) = seen else {
+        panic!("{wanted:?} did not come: {:?}", *friend.state().borrow());
+    };
+}
+
+/// Until `done` holds.
+pub async fn wait(what: &str, mut done: impl FnMut() -> bool) {
+    let waited = timeout(LONG, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(waited.await.is_ok(), "{what}");
+}
+
+/// A program that is not the launcher but knows how to connect.
+pub struct Stranger {
+    pub endpoint: Endpoint,
+    pub connection: Connection,
+}
+
+impl Stranger {
+    pub async fn connect(host: &Host) -> Stranger {
+        let net = Net::Here { host: 0 };
+        let endpoint = net.raw(&Key::generate()).await.unwrap();
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port()));
+        let id = EndpointId::from_bytes(&host_key().id()).unwrap();
+        let address = EndpointAddr::new(id).with_ip_addr(at);
+        let connection = endpoint.connect(address, b"oli/1").await.unwrap();
+        Stranger {
+            endpoint,
+            connection,
+        }
+    }
+
+    pub async fn say(&self, bytes: &[u8]) -> (SendStream, RecvStream) {
+        let (mut send, recv) = self.connection.open_bi().await.unwrap();
+        send.write_all(bytes).await.unwrap();
+        (send, recv)
+    }
+
+    /// One who has shown the secret, and asked for the servers with it.
+    pub async fn inside(host: &Host, door: &TestDoor) -> Stranger {
+        let stranger = Stranger::connect(host).await;
+        let (_, mut recv) = stranger.say(&first(door)).await;
+        assert!(!recv.read_to_end(1 << 20).await.unwrap().is_empty());
+        stranger
+    }
+
+    /// How it was thrown out, in full.
+    pub async fn thrown_out(&self) -> String {
+        let reason = timeout(LONG, self.connection.closed()).await.unwrap();
+        let ConnectionError::ApplicationClosed(_) = reason else {
+            panic!("not closed by the host: {reason:?}");
+        };
+        format!("{reason:?}")
+    }
+}
+
+/// The secret, and the first thing that is asked.
+pub fn first(door: &TestDoor) -> Vec<u8> {
+    let secret = *door.secret.lock().unwrap();
+    let mut bytes = secret.bytes().to_vec();
+    bytes.extend(Ask::Servers.frame().unwrap());
+    bytes
+}
