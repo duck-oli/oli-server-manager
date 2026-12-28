@@ -8,7 +8,7 @@ MCSM_ACCEPT_EULA=yes cargo test -p mcsm-manager --release --test live_stop -- --
 ```
 
 - `MCSM_LIVE_DIR`로 임시 폴더를, `MCSM_LIVE_HOLD`로 “이 파일이 있는 동안 서버를 켜지 않기”를 정할 수 있습니다.
-- Spigot 시험은 `JAVA_TOOL_OPTIONS=-Duser.home=…`으로 BuildTools의 `.m2`를 임시 폴더에 두고 돌렸습니다.
+- Spigot의 빌드(BuildTools)는 사용자 폴더의 `.m2`에 씁니다. 임시 폴더로 돌리려고 `JAVA_TOOL_OPTIONS`를 줬지만 앱이 그 변수를 지우고 실행해 먹지 않았습니다. 이번 시험이 `%USERPROFILE%\.m2\repository\org\spigotmc`에 더한 것은 지우지 않았습니다.
 - 손으로 하는 시험 셋(`back_by_hand`, `clock_by_hand`, 앞 시험이 남긴 폴더가 필요)은 이름을 정해 하나씩 돌립니다.
 - 표시는 지상(금 블록), 네더(에메랄드), 엔드(우는 흑요석)에 `setblock`으로 남기고, 게임 규칙, 시각, 시드, 천둥과 함께 다시 읽었습니다.
 
