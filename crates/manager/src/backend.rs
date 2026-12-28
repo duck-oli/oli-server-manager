@@ -74,6 +74,8 @@ const OUTLOOK_INTERVAL: Duration = Duration::from_secs(1);
 /// Names the servers that stopped and are still to be backed up for that, one a
 /// line.
 const NOTE_FILE: &str = "backup-on-start.txt";
+/// How long after a note could not be written it is tried again while Windows ends.
+const NOTE_AGAIN: Duration = Duration::from_millis(250);
 /// Follows the name of one that did not end in order, or of which that is not known.
 const UNCLEAN: &str = "\tunclean";
 
@@ -751,6 +753,9 @@ impl CoreBackend {
         let work = runtime.spawn(async move {
             let whole = starting.recover().await;
             look_ahead(&working, &looking).await;
+            if whole {
+                starting.note_unseen().await;
+            }
             starting.ready.send_replace(true);
             // What Windows left out when it ended, beside the schedules. Not
             // from folders of which it is not known whether they are whole.
@@ -1023,32 +1028,33 @@ impl Backend for CoreBackend {
             starts.send_replace(());
         }
         let (supervisor, joined) = (self.supervisor.clone(), self.joined.clone());
+        let began = std::time::Instant::now();
         let task = self.runtime.spawn(async move {
-            let began = std::time::Instant::now();
-            let running = supervisor.running();
-            // On the disk before any of them is told to stop: Windows may end
-            // the app the moment they have, and whoever sees one end from now
-            // on passes over its backup.
-            let noting = joined.clone();
-            let noted = tokio::task::spawn_blocking(move || noting.leave_note(running));
-            if noted.await.is_err() {
-                tracing::warn!("the servers to back up were not noted");
-            }
-            let left = limit.saturating_sub(began.elapsed());
             let mut stopping = std::pin::pin!(supervisor.stop_all());
             // Windows may have gone on meanwhile, and a server may have been
             // started since: then nothing is stopped. Every server is told to
             // stop before the end can be called off, so none that is started
             // after that is among them.
-            let told = {
+            let (running, told) = {
                 let still_ends = locked(&joined.session);
                 if !*still_ends {
                     return;
                 }
                 #[cfg(test)]
                 joined.stops_begun.fetch_add(1, Ordering::SeqCst);
+                let running = supervisor.running();
                 let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                stopping.as_mut().poll(&mut context)
+                (running, stopping.as_mut().poll(&mut context))
+            };
+            // Beside it: a disk that hangs does not keep a server from saving its
+            // world. Whoever sees one end from now on passes over its backup.
+            let leaving = joined.clone();
+            let noted = async {
+                let left = tokio::task::spawn_blocking(move || leaving.leave_note(running));
+                if left.await.is_err() {
+                    tracing::warn!("the servers to back up were not noted");
+                }
+                joined.until_noted().await;
             };
             let stopped = async {
                 if told.is_pending() {
@@ -1056,9 +1062,12 @@ impl Backend for CoreBackend {
                 }
                 // One that ended just before is noted by whoever sees to its end.
                 joined.until_all_seen_to().await;
+                joined.until_noted().await;
             };
-            if tokio::time::timeout(left, stopped).await.is_err() {
-                tracing::warn!("some servers have not stopped yet");
+            let all = async { tokio::join!(noted, stopped) };
+            let left = limit.saturating_sub(began.elapsed());
+            if tokio::time::timeout(left, all).await.is_err() {
+                tracing::warn!("some servers have not stopped yet, or are not noted");
             }
         });
         Box::pin(async move {
@@ -1774,6 +1783,14 @@ struct Owed {
     clean: bool,
 }
 
+/// The note of the servers to back up. What is on the disk is only read once: if it
+/// cannot be written, this is what holds.
+#[derive(Default)]
+struct Noted {
+    owed: Option<Vec<Owed>>,
+    is_unwritten: bool,
+}
+
 /// The servers a note names, none if there is no note.
 fn read_owed(file: &Path) -> Vec<Owed> {
     let noted = std::fs::read_to_string(file).unwrap_or_default();
@@ -1910,7 +1927,7 @@ struct Joined {
     /// the run before ended and takes the place of the next.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held by whoever reads and writes the note of the servers to back up.
-    noting: Mutex<()>,
+    noting: Mutex<Noted>,
     /// Those the note names whose backup failed since the app was started: the next
     /// start tries again, or any automatic backup that succeeds makes up for it.
     unmet: Mutex<HashSet<String>>,
@@ -2404,22 +2421,66 @@ impl Joined {
 
     /// Changes which servers the note names. Without any there is no note.
     fn change_note<T>(&self, change: impl FnOnce(&mut Vec<Owed>) -> T) -> T {
-        let _noting = locked(&self.noting);
+        let noting = &mut *locked(&self.noting);
         let file = self.ctx.paths.state.join(NOTE_FILE);
-        let before = read_owed(&file);
-        let mut noted = before.clone();
-        let changed = change(&mut noted);
-        let written = if noted == before {
-            Ok(())
-        } else if noted.is_empty() {
-            std::fs::remove_file(&file).map_err(of_windows)
+        let noted = noting.owed.get_or_insert_with(|| read_owed(&file));
+        let before = noted.clone();
+        let changed = change(noted);
+        if *noted == before && !noting.is_unwritten {
+            return changed;
+        }
+        let written = if noted.is_empty() {
+            match std::fs::remove_file(&file) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                removed => removed.map_err(of_windows),
+            }
         } else {
-            write_atomic(&file, note_of(&noted).as_bytes())
+            write_atomic(&file, note_of(noted).as_bytes())
         };
+        noting.is_unwritten = written.is_err();
         if written.is_err() {
             tracing::warn!("cannot note which servers are still to be backed up");
         }
         changed
+    }
+
+    /// Returns once the note is on the disk as it is to be, however often that takes.
+    async fn until_noted(&self) {
+        while let Some(joined) = self.me.upgrade() {
+            let writing = move || {
+                joined.change_note(|_| ());
+                !locked(&joined.noting).is_unwritten
+            };
+            if tokio::task::spawn_blocking(writing).await.unwrap_or(true) {
+                return;
+            }
+            tokio::time::sleep(NOTE_AGAIN).await;
+        }
+    }
+
+    /// Notes the servers whose last run ended with no app to see it and that no note
+    /// names: Windows ended, and there was no time or no way to write it.
+    async fn note_unseen(&self) {
+        let Some(joined) = self.me.upgrade() else {
+            return;
+        };
+        let noting = move || {
+            let unseen = joined.supervisor.ended_unseen();
+            joined.change_note(|noted| {
+                for id in &unseen {
+                    if !noted.iter().any(|one| one.id == *id) {
+                        noted.push(Owed {
+                            id: id.clone(),
+                            clean: false,
+                        });
+                    }
+                }
+            });
+            for id in &unseen {
+                joined.supervisor.end_is_known(id);
+            }
+        };
+        let _ = tokio::task::spawn_blocking(noting).await;
     }
 
     /// Whether a server is listed and to be backed up when it stops. `None` if that
@@ -2445,17 +2506,30 @@ impl Joined {
     }
 
     /// Writes down which of these servers are backed up when they stop, for the
-    /// next start of the app: Windows ends, and there is no time for it now. How they
-    /// end is not known yet.
+    /// next start of the app: Windows ends, and there is no time for it now. How those
+    /// end that still run is not known yet.
     fn leave_note(&self, running: Vec<String>) {
         let plans = &self.ctx.plans;
         // If that cannot be read now, the next start looks again.
         let on_stop = |id: &String| plans.get(id).map_or(true, |plans| plans.backup.on_stop);
-        let owed: Vec<String> = running.into_iter().filter(on_stop).collect();
+        let ids: Vec<String> = running.into_iter().filter(on_stop).collect();
         self.change_note(|noted| {
-            owed.iter().for_each(|id| self.is_noted_anew(id));
-            noted.retain(|one| !owed.contains(&one.id));
-            noted.extend(owed.into_iter().map(|id| Owed { id, clean: false }));
+            // Windows went on: whoever sees one end sees to its backup again.
+            if !*locked(&self.session) {
+                return;
+            }
+            for id in ids {
+                let now = self.state_of(&id).borrow().clone();
+                let has_ended = now.state.is_off() && now.last_run.is_some();
+                let clean = has_ended && now.state == RunState::Stopped;
+                // As in `see_to_ends`.
+                if has_ended && (now.killed || !clean && !now.asked) {
+                    continue;
+                }
+                self.is_noted_anew(&id);
+                noted.retain(|one| one.id != id);
+                noted.push(Owed { id, clean });
+            }
         });
     }
 
@@ -3370,6 +3444,14 @@ mod tests {
         read_owed(file).into_iter().map(|owed| owed.id).collect()
     }
 
+    /// Has Windows begin to end while these run, as far as the note goes.
+    fn windows_ends(backend: &CoreBackend, running: &[&str]) {
+        let before = std::mem::replace(&mut *locked(&backend.joined.session), true);
+        let running = running.iter().map(|id| id.to_string()).collect();
+        backend.joined.leave_note(running);
+        *locked(&backend.joined.session) = before;
+    }
+
     fn automatic(backend: &CoreBackend, id: &str) -> Vec<backup::BackupInfo> {
         gpui_kit::block_on(backend.backups(id))
             .unwrap()
@@ -3540,9 +3622,7 @@ mod tests {
             add_with_world(&backend, &temp.path().join("b"), "b", false);
             started(&backend);
             // Windows ends while both run.
-            backend
-                .joined
-                .leave_note(vec!["a".to_string(), "b".to_string()]);
+            windows_ends(&backend, &["a", "b"]);
             assert_eq!(read_note(&note), ["a"], "only the one that is backed up");
             gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
             assert!(*locked(&backend.joined.session));
@@ -3568,7 +3648,7 @@ mod tests {
 
         // Windows goes on after all: what was left out is done now.
         *locked(&backend.joined.session) = true;
-        backend.joined.leave_note(vec!["a".to_string()]);
+        windows_ends(&backend, &["a"]);
         backend.session_goes_on();
         until("it is made up for", || automatic(&backend, "a").len() == 2);
         assert!(!*locked(&backend.joined.session));
@@ -3713,21 +3793,85 @@ mod tests {
 
     #[test]
     fn nothing_is_stopped_once_windows_goes_on() {
-        let (temp, _runtime, backend) = core();
-        add(&backend, &temp.path().join("a"), "a");
-        started(&backend);
-        // The note is still being written when Windows calls the end off.
-        let noting = backend.joined.noting.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        // Nothing of it runs before this runtime is told to.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        // Nobody was told to stop when Windows calls the end off.
         let stopping = backend.stop_all(Duration::from_secs(5));
         backend.session_goes_on();
-        drop(noting);
-        gpui_kit::block_on(stopping);
+        runtime.block_on(stopping);
         let begun = backend.joined.stops_begun.load(Ordering::SeqCst);
         assert_eq!(begun, 0, "a server started since would be stopped");
 
         // An end that stays one stops them.
-        gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
+        runtime.block_on(backend.stop_all(Duration::from_secs(5)));
         assert_eq!(backend.joined.stops_begun.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_disk_that_hangs_holds_up_neither_the_stop_nor_the_end() {
+        let (_temp, runtime, backend) = core();
+        started(&backend);
+        let noting = backend.joined.noting.lock().unwrap();
+        let stopping = runtime.spawn(backend.stop_all(Duration::from_secs(1)));
+        until("they are told to stop", || {
+            backend.joined.stops_begun.load(Ordering::SeqCst) == 1
+        });
+        until("the end goes on", || stopping.is_finished());
+        drop(noting);
+    }
+
+    #[test]
+    fn a_note_that_could_not_be_written_is_tried_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        std::fs::create_dir(&note).unwrap();
+        *locked(&backend.joined.session) = true;
+        ends(&backend, &states, 1, 0, (true, false));
+        let stopping = runtime.spawn(backend.stop_all(Duration::from_secs(20)));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!stopping.is_finished(), "there is time left");
+        std::fs::remove_dir(&note).unwrap();
+        runtime.block_on(stopping).unwrap();
+        assert_eq!(read_note(&note), ["a"]);
+
+        // Without a note it is made up for all the same if Windows goes on.
+        std::fs::remove_file(&note).unwrap();
+        backend.session_goes_on();
+        until("it is backed up", || automatic(&backend, "a").len() == 1);
+    }
+
+    #[test]
+    fn a_server_whose_end_no_one_saw_is_backed_up_at_the_next_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths_in(&temp);
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        for (id, on_stop) in [("a", true), ("b", false), ("c", true)] {
+            add_with_world(&backend, &temp.path().join(id), id, on_stop);
+        }
+        started(&backend);
+        drop(backend);
+        // Windows ended with no note of it.
+        let ends = r#"{"a":"unseen","b":"unseen","c":"bad"}"#;
+        std::fs::write(paths.state.join("not-ended.json"), ends).unwrap();
+        for _ in 0..2 {
+            let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+            started(&backend);
+            let made = ["a", "b", "c"].map(|id| automatic(&backend, id).len());
+            assert_eq!(made, [1, 0, 0], "once, and not after a crash");
+        }
     }
 
     #[test]
@@ -4039,7 +4183,7 @@ mod tests {
             "{jobs:?}"
         );
         // Windows ends: whether it is wanted is looked at by the next start.
-        backend.joined.leave_note(vec!["a".to_string()]);
+        windows_ends(&backend, &["a"]);
         assert_eq!(read_note(&backend.ctx.paths.state.join(NOTE_FILE)), ["a"]);
     }
 
@@ -4103,7 +4247,7 @@ mod tests {
         add_with_world(&backend, &temp.path().join("a"), "a", true);
         started(&backend);
         // One of the running server is made while Windows begins to end.
-        backend.joined.leave_note(vec!["a".to_string()]);
+        windows_ends(&backend, &["a"]);
         let cause = Cause::Every { minutes: 180 };
         let hands: &dyn Hands = &*backend.joined;
         runtime.block_on(hands.backup("a", cause)).unwrap();
@@ -4316,7 +4460,7 @@ mod tests {
         runtime.block_on(joined.note("a", None));
         joined.ended_to_start_again("a", Some(3), false);
         ends(&backend, &states, 3, 0, (true, false));
-        joined.leave_note(vec!["a".to_string()]);
+        windows_ends(&backend, &["a"]);
         states.send_replace(snapshot(RunState::Running { since }, 4));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(read_note(&note), ["a"]);
@@ -4347,7 +4491,7 @@ mod tests {
         });
         set.unwrap();
         *locked(&backend.joined.session) = true;
-        backend.joined.leave_note(vec!["a".to_string()]);
+        windows_ends(&backend, &["a"]);
         assert_eq!(owed(), "a\tunclean");
         runtime.block_on(backend.joined.after_stop("a", 1, true));
         assert_eq!(owed(), "a");

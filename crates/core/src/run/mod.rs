@@ -475,6 +475,19 @@ impl Supervisor {
         self.shared.ends.is_bad(id)
     }
 
+    /// The servers that are off by now and whose last run ended while no app was there
+    /// to see it, until [`Self::end_is_known`].
+    pub fn ended_unseen(&self) -> Vec<String> {
+        let mut unseen = self.shared.ends.unseen();
+        unseen.retain(|id| self.state(id).borrow().state.is_off());
+        unseen
+    }
+
+    /// Whoever asked for `ended_unseen` has done what there was to do for it.
+    pub fn end_is_known(&self, id: &str) {
+        self.has_other_world(id, true);
+    }
+
     /// Another world was put in the place of that of a server that is off.
     pub(crate) fn has_other_world(&self, id: &str, is_bad: bool) {
         self.slot(id).has_other_world(is_bad);
