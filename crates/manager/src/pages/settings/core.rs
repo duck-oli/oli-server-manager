@@ -31,7 +31,7 @@ use mcsm_ui::{
 
 use super::{SettingsPage, copy::COPYING, remove::once, run::note};
 use crate::{
-    app::{AppModel, CoreDemo, CoreDone, CoreOp},
+    app::{AppModel, CoreDemo, CoreDone, CoreOp, WAITS, Wanted},
     backend::CoreSeen,
     downloads::{backup_doing, can_cancel},
     messages::{Notice, explain},
@@ -544,9 +544,12 @@ impl SettingsPage {
             notes.push(note("core-undo-away", AWAY).text_color(color::WAIT));
         }
         notes.extend(held.map(|why| note("core-unheld", why).text_color(color::WAIT)));
+        let asked = Wanted::Core(self.server.clone().unwrap_or_default());
+        let waits = self.model.read(cx).asks_rights(&asked);
         let change = button("change-core", "바꾸기", BtnStyle::Secondary)
             .name(CHANGE_NAME)
             .disabled(held.is_some())
+            .turns(waits, WAITS)
             .when_some(held, |this, why| this.reason(why))
             .on_click(cx.listener(|page, _, window, cx| page.ask_core(false, window, cx)));
         let control = div()

@@ -213,7 +213,7 @@ fn set_up_as(app: &str, base: &Paths, how: &str, args: &[OsString], check: Check
                 told(check(), one)
             } else {
                 allow(check, one, |folder| {
-                    rights::allow(base, folder, Use::Program)
+                    rights::allow(base, folder, Use::Program, None)
                 })
             }
         }

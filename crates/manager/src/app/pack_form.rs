@@ -92,6 +92,9 @@ pub(crate) struct PackForm {
     /// What is under way for the latest one. Dropping it gives it up.
     looking: Option<Task<()>>,
     records: HashMap<u64, Record>,
+    /// What was said when [서버 만들기] was pressed and the folder of the
+    /// servers could not be used for lack of rights.
+    refused: Option<Notice>,
     /// In MB, once Windows was asked.
     memory_total: Option<u32>,
     _catalog: Task<()>,
@@ -198,6 +201,7 @@ impl PackForm {
             asked: 0,
             looking: None,
             records: HashMap::new(),
+            refused: None,
             memory_total: None,
             _catalog: catalog,
         }
@@ -232,6 +236,16 @@ impl PackForm {
         self.asked += 1;
         self.looking = None;
         self.chosen = None;
+        self.refused = None;
+        cx.notify();
+    }
+
+    pub(crate) fn refused(&self) -> Option<&Notice> {
+        self.refused.as_ref()
+    }
+
+    pub(crate) fn set_refused(&mut self, refused: Option<Notice>, cx: &mut Context<Self>) {
+        self.refused = refused;
         cx.notify();
     }
 
@@ -290,6 +304,7 @@ impl PackForm {
     fn begin(&mut self, title: String, project: Option<String>, file: Option<PathBuf>) -> u64 {
         self.asked += 1;
         self.looking = None;
+        self.refused = None;
         self.chosen = Some(Chosen {
             title,
             project,

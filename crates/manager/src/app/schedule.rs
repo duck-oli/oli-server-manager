@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{AppModel, Notification};
+use super::{AppModel, Notification, Wanted};
 use crate::{
     backend::{ScheduleChange, Template, apply_schedule_change},
     messages::{Notice, explain, explain_run_failure, kind_of},
@@ -453,7 +453,14 @@ impl AppModel {
                 let Ok(Some((plan, take_along))) = next else {
                     break;
                 };
-                let set = backend.set_backup_plan(&of, plan, take_along).await;
+                let Ok(set) = this.update(cx, |model, cx| {
+                    let (backend, id) = (backend.clone(), of.clone());
+                    let work = move || backend.set_backup_plan(&id, plan.clone(), take_along);
+                    model.with_rights(Wanted::BackupPlan(of.clone()), work, cx)
+                }) else {
+                    break;
+                };
+                let set = set.await;
                 let stored = backend.plans(&of).await.ok();
                 let more = this.update(cx, |model, cx| {
                     model.backup_plan_written(&of, set, stored, cx)

@@ -48,6 +48,7 @@ use mcsm_core::{
     },
     provider::{Build, Channel, GameVersion},
     reach::{Found as FoundOutside, Held},
+    rights::{Need, Use},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
     store::{AppSettings, CloseBehavior},
@@ -74,7 +75,9 @@ mod own;
 mod packs;
 mod people;
 mod reach;
+mod rights;
 pub use reach::DEMO_OUTSIDE;
+pub use rights::RightsAnswer;
 
 pub use config::ConfigCall;
 pub use files::FileCall;
@@ -88,6 +91,10 @@ pub enum Call {
     ChangeConnection(String, ConnectionChange),
     /// The last says whether rules that block the Java are switched off.
     Allow(String, bool),
+    /// Windows asks for a folder.
+    AllowFolder(PathBuf, Use),
+    /// The automatic backup that failed as this job is made anew.
+    BackUpAgain(String, u64),
     /// Who has the ports of the server is looked at, before it is started.
     PortsHeld(String),
     /// The server and what was asked to become of its contents.
@@ -280,6 +287,7 @@ struct Inner {
     packs: packs::DemoPacks,
     people: people::DemoPeople,
     reach: reach::DemoReach,
+    rights: rights::DemoRights,
 }
 
 #[derive(Default)]
@@ -1360,6 +1368,16 @@ impl DemoBackend {
         self.update_job(id, |job| job.state = JobState::Failed(Arc::new(error)));
     }
 
+    /// The next install ends and is gone before the screens have seen its job.
+    pub fn end_next_job_unseen(&self) {
+        self.lock().adding.unseen = true;
+    }
+
+    /// The number of the job that was begun last.
+    pub fn last_job(&self) -> u64 {
+        self.lock().next_job + 100
+    }
+
     /// The lines the installer of a job printed.
     pub fn set_output(&self, id: u64, lines: Vec<String>) {
         self.lock().adding.output.insert(id, lines);
@@ -2251,6 +2269,8 @@ struct Adding {
     imports: Vec<ImportRequest>,
     output: HashMap<u64, Vec<String>>,
     script: Option<Script>,
+    /// The next install is gone before the screens see it.
+    unseen: bool,
 }
 
 /// The folder that `--demo folder` looks into.
@@ -2623,6 +2643,9 @@ impl Backend for DemoBackend {
 
     fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>> {
         self.call(Call::Relist(dir.clone()));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let (saved, held) = {
             let inner = self.lock();
             let held = inner
@@ -2662,6 +2685,10 @@ impl Backend for DemoBackend {
         let id = self.add_job(&request.name);
         self.lock().adding.installs.push(request);
         self.scripted(id);
+        if std::mem::take(&mut self.lock().adding.unseen) {
+            self.jobs
+                .send_modify(|jobs| jobs.retain(|job| job.id != id));
+        }
         id
     }
 
@@ -2844,6 +2871,7 @@ impl Backend for DemoBackend {
                 writable: true,
                 one_drive: false,
                 own: false,
+                rights: Need::Nothing,
             }),
         )
     }
@@ -2900,6 +2928,30 @@ impl Backend for DemoBackend {
         reach::allow(self, id, over_block)
     }
 
+    fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>> {
+        ready(self.checked_rights(&folder, what))
+    }
+
+    fn allow_folder(&self, folder: PathBuf, what: Use, _: Option<isize>) -> Fut<Result<()>> {
+        self.prompted(folder, what)
+    }
+
+    fn check_backup_folder(&self, _: &str) -> Fut<Result<()>> {
+        ready(self.refused_for_rights().map_or(Ok(()), Err))
+    }
+
+    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>> {
+        self.call(Call::BackUpAgain(id.to_string(), job));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
+        self.backed(id, |overview, number| {
+            let info = made_up(number, Cause::OnStop, String::new());
+            overview.auto.backups.insert(0, info.clone());
+            Auto::Made(info)
+        })
+    }
+
     fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
         self.call(Call::Open(id.to_string(), place));
         ready(self.lock().open_error.take().map_or(Ok(()), Err))
@@ -2948,6 +3000,9 @@ impl Backend for DemoBackend {
 
     fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>> {
         self.call(Call::MovePlace(kind, to));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let mut inner = self.lock();
         let moved = inner.move_error.take().map_or(Ok(()), Err);
         past(
@@ -3192,6 +3247,9 @@ impl Backend for DemoBackend {
     ) -> Fut<Result<()>> {
         self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen.clone()));
         self.call(Call::CoreMayStop(id.to_string(), may_stop));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let mut inner = self.lock();
         let held = inner.backups.held_core_change.as_ref();
         let gate = held.map(watch::Sender::subscribe);
@@ -3363,6 +3421,9 @@ impl Backend for DemoBackend {
     }
 
     fn can_update_pack(&self, id: &str, _: Source) -> Fut<CanUpdate> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(CanUpdate::No(refused));
+        }
         self.can_update(id)
     }
 
@@ -3373,6 +3434,9 @@ impl Backend for DemoBackend {
         agreed: Vec<Concern>,
         may_stop: bool,
     ) -> Fut<Result<PackChanged>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.updated(id, to, agreed, may_stop)
     }
 
@@ -3421,10 +3485,16 @@ impl Backend for DemoBackend {
     }
 
     fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.changed_by(id, edits)
     }
 
     fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<ContentTold>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.taken_back(id, change)
     }
 
@@ -3495,6 +3565,9 @@ impl Backend for DemoBackend {
     }
 
     fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.world_used(id, name, may_stop)
     }
 
@@ -3512,6 +3585,9 @@ impl Backend for DemoBackend {
 
     fn back_up(&self, id: &str, note: String) -> Fut<Result<FullMade>> {
         self.call(Call::BackUp(id.to_string(), note.clone()));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let links = self.lock().backups.links_left_out;
         self.backed(id, |overview, number| {
             let info = made_up(number, Cause::Manual, note);
@@ -3526,6 +3602,9 @@ impl Backend for DemoBackend {
 
     fn back_up_auto(&self, id: &str, cause: Cause) -> Fut<Result<Auto>> {
         self.call(Call::BackUpAuto(id.to_string(), cause.clone()));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.backed(id, |overview, number| {
             let info = made_up(number, cause, String::new());
             overview.auto.backups.insert(0, info.clone());
@@ -3626,6 +3705,9 @@ impl Backend for DemoBackend {
             plan.clone(),
             take_along,
         ));
+        if let Some(refused) = self.refused_for_rights() {
+            return self.held(ready(Err(refused)));
+        }
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
             drop(inner);

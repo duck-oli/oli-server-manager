@@ -560,6 +560,9 @@ fn every_error() -> Vec<Error> {
         Error::RightsNotTaken,
         Error::RightsNotPutBack,
         Error::RightsDeclined,
+        Error::Changing(name()),
+        Error::RunSince(name()),
+        Error::RunsElsewhere(name()),
     ]
     .into_iter()
     .chain(
@@ -671,6 +674,13 @@ fn what_is_said_about_the_rights_of_a_folder_is_the_table_of_the_design() {
         "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다. 다시 시도하거나 다른 폴더를 고르세요."
     );
     assert_ne!(said(Error::RightsDeclined), said(Error::Cancelled));
+}
+
+#[test]
+fn a_schedule_that_failed_for_rights_says_so_in_a_few_words() {
+    let said = mcsm_manager::messages::explain_run_failure;
+    assert_eq!(said("NeedsRights"), "관리자 권한 필요");
+    assert_eq!(said("NoRights"), "쓸 수 없는 폴더");
 }
 
 #[test]

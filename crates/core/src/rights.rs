@@ -494,8 +494,8 @@ fn writable_elsewhere(folder: &Path) -> bool {
 }
 
 /// Has an administrator give the user `folder`, if [`need`] says that it takes
-/// one. Windows asks for it, and this waits for the end: not for the thread that
-/// draws.
+/// one. Windows asks for it, in front of the window `owner`, and this waits for
+/// the end: not for the thread that draws.
 ///
 /// `Error::RightsDeclined` if the user said no to Windows, `Error::NoRights` for
 /// a folder that is never given, and `Error::RightsNotTaken` if the folder still
@@ -507,9 +507,9 @@ fn writable_elsewhere(folder: &Path) -> bool {
 /// the run made new, with nothing in it, is removed again by the app, which tries
 /// that once. If the run itself could not take back what it had begun, that is
 /// `Error::RightsNotPutBack`.
-pub fn allow(paths: &Paths, folder: &Path, what: Use) -> Result<()> {
+pub fn allow(paths: &Paths, folder: &Path, what: Use, owner: Option<isize>) -> Result<()> {
     allow_with(paths, folder, what, grant::this_pc, |line| {
-        elevated::run(line, WAIT, None)
+        elevated::run(line, WAIT, owner)
     })
 }
 
@@ -893,7 +893,7 @@ mod tests {
             for what in Use::ALL {
                 assert_eq!(need(&paths, &folder, what), Need::Nothing);
                 // And Windows is not asked.
-                assert!(allow(&paths, &folder, what).is_ok());
+                assert!(allow(&paths, &folder, what, None).is_ok());
             }
         }
         // Trying left nothing there.

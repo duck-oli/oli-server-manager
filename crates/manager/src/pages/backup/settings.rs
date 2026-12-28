@@ -24,7 +24,7 @@ use mcsm_ui::{
 
 use super::BackupPage;
 use crate::{
-    app::AppModel,
+    app::{AppModel, WAITS, Wanted},
     messages::{Notice, explain, kind_of},
     pages::app_settings::ONE_DRIVE,
     shell::line,
@@ -621,8 +621,11 @@ impl BackupPage {
             .child(limit_switch);
 
         let of = server.to_string();
+        let asked = Wanted::BackupPlan(of.clone());
+        let waits = self.model.read(cx).asks_rights(&asked);
         let change_folder = button("backup-folder-change", "바꾸기", BtnStyle::Secondary)
             .name("백업 폴더 바꾸기")
+            .turns(waits, WAITS)
             .on_click(cx.listener(move |page, _, window, cx| {
                 page.pick_backup_folder(of.clone(), window, cx);
             }));

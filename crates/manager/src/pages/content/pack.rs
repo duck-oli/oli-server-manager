@@ -26,7 +26,7 @@ use mcsm_ui::{
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
 use crate::{
-    app::{CanPack, PackChange, PackDemo, ServerPack, numbers},
+    app::{CanPack, PackChange, PackDemo, ServerPack, WAITS, Wanted, numbers},
     downloads::backup_doing,
     messages::{explain, kind_of},
     pages::{
@@ -341,10 +341,13 @@ impl ContentPage {
             .and_then(|server| unheld(self.model.read(cx), server));
         let update = newer.filter(|_| doing.is_none()).map(|newer| {
             let page = page.clone();
+            let asked = Wanted::Pack(self.server.clone().unwrap_or_default());
+            let waits = self.model.read(cx).asks_rights(&asked);
             button("pack-update", "업데이트", BtnStyle::Secondary)
                 .name(format!("{name} 업데이트"))
                 .compact()
                 .disabled(busy || held.is_some())
+                .turns(waits, WAITS)
                 .when_some(held, |this, why| this.reason(why))
                 .on_click(move |_, window, cx| {
                     let _ = page.update(cx, |page, cx| {

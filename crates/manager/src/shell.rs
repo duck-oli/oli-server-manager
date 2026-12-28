@@ -368,6 +368,15 @@ impl Shell {
                 "닫기",
                 None,
             ),
+            Question::BackupNeedsRights { title, notices, .. } => (
+                title.clone(),
+                notices
+                    .iter()
+                    .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .collect(),
+                "닫기",
+                Some(("권한 허용", BtnStyle::Primary)),
+            ),
             Question::NotStarted {
                 title,
                 notices,

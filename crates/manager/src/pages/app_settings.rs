@@ -14,8 +14,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
+    Error,
     model::JavaVendor,
     places::Kind,
+    rights::{Need, Use},
     store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
@@ -31,11 +33,11 @@ mod cards;
 use cards::{Limit, Total, WithWindows};
 
 use crate::{
-    app::{AppModel, Page},
+    app::{AppModel, Page, WAITS, Wanted},
     backend::{Fut, ParentFolder},
     messages::{Notice, explain, kind_of},
     open::OpenError,
-    pages::{OWN_FOLDER, update},
+    pages::{OWN_FOLDER, said_of_locked, update},
     shell::line,
 };
 
@@ -98,7 +100,7 @@ pub struct AppSettingsPage {
     /// being looked at changes nothing any more.
     picked: u64,
     /// Why a folder that was picked was not taken.
-    refused: Option<&'static str>,
+    refused: Option<SharedString>,
     with_windows: WithWindows,
     limit: Limit,
     total: Total,
@@ -289,7 +291,7 @@ impl AppSettingsPage {
     }
 
     /// Lets the user pick where new servers are made, and takes it if it can
-    /// be written to.
+    /// be written to. For one that takes rights Windows is asked first.
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -311,13 +313,38 @@ impl AppSettingsPage {
             }) else {
                 return;
             };
-            let is = backend.check_parent(dir.clone()).await;
+            let mut is = backend.check_parent(dir.clone()).await;
+            let mut refused = None;
+            if !is.own && !is.writable && is.rights == Need::Rights {
+                let Ok(allowed) = page.update(cx, |page, cx| {
+                    let (backend, of) = (page.model.read(cx).backend().clone(), dir.clone());
+                    let work = move || backend.check_folder_rights(of.clone(), Use::Servers);
+                    page.model.update(cx, |model, cx| {
+                        model.with_rights(Wanted::ServersDir, work, cx)
+                    })
+                }) else {
+                    return;
+                };
+                match allowed.await {
+                    // Looked at again: it can be written to now.
+                    Ok(()) => is = backend.check_parent(dir.clone()).await,
+                    // Pressed while Windows was asked about something else.
+                    Err(Error::Cancelled) => return,
+                    Err(error) => {
+                        let why = explain(&error);
+                        refused = Some(format!("{} {}", why.what, why.fix).into());
+                    }
+                }
+            }
             let _ = page.update(cx, |page, cx| {
                 // The last choice wins, whichever is looked at first.
                 if page.picked != asked {
                     return;
                 }
-                page.refused = unusable(is);
+                // One that takes rights all the same is not taken either.
+                page.refused = refused
+                    .or_else(|| unusable(is))
+                    .or_else(|| (!is.writable).then(|| LOCKED.into()));
                 if page.refused.is_none() {
                     page.checking = None;
                     page.checked = Some((dir.clone(), is));
@@ -392,9 +419,11 @@ impl AppSettingsPage {
             .map_or_else(|| OWN_PLACE.to_string(), |dir| dir.display().to_string());
         let wrong = kept.and_then(|kept| kept.wrong.as_ref());
         let wrong = wrong.map(|wrong| format!("{} {}", wrong.what, wrong.fix));
+        let waits = self.model.read(cx).asks_rights(&Wanted::Place(kind));
         let change = button(button_id, "바꾸기", BtnStyle::Secondary)
             .name(name)
             .disabled(held || kept.is_none())
+            .turns(waits, WAITS)
             .on_click(cx.listener(move |page, _, _, cx| page.pick_place(kind, cx)));
         div()
             .flex()
@@ -444,15 +473,16 @@ impl AppSettingsPage {
 
     fn folder(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
         let dir = settings.servers_dir.display().to_string();
-        let warning = if let Some(why) = self.refused {
-            Some((why, color::FAIL))
+        let waits = self.model.read(cx).asks_rights(&Wanted::ServersDir);
+        let warning = if let Some(why) = &self.refused {
+            Some((why.clone(), color::FAIL))
         } else {
             self.checked
                 .as_ref()
                 .filter(|(of, _)| *of == settings.servers_dir)
                 .and_then(|(_, is)| match unusable(*is) {
                     Some(why) => Some((why, color::FAIL)),
-                    None => is.one_drive.then_some((ONE_DRIVE, color::WAIT)),
+                    None => is.one_drive.then_some((ONE_DRIVE.into(), color::WAIT)),
                 })
         };
         div()
@@ -463,6 +493,7 @@ impl AppSettingsPage {
                 line("servers-dir", dir),
                 button("change-dir", "바꾸기", BtnStyle::Secondary)
                     .name("만들 폴더 바꾸기")
+                    .turns(waits, WAITS)
                     .on_click(cx.listener(|page, _, window, cx| {
                         page.pick_folder(window, cx);
                     })),
@@ -500,12 +531,15 @@ fn folder_row(dir: impl IntoElement, change: impl IntoElement) -> Div {
         .child(change)
 }
 
-/// Why no server can be made in a folder, if so.
-fn unusable(is: ParentFolder) -> Option<&'static str> {
+/// Why no server can be made in a folder, if so. One that takes rights is not
+/// said: they are asked for where they are needed.
+fn unusable(is: ParentFolder) -> Option<SharedString> {
     if is.own {
-        Some(OWN_FOLDER)
+        Some(OWN_FOLDER.into())
+    } else if is.writable {
+        None
     } else {
-        (!is.writable).then_some(LOCKED)
+        said_of_locked(is.rights, LOCKED)
     }
 }
 

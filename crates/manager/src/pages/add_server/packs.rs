@@ -25,11 +25,11 @@ use mcsm_ui::{
 };
 
 use super::{
-    AddServerPage, LOADERS, NO_PICKER, description, forge_support, label, loader_name, mode_row,
-    narrow, progress, row_of, value, warning, wide, wide_label,
+    AddServerPage, LOADERS, NO_PICKER, caption, description, forge_support, label, loader_name,
+    mode_row, narrow, progress, row_of, value, warning, wide, wide_label,
 };
 use crate::{
-    app::{Look, Narrow, PackForm, Page, kinds_for, numbers},
+    app::{Look, Narrow, PackForm, Page, WAITS, Wanted, kinds_for, numbers},
     eula::eula_dialog,
     pages::{
         content::{
@@ -697,17 +697,28 @@ impl AddServerPage {
             with_scrollbar(list, "pack-form-bar", &view.scroll, Pixels::ZERO)
         });
         // Nothing can be made before the pack is read.
+        let refused = read
+            .refused()
+            .map(|why| format!("{} {}", why.what, why.fix));
+        let waits = self.model.read(cx).asks_rights(&Wanted::PackServer);
         let make = matches!(chosen.look, Look::Read(..)).then(|| {
             let form = form.clone();
             let model = self.model.clone();
             div()
                 .flex()
                 .flex_none()
+                .items_center()
                 .justify_end()
+                .gap(size::FORM_BAR_ABOVE)
                 .mt(size::FORM_BAR_ABOVE)
+                // What kept the last press from doing anything.
+                .child(div().flex_1().min_w_0().children(
+                    refused.map(|said| caption("rights-refused", said).text_color(color::FAIL)),
+                ))
                 .child(
                     button("pack-make", "서버 만들기", BtnStyle::Primary)
                         .disabled(!can)
+                        .turns(waits, WAITS)
                         .on_click(move |_, window, cx| {
                             let read = form.read(cx);
                             let Some((request, draft)) = read.request().zip(read.chosen().cloned())
@@ -719,7 +730,7 @@ impl AddServerPage {
                                 return;
                             }
                             let asked = RefCell::new(Some((request, draft)));
-                            let (form, model) = (form.clone(), model.clone());
+                            let model = model.clone();
                             let cancelled = model.clone();
                             eula_dialog()
                                 .on_cancel(move |_, cx| cancelled.update(cx, |_, cx| cx.notify()))
@@ -733,8 +744,9 @@ impl AddServerPage {
                                         return;
                                     };
                                     request.eula_accepted = true;
-                                    let job = form.update(cx, |form, _| form.make(request, draft));
-                                    model.update(cx, |model, cx| model.watch_job(job, cx));
+                                    model.update(cx, |model, cx| {
+                                        model.make_pack_server(request, draft, cx);
+                                    });
                                 })
                                 .open(window, cx);
                         }),

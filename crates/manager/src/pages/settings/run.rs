@@ -22,6 +22,7 @@ use mcsm_ui::{
 
 use super::{SettingsPage, copy::not_copyable};
 use crate::{
+    app::{WAITS, Wanted},
     backend::ServerChanges,
     open::Place,
     pages::memory::{MemoryField, memory_control},
@@ -378,9 +379,11 @@ impl SettingsPage {
 
         let id = self.server.clone().unwrap_or_default();
         let copy_why = not_copyable(self.model.read(cx), &id);
+        let waits = self.model.read(cx).asks_rights(&Wanted::Copy(id.clone()));
         let copy = button("copy-server", "서버 복사", BtnStyle::Secondary)
             .icon(IconName::Copy)
             .disabled(copy_why.is_some())
+            .turns(waits, WAITS)
             .when_some(copy_why.clone(), |button, why| button.reason(why))
             .on_click(cx.listener(|page, _, window, cx| page.ask_copy(window, cx)));
         let open = button("open-folder", "열기", BtnStyle::Secondary)

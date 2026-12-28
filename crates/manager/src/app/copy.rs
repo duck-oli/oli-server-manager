@@ -7,9 +7,10 @@ use mcsm_core::{
     backup::{BackupJob, Work},
     copy::CopyRequest,
     jobs::{JobState, JobView},
+    rights::Use,
 };
 
-use super::AppModel;
+use super::{AppModel, Wanted};
 use crate::messages::{Notice, explain, explain_copy};
 
 /// A job whose end the app may wait for.
@@ -22,16 +23,26 @@ pub(super) enum Waited<'a> {
 
 impl AppModel {
     /// Copies a server into a new one. The new one is neither opened nor
-    /// started when it is there.
+    /// started when it is there. The folder it goes to is asked about first.
     pub(crate) fn copy_server(&mut self, request: CopyRequest, cx: &mut Context<Self>) {
         if self.quitting() {
             return;
         }
         let from = request.from.clone();
         tracing::info!(server = %from, "copy asked");
-        let job = self.backend.copy_server(request);
-        self.copies.insert(job, from);
-        cx.notify();
+        let folder = self.servers_folder(None);
+        let wanted = Wanted::Copy(from.clone());
+        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
+            Ok(()) => {
+                let job = model.backend.copy_server(request);
+                model.copies.insert(job, from);
+            }
+            Err(notice) => {
+                let title = format!("{} 복사하지 못했습니다", model.quoted(&from));
+                model.fail(&title, vec![notice], cx);
+            }
+        };
+        self.once_writable(wanted, folder, Use::Servers, then, cx);
     }
 
     /// Has the list of downloads opened, for `--demo`.

@@ -1036,6 +1036,8 @@ pub fn explain_run_failure(kind: &str) -> &'static str {
         "WorldIsLink" => "월드가 바로가기임",
         "WorldChanging" => "월드가 계속 바뀜",
         "BackupPlace" => "백업 폴더 문제",
+        "NeedsRights" => "관리자 권한 필요",
+        "NoRights" => "쓸 수 없는 폴더",
         "BackupDamaged" => "백업 손상",
         "BackupUnsettled" => "백업 저장 확인 못 함",
         "NotSaved" => "월드 저장 확인 못 함",

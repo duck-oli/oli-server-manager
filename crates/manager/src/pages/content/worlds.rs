@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ContentPage;
 use crate::{
+    app::{WAITS, Wanted},
     messages::{Notice, explain, explain_open_entry, kind_of},
     open::Place,
     shell::line,
@@ -498,6 +499,9 @@ impl ContentPage {
                 .into_any_element(),
             false => {
                 let (page, name) = (page.clone(), name.clone());
+                let server = self.server.clone().unwrap_or_default();
+                let asked = Wanted::World(server, name.clone());
+                let waits = self.model.read(cx).asks_rights(&asked);
                 button(
                     SharedString::from(format!("world-use-{name}")),
                     "이 월드로 바꾸기",
@@ -506,6 +510,7 @@ impl ContentPage {
                 .name(format!("{name} 월드로 바꾸기"))
                 .compact()
                 .disabled(self.world_busy(cx))
+                .turns(waits, WAITS)
                 .tab_stop(cursor)
                 .on_click(move |_, window, cx| {
                     let _ = page.update(cx, |page, cx| {

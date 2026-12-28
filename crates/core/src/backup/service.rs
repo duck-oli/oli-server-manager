@@ -255,6 +255,12 @@ impl Backups {
         std::mem::take(&mut *locked(&self.board.failed))
     }
 
+    /// Why the automatic backup was to be made that failed as the job `job`, so
+    /// that it can be made anew for the same: `None` if that job was none.
+    pub fn cause_of(&self, job: u64) -> Option<Cause> {
+        locked(&self.board.causes).get(&job).cloned()
+    }
+
     /// Asks a job to stop. It counts as active until it has cleaned up.
     pub fn cancel(&self, job: u64) {
         if let Some(cancel) = locked(&self.board.cancels).get(&job) {
@@ -353,6 +359,7 @@ impl Backups {
         let tidies_all = cause != Cause::BeforeRestore;
         let made = self
             .run(id, Work::Auto, move |this, job| {
+                job.made_for(cause.clone());
                 let made = this.auto_now(job, &server, cause, clean)?;
                 if made == Auto::Nobody {
                     job.forget();
@@ -374,19 +381,22 @@ impl Backups {
     /// [`Self::ask_for_backup_folder`] before a server is stopped that is to be
     /// backed up while it is off. Fails only for lack of rights, which is told
     /// as the backup it stands for, and nothing is to be stopped then. What
-    /// else is wrong the backup tells itself.
-    pub async fn check_before_stop(self: &Arc<Self>, id: &str) -> Result<()> {
+    /// else is wrong the backup tells itself. `cause` is why it would be made.
+    pub async fn check_before_stop(self: &Arc<Self>, id: &str, cause: Cause) -> Result<()> {
         match self.ask_ahead(id).await {
             Err(error @ (Error::NeedsRights { .. } | Error::NoRights(_))) => {
-                Job::begin(&self.board, id, Work::Auto).end(Some(&error));
+                let job = Job::begin(&self.board, id, Work::Auto);
+                job.made_for(cause);
+                job.end(Some(&error));
                 Err(error)
             }
             _ => Ok(()),
         }
     }
 
-    /// [`Self::ask_for_backup_folder`] for a task.
-    pub(crate) async fn ask_ahead(self: &Arc<Self>, id: &str) -> Result<()> {
+    /// [`Self::ask_for_backup_folder`] for a task: what a screen asks before it
+    /// has a backup made.
+    pub async fn ask_ahead(self: &Arc<Self>, id: &str) -> Result<()> {
         let (this, id) = (self.clone(), id.to_string());
         blocking(move || this.ask_for_backup_folder(&id)).await
     }
@@ -2113,6 +2123,9 @@ struct Board {
     last_id: AtomicU64,
     /// Those no one has asked for yet.
     failed: Mutex<Vec<BackupJob>>,
+    /// Why each automatic backup that failed was made, by its job: see
+    /// [`Backups::cause_of`].
+    causes: Mutex<HashMap<u64, Cause>>,
 }
 
 /// Whether a job is in the way of starting the server, see
@@ -2180,6 +2193,8 @@ pub(crate) struct Job {
     /// When the watchers heard of it last.
     shown: Mutex<Option<Instant>>,
     own_stop: Mutex<Option<OwnStop>>,
+    /// Why, if it is an automatic backup.
+    cause: Mutex<Option<Cause>>,
     has_ended: bool,
 }
 
@@ -2207,8 +2222,13 @@ impl Job {
             cancel,
             shown: Mutex::default(),
             own_stop: Mutex::default(),
+            cause: Mutex::default(),
             has_ended: false,
         }
+    }
+
+    fn made_for(&self, cause: Cause) {
+        *locked(&self.cause) = Some(cause);
     }
 
     /// The run of the server that it stops for itself.
@@ -2232,6 +2252,7 @@ impl Job {
             cancel,
             shown: Mutex::default(),
             own_stop: Mutex::default(),
+            cause: Mutex::default(),
             has_ended: false,
         }
     }
@@ -2322,6 +2343,9 @@ impl Job {
             job.state = state;
             // Before anyone hears that it is over.
             if matches!(job.state, JobState::Failed(_)) {
+                if let Some(cause) = locked(&self.cause).clone() {
+                    locked(&self.board.causes).insert(job.id, cause);
+                }
                 locked(&self.board.failed).push(job.clone());
             }
         });
@@ -2585,6 +2609,9 @@ pub(crate) mod tests {
             "{:?}",
             job.state
         );
+        // It can be made anew for the cause it had.
+        assert_eq!(backups.cause_of(job.id), Some(Cause::OnStop));
+        assert_eq!(backups.cause_of(job.id + 1), None);
     }
 
     #[tokio::test]
@@ -2600,7 +2627,10 @@ pub(crate) mod tests {
         {
             let _locked = Locked::new(&drive);
 
-            let told = backups.check_before_stop("a").await;
+            let cause = Cause::Schedule {
+                name: "밤".to_string(),
+            };
+            let told = backups.check_before_stop("a", cause.clone()).await;
 
             let needs = |error: &Error| matches!(error, Error::NeedsRights { folder, what: Use::Backups } if *folder == to);
             assert!(told.as_ref().is_err_and(needs), "{told:?}");
@@ -2609,6 +2639,7 @@ pub(crate) mod tests {
                 panic!("{failed:?}");
             };
             assert_eq!(job.work, Work::Auto);
+            assert_eq!(backups.cause_of(job.id), Some(cause));
             assert!(
                 matches!(&job.state, JobState::Failed(error) if needs(error)),
                 "{:?}",
@@ -2617,7 +2648,7 @@ pub(crate) mod tests {
         }
         // Nothing was made, and nothing is said where it can be.
         assert!(!settings.servers_dir.exists());
-        backups.check_before_stop("a").await.unwrap();
+        backups.check_before_stop("a", Cause::OnStop).await.unwrap();
         assert!(backups.take_failed().is_empty());
         assert_eq!(backups.ctx.plans.get("a").unwrap().backup.dir, None);
     }
@@ -2635,7 +2666,7 @@ pub(crate) mod tests {
         {
             let _locked = Locked::new(&settings.servers_dir);
 
-            let told = backups.check_before_stop("a").await;
+            let told = backups.check_before_stop("a", Cause::OnStop).await;
 
             // One that is never given stops it as one that could be given does.
             assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
@@ -2645,7 +2676,7 @@ pub(crate) mod tests {
         // with it as it always did.
         std::fs::write(file, "{").unwrap();
         assert!(backups.ask_ahead("a").await.is_err());
-        backups.check_before_stop("a").await.unwrap();
+        backups.check_before_stop("a", Cause::OnStop).await.unwrap();
         assert!(backups.take_failed().is_empty());
     }
 }

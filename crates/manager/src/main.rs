@@ -69,6 +69,10 @@
 //! `core-undo` the question of the undo. `--demo kept-cores` shows the kept cores
 //! in the app's settings.
 //!
+//! These are about the rights for a folder, where only an administrator may
+//! write: `--demo rights-declined`, a new server after a no to Windows;
+//! `rights-turning`, while Windows is asked; `rights-never`, a folder that is
+//! never given; and `rights-notice`, an automatic backup that failed for them.
 //! `--demo total` shows the limit of all backups in the app's settings, and
 //! `--demo total-question` what is asked before a limit that deletes some.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
@@ -104,12 +108,13 @@ use mcsm_core::{
     people::lists::List,
     places::{self, Kind},
     reach::{Answer, Astray, Held, Holder, News, Proto, Wall},
+    rights::{Need, Never, Use},
     run::RunState,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, PackDemo, Page, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
-    demo::{DEMO_FOLDER, DemoBackend},
+    Notification, PackDemo, Page, ParentFolder, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
+    demo::{DEMO_FOLDER, DemoBackend, RightsAnswer},
     explain, installer,
     logfile::LogFile,
     messages::kind_of,
@@ -249,6 +254,9 @@ fn main() {
 
 fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
     let backend = match variant {
+        "rights-declined" | "rights-turning" | "rights-never" | "rights-notice" => {
+            rights_demo(variant)
+        }
         "empty" => DemoBackend::empty_mockup(),
         "overdue" => DemoBackend::overdue_mockup(),
         "stopped" => DemoBackend::stopped_mockup(),
@@ -465,6 +473,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let backup =
         backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
+    let rights = variant.starts_with("rights-").then(|| variant.to_string());
     let copy = variant == "copy-refused";
     let copy_demo = match variant {
         "copy" => Some(CopyDemo::Open),
@@ -631,6 +640,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             })
             .detach();
         }
+        if let Some(variant) = rights {
+            show_rights_demo(variant, model, spoken.clone(), cx);
+        }
         if !adding {
             return;
         }
@@ -643,6 +655,86 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         });
     };
     run(backend, false, events, heard, || {}, first);
+}
+
+/// The folder of `--demo rights-never`.
+const NEVER_GIVEN: &str = r"C:\Windows\minecraft";
+
+/// The backups of the server of `--demo rights-notice`.
+const LOCKED_BACKUPS: &str = r"D:\backups";
+
+/// What the demo of a `--demo rights-*` variant makes of the rights.
+fn rights_demo(variant: &str) -> DemoBackend {
+    let demo = DemoBackend::mockup();
+    match variant {
+        "rights-never" => demo.set_parent(
+            NEVER_GIVEN,
+            ParentFolder {
+                writable: false,
+                one_drive: false,
+                own: false,
+                rights: Need::Never(Never::System),
+            },
+        ),
+        "rights-notice" => demo.need_rights(LOCKED_BACKUPS, Use::Backups),
+        _ => {
+            demo.need_rights(demo.settings_now().servers_dir, Use::Servers);
+            if variant == "rights-turning" {
+                demo.hold_rights();
+            } else {
+                demo.answer_rights(RightsAnswer::Declined);
+            }
+        }
+    }
+    demo
+}
+
+/// Does in the window what a `--demo rights-*` variant shows, once the lists
+/// are read.
+fn show_rights_demo(
+    variant: String,
+    model: &Entity<AppModel>,
+    demo: Rc<DemoBackend>,
+    cx: &mut App,
+) {
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let short = Duration::from_millis(500);
+        cx.background_executor().timer(short).await;
+        if variant == "rights-notice" {
+            demo.set_backup_jobs(vec![BackupJob {
+                id: 1,
+                server_id: "oak".to_string(),
+                work: Work::Auto,
+                stage: Stage::Waiting,
+                done: 0,
+                total: None,
+                state: JobState::Failed(Arc::new(Error::NeedsRights {
+                    folder: LOCKED_BACKUPS.into(),
+                    what: Use::Backups,
+                })),
+            }]);
+            return;
+        }
+        cx.update(|cx| {
+            model.update(cx, |model, cx| {
+                model.open(Page::AddServer, cx);
+                let form = model.add_form().clone();
+                form.update(cx, |form, cx| {
+                    form.set_name("겨울 서버", cx);
+                    if variant == "rights-never" {
+                        form.set_parent(NEVER_GIVEN.into(), None, cx);
+                    }
+                });
+            });
+        });
+        if variant == "rights-never" {
+            return;
+        }
+        cx.background_executor().timer(short).await;
+        cx.update(|cx| model.update(cx, |model, cx| model.make_demo_server(cx)));
+    })
+    .detach();
 }
 
 /// Moves the pointer of the window, not that of the PC, onto the curve of the

@@ -4,9 +4,9 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::{App, Context};
-use mcsm_core::places::Kind;
+use mcsm_core::{Error, places::Kind, rights::Use};
 
-use super::{AppModel, Intent, Update};
+use super::{AppModel, Intent, Update, Wanted};
 use crate::{
     backend::KeptIn,
     messages::{Notice, explain, kind_of},
@@ -110,8 +110,13 @@ impl AppModel {
             return;
         }
         tracing::info!(?kind, "a folder of the app is moved");
+        self.try_move(kind, to, false, cx);
+    }
+
+    /// `asked`: Windows has been asked for the folder, and is not asked again.
+    fn try_move(&mut self, kind: Kind, to: PathBuf, asked: bool, cx: &mut Context<Self>) {
         self.places.moving = Some(kind);
-        let moved = self.backend.move_place(kind, to);
+        let moved = self.backend.move_place(kind, to.clone());
         cx.spawn(async move |this, cx| {
             let moved = moved.await;
             let _ = this.update(cx, |model, cx| {
@@ -127,16 +132,57 @@ impl AppModel {
                         // A schedule may have started one meanwhile.
                         model.stop_live(cx);
                     }
-                    Err(error) => {
-                        tracing::warn!(kind = kind_of(&error), "cannot move a folder of the app");
-                        model.fail("폴더를 바꾸지 못했습니다", vec![explain(&error)], cx);
-                        model.look_at_places(false, cx);
+                    Err(Error::NeedsRights { folder, what }) if !asked => {
+                        model.ask_to_move(kind, to, folder, what, cx);
                     }
+                    Err(Error::NeedsRights { .. }) => {
+                        model.not_moved(&Error::RightsNotTaken, cx);
+                    }
+                    Err(error) => model.not_moved(&error, cx),
                 }
                 cx.notify();
             });
         })
         .detach();
-        cx.notify();
+    }
+
+    /// Has Windows asked for the folder, and then moves to it. What holds a
+    /// move is looked at again: the rest of the app could be used meanwhile,
+    /// which is also why nothing covers the window while Windows is asked.
+    fn ask_to_move(
+        &mut self,
+        kind: Kind,
+        to: PathBuf,
+        folder: PathBuf,
+        what: Use,
+        cx: &mut Context<Self>,
+    ) {
+        let done = || async { Ok(()) };
+        let allowed = self.allowed_then(Wanted::Place(kind), folder, what, done, cx);
+        cx.spawn(async move |this, cx| {
+            let allowed = allowed.await;
+            let _ = this.update(cx, |model, cx| {
+                match allowed {
+                    Ok(()) => match model.holds_places(cx) {
+                        Some(why) => {
+                            let why = vec![Notice::new(why, "")];
+                            model.fail("폴더를 바꾸지 못했습니다", why, cx);
+                        }
+                        None => model.try_move(kind, to, true, cx),
+                    },
+                    // The app is to end, or Windows is asked about something else.
+                    Err(Error::Cancelled) => {}
+                    Err(error) => model.not_moved(&error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn not_moved(&mut self, error: &Error, cx: &mut Context<Self>) {
+        tracing::warn!(kind = kind_of(error), "cannot move a folder of the app");
+        self.fail("폴더를 바꾸지 못했습니다", vec![explain(error)], cx);
+        self.look_at_places(false, cx);
     }
 }

@@ -19,7 +19,7 @@ use mcsm_core::{
     run::RunState,
 };
 
-use super::{AppModel, Narrow, Page, Question, content::WHILE_STARTING};
+use super::{AppModel, Narrow, Page, Question, Wanted, content::WHILE_STARTING};
 use crate::{
     backend::Fut,
     messages::{Notice, explain, kind_of},
@@ -360,11 +360,38 @@ impl AppModel {
             project,
             version: to.clone(),
         };
-        let asked = self.backend.can_update_pack(id, source);
+        let asked = self.backend.can_update_pack(id, source.clone());
         let (server, of) = (id.to_string(), to.id.clone());
         let looking = cx.spawn(async move |this, cx| {
             let id = server;
-            let can = match asked.await {
+            let mut can = asked.await;
+            if let CanUpdate::No(Error::NeedsRights { folder, what }) = &can {
+                let (folder, what) = (folder.clone(), *what);
+                let Ok(allowed) = this.update(cx, |model, cx| {
+                    let (backend, of) = (model.backend.clone(), id.clone());
+                    // Looked at once more, as the pack was.
+                    let work = move || {
+                        let asked = backend.can_update_pack(&of, source.clone());
+                        async move {
+                            match asked.await {
+                                CanUpdate::No(error @ Error::NeedsRights { .. }) => Err(error),
+                                can => Ok(can),
+                            }
+                        }
+                    };
+                    model.allowed_then(Wanted::Pack(id.clone()), folder, what, work, cx)
+                }) else {
+                    return;
+                };
+                can = allowed.await.unwrap_or_else(|error| {
+                    CanUpdate::No(match error {
+                        // Windows is asked about something else just now.
+                        Error::Cancelled => Error::RightsDeclined,
+                        error => error,
+                    })
+                });
+            }
+            let can = match can {
                 CanUpdate::No(error) => CanPack::No(explain(&error)),
                 CanUpdate::Yes {
                     concerns,
@@ -544,8 +571,16 @@ impl AppModel {
                         project: project.unwrap_or_default(),
                         version: to,
                     };
-                    let done = backend.update_pack(&id, source, agreed, may_stop).await;
-                    done.map(Some)
+                    let Ok(done) = this.update(cx, |model, cx| {
+                        let (backend, of) = (backend.clone(), id.clone());
+                        let work = move || {
+                            backend.update_pack(&of, source.clone(), agreed.clone(), may_stop)
+                        };
+                        model.with_rights(Wanted::Pack(id.clone()), work, cx)
+                    }) else {
+                        return;
+                    };
+                    done.await.map(Some)
                 }
                 PackChange::Undo(undo) => {
                     let done = backend.undo_pack(&id, undo, may_stop).await;

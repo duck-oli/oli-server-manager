@@ -544,6 +544,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
             writable: false,
             one_drive: false,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     demo.set_parent(
@@ -552,6 +553,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
             writable: true,
             one_drive: false,
             own: true,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     demo.set_parent(
@@ -560,6 +562,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
             writable: true,
             one_drive: true,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     let run = launch(cx, demo);
@@ -1889,6 +1892,7 @@ fn an_old_answer_about_a_folder_does_not_count(cx: &mut TestAppContext) {
         writable,
         one_drive: false,
         own: false,
+        rights: mcsm_core::rights::Need::Nothing,
     };
     demo.set_parent(r"D:\a", is(false));
     let run = launch(cx, demo);
@@ -2197,15 +2201,11 @@ fn a_job_gone_before_it_was_seen_leaves_nothing(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
     run.type_into(cx, "이름", "겨울 서버");
-    run.click(cx, "서버 만들기");
-    run.wait_for_dialog(cx);
-    let job = run.step(cx, |window, cx| {
-        click_drawn(window, cx, "동의하고 만들기");
-        let job = run.backend.jobs_now()[0].id;
-        run.backend.fail_job(job, Error::Offline);
-        run.backend.set_jobs(Vec::new());
-        job
-    });
+    run.backend.end_next_job_unseen();
+    run.make(cx);
+    assert_eq!(run.installs().len(), 1);
+    assert!(run.backend.jobs_now().is_empty());
+    let job = run.backend.last_job();
     cx.read(|cx| {
         let form = run.model.read(cx).add_form().read(cx);
         assert!(!form.can_restore(job));

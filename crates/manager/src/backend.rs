@@ -69,6 +69,7 @@ use mcsm_core::{
         self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
         OwnPort, Port, PortKey, ServerSays, Started, Wall, firewall,
     },
+    rights::{self, Need, Use},
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
@@ -205,6 +206,9 @@ pub struct ParentFolder {
     pub one_drive: bool,
     /// It belongs to the app, which empties it without asking.
     pub own: bool,
+    /// What the core asks about before a server is made there, if it cannot
+    /// be written to: `Need::Nothing` for another reason than rights.
+    pub rights: Need,
 }
 
 /// Where the app keeps Java or the cache.
@@ -398,6 +402,18 @@ pub trait Backend: 'static {
     ) -> Fut<Result<()>>;
     /// What the starts of servers found of their addresses, from now on.
     fn address_news(&self) -> broadcast::Receiver<AddressNews>;
+    /// Whether `folder` can be used for `what`, as the core asks before a work
+    /// begins: `Error::NeedsRights` or `Error::NoRights` if not.
+    fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>>;
+    /// Has an administrator give the user `folder`. Windows asks for it in
+    /// front of the window `owner`, and this takes until it is answered.
+    fn allow_folder(&self, folder: PathBuf, what: Use, owner: Option<isize>) -> Fut<Result<()>>;
+    /// [`Self::check_folder_rights`] for the folder that the next backup of a
+    /// server is made in, if there is none yet. Makes nothing.
+    fn check_backup_folder(&self, id: &str) -> Fut<Result<()>>;
+    /// Makes anew the automatic backup that failed as the job `job`, for the
+    /// cause that one had.
+    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>>;
     /// The ports of a server that is off which something else has: asked before
     /// it is started by hand. Nothing where it cannot be told.
     fn ports_held(&self, id: &str) -> Fut<Vec<Held>>;
@@ -1072,6 +1088,7 @@ fn look_at_parent(dir: &Path, one_drives: &[PathBuf]) -> ParentFolder {
         writable: dir.is_absolute() && there.is_some_and(can_write),
         one_drive,
         own: false,
+        rights: Need::Nothing,
     }
 }
 
@@ -1595,6 +1612,31 @@ impl Backend for CoreBackend {
             let ports = ports_of(&server, &kept, &supervisor);
             firewall::allow(&java, &ports, over_block, owner)
         })
+    }
+
+    fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>> {
+        let paths = self.ctx.paths.clone();
+        result(&self.runtime, move || rights::check(&paths, &folder, what))
+    }
+
+    fn allow_folder(&self, folder: PathBuf, what: Use, owner: Option<isize>) -> Fut<Result<()>> {
+        let paths = self.ctx.paths.clone();
+        // It waits for the user, on a thread of its own.
+        result(&self.runtime, move || {
+            rights::allow(&paths, &folder, what, owner)
+        })
+    }
+
+    fn check_backup_folder(&self, id: &str) -> Fut<Result<()>> {
+        let id = id.to_string();
+        self.with_backups(move |backups| async move { backups.ask_ahead(&id).await })
+    }
+
+    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>> {
+        // What is made anew for a job of which nothing is known any more is
+        // made as at a stop, which every automatic backup can be told as.
+        let cause = self.joined.backups.cause_of(job).unwrap_or(Cause::OnStop);
+        self.back_up_auto(id, cause)
     }
 
     fn address_news(&self) -> broadcast::Receiver<AddressNews> {
@@ -2141,16 +2183,31 @@ impl Backend for CoreBackend {
             writable: false,
             one_drive: false,
             own: false,
+            rights: Need::Nothing,
         };
         let one_drives = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
             .into_iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
             .collect::<Vec<_>>();
-        let store = self.ctx.store.clone();
-        blocking(&self.runtime, unknown, move || ParentFolder {
-            own: matches!(store.check_parent(&dir), Err(Error::OwnFolder(_))),
-            ..look_at_parent(&dir, &one_drives)
+        let (store, paths) = (self.ctx.store.clone(), self.ctx.paths.clone());
+        blocking(&self.runtime, unknown, move || {
+            let own = matches!(store.check_parent(&dir), Err(Error::OwnFolder(_)));
+            let looked = look_at_parent(&dir, &one_drives);
+            // Only what cannot be written to is asked about.
+            let rights = match own || looked.writable {
+                true => Need::Nothing,
+                false => match rights::check(&paths, &dir, Use::Servers) {
+                    Err(Error::NeedsRights { .. }) => Need::Rights,
+                    Err(Error::NoRights(why)) => Need::Never(why),
+                    _ => Need::Nothing,
+                },
+            };
+            ParentFolder {
+                own,
+                rights,
+                ..looked
+            }
         })
     }
 
@@ -4095,10 +4152,10 @@ impl Hands for Joined {
         self.stays_off(id);
     }
 
-    async fn ask_before_stop(&self, id: &str) -> Result<()> {
+    async fn ask_before_stop(&self, id: &str, cause: Cause) -> Result<()> {
         let _in_hand = InHand::of(self);
         self.until_ready().await;
-        self.backups.check_before_stop(id).await
+        self.backups.check_before_stop(id, cause).await
     }
 
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
@@ -5065,6 +5122,85 @@ mod tests {
                 assert_eq!(shown, Err(OpenError::Gone), "{name}, {made}");
             }
         }
+    }
+
+    /// A folder in which nothing can be made, until dropped. It lies deeper than
+    /// a drive, so it is never given and no prompt of Windows can come of it.
+    struct Unwritable(PathBuf);
+
+    impl Unwritable {
+        fn new(folder: &Path) -> Unwritable {
+            std::fs::create_dir_all(folder).unwrap();
+            icacls(folder, &["/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"]);
+            Unwritable(folder.to_path_buf())
+        }
+    }
+
+    impl Drop for Unwritable {
+        fn drop(&mut self) {
+            icacls(&self.0, &["/remove:d", "*S-1-1-0", "/T"]);
+        }
+    }
+
+    fn icacls(folder: &Path, told: &[&str]) {
+        let done = std::process::Command::new("icacls")
+            .arg(folder)
+            .args(told)
+            .arg("/Q")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    #[test]
+    fn a_folder_without_rights_is_told_to_the_screens_before_a_work() {
+        let (temp, _runtime, backend) = core();
+        let locked = temp.path().join("locked");
+        let _lock = Unwritable::new(&locked);
+        let open = temp.path().join("open");
+        let never = |told: &Result<()>| matches!(told, Err(Error::NoRights(_)));
+
+        let check = |folder: &Path| {
+            gpui_kit::block_on(backend.check_folder_rights(folder.to_path_buf(), Use::Servers))
+        };
+        assert!(never(&check(&locked)), "{:?}", check(&locked));
+        check(&open).unwrap();
+        // What needs nothing is not asked of Windows.
+        gpui_kit::block_on(backend.allow_folder(open.clone(), Use::Servers, None)).unwrap();
+
+        let parent = |folder: &Path| gpui_kit::block_on(backend.check_parent(folder.to_path_buf()));
+        let is = parent(&locked.join("new"));
+        assert!(!is.writable);
+        assert!(matches!(is.rights, Need::Never(_)), "{:?}", is.rights);
+        assert_eq!(parent(&open).rights, Need::Nothing);
+    }
+
+    #[test]
+    fn an_automatic_backup_that_failed_is_made_anew_for_what_it_was_made() {
+        let (temp, _runtime, backend) = core();
+        add_with_world(&backend, &temp.path().join("a"), "a", false);
+        let locked = temp.path().join("locked");
+        let lock = Unwritable::new(&locked);
+        let mut settings = backend.ctx.store.settings();
+        settings.servers_dir = locked.clone();
+        backend.ctx.store.save_settings(&settings).unwrap();
+        let told = gpui_kit::block_on(backend.check_backup_folder("a"));
+        assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+        let cause = Cause::Every { minutes: 180 };
+        assert!(gpui_kit::block_on(backend.back_up_auto("a", cause.clone())).is_err());
+        let failed = backend.take_failed_backups();
+        let [job] = failed.as_slice() else {
+            panic!("{failed:?}");
+        };
+
+        drop(lock);
+        gpui_kit::block_on(backend.check_backup_folder("a")).unwrap();
+        let made = gpui_kit::block_on(backend.back_up_again("a", job.id)).unwrap();
+
+        assert!(
+            matches!(&made, Auto::Made(info) if info.cause == cause),
+            "{made:?}"
+        );
     }
 
     #[test]

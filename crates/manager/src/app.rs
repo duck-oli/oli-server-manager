@@ -17,6 +17,7 @@ mod packs;
 mod people;
 mod places;
 mod reach;
+mod rights;
 pub(crate) mod schedule;
 mod update;
 
@@ -32,6 +33,7 @@ pub use people::PeopleDemo;
 pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
 pub use reach::ReachDemo;
 pub(crate) use reach::Told;
+pub(crate) use rights::{WAITS, Wanted, is_of_rights};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -56,6 +58,7 @@ use mcsm_core::{
     net_agent::NetState,
     ping::Players,
     reach::{Astray, Held as PortHeld},
+    rights::Use,
     run::{ConsoleLine, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -406,6 +409,14 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
+    /// The automatic backup that was the job `job` takes rights for a folder.
+    /// Yes asks Windows for them and makes it.
+    BackupNeedsRights {
+        id: String,
+        job: u64,
+        title: String,
+        notices: Vec<Notice>,
+    },
     /// Others have ports that the server opens. Yes starts it all the same.
     PortsHeld { id: String, held: Vec<PortHeld> },
     /// A start found that friends have an address that is not `home`, the one
@@ -543,6 +554,10 @@ pub struct AppModel {
     content: content::ContentState,
     people: people::PeopleState,
     reach: reach::ReachState,
+    rights: rights::RightsState,
+    /// The downloads that failed for lack of rights and were tried again once
+    /// those were given: they are on no list.
+    mended: HashSet<u64>,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -628,6 +643,8 @@ impl AppModel {
                 content: content::ContentState::default(),
                 people: people::PeopleState::default(),
                 reach: reach::ReachState::default(),
+                rights: rights::RightsState::default(),
+                mended: HashSet::new(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -1201,8 +1218,9 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, ignore_low_memory, "start asked");
-        let started = self.backend.start(id, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, started, cx);
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        let start = move || backend.start(&of, ignore_low_memory);
+        self.follow_start(id, ignore_low_memory, start, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1210,8 +1228,8 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, "restart asked");
-        let started = self.backend.restart(id);
-        self.follow_start(id, false, started, cx);
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        self.follow_start(id, false, move || backend.restart(&of), cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1247,8 +1265,47 @@ impl AppModel {
         if self.quitting() || self.retried.contains(&id) {
             return;
         }
+        match self.rights_of_job(id) {
+            Some((folder, what)) => self.retry_for_rights(id, folder, what, cx),
+            None => {
+                self.try_again(id, cx);
+            }
+        }
+    }
+
+    /// The folder for which a job failed, if it failed for lack of rights.
+    fn rights_of_job(&self, id: u64) -> Option<(PathBuf, Use)> {
+        let job = self.jobs.iter().find(|job| job.id == id)?;
+        match &job.state {
+            JobState::Failed(error) => match &**error {
+                Error::NeedsRights { folder, what } => Some((folder.clone(), *what)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Asks for the rights a job failed for, and tries it once more. The one
+    /// that failed for them goes from the list.
+    fn retry_for_rights(&mut self, id: u64, folder: PathBuf, what: Use, cx: &mut Context<Self>) {
+        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
+            Ok(()) if model.try_again(id, cx) => {
+                model.mended.insert(id);
+                model.jobs.retain(|job| job.id != id);
+            }
+            Ok(()) => {}
+            Err(notice) => model.fail("다시 시도하지 못했습니다", vec![notice], cx),
+        };
+        self.once_writable(Wanted::Retry(id), Some(folder), what, then, cx);
+    }
+
+    /// Whether there is a new try of a failed job now.
+    fn try_again(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        if self.retried.contains(&id) {
+            return false;
+        }
         let Some(again) = self.backend.retry_job(id) else {
-            return;
+            return false;
         };
         self.retried.insert(id);
         self.copy_tried_again(id, again);
@@ -1258,6 +1315,7 @@ impl AppModel {
             self.watching = Some(again);
         }
         cx.notify();
+        true
     }
 
     pub fn clear_finished_jobs(&mut self, _: &mut Context<Self>) {
@@ -1328,6 +1386,11 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
+            Question::BackupNeedsRights { id, job, .. } => {
+                if yes {
+                    self.back_up_allowed(&id, job, cx);
+                }
+            }
             Question::PackWaits {
                 id,
                 change,
@@ -2129,7 +2192,8 @@ impl AppModel {
         cx.notify();
     }
 
-    fn apply_jobs(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
+    fn apply_jobs(&mut self, mut jobs: Vec<JobView>, cx: &mut Context<Self>) {
+        jobs.retain(|job| !self.mended.contains(&job.id));
         let made: Vec<u64> = jobs
             .iter()
             .filter(|job| {
@@ -2205,21 +2269,46 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, "the user accepts the EULA and starts");
-        let started = self.backend.start_agreeing(id, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, started, cx);
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        let start = move || backend.start_agreeing(&of, ignore_low_memory);
+        self.follow_start(id, ignore_low_memory, start, cx);
     }
 
+    /// Follows a start that the user pressed, which `start` asks for. One that
+    /// takes rights for a folder has Windows asked, and is asked for again.
     fn follow_start(
         &mut self,
         id: &str,
         ignore_low_memory: bool,
-        started: crate::backend::Fut<Result<(), StartError>>,
+        start: impl Fn() -> crate::backend::Fut<Result<(), StartError>> + 'static,
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
         self.count_start(&id, cx);
+        let started = start();
         cx.spawn(async move |this, cx| {
-            let result = started.await;
+            let mut result = started.await;
+            if let Err(StartError::Other(Error::NeedsRights { folder, what })) = &result {
+                let (folder, what) = (folder.clone(), *what);
+                // The other ways a start can fail are not for the common way.
+                let again = move || {
+                    let started = start();
+                    async move {
+                        match started.await {
+                            Err(StartError::Other(error)) => Err(error),
+                            other => Ok(other),
+                        }
+                    }
+                };
+                let asked = this.update(cx, |model, cx| {
+                    model.allowed_then(Wanted::Start(id.clone()), folder, what, again, cx)
+                });
+                if let Ok(asked) = asked {
+                    result = asked
+                        .await
+                        .unwrap_or_else(|error| Err(StartError::Other(error)));
+                }
+            }
             let _ = this.update(cx, |model, cx| {
                 model.started(&id, ignore_low_memory, result, cx);
             });
