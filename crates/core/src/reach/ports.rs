@@ -13,7 +13,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-use crate::config::{Document, Format, Properties, Value};
+use crate::config::{Document, Entry, Format, Properties, Value};
 use crate::files::handles::is_link;
 use crate::files::open_plain;
 use crate::reach::{Kept, PortKey, Proto};
@@ -22,6 +22,14 @@ use crate::reach::{Kept, PortKey, Proto};
 const GAME_PORT: u16 = 25565;
 /// The largest settings file that is read. Those of the add-ons are a few KB.
 const MAX_FILE: u64 = 1 << 20;
+/// What Geyser takes where its settings give no port.
+const BEDROCK_PORT: u16 = 19132;
+/// Where the settings of Geyser can be: as a mod, and as a plugin.
+const GEYSER_FILES: &[&str] = &[
+    "config/Geyser-Fabric/config.yml",
+    "config/Geyser-NeoForge/config.yml",
+    "plugins/Geyser-Spigot/config.yml",
+];
 
 /// What a port is used by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,14 +69,25 @@ enum Written {
 struct AddOn {
     what: What,
     name: &'static str,
-    proto: Proto,
-    /// What it takes where its settings give no port: `None` for the number of
-    /// the server.
-    usual: Option<u16>,
-    written: Written,
+    listens: Listens,
     /// Where its settings can be, below the server folder: as a mod, and as a
     /// plugin. The first that is there counts.
     files: &'static [&'static str],
+}
+
+/// What an add-on listens on.
+#[derive(Clone, Copy)]
+enum Listens {
+    /// One port, which its settings can name.
+    One {
+        proto: Proto,
+        /// What it takes where they give none: `None` for the number of the
+        /// server.
+        usual: Option<u16>,
+        written: Written,
+    },
+    /// As [`Geyser`] reads it.
+    Geyser,
 }
 
 /// The forms of the files are those of the projects' sources:
@@ -80,9 +99,11 @@ const ADD_ONS: &[AddOn] = &[
     AddOn {
         what: What::VoiceChat,
         name: "Simple Voice Chat",
-        proto: Proto::Udp,
-        usual: Some(24454),
-        written: Written::Property("port"),
+        listens: Listens::One {
+            proto: Proto::Udp,
+            usual: Some(24454),
+            written: Written::Property("port"),
+        },
         files: &[
             "config/voicechat/voicechat-server.properties",
             "plugins/voicechat/voicechat-server.properties",
@@ -91,9 +112,11 @@ const ADD_ONS: &[AddOn] = &[
     AddOn {
         what: What::PlasmoVoice,
         name: "Plasmo Voice",
-        proto: Proto::Udp,
-        usual: None,
-        written: Written::Toml(&["host", "port"]),
+        listens: Listens::One {
+            proto: Proto::Udp,
+            usual: None,
+            written: Written::Toml(&["host", "port"]),
+        },
         files: &[
             "config/plasmovoice/config.toml",
             "plugins/PlasmoVoice/config.toml",
@@ -102,21 +125,17 @@ const ADD_ONS: &[AddOn] = &[
     AddOn {
         what: What::Geyser,
         name: "Geyser",
-        proto: Proto::Udp,
-        usual: Some(19132),
-        written: Written::Yaml(&["bedrock", "port"]),
-        files: &[
-            "config/Geyser-Fabric/config.yml",
-            "config/Geyser-NeoForge/config.yml",
-            "plugins/Geyser-Spigot/config.yml",
-        ],
+        listens: Listens::Geyser,
+        files: GEYSER_FILES,
     },
     AddOn {
         what: What::BlueMap,
         name: "BlueMap",
-        proto: Proto::Tcp,
-        usual: Some(8100),
-        written: Written::PortLine,
+        listens: Listens::One {
+            proto: Proto::Tcp,
+            usual: Some(8100),
+            written: Written::PortLine,
+        },
         files: &[
             "config/bluemap/webserver.conf",
             "plugins/BlueMap/webserver.conf",
@@ -125,15 +144,81 @@ const ADD_ONS: &[AddOn] = &[
     AddOn {
         what: What::Dynmap,
         name: "Dynmap",
-        proto: Proto::Tcp,
-        usual: Some(8123),
-        written: Written::Yaml(&["webserver-port"]),
+        listens: Listens::One {
+            proto: Proto::Tcp,
+            usual: Some(8123),
+            written: Written::Yaml(&["webserver-port"]),
+        },
         files: &[
             "dynmap/configuration.txt",
             "plugins/dynmap/configuration.txt",
         ],
     },
 ];
+
+/// Geyser, which Bedrock players join by. Since 2.13 it does so by NetherNet:
+/// they find the server over TCP and play over UDP. Before it was RakNet, UDP
+/// only. The rules are those of its `GeyserConfig.java` and `GeyserImpl.java`.
+struct Geyser {
+    /// `bedrock.port`, or the number of the server with `clone-remote-port`.
+    port: u16,
+    /// The UDP port of NetherNet, `None` for one from before it.
+    nethernet: Option<u16>,
+    /// Whether it takes players by RakNet, over UDP at `port`.
+    raknet: bool,
+    /// Whether it tells NetherNet players of itself over TCP at `port`.
+    signaling: bool,
+}
+
+impl Geyser {
+    fn of(settings: &[u8], server: u16) -> Geyser {
+        // What cannot be read is taken for today's, as it comes: a port too
+        // many does no harm, one too few keeps friends out.
+        let Some(entries) = entries(Format::Yaml, settings).filter(|_| !settings.is_empty()) else {
+            return Geyser {
+                port: BEDROCK_PORT,
+                nethernet: Some(BEDROCK_PORT),
+                raknet: false,
+                signaling: true,
+            };
+        };
+        let bedrock = |keys: &[&str]| value(&entries, &[&["bedrock"], keys].concat());
+        let port_at = |keys: &[&str]| bedrock(keys).and_then(number).and_then(usable);
+        let clone = bedrock(&["clone-remote-port"]);
+        let port = if clone == Some(&Value::Bool(true)) || says(clone, "true") {
+            server
+        } else {
+            port_at(&["port"]).unwrap_or(BEDROCK_PORT)
+        };
+        // Only NetherNet has a transport to choose.
+        let transport = bedrock(&["transport"]);
+        Geyser {
+            port,
+            nethernet: transport.map(|_| port_at(&["webrtc-port"]).unwrap_or(port)),
+            raknet: transport.is_none() || says(transport, "both"),
+            // Where Java listens it cannot, and an outside service does it.
+            signaling: transport.is_some()
+                && port != server
+                && !says(bedrock(&["signaling", "mode"]), "nxs"),
+        }
+    }
+
+    fn ports(&self) -> Vec<(u16, Proto)> {
+        let tcp = self.signaling.then_some((self.port, Proto::Tcp));
+        let raknet = self.raknet.then_some(self.port);
+        // NetherNet may share the port, if RakNet does not have it.
+        let nethernet = self.nethernet.filter(|&at| raknet != Some(at));
+        let udp = raknet.into_iter().chain(nethernet);
+        tcp.into_iter()
+            .chain(udp.map(|number| (number, Proto::Udp)))
+            .collect()
+    }
+}
+
+/// Whether the value is this word, in either case.
+fn says(value: Option<&Value>, word: &str) -> bool {
+    matches!(value, Some(Value::Text(text)) if text.eq_ignore_ascii_case(word))
+}
 
 /// The ports of the server in `server_dir`: that of the game first, then those
 /// of the add-ons whose settings are there, then the user's own. Reads the disk,
@@ -154,25 +239,51 @@ pub fn ports(server_dir: &Path, kept: &Kept) -> Vec<Port> {
             open,
         }
     };
-    let server = read(server_dir, "server.properties")
-        .and_then(|bytes| Written::Property("server-port").number(&bytes))
-        .and_then(usable)
-        .unwrap_or(GAME_PORT);
+    let server = server_port(server_dir);
     let mut found = vec![port(What::Server, "마인크래프트", server, Proto::Tcp)];
     for add_on in ADD_ONS {
-        let Some(bytes) = add_on.files.iter().find_map(|at| read(server_dir, at)) else {
+        let Some(bytes) = first(server_dir, add_on.files) else {
             continue;
         };
-        let number = match add_on.written.number(&bytes) {
-            // How Simple Voice Chat says the number of the server.
-            Some(-1) if add_on.what == What::VoiceChat => server,
-            written => written.and_then(usable).or(add_on.usual).unwrap_or(server),
+        let listens = match add_on.listens {
+            Listens::One {
+                proto,
+                usual,
+                written,
+            } => {
+                let number = match written.number(&bytes) {
+                    // How Simple Voice Chat says the number of the server.
+                    Some(-1) if add_on.what == What::VoiceChat => server,
+                    found => found.and_then(usable).or(usual).unwrap_or(server),
+                };
+                vec![(number, proto)]
+            }
+            Listens::Geyser => Geyser::of(&bytes, server).ports(),
         };
-        found.push(port(add_on.what, add_on.name, number, add_on.proto));
+        for (number, proto) in listens {
+            found.push(port(add_on.what, add_on.name, number, proto));
+        }
     }
     let own = kept.extra.iter();
     found.extend(own.map(|own| port(What::Own, &own.name, own.number, own.proto)));
     found
+}
+
+/// The UDP port at which Geyser answers the ping of RakNet, by which Bedrock is
+/// asked about from outside. `None` without Geyser, and where it takes players
+/// by NetherNet only, which does not answer it. Reads the disk, so the thread
+/// that draws must not call it.
+pub fn bedrock_ping(server_dir: &Path) -> Option<u16> {
+    let settings = first(server_dir, GEYSER_FILES)?;
+    let geyser = Geyser::of(&settings, server_port(server_dir));
+    geyser.raknet.then_some(geyser.port)
+}
+
+fn server_port(server_dir: &Path) -> u16 {
+    read(server_dir, "server.properties")
+        .and_then(|bytes| Written::Property("server-port").number(&bytes))
+        .and_then(usable)
+        .unwrap_or(GAME_PORT)
 }
 
 fn usable(number: i64) -> Option<u16> {
@@ -182,21 +293,33 @@ fn usable(number: i64) -> Option<u16> {
 impl Written {
     /// The number the file has where the port is written.
     fn number(self, bytes: &[u8]) -> Option<i64> {
-        let text = || std::str::from_utf8(bytes).ok();
         let (format, path) = match self {
             // Read as the game and the mods read it, also if it is no UTF-8.
             Written::Property(key) => return Properties::parse(bytes).get(key)?.parse().ok(),
-            Written::PortLine => return port_line(text()?),
+            Written::PortLine => return port_line(std::str::from_utf8(bytes).ok()?),
             Written::Yaml(path) => (Format::Yaml, path),
             Written::Toml(path) => (Format::Toml, path),
         };
-        let entries = Document::parse(format, text()?).ok()?.entries();
-        let entry = entries.iter().rfind(|entry| entry.path.iter().eq(path))?;
-        match &entry.value {
-            Value::Int(number) => Some(*number),
-            Value::Text(text) => text.parse().ok(),
-            _ => None,
-        }
+        number(value(&entries(format, bytes)?, path)?)
+    }
+}
+
+/// The entries of a file, `None` if it cannot be understood.
+fn entries(format: Format, bytes: &[u8]) -> Option<Vec<Entry>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(Document::parse(format, text).ok()?.entries())
+}
+
+fn value<'a>(entries: &'a [Entry], path: &[&str]) -> Option<&'a Value> {
+    let entry = entries.iter().rfind(|entry| entry.path.iter().eq(path))?;
+    Some(&entry.value)
+}
+
+fn number(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(number) => Some(*number),
+        Value::Text(text) => text.parse().ok(),
+        _ => None,
     }
 }
 
@@ -209,6 +332,11 @@ fn port_line(text: &str) -> Option<i64> {
     // Without a comment behind it.
     let value = value.split('#').next()?.split("//").next()?;
     value.trim().trim_matches('"').parse().ok()
+}
+
+/// What is in the first of `files` that is there, as [`read`] gives it.
+fn first(server_dir: &Path, files: &[&str]) -> Option<Vec<u8>> {
+    files.iter().find_map(|at| read(server_dir, at))
 }
 
 /// What is in the file at `at`, with `/` between the names, below the server
@@ -528,7 +656,7 @@ mod tests {
         let large = |line: &str| format!("{line}\n{}", "#\n".repeat(600_000)).into_bytes();
         let text = |text: &str| text.as_bytes().to_vec();
         let binary = vec![0, 159, 146, 150, 255, 0, 13, 10];
-        let cases: [(&str, u16, Vec<Vec<u8>>); 5] = [
+        let cases: [(&str, u16, Vec<Vec<u8>>); 4] = [
             (
                 "plugins/voicechat/voicechat-server.properties",
                 24454,
@@ -552,18 +680,6 @@ mod tests {
                     text("port = 1000\n"),
                     text("[host\nport = 1000\n"),
                     large("[host]\nport = 1000"),
-                    binary.clone(),
-                ],
-            ),
-            (
-                "plugins/Geyser-Spigot/config.yml",
-                19132,
-                vec![
-                    text("bedrock:\n  port: 0\n"),
-                    text("bedrock:\n  port: auto\n"),
-                    text("port: 1000\n"),
-                    text("bedrock: [\n"),
-                    large("bedrock:\n  port: 1000"),
                     binary.clone(),
                 ],
             ),
@@ -598,6 +714,90 @@ mod tests {
                 assert_eq!(numbers, [usual], "{file}, case {index}");
             }
         }
+    }
+
+    /// The TCP and UDP ports of a Geyser with these settings, and the one at
+    /// which it answers the ping of RakNet.
+    fn geyser(content: impl AsRef<[u8]>) -> (Vec<(u16, Proto)>, Option<u16>) {
+        let dir = server();
+        put(dir.path(), "server.properties", "server-port=25570\n");
+        put(dir.path(), "plugins/Geyser-Spigot/config.yml", content);
+        let listens = added(dir.path())
+            .into_iter()
+            .map(|(what, number, proto)| {
+                assert_eq!(what, What::Geyser);
+                (number, proto)
+            })
+            .collect();
+        (listens, bedrock_ping(dir.path()))
+    }
+
+    #[test]
+    fn geyser_of_today_is_opened_for_tcp_and_udp() {
+        use Proto::{Tcp, Udp};
+        // `bedrock:` as Geyser 2.13 writes it, with `rest` below its port.
+        let now = |rest: &str| geyser(format!("bedrock:\n  port: 19133\n  {rest}\n"));
+        let both = vec![(19133, Tcp), (19133, Udp)];
+        assert_eq!(now("transport: nethernet"), (both.clone(), None));
+        // Players are told of NetherNet's port by signaling, over TCP.
+        assert_eq!(
+            now("transport: nethernet\n  webrtc-port: 19140"),
+            (vec![(19133, Tcp), (19140, Udp)], None)
+        );
+        for port in ["0", "70000"] {
+            let rest = format!("transport: nethernet\n  webrtc-port: {port}");
+            assert_eq!(now(&rest), (both.clone(), None), "{port}");
+        }
+        // An outside service does the signaling, if told to.
+        let signaling = |mode: &str| {
+            now(&format!(
+                "transport: nethernet\n  signaling:\n    mode: {mode}"
+            ))
+        };
+        assert_eq!(signaling("nxs"), (vec![(19133, Udp)], None));
+        assert_eq!(signaling("hybrid"), (both.clone(), None));
+        assert_eq!(signaling("builtin"), (both.clone(), None));
+        // Taken for `nethernet` since RakNet alone was removed.
+        assert_eq!(now("transport: raknet"), (both.clone(), None));
+        // RakNet beside it, which needs a UDP port of its own.
+        assert_eq!(
+            now("transport: both\n  webrtc-port: 19140"),
+            (vec![(19133, Tcp), (19133, Udp), (19140, Udp)], Some(19133))
+        );
+        assert_eq!(now("transport: both"), (both, Some(19133)));
+    }
+
+    #[test]
+    fn geyser_from_before_nethernet_is_opened_for_udp() {
+        assert_eq!(geyser(GEYSER), (vec![(19133, Proto::Udp)], Some(19133)));
+        assert_eq!(
+            geyser("bedrock:\n  port: auto\n"),
+            (vec![(19132, Proto::Udp)], Some(19132))
+        );
+    }
+
+    #[test]
+    fn geyser_told_to_take_the_port_of_the_server_takes_it_over_udp() {
+        // Java listens there over TCP, so signaling cannot.
+        let clone = "bedrock:\n  port: 19133\n  clone-remote-port: true\n";
+        assert_eq!(geyser(clone), (vec![(25570, Proto::Udp)], Some(25570)));
+        let today = format!("{clone}  transport: nethernet\n");
+        assert_eq!(geyser(today), (vec![(25570, Proto::Udp)], None));
+    }
+
+    #[test]
+    fn geyser_whose_settings_cannot_be_read_is_taken_for_one_of_today() {
+        let large = format!("bedrock:\n  port: 1000\n{}", "#\n".repeat(600_000));
+        for content in [
+            b"bedrock: [\n".to_vec(),
+            large.into_bytes(),
+            vec![0, 159, 146, 150, 255],
+            Vec::new(),
+        ] {
+            let both = vec![(19132, Proto::Tcp), (19132, Proto::Udp)];
+            assert_eq!(geyser(content), (both, None));
+        }
+        assert_eq!(bedrock_ping(server().path()), None);
     }
 
     #[test]

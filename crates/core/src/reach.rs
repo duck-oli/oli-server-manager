@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use outside::{Answer, Checked, Outside, split_domain};
-pub use ports::{Port, What, gateway, ports, taken};
+pub use ports::{Port, What, bedrock_ping, gateway, ports, taken};
 
 use crate::paths::{Paths, is_file_name};
 use crate::store::{read_up_to, write_json};
