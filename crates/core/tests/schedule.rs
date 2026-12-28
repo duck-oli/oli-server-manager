@@ -1276,6 +1276,19 @@ async fn a_crash_is_not_answered_against_the_user() {
     w.hands.crash("a");
     settle().await;
     w.pass(11 * 60).await;
+    // The same, so fast that no one saw it stopping.
+    w.hands.turn_on("a");
+    settle().await;
+    w.hands.states.lock().unwrap()["a"].send_modify(|now| {
+        now.state = RunState::Crashed {
+            code: Some(1),
+            report: None,
+        };
+        now.run = None;
+        now.asked = true;
+    });
+    settle().await;
+    w.pass(11 * 60).await;
     // The user was faster, and then stopped it.
     crash().await;
     w.hands.turn_on("a");

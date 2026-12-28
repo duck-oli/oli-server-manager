@@ -41,7 +41,8 @@ impl Schedules {
                 RunState::Running { .. } => now.run,
                 RunState::Crashed { .. }
                     if let Some(crashed) = up
-                        && now.last_run == up =>
+                        && now.last_run == up
+                        && !now.asked =>
                 {
                     let at = self.clock.now();
                     crashes.retain(|crash| is_near(*crash, at));
