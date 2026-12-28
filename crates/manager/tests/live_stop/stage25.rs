@@ -19,11 +19,10 @@ const CHANGE: &str = "MCSM_CHANGE_CHILD";
 const GAME: &str = "26.4.1";
 
 /// The moments of a change at which the program ends, each with which time it
-/// is reached: those of the backup made before, of the record and the moves, of
-/// the notes, and of the tidying.
-const STEPS: [(&str, usize); 16] = [
-    ("PieceHalfWritten", 1),
-    ("ListUnwritten", 1),
+/// is reached: while the backup before it is made, at those of the record and
+/// the moves, of the notes, and of the tidying.
+const STEPS: [(&str, usize); 15] = [
+    (BACKUP, 1),
     ("Begun", 1),
     ("Owned", 1),
     ("Unrecorded", 1),
@@ -39,6 +38,9 @@ const STEPS: [(&str, usize); 16] = [
     ("PartCleared", 1),
     ("Cleared", 1),
 ];
+
+/// Not a moment the app tells of: the first file of the backup is there.
+const BACKUP: &str = "Backup";
 
 static TARGET: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
 static SEEN: AtomicUsize = AtomicUsize::new(0);
@@ -311,6 +313,24 @@ async fn the_app_that_ends_in_a_change() {
         CanChange::Yes { seen, .. } => seen,
         CanChange::No(error) => panic!("refused: {error:?}"),
     };
+    if moment == BACKUP {
+        let backups = paths.servers.join("_backups");
+        let files = move || {
+            let mut found = Vec::new();
+            files_below(&backups, &mut found);
+            found
+        };
+        let there = files();
+        std::thread::spawn(move || {
+            loop {
+                if files().iter().any(|file| !there.contains(file)) {
+                    println!("the app ends itself: while it makes the backup");
+                    end();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
     moment::watch(at_moment);
     let changed = app.change_core(id, wish, seen, true).await;
     println!("the change came to its end: {changed:?}");
@@ -422,21 +442,32 @@ async fn ends_at_every_step(name: &'static str, from: ServerKind, to: ServerKind
                 println!("---- the end at {moment} ({nth}.)");
                 let before = snapshot(&change.server);
                 let code = change.child(moment, nth);
-                if !change.check(
+                change.check(
                     code == Some(ENDED as i32),
                     format!("{moment} {nth}: the app is ended there: {code:?}"),
-                ) {
-                    change.open().await;
-                } else {
-                    change.open().await;
-                }
+                );
+                change.open().await;
                 let recovered = change.app().recovered().await;
                 println!("recovered: {recovered:?}");
                 let kind = change.config().kind;
                 let now = snapshot(&change.server);
                 let is_new = kind == change.to;
                 if is_new {
-                    let not_core: Vec<String> = differences(&new, &now);
+                    // As it was, with what a change that came about changes.
+                    // The server ran since that one, so its world is another.
+                    let mut expected = before.clone();
+                    for path in old.keys().chain(new.keys()) {
+                        match new.get(path) {
+                            _ if old.get(path) == new.get(path) => {}
+                            Some(hash) => {
+                                expected.insert(path.clone(), *hash);
+                            }
+                            None => {
+                                expected.remove(path);
+                            }
+                        }
+                    }
+                    let not_core: Vec<String> = differences(&expected, &now);
                     change.check(
                         not_core.is_empty(),
                         format!("{moment} {nth}: all of the new core: {not_core:?}"),
