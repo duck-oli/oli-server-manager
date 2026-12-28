@@ -22,7 +22,7 @@ const MAX_ADDRESS: usize = 64;
 /// An answer holds the icon of the server, which is some KB.
 const MAX_STATUS: usize = 1 << 20;
 /// How long mcstatus.io gives the same answer again.
-const KEPT_THERE: Duration = Duration::from_secs(60);
+pub(super) const KEPT_THERE: Duration = Duration::from_secs(60);
 /// The longest an answer of either service may take.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The longest a domain and one label of it can be, and the longest its lookup
@@ -139,7 +139,7 @@ impl Outside {
             astray,
             domain: domain.map(str::to_string),
             // The firewall is not for this to look at.
-            walled: false,
+            shut_here: false,
             repeat: false,
         }
     }

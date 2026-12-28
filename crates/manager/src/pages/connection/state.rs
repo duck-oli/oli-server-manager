@@ -23,6 +23,7 @@ pub(super) struct Now<'a> {
     pub waits: Option<u64>,
 }
 
+pub(super) const ONLY_HERE: &str = "server-ip 때문에 이 PC에서만 접속됩니다";
 pub(super) const HOME_MOVED: &str =
     "이 PC의 주소가 바뀌었습니다. 공유기의 포트포워딩도 고쳐야 합니다";
 
@@ -34,6 +35,9 @@ pub(super) enum Headline {
     /// This PC has another address at home than when friends could last
     /// connect, so what was found then no longer holds.
     HomeMoved,
+    /// The server is for this PC alone by its settings, which what was found
+    /// before does not know of.
+    HereOnly,
     /// The server cannot be asked about, and why.
     NotOn(&'static str),
     Never,
@@ -46,9 +50,11 @@ pub(super) enum Headline {
 impl Headline {
     pub(super) fn dot(self) -> Option<Dot> {
         match self {
-            Headline::Checking | Headline::Moved | Headline::HomeMoved | Headline::Unknown => {
-                Some(Dot::Wait)
-            }
+            Headline::Checking
+            | Headline::Moved
+            | Headline::HomeMoved
+            | Headline::HereOnly
+            | Headline::Unknown => Some(Dot::Wait),
             Headline::Open => Some(Dot::Run),
             Headline::Closed => Some(Dot::Fail),
             Headline::NotOn(_) | Headline::Never => None,
@@ -60,6 +66,7 @@ impl Headline {
             Headline::Checking => "확인하는 중",
             Headline::Moved => "접속 주소가 바뀌었습니다",
             Headline::HomeMoved => HOME_MOVED,
+            Headline::HereOnly => ONLY_HERE,
             Headline::NotOn(why) => why,
             Headline::Never => "밖에서 접속되는지 아직 확인하지 않았습니다",
             Headline::Open => "밖에서 접속됩니다",
@@ -89,7 +96,15 @@ impl Now<'_> {
         if self.checking {
             return Headline::Checking;
         }
-        if self.connection.kept.moved {
+        // The address friends have is the old one, until a check made since
+        // found the server open.
+        let open_since = |since| {
+            self.checked()
+                .is_some_and(|checked| checked.java == Answer::Open && checked.at >= since)
+        };
+        if let Some(since) = self.connection.kept.moved
+            && !open_since(since)
+        {
             return Headline::Moved;
         }
         if !self.on {
@@ -100,8 +115,8 @@ impl Now<'_> {
                 _ => "서버를 켜면 확인할 수 있습니다",
             });
         }
-        if self.lost_at_home() {
-            return Headline::HomeMoved;
+        if let Some(undone) = self.undone() {
+            return undone;
         }
         match self.checked().map(|checked| checked.java) {
             None => Headline::Never,
@@ -136,11 +151,16 @@ impl Now<'_> {
         self.connection.kept.moved_at_home(self.connection.lan)
     }
 
-    /// Whether friends could connect by the last check, and no longer can as
-    /// this PC has moved at home.
-    fn lost_at_home(&self) -> bool {
+    /// What has undone since that friends could connect by the last check.
+    fn undone(&self) -> Option<Headline> {
         let open = |checked: &Checked| checked.java == Answer::Open;
-        self.moved_at_home() && self.checked().is_some_and(open)
+        if !self.checked().is_some_and(open) {
+            return None;
+        }
+        if self.connection.says.only_here {
+            return Some(Headline::HereOnly);
+        }
+        self.moved_at_home().then_some(Headline::HomeMoved)
     }
 
     /// Whether whoever has the address can come in, by the settings; the words
@@ -203,7 +223,7 @@ impl Now<'_> {
         let checked = self.checked()?;
         // A changed address does not close what the router let through, so the
         // ports keep what was found of them.
-        if !self.on || self.checking || self.lost_at_home() {
+        if !self.on || self.checking || self.undone().is_some() {
             return None;
         }
         let answer = match port.what {
@@ -216,7 +236,9 @@ impl Now<'_> {
         let said = match answer {
             Some(Answer::Open) => "열림",
             // A "no" that something else explains says nothing of the port.
-            Some(Answer::Closed) if !connection.kept.explained() => "닫힘",
+            Some(Answer::Closed) if !connection.kept.explained() && !connection.says.only_here => {
+                "닫힘"
+            }
             _ => "확인할 수 없음",
         };
         Some((said.to_string(), false))

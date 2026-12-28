@@ -572,7 +572,7 @@ fn reach_demo(variant: &str) -> DemoBackend {
         }
         "reach-moved" => {
             backend.found_before("oak", Answer::Open, moment);
-            backend.change_kept("oak", |kept| kept.moved = true);
+            backend.change_kept("oak", |kept| kept.moved = Some(SystemTime::now()));
         }
         "reach-unknown" => backend.found_before("oak", Answer::Unknown, moment),
         "reach-cached" => {

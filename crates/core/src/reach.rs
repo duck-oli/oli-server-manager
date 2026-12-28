@@ -13,6 +13,7 @@ use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -85,11 +86,12 @@ pub struct Kept {
     pub asked_port: Option<u16>,
     /// Where the last check found the domain to lead, if not home.
     pub astray: Option<Astray>,
-    /// The firewall blocked while the last check asked.
-    pub walled: bool,
-    /// The address of the home is not the one friends were last told: the look
-    /// at a start of the server notes it, and a check takes it back.
-    pub moved: bool,
+    /// This PC itself kept friends out while the last check asked.
+    pub shut_here: bool,
+    /// When the address of the home was seen not to be the one friends were
+    /// last told any more: the look at a start of the server notes it, and a
+    /// check that learns the address takes it back.
+    pub moved: Option<SystemTime>,
 }
 
 impl Kept {
@@ -131,7 +133,7 @@ impl fmt::Debug for Kept {
             .field("fails", &self.fails)
             .field("asked_port", &self.asked_port)
             .field("astray", &self.astray)
-            .field("walled", &self.walled)
+            .field("shut_here", &self.shut_here)
             .field("moved", &self.moved)
             .finish()
     }

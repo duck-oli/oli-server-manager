@@ -128,6 +128,12 @@ impl AppModel {
         self.reach.allowing.is_some()
     }
 
+    /// The page of the connection saw another address at home, or another one
+    /// found to work: what the header copies is read anew.
+    pub(crate) fn address_may_have_changed(&mut self, cx: &mut Context<Self>) {
+        self.read_address(cx);
+    }
+
     pub(crate) fn reach_changes(&self) -> u64 {
         self.reach.changes
     }

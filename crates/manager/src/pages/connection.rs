@@ -11,6 +11,7 @@ mod windows;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    net::Ipv4Addr,
     rc::Rc,
     time::Duration,
 };
@@ -68,6 +69,14 @@ pub struct ConnectionPage {
     /// The three cards, to bring the one with the keyboard into view.
     parts: [FocusHandle; 3],
     focused: Option<usize>,
+}
+
+/// What the address of the header goes by: that of this PC at home, and the
+/// one found to work from outside.
+fn header_by(connection: &Connection) -> (Option<Ipv4Addr>, Option<String>) {
+    let port = connection.ports.first().map_or(25565, |port| port.number);
+    let outside = connection.kept.confirmed(port, connection.lan);
+    (connection.lan, outside)
 }
 
 impl ConnectionPage {
@@ -181,10 +190,18 @@ impl ConnectionPage {
                     return;
                 }
                 page.reading = false;
+                let before = page.connection().map(header_by);
                 page.read = Some(connection.map_err(|error| {
                     tracing::warn!(kind = kind_of(&error), "cannot read the connection");
                     explain(&error)
                 }));
+                // The button of the header goes on copying what it read, so it
+                // is to read anew where this page sees that to have changed.
+                let now = page.connection().map(header_by);
+                if before.is_some() && before != now {
+                    page.model
+                        .update(cx, |model, cx| model.address_may_have_changed(cx));
+                }
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
                 }

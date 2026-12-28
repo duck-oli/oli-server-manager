@@ -122,8 +122,9 @@ impl Known {
         self.ports.first().map_or(25565, |port| port.number)
     }
 
-    fn walled(&self) -> bool {
-        self.java && matches!(self.wall, Wall::Blocked { .. })
+    fn shut_here(&self) -> bool {
+        let blocked = self.java && matches!(self.wall, Wall::Blocked { .. });
+        self.says.only_here || blocked
     }
 
     fn shown(&self) -> Connection {
@@ -161,7 +162,7 @@ impl Known {
             },
             astray: None,
             domain: self.kept.domain.clone(),
-            walled: self.walled(),
+            shut_here: self.shut_here(),
             repeat: false,
         }
     }
@@ -188,7 +189,7 @@ pub(super) fn check_outside(demo: &DemoBackend, id: &str) -> Fut<Result<Found>> 
         let mut found = finds.unwrap_or_else(|| known.found());
         // Of what is kept and seen at the time of asking, as it is for real.
         found.domain = known.kept.domain.clone();
-        found.walled = known.walled();
+        found.shut_here = known.shut_here();
         found
     });
     let gate = inner

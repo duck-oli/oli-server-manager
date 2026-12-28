@@ -807,7 +807,7 @@ struct Asks {
     bedrock: Option<u16>,
     answers: bool,
     /// The firewall blocks now, which a "no" would then be of.
-    walled: bool,
+    shut_here: bool,
 }
 
 fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
@@ -815,14 +815,15 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let kept = ctx.reach.get(id);
     let ports = ports_of(&server, &kept, supervisor);
     let server_port = ports.first().map_or(25565, |port| port.number);
+    let says = ServerSays::of(&server.dir);
     let java = java_of(ctx, &server.config);
-    let walled =
+    let blocked =
         java.is_some_and(|java| matches!(firewall::look(&java, &ports), Wall::Blocked { .. }));
     Ok(Asks {
-        walled,
+        shut_here: says.only_here || blocked,
         port: kept.asked_port(server_port),
         bedrock: reach::bedrock_ping(&server.dir),
-        answers: ServerSays::of(&server.dir).answers,
+        answers: says.answers,
         domain: kept.domain,
     })
 }
@@ -1316,7 +1317,7 @@ impl Backend for CoreBackend {
             let mut found = outside
                 .look(domain, asks.port, asks.bedrock, asks.answers)
                 .await;
-            found.walled = asks.walled;
+            found.shut_here = asks.shut_here;
             Ok(found)
         });
         // Nobody waits for the answer of one that is let go.
@@ -6025,7 +6026,7 @@ mod tests {
             },
             astray: None,
             domain: None,
-            walled: false,
+            shut_here: false,
             repeat: false,
         }
     }
@@ -6095,6 +6096,18 @@ mod tests {
         // Without a network there is nothing to compare it with.
         if lan_ip().is_some() {
             assert_ne!(address, Ok("93.184.216.34:25570".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_check_of_a_server_for_this_pc_only_is_asked_as_shut_here() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        for (properties, shut) in [("server-ip=127.0.0.1\n", true), ("", false)] {
+            std::fs::write(dir.join("server.properties"), properties).unwrap();
+            let asks = asks_of(&backend.ctx, &backend.supervisor, "a").unwrap();
+            assert_eq!(asks.shut_here, shut, "{properties:?}");
         }
     }
 

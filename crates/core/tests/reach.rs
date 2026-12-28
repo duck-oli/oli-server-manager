@@ -979,7 +979,7 @@ fn found(java: Answer, port: u16) -> Found {
         },
         astray: None,
         domain: None,
-        walled: false,
+        shut_here: false,
         repeat: false,
     }
 }
@@ -989,14 +989,14 @@ const INSIDE: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 10);
 #[test]
 fn a_check_that_found_the_server_open_keeps_the_address_and_that_of_the_home() {
     let mut kept = Kept::default();
-    kept.moved = true;
+    kept.moved = Some(UNIX_EPOCH);
     kept.fails = 2;
     kept.note(&found(Answer::Open, 25565), Some(INSIDE));
     assert_eq!(kept.outside, Some(HOME.parse().unwrap()));
     assert_eq!(kept.inside, Some(INSIDE));
     assert_eq!(kept.last.as_ref().unwrap().java, Answer::Open);
     assert_eq!(kept.fails, 0);
-    assert!(!kept.moved);
+    assert_eq!(kept.moved, None);
     assert_eq!(kept.confirmed(25565, None).as_deref(), Some(HOME));
 }
 
@@ -1072,14 +1072,14 @@ fn another_address_to_give_has_not_been_looked_at_yet() {
     let mut kept = Kept::default();
     kept.note(&found(Answer::Closed, 25565), None);
     kept.astray = Some(Astray::Elsewhere);
-    kept.moved = true;
+    kept.moved = Some(UNIX_EPOCH);
     for domain in [Some(("play.example.com".to_string(), None)), None] {
         kept.set_domain(domain);
         assert_eq!((kept.last.clone(), kept.fails), (None, 0));
-        assert_eq!((kept.astray, kept.moved), (None, false));
+        assert_eq!((kept.astray, kept.moved), (None, None));
         kept.note(&found(Answer::Closed, 25565), None);
         kept.astray = Some(Astray::Elsewhere);
-        kept.moved = true;
+        kept.moved = Some(UNIX_EPOCH);
     }
 }
 
@@ -1104,9 +1104,9 @@ fn a_pc_with_another_address_at_home_has_no_confirmed_address() {
 }
 
 /// A "no" that the firewall or the domain is reason enough for.
-fn blamed(walled: bool, astray: Option<Astray>) -> Found {
+fn blamed(shut_here: bool, astray: Option<Astray>) -> Found {
     let mut found = found(Answer::Closed, 25565);
-    found.walled = walled;
+    found.shut_here = shut_here;
     found.astray = astray;
     found
 }
@@ -1123,9 +1123,9 @@ fn a_no_that_something_else_explains_is_not_counted_against_the_router() {
         assert_eq!(kept.fails, 0, "{unsaid:?}");
     }
     kept.note(&blamed(true, None), None);
-    assert!(kept.walled);
+    assert!(kept.shut_here);
     kept.note(&found(Answer::Closed, 25565), None);
-    assert!(!kept.walled);
+    assert!(!kept.shut_here);
     assert_eq!(kept.fails, 1);
 }
 
@@ -1153,16 +1153,69 @@ fn a_press_and_its_automatic_repeat_count_once() {
     }
 }
 
+/// An answer the site had already, `after` seconds after the one `before`.
+fn had_already(java: Answer, before: &Found, after: u64) -> Found {
+    let mut found = found(java, 25565);
+    found.checked.at = before.checked.at + seconds(after);
+    found.checked.again_in = Some(seconds(40));
+    found
+}
+
+#[test]
+fn a_no_the_site_had_already_keeps_what_stood_in_the_way() {
+    for first in [blamed(true, None), blamed(false, Some(Astray::Elsewhere))] {
+        let mut kept = Kept::default();
+        kept.note(&first, None);
+        // Seen to since, but the answer may be from before.
+        kept.note(&had_already(Answer::Closed, &first, 0), None);
+        assert!(kept.explained(), "{first:?}");
+        assert_eq!((kept.astray, kept.fails), (first.astray, 0));
+        // The repeat decides.
+        let mut repeat = found(Answer::Closed, 25565);
+        repeat.repeat = true;
+        kept.note(&repeat, None);
+        assert!(!kept.explained(), "{first:?}");
+        assert_eq!(kept.fails, 1);
+    }
+}
+
+#[test]
+fn what_stood_in_the_way_of_an_old_check_is_not_held_against_a_later_answer() {
+    let first = blamed(true, None);
+    // A fresh answer, and one the site can only have made since.
+    let fresh = found(Answer::Closed, 25565);
+    let later = had_already(Answer::Closed, &first, 61);
+    for answer in [fresh, later] {
+        let mut kept = Kept::default();
+        kept.note(&first, None);
+        kept.note(&answer, None);
+        assert!(!kept.explained(), "{answer:?}");
+        assert_eq!(kept.fails, 1);
+    }
+    // An "open" has nothing to explain, but for a port it did not find open.
+    let astray = blamed(false, Some(Astray::Elsewhere));
+    let mut kept = Kept::default();
+    kept.note(&astray, None);
+    kept.note(&had_already(Answer::Open, &astray, 0), None);
+    assert_eq!(kept.astray, None);
+    let mut kept = Kept::default();
+    kept.note(&first, None);
+    let mut mixed = had_already(Answer::Open, &first, 0);
+    mixed.checked.bedrock = Some(Answer::Closed);
+    kept.note(&mixed, None);
+    assert!(kept.explained());
+}
+
 #[test]
 fn a_check_that_learned_nothing_leaves_it_said_that_the_address_changed() {
     let mut kept = Kept::default();
-    kept.moved = true;
+    kept.moved = Some(UNIX_EPOCH);
     let mut lost = found(Answer::Unknown, 25565);
     lost.at_home = None;
     kept.note(&lost, None);
-    assert!(kept.moved);
+    assert!(kept.moved.is_some());
     kept.note(&found(Answer::Unknown, 25565), None);
-    assert!(!kept.moved);
+    assert_eq!(kept.moved, None);
 }
 
 #[test]
@@ -1224,13 +1277,13 @@ fn what_a_check_keeps_is_there_when_the_app_is_opened_again() {
     reach
         .change(&store, "a", |kept| {
             kept.note(&astray, None);
-            kept.moved = true;
+            kept.moved = Some(UNIX_EPOCH);
         })
         .unwrap();
     let again = Reach::open(&paths).get("a");
     assert_eq!(again.astray, Some(Astray::Unfound));
     assert_eq!(again.asked_port, Some(30000));
-    assert!(again.moved);
+    assert!(again.moved.is_some());
 }
 
 /// The services on this computer, and a lookup of names that asks nobody.

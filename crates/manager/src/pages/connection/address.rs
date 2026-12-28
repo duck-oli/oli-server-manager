@@ -16,14 +16,13 @@ use mcsm_ui::{
 
 use super::{
     ConnectionPage,
-    state::{HOME_MOVED, Headline, Now},
+    state::{HOME_MOVED, Headline, Now, ONLY_HERE},
 };
 use crate::{app::Page, backend::ConnectionChange, shell::line, win};
 
 /// How long the button says that the address was copied.
 const SAID: Duration = Duration::from_secs(2);
 
-const ONLY_HERE: &str = "server-ip 때문에 이 PC에서만 접속됩니다";
 const NO_STATUS: &str = "서버 상태 응답이 꺼져 있어 접속이 되어도 확인할 수 없습니다";
 
 /// What a line of the card says of one thing that may be in the way.
@@ -201,10 +200,12 @@ impl ConnectionPage {
         };
 
         // Below the headline, unless it is what the headline says.
+        let moved = now.connection.kept.moved.is_some() && headline != Headline::Moved;
         let home = now.moved_at_home() && headline != Headline::HomeMoved;
         let notes = now
             .astray()
             .into_iter()
+            .chain(moved.then_some(Headline::Moved.words()))
             .chain(home.then_some(HOME_MOVED))
             .enumerate()
             .map(|(ix, note)| {

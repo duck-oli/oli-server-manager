@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::reach::outside::KEPT_THERE;
 use crate::reach::{Answer, Checked, Kept, OwnPort, PortKey};
 
 /// The port of the game, which an address does not say.
@@ -45,8 +46,9 @@ pub struct Found {
     pub astray: Option<Astray>,
     /// The domain that was asked about, if one was.
     pub domain: Option<String>,
-    /// The firewall of this PC blocked while it was asked.
-    pub walled: bool,
+    /// This PC itself kept friends out while it was asked: its firewall, or a
+    /// `server-ip` for this PC only.
+    pub shut_here: bool,
     /// The automatic one that follows an answer the site had already.
     pub repeat: bool,
 }
@@ -59,7 +61,7 @@ impl std::fmt::Debug for Found {
             .field("checked", &self.checked)
             .field("astray", &self.astray)
             .field("domain", &self.domain.is_some())
-            .field("walled", &self.walled)
+            .field("shut_here", &self.shut_here)
             .field("repeat", &self.repeat)
             .finish()
     }
@@ -114,7 +116,7 @@ impl Kept {
     /// Whether a "no" of the last check says nothing of the router: the firewall
     /// of this PC or a domain that does not lead here is reason enough for it.
     pub fn explained(&self) -> bool {
-        self.walled || self.astray.is_some()
+        self.shut_here || self.astray.is_some()
     }
 
     /// Whether the last check found a "no" that may be the router's.
@@ -131,14 +133,25 @@ impl Kept {
         }
         // One press counts once: not again with the repeat that follows it.
         let counted = found.repeat && self.router_in_doubt();
+        // A "no" the site had already may be from before what stood in the way
+        // was seen to: until the repeat, the check before still speaks for it.
+        let checked = &found.checked;
+        let no = checked.java == Answer::Closed || checked.bedrock == Some(Answer::Closed);
+        let from_before = no
+            && !found.repeat
+            && checked.again_in.is_some()
+            && self.last.as_ref().is_some_and(|last| {
+                let since = checked.at.duration_since(last.at);
+                since.unwrap_or_default() <= KEPT_THERE
+            });
         self.outside = found.at_home.or(self.outside);
         self.last = Some(found.checked.clone());
         self.asked_port = Some(found.port);
-        self.astray = found.astray;
-        self.walled = found.walled;
+        self.astray = found.astray.or(self.astray.filter(|_| from_before));
+        self.shut_here = found.shut_here || from_before && self.shut_here;
         // Only a look at the address can take back that it changed.
         if found.at_home.is_some() {
-            self.moved = false;
+            self.moved = None;
         }
         match found.checked.java {
             Answer::Open => {
@@ -163,8 +176,8 @@ impl Kept {
         self.last = None;
         self.asked_port = None;
         self.astray = None;
-        self.walled = false;
-        self.moved = false;
+        self.shut_here = false;
+        self.moved = None;
         self.fails = 0;
     }
 
