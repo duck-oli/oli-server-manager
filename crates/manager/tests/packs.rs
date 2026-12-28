@@ -1094,21 +1094,35 @@ fn nothing_is_begun_while_the_app_ends(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn what_waits_is_dropped_before_an_update_only_if_the_user_says_so(cx: &mut TestAppContext) {
-    let run = contents(cx, DemoBackend::pack_mockup());
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_concerns(Ok(vec![mcsm_core::core_change::Concern::OlderVersion]));
+    let run = contents(cx, backend);
     run.click(cx, "Lithium 켜기");
     let question = "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다.";
 
-    run.update(cx, "끄고 업데이트");
+    // Before the pack is looked at, which the core refuses while it waits.
+    run.click(cx, "Cobblemon 업데이트");
     assert!(run.shows(cx, question));
-    assert!(run.backend.pack_updates().is_empty());
+    assert_eq!(run.backend.pack_asks().0, 0);
     run.answer(cx, "취소");
     assert!(run.backend.pack_updates().is_empty());
     assert!(!dropped(&run.backend));
 
-    run.update(cx, "끄고 업데이트");
+    run.click(cx, "Cobblemon 업데이트");
     run.answer(cx, "버리고 업데이트");
     assert!(dropped(&run.backend));
+    // Only then the look, and what is to be said of that version: nothing
+    // was agreed to yet.
+    assert!(run.backend.pack_updates().is_empty());
+    assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
+    assert!(run.shows(cx, "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다."));
+    assert!(!run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."));
+    run.answer(cx, "끄고 업데이트");
     assert_eq!(run.backend.pack_updates().len(), 1);
+    assert_eq!(
+        run.backend.pack_agreed(),
+        [vec![mcsm_core::core_change::Concern::OlderVersion]]
+    );
 }
 
 #[gpui_kit::test]
@@ -1331,9 +1345,57 @@ fn nothing_is_agreed_to_before_the_pack_was_looked_at(cx: &mut TestAppContext) {
 
     run.click(cx, "Cobblemon 업데이트");
     assert!(run.disabled(cx, "끄고 업데이트"));
+    assert!(run.shows(cx, "모드팩 파일을 읽는 중"));
     run.backend.release_pack_asks();
     cx.run_until_parked();
     assert!(!run.disabled(cx, "끄고 업데이트"));
+    assert!(!run.shows(cx, "모드팩 파일을 읽는 중"));
+    // An answer that was waited for is none that was given up.
+    run.answer(cx, "취소");
+    assert_eq!(run.backend.pack_asks(), (1, 0));
+}
+
+#[gpui_kit::test]
+fn closing_the_question_gives_the_look_at_the_pack_up(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.hold_pack_asks();
+    let run = contents(cx, backend);
+
+    run.click(cx, "Cobblemon 업데이트");
+    assert_eq!(run.backend.pack_asks(), (1, 0));
+    run.answer(cx, "취소");
+    assert_eq!(run.backend.pack_asks(), (1, 1));
+}
+
+#[gpui_kit::test]
+fn mods_that_stay_on_are_not_said_to_go_off(cx: &mut TestAppContext) {
+    use mcsm_core::core_change::Concern;
+    // From Fabric to Quilt, which loads the mods of Fabric.
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_concerns(Ok(vec![Concern::ContentStops]));
+    backend.set_pack_newer_loaders(COBBLE, &["quilt"]);
+    let run = contents(cx, backend);
+
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.shows(cx, "다른 모드 로더용입니다."));
+    assert!(!run.shows(cx, "내 모드는 꺼집니다."));
+}
+
+#[gpui_kit::test]
+fn a_file_laid_among_the_kept_ones_has_no_empty_heading(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/a.toml", "1.8.3/b.toml", "loose.toml"]);
+    let run = contents(cx, backend);
+
+    run.open_kept(cx);
+    // It stands a row below the last, with nothing between.
+    let tops = run.step(cx, |window, _| {
+        ["a.toml", "b.toml", "loose.toml"].map(|file| {
+            let button = window.find_by_label(&format!("{file} 내 파일 보기"));
+            button.bounds().top()
+        })
+    });
+    assert_eq!(tops[2] - tops[1], tops[1] - tops[0], "{tops:?}");
 }
 
 #[gpui_kit::test]

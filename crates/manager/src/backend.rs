@@ -1942,10 +1942,22 @@ impl Backend for CoreBackend {
 
     fn can_update_pack(&self, id: &str, to: Source) -> Fut<CanUpdate> {
         let (backups, id) = (self.joined.backups.clone(), id.to_string());
-        let asked = task(&self.runtime, async move {
-            Ok(backups.can_update_pack(&id, &to).await)
-        });
-        Box::pin(async move { asked.await.unwrap_or_else(CanUpdate::No) })
+        let asked = self
+            .runtime
+            .spawn(async move { backups.can_update_pack(&id, &to).await });
+        // Given up with whoever waits for it: the pack's file is not had for
+        // nobody.
+        struct Asked(tokio::task::AbortHandle);
+        impl Drop for Asked {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let waited = Asked(asked.abort_handle());
+        Box::pin(async move {
+            let _waited = waited;
+            asked.await.unwrap_or_else(|_| CanUpdate::No(broke_off()))
+        })
     }
 
     fn update_pack(

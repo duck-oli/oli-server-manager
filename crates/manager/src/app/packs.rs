@@ -86,6 +86,8 @@ pub(crate) struct ServerPack {
     pub(crate) kept_last: Vec<String>,
     /// What is to be said before it is updated to the version of this id.
     pub(crate) can: Option<(String, CanPack)>,
+    /// The look that tells it: given up when this is let go of.
+    looking: Option<gpui_kit::Task<()>>,
     /// What the last update changed that the user has not looked at.
     pub(crate) changed: Option<PackChanged>,
     /// It is being updated or taken back.
@@ -118,6 +120,9 @@ pub(crate) struct KeptAt {
 pub(super) struct PackState {
     servers: HashMap<String, ServerPack>,
     kept_at: Option<KeptAt>,
+    /// The server and the version of its pack that an update is to be asked
+    /// about.
+    update_wanted: Option<(String, Version)>,
     asked: u64,
     demo: Option<PackDemo>,
     /// The servers whose packs are to be asked about, in that order.
@@ -343,8 +348,9 @@ impl AppModel {
             version: to.clone(),
         };
         let asked = self.backend.can_update_pack(id, source);
-        let (id, of) = (id.to_string(), to.id.clone());
-        cx.spawn(async move |this, cx| {
+        let (server, of) = (id.to_string(), to.id.clone());
+        let looking = cx.spawn(async move |this, cx| {
+            let id = server;
             let can = match asked.await {
                 CanUpdate::No(error) => CanPack::No(explain(&error)),
                 CanUpdate::Yes {
@@ -365,8 +371,45 @@ impl AppModel {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        });
+        if let Some(pack) = self.packs.servers.get_mut(id) {
+            pack.looking = Some(looking);
+        }
+    }
+
+    /// The question of an update was closed without an answer: the look at
+    /// the pack is given up, and nothing of it is agreed to.
+    pub(crate) fn forget_can_update(&mut self, id: &str) {
+        if let Some(pack) = self.packs.servers.get_mut(id) {
+            pack.can = None;
+            pack.looking = None;
+        }
+    }
+
+    /// Asks whether what waits for the next start is given up for an update
+    /// to `to`, before the pack is looked at: the core looks at none while
+    /// something waits.
+    pub(crate) fn ask_update_waits(
+        &mut self,
+        id: &str,
+        count: usize,
+        to: Version,
+        cx: &mut Context<Self>,
+    ) {
+        let may_stop = self.is_on(id);
+        self.ask_waits(id.to_string(), count, PackChange::Update(to), may_stop, cx);
+    }
+
+    pub(crate) fn has_update_wanted(&self, id: &str) -> bool {
+        let wanted = self.packs.update_wanted.as_ref();
+        wanted.is_some_and(|(of, _)| of == id)
+    }
+
+    /// The version the question of an update is to be asked for, now that
+    /// what waited was given up.
+    pub(crate) fn take_update_wanted(&mut self, id: &str) -> Option<Version> {
+        let wanted = self.packs.update_wanted.take_if(|(of, _)| of == id)?;
+        Some(wanted.1)
     }
 
     /// Exchanges the pack of a server, or takes the last update back. What
@@ -382,7 +425,9 @@ impl AppModel {
         self.do_change(id, change, may_stop, false, cx);
     }
 
-    /// Gives up what waits, as the user said, and goes on.
+    /// Gives up what waits, as the user said, and goes on. An update whose
+    /// pack was not looked at yet is asked about first: what is to be said of
+    /// that version comes before anything is agreed to.
     pub(super) fn drop_and_change(
         &mut self,
         id: &str,
@@ -390,7 +435,31 @@ impl AppModel {
         may_stop: bool,
         cx: &mut Context<Self>,
     ) {
-        self.do_change(id, change, may_stop, true, cx);
+        let pack = self.server_pack(id);
+        let told = |to: &Version| {
+            let can = pack.and_then(|pack| pack.can.as_ref());
+            can.is_some_and(|(of, can)| *of == to.id && matches!(can, CanPack::Yes { .. }))
+        };
+        let to = match &change {
+            PackChange::Update(to) if !told(to) => to.clone(),
+            _ => return self.do_change(id, change, may_stop, true, cx),
+        };
+        if self.quitting() || unheld(self, id).is_some() {
+            return;
+        }
+        let dropped = self.backend.drop_content_waiting(id);
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let dropped = dropped.await;
+            let _ = this.update(cx, |model, cx| match dropped {
+                Ok(()) => {
+                    model.packs.update_wanted = Some((id, to));
+                    cx.notify();
+                }
+                Err(error) => model.pack_failed(&id, change.failed(), &error, cx),
+            });
+        })
+        .detach();
     }
 
     fn do_change(
