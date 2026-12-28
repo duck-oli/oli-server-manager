@@ -409,14 +409,15 @@ begin
   Result := (PageID = Folder.ID) and (ProgramBeforeId <> '');
 end;
 
-{ Before anything is installed: if the places cannot be taken, nothing is. }
+{ Before anything is installed: if the places cannot be taken, nothing is. Setup without
+  windows has shown no page by now, so `write` checks all that `check` does. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := SetPlaces();
   if Result = '' then
     Result := CheckProgram(ProgramDir);
   if Result = '' then
-    Result := AskPlaces('write', Chosen());
+    Result := AskPlaces('write', Quoted(ProgramBefore) + Chosen());
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

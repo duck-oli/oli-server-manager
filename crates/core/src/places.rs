@@ -1391,13 +1391,22 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
 
 /// Takes the places the user chose in the installer, with what is in those of before.
 /// One that is empty stays as it is. The app must not run.
-pub fn take(base: &Paths, wanted: &Spots) -> Result<()> {
-    take_with(base, wanted, || {})
+///
+/// `before` is the program's folder of the installation that is there, which is not
+/// refused for where it is. Without one all is checked as [`check`] does for the
+/// page of the installer: setup without windows shows none.
+pub fn take(base: &Paths, before: Option<&Path>, wanted: &Spots) -> Result<()> {
+    take_with(base, before, wanted, || {})
 }
 
 /// `settled` runs once what was cut off has been settled, so that a test can bring a
 /// drive back then.
-fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()> {
+fn take_with(
+    base: &Paths,
+    before: Option<&Path>,
+    wanted: &Spots,
+    settled: impl FnOnce(),
+) -> Result<()> {
     // A move that was cut off is settled before anything is compared with what is
     // there: where that fails, no wish is taken. A damaged file has nothing to
     // settle, and is put aside below.
@@ -1418,7 +1427,8 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
     let mut present = Spots::present(base);
     let given = wanted;
     let wanted = &wanted.clone().keeping(&present);
-    present.program.clone_from(&wanted.program);
+    // Not the one that is to come: it would pass for the one that is there.
+    present.program = before.map(Path::to_path_buf);
     check(base, &present, wanted)?;
     // The one folder is made before the program is laid into it: right below a
     // drive every account of the PC could change it otherwise.

@@ -10,9 +10,10 @@
 //! - `--setup allow` with the words of `check`: has Windows ask for an administrator
 //!   for the one folder, the one the program's folder is in, if `check` misses one,
 //!   and checks again. Only after the user has pressed a button.
-//! - `--setup write <answer> <program> <servers> <java> <cache>`
+//! - `--setup write` with the words of `check`: checks the same and takes the places.
 //!
-//! In the last three an empty place stays as it is. `check` and `write` end with 3 if
+//! `<program before>` is empty where nothing is installed yet. In the last three an
+//! empty place stays as it is. `check` and `write` end with 3 if
 //! the one folder takes an administrator. So does a new or empty folder right among
 //! the programs for setup that was started as one: what it can write to itself, the
 //! app may not.
@@ -74,8 +75,7 @@ fn answer_with(
     let work = match (command, how, rest) {
         (true, "program-id", [_])
         | (true, "folder", [_, _])
-        | (true, "check" | "allow", [_, _, _, _, _])
-        | (true, "write", [_, _, _, _]) => set_up,
+        | (true, "check" | "allow" | "write", [_, _, _, _, _]) => set_up,
         (false, "check" | "now", _)
             if rest
                 .iter()
@@ -217,9 +217,10 @@ fn set_up_as(app: &str, base: &Paths, how: &str, args: &[OsString], check: Check
                 })
             }
         }
-        ("write", [program, rest @ ..]) => {
+        ("write", [before, program, rest @ ..]) => {
             let _guard = alone(app)?;
-            told(places::take(base, &spots(program, rest)?), program.parent())
+            let taken = places::take(base, Some(before), &spots(program, rest)?);
+            told(taken, program.parent())
         }
         _ => Err(unknown()),
     }
@@ -341,6 +342,7 @@ mod tests {
             "--setup".into(),
             "write".into(),
             file.into_os_string(),
+            "before".into(),
             "program".into(),
             "servers".into(),
             "java".into(),
@@ -409,9 +411,41 @@ mod tests {
             app,
             base,
             "write",
-            &args(&[&program, servers, java, cache]),
+            &args(&[&program, &program, servers, java, cache]),
             places::check,
         )
+    }
+
+    /// Setup without windows asks for `write` alone, and is refused what the page of
+    /// the installer refuses, in the same words.
+    #[test]
+    fn a_fresh_setup_without_windows_is_checked_as_the_page_is() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, real) = (base(root.path()), resolved(root.path()));
+        // The program where the servers are by now.
+        let program = Spots::present(&base).servers.join("app");
+        let program = program.display().to_string();
+        let data = real.join("data").display().to_string();
+        let app = app_of("silent");
+        let ask = |how: &str, before: &str| {
+            let all = args(&[before, &program, "", &data, &data]);
+            set_up_as(&app, &base, how, &all, places::check)
+        };
+        let page = ask("check", "");
+        assert!(matches!(page, Err(Stop::Refused(_))), "{page:?}");
+        assert_eq!(ask("write", ""), page);
+        assert!(!real.join("data").exists() && !base.state.exists());
+        // An installation that is there stays where it is.
+        ask("write", &program).unwrap();
+    }
+
+    #[test]
+    fn setup_hands_over_what_is_installed_also_where_it_only_writes() {
+        let setup = include_str!("../../../tools/installer.iss");
+        for how in ["check", "write"] {
+            let asked = format!("AskPlaces('{how}', Quoted(ProgramBefore) + Chosen())");
+            assert!(setup.contains(&asked), "{how}");
+        }
     }
 
     fn app_of(test: &str) -> String {
