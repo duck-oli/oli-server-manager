@@ -33,7 +33,7 @@ use crate::paths::{BACKUPS_DIR, simplified};
 use crate::plans::BackupPlan;
 use crate::run::{FreeDisk, RunState, Supervisor};
 use crate::store::{Changing, NewFolders, persist, write_atomic};
-use crate::{CoreCtx, Error, Result, metrics};
+use crate::{CoreCtx, Error, Result, exchange, metrics};
 
 /// How long a server may take to save its world, and to get to where it can.
 const SAVED_LIMIT: Duration = Duration::from_secs(2 * 60);
@@ -1193,7 +1193,7 @@ impl Backups {
         let server = self.ctx.store.dir(id)?;
         // Also while its folder is away, of which nothing is asked.
         let state = &self.ctx.paths.state;
-        if restore::is_open(state, id) || restore::is_unfinished(state, id, &server) {
+        if exchange::is_open(state, id) || exchange::is_unfinished(state, id, &server) {
             return None;
         }
         let dir = self.ctx.plans.get(id).ok()?.backup.dir?;

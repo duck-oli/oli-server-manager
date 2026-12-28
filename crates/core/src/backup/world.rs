@@ -119,7 +119,7 @@ pub(super) fn resolved(server_dir: &Path) -> Result<PathBuf> {
 }
 
 /// The path of a place in the folder `root`.
-pub(super) fn path_of(root: &Path, at: &str) -> PathBuf {
+pub(crate) fn path_of(root: &Path, at: &str) -> PathBuf {
     let mut path = root.to_path_buf();
     if !at.is_empty() {
         path.extend(at.split('/'));
