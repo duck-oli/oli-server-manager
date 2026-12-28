@@ -63,11 +63,11 @@ pub struct Kept {
     pub extra: Vec<OwnPort>,
     /// The ports that are not to be opened.
     #[serde(deserialize_with = "of_known_protocols")]
-    pub closed: Vec<PortKey>,
+    pub(crate) closed: Vec<PortKey>,
     /// The ports that are to be opened although they are not on their own,
     /// as those of web maps.
     #[serde(deserialize_with = "of_known_protocols")]
-    pub opened: Vec<PortKey>,
+    pub(crate) opened: Vec<PortKey>,
     pub last: Option<Checked>,
     /// The address of the home at the last look.
     pub outside: Option<Ipv4Addr>,
@@ -75,6 +75,31 @@ pub struct Kept {
     pub inside: Option<Ipv4Addr>,
     /// How many checks in a row found the server not reachable.
     pub fails: u8,
+}
+
+impl Kept {
+    /// Turns a port on or off, the one way to: it is in one of the two lists
+    /// then, and in no other.
+    pub fn set_open(&mut self, key: PortKey, open: bool) {
+        self.closed.retain(|other| *other != key);
+        self.opened.retain(|other| *other != key);
+        let list = if open {
+            &mut self.opened
+        } else {
+            &mut self.closed
+        };
+        list.push(key);
+    }
+
+    /// The ports the user turned off.
+    pub fn closed(&self) -> &[PortKey] {
+        &self.closed
+    }
+
+    /// The ports the user turned on.
+    pub fn opened(&self) -> &[PortKey] {
+        &self.opened
+    }
 }
 
 impl fmt::Debug for Kept {

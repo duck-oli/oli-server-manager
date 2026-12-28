@@ -635,31 +635,43 @@ fn a_domain_is_letters_digits_dashes_and_dots_with_or_without_a_port() {
 
 /// Everything that is kept, with a time of whole seconds, as it is written.
 fn everything() -> Kept {
-    Kept {
-        domain: Some("play.example.com".to_string()),
-        domain_port: Some(25570),
-        extra: vec![OwnPort {
-            name: "지도".to_string(),
-            number: 8100,
-            proto: Proto::Tcp,
-        }],
-        closed: vec![PortKey {
-            number: 24454,
-            proto: Proto::Udp,
-        }],
-        opened: vec![PortKey {
-            number: 8123,
-            proto: Proto::Tcp,
-        }],
-        last: Some(Checked {
-            at: UNIX_EPOCH + seconds(1_798_000_000),
-            java: Answer::Open,
-            bedrock: Some(Answer::Closed),
-            again_in: None,
-        }),
-        outside: Some(Ipv4Addr::new(93, 184, 216, 34)),
-        inside: Some(Ipv4Addr::new(192, 168, 0, 10)),
-        fails: 2,
+    let mut kept = Kept::default();
+    kept.domain = Some("play.example.com".to_string());
+    kept.domain_port = Some(25570);
+    kept.extra = vec![OwnPort {
+        name: "지도".to_string(),
+        number: 8100,
+        proto: Proto::Tcp,
+    }];
+    let port = |number, proto| PortKey { number, proto };
+    kept.set_open(port(24454, Proto::Udp), false);
+    kept.set_open(port(8123, Proto::Tcp), true);
+    kept.last = Some(Checked {
+        at: UNIX_EPOCH + seconds(1_798_000_000),
+        java: Answer::Open,
+        bedrock: Some(Answer::Closed),
+        again_in: None,
+    });
+    kept.outside = Some(Ipv4Addr::new(93, 184, 216, 34));
+    kept.inside = Some(Ipv4Addr::new(192, 168, 0, 10));
+    kept.fails = 2;
+    kept
+}
+
+#[test]
+fn a_port_is_in_one_of_the_two_lists_at_most() {
+    let port = PortKey {
+        number: 8100,
+        proto: Proto::Tcp,
+    };
+    let mut kept = Kept::default();
+    for _ in 0..2 {
+        kept.set_open(port, false);
+        assert_eq!((kept.closed(), kept.opened()), (&[port][..], &[][..]));
+    }
+    for _ in 0..2 {
+        kept.set_open(port, true);
+        assert_eq!((kept.closed(), kept.opened()), (&[][..], &[port][..]));
     }
 }
 
@@ -716,7 +728,7 @@ fn a_web_map_that_was_opened_stays_opened() {
         proto: Proto::Tcp,
     };
     reach
-        .change(&store, "a", |kept| kept.opened.push(bluemap))
+        .change(&store, "a", |kept| kept.set_open(bluemap, true))
         .unwrap();
     assert!(map(&Reach::open(&paths).get("a")));
 }
@@ -904,16 +916,16 @@ fn two_changes_at_once_are_both_kept() {
                     inside.send(()).unwrap();
                     // Long enough for the other to get ahead, if it could.
                     std::thread::sleep(Duration::from_millis(200));
-                    kept.closed.push(port(1));
+                    kept.set_open(port(1), false);
                 })
                 .unwrap();
         });
         entered.recv().unwrap();
         reach
-            .change(&store, "a", |kept| kept.closed.push(port(2)))
+            .change(&store, "a", |kept| kept.set_open(port(2), false))
             .unwrap();
     });
-    assert_eq!(reach.get("a").closed, [port(1), port(2)]);
+    assert_eq!(reach.get("a").closed(), [port(1), port(2)]);
 }
 
 #[test]
@@ -943,8 +955,8 @@ fn what_a_newer_version_added_is_left_out_and_the_rest_is_kept() {
         number: 4,
         proto: Proto::Udp,
     };
-    assert_eq!(kept.closed, [four]);
-    assert!(kept.opened.is_empty());
+    assert_eq!(kept.closed(), [four]);
+    assert!(kept.opened().is_empty());
     let last = kept.last.unwrap();
     assert_eq!(last.java, Answer::Unknown);
     assert_eq!(last.bedrock, Some(Answer::Closed));

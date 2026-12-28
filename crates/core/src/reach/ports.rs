@@ -1,6 +1,7 @@
 //! Which ports of a server friends from outside need: that of the game, those
 //! the settings of a few add-ons name, and those the user added.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -11,7 +12,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows_sys::Win32::Networking::WinSock::AF_INET;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 
 use crate::config::{Document, Entry, Format, Properties, Value};
 use crate::files::handles::is_link;
@@ -172,14 +173,20 @@ struct Geyser {
 
 impl Geyser {
     fn of(settings: &[u8], server: u16) -> Geyser {
-        // What cannot be read is taken for today's, as it comes: a port too
-        // many does no harm, one too few keeps friends out.
-        let Some(entries) = entries(Format::Yaml, settings).filter(|_| !settings.is_empty()) else {
+        // A file that says nothing of `bedrock`, as one that cannot be read or
+        // is written halfway, is taken for today's, as it comes: a port too many
+        // does no harm, one too few keeps friends out.
+        let said = entries(Format::Yaml, settings).filter(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.path.len() > 1 && entry.path[0] == "bedrock")
+        });
+        let Some(entries) = said else {
             return Geyser {
                 port: BEDROCK_PORT,
                 nethernet: Some(BEDROCK_PORT),
                 raknet: false,
-                signaling: true,
+                signaling: server != BEDROCK_PORT,
             };
         };
         let bedrock = |keys: &[&str]| value(&entries, &[&["bedrock"], keys].concat());
@@ -224,20 +231,13 @@ fn says(value: Option<&Value>, word: &str) -> bool {
 /// of the add-ons whose settings are there, then the user's own. Reads the disk,
 /// so the thread that draws must not call it.
 pub fn ports(server_dir: &Path, kept: &Kept) -> Vec<Port> {
-    let port = |what: What, name: &str, number: u16, proto: Proto| {
-        let key = PortKey { number, proto };
-        // Anyone who knows the address can look at a web map.
-        let on_request = matches!(what, What::BlueMap | What::Dynmap);
-        // Without the port of the game nobody joins.
-        let open = what == What::Server
-            || !kept.closed.contains(&key) && (!on_request || kept.opened.contains(&key));
-        Port {
-            what,
-            name: name.to_string(),
-            number,
-            proto,
-            open,
-        }
+    // Whether it is open is said once all are known.
+    let port = |what: What, name: &str, number: u16, proto: Proto| Port {
+        what,
+        name: name.to_string(),
+        number,
+        proto,
+        open: false,
     };
     let server = server_port(server_dir);
     let mut found = vec![port(What::Server, "마인크래프트", server, Proto::Tcp)];
@@ -264,9 +264,35 @@ pub fn ports(server_dir: &Path, kept: &Kept) -> Vec<Port> {
             found.push(port(add_on.what, add_on.name, number, proto));
         }
     }
-    let own = kept.extra.iter();
+    let own = kept.extra.iter().filter(|own| own.number > 0);
     found.extend(own.map(|own| port(What::Own, &own.name, own.number, own.proto)));
+    say_open(&mut found, kept);
     found
+}
+
+/// Says which ports are to be opened. A router knows no names: all that use a
+/// number for one protocol are opened together, or none of them. `ports` begins
+/// with the port of the game.
+fn say_open(ports: &mut [Port], kept: &Kept) {
+    let key = |port: &Port| PortKey {
+        number: port.number,
+        proto: port.proto,
+    };
+    let game = ports.first().map(key);
+    // Anyone who knows the address can look at a web map: it does not open a
+    // port on its own.
+    let on_their_own: HashSet<PortKey> = ports
+        .iter()
+        .filter(|port| !matches!(port.what, What::BlueMap | What::Dynmap))
+        .map(key)
+        .collect();
+    for port in ports {
+        let key = key(port);
+        // Without the port of the game nobody joins.
+        port.open = game == Some(key)
+            || !kept.closed.contains(&key)
+                && (on_their_own.contains(&key) || kept.opened.contains(&key));
+    }
 }
 
 /// The UDP port at which Geyser answers the ping of RakNet, by which Bedrock is
@@ -281,7 +307,9 @@ pub fn bedrock_ping(server_dir: &Path) -> Option<u16> {
 
 fn server_port(server_dir: &Path) -> u16 {
     read(server_dir, "server.properties")
-        .and_then(|bytes| Written::Property("server-port").number(&bytes))
+        // As the game reads it, which takes a number with a blank behind it
+        // for none.
+        .and_then(|bytes| Properties::parse(&bytes).get("server-port")?.parse().ok())
         .and_then(usable)
         .unwrap_or(GAME_PORT)
 }
@@ -294,8 +322,10 @@ impl Written {
     /// The number the file has where the port is written.
     fn number(self, bytes: &[u8]) -> Option<i64> {
         let (format, path) = match self {
-            // Read as the game and the mods read it, also if it is no UTF-8.
-            Written::Property(key) => return Properties::parse(bytes).get(key)?.parse().ok(),
+            // Read as the mods read it, also if it is no UTF-8.
+            Written::Property(key) => {
+                return Properties::parse(bytes).get(key)?.trim().parse().ok();
+            }
             Written::PortLine => return port_line(std::str::from_utf8(bytes).ok()?),
             Written::Yaml(path) => (Format::Yaml, path),
             Written::Toml(path) => (Format::Toml, path),
@@ -318,7 +348,7 @@ fn value<'a>(entries: &'a [Entry], path: &[&str]) -> Option<&'a Value> {
 fn number(value: &Value) -> Option<i64> {
     match value {
         Value::Int(number) => Some(*number),
-        Value::Text(text) => text.parse().ok(),
+        Value::Text(text) => text.trim().parse().ok(),
         _ => None,
     }
 }
@@ -326,12 +356,15 @@ fn number(value: &Value) -> Option<i64> {
 /// The number of the last `port:` line.
 fn port_line(text: &str) -> Option<i64> {
     let lines = text.trim_start_matches('\u{FEFF}').lines();
-    let value = lines
-        .rev()
-        .find_map(|line| line.trim_start().strip_prefix("port:"))?;
-    // Without a comment behind it.
+    // HOCON takes `=` for `:`, and blanks before it.
+    let value = lines.rev().find_map(|line| {
+        let after = line.trim_start().strip_prefix("port")?;
+        after.trim_start().strip_prefix([':', '='])
+    })?;
+    // Without a comment or a comma behind it.
     let value = value.split('#').next()?.split("//").next()?;
-    value.trim().trim_matches('"').parse().ok()
+    let value = value.trim().trim_end_matches(',').trim_end();
+    value.trim_matches('"').parse().ok()
 }
 
 /// What is in the first of `files` that is there, as [`read`] gives it.
@@ -401,7 +434,7 @@ fn choose(routes: &[Route]) -> Option<Ipv4Addr> {
 fn routes() -> Vec<Route> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
     // SAFETY: Windows makes the table, which is freed below.
-    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != 0 {
+    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != 0 || table.is_null() {
         return Vec::new();
     }
     // SAFETY: the table has as many rows as it says.
@@ -438,14 +471,29 @@ fn route(row: &MIB_IPFORWARD_ROW2) -> Option<Route> {
     };
     // SAFETY: as above.
     let known = unsafe { GetIpInterfaceEntry(&mut of_ip) } == 0;
-    // SAFETY: only IPv4 was asked for. It is in the order of the wire.
-    let hop = unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr };
     Some(Route {
         // The first flag says whether it is a piece of hardware.
         hardware: card.InterfaceAndOperStatusFlags._bitfield & 1 != 0,
-        metric: u64::from(row.Metric) + u64::from(if known { of_ip.Metric } else { 0 }),
-        hop: hop.to_ne_bytes().into(),
+        metric: metric(row.Metric, known.then_some(of_ip.Metric)),
+        hop: hop(&row.NextHop)?,
     })
+}
+
+/// Where a route goes on to, if that is an address of IPv4.
+fn hop(next: &SOCKADDR_INET) -> Option<Ipv4Addr> {
+    // SAFETY: every member begins with the family.
+    if unsafe { next.si_family } != AF_INET {
+        return None;
+    }
+    // SAFETY: the family says which member it is. It is in the order of the wire.
+    let address = unsafe { next.Ipv4.sin_addr.S_un.S_addr };
+    Some(address.to_ne_bytes().into())
+}
+
+/// The metrics of a route and its interface together. One whose interface tells
+/// none is taken for the worst, not the best.
+fn metric(route: u32, interface: Option<u32>) -> u64 {
+    u64::from(route) + u64::from(interface.unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]
@@ -453,6 +501,7 @@ mod tests {
     use std::path::PathBuf;
 
     use tempfile::TempDir;
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
 
     use super::*;
     use crate::reach::OwnPort;
@@ -793,11 +842,27 @@ mod tests {
             large.into_bytes(),
             vec![0, 159, 146, 150, 255],
             Vec::new(),
+            // Written halfway.
+            b"# Geyser configuration\n".to_vec(),
+            b" \r\n\r\n".to_vec(),
+            "\u{FEFF}".into(),
+            b"bedrock:\n".to_vec(),
+            b"bedrock:\n  po".to_vec(),
+            b"java:\n  auth-type: online\n".to_vec(),
         ] {
             let both = vec![(19132, Proto::Tcp), (19132, Proto::Udp)];
-            assert_eq!(geyser(content), (both, None));
+            let said = String::from_utf8_lossy(&content[..content.len().min(40)]).into_owned();
+            assert_eq!(geyser(content), (both, None), "{said:?}");
         }
         assert_eq!(bedrock_ping(server().path()), None);
+    }
+
+    #[test]
+    fn signaling_has_no_tcp_port_where_the_server_listens_there() {
+        let dir = server();
+        put(dir.path(), "server.properties", "server-port=19132\n");
+        put(dir.path(), "plugins/Geyser-Spigot/config.yml", "");
+        assert_eq!(added(dir.path()), [(What::Geyser, 19132, Proto::Udp)]);
     }
 
     #[test]
@@ -840,15 +905,170 @@ mod tests {
             |kept: &Kept| -> Vec<bool> { found(at, kept).iter().map(|port| port.3).collect() };
         assert_eq!(open(&Kept::default()), [true, true, false, false]);
 
-        let mut kept = Kept {
-            opened: vec![key(8101, Proto::Tcp)],
-            closed: vec![key(24500, Proto::Udp)],
+        let mut kept = Kept::default();
+        kept.set_open(key(8101, Proto::Tcp), true);
+        kept.set_open(key(24500, Proto::Udp), false);
+        assert_eq!(open(&kept), [true, false, true, false]);
+        // The port of the game is always opened.
+        kept.set_open(key(8101, Proto::Tcp), false);
+        kept.set_open(key(24500, Proto::Udp), true);
+        kept.set_open(key(25565, Proto::Tcp), false);
+        assert_eq!(open(&kept), [true, true, false, false]);
+        // A record that names a port in both lists keeps it closed.
+        let both = vec![key(8101, Proto::Tcp)];
+        let kept = Kept {
+            opened: both.clone(),
+            closed: both,
             ..Kept::default()
         };
-        assert_eq!(open(&kept), [true, false, true, false]);
-        // Closed counts over opened, and the port of the game is always opened.
-        kept.closed = vec![key(8101, Proto::Tcp), key(25565, Proto::Tcp)];
         assert_eq!(open(&kept), [true, true, false, false]);
+    }
+
+    #[test]
+    fn rows_on_one_number_are_opened_together() {
+        let dir = server();
+        let at = dir.path();
+        put(at, "plugins/BlueMap/webserver.conf", BLUEMAP);
+        let own = |number| OwnPort {
+            name: "원격".to_string(),
+            number,
+            proto: Proto::Tcp,
+        };
+        let mut kept = Kept {
+            extra: vec![own(8101)],
+            ..Kept::default()
+        };
+        let open =
+            |kept: &Kept| -> Vec<bool> { found(at, kept)[1..].iter().map(|port| port.3).collect() };
+        // The user's own port is open on its own, and takes the map with it.
+        assert_eq!(open(&kept), [true, true]);
+        kept.set_open(key(8101, Proto::Tcp), false);
+        assert_eq!(open(&kept), [false, false]);
+        kept.set_open(key(8101, Proto::Tcp), true);
+        assert_eq!(open(&kept), [true, true]);
+    }
+
+    #[test]
+    fn two_add_ons_on_the_number_of_the_server_are_opened_together() {
+        let dir = server();
+        let at = dir.path();
+        put(at, "server.properties", "server-port=25570\n");
+        put(at, "plugins/PlasmoVoice/config.toml", "[host]\nport = 0\n");
+        let geyser = "bedrock:\n  port: 19133\n  clone-remote-port: true\n";
+        put(at, "plugins/Geyser-Spigot/config.yml", geyser);
+        let mut kept = Kept::default();
+        let rows = |kept: &Kept| found(at, kept)[1..].to_vec();
+        let both = |open| {
+            vec![
+                (What::PlasmoVoice, 25570, Proto::Udp, open),
+                (What::Geyser, 25570, Proto::Udp, open),
+            ]
+        };
+        assert_eq!(rows(&kept), both(true));
+        kept.set_open(key(25570, Proto::Udp), false);
+        assert_eq!(rows(&kept), both(false));
+    }
+
+    #[test]
+    fn what_shares_the_port_of_the_game_is_opened_with_it() {
+        let dir = server();
+        put(
+            dir.path(),
+            "plugins/BlueMap/webserver.conf",
+            "port: 25565\n",
+        );
+        let mut kept = Kept::default();
+        kept.set_open(key(25565, Proto::Tcp), false);
+        let open: Vec<bool> = found(dir.path(), &kept).iter().map(|port| port.3).collect();
+        assert_eq!(open, [true, true]);
+    }
+
+    #[test]
+    fn an_own_port_without_a_number_is_passed_over() {
+        let kept = Kept {
+            extra: vec![OwnPort {
+                name: "x".to_string(),
+                number: 0,
+                proto: Proto::Udp,
+            }],
+            ..Kept::default()
+        };
+        assert_eq!(found(server().path(), &kept).len(), 1);
+    }
+
+    #[test]
+    fn the_port_of_a_map_can_be_written_as_hocon_allows() {
+        for line in [
+            "port = 8101",
+            "port : 8101",
+            "port=8101,",
+            "  port: 8101, // the web",
+            "port: \"8101\", # the web",
+        ] {
+            let dir = server();
+            put(
+                dir.path(),
+                "plugins/BlueMap/webserver.conf",
+                format!("{line}\n"),
+            );
+            assert_eq!(
+                added(dir.path()),
+                [(What::BlueMap, 8101, Proto::Tcp)],
+                "{line}"
+            );
+        }
+        // Another key that begins so.
+        let dir = server();
+        put(
+            dir.path(),
+            "plugins/BlueMap/webserver.conf",
+            "portrait: 1000\n",
+        );
+        assert_eq!(added(dir.path()), [(What::BlueMap, 8100, Proto::Tcp)]);
+    }
+
+    #[test]
+    fn blanks_around_the_number_of_an_add_on_are_left_out() {
+        let dir = server();
+        let at = dir.path();
+        put(
+            at,
+            "plugins/voicechat/voicechat-server.properties",
+            "port = 24500 \t\r\n",
+        );
+        put(
+            at,
+            "plugins/dynmap/configuration.txt",
+            "webserver-port: ' 8124 '\n",
+        );
+        assert_eq!(
+            added(at),
+            [
+                (What::VoiceChat, 24500, Proto::Udp),
+                (What::Dynmap, 8124, Proto::Tcp)
+            ]
+        );
+        // The game itself takes such a number for none, and uses the usual one.
+        put(at, "server.properties", "server-port=25570 \n");
+        assert_eq!(found(at, &Kept::default())[0].1, 25565);
+    }
+
+    #[test]
+    fn only_an_ipv4_next_hop_is_an_address() {
+        let mut next = SOCKADDR_INET::default();
+        next.Ipv4.sin_family = AF_INET;
+        next.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 0, 1]);
+        assert_eq!(hop(&next), Some(Ipv4Addr::new(192, 168, 0, 1)));
+        next.si_family = AF_INET6;
+        assert_eq!(hop(&next), None);
+        next.si_family = 0;
+        assert_eq!(hop(&next), None);
+    }
+
+    #[test]
+    fn an_interface_that_tells_no_metric_comes_last() {
+        assert!(metric(5, None) > metric(9000, Some(9000)));
+        assert_eq!(metric(5, Some(20)), 25);
     }
 
     #[test]
