@@ -259,13 +259,12 @@ pub(crate) fn ease_out(part: f32) -> f32 {
 /// two, by which the values of `from` are further left in `to`. `to` holds the
 /// values of the curve and nothing left of it.
 pub(crate) fn between(from: &Shape, to: &Shape, steps: usize, part: f32) -> Shape {
-    let way = |from: f32, to: f32| {
-        if part >= 1. {
-            to
-        } else {
-            from + (to - from) * part
-        }
-    };
+    // At the end, what is left of the curve is let go of too: it looks as it
+    // does when shown at once.
+    if part >= 1. {
+        return to.clone();
+    }
+    let way = |from: f32, to: f32| from + (to - from) * part;
     let shift = way(from.shift + steps as f32, 0.);
     let lines = from.lines.iter().zip(&to.lines).map(|(from, to)| {
         // Of `from` there are these left of the curve already.
@@ -341,7 +340,7 @@ mod tests {
         let half = between(&from, &to, 1, 0.5);
         assert_eq!(half.shift, 0.5);
         assert_eq!(half.lines[0], [1., 2., 3., 4., 4.].map(Some));
-        assert_eq!(places(&between(&from, &to, 1, 1.)), places(&to));
+        assert_eq!(between(&from, &to, 1, 1.), to);
     }
 
     #[test]
