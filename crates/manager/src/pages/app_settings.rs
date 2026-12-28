@@ -19,7 +19,9 @@ use mcsm_core::{
     store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, radio_rows, segmented,
+    BtnStyle, IconName,
+    bar::format_size,
+    button, card, radio_rows, segmented,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -31,7 +33,7 @@ use cards::{Limit, Total, WithWindows};
 use crate::{
     app::{AppModel, Page},
     backend::{Fut, ParentFolder},
-    messages::Notice,
+    messages::{Notice, explain, kind_of},
     open::OpenError,
     pages::{OWN_FOLDER, update},
     shell::line,
@@ -69,6 +71,18 @@ const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 구동기를 다시 �
 const PARTS: usize = 9;
 /// Where the card of the backups is among them.
 const BACKUPS_PART: usize = 3;
+/// Where the card of Java and the cache is.
+const PLACES_PART: usize = 7;
+
+/// The kept cores, as far as they were counted.
+#[derive(Default)]
+struct Kept {
+    /// How many there are, and what they take.
+    counted: Option<(usize, u64)>,
+    /// Number of the newest counting.
+    asked: u64,
+    emptying: bool,
+}
 
 pub struct AppSettingsPage {
     model: Entity<AppModel>,
@@ -88,6 +102,7 @@ pub struct AppSettingsPage {
     with_windows: WithWindows,
     limit: Limit,
     total: Total,
+    kept: Kept,
     /// Whether what `--demo total` shows was done.
     demo_applied: bool,
     parts: [FocusHandle; PARTS],
@@ -110,6 +125,7 @@ impl AppSettingsPage {
             with_windows: WithWindows::default(),
             limit,
             total: Total::default(),
+            kept: Kept::default(),
             demo_applied: false,
             parts: std::array::from_fn(|_| cx.focus_handle()),
             scroll: ScrollHandle::new(),
@@ -138,6 +154,10 @@ impl AppSettingsPage {
             });
         }
         self.sync_cards(appeared, window, cx);
+        if appeared {
+            self.count_cores(cx);
+        }
+        self.show_demo(window, cx);
         let unknown = dir.filter(|dir| {
             front
                 && self.checked.as_ref().is_none_or(|(of, _)| of != dir)
@@ -147,6 +167,101 @@ impl AppSettingsPage {
             self.check(dir, window, cx);
         }
         cx.notify();
+    }
+
+    /// `--demo kept-cores` has the card of the kept cores in view.
+    fn show_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.front || !self.model.update(cx, |model, _| model.take_kept_demo()) {
+            return;
+        }
+        // It stays in view, also in a window that is made smaller.
+        cx.observe_window_bounds(window, |page, _, cx| {
+            page.scroll.scroll_to_item(PLACES_PART);
+            cx.notify();
+        })
+        .detach();
+        cx.defer_in(window, |page, _, cx| {
+            page.scroll.scroll_to_item(PLACES_PART);
+            cx.notify();
+        });
+    }
+
+    /// Asks how many cores are kept and what they take.
+    fn count_cores(&mut self, cx: &mut Context<Self>) {
+        self.kept.asked += 1;
+        let asked = self.kept.asked;
+        let counted = self.model.read(cx).backend().kept_cores();
+        cx.spawn(async move |page, cx| {
+            let counted = counted.await;
+            let _ = page.update(cx, |page, cx| {
+                if page.kept.asked == asked {
+                    page.kept.counted = Some(counted);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn empty_cores(&mut self, cx: &mut Context<Self>) {
+        if self.kept.emptying {
+            return;
+        }
+        let emptied = self.model.read(cx).backend().empty_cores();
+        self.kept.emptying = true;
+        cx.notify();
+        let model = self.model.clone();
+        cx.spawn(async move |page, cx| {
+            let emptied = emptied.await;
+            if let Err(error) = emptied {
+                tracing::warn!(kind = kind_of(&error), "cannot empty the kept cores");
+                cx.update(|cx| {
+                    model.update(cx, |model, cx| {
+                        model.fail("보관한 코어를 비우지 못했습니다", vec![explain(&error)], cx);
+                    });
+                });
+            }
+            let _ = page.update(cx, |page, cx| {
+                page.kept.emptying = false;
+                // What is in use stays.
+                page.count_cores(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The cores that are kept, with what removes them. Servers have copies of
+    /// their own, so running ones are nothing to wait for, and one that is in use
+    /// is left where it is.
+    fn kept_cores(&self, cx: &mut Context<Self>) -> Div {
+        let said = match self.kept.counted {
+            None => String::new(),
+            Some((0, _)) => "없음".to_string(),
+            Some((count, bytes)) => format!("{count}개, {}", format_size(bytes)),
+        };
+        let none = self.kept.counted.is_none_or(|(count, _)| count == 0);
+        let empty = button("empty-cores", "비우기", BtnStyle::Secondary)
+            .name("보관한 코어 비우기")
+            .disabled(none || self.kept.emptying)
+            .on_click(cx.listener(|page, _, _, cx| page.empty_cores(cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap(size::CONTROL_GAP)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text(text::CAPTION)
+                            .text_color(color::DIM)
+                            .child("보관한 코어"),
+                    )
+                    .child(line("kept-cores", said)),
+            )
+            .child(empty)
     }
 
     fn check(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,6 +365,8 @@ impl AppSettingsPage {
                     .text_color(color::DIM)
                     .child(line("places-said", held.unwrap_or(MOVES))),
             )
+            // Below what is said of the folders, which is not said of these.
+            .child(self.kept_cores(cx))
     }
 
     fn place(&self, kind: Kind, held: bool, cx: &mut Context<Self>) -> Div {
@@ -536,5 +653,51 @@ impl Render for AppSettingsPage {
                     }),
             );
         with_scrollbar(cards, "app-settings-bar", &self.scroll, Pixels::ZERO).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+    use crate::{
+        Desktop, Notification,
+        demo::{Call, DemoBackend},
+    };
+
+    struct NoDesktop;
+
+    impl Desktop for NoDesktop {
+        fn quit(&self, _: &mut App) {}
+        fn notify(&self, _: Notification) {}
+        fn set_live(&self, _: usize) {}
+        fn has_tray(&self) -> bool {
+            true
+        }
+        fn minimize(&self, _: &mut Window) {}
+    }
+
+    /// Also where the button is pressed before it is drawn as dimmed.
+    #[gpui_kit::test]
+    fn the_kept_cores_are_not_emptied_twice_at_a_time(cx: &mut TestAppContext) {
+        cx.update(mcsm_ui::init);
+        let backend = Rc::new(DemoBackend::settings_mockup());
+        let model = cx.update(|cx| AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx));
+        let page = cx.add_window({
+            let model = model.clone();
+            |window, cx| AppSettingsPage::new(model, window, cx)
+        });
+        page.update(cx, |page, _, cx| {
+            page.empty_cores(cx);
+            page.empty_cores(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let calls = backend.calls().into_iter();
+        let emptied = calls.filter(|call| matches!(call, Call::EmptyCores));
+        assert_eq!(emptied.count(), 1);
     }
 }

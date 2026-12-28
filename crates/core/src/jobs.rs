@@ -1,14 +1,16 @@
 //! Everything the app downloads for the user, as a list the screen can watch.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::backup::Backups;
 use crate::config::InitLimits;
+use crate::copy::{CopyRequest, copy_from};
 use crate::import::{ImportRequest, import_from};
 use crate::install::{InstallRequest, InstallWarning, Progress, Step, Tools, install_from};
 use crate::model::{ArclightLoader, Server, ServerKind};
@@ -70,6 +72,9 @@ struct Kept {
 enum Request {
     Install(InstallRequest),
     Import(ImportRequest),
+    /// With the backups, which tell a running server not to save meanwhile. Not
+    /// held: they hold the `Jobs` this is in, see `Job`.
+    Copy(CopyRequest, Weak<Backups>),
 }
 
 impl Request {
@@ -78,6 +83,7 @@ impl Request {
         match self {
             Request::Install(req) => &req.name,
             Request::Import(req) => &req.name,
+            Request::Copy(req, _) => &req.name,
         }
     }
 }
@@ -152,6 +158,22 @@ impl Jobs {
     /// Outside of a tokio runtime.
     pub fn start_import(self: &Arc<Self>, ctx: CoreCtx, req: ImportRequest) -> u64 {
         self.start(self.tools(&ctx), Request::Import(req))
+    }
+
+    /// Starts copying a server into a new one, shown and stopped as an install
+    /// is, and returns the job's id.
+    ///
+    /// # Panics
+    ///
+    /// Outside of a tokio runtime.
+    pub fn start_copy(
+        self: &Arc<Self>,
+        ctx: CoreCtx,
+        backups: Arc<Backups>,
+        req: CopyRequest,
+    ) -> u64 {
+        let request = Request::Copy(req, Arc::downgrade(&backups));
+        self.start(self.tools(&ctx), request)
     }
 
     fn tools(&self, ctx: &CoreCtx) -> Tools {
@@ -286,6 +308,11 @@ async fn run(mut entry: Entry, tools: Tools, req: Request, cancel: CancellationT
                     install_from(&tools, provider.as_ref(), req, tx, cancel).await
                 }
                 Request::Import(req) => import_from(&tools, req, tx, cancel).await,
+                Request::Copy(req, backups) => match backups.upgrade() {
+                    Some(backups) => copy_from(&tools, &backups, req, tx, cancel).await,
+                    // The app is ending.
+                    None => Err(Error::Cancelled),
+                },
             }
         });
         loop {

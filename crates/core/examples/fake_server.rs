@@ -22,7 +22,8 @@
 //! - `--stop-code <code>` ends with this code when told to stop.
 //! - `--world` keeps a world: it writes one number to two files of it in turn, over
 //!   and over, unless it was told not to save. With the last write before an answer
-//!   to `save-all`, and before it ends, both have the same.
+//!   to `save-all`, and before it ends, both have the same. As the game does, it
+//!   holds a lock on the `session.lock` of the world for as long as it runs.
 //! - `--saves-when <file>` waits for a file before it answers `save-all`. Before
 //!   that players write what it is about to say.
 //! - `--saves-silently` never answers `save-all`.
@@ -93,6 +94,11 @@ const HALVES: [&str; 2] = ["world/level.dat", "world/region.mca"];
 
 fn keep_world() {
     std::fs::create_dir_all("world").unwrap();
+    // As the game does it: written anew, and locked until the process ends.
+    let lock = File::create("world/session.lock").unwrap();
+    (&lock).write_all("\u{2603}".as_bytes()).unwrap();
+    lock.try_lock().expect("the world is open elsewhere");
+    std::mem::forget(lock);
     let mut world = World {
         number: 0,
         saves: true,

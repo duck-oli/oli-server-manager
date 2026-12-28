@@ -8,7 +8,13 @@ use gpui_kit::{
     size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use mcsm_core::{Error, places::Kind, run::RunState};
+use mcsm_core::{
+    Error,
+    backup::{BackupJob, Stage, Work},
+    jobs::JobState,
+    places::Kind,
+    run::RunState,
+};
 use mcsm_manager::{
     AppModel, Desktop, KeptIn, Notification, Page,
     demo::{Call, DemoBackend},
@@ -166,6 +172,28 @@ fn a_move_that_fails_is_told_and_the_app_goes_on(cx: &mut TestAppContext) {
     assert_eq!(run.moves().len(), 1);
     assert_eq!(run.desktop.0.get(), 0);
     assert!(cx.read(|cx| run.model.read(cx).holds_places(cx).is_none()));
+}
+
+#[gpui_kit::test]
+fn while_a_server_gets_another_core_the_folders_stay(cx: &mut TestAppContext) {
+    let run = launch(cx, demo());
+    run.open_settings(cx);
+    // Already while the core is fetched: into the cache, with the Java there.
+    run.backend.set_backup_jobs(vec![BackupJob {
+        id: 7,
+        server_id: OAK.to_string(),
+        work: Work::Core,
+        stage: Stage::Fetching,
+        done: 0,
+        total: None,
+        state: JobState::Active,
+    }]);
+    cx.run_until_parked();
+    assert!(
+        run.has(cx, "코어 바꾸기가 끝나면 바꿀 수 있습니다"),
+        "{:?}",
+        cx.read(|cx| run.model.read(cx).holds_places(cx))
+    );
 }
 
 #[gpui_kit::test]

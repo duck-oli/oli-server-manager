@@ -138,6 +138,7 @@ async fn many_lists_of_a_large_world() {
         jobs: Arc::new(Jobs::new()),
         plans: Arc::new(PlanStore::open(&paths)),
         layout: Arc::new(LayoutStore::open(&paths)),
+        cores: crate::cores::Cores::open(&paths),
         http,
     };
     let options = Options {

@@ -17,7 +17,7 @@ use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, Jobs};
 use mcsm_core::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
-use mcsm_core::plans::{PlanStore, Plans};
+use mcsm_core::plans::{PlanStore, Plans, Schedule, Step as PlanStep, When};
 use mcsm_core::provider::{Build, GameVersion, InstallPlan, Method, Provider};
 use mcsm_core::run::command_line;
 use mcsm_core::store::{Listed, Store};
@@ -104,6 +104,7 @@ impl World {
             jobs: Arc::new(jobs),
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
+            cores: mcsm_core::cores::Cores::open(&paths),
             http,
         };
         let world = World {
@@ -546,6 +547,46 @@ async fn an_added_folder_is_given_no_plans() {
     world.ctx.store.forget(&added.config.id).unwrap();
     world.ctx.store.relist(&dir, &seen(&dir)).unwrap();
     assert_eq!(plans(), Plans::default());
+    assert!(!world.paths.state.join("plans").exists());
+}
+
+#[tokio::test]
+async fn plans_that_lie_in_an_added_folder_are_never_read() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    // Someone else's, in a file as this app once wrote one into a copy: its
+    // schedule would type into the console of the server.
+    let mut theirs = Plans::for_new_server();
+    theirs.schedules.push(Schedule {
+        id: "theirs".to_string(),
+        name: "theirs".to_string(),
+        on: true,
+        when: When::Every { minutes: 60 },
+        steps: vec![PlanStep::Command {
+            text: "op someone".to_string(),
+        }],
+        only_running: false,
+        last: None,
+    });
+    let theirs = serde_json::to_vec(&theirs).unwrap();
+    let file = dir.join(".mcsm-plans.json");
+    std::fs::write(&file, &theirs).unwrap();
+
+    let added = world.import(req).await.0.unwrap();
+    assert_eq!(
+        world.ctx.plans.get(&added.config.id).unwrap(),
+        Plans::default()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), theirs);
+
+    // Nor when the app is opened anew.
+    let (store, plans) = (
+        Store::open(&world.paths).unwrap(),
+        PlanStore::open(&world.paths),
+    );
+    assert!(store.ids().contains(&added.config.id));
+    assert_eq!(plans.get(&added.config.id).unwrap(), Plans::default());
+    assert_eq!(std::fs::read(&file).unwrap(), theirs);
     assert!(!world.paths.state.join("plans").exists());
 }
 

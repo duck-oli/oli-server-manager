@@ -42,7 +42,7 @@ use process::{Record, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
 use args::fits_windows;
-pub(crate) use args::{base_options, launch_args};
+pub(crate) use args::{arg_files, base_options, launch_args};
 pub use args::{command_line, split_args, validate_jvm_operands};
 pub use console::ConsoleLine;
 pub(crate) use log::is_name;

@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::properties::DEFAULTS;
 use super::{Properties, SERVER_PROPERTIES, read_file};
+use crate::cores::is_core;
 use crate::http::{Artifact, Hash, Http};
 use crate::install::{log4j_option, remove, remove_patiently, tool, write_log4j_file};
 use crate::java::JavaHome;
@@ -117,6 +118,17 @@ pub async fn init_settings(
     lister.list(dir, config).await
 }
 
+/// How a run for the settings went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    /// It ended well by itself.
+    Well,
+    /// It ended with a failure.
+    Failed,
+    /// It had to be ended because it took too long.
+    Ended,
+}
+
 /// What listing the settings takes.
 pub(crate) struct Lister<'a> {
     pub(crate) http: &'a Http,
@@ -137,13 +149,31 @@ pub(crate) struct Lister<'a> {
 impl Lister<'_> {
     /// `init_settings` for the server in `dir`.
     pub(crate) async fn list(&self, dir: &Path, config: &ServerConfig) -> Result<SettingsSource> {
-        self.cancel
-            .run_until_cancelled(self.find(dir, config))
-            .await
-            .unwrap_or(Err(Error::Cancelled))
+        Ok(self.list_telling(dir, config).await?.0)
     }
 
-    async fn find(&self, dir: &Path, config: &ServerConfig) -> Result<SettingsSource> {
+    /// `list`, saying also of a run of the server in `dir` that did not end
+    /// well which files were there before it: what it added may be half there.
+    pub(crate) async fn list_telling(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+    ) -> Result<(SettingsSource, Option<BTreeSet<String>>)> {
+        let mut before = None;
+        let found = self
+            .cancel
+            .run_until_cancelled(self.find(dir, config, &mut before))
+            .await
+            .unwrap_or(Err(Error::Cancelled))?;
+        Ok((found, before))
+    }
+
+    async fn find(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+        half: &mut Option<BTreeSet<String>>,
+    ) -> Result<SettingsSource> {
         match count(dir) {
             Ok(0) => {}
             Ok(entries) if entries >= ENOUGH => return Ok(SettingsSource::Own),
@@ -158,7 +188,7 @@ impl Lister<'_> {
 
         // A server that takes no notice of `--initSettings` would make a world
         // in a folder like this.
-        let ran = !eula_accepted(dir) && self.run_own(dir, config).await?;
+        let ran = !eula_accepted(dir) && self.run_own(dir, config, half).await?;
         if ran && count(dir).is_ok_and(|entries| entries >= ENOUGH) {
             return Ok(SettingsSource::Own);
         }
@@ -180,7 +210,14 @@ impl Lister<'_> {
     }
 
     /// Runs the server in its folder for its list. `false` if it was not run.
-    async fn run_own(&self, dir: &Path, config: &ServerConfig) -> Result<bool> {
+    /// Of a run that did not end well, `half` is given the files that were there
+    /// before it.
+    async fn run_own(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+        half: &mut Option<BTreeSet<String>>,
+    ) -> Result<bool> {
         // What a run that is ended leaves half made is told by what was there
         // before. Without knowing that, it is not run.
         let before = match self.installing.then(|| tree(dir)) {
@@ -200,30 +237,30 @@ impl Lister<'_> {
             }
         };
         match self.run(dir, config, self.stragglers).await {
-            Ok(true) => over()?,
-            Ok(false) => {
+            Ok(ran) => {
                 over()?;
-                if let Some(before) = before {
-                    // Not for `tolerate`: a half-made file must not be published.
-                    undo_run(dir, &before).await?;
+                if ran != Ran::Well {
+                    *half = before.as_ref().map(files_in);
+                }
+                // Not for `tolerate`: a half-made file must not be published.
+                match (ran, before) {
+                    (Ran::Ended, Some(before)) => undo_run(dir, &before).await?,
+                    (Ran::Failed, Some(before)) => undo_core(dir, &before, config.kind).await?,
+                    _ => {}
                 }
             }
+            // It may have been running all the same.
             Err(error) => {
                 tolerate(error)?;
                 over()?;
+                *half = before.as_ref().map(files_in);
             }
         }
         Ok(true)
     }
 
-    /// Runs the server in `dir` for its list. `false` if it had to be ended
-    /// because it took too long.
-    async fn run(
-        &self,
-        dir: &Path,
-        config: &ServerConfig,
-        stragglers: &Stragglers,
-    ) -> Result<bool> {
+    /// Runs the server in `dir` for its list.
+    async fn run(&self, dir: &Path, config: &ServerConfig, stragglers: &Stragglers) -> Result<Ran> {
         let (before, program) = launch_args(&config.launch)?;
         write_log4j_file(dir, config)?;
         let mut command = tool::command(self.java, dir);
@@ -238,7 +275,7 @@ impl Lister<'_> {
         // Only its last lines are kept, and only to know of a full disk.
         let output = tool::Output::new(None);
         let limit = self.limits.of(config.kind);
-        // However it ends: the exit code says nothing about the files.
+        // However it ends: the exit code says nothing about the settings.
         let ran = tokio::time::timeout(limit, tool::execute(command, &output, stragglers)).await;
         if !stragglers.may_be_left() {
             temp.remove().await;
@@ -248,10 +285,13 @@ impl Lister<'_> {
             return Err(Error::DiskFull { need: None });
         }
         match ran {
-            Ok(status) => status.map(|_| true),
+            Ok(status) => Ok(match status?.success() {
+                true => Ran::Well,
+                false => Ran::Failed,
+            }),
             Err(_) => {
                 tracing::warn!(kind = "timed out", "a run for the settings was ended");
-                Ok(false)
+                Ok(Ran::Ended)
             }
         }
     }
@@ -287,7 +327,7 @@ impl Lister<'_> {
             ..config.clone()
         };
         // A full disk is reported even if a process may be left in scratch.
-        let ended = self.run(&scratch.0, &vanilla, &left).await?;
+        let ended = self.run(&scratch.0, &vanilla, &left).await? != Ran::Ended;
         // A process that may be left may still be writing the list, so the run
         // gave nothing, and its folder stays for the next start.
         if left.may_be_left() {
@@ -574,6 +614,17 @@ fn tree(root: &Path) -> io::Result<Tree> {
     Ok(tree)
 }
 
+/// The files of a tree, by their paths with `/` in them.
+fn files_in(tree: &Tree) -> BTreeSet<String> {
+    let files = tree.iter().filter(|(_, found)| **found != Found::Folder);
+    files.map(|(path, _)| slashed(path)).collect()
+}
+
+fn slashed(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
 /// Takes back what a run that was ended left in `dir`, where `before` was: what
 /// is new goes, and so does a `server.properties` that is no longer as it was.
 /// What else was there and is not as it was cannot be brought back, and fails.
@@ -586,9 +637,8 @@ async fn undo_run(dir: &Path, before: &Tree) -> Result<()> {
         _ => path != list && after.get(path) != Some(was),
     });
     if let Some((path, _)) = lost {
-        let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
         return Err(Error::Changed {
-            name: parts.join("/"),
+            name: slashed(path),
         });
     }
     // A folder comes before what is in it, which goes with it.
@@ -598,6 +648,21 @@ async fn undo_run(dir: &Path, before: &Tree) -> Result<()> {
             Some(was) => path != list || was == now,
         };
         if !remains {
+            remove_patiently(&dir.join(path)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes back what of its core a run that ended otherwise than with 0 added to
+/// `dir`, where `before` was: it may have ended while it unpacked, and what it
+/// unpacked is half there then. The server unpacks it anew at its first start.
+/// All else stays, as the list it made: some servers end so though all is well.
+async fn undo_core(dir: &Path, before: &Tree, kind: ServerKind) -> Result<()> {
+    let after = tree(dir).map_err(|source| io_error(dir, source))?;
+    for (path, now) in &after {
+        let is_new_file = *now != Found::Folder && !before.contains_key(path);
+        if is_new_file && is_core(kind, &slashed(path)) {
             remove_patiently(&dir.join(path)).await?;
         }
     }

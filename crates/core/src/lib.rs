@@ -10,6 +10,9 @@ use std::sync::Arc;
 pub mod backup;
 pub mod catalog;
 pub mod config;
+pub mod copy;
+pub mod core_change;
+pub mod cores;
 pub mod error;
 mod exchange;
 pub mod files;
@@ -20,6 +23,7 @@ pub mod java;
 pub mod job;
 pub mod jobs;
 pub mod layout;
+pub mod level;
 pub mod metrics;
 pub mod model;
 pub mod net_agent;
@@ -34,7 +38,7 @@ pub mod schedule;
 pub mod store;
 pub mod update;
 
-pub use error::{Error, Result};
+pub use error::{Error, Instead, Result};
 
 /// What the parts of the core that do something for the user work with.
 #[derive(Clone)]
@@ -47,4 +51,5 @@ pub struct CoreCtx {
     pub jobs: Arc<jobs::Jobs>,
     pub layout: Arc<layout::LayoutStore>,
     pub plans: Arc<plans::PlanStore>,
+    pub cores: Arc<cores::Cores>,
 }

@@ -16,6 +16,7 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::backup::place::BackupFolders;
+use crate::core_change::forget_undo;
 use crate::exchange::is_unfinished;
 use crate::files::{
     STAGE_PREFIX, ServerFiles,
@@ -24,7 +25,7 @@ use crate::files::{
 };
 use crate::http::long_path;
 use crate::import::Seen;
-use crate::install::HOLDER;
+use crate::install::{HOLDER, forget_core};
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
 use crate::run::{DEFAULT_PORT, Records, can_start_in, listed_port};
@@ -651,6 +652,13 @@ impl Store {
         (!has_listed(&state.entries, dir)).then(work)
     }
 
+    /// Runs `work` unless a listed server has the id. None gets it until `work`
+    /// is done.
+    pub(crate) fn unless_has<T>(&self, id: &str, work: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        (!state.entries.iter().any(|entry| same_id(&entry.id, id))).then(work)
+    }
+
     /// Whether a server could be listed at `dir`, a resolved path that need not
     /// exist: `AlreadyListed`, `Nested` or `BackupFolder` if not.
     pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {
@@ -960,8 +968,15 @@ impl Store {
 
     fn unlist(&self, state: &mut State, index: usize) -> Result<()> {
         let mut entries = state.entries.clone();
-        entries.remove(index);
-        self.save_list(state, entries)
+        let removed = entries.remove(index);
+        self.save_list(state, entries)?;
+        // A folder that is added again may have another core by then, and is
+        // not offered the change of this one to take back.
+        // It was told, and a folder that is added again under that id is
+        // noted anew.
+        let _ = forget_core(&self.paths.state, &removed.id);
+        forget_undo(&self.paths.state, &removed.id);
+        Ok(())
     }
 
     pub fn settings(&self) -> AppSettings {
@@ -1080,19 +1095,29 @@ pub(crate) fn holds_made_server(state: &Path, tree: &Path, unfinished: bool) -> 
     find_server(state, tree, unfinished, false)
 }
 
+/// `holds_made_server` for a folder the app is copying a server into: only a
+/// listed server counts. A `server.json` below it is a file of the server that is
+/// copied, as any other, and goes with what is left of the copy.
+pub(crate) fn holds_listed_server(state: &Path, tree: &Path) -> Result<bool> {
+    Ok(has_listed(&listed_now(state)?, tree))
+}
+
+/// The list as it is on the disk.
+fn listed_now(state: &Path) -> Result<Vec<Entry>> {
+    let list = state.join(LIST_FILE);
+    if list.is_dir() {
+        return Ok(Vec::new());
+    }
+    Ok(read_json(&list)?.unwrap_or_default())
+}
+
 fn find_server(state: &Path, tree: &Path, unfinished: bool, worlds: bool) -> Result<bool> {
     let is_world = |name: &OsStr| {
         worlds
             && (name.eq_ignore_ascii_case("level.dat")
                 || name.eq_ignore_ascii_case("level.dat_old"))
     };
-    let list = state.join(LIST_FILE);
-    let listed: Vec<Entry> = if list.is_dir() {
-        Vec::new()
-    } else {
-        read_json(&list)?.unwrap_or_default()
-    };
-    if has_listed(&listed, tree) {
+    if has_listed(&listed_now(state)?, tree) {
         return Ok(true);
     }
     let root = long_path(tree).map_err(io_error(tree))?;
@@ -2487,6 +2512,22 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), [dir]);
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
+    }
+
+    #[test]
+    fn a_trashed_server_leaves_no_note_of_its_core() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        fake_recycle_bin(&mut store, true);
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let note = paths.state.join("cores").join("a.json");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "{}").unwrap();
+
+        store.trash("a").unwrap();
+
+        assert!(!note.exists());
     }
 
     #[test]

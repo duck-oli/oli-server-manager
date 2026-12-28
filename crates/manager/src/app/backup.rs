@@ -13,16 +13,16 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Overview, Tab, What, Work},
+    backup::{BackupJob, Overview, Stage, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
 };
 use tokio::sync::watch;
 
-use super::{AppModel, Notification, Page};
+use super::{AppModel, Notification, Page, Waited};
 use crate::{
     backend::Fut,
-    messages::{Notice, explain, explain_open, kind_of, taken_back},
+    messages::{Notice, core_taken_back, explain, explain_open, kind_of, taken_back},
     open::{OpenError, Place},
 };
 
@@ -51,10 +51,20 @@ pub(super) struct BackupState {
     /// What the start of the app found, until the servers are listed with their
     /// names.
     recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
+    /// The same of the servers that were getting another core then.
+    core_recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
+    /// The servers whose folders a restore left half done, as the core last
+    /// said.
+    unfinished: HashSet<String>,
+    /// How often the core was asked of each: only the latest answer counts.
+    looked: HashMap<String, u64>,
     /// Optional demo mode for `--demo backup-*`.
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
     total_demo: bool,
+    /// Counts the changes of what `backups` may give, for whoever reads them
+    /// itself.
+    changes: u64,
     /// How much the backend has in hand of the backups: its own count, read
     /// when the app is about to leave, and no copy of it.
     work: Option<watch::Receiver<usize>>,
@@ -72,6 +82,12 @@ impl AppModel {
         cx.spawn(async move |this, cx| {
             let recovered = recovered.await;
             let _ = this.update(cx, |model, cx| model.tell_recovered(recovered, cx));
+        })
+        .detach();
+        let recovered = self.backend.core_changes_recovered();
+        cx.spawn(async move |this, cx| {
+            let recovered = recovered.await;
+            let _ = this.update(cx, |model, cx| model.tell_core_recovered(recovered, cx));
         })
         .detach();
 
@@ -139,6 +155,35 @@ impl AppModel {
             let notice = match recovered {
                 Ok(kept) => taken_back(&kept),
                 Err(error) => {
+                    if !id.is_empty() {
+                        self.restore_broke_off(&id, cx);
+                    }
+                    tracing::warn!(server = %id, kind = kind_of(&error), "a folder is not whole");
+                    // Whatever was in the way, the server is not started as it is.
+                    explain(&Error::RestoreUnfinished(id))
+                }
+            };
+            self.tell(Notification::BackupFailed, &title, vec![notice], cx);
+        }
+    }
+
+    /// Tells what became of the folders of the servers that were getting
+    /// another core when the app ended, once the servers are listed with
+    /// their names.
+    pub(super) fn tell_core_recovered(
+        &mut self,
+        recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.backups.core_recovered.extend(recovered);
+        if !self.loaded {
+            return;
+        }
+        for (id, recovered) in std::mem::take(&mut self.backups.core_recovered) {
+            let title = format!("'{}'의 코어를 바꾸다 멈췄습니다", self.name_of(&id));
+            let notice = match recovered {
+                Ok(kept) => core_taken_back(&kept),
+                Err(error) => {
                     tracing::warn!(server = %id, kind = kind_of(&error), "a folder is not whole");
                     // Whatever was in the way, the server is not started as it is.
                     explain(&Error::RestoreUnfinished(id))
@@ -151,6 +196,12 @@ impl AppModel {
     /// Something about the backups may be different: those on the screen are
     /// read again, and it is looked whether a server may not be saving.
     fn backups_changed(&mut self, cx: &mut Context<Self>) {
+        self.backups.changes += 1;
+        cx.notify();
+        // A restore, done or not, may have made such a folder whole.
+        for id in self.backups.unfinished.clone() {
+            self.look_at_folder(&id, cx);
+        }
         // Reading them takes long with many backups of a large world. Those of
         // the other servers are read when their page is opened, and are not
         // kept until then.
@@ -189,6 +240,9 @@ impl AppModel {
                 continue;
             };
             tracing::warn!(server = %job.server_id, kind = kind_of(error), "a backup job failed");
+            if matches!(**error, Error::RestoreUnfinished(_)) {
+                self.restore_broke_off(&job.server_id, cx);
+            }
             // Told by [`AppModel::restore_backup`], which may ask anew instead.
             if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
                 continue;
@@ -200,6 +254,8 @@ impl AppModel {
                 Work::Export => format!("{server} 백업을 내보내지 못했습니다"),
                 // Told to whoever asked for it, with the rest of the settings.
                 Work::Move => continue,
+                // Told in the window in which it was asked for.
+                Work::Core => continue,
             };
             self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
         }
@@ -208,11 +264,47 @@ impl AppModel {
         cx.notify();
     }
 
+    /// A restore says that it left a folder half done. That is taken at its
+    /// word until the core has looked.
+    fn restore_broke_off(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.backups.unfinished.insert(id.to_string());
+        self.look_at_folder(id, cx);
+    }
+
+    /// Asks the core whether the folder of a server is half done still.
+    fn look_at_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        let looked = self.backups.looked.entry(id.to_string()).or_default();
+        *looked += 1;
+        let looked = *looked;
+        let (unfinished, of) = (self.backend.restore_unfinished(id), id.to_string());
+        cx.spawn(async move |this, cx| {
+            let unfinished = unfinished.await;
+            let _ = this.update(cx, |model, cx| {
+                if model.backups.looked.get(&of) != Some(&looked) {
+                    return;
+                }
+                if unfinished {
+                    model.backups.unfinished.insert(of);
+                } else {
+                    model.backups.unfinished.remove(&of);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // What the screens read
 
     /// What is done with the backups now, and what was done last for each server.
     pub fn backup_jobs(&self) -> &[BackupJob] {
         &self.backups.jobs
+    }
+
+    /// Whether a restore of this run or the last has left the server's folder
+    /// half done, and it is so still.
+    pub(crate) fn restore_unfinished(&self, id: &str) -> bool {
+        self.backups.unfinished.contains(id)
     }
 
     /// What is done with the backups of a server now, or else what was done last.
@@ -223,9 +315,21 @@ impl AppModel {
         active.or_else(|| jobs.next_back())
     }
 
+    /// How often the backups may have changed, as far as it was heard.
+    pub(crate) fn backup_changes(&self) -> u64 {
+        self.backups.changes
+    }
+
     /// Whether something is done with the backups of any server.
     pub fn backing_up(&self) -> bool {
         self.backups.jobs.iter().any(is_active)
+    }
+
+    /// What the app says while its end waits for the jobs of the backups.
+    pub(crate) fn backups_waited_as(&self) -> &'static str {
+        let mut active = self.backups.jobs.iter().filter(|job| is_active(job));
+        let named = active.find_map(|job| self.waited_as(Waited::Backup(job)));
+        named.unwrap_or("백업을 마치는 중")
     }
 
     /// Whether the backend has something of the backups in hand, also what was
@@ -237,8 +341,30 @@ impl AppModel {
 
     /// Whether the start of a server waits for what is done with its backups.
     pub fn waits_for_backup(&self, id: &str) -> bool {
-        let is_backed_up = self.backup_job_of(id).is_some_and(is_active);
-        self.busy_starting(id) && is_backed_up
+        // No start waits for a core that is only fetched yet.
+        let holds = |job: &BackupJob| {
+            is_active(job) && (job.work, job.stage) != (Work::Core, Stage::Fetching)
+        };
+        self.busy_starting(id) && self.backup_job_of(id).is_some_and(holds)
+    }
+
+    /// What a server that is started says while it waits for a job of the
+    /// backups or for a copy, `None` if it waits for neither.
+    pub(crate) fn waits_as(&self, id: &str) -> Option<&'static str> {
+        if self.waits_for_backup(id) {
+            let work = self.backup_job_of(id).map(|job| job.work);
+            return Some(match work {
+                Some(Work::Core) => "코어를 바꾼 뒤 켭니다",
+                _ => "백업이 끝나면 켭니다",
+            });
+        }
+        self.waits_for_copy(id).then_some("복사가 끝나면 켭니다")
+    }
+
+    /// Whether a server gets another core, from when that is fetched.
+    pub(crate) fn changes_core(&self) -> bool {
+        let of_core = |job: &BackupJob| job.work == Work::Core && is_active(job);
+        self.backups.jobs.iter().any(of_core)
     }
 
     /// The backups of a server, once [`AppModel::load_backups`] has read them.

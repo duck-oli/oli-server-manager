@@ -13,7 +13,7 @@ const GIB: f64 = 1024. * MIB;
 
 /// Formats a backup timestamp relative to `now`, matching the backup mockup:
 /// "오늘 18:00", "내일 21:00", "어제 23:48", "12월 25일 22:02".
-pub(super) fn format_backup_time(at: SystemTime, now: SystemTime) -> String {
+pub(crate) fn format_backup_time(at: SystemTime, now: SystemTime) -> String {
     let at = WindowsClock.local(at);
     let now = WindowsClock.local(now);
     let diff = day_number(&at) - day_number(&now);
@@ -46,6 +46,7 @@ pub(super) fn format_cause(cause: &Cause) -> String {
         Cause::Schedule { name } => name.clone(),
         Cause::OnStop => "서버를 끌 때".to_string(),
         Cause::BeforeRestore => "되살리기 직전".to_string(),
+        Cause::BeforeCoreChange => "코어 바꾸기 직전".to_string(),
         Cause::Manual => "수동 백업".to_string(),
         Cause::Unknown(_) => "백업".to_string(),
     }
@@ -58,6 +59,8 @@ pub(super) fn format_manual_caption(info: &BackupInfo) -> String {
         info.note.as_str()
     } else if info.cause == Cause::BeforeRestore {
         "되살리기 직전"
+    } else if info.cause == Cause::BeforeCoreChange {
+        "코어 바꾸기 직전"
     } else {
         ""
     };
@@ -167,6 +170,7 @@ pub(super) fn work_label(work: Work) -> &'static str {
         Work::Restore => "되살리기",
         Work::Export => "백업 내보내기",
         Work::Move => "백업 옮기기",
+        Work::Core => "코어 바꾸기",
     }
 }
 
@@ -207,6 +211,7 @@ mod tests {
         assert_eq!(format_cause(&Cause::Every { minutes: 30 }), "30분마다");
         assert_eq!(format_cause(&Cause::OnStop), "서버를 끌 때");
         assert_eq!(format_cause(&Cause::BeforeRestore), "되살리기 직전");
+        assert_eq!(format_cause(&Cause::BeforeCoreChange), "코어 바꾸기 직전");
         let later = serde_json::from_str::<Cause>(r#"{"before_update":{"to":"27.1"}}"#);
         assert_eq!(format_cause(&later.unwrap()), "백업");
         assert_eq!(

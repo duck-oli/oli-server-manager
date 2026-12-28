@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
-    Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card,
+    Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card, checkbox,
     choice_chips, controls, dialog, icon_button, link, moving_bar, nav_item, nav_menu,
     number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc, segmented, select,
     server_tile, slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in,
@@ -658,6 +658,44 @@ fn switch_and_slider_answer_the_keyboard(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(state.read(cx).value().end(), 3.));
 }
 
+/// A box and what is written beside it are one control.
+#[gpui_kit::test]
+fn checkbox_is_pressed_as_a_whole_by_mouse_and_keyboard(cx: &mut TestAppContext) {
+    let on = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let on = on.clone();
+        move |_, _| {
+            let target = on.clone();
+            div().w(px(200.)).child(
+                checkbox("world", "월드", on.get())
+                    .note("2.4 GB")
+                    .on_change(move |next, _, _| target.set(next)),
+            )
+        }
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("space", cx));
+    assert!(on.get());
+    let end = step(cx, window, |window, _| {
+        let found = window.find_by_label("월드");
+        assert_eq!(found.checked(), Some(true));
+        assert_eq!(found.description(), Some("2.4 GB"));
+        // All of the line is the control, and only the box is painted blue.
+        assert_eq!(found.bounds().size.width, px(200.));
+        let scale = window.scale_factor();
+        let blue = gpui_kit::Background::from(color::ACCENT);
+        assert!(window.painted_quads().iter().any(|quad| {
+            quad.background == blue
+                && px(quad.bounds.size.width.0 / scale) == sizes::CHECKBOX
+                && px(quad.bounds.size.height.0 / scale) == sizes::CHECKBOX
+        }));
+        found.bounds().top_right() + gpui_kit::point(px(-4.), px(20.))
+    });
+    // A press on the end of the line, where nothing is drawn.
+    VisualTestContext::from_window(window, cx).simulate_click(end, Modifiers::default());
+    assert!(!on.get());
+}
+
 #[gpui_kit::test]
 fn invalid_input_says_why(cx: &mut TestAppContext) {
     cx.update(mcsm_ui::init);
@@ -940,6 +978,11 @@ fn tokens_hold_the_dimensions_of_design_md() {
         format!("바깥 양쪽 {}초", (mcsm_ui::BLEND_STEPS * 10.) as u32),
         format!("서버 줄({})", one(sizes::RAIL)),
         format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
+        format!(
+            "| 체크박스 | {}, 모서리 {}",
+            pair((sizes::CHECKBOX, sizes::CHECKBOX)),
+            one(radius::BADGE)
+        ),
         format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
     ] {
         assert!(design.contains(&text), "DESIGN.md does not say {text:?}");
@@ -1869,6 +1912,79 @@ fn choice_chips_start_with_nothing_chosen_and_take_arrows_and_clicks(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn a_chip_that_cannot_be_chosen_says_why_and_is_passed_over(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(Some(0usize)));
+    let window = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let to = chosen.clone();
+            choice_chips(
+                "kinds",
+                vec![
+                    Chip::new("하나"),
+                    Chip::new("둘").blocked("이 월드는 옮길 수 없습니다"),
+                    Chip::new("셋"),
+                ],
+                chosen.get(),
+            )
+            .on_select(move |ix, _, _| to.set(Some(ix)))
+        }
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("둘").disabled(), Some(true));
+        assert_ne!(window.find_by_label("셋").disabled(), Some(true));
+        let tree = a11y_tree(window);
+        let node = a11y_node(&tree, "둘").unwrap().to_string();
+        assert!(node.contains("이 월드는 옮길 수 없습니다"), "{node}");
+    });
+
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(chosen.get(), Some(2), "the arrow passes over it");
+    step(cx, window, |window, cx| window.press("left", cx));
+    assert_eq!(chosen.get(), Some(0));
+    step(cx, window, |window, cx| {
+        window.click((ElementId::from("kinds"), "1".to_string()), cx)
+    });
+    assert_eq!(chosen.get(), Some(0), "a press chooses nothing");
+}
+
+#[gpui_kit::test]
+fn a_row_whose_chosen_chip_cannot_be_chosen_still_takes_the_keyboard(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(Some(1usize)));
+    let window = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let to = chosen.clone();
+            choice_chips(
+                "kinds",
+                vec![
+                    Chip::new("하나"),
+                    Chip::new("둘").blocked("이 월드는 옮길 수 없습니다"),
+                    Chip::new("셋"),
+                ],
+                chosen.get(),
+            )
+            .on_select(move |ix, _, _| to.set(Some(ix)))
+        }
+    });
+    listen(cx, window);
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("하나").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(
+        chosen.get(),
+        Some(0),
+        "an arrow chooses the one with the focus"
+    );
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(chosen.get(), Some(2));
+}
+
+#[gpui_kit::test]
 fn a_link_is_read_as_one_and_works_with_the_keyboard(cx: &mut TestAppContext) {
     let (opened, opens) = counter();
     let window = open(cx, move |_, _| {
@@ -2022,6 +2138,59 @@ fn a_click_consents_if_it_began_on_the_button_once_it_was_there(cx: &mut TestApp
     mouse(cx, window, at, true);
     mouse(cx, window, at, false);
     assert_eq!(agreements.get(), 1);
+}
+
+#[gpui_kit::test]
+fn an_answer_that_changes_is_read_and_dimmed_as_it_stands(cx: &mut TestAppContext) {
+    let (ran, runs) = counter();
+    let usable = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let usable = usable.clone();
+        move |_, _| {
+            let (ran, usable) = (ran.clone(), usable.clone());
+            button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+                let (ran, usable) = (ran.clone(), usable.clone());
+                dialog("바꿀까요?")
+                    .live_action(
+                        move |_| {
+                            let label = if usable.get() {
+                                "끄고 바꾸기"
+                            } else {
+                                "바꾸기"
+                            };
+                            (label.into(), usable.get())
+                        },
+                        BtnStyle::Primary,
+                        move |_, _| {
+                            ran.set(ran.get() + 1);
+                            true
+                        },
+                    )
+                    .open(window, cx);
+            })
+        }
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor().advance_clock(motion::ARM * 2);
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("바꾸기").disabled(), Some(true));
+    });
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(runs.get(), 0, "a dimmed answer does nothing");
+
+    usable.set(true);
+    step(cx, window, |window, _| window.refresh());
+    step(cx, window, |window, _| {
+        assert_ne!(window.find_by_label("끄고 바꾸기").disabled(), Some(true));
+    });
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(runs.get(), 1);
 }
 
 #[gpui_kit::test]

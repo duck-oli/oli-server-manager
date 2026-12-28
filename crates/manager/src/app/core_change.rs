@@ -1,0 +1,215 @@
+//! Changing the core of a server and changing it back, as the settings page
+//! asks for them: which servers it is being done to, and what the user is told
+//! when it does not work. The page shows how far it is from the job of the
+//! backups, and says when it is done.
+
+use std::collections::HashMap;
+
+use gpui_kit::{Context, Task};
+use mcsm_core::{
+    Error,
+    backup::{BackupJob, Work},
+    core_change::{CoreWish, Undo},
+    jobs::JobState,
+    model::ServerKind,
+};
+
+use super::{AppModel, Notification, Page};
+use crate::{
+    backend::CoreSeen,
+    messages::{explain, kind_of},
+};
+
+/// What is being done with the core of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreOp {
+    Change,
+    Undo,
+}
+
+/// How a change or an undo ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreDone {
+    Changed,
+    /// It did not work, and the user was told or had stopped it.
+    Failed,
+    /// The server is not what the answer that was agreed to was given of, and
+    /// the settings of it are in front: the window is to ask anew.
+    Stale,
+}
+
+/// Initial UI state for the `--demo core*` screenshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreDemo {
+    /// The window, with these kind and version chosen.
+    Window(Option<ServerKind>, Option<String>),
+    /// The window, and the question for a server with players.
+    Players,
+    /// The question of the undo.
+    Undo,
+    /// A change under way.
+    Change,
+    /// The kept cores in the app's settings.
+    Kept,
+}
+
+#[derive(Default)]
+pub(super) struct CoreState {
+    /// The servers whose core this app is changing or changing back.
+    ops: HashMap<String, CoreOp>,
+    demo: Option<CoreDemo>,
+}
+
+impl AppModel {
+    /// What is being done with the core of a server, if anything.
+    pub fn core_op(&self, id: &str) -> Option<CoreOp> {
+        self.cores.ops.get(id).copied()
+    }
+
+    pub fn set_core_demo(&mut self, demo: CoreDemo, cx: &mut Context<Self>) {
+        self.cores.demo = Some(demo);
+        cx.notify();
+    }
+
+    /// The demo state of a server's settings that has not been shown yet: it is
+    /// shown once.
+    pub(crate) fn take_core_demo(&mut self) -> Option<CoreDemo> {
+        self.cores.demo.take_if(|demo| *demo != CoreDemo::Kept)
+    }
+
+    /// Whether `--demo kept-cores` is still to be shown.
+    pub(crate) fn take_kept_demo(&mut self) -> bool {
+        self.cores
+            .demo
+            .take_if(|demo| *demo == CoreDemo::Kept)
+            .is_some()
+    }
+
+    /// Changes the core of a server as `wish`, which the user agreed to with
+    /// the answer that came with `seen`. It `may_stop` the server if the
+    /// button that was pressed said so.
+    pub(crate) fn change_core(
+        &mut self,
+        id: &str,
+        (wish, seen): (CoreWish, CoreSeen),
+        may_stop: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<CoreDone> {
+        if self.quitting() || self.cores.ops.contains_key(id) {
+            return Task::ready(CoreDone::Failed);
+        }
+        tracing::info!(server = %id, kind = ?wish.kind, game = %wish.game, "a change of the core is asked");
+        let done = self.backend.change_core(id, wish, seen, may_stop);
+        self.cores.ops.insert(id.to_string(), CoreOp::Change);
+        cx.notify();
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let done = done.await;
+            let ended = this.update(cx, |model, cx| {
+                model.cores.ops.remove(&id);
+                // The list says which core the server has now.
+                let read = model.reread(cx);
+                cx.notify();
+                let Err(error) = done else {
+                    return (CoreDone::Changed, read);
+                };
+                tracing::warn!(server = %id, kind = kind_of(&error), "cannot change the core");
+                let in_front = model.window.is_some()
+                    && model.page() == Page::Settings
+                    && model.selected().is_some_and(|item| item.id == id);
+                // It was on when the button was pressed, which said that it
+                // is stopped, and is off now: whatever ended the change came
+                // after the stop, and that is told with it.
+                let stopped = may_stop && model.status_of(&id).is_some_and(|now| now.is_off());
+                match error {
+                    Error::Cancelled => {}
+                    Error::Changing(_) if in_front && !stopped => {
+                        return (CoreDone::Stale, read);
+                    }
+                    error => model.tell_not_changed(&id, &error, stopped, cx),
+                }
+                (CoreDone::Failed, read)
+            });
+            let Ok((ended, read)) = ended else {
+                return CoreDone::Failed;
+            };
+            // The window that opens anew goes by the server as it is.
+            match ended {
+                CoreDone::Stale => read.await,
+                _ => read.detach(),
+            }
+            ended
+        })
+    }
+
+    /// Tells that the core of a server was not changed, and that the server
+    /// is off if it was `stopped` for it.
+    pub(crate) fn tell_not_changed(
+        &mut self,
+        id: &str,
+        error: &Error,
+        stopped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.name_of(id);
+        let title = match stopped {
+            true => {
+                let object = crate::pages::object(&name);
+                format!("'{name}'{object} 껐지만 코어를 바꾸지 못했습니다")
+            }
+            false => format!("'{name}'의 코어를 바꾸지 못했습니다"),
+        };
+        let notices = vec![explain(error)];
+        self.tell(Notification::BackupFailed, &title, notices, cx);
+    }
+
+    /// Changes the core of a server back, as the user agreed to with `undo`.
+    /// It `may_stop` the server if the button that was pressed said so.
+    pub(crate) fn undo_core(
+        &mut self,
+        id: &str,
+        undo: Undo,
+        may_stop: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<CoreDone> {
+        if self.quitting() || self.cores.ops.contains_key(id) {
+            return Task::ready(CoreDone::Failed);
+        }
+        tracing::info!(server = %id, "the core is to be changed back");
+        // Those that failed before are told of already.
+        let jobs = self.backend.backup_jobs();
+        let before: Vec<u64> = jobs.borrow().iter().map(|job| job.id).collect();
+        let done = self.backend.undo_core(id, undo, may_stop);
+        self.cores.ops.insert(id.to_string(), CoreOp::Undo);
+        cx.notify();
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let done = done.await;
+            let ended = this.update(cx, |model, cx| {
+                model.cores.ops.remove(&id);
+                model.reload(cx);
+                cx.notify();
+                let Err(error) = done else {
+                    return CoreDone::Changed;
+                };
+                // A job that failed is told of with the other backups, but not
+                // one that found the server on.
+                let is_told = |job: &BackupJob| {
+                    job.server_id == id
+                        && job.work == Work::Restore
+                        && matches!(&job.state, JobState::Failed(error)
+                            if !matches!(**error, Error::AlreadyRunning(_)))
+                        && !before.contains(&job.id)
+                };
+                let told = model.backend.backup_jobs().borrow().iter().any(is_told);
+                if !told && !matches!(error, Error::Cancelled) {
+                    tracing::warn!(server = %id, kind = kind_of(&error), "cannot undo a change of the core");
+                    let title = format!("'{}'의 코어를 되돌리지 못했습니다", model.name_of(&id));
+                    model.tell(Notification::BackupFailed, &title, vec![explain(&error)], cx);
+                }
+                CoreDone::Failed
+            });
+            ended.unwrap_or(CoreDone::Failed)
+        })
+    }
+}

@@ -77,8 +77,10 @@ pub(crate) fn doing(job: &JobView) -> String {
     let what = match job.step {
         Step::Java => "Java 받는 중",
         Step::Download => "서버 파일 받는 중",
+        Step::Kept => "보관한 코어를 쓰는 중",
         Step::Setup => "설치하는 중",
         Step::Settings => "설정 목록을 만드는 중",
+        Step::Copy => "복사하는 중",
         Step::Finish => "마무리하는 중",
     };
     match job.total {
@@ -95,14 +97,45 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
         Work::Restore => "되살리기",
         Work::Export => "백업 내보내기",
         Work::Move => "백업 옮기기",
+        Work::Core => "코어 바꾸기",
     };
     format!("{server} {what}")
+}
+
+/// A job that the app shows, which may have a way to give it up.
+pub(crate) trait Going {
+    /// See [`can_cancel`].
+    fn can_be_given_up(&self) -> bool;
+}
+
+impl Going for BackupJob {
+    /// A change of a core only can while the new core is got: what follows
+    /// goes to its end or back by itself.
+    fn can_be_given_up(&self) -> bool {
+        self.work != Work::Core || self.stage == Stage::Fetching
+    }
+}
+
+impl Going for JobView {
+    /// Making, adding and copying a server leave nothing behind when they are
+    /// given up, at whatever step.
+    fn can_be_given_up(&self) -> bool {
+        matches!(self.state, JobState::Active)
+    }
+}
+
+/// Whether it can be given up now: the one rule for every place that offers
+/// that, the list of downloads, the page of a job, the page of the backups and
+/// the line of the core.
+pub(crate) fn can_cancel(job: &impl Going) -> bool {
+    job.can_be_given_up()
 }
 
 /// How far that is.
 pub(crate) fn backup_doing(job: &BackupJob) -> String {
     let what = match (job.stage, job.work) {
         (Stage::Waiting, _) => "기다리는 중",
+        (Stage::Fetching, _) => "새 코어를 준비하는 중",
         (Stage::Saving, _) => "서버가 월드를 저장하는 중",
         (Stage::Copying, Work::Restore) => "백업을 꺼내는 중",
         (Stage::Copying, Work::Export) => "내보내는 중",
@@ -111,6 +144,7 @@ pub(crate) fn backup_doing(job: &BackupJob) -> String {
         (Stage::Checking, _) => "확인하는 중",
         (Stage::Tidying, _) => "정리하는 중",
         (Stage::Stopping, _) => "서버를 끄는 중",
+        (Stage::Swapping, Work::Core) => "코어를 바꾸는 중",
         (Stage::Swapping, _) => "서버 폴더에 넣는 중",
     };
     match job.total {
@@ -148,7 +182,7 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
         .justify_between()
         .gap(size::DOWNLOAD_GAP)
         .child(text_block)
-        .child(
+        .children(can_cancel(job).then(|| {
             icon_button(
                 SharedString::from(format!("cancel-backup-{id}")),
                 IconName::X,
@@ -158,15 +192,15 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
             .on_raised()
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.cancel_backup(id, cx));
-            }),
-        )
+            })
+        }))
         .into_any_element()
         .pipe_bar(fraction.map(|f| (f, format!("{title} 진행"), u64::MAX - id)));
     div().py(size::DOWNLOAD_PAD).child(row).into_any_element()
 }
 
 /// The second line of an entry: what it does, or how it ended.
-fn second_lines(job: &JobView) -> Vec<String> {
+fn second_lines(model: &AppModel, job: &JobView) -> Vec<String> {
     let mut lines = match &job.state {
         JobState::Active => vec![doing(job)],
         JobState::Done => {
@@ -178,7 +212,7 @@ fn second_lines(job: &JobView) -> Vec<String> {
             lines
         }
         JobState::Failed(error) => {
-            let notice = explain(error);
+            let notice = model.job_failure(job.id, error);
             vec![notice.what, notice.fix]
         }
         JobState::Cancelled => vec![explain(&Error::Cancelled).what],
@@ -202,7 +236,7 @@ fn second_line(ix: usize, job: u64, text_: String) -> impl IntoElement {
 fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<Shell>) -> AnyElement {
     let id = job.id;
     let title: SharedString = job.title.clone().into();
-    let lines = second_lines(job);
+    let lines = second_lines(shell.model().read(cx), job);
     let text_block = div()
         .flex_1()
         .min_w_0()
@@ -226,8 +260,12 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                 .total
                 .filter(|total| *total > 0)
                 .map(|total| job.done as f32 / total as f32);
+            let bar = match job.step {
+                Step::Copy => format!("{title} 복사하는 중"),
+                _ => format!("{title} 받는 중"),
+            };
             row.child(text_block)
-                .child(
+                .children(can_cancel(job).then(|| {
                     icon_button(
                         SharedString::from(format!("cancel-{id}")),
                         IconName::X,
@@ -237,10 +275,10 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                     .on_raised()
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| model.cancel_job(id, cx));
-                    }),
-                )
+                    })
+                }))
                 .into_any_element()
-                .pipe_bar(fraction.map(|f| (f, format!("{title} 받는 중"), id)))
+                .pipe_bar(fraction.map(|f| (f, bar, id)))
         }
         JobState::Done => match shell.model().read(cx).leads_to(job) {
             // The whole entry leads to the server that was made.

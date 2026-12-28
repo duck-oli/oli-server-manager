@@ -240,6 +240,7 @@ impl World {
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
             plans: Arc::new(PlanStore::open(&paths)),
+            cores: mcsm_core::cores::Cores::open(&paths),
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             http,
         };

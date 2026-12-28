@@ -428,6 +428,11 @@ fn is_ours(app: &Path, path: &Path) -> bool {
 }
 
 impl Paths {
+    /// Where the cores are kept. It is in the cache, so it moves with that.
+    pub fn cores(&self) -> PathBuf {
+        self.cache.join("cores")
+    }
+
     /// These paths with what the user chose.
     fn with(&self, chosen: &Chosen) -> Paths {
         let mut paths = self.clone();

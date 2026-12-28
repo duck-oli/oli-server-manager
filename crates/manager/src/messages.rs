@@ -6,8 +6,9 @@
 //! text or the type of an error. What the log gets is [`kind_of`].
 
 use mcsm_core::{
-    Error,
+    Error, Instead,
     backup::place::BadPlace,
+    core_change::Why,
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
@@ -74,6 +75,18 @@ pub fn taken_back(kept: &[String]) -> Notice {
         what.push_str(&format!(" 그 뒤에 바뀐 것은 {names}로 남겨 두었습니다."));
     }
     Notice::new(what, "백업 화면에서 다시 되살릴 수 있습니다.")
+}
+
+/// The same of a change of the core that was broken off, with the same words
+/// for what was kept beside.
+pub fn core_taken_back(kept: &[String]) -> Notice {
+    // Also of one that was being taken back: that is as before it as well.
+    let mut what = "코어를 바꾸다 멈춰 하기 전으로 돌려놓았습니다.".to_string();
+    if !kept.is_empty() {
+        let names = list(kept);
+        what.push_str(&format!(" 그 뒤에 바뀐 것은 {names}로 남겨 두었습니다."));
+    }
+    Notice::new(what, "서버 설정에서 다시 할 수 있습니다.")
 }
 
 pub fn explain(e: &Error) -> Notice {
@@ -456,9 +469,54 @@ pub fn explain(e: &Error) -> Notice {
             "서버를 다시 시작하세요.",
         ),
         Error::NoWorldInBackup => n("이 백업에는 월드가 없습니다.", "다른 백업을 고르세요."),
+        Error::WorldOfOtherKind(instead) => n(
+            "서버 종류가 바뀌기 전의 백업이라 월드만 되살릴 수 없습니다.",
+            match instead {
+                Instead::Whole => "\"서버 전체\"로 되살리세요.",
+                // An automatic backup holds only worlds.
+                Instead::UndoFirst => "코어 바꾸기를 먼저 되돌리세요.",
+                Instead::Export => "zip으로 내보내 쓰세요.",
+            },
+        ),
         Error::RestoreUnfinished(_) => n(
-            "되살리기가 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
+            "하던 일이 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
             "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요. 그래도 같으면 서버 폴더의 .mcsm-restore 폴더를 다른 곳으로 옮기세요.",
+        ),
+        Error::CoreChangeRefused(why) => match why {
+            Why::SpigotWorld => n(
+                "Spigot이 26.1부터 저장한 월드는 다른 종류로 옮길 수 없습니다.",
+                "지금 종류를 그대로 쓰세요.",
+            ),
+            Why::NotTried => n(
+                "이 종류로 바꾸는 것은 아직 확인하지 못했습니다.",
+                "다른 종류를 고르세요.",
+            ),
+            Why::InTheWay(at) => Notice::new(
+                format!("월드를 옮길 자리에 이미 파일이 있습니다: {at}."),
+                "둘 중 쓰지 않는 것을 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+            ),
+            Why::FolderInTheWay(at) => Notice::new(
+                format!("새 코어의 파일이 놓일 자리에 폴더가 있습니다: {at}."),
+                "그 폴더의 이름을 바꾸거나 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+            ),
+            Why::NoWayBack(at) => Notice::new(
+                format!("서버를 켜는 파일이 서버 폴더에 없거나 링크입니다: {at}."),
+                "그 파일을 서버 폴더에 넣은 뒤 다시 시도하세요.",
+            ),
+            Why::UnknownVersion => n(
+                "월드를 저장한 버전을 확인할 수 없어 종류를 바꿀 수 없습니다.",
+                "인터넷 연결을 확인하고 버전 목록을 새로 받은 뒤 다시 시도하세요.",
+            ),
+        },
+        Error::CoreUnsettled(_) => n(
+            "지난 코어 바꾸기의 기록을 읽지 못해 마무리하지 못했습니다.",
+            "구동기를 다시 켜면 다시 시도합니다. 그때까지 이 서버의 코어는 바꾸거나 되돌릴 수 없습니다.",
+        ),
+        // The core is downloaded anew instead, so this is not seen.
+        Error::CoreDamaged => n("보관한 코어가 손상되었습니다.", "다시 시도하세요."),
+        Error::BadLevelFile(_) => n(
+            "월드의 level.dat 파일을 읽을 수 없습니다.",
+            "백업에서 월드를 되살리세요.",
         ),
     }
 }
@@ -670,6 +728,55 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
             "오래된 빌드라면 Log4j 보안 구멍이 있을 수 있습니다.",
             "이 버전의 최신 빌드를 쓰세요.",
         ),
+        InstallWarning::LinksLeftOut(count) => Notice::new(
+            format!("링크 {count}개를 빼고 복사했습니다."),
+            "필요하면 새 서버 폴더에 직접 넣으세요.",
+        ),
+        InstallWarning::FilesLeftOut(count) => Notice::new(
+            format!("잠긴 파일 {count}개를 빼고 복사했습니다."),
+            "서버를 끄고 복사하면 모두 담깁니다.",
+        ),
+    }
+}
+
+/// Why a copy of a server failed. Some of what [`explain`] says is about a
+/// backup or about opening a file, which a copy is neither.
+pub fn explain_copy(error: &Error) -> Notice {
+    match error {
+        Error::CannotPauseSaving(_) => Notice::new(
+            "구동기가 켜지 않은 서버라 복사하지 못했습니다.",
+            "서버를 끄고 구동기에서 다시 켠 뒤 복사하세요.",
+        ),
+        Error::NotSaved(_) => Notice::new(
+            "서버가 월드를 저장했다고 알리지 않아 복사하지 못했습니다.",
+            "잠시 뒤 다시 복사하고, 계속되면 서버를 끄고 복사하세요.",
+        ),
+        Error::WorldIsLink(name) => Notice::new(
+            format!(
+                "월드 {}이(가) 바로가기라서 복사하지 못했습니다.",
+                file_name(name)
+            ),
+            "원본 월드 폴더를 서버 폴더 안으로 옮기세요.",
+        ),
+        Error::WorldChanging(name) => Notice::new(
+            format!(
+                "복사하는 사이 {}이(가) 계속 바뀌어 복사하지 못했습니다.",
+                file_name(name)
+            ),
+            "잠시 뒤 다시 복사하세요.",
+        ),
+        Error::Link { name } => Notice::new(
+            format!(
+                "{}은(는) 바로가기라서 복사하지 못했습니다.",
+                file_name(name)
+            ),
+            "바로가기 대신 원본을 그 자리에 넣으세요.",
+        ),
+        Error::NameUnkept(name) => Notice::new(
+            format!("{name}은(는) 복사할 수 없는 이름입니다."),
+            "이름을 바꾸거나 지운 뒤 다시 복사하세요.",
+        ),
+        _ => explain(error),
     }
 }
 
@@ -829,6 +936,7 @@ pub fn explain_run_failure(kind: &str) -> &'static str {
         "NotSaved" => "월드 저장 확인 못 함",
         "SavingMayBeOff" => "월드 저장이 꺼져 있을 수 있음",
         "RestoreUnfinished" => "되살리기가 끝나지 않음",
+        "WorldOfOtherKind" => "서버 종류가 다른 백업",
         "NameUnkept" => "백업할 수 없는 이름이 있음",
         "NamesAlike" => "같은 이름으로 다뤄지는 파일이 있음",
         "EulaNotAccepted" => "EULA 미동의",

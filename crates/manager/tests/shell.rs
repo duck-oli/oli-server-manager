@@ -15,9 +15,10 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
-    Error,
+    Error, Instead,
     backup::place::BadPlace,
     config::ParseError,
+    core_change::Why,
     files::LockReason,
     install::{InstallWarning, Step},
     jobs::{JobState, JobView},
@@ -509,7 +510,19 @@ fn every_error() -> Vec<Error> {
         Error::NotSaved(name()),
         Error::SavingMayBeOff(name()),
         Error::NoWorldInBackup,
+        Error::WorldOfOtherKind(Instead::Whole),
+        Error::WorldOfOtherKind(Instead::UndoFirst),
+        Error::WorldOfOtherKind(Instead::Export),
         Error::RestoreUnfinished(name()),
+        Error::CoreChangeRefused(Why::SpigotWorld),
+        Error::CoreChangeRefused(Why::NotTried),
+        Error::CoreChangeRefused(Why::InTheWay("world/DIM-1".into())),
+        Error::CoreChangeRefused(Why::FolderInTheWay("server.jar".into())),
+        Error::CoreChangeRefused(Why::NoWayBack("server.jar".into())),
+        Error::CoreChangeRefused(Why::UnknownVersion),
+        Error::CoreUnsettled("oak".into()),
+        Error::CoreDamaged,
+        Error::BadLevelFile(path()),
     ]
     .into_iter()
     .chain(
@@ -579,6 +592,7 @@ fn a_folder_that_is_in_the_way_is_named() {
 #[test]
 fn every_error_has_what_and_fix() {
     let mut notices: Vec<_> = every_error().iter().map(explain).collect();
+    notices.extend(every_error().iter().map(mcsm_manager::explain_copy));
     notices.extend(every_problem().iter().map(explain_problem));
     notices.extend(
         [
@@ -587,6 +601,8 @@ fn every_error_has_what_and_fix() {
             InstallWarning::NotVerified,
             InstallWarning::NoBackupPlan,
             InstallWarning::OldLog4j,
+            InstallWarning::LinksLeftOut(2),
+            InstallWarning::FilesLeftOut(3),
         ]
         .iter()
         .map(explain_warning),

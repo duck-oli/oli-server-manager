@@ -28,6 +28,8 @@ use crate::{
 
 mod bars;
 mod controls;
+mod copy;
+mod core;
 mod file;
 mod gone;
 mod java;
@@ -38,6 +40,8 @@ mod run;
 mod save;
 mod search;
 
+pub use copy::{CopyDemo, show_copy_demo};
+pub(crate) use copy::{not_copyable, open_copy};
 pub use remove::{AskFirst, broken_buttons};
 pub(crate) use remove::{forget, held, no_inline, once, removable, trash};
 pub(crate) use run::wrong_name;
@@ -126,6 +130,8 @@ pub struct SettingsPage {
     removal: Option<Notice>,
     /// The latest asking for the Java choice that was seen.
     run_asked: u64,
+    /// What the line of the core knows.
+    core: core::CoreRow,
     _search_heard: Subscription,
 }
 
@@ -168,6 +174,7 @@ impl SettingsPage {
             waiting: Vec::new(),
             removal: None,
             run_asked,
+            core: core::CoreRow::default(),
             _search_heard: heard,
             model,
         };
@@ -201,6 +208,14 @@ impl SettingsPage {
         let asked = model.run_settings_asked();
 
         let other = id != self.server;
+        // A change of the core, or its undo, leaves other files.
+        let recored = !other
+            && known
+                .as_ref()
+                .zip(self.known.as_ref())
+                .is_some_and(|(now, before)| {
+                    self::core::core_of(now) != self::core::core_of(before)
+                });
         if other {
             self.forget_server(window, cx);
             self.server = id;
@@ -224,7 +239,7 @@ impl SettingsPage {
                 .update(cx, |search, cx| search.set_value("", window, cx));
             self.run.show_java();
         }
-        if front && (other || appeared || started) {
+        if front && (other || appeared || started || recored) {
             // Whether the server has made its files is in what is read anew.
             let unready = self.config(cx).is_some_and(|config| !config.settings_ready);
             if started || unready {
@@ -233,6 +248,7 @@ impl SettingsPage {
             self.read(window, cx);
             self.look_up(window, cx);
         }
+        self.follow_core(window, cx);
         self.fill_run(window, cx);
         self.tell(cx);
         cx.notify();
@@ -257,6 +273,7 @@ impl SettingsPage {
         self.notes.clear();
         self.failures.clear();
         self.removal = None;
+        self.core.forget();
     }
 
     /// Looks for the settings files again and reads them.

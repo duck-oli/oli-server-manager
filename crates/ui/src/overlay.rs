@@ -173,6 +173,8 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
 type PlainHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type Body = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 type ActionHandler = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+/// What an answer is called now, and whether it can be given.
+type ActionState = Rc<dyn Fn(&App) -> (SharedString, bool)>;
 
 #[derive(Clone)]
 struct Action {
@@ -181,6 +183,8 @@ struct Action {
     handler: ActionHandler,
     /// Only a press of its own button, once the dialog had time to be seen.
     consent: bool,
+    /// For an answer of [`Dialog::live_action`], whose `label` is not shown.
+    state: Option<ActionState>,
 }
 
 #[must_use = "call `open` to show the dialog"]
@@ -265,6 +269,7 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: false,
+            state: None,
         });
         self
     }
@@ -284,6 +289,26 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: true,
+            state: None,
+        });
+        self
+    }
+
+    /// A [`Dialog::careful_action`] whose label, and whether it can be given,
+    /// go by what is so when the dialog is drawn: `state` is asked then, so
+    /// whatever it reads has to draw the dialog anew when it changes.
+    pub fn live_action(
+        mut self,
+        state: impl Fn(&App) -> (SharedString, bool) + 'static,
+        style: BtnStyle,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.actions.push(Action {
+            label: SharedString::default(),
+            style,
+            handler: Rc::new(handler),
+            consent: true,
+            state: Some(Rc::new(state)),
         });
         self
     }
@@ -369,7 +394,12 @@ impl Dialog {
                     let press = presses[ix].clone();
                     let began = press.clone();
                     let consent = action.consent;
-                    let answer = button(("dialog-action", ix), action.label, action.style)
+                    let (label, usable) = match &action.state {
+                        Some(state) => state(cx),
+                        None => (action.label, true),
+                    };
+                    let answer = button(("dialog-action", ix), label, action.style)
+                        .disabled(!usable)
                         .on_click(move |event, window, cx| {
                             let pressed = began.take();
                             let own = match event {
@@ -382,7 +412,10 @@ impl Dialog {
                                 // A tap begins where it ends.
                                 _ => cx.background_executor().now() - came >= motion::ARM,
                             };
-                            if action.consent && !own {
+                            // What is dimmed by now is not given, also not by
+                            // a press that began before it was.
+                            let usable = action.state.as_ref().is_none_or(|state| state(cx).1);
+                            if (action.consent && !own) || !usable {
                                 return;
                             }
                             if (action.handler)(window, cx) {

@@ -6,8 +6,8 @@ use gpui_kit::{
     RenderOnce, Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     TestSupportExt as _, Toggled, Window,
     base::{
-        Button, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack, Switch,
-        TestTextExt as _, Transition, transition,
+        Button, Checkbox, CheckboxState, Selectable, Slider, SliderIndicator, SliderThumb,
+        SliderTrack, Switch, TestTextExt as _, Transition, transition,
     },
     component::{
         scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle},
@@ -718,6 +718,8 @@ struct Place {
     on_select: Option<SelectHandler>,
     /// Choosing the one that is on is told too.
     again: bool,
+    /// Those that cannot be chosen; empty if all can.
+    blocked: Rc<[bool]>,
 }
 
 impl Place {
@@ -736,7 +738,19 @@ impl Place {
             count,
             on_select,
             again: false,
+            blocked: Rc::default(),
         }
+    }
+
+    fn is_blocked(&self, ix: usize) -> bool {
+        self.blocked.get(ix).copied().unwrap_or(false)
+    }
+
+    /// The first that can be chosen.
+    fn first_open(&self) -> usize {
+        (0..self.count)
+            .find(|ix| !self.is_blocked(*ix))
+            .unwrap_or_default()
     }
 
     /// Nothing is chosen yet: the first can have the focus instead.
@@ -746,9 +760,15 @@ impl Place {
         self
     }
 
+    /// The chosen one, if it can have the focus.
+    fn at(&self) -> Option<usize> {
+        self.current.filter(|current| !self.is_blocked(*current))
+    }
+
     /// The choice that has the focus of the row.
     fn holds_focus(&self, ix: usize) -> bool {
-        self.current.map_or(ix == 0, |current| current == ix)
+        self.at()
+            .map_or(ix == self.first_open(), |current| current == ix)
     }
 
     fn select(&self, ix: usize, window: &mut Window, cx: &mut App) {
@@ -766,7 +786,7 @@ impl Place {
                     return;
                 }
                 let key = event.keystroke.key.as_str();
-                if let Some(ix) = place.after(key, role) {
+                if let Some(ix) = place.open_after(key, role) {
                     cx.stop_propagation();
                     if ix != place.selected {
                         place.select(ix, window, cx);
@@ -776,11 +796,26 @@ impl Place {
         )
     }
 
+    /// [`Self::after`], passing over what cannot be chosen.
+    fn open_after(&self, key: &str, role: Role) -> Option<usize> {
+        let mut at = self.after(key, role)?;
+        // Onward the same way; from either end the other one is next.
+        let back = matches!(key, "left" | "up" | "end");
+        for _ in 0..self.count {
+            if !self.is_blocked(at) {
+                return Some(at);
+            }
+            let step = if back { self.count - 1 } else { 1 };
+            at = (at + step) % self.count;
+        }
+        None
+    }
+
     /// Where a key leads. The ends are joined.
     fn after(&self, key: &str, role: Role) -> Option<usize> {
         let last = self.count.checked_sub(1)?;
-        let Some(current) = self.current else {
-            return matches!(key, "left" | "up" | "right" | "down").then_some(0);
+        let Some(current) = self.at() else {
+            return matches!(key, "left" | "up" | "right" | "down").then(|| self.first_open());
         };
         let tabs = role == Role::TabList;
         match key {
@@ -1371,6 +1406,7 @@ pub struct Chip {
     label: SharedString,
     name: Option<SharedString>,
     description: Option<SharedString>,
+    blocked: bool,
 }
 
 impl Chip {
@@ -1379,7 +1415,16 @@ impl Chip {
             label: label.into(),
             name: None,
             description: None,
+            blocked: false,
         }
+    }
+
+    /// Cannot be chosen: it is dimmed, the arrows pass over it, and `why` is
+    /// read after its name and shown under the mouse.
+    pub fn blocked(mut self, why: impl Into<SharedString>) -> Self {
+        self.description = Some(why.into());
+        self.blocked = true;
+        self
     }
 
     /// What it is read as, if the label alone does not say what it is about.
@@ -1401,6 +1446,7 @@ pub struct Chips {
     chips: Vec<Chip>,
     selected: Option<usize>,
     name: Option<SharedString>,
+    at_start: bool,
     on_select: Option<SelectHandler>,
 }
 
@@ -1412,11 +1458,18 @@ pub fn choice_chips(id: impl Into<ElementId>, chips: Vec<Chip>, selected: Option
         chips,
         selected,
         name: None,
+        at_start: false,
         on_select: None,
     }
 }
 
 impl Chips {
+    /// Lines the chips up from the left, not from the right.
+    pub fn at_start(mut self) -> Self {
+        self.at_start = true;
+        self
+    }
+
     /// What the choice is, for a screen reader.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
@@ -1444,6 +1497,7 @@ impl RenderOnce for Chips {
         if selected.is_none() {
             place = place.unset();
         }
+        place.blocked = self.chips.iter().map(|chip| chip.blocked).collect();
         let chips: Vec<_> = self
             .chips
             .into_iter()
@@ -1452,6 +1506,9 @@ impl RenderOnce for Chips {
                 let id = ElementId::from((self.id.clone(), ix.to_string()));
                 let selected = place.current == Some(ix);
                 let name = chip.name.unwrap_or_else(|| chip.label.clone());
+                if chip.blocked {
+                    return blocked_chip(id, name, chip.label, chip.description).into_any_element();
+                }
                 place
                     .radio(id, ix, name)
                     .when_some(chip.description, |this, description| {
@@ -1479,6 +1536,7 @@ impl RenderOnce for Chips {
                     })
                     .child(chip.label.clone().test_text(chip.label))
                     .children(place.mark(ix, radius::CHIP, window))
+                    .into_any_element()
             })
             .collect();
         place
@@ -1487,10 +1545,40 @@ impl RenderOnce for Chips {
             .aria_orientation(Orientation::Horizontal)
             .flex()
             .flex_wrap()
-            .justify_end()
+            .when(!self.at_start, |this| this.justify_end())
             .gap(size::CHOICE_CHIP_GAP)
             .children(chips)
     }
+}
+
+/// A chip of [`choice_chips`] that cannot be chosen: read as disabled, and out
+/// of the way of the keys.
+fn blocked_chip(
+    id: ElementId,
+    name: SharedString,
+    label: SharedString,
+    why: Option<SharedString>,
+) -> Button {
+    Button::new(id)
+        .role(Role::RadioButton)
+        .accessibility_label(name)
+        .disabled(true)
+        .tab_stop(false)
+        .flex_none()
+        .h(size::CHOICE_CHIP)
+        .px(size::CHOICE_CHIP_PAD)
+        .rounded(radius::CHIP)
+        .bg(color::MAIN)
+        .text(text::LABEL)
+        .text_color(color::DIM)
+        .whitespace_nowrap()
+        .opacity(tokens::DISABLED_OPACITY)
+        .when_some(why, |this, why| {
+            let shown = why.clone();
+            this.aria_description(why)
+                .tooltip(move |window, cx| tip(shown.clone(), window, cx))
+        })
+        .child(label.clone().test_text(label))
 }
 
 // Link
@@ -1776,6 +1864,94 @@ impl RenderOnce for Toggle {
             .children(focus_mark(&focus, size::SWITCH_HEIGHT / 2., window))
             .when_some(self.on_change, |this, handler| {
                 this.on_change(move |next, _, window, cx| handler(next, window, cx))
+            })
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Check {
+    id: ElementId,
+    name: SharedString,
+    note: Option<SharedString>,
+    on: bool,
+    on_change: Option<SwitchHandler>,
+}
+
+/// A box that is ticked or not, with its name beside it. All of it is pressed,
+/// the name too. For a choice of each line; a setting that is on or off has a
+/// [`switch`].
+pub fn checkbox(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool) -> Check {
+    Check {
+        id: id.into(),
+        name: name.into(),
+        note: None,
+        on,
+        on_change: None,
+    }
+}
+
+impl Check {
+    /// A line below the name, which is read after it.
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    pub fn on_change(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Check {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&self.id, window, cx);
+        let on = self.on;
+        let square = div()
+            .size(size::CHECKBOX)
+            .mt(size::CHECK_TOP)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(radius::BADGE)
+            .bg(if on { color::ACCENT } else { color::RAISED })
+            .when(!on, |this| {
+                this.group_hover(HOVER, |style| style.bg(color::OVER))
+            })
+            .when(on, |this| {
+                this.child(icon(IconName::Check, size::CHECK_ICON, color::ON_ACCENT))
+            });
+        let words = div()
+            .flex_1()
+            .min_w_0()
+            .child(div().text(text::LABEL).child(self.name.clone()))
+            .children(
+                self.note
+                    .clone()
+                    .map(|note| div().text(text::CAPTION).text_color(color::DIM).child(note)),
+            );
+        Checkbox::new(self.id)
+            .checked(on)
+            .accessibility_label(self.name)
+            .track_focus(&focus)
+            .group(HOVER)
+            .relative()
+            .flex()
+            .items_start()
+            .w_full()
+            .gap(size::CHECK_GAP)
+            .py(size::CHECK_PAD)
+            .rounded(radius::CONTROL)
+            .cursor_pointer()
+            .when_some(self.note, |this, note| this.aria_description(note))
+            .child(square)
+            .child(words)
+            .children(focus_mark(&focus, radius::CONTROL, window))
+            .when_some(self.on_change, |this, handler| {
+                this.on_change(move |state, _, window, cx| {
+                    handler(state == CheckboxState::Checked, window, cx)
+                })
             })
     }
 }

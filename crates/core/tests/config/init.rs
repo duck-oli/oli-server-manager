@@ -182,6 +182,7 @@ impl World {
             jobs: Arc::new(jobs),
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
+            cores: mcsm_core::cores::Cores::open(&paths),
             http,
         };
         let exe = paths.java.join("mojang-25-jre/bin/java.exe");

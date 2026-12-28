@@ -11,13 +11,13 @@ use gpui_kit::{
     App, Context, Div, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{Error, files::RelPath, jobs::JobState, run::RunState};
+use mcsm_core::{Error, backup::Work, files::RelPath, jobs::JobState, run::RunState};
 use mcsm_ui::{
     BtnStyle, IconName, button, dialog,
     tokens::{StyledText as _, color, size, text},
 };
 
-use super::{SettingsPage, run::note};
+use super::{SettingsPage, copy::COPYING, run::note};
 use crate::{
     app::{AppModel, Page},
     backend::BrokenWhy,
@@ -31,6 +31,7 @@ const RUNNING: &str = "서버를 끈 뒤에 삭제할 수 있습니다";
 const LEFT: &str = "구동기 밖에서 켜져 있어, 서버가 꺼진 뒤에 삭제할 수 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
 const BACKING_UP: &str = "백업 작업이 끝난 뒤에 삭제할 수 있습니다";
+const CHANGING_CORE: &str = "코어를 바꾼 뒤에 삭제할 수 있습니다";
 const KEPT: &str = "파일은 그대로 남습니다";
 
 /// Whether the core left the folder alone because of its
@@ -46,15 +47,24 @@ fn unread(error: &Error) -> bool {
 /// Why the server cannot be removed now. No download works on a listed server:
 /// a new one is not listed before it is done.
 pub(crate) fn held(model: &AppModel, id: &str) -> Option<&'static str> {
+    // On or off, it is read to the end first.
+    if model.is_copied(id) {
+        return Some(COPYING);
+    }
     match model.status_of(id) {
         Some(RunState::Left { .. }) => Some(LEFT),
         Some(RunState::Unknown) => Some(CHECKING),
         Some(state) if !state.is_off() => Some(RUNNING),
-        // A backup, a restore, an export or a move of the folder needs it.
-        _ => model
-            .backup_job_of(id)
-            .is_some_and(|job| matches!(job.state, JobState::Active))
-            .then_some(BACKING_UP),
+        // A backup, a restore, an export, a move of the folder or a change
+        // of the core needs it.
+        _ => {
+            let job = model.backup_job_of(id);
+            let job = job.filter(|job| matches!(job.state, JobState::Active))?;
+            Some(match job.work {
+                Work::Core => CHANGING_CORE,
+                _ => BACKING_UP,
+            })
+        }
     }
 }
 

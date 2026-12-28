@@ -19,7 +19,7 @@ use crate::files::handles::{
 };
 use crate::http::handle;
 use crate::paths::simplified;
-use crate::store::{holds_made_server, log_kept, read_json, write_json};
+use crate::store::{holds_listed_server, holds_made_server, log_kept, read_json, write_json};
 use crate::{Error, Result};
 
 pub(super) const RECORD: &str = "installing.json";
@@ -44,6 +44,16 @@ struct Entry {
     volume: u32,
     number: u64,
     made: u64,
+    /// Whether a server is copied into it. Then a `server.json` below it is a file
+    /// of the user's like any other, and no reason to keep the folder. An entry
+    /// that does not say so, as those of installs and of earlier versions, is of
+    /// a folder that only the app's own files were put into.
+    #[serde(default, skip_serializing_if = "is_false")]
+    copy: bool,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !flag
 }
 
 impl Entry {
@@ -81,9 +91,10 @@ pub(super) struct Noted {
 }
 
 impl Noted {
-    /// Writes down the folder at `dir`, which the caller has just made. If that
-    /// fails the folder is removed again, being empty.
-    pub(super) fn new(record: &Path, dir: PathBuf) -> Result<Noted> {
+    /// Writes down the folder at `dir`, which the caller has just made, and
+    /// whether a server is copied into it. If that fails the folder is removed
+    /// again, being empty.
+    pub(super) fn new(record: &Path, dir: PathBuf, copy: bool) -> Result<Noted> {
         // Without this nothing may ever remove it. A folder exchanged between
         // making it and this look would be taken for ours: all that could be
         // lost by that is the empty folder that was just made.
@@ -94,6 +105,7 @@ impl Noted {
             volume,
             number,
             made,
+            copy,
         };
         let mut live = live();
         let written = read(record).and_then(|mut entries| {
@@ -141,7 +153,7 @@ impl Noted {
     /// Removes the folder where it is now, at `at`, a resolved path, if it is
     /// the one that was made.
     pub(super) fn erase_at(&self, at: &Path) -> Result<()> {
-        if has_server(&self.record, at, true)? {
+        if has_server(&self.record, &self.entry, at, true)? {
             return Err(Error::HoldsServer(at.to_path_buf()));
         }
         erase_resolved(at, whole(self.entry.id()))
@@ -212,10 +224,14 @@ fn read(record: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-/// `holds_made_server`, which is logged.
-fn has_server(record: &Path, dir: &Path, unfinished: bool) -> Result<bool> {
+/// Whether a server is in the folder of `entry`, which is at `dir`, so that it
+/// stays. It is logged.
+fn has_server(record: &Path, entry: &Entry, dir: &Path, unfinished: bool) -> Result<bool> {
     let state = record.parent().unwrap_or(record);
-    let holds = holds_made_server(state, dir, unfinished)?;
+    let holds = match entry.copy {
+        true => holds_listed_server(state, dir)?,
+        false => holds_made_server(state, dir, unfinished)?,
+    };
     if holds {
         log_kept();
     }
@@ -229,7 +245,8 @@ fn settle(entry: &Entry, record: &Path) -> Outcome {
         Ok(found) if found == entry.id() => {
             // A server that is made has its `server.json` before its place.
             let stage = entry.dir.parent().and_then(Path::file_name);
-            match has_server(record, &entry.dir, stage.is_some_and(|name| name == HOLDER)) {
+            let unfinished = stage.is_some_and(|name| name == HOLDER);
+            match has_server(record, entry, &entry.dir, unfinished) {
                 Ok(false) => {}
                 Ok(true) => return Outcome::Elsewhere,
                 Err(_) => return Outcome::Held,

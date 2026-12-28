@@ -14,6 +14,7 @@
 //! A server has one such folder and one record, whatever is exchanged in it: only
 //! one thing is done with a server at a time.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -35,13 +36,17 @@ use crate::files::handles::{
 };
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
-use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic, write_atomic_if};
+use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic_if};
 use crate::{Error, Result};
 
 /// The folder among the app's records in which it is written down what is being
 /// exchanged, for each server in a file of its id.
 const RECORDS: &str = "restoring";
 const SCHEMA: u32 = 1;
+/// What a record says that moves something within the server folder. An app
+/// from before there were such moves does not read it, and so leaves the
+/// folder alone: it would take back all but them.
+const SCHEMA_MOVES: u32 = 2;
 /// More than a record of any server folder takes.
 const MAX_RECORD: u64 = 64 * 1024 * 1024;
 /// The largest `server.properties` that is read, as where the settings are.
@@ -54,6 +59,11 @@ const SETTLED: &str = "settled";
 /// A file there that says which exchange the folder is of, and the most of it
 /// that is read.
 const MARK: &str = "id";
+/// How the name of a file among the records ends that says that what is put
+/// together in the folder of a server is for another core, from before
+/// `.mcsm-restore` is made until a record says it or all of it is gone.
+/// Without it, what is found there was for a backup.
+const FOR_CORE: &str = ".core";
 const MAX_MARK: u64 = 64;
 const EULA_FILE: &str = "eula.txt";
 pub(crate) const PROPERTIES_FILE: &str = "server.properties";
@@ -106,9 +116,8 @@ pub(crate) enum Recovered {
     /// Nothing was left, or the folder was whole and its record said so.
     Nothing,
     /// Only what was put together for an exchange that never began was
-    /// removed. Nothing of the server had been moved, and nothing says what it
-    /// was for.
-    Tidied,
+    /// removed. Nothing of the server had been moved.
+    Tidied(Purpose),
     /// An exchange for this was broken off, and the folder is as it was before.
     TakenBack(Purpose),
 }
@@ -136,15 +145,18 @@ pub(crate) struct Swap<'a> {
 /// [`Swap::recover`] removes it and tells [`Recovered::Tidied`].
 pub(crate) struct Begun<'a> {
     swap: Swap<'a>,
+    purpose: Purpose,
     new: PathBuf,
     /// What was written into `.mcsm-restore` to say which exchange it is of.
     /// Only a folder that still says so is this one's.
     mark: String,
+    /// Asked once all is in its place, see [`Begun::checking`].
+    check: Option<Box<dyn Fn() -> Result<()> + 'a>>,
 }
 
 impl<'a> Swap<'a> {
     /// Makes `.mcsm-restore`, which says from then on that it is the app's, and
-    /// in it the folder for what is to come.
+    /// in it the folder for what is to come, which says what that is for.
     ///
     /// While an exchange of this server is not finished it touches nothing and
     /// is [`Error::RestoreUnfinished`]: a record is open or cannot be read, or
@@ -153,7 +165,7 @@ impl<'a> Swap<'a> {
     /// there, also what an earlier one left that is only in the way, it is
     /// [`Error::Exists`] and that stays, for `recover` to remove if it is the
     /// app's.
-    pub(crate) fn new_folder(&self) -> Result<Begun<'a>> {
+    pub(crate) fn new_folder(&self, purpose: Purpose) -> Result<Begun<'a>> {
         let (id, root) = (self.id, self.root);
         // Without a name for its record nothing is exchanged.
         let file = record_file(self.state, id);
@@ -166,6 +178,8 @@ impl<'a> Swap<'a> {
             return Err(Error::RestoreUnfinished(id.to_string()));
         }
         let scratch = root.join(RESTORE_DIR);
+        // Before the folder is there: whoever finds it knows what it was for.
+        intend(self.state, id, purpose)?;
         // Before anything is there that would be removed if this fails. What is
         // there under that name is not the app's, and stays.
         make_folder(&scratch)?;
@@ -185,8 +199,10 @@ impl<'a> Swap<'a> {
         }
         Ok(Begun {
             swap: *self,
+            purpose,
             new,
             mark,
+            check: None,
         })
     }
 
@@ -227,13 +243,21 @@ impl<'a> Swap<'a> {
             Standing::Unknown => Err(unfinished()),
             // Told this once. Keeping the server from starting would gain nothing.
             Standing::Lost => {
+                // Before the record goes that says so: whoever asked for
+                // another core knows that its folder may be between the two.
+                conclude_lost(self.state, id, &file)?;
                 std::fs::remove_file(&file).map_err(|error| failed(&file, error))?;
                 Err(unfinished())
             }
-            Standing::Whole(None) => nothing(match clear(root, None, limit)? {
-                true => Recovered::Tidied,
-                false => Recovered::Nothing,
-            }),
+            Standing::Whole(None) => {
+                let purpose = intended(self.state, id);
+                let cleared = clear(root, None, limit)?;
+                forget_intent(self.state, id);
+                nothing(match cleared {
+                    true => Recovered::Tidied(purpose),
+                    false => Recovered::Nothing,
+                })
+            }
             Standing::Whole(Some(record)) => {
                 let kept_beside = finish(root, &file, record, limit)?.len();
                 if kept_beside > 0 {
@@ -246,6 +270,7 @@ impl<'a> Swap<'a> {
                 let _kept = may_move()?;
                 let purpose = record.purpose;
                 let mut kept = take_back(root, &file, &mut record, limit, on_step)?;
+                conclude(self.state, id, &record, Outcome::TakenBack)?;
                 kept.extend(finish(root, &file, record, limit)?);
                 Ok((Recovered::TakenBack(purpose), kept))
             }
@@ -253,7 +278,20 @@ impl<'a> Swap<'a> {
     }
 }
 
-impl Begun<'_> {
+impl<'a> Begun<'a> {
+    /// Which exchange this is, as its record and `.mcsm-restore` say, and as
+    /// [`concluded`] tells of it afterwards.
+    pub(crate) fn mark(&self) -> &str {
+        &self.mark
+    }
+
+    /// Has `check` asked once all is in its place and before anything says
+    /// that it is: if it fails, all is taken back as after any other failure.
+    pub(crate) fn checking(mut self, check: impl Fn() -> Result<()> + 'a) -> Begun<'a> {
+        self.check = Some(Box::new(check));
+        self
+    }
+
     /// Where what is to come is put, each thing at the place that its unit
     /// names as `comes`. What is there when the exchange ends without it, or is
     /// given up, is removed: nothing may be moved there that is to be kept.
@@ -278,12 +316,16 @@ impl Begun<'_> {
     ///
     /// Before anything is written down the units and files are looked at, and
     /// refused if they could not be taken back: units of the same place or one
-    /// in another, whatever the case of the letters; a file that is a unit or
-    /// in one; a `was_there` or a `before` that is not what the disk has; and
-    /// a unit in a folder that the server does not have. For what comes into
+    /// in another, whatever the case of the letters, and so what comes for
+    /// them, from beside or from the folder itself; something that comes
+    /// under another name than that of its place; a file that is a unit or in
+    /// one; a `was_there` or a `before` that is not what the disk has; and a
+    /// unit in a folder that the server does not have. For what comes into
     /// such a folder the unit is the first folder that is missing, with all
     /// that comes in it: so `spot` cuts a place, and so putting a backup back
-    /// names its units.
+    /// names its units. Only for what is moved within the server folder such
+    /// folders are made here, written down, and taken away again when it goes
+    /// back.
     ///
     /// `Err` is after the folder was made what it was, with nothing left of the
     /// exchange. Two are not. [`Error::RestoreUnfinished`]: the folder may be
@@ -294,7 +336,6 @@ impl Begun<'_> {
     /// removed.
     pub(crate) fn run(
         self,
-        purpose: Purpose,
         units: Vec<Unit>,
         files: Vec<Rewritten>,
         may_go: &dyn Fn(&Path, &str) -> Result<()>,
@@ -324,11 +365,13 @@ impl Begun<'_> {
             // Without a name for its record nothing is exchanged.
             let file = record_file(state, id);
             let file = file.ok_or_else(|| Error::BadName(id.to_string()))?;
+            let moves = units.iter().any(|unit| unit.from_root.is_some());
             let mut record = Record {
-                schema: SCHEMA,
+                schema: if moves { SCHEMA_MOVES } else { SCHEMA },
                 id: mark,
-                purpose,
+                purpose: self.purpose,
                 done: false,
+                made: missing_for(root, &units)?,
                 units,
                 files,
                 kept: Vec::new(),
@@ -338,8 +381,11 @@ impl Begun<'_> {
             // to it any more.
             for unit in &mut record.units {
                 let comes = unit.comes.as_ref().map(|comes| path_of(&self.new, comes));
-                unit.came = comes.as_ref().map(|comes| thing_at(comes)).transpose()?;
+                let moved = unit.from_root.as_ref().map(|from| path_of(root, from));
+                // What is moved within the folder is never deleted, so what it
+                // holds is not asked.
                 unit.held = comes.as_ref().map(|comes| holds(comes)).transpose()?;
+                unit.came = comes.or(moved).map(|comes| thing_at(&comes)).transpose()?;
             }
             // Also as it is once all is moved: it is read again then as well.
             record.done = true;
@@ -371,9 +417,12 @@ impl Begun<'_> {
 
         // From here on it goes to its end or back, whoever asks for it to stop.
         on_step(SwapStep::Swapping);
-        let Err(error) = exchange(root, &record, limit, may_go, on_step) else {
+        let exchanged = exchange(root, &record, limit, may_go, on_step)
+            .and_then(|()| self.check.as_ref().map_or(Ok(()), |check| check()));
+        let Err(error) = exchanged else {
             on_step(SwapStep::Tidying);
-            return finish(root, &file, record, limit).map(drop).map_err(|error| {
+            let came = conclude(state, id, &record, Outcome::Came);
+            return came.and_then(|()| finish(root, &file, record, limit).map(drop)).map_err(|error| {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot note that all is in its place");
                 unfinished()
             });
@@ -384,6 +433,7 @@ impl Begun<'_> {
                 tracing::warn!(server = %id, "something was kept beside what was taken back at once");
             }
             on_step(SwapStep::Tidying);
+            conclude(state, id, &record, Outcome::TakenBack)?;
             finish(root, &file, record, limit).map(drop)
         });
         match back {
@@ -410,6 +460,175 @@ impl Begun<'_> {
             return;
         }
         tidy(root, self.swap.held_limit);
+        forget_intent(state, id);
+    }
+}
+
+/// Where it is noted that what is put together for the server `id` is for
+/// another core, if that can be the name of a file.
+fn intent_file(state: &Path, id: &str) -> Option<PathBuf> {
+    is_file_name(id).then(|| state.join(RECORDS).join(format!("{id}{FOR_CORE}")))
+}
+
+/// Notes what the folder that is about to be made in the server `id` is for.
+/// For a backup nothing says so: so it was before there was anything else.
+fn intend(state: &Path, id: &str, purpose: Purpose) -> Result<()> {
+    let Some(file) = intent_file(state, id) else {
+        return Ok(());
+    };
+    match purpose {
+        Purpose::Restore => remove_file(&file),
+        Purpose::Core => {
+            let folder = state.join(RECORDS);
+            std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
+            std::fs::write(&file, b"").map_err(|error| failed(&file, error))
+        }
+    }
+}
+
+/// What the folder that was put together in the server `id` was for, of
+/// which no record tells.
+fn intended(state: &Path, id: &str) -> Purpose {
+    let noted = intent_file(state, id).is_some_and(|file| is_there(&file).unwrap_or(false));
+    match noted {
+        true => Purpose::Core,
+        false => Purpose::Restore,
+    }
+}
+
+/// What is being exchanged in the folder of the server `id`, or was put
+/// together for it, as far as anything says.
+pub(crate) fn purpose_of(state: &Path, id: &str) -> Purpose {
+    let record = record_file(state, id).and_then(|file| read_record(&file, id).ok()?);
+    match record {
+        Some(record) => record.purpose,
+        None => intended(state, id),
+    }
+}
+
+/// Removes that note, once nothing is left that it could tell of. If it stays
+/// it tells nothing wrong: the next exchange notes what it is for. One that
+/// says what came of an exchange stays for whoever asked for that one.
+fn forget_intent(state: &Path, id: &str) {
+    if let Some(file) = intent_file(state, id)
+        && std::fs::metadata(&file).is_ok_and(|note| note.len() == 0)
+    {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// What came of an exchange for another core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// All of it is in its place.
+    Came,
+    /// The folder is as it was before.
+    TakenBack,
+    /// Nobody knows: what was put aside is gone, and the record was given
+    /// up. The folder may hold some of both.
+    Lost,
+}
+
+const CAME: &str = "came";
+const BACK: &str = "back";
+const LOST: &str = "lost";
+/// In the place of the mark of an exchange whose record cannot be read.
+const UNKNOWN: &str = "?";
+
+/// Writes down what came of the exchange of `record`, before the record says
+/// that the folder is whole: from then on nothing else tells which of the two
+/// it is. Only of one for another core, in the note that said so: whoever
+/// asked for it brings its own notes up to that, also at a later start of the
+/// app, and takes it away then. Of a backup that is put back nothing is
+/// written.
+fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result<()> {
+    let Some(file) = intent_file(state, id).filter(|_| record.purpose == Purpose::Core) else {
+        return Ok(());
+    };
+    let word = match outcome {
+        Outcome::Came => CAME,
+        Outcome::TakenBack => BACK,
+        Outcome::Lost => LOST,
+    };
+    say(state, &file, &format!("{} {word}", record.id))?;
+    reached(Moment::Concluded);
+    Ok(())
+}
+
+/// Writes down that the exchange of the record at `record` is given up as
+/// lost, if it was for another core as far as anything says. With its mark,
+/// or [`UNKNOWN`] if the record cannot be read.
+fn conclude_lost(state: &Path, id: &str, record: &Path) -> Result<()> {
+    let record = read_record(record, id).ok().flatten();
+    let purpose = record.as_ref().map(|record| record.purpose);
+    let Some(file) = intent_file(state, id) else {
+        return Ok(());
+    };
+    if purpose.unwrap_or_else(|| intended(state, id)) != Purpose::Core {
+        return Ok(());
+    }
+    let mark = record.map_or(UNKNOWN.to_string(), |record| record.id);
+    say(state, &file, &format!("{mark} {LOST}"))
+}
+
+/// Puts `said` into the note at `file`, on the disk when this returns.
+fn say(state: &Path, file: &Path, said: &str) -> Result<()> {
+    let folder = state.join(RECORDS);
+    std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
+    let io = |source| Error::Io {
+        path: file.to_path_buf(),
+        source,
+    };
+    let staged = stage(file, said.as_bytes())?;
+    let written = staged.as_file().try_clone().map_err(io)?;
+    persist(staged, file).map_err(io)?;
+    written.sync_all().map_err(io)
+}
+
+/// What came of the last exchange for another core in the folder of the
+/// server `id`, with the mark of that exchange, see [`Begun::mark`]. `None`
+/// if none got that far, or what it left was taken away. While a record of
+/// the server is open this does not hold yet.
+///
+/// A note that cannot be read, or says what nothing writes, is an error: it
+/// may say what nobody may guess. The second, which no later try mends, is
+/// one of "invalid data". The mark of an exchange that was given up with a
+/// record nobody could read is [`is_unknown`].
+pub(crate) fn concluded(state: &Path, id: &str) -> Result<Option<(String, Outcome)>> {
+    let Some(file) = intent_file(state, id) else {
+        return Ok(None);
+    };
+    let said = match read_up_to(&file, 2 * MAX_MARK) {
+        Ok(said) => said,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(&file, error)),
+    };
+    // What only says what the folder is for.
+    if said.is_empty() {
+        return Ok(None);
+    }
+    let unsound = || failed(&file, ErrorKind::InvalidData.into());
+    let said = String::from_utf8(said).map_err(|_| unsound())?;
+    let (mark, word) = said.split_once(' ').ok_or_else(unsound)?;
+    let outcome = match word {
+        CAME => Outcome::Came,
+        BACK => Outcome::TakenBack,
+        LOST => Outcome::Lost,
+        _ => return Err(unsound()),
+    };
+    Ok(Some((mark.to_string(), outcome)))
+}
+
+/// Whether this is in the place of the mark of an exchange that nobody could
+/// read the record of: it may be any.
+pub(crate) fn is_unknown(mark: &str) -> bool {
+    mark == UNKNOWN
+}
+
+/// Takes away what [`concluded`] tells, once it is of no use any more.
+pub(crate) fn forget_outcome(state: &Path, id: &str) {
+    if let Some(file) = intent_file(state, id) {
+        let _ = std::fs::remove_file(file);
     }
 }
 
@@ -441,6 +660,67 @@ fn is_at_or_in(at: &str, other: &str) -> bool {
     let (at, other) = (at.to_lowercase(), other.to_lowercase());
     let rest = at.strip_prefix(&other);
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Places of one folder, none of which is another or in another, whatever the
+/// case of the letters: Windows takes both spellings for one.
+#[derive(Default)]
+struct Apart {
+    taken: HashSet<String>,
+    /// The folders that those are in.
+    above: HashSet<String>,
+}
+
+impl Apart {
+    /// Takes `at` in, unless it meets one that is: then it tells `false`. Each
+    /// is asked once, however many there are.
+    fn add(&mut self, at: &str) -> bool {
+        let at = at.to_lowercase();
+        if self.taken.contains(&at) || self.above.contains(&at) {
+            return false;
+        }
+        let mut rest = at.as_str();
+        while let Some((folder, _)) = rest.rsplit_once('/') {
+            if self.taken.contains(folder) {
+                return false;
+            }
+            if !self.above.contains(folder) {
+                self.above.insert(folder.to_string());
+            }
+            rest = folder;
+        }
+        self.taken.insert(at);
+        true
+    }
+}
+
+/// The folders that `units` move something into from elsewhere in the server
+/// folder `root` and that are not there, one before those in it.
+fn missing_for(root: &Path, units: &[Unit]) -> Result<Vec<String>> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut known = HashSet::new();
+    for unit in units.iter().filter(|unit| unit.from_root.is_some()) {
+        let Some((folder, _)) = unit.at.rsplit_once('/') else {
+            continue;
+        };
+        let found = spot(root, folder)?;
+        if found.is_there {
+            continue;
+        }
+        // As far as it is there it is spelled as on the disk, and from the
+        // first name that is missing as it was asked for.
+        let there = found.at.split('/').count();
+        let mut at = found.at;
+        for (index, name) in folder.split('/').enumerate().skip(there - 1) {
+            if index >= there {
+                at = format!("{at}/{name}");
+            }
+            if known.insert(at.to_lowercase()) {
+                missing.push(at.clone());
+            }
+        }
+    }
+    Ok(missing)
 }
 
 /// The servers of which something is written down, by their ids.
@@ -491,6 +771,11 @@ struct Record {
     /// The folder is whole, with what came or as it was, and all there is left
     /// to do is to remove `.mcsm-restore`.
     done: bool,
+    /// The folders that were missing for what is moved within the server
+    /// folder, and were made for it, one before those in it. They go again,
+    /// if nothing else is in them, when that is taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    made: Vec<String>,
     units: Vec<Unit>,
     files: Vec<Rewritten>,
     /// What was kept beside while this was taken back, by its place in the
@@ -510,8 +795,15 @@ pub(crate) struct Unit {
     /// `old`.
     pub(crate) was_there: bool,
     /// Where what takes its place is in `new`, spelled as it is there. It gets
-    /// the last of these names.
+    /// the last of these names, which is that of the place but for the case of
+    /// its letters.
     pub(crate) comes: Option<String>,
+    /// Where what takes its place is in the server folder itself, from where
+    /// it is moved there and to where it goes back: a part of a world that
+    /// another kind of server looks for elsewhere. Nothing comes from `new`
+    /// then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) from_root: Option<String>,
     /// Which file or folder that is, by what moving it leaves alone, see
     /// `thing_at`: only that very one is deleted when this is taken back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,9 +817,9 @@ pub(crate) struct Unit {
 
 impl Unit {
     /// The place in the server folder of what comes for it, which has the last
-    /// name of `comes`.
+    /// name of where it comes from.
     fn came_at(&self) -> Option<String> {
-        let comes = self.comes.as_deref()?;
+        let comes = self.source()?;
         let (folder, _) = self.at.rsplit_once('/').unzip();
         let names: Vec<&str> = folder.into_iter().chain([last(comes)]).collect();
         Some(names.join("/"))
@@ -538,10 +830,34 @@ impl Unit {
             at: at.into(),
             was_there,
             comes: comes.map(String::from),
+            from_root: None,
             // Noted when it is written down, see `Begun::run`.
             came: None,
             held: None,
         }
+    }
+
+    /// What is at `from` in the server folder goes to `at` in it, where
+    /// nothing is.
+    pub(crate) fn moved(from: &str, at: &str) -> Unit {
+        Unit {
+            from_root: Some(from.to_string()),
+            ..Unit::new(at, false, None)
+        }
+    }
+
+    /// As `moved`, over what is at `at`, which is moved aside as what goes
+    /// for something from `new` is.
+    pub(crate) fn moved_over(from: &str, at: &str) -> Unit {
+        Unit {
+            was_there: true,
+            ..Unit::moved(from, at)
+        }
+    }
+
+    /// Where that is which takes the place, beside or in the server folder.
+    fn source(&self) -> Option<&String> {
+        self.comes.as_ref().or(self.from_root.as_ref())
     }
 }
 
@@ -564,18 +880,43 @@ impl Record {
         if let Some(name) = self.unsound() {
             return Err(Error::BadName(name.to_string()));
         }
-        let meet = |a: &str, b: &str| is_at_or_in(a, b) || is_at_or_in(b, a);
-        for (index, unit) in self.units.iter().enumerate() {
+        let bad = |name: &str| Err(Error::BadName(name.to_string()));
+        // Those of the server folder, and those of what is put beside it.
+        let (mut places, mut coming) = (Apart::default(), Apart::default());
+        for unit in &self.units {
             // What is in another goes aside with it, and is not found again.
-            if self.units[..index]
-                .iter()
-                .any(|other| meet(&unit.at, &other.at))
+            if !places.add(&unit.at) {
+                return bad(&unit.at);
+            }
+            if let Some(from) = &unit.from_root {
+                // One thing comes to the place, and goes back from there.
+                if unit.comes.is_some() {
+                    return bad(&unit.at);
+                }
+                if !places.add(from) {
+                    return bad(from);
+                }
+                if !spot(root, from)?.is_there {
+                    return Err(Error::ChangedOnDisk(path_of(root, from)));
+                }
+            }
+            // One thing cannot come to two places, nor with another in it.
+            if let Some(comes) = &unit.comes
+                && !coming.add(comes)
             {
-                return Err(Error::BadName(unit.at.clone()));
+                return bad(comes);
+            }
+            // It lands under its own name: under another it would be beside
+            // the place, where nothing looks for it.
+            if let Some(source) = unit.source()
+                && last(source).to_lowercase() != last(&unit.at).to_lowercase()
+            {
+                return bad(source);
             }
             // The folders on the way to it are held while it is moved.
             if let Some((folder, _)) = unit.at.rsplit_once('/')
                 && !spot(root, folder)?.is_there
+                && !(unit.from_root.is_some() && self.makes(folder))
             {
                 let folder = path_of(root, folder);
                 return Err(failed(&folder, ErrorKind::NotFound.into()));
@@ -587,8 +928,8 @@ impl Record {
         }
         for file in &self.files {
             // Written anew it is another file than the one that came.
-            if self.units.iter().any(|unit| meet(&file.name, &unit.at)) {
-                return Err(Error::BadName(file.name.clone()));
+            if !places.add(&file.name) {
+                return bad(&file.name);
             }
             // What is taken back to is what was there.
             let path = root.join(&file.name);
@@ -599,14 +940,23 @@ impl Record {
         Ok(())
     }
 
+    /// Whether the folder at `at` is one that is made for this.
+    fn makes(&self, at: &str) -> bool {
+        let at = at.to_lowercase();
+        self.made.iter().any(|made| made.to_lowercase() == at)
+    }
+
     /// Whether the place `at` in the server folder is one that this record is
     /// about, or is in one or has one in it: where a unit is or was, where what
-    /// came for it is, or a file that is written anew. Such a place may be empty
-    /// just now, with the thing aside, and is still not free.
+    /// came for it is or came from, or a file that is written anew. Such a place
+    /// may be empty just now, with the thing aside, and is still not free.
     fn names(&self, at: &str) -> bool {
         let meet = |other: &str| is_at_or_in(at, other) || is_at_or_in(other, at);
-        let of_unit =
-            |unit: &Unit| meet(&unit.at) || unit.came_at().is_some_and(|came| meet(&came));
+        let of_unit = |unit: &Unit| {
+            meet(&unit.at)
+                || unit.came_at().is_some_and(|came| meet(&came))
+                || unit.from_root.as_deref().is_some_and(meet)
+        };
         self.units.iter().any(of_unit) || self.files.iter().any(|file| meet(&file.name))
     }
 
@@ -615,16 +965,23 @@ impl Record {
     /// this version of the app.
     fn unsound(&self) -> Option<&str> {
         let is_place = |path: &str| path.split('/').all(is_stored_name);
-        if self.schema != SCHEMA || Uuid::parse_str(&self.id).is_err() {
+        let is_ours = |path: &String| is_place(path) && !is_own(path);
+        if ![SCHEMA, SCHEMA_MOVES].contains(&self.schema) || Uuid::parse_str(&self.id).is_err() {
             return Some(&self.id);
         }
         for unit in &self.units {
-            if !is_place(&unit.at) || is_own(&unit.at) {
+            if !is_ours(&unit.at) {
                 return Some(&unit.at);
             }
             if let Some(comes) = unit.comes.as_ref().filter(|comes| !is_place(comes)) {
                 return Some(comes);
             }
+            if let Some(from) = unit.from_root.as_ref().filter(|from| !is_ours(from)) {
+                return Some(from);
+            }
+        }
+        if let Some(made) = self.made.iter().find(|made| !is_ours(made)) {
+            return Some(made);
         }
         let mut names = self.files.iter().map(|file| file.name.as_str());
         names.find(|name| ![SERVER_FILE, PROPERTIES_FILE].contains(name))
@@ -1038,7 +1395,7 @@ fn is_held(error: &Error) -> bool {
 
 /// Tries `work` again for a while as long as something holds what it is about:
 /// virus scanners do that with what has just appeared.
-fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<T> {
     let end = Instant::now() + limit;
     loop {
         match work() {
@@ -1087,6 +1444,11 @@ fn exchange(
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     make_folder(&old)?;
     let _held = hold_scratch(&scratch, record)?;
+    for folder in &record.made {
+        let _way = way(root, folder)?;
+        make_folder(&path_of(root, folder))?;
+        reached(Moment::Moved);
+    }
     for unit in &record.units {
         on_step(SwapStep::Unit);
         let place = path_of(root, &unit.at);
@@ -1112,15 +1474,25 @@ fn exchange(
             moved(&path_of(&new, comes), &to, limit)?;
             reached(Moment::Moved);
         }
+        if let Some(from) = &unit.from_root {
+            let _way = (way(root, &unit.at)?, way(root, from)?);
+            on_step(SwapStep::Moving);
+            reached(Moment::Moving);
+            let to = place.with_file_name(last(from));
+            moved(&path_of(root, from), &to, limit)?;
+            reached(Moment::Moved);
+        }
     }
     for file in &record.files {
         let path = root.join(&file.name);
-        let now = read_whole(&path, MAX_SETTINGS)?;
-        // Not over what someone wrote there meanwhile.
-        if now != file.before {
-            return Err(Error::ChangedOnDisk(path));
-        }
-        write_atomic(&path, &file.after)?;
+        // Not over what someone wrote there meanwhile: asked before each
+        // try, as a program that has the file open may save while this waits
+        // for it to let go.
+        let is_same = || match read_whole(&path, MAX_SETTINGS)? == file.before {
+            true => Ok(()),
+            false => Err(Error::ChangedOnDisk(path.clone())),
+        };
+        write_atomic_if(&path, &file.after, is_same)?;
     }
     Ok(())
 }
@@ -1138,6 +1510,10 @@ fn exchange(
 /// So this fails only while something cannot be moved, read or written, and
 /// the next try goes on from there: each step is one rename or one file, and
 /// each is looked for on the disk before it is taken.
+///
+/// What was moved within the server folder goes back to where it came from,
+/// or beside if something is there by now, and is never deleted. The folders
+/// that were made for it go again, unless something is in them.
 fn take_back(
     root: &Path,
     file: &Path,
@@ -1148,6 +1524,7 @@ fn take_back(
     let scratch = root.join(RESTORE_DIR);
     let _held = hold_scratch(&scratch, record)?;
     let (units, files) = (record.units.clone(), record.files.clone());
+    let made = record.made.clone();
     let mut back = Back {
         root,
         old: scratch.join(OLD),
@@ -1164,6 +1541,21 @@ fn take_back(
     }
     for unit in units.iter().rev() {
         back.unit(unit)?;
+    }
+    // Only one that is empty: what someone put there since is not the app's.
+    for folder in made.iter().rev() {
+        let path = path_of(root, folder);
+        // As patiently as all else is moved: whoever looks into what has
+        // just appeared must not leave the server broken off.
+        let removed = patiently(limit, || match std::fs::remove_dir(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(failed(&path, error)),
+        })?;
+        if removed {
+            reached(Moment::MovedBack);
+        }
     }
     Ok(back.kept)
 }
@@ -1185,6 +1577,9 @@ struct Back<'a> {
 impl Back<'_> {
     /// Takes one unit back, see `take_back`.
     fn unit(&mut self, unit: &Unit) -> Result<()> {
+        if let Some(from) = &unit.from_root {
+            return self.moved_within(unit, from);
+        }
         let aside = path_of(&self.old, &unit.at);
         let is_aside = is_there(&aside)?;
         // As it was before, whatever is beside it.
@@ -1227,6 +1622,50 @@ impl Back<'_> {
             moved(&aside, &path_of(self.root, &unit.at), self.limit)?;
             reached(Moment::MovedBack);
         }
+        Ok(())
+    }
+
+    /// Takes back a unit that was moved within the server folder from `from`,
+    /// and what was put aside for it.
+    fn moved_within(&mut self, unit: &Unit, from: &str) -> Result<()> {
+        let aside = path_of(&self.old, &unit.at);
+        let is_aside = unit.was_there && is_there(&aside)?;
+        // As it was before: what lies at the place is what was there.
+        if unit.was_there && !is_aside {
+            return Ok(());
+        }
+        self.back_within(unit, from)?;
+        if is_aside {
+            let _way = (self.way_to(&unit.at, true)?, way(&self.old, &unit.at)?);
+            (self.on_step)(SwapStep::Moving);
+            moved(&aside, &path_of(self.root, &unit.at), self.limit)?;
+            reached(Moment::MovedBack);
+        }
+        Ok(())
+    }
+
+    /// What lies at the place of a unit that was moved within the server
+    /// folder goes back to `from` if nothing is there, as when its turn came
+    /// and nothing was done since. Otherwise it is where it was and what lies
+    /// at the place is someone's own, which is kept beside. Nothing of it is
+    /// deleted, so nobody asks which thing it is.
+    fn back_within(&mut self, unit: &Unit, from: &str) -> Result<()> {
+        let at = unit.came_at().unwrap_or_else(|| unit.at.clone());
+        let place = path_of(self.root, &at);
+        let Some(_way) = self.way_to(&unit.at, false)? else {
+            return Ok(());
+        };
+        if !is_there(&place)? {
+            return Ok(());
+        }
+        let back = path_of(self.root, from);
+        let _back = self.way_to(from, true)?;
+        if is_there(&back)? {
+            return self.set_beside(&place, &at);
+        }
+        (self.on_step)(SwapStep::Moving);
+        moved(&place, &back, self.limit)?;
+        reached(Moment::MovedBack);
         Ok(())
     }
 
@@ -1476,6 +1915,14 @@ fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Resu
     if let Err(error) = std::fs::remove_file(file) {
         tracing::warn!(kind = %error.kind(), "cannot remove the record of an exchange");
     }
+    // What it was for is said by nothing any more, and need not be.
+    let id = name_of(file);
+    if let (Some(state), Some(id)) = (
+        file.parent().and_then(Path::parent),
+        id.strip_suffix(".json"),
+    ) {
+        forget_intent(state, id);
+    }
     Ok(kept)
 }
 
@@ -1677,7 +2124,11 @@ mod tests {
     /// Makes the folder for what comes, with other files for both that are
     /// there and one where none is, and tells what is exchanged.
     fn unpacked<'a>(swap: &Swap<'a>) -> (Begun<'a>, Vec<Unit>) {
-        let begun = swap.new_folder().unwrap();
+        unpacked_for(swap, Purpose::Core)
+    }
+
+    fn unpacked_for<'a>(swap: &Swap<'a>, purpose: Purpose) -> (Begun<'a>, Vec<Unit>) {
+        let begun = swap.new_folder(purpose).unwrap();
         for name in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(begun.folder().join(name), name.replace(".txt", " new")).unwrap();
         }
@@ -1700,7 +2151,7 @@ mod tests {
         let (begun, units) = unpacked(&swap);
         let turns = Cell::new(0);
         let ended = catch_unwind(AssertUnwindSafe(|| {
-            begun.run(Purpose::Core, units, Vec::new(), &free, &|step| {
+            begun.run(units, Vec::new(), &free, &|step| {
                 turns.set(turns.get() + usize::from(step == SwapStep::Unit));
                 if turns.get() == 2 {
                     resume_unwind(Box::new(()));
@@ -1774,7 +2225,7 @@ mod tests {
         let held = held.open(place.root.join("b.txt")).unwrap();
 
         let steps = Cell::new(0);
-        let failed = begun.run(Purpose::Core, units, Vec::new(), &free, &|step| {
+        let failed = begun.run(units, Vec::new(), &free, &|step| {
             steps.set(steps.get() + usize::from(step == SwapStep::Tidying));
         });
         assert!(matches!(&failed, Err(Error::InUse { name }) if name == "b.txt"));
@@ -1820,27 +2271,27 @@ mod tests {
         // `a.txt` from before is only there.
         assert!(left.0.contains(&pair("old/a.txt", "old a")));
 
-        let refused = swap.new_folder().map(drop);
+        let refused = swap.new_folder(Purpose::Core).map(drop);
         assert!(matches!(refused, Err(Error::RestoreUnfinished(id)) if id == "a"));
         assert_eq!((all_in(&scratch), std::fs::read(&record).unwrap()), left);
 
         // Nor where something is put aside and no record says of what.
         std::fs::remove_file(&record).unwrap();
-        let refused = swap.new_folder().map(drop);
+        let refused = swap.new_folder(Purpose::Core).map(drop);
         assert!(matches!(refused, Err(Error::RestoreUnfinished(_))));
         assert_eq!(all_in(&scratch), left.0);
         // Nor where the record is all that is left of one.
         std::fs::write(&record, &left.1).unwrap();
         let away = place.root.join("away");
         std::fs::rename(&scratch, &away).unwrap();
-        let refused = swap.new_folder().map(drop);
+        let refused = swap.new_folder(Purpose::Core).map(drop);
         assert!(matches!(refused, Err(Error::RestoreUnfinished(_))));
         assert!(!scratch.exists() && record.exists());
         std::fs::rename(&away, &scratch).unwrap();
 
         let told = swap.recover(|| Ok(()), &|_| {}).unwrap();
         assert_eq!(told, Recovered::TakenBack(Purpose::Core));
-        swap.new_folder().unwrap().discard();
+        swap.new_folder(Purpose::Core).unwrap().discard();
         assert!(!place.has_rest());
     }
 
@@ -1850,14 +2301,13 @@ mod tests {
         let swap = place.swap();
         // One went to its end, and its record could not be removed.
         let (begun, units) = unpacked(&swap);
-        begun
-            .run(Purpose::Core, units, Vec::new(), &free, &|_| {})
-            .unwrap();
+        begun.run(units, Vec::new(), &free, &|_| {}).unwrap();
         let record = Record {
             schema: SCHEMA,
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Core,
             done: true,
+            made: Vec::new(),
             units: Vec::new(),
             files: Vec::new(),
             kept: Vec::new(),
@@ -1865,12 +2315,10 @@ mod tests {
         let file = place.state.join(RECORDS).join("a.json");
         write_record(&file, &record).unwrap();
 
-        let begun = swap.new_folder().unwrap();
+        let begun = swap.new_folder(Purpose::Core).unwrap();
         std::fs::write(begun.folder().join("a.txt"), "third a").unwrap();
         let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
-        begun
-            .run(Purpose::Core, units, Vec::new(), &free, &|_| {})
-            .unwrap();
+        begun.run(units, Vec::new(), &free, &|_| {}).unwrap();
         assert_eq!(place.holds()[0], pair("a.txt", "third a"));
         assert!(!place.is_unfinished() && !place.has_rest());
     }
@@ -1882,7 +2330,7 @@ mod tests {
         let swap = place.swap();
         let (begun, _) = unpacked(&swap);
         // While one is there no other is begun, and the first is none the worse.
-        let second = swap.new_folder().map(drop);
+        let second = swap.new_folder(Purpose::Core).map(drop);
         assert!(matches!(second, Err(Error::Exists { .. })));
         assert!(begun.folder().join("c.txt").exists());
         begun.discard();
@@ -1918,14 +2366,14 @@ mod tests {
         drop(unpacked(&swap));
         assert!(!place.is_unfinished());
         assert_eq!(place.holds(), before);
-        let again = swap.new_folder().map(drop);
+        let again = swap.new_folder(Purpose::Core).map(drop);
         assert!(matches!(again, Err(Error::Exists { .. })));
 
         // Nothing was taken back, so nothing says what for.
         let told = swap.recover(|| Ok(()), &|_| {}).unwrap();
-        assert_eq!(told, Recovered::Tidied);
+        assert_eq!(told, Recovered::Tidied(Purpose::Core));
         assert!(!place.has_rest());
-        swap.new_folder().unwrap().discard();
+        swap.new_folder(Purpose::Core).unwrap().discard();
     }
 
     #[test]
@@ -1943,7 +2391,7 @@ mod tests {
                 std::fs::write(scratch.join(MARK), mark).unwrap();
             }
             let left = all_in(&scratch);
-            let refused = begun.run(Purpose::Core, units, Vec::new(), &free, &|_| {});
+            let refused = begun.run(units, Vec::new(), &free, &|_| {});
             assert!(matches!(refused, Err(Error::Changed { .. })));
             // Nothing in it is taken for what was made.
             assert_eq!(all_in(&scratch), left);
@@ -1962,21 +2410,23 @@ mod tests {
         std::fs::write(place.root.join(PROPERTIES_FILE), "a=b").unwrap();
         let before = all_in(&place.root);
         let swap = place.swap();
-        let begun = swap.new_folder().unwrap();
-        // Something comes for each of them.
-        let unit = |(at, was_there): &(&str, bool)| {
-            let comes = at.to_lowercase().replace('/', "-");
-            std::fs::write(begun.folder().join(&comes), "new").unwrap();
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        // Something comes for each of them, under its name and apart from
+        // the others.
+        let unit = |(index, (at, was_there)): (usize, &(&str, bool))| {
+            let comes = format!("{index}/{}", last(at));
+            std::fs::create_dir(begun.folder().join(index.to_string())).unwrap();
+            std::fs::write(path_of(begun.folder(), &comes), "new").unwrap();
             Unit::new(*at, *was_there, Some(&comes))
         };
-        let units = units.iter().map(unit).collect();
+        let units = units.iter().enumerate().map(unit).collect();
         let file = |(name, before): &(&str, Option<&str>)| Rewritten {
             name: name.to_string(),
             before: before.map(|before| before.as_bytes().to_vec()),
             after: b"c=d".to_vec(),
         };
         let files = files.iter().map(file).collect();
-        let refused = begun.run(Purpose::Core, units, files, &free, &|_| {});
+        let refused = begun.run(units, files, &free, &|_| {});
         assert_eq!(all_in(&place.root), before);
         assert!(!place.is_unfinished() && !place.has_rest());
         refused.unwrap_err()
@@ -2030,6 +2480,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Core,
             done,
+            made: Vec::new(),
             units: Vec::new(),
             files: Vec::new(),
             kept: Vec::new(),
@@ -2054,7 +2505,7 @@ mod tests {
         // the name such a thing would be kept under.
         std::fs::write(place.root.join("a.txt.edited"), "earlier").unwrap();
         let before = place.holds();
-        let begun = swap.new_folder().unwrap();
+        let begun = swap.new_folder(Purpose::Restore).unwrap();
         std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
         std::fs::create_dir(begun.folder().join("world")).unwrap();
         std::fs::write(begun.folder().join("world/level.dat"), "level").unwrap();
@@ -2064,7 +2515,7 @@ mod tests {
             Unit::new("world", false, Some("world")),
         ];
         let ended = catch_unwind(AssertUnwindSafe(|| {
-            begun.run(Purpose::Restore, units, Vec::new(), &free, &|step| {
+            begun.run(units, Vec::new(), &free, &|step| {
                 if step == SwapStep::Tidying {
                     resume_unwind(Box::new(()));
                 }
@@ -2114,7 +2565,7 @@ mod tests {
     /// Two files that came for `a.txt` and `b.txt`, exchanged to the last, with
     /// the program ended before that is noted.
     fn two_files_came(place: &Place) {
-        let begun = place.swap().new_folder().unwrap();
+        let begun = place.swap().new_folder(Purpose::Restore).unwrap();
         std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
         std::fs::write(begun.folder().join("b.txt"), "b new").unwrap();
         let unit = |name: &str| Unit::new(name, true, Some(name));
@@ -2180,7 +2631,7 @@ mod tests {
     /// Exchanges `units` to the last and ends the program before that is noted.
     fn ended_before_done(begun: Begun, units: Vec<Unit>) {
         let ended = catch_unwind(AssertUnwindSafe(|| {
-            begun.run(Purpose::Restore, units, Vec::new(), &free, &|step| {
+            begun.run(units, Vec::new(), &free, &|step| {
                 if step == SwapStep::Tidying {
                     resume_unwind(Box::new(()));
                 }
@@ -2231,7 +2682,7 @@ mod tests {
         let place = Place::new();
         let before = place.holds();
         let swap = place.swap();
-        let (begun, units) = unpacked(&swap);
+        let (begun, units) = unpacked_for(&swap, Purpose::Restore);
         ended_before_done(begun, units);
         std::fs::write(place.root.join("b.txt"), "b played").unwrap();
 
@@ -2261,7 +2712,7 @@ mod tests {
         let place = Place::new();
         let before = place.holds();
         let swap = place.swap();
-        let (begun, units) = unpacked(&swap);
+        let (begun, units) = unpacked_for(&swap, Purpose::Restore);
         ended_before_done(begun, units);
         std::fs::write(place.root.join("b.txt"), "b played").unwrap();
         // Another program has the first one open: this try ends once the
@@ -2288,12 +2739,49 @@ mod tests {
     }
 
     #[test]
+    fn what_is_saved_while_a_file_waits_to_be_written_anew_is_not_written_over() {
+        use std::io::{Seek, SeekFrom, Write};
+        let place = Place::new();
+        let path = place.root.join(PROPERTIES_FILE);
+        std::fs::write(&path, "a=b").unwrap();
+        let swap = place.swap();
+        let (begun, units) = unpacked_for(&swap, Purpose::Restore);
+        let files = vec![Rewritten {
+            name: PROPERTIES_FILE.to_string(),
+            before: Some(b"a=b".to_vec()),
+            after: b"c=d".to_vec(),
+        }];
+        // An editor has the file open, so that nothing takes its place, and
+        // saves while the exchange waits for it to let go.
+        let mut editor = OpenOptions::new();
+        let editor = editor.read(true).write(true).share_mode(3);
+        let mut editor = editor.open(&path).unwrap();
+        let saving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            editor.set_len(0).unwrap();
+            editor.seek(SeekFrom::Start(0)).unwrap();
+            editor.write_all(b"mine").unwrap();
+            // It lets go only later. Between the look at the file and its
+            // replacing a save can still slip through, in a few microseconds
+            // that a busy PC stretches: that is not what is tried here.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let failed = begun.run(units, files, &free, &|_| {});
+        saving.join().unwrap();
+        assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
+        let now = all_in(&place.root);
+        assert!(now.iter().any(|(_, holds)| holds == "mine"), "{now:?}");
+        assert!(!now.iter().any(|(_, holds)| holds == "c=d"), "{now:?}");
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
     fn taking_back_that_ends_after_each_move_goes_on_at_the_next_try() {
         let place = Place::new();
         std::fs::write(place.root.join(PROPERTIES_FILE), "a=b").unwrap();
         let before = all_in(&place.root);
         let swap = place.swap();
-        let (begun, mut units) = unpacked(&swap);
+        let (begun, mut units) = unpacked_for(&swap, Purpose::Restore);
         std::fs::create_dir(begun.folder().join("world")).unwrap();
         std::fs::write(begun.folder().join("world/level.dat"), "level").unwrap();
         units.push(Unit::new("world", false, Some("world")));
@@ -2303,7 +2791,7 @@ mod tests {
             after: b"c=d".to_vec(),
         }];
         let ended = catch_unwind(AssertUnwindSafe(|| {
-            begun.run(Purpose::Restore, units, files, &free, &|step| {
+            begun.run(units, files, &free, &|step| {
                 if step == SwapStep::Tidying {
                     resume_unwind(Box::new(()));
                 }
@@ -2386,7 +2874,7 @@ mod tests {
         let place = Place::new();
         let before = all_in(&place.root);
         let swap = place.swap();
-        let begun = swap.new_folder().unwrap();
+        let begun = swap.new_folder(Purpose::Restore).unwrap();
         std::fs::create_dir(begun.folder().join("world")).unwrap();
         std::fs::write(begun.folder().join("world/level.dat"), "level").unwrap();
         ended_before_done(begun, vec![Unit::new("world", false, Some("world"))]);
@@ -2418,7 +2906,7 @@ mod tests {
         // With `.edited` it would be longer than a name can be.
         let long = format!("{}.txt", "\u{ac00}".repeat(245));
         std::fs::write(place.root.join(&long), "old").unwrap();
-        let begun = swap.new_folder().unwrap();
+        let begun = swap.new_folder(Purpose::Restore).unwrap();
         std::fs::write(begun.folder().join(&long), "new").unwrap();
         ended_before_done(begun, vec![Unit::new(long.as_str(), true, Some(&long))]);
         std::fs::write(place.root.join(&long), "played").unwrap();
@@ -2443,7 +2931,7 @@ mod tests {
             std::fs::write(place.root.join("libs/x.jar"), "old x").unwrap();
             let before = all_in(&place.root);
             let swap = place.swap();
-            let begun = swap.new_folder().unwrap();
+            let begun = swap.new_folder(Purpose::Restore).unwrap();
             std::fs::write(begun.folder().join("x.jar"), "new x").unwrap();
             ended_before_done(begun, vec![Unit::new("libs/x.jar", true, Some("x.jar"))]);
             // The folder that it is in is deleted, and a file has its name.
@@ -2471,7 +2959,7 @@ mod tests {
         std::fs::write(place.root.join(PROPERTIES_FILE), "a=b").unwrap();
         let kept = format!("{PROPERTIES_FILE}.edited");
         std::fs::write(place.root.join(&kept), "earlier").unwrap();
-        let begun = place.swap().new_folder().unwrap();
+        let begun = place.swap().new_folder(Purpose::Core).unwrap();
         let units = vec![Unit::new(kept, true, None)];
         let files = vec![Rewritten {
             name: PROPERTIES_FILE.to_string(),
@@ -2479,7 +2967,7 @@ mod tests {
             after: b"c=d".to_vec(),
         }];
         let ended = catch_unwind(AssertUnwindSafe(|| {
-            begun.run(Purpose::Core, units, files, &free, &|step| {
+            begun.run(units, files, &free, &|step| {
                 if step == SwapStep::Tidying {
                     resume_unwind(Box::new(()));
                 }
@@ -2564,13 +3052,8 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Restore,
             done: false,
-            units: vec![Unit {
-                at: at.to_string(),
-                was_there: true,
-                comes: None,
-                came: None,
-                held: None,
-            }],
+            made: Vec::new(),
+            units: vec![Unit::new(at, true, None)],
             files: vec![Rewritten {
                 name: PROPERTIES_FILE.to_string(),
                 before: Some(vec![255; before]),
@@ -2635,6 +3118,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Restore,
             done: true,
+            made: Vec::new(),
             units: Vec::new(),
             files: Vec::new(),
             kept: Vec::new(),
@@ -2651,5 +3135,544 @@ mod tests {
             clear(&absent, Some(&record), Duration::ZERO),
             Ok(false)
         ));
+    }
+
+    /// The folder of a server with a world as Paper keeps it, and nothing of
+    /// `world/data`.
+    fn with_world() -> Place {
+        let place = Place::new();
+        for (at, text) in [
+            ("world/level.dat", "level"),
+            ("world/dimensions/overworld/data/rules.dat", "rules"),
+            ("world/dimensions/overworld/data/weather.dat", "weather"),
+            ("world_nether/DIM-1/region/r.mca", "nether"),
+        ] {
+            let path = path_of(&place.root, at);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        place
+    }
+
+    /// The Nether goes into the world, and two files into a folder of it that
+    /// is not there, beside a file that comes for one that is.
+    fn moves<'a>(swap: &Swap<'a>) -> (Begun<'a>, Vec<Unit>) {
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        let units = vec![
+            Unit::new("a.txt", true, Some("a.txt")),
+            Unit::moved("world_nether/DIM-1", "world/DIM-1"),
+            Unit::moved(
+                "world/dimensions/overworld/data/rules.dat",
+                "world/data/minecraft/rules.dat",
+            ),
+            Unit::moved(
+                "world/dimensions/overworld/data/weather.dat",
+                "world/data/minecraft/weather.dat",
+            ),
+        ];
+        (begun, units)
+    }
+
+    fn server_of(place: &Place) -> Vec<(String, String)> {
+        let mut all = all_in(&place.root);
+        all.retain(|(at, _)| !at.starts_with(RESTORE_DIR));
+        all
+    }
+
+    #[test]
+    fn what_is_moved_within_the_folder_lands_in_folders_that_are_made_for_it() {
+        let place = with_world();
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        begun.run(units, Vec::new(), &free, &|_| {}).unwrap();
+        let now = server_of(&place);
+        for there in [
+            pair("a.txt", "a new"),
+            pair("world/DIM-1/region/r.mca", "nether"),
+            pair("world/data/minecraft/rules.dat", "rules"),
+            pair("world/data/minecraft/weather.dat", "weather"),
+            // What is empty now stays.
+            pair("world_nether", "<folder>"),
+            pair("world/dimensions/overworld/data", "<folder>"),
+        ] {
+            assert!(now.contains(&there), "{there:?} in {now:?}");
+        }
+        assert!(!now.iter().any(|(at, _)| at.starts_with("world_nether/")));
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn whenever_it_ends_what_was_moved_within_the_folder_is_back_where_it_was() {
+        // At every step of the exchange, and of taking it back.
+        for (ends_at, back_ends_at) in (1..=12).flat_map(|at| [(at, 0), (at, 1), (at, 2)]) {
+            let place = with_world();
+            let before = server_of(&place);
+            let swap = place.swap();
+            let (begun, units) = moves(&swap);
+            let ending = |ends_at: usize| {
+                let steps = Cell::new(0);
+                move |_: SwapStep| {
+                    steps.set(steps.get() + 1);
+                    if steps.get() == ends_at {
+                        resume_unwind(Box::new(()));
+                    }
+                }
+            };
+            let on_step = ending(ends_at);
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                begun.run(units, Vec::new(), &free, &on_step)
+            }));
+            if matches!(ended, Ok(Ok(()))) {
+                // It got to its end before that step.
+                continue;
+            }
+            let name = format!("ended at {ends_at}, then at {back_ends_at}");
+            assert!(ended.is_err(), "{name}");
+            if back_ends_at > 0 {
+                let on_step = ending(back_ends_at);
+                let _ = catch_unwind(AssertUnwindSafe(|| swap.recover(|| Ok(()), &on_step)));
+            }
+            // Nothing more to take back if the first try got to its end.
+            swap.recover(|| Ok(()), &|_| {}).unwrap();
+            assert_eq!(server_of(&place), before, "{name}");
+            assert!(!place.is_unfinished() && !place.has_rest(), "{name}");
+        }
+    }
+
+    /// As `moves`, with one of the files going over one that the server made
+    /// anew at its place.
+    fn moves_over<'a>(place: &Place, swap: &Swap<'a>) -> (Begun<'a>, Vec<Unit>) {
+        let anew = place.root.join("world/data/minecraft/rules.dat");
+        std::fs::create_dir_all(anew.parent().unwrap()).unwrap();
+        std::fs::write(anew, "made anew").unwrap();
+        let (begun, mut units) = moves(swap);
+        units[2] = Unit::moved_over(
+            "world/dimensions/overworld/data/rules.dat",
+            "world/data/minecraft/rules.dat",
+        );
+        (begun, units)
+    }
+
+    #[test]
+    fn what_is_moved_over_something_puts_that_aside_and_gives_it_back() {
+        let place = with_world();
+        let swap = place.swap();
+        let (begun, units) = moves_over(&place, &swap);
+        begun.run(units, Vec::new(), &free, &|_| {}).unwrap();
+        let now = server_of(&place);
+        assert!(now.contains(&pair("world/data/minecraft/rules.dat", "rules")));
+        assert!(now.contains(&pair("world/data/minecraft/weather.dat", "weather")));
+        // What was there went with all else that was put aside.
+        assert!(
+            !now.iter().any(|(_, holds)| holds == "made anew"),
+            "{now:?}"
+        );
+        assert!(!place.is_unfinished() && !place.has_rest());
+
+        // At every step of the exchange, and of taking it back.
+        for (ends_at, back_ends_at) in (1..=14).flat_map(|at| [(at, 0), (at, 1), (at, 2), (at, 3)])
+        {
+            let place = with_world();
+            let swap = place.swap();
+            let (begun, units) = moves_over(&place, &swap);
+            let before = server_of(&place);
+            let ending = |ends_at: usize| {
+                let steps = Cell::new(0);
+                move |_: SwapStep| {
+                    steps.set(steps.get() + 1);
+                    if steps.get() == ends_at {
+                        resume_unwind(Box::new(()));
+                    }
+                }
+            };
+            let on_step = ending(ends_at);
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                begun.run(units, Vec::new(), &free, &on_step)
+            }));
+            if matches!(ended, Ok(Ok(()))) {
+                continue;
+            }
+            let name = format!("ended at {ends_at}, then at {back_ends_at}");
+            assert!(ended.is_err(), "{name}");
+            if back_ends_at > 0 {
+                let on_step = ending(back_ends_at);
+                let _ = catch_unwind(AssertUnwindSafe(|| swap.recover(|| Ok(()), &on_step)));
+            }
+            swap.recover(|| Ok(()), &|_| {}).unwrap();
+            assert_eq!(server_of(&place), before, "{name}");
+            assert!(!place.is_unfinished() && !place.has_rest(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_move_that_fails_takes_the_others_and_the_folders_back() {
+        let place = with_world();
+        let before = server_of(&place);
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        // Another program has the last one open.
+        let mut held = OpenOptions::new();
+        let held = held.read(true).share_mode(0);
+        let weather = "world/dimensions/overworld/data/weather.dat";
+        let held = held.open(path_of(&place.root, weather)).unwrap();
+
+        let failed = begun.run(units, Vec::new(), &free, &|_| {});
+        assert!(matches!(&failed, Err(Error::InUse { name }) if name == "weather.dat"));
+        drop(held);
+        assert_eq!(server_of(&place), before);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn a_folder_that_was_made_stays_with_what_someone_put_there() {
+        let place = with_world();
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        let steps = Cell::new(0);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &|step| {
+                steps.set(steps.get() + usize::from(step == SwapStep::Tidying));
+                if steps.get() == 1 {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        std::fs::write(place.root.join("world/data/minecraft/mine.txt"), "mine").unwrap();
+
+        let told = swap.recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        let now = server_of(&place);
+        assert!(now.contains(&pair("world/data/minecraft/mine.txt", "mine")));
+        assert!(now.contains(&pair("world/dimensions/overworld/data/rules.dat", "rules")));
+        assert!(!now.contains(&pair("world/data/minecraft/rules.dat", "rules")));
+        assert!(now.contains(&pair("world_nether/DIM-1/region/r.mca", "nether")));
+    }
+
+    #[test]
+    fn what_is_where_something_that_was_moved_came_from_is_left_and_that_is_kept_beside() {
+        let place = with_world();
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        let steps = Cell::new(0);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &|step| {
+                steps.set(steps.get() + usize::from(step == SwapStep::Tidying));
+                if steps.get() == 1 {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        // Someone made a Nether where the one that was moved has to go back to.
+        std::fs::create_dir(place.root.join("world_nether/DIM-1")).unwrap();
+        std::fs::write(place.root.join("world_nether/DIM-1/mine.txt"), "mine").unwrap();
+
+        let (told, kept) = swap.recover_naming(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        // Neither is moved over the other, and nothing of either is gone.
+        assert_eq!(kept, ["world/DIM-1.edited"]);
+        let now = server_of(&place);
+        assert!(now.contains(&pair("world_nether/DIM-1/mine.txt", "mine")));
+        assert!(now.contains(&pair("world/DIM-1.edited/region/r.mca", "nether")));
+        assert!(!now.iter().any(|(at, _)| at.starts_with("world/DIM-1/")));
+        // The others are back where they were.
+        assert!(now.contains(&pair("world/dimensions/overworld/data/rules.dat", "rules")));
+        assert!(now.contains(&pair("a.txt", "old a")));
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn what_someone_put_where_something_was_moved_to_is_kept_beside() {
+        let place = with_world();
+        let before = server_of(&place);
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        // It ends when the folders are made and nothing is moved yet.
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &|step| {
+                if step == SwapStep::Moving {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        // Someone puts their own file where one was to go.
+        let own = place.root.join("world/data/minecraft/rules.dat");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(own, "mine").unwrap();
+
+        let (told, kept) = swap.recover_naming(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(kept, ["world/data/minecraft/rules.dat.edited"]);
+        // The folders that were made stay, as they are not empty.
+        let mut expected = before;
+        expected.push(pair("world/data", "<folder>"));
+        expected.push(pair("world/data/minecraft", "<folder>"));
+        expected.push(pair("world/data/minecraft/rules.dat.edited", "mine"));
+        expected.sort();
+        assert_eq!(server_of(&place), expected);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn a_folder_that_was_made_and_is_held_for_a_moment_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let place = with_world();
+        let before = server_of(&place);
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        // It ends when the folders are made and nothing is moved yet.
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &|step| {
+                if step == SwapStep::Moving {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        // Another program looks into one of them, as a virus scanner does
+        // with what has just appeared, and lets nobody remove it meanwhile.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut held = OpenOptions::new();
+        let held = held.read(true).share_mode(3).custom_flags(BACKUP_SEMANTICS);
+        let held = held.open(place.root.join("world/data/minecraft")).unwrap();
+        let looking = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+
+        let patient = Swap {
+            held_limit: Duration::from_secs(5),
+            ..place.swap()
+        };
+        let (told, kept) = patient.recover_naming(|| Ok(()), &|_| {}).unwrap();
+        looking.join().unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(kept, Vec::<String>::new());
+        assert_eq!(server_of(&place), before);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn moves_that_could_not_be_taken_back_are_not_written_down() {
+        let refused = |units: Vec<Unit>| {
+            let place = with_world();
+            let before = server_of(&place);
+            let swap = place.swap();
+            let begun = swap.new_folder(Purpose::Core).unwrap();
+            std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+            std::fs::write(begun.folder().join("other.txt"), "other").unwrap();
+            let refused = begun.run(units, Vec::new(), &free, &|_| {});
+            assert_eq!(server_of(&place), before);
+            assert!(!place.is_unfinished() && !place.has_rest());
+            refused.unwrap_err()
+        };
+        let is_name = |error: Error, name: &str| matches!(error, Error::BadName(at) if at == name);
+        let nether = || Unit::moved("world_nether/DIM-1", "world/DIM-1");
+        // Under another name it would land beside its place.
+        assert!(is_name(
+            refused(vec![Unit::new("a.txt", true, Some("other.txt"))]),
+            "other.txt"
+        ));
+        assert!(is_name(
+            refused(vec![Unit::moved("world_nether/DIM-1", "world/DIM1")]),
+            "world_nether/DIM-1"
+        ));
+        // One thing for two places, from beside or from the folder itself.
+        let twice = vec![
+            Unit::new("a.txt", true, Some("a.txt")),
+            Unit::new("world/a.txt", false, Some("A.TXT")),
+        ];
+        assert!(is_name(refused(twice), "A.TXT"));
+        let twice = vec![
+            nether(),
+            Unit::moved("WORLD_NETHER/dim-1", "world/dimensions/DIM-1"),
+        ];
+        assert!(is_name(refused(twice), "WORLD_NETHER/dim-1"));
+        // What is moved is not also exchanged, nor is anything in it.
+        let also = vec![nether(), Unit::new("world_nether/DIM-1/region", true, None)];
+        assert!(is_name(refused(also), "world_nether/DIM-1/region"));
+        // It comes to where nothing is, and from where something is.
+        let over = vec![Unit::moved("world_nether/DIM-1", "world/level.dat")];
+        assert!(is_name(refused(over), "world_nether/DIM-1"));
+        // Nor over something that is not there.
+        let onto = Unit::moved_over("world/level.dat", "world_nether/level.dat");
+        assert!(matches!(refused(vec![onto]), Error::ChangedOnDisk(_)));
+        let gone = vec![Unit::moved("world_the_end/DIM1", "world/DIM1")];
+        assert!(matches!(refused(gone), Error::ChangedOnDisk(_)));
+        // The app's own is not moved either.
+        let own = vec![Unit::moved("eula.txt", "world/eula.txt")];
+        assert!(is_name(refused(own), "eula.txt"));
+    }
+
+    #[test]
+    fn only_a_record_with_moves_says_more_than_one_of_a_restoring() {
+        let read = |place: &Place| -> serde_json::Value {
+            let record = place.state.join(RECORDS).join("a.json");
+            serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap()
+        };
+        let ending = |step| {
+            if step == SwapStep::Swapping {
+                resume_unwind(Box::new(()));
+            }
+        };
+        // As an app reads it that knows of no moves.
+        let place = Place::new();
+        let swap = place.swap();
+        let begun = swap.new_folder(Purpose::Restore).unwrap();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &ending)
+        }));
+        assert!(ended.is_err());
+        let record = read(&place);
+        assert_eq!(record["schema"], 1);
+        assert!(record.get("made").is_none(), "{record}");
+        assert!(record["units"][0].get("from_root").is_none(), "{record}");
+        // Which is what a record says that names no purpose.
+        assert!(record.get("purpose").is_none(), "{record}");
+
+        // And one that such an app must not take back, which it does not read.
+        let place = with_world();
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &ending)
+        }));
+        assert!(ended.is_err());
+        let record = read(&place);
+        assert_eq!(record["schema"], 2);
+        assert_eq!(
+            record["made"],
+            serde_json::json!(["world/data", "world/data/minecraft"])
+        );
+        assert_eq!(record["units"][1]["from_root"], "world_nether/DIM-1");
+    }
+
+    #[test]
+    fn what_is_left_of_one_that_never_began_tells_what_it_was_for() {
+        for purpose in [Purpose::Restore, Purpose::Core] {
+            let place = Place::new();
+            let before = place.holds();
+            let swap = place.swap();
+            let begun = swap.new_folder(purpose).unwrap();
+            std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+            drop(begun);
+            let told = swap.recover(|| Ok(()), &|_| {}).unwrap();
+            assert_eq!(told, Recovered::Tidied(purpose));
+            assert_eq!(place.holds(), before);
+            assert!(!place.has_rest());
+        }
+    }
+
+    #[test]
+    fn what_came_of_an_exchange_for_another_core_is_written_down() {
+        let place = Place::new();
+        let swap = place.swap();
+        let said = || concluded(&place.state, "a").unwrap();
+        let unit = || vec![Unit::new("a.txt", true, Some("a.txt"))];
+
+        // One that gets to its end.
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        let mark = begun.mark().to_string();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        begun.run(unit(), Vec::new(), &free, &|_| {}).unwrap();
+        assert_eq!(said(), Some((mark, Outcome::Came)));
+        assert!(!place.has_rest());
+
+        // The next one says nothing until it is over. Its last check fails:
+        // all is taken back, and it says so.
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        assert_eq!(said(), None);
+        let mark = begun.mark().to_string();
+        std::fs::write(begun.folder().join("a.txt"), "a newer").unwrap();
+        let before = place.holds();
+        let checked = Cell::new(0);
+        let check = || {
+            // Asked once, when all is in its place.
+            checked.set(checked.get() + 1);
+            assert!(place.holds().contains(&pair("a.txt", "a newer")));
+            Err(Error::Cancelled)
+        };
+        let failed = begun
+            .checking(check)
+            .run(unit(), Vec::new(), &free, &|_| {});
+        assert!(matches!(failed, Err(Error::Cancelled)), "{failed:?}");
+        assert_eq!(checked.get(), 1);
+        assert_eq!(place.holds(), before);
+        assert_eq!(said(), Some((mark, Outcome::TakenBack)));
+        assert!(!place.is_unfinished() && !place.has_rest());
+
+        // One that is taken back at a later start of the app says so as well.
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        let mark = begun.mark().to_string();
+        std::fs::write(begun.folder().join("a.txt"), "the newest").unwrap();
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(unit(), Vec::new(), &free, &|step| {
+                if step == SwapStep::Tidying {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        let told = swap.recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(place.holds(), before);
+        assert_eq!(said(), Some((mark, Outcome::TakenBack)));
+        // What cannot be read, or says what nothing writes, is not "nothing".
+        let file = place.state.join(RECORDS).join("a.core");
+        let held = OpenOptions::new().read(true).share_mode(0).open(&file);
+        assert!(concluded(&place.state, "a").is_err());
+        drop(held);
+        let written = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "half").unwrap();
+        assert!(concluded(&place.state, "a").is_err());
+        std::fs::write(&file, written).unwrap();
+        // Until whoever asked for it has taken it away.
+        forget_outcome(&place.state, "a");
+        assert_eq!(said(), None);
+    }
+
+    #[test]
+    fn of_a_backup_that_is_put_back_nothing_more_is_written_than_before() {
+        let place = Place::new();
+        let swap = place.swap();
+        let begun = swap.new_folder(Purpose::Restore).unwrap();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
+        // What its record says is what it said before there was another core.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = place.state.join(RECORDS).join("a.json");
+        let on_step = |step| {
+            if step == SwapStep::Swapping {
+                *seen.borrow_mut() = std::fs::read(&record).unwrap();
+            }
+        };
+        begun.run(units, Vec::new(), &free, &on_step).unwrap();
+        let seen: serde_json::Value = serde_json::from_slice(&seen.borrow()).unwrap();
+        // In whatever order they are written.
+        let mut keys: Vec<&String> = seen.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["done", "files", "id", "schema", "units"]);
+        // And nothing is left among the records, as nothing was added.
+        assert!(names_of(&place.state.join(RECORDS)).is_empty());
+        assert_eq!(concluded(&place.state, "a").unwrap(), None);
+    }
+
+    #[test]
+    fn many_units_are_told_apart_at_once() {
+        let mut places = Apart::default();
+        for number in 0..20_000 {
+            assert!(places.add(&format!("mods/{}/file-{number}.jar", number % 100)));
+        }
+        // The same in other letters, one that others are in, and one in another.
+        assert!(!places.add("MODS/7/FILE-7.JAR"));
+        assert!(!places.add("mods/7"));
+        assert!(!places.add("Mods"));
+        assert!(!places.add("mods/7/file-7.jar/within"));
+        assert!(places.add("mods/7/file-7.jar.txt"));
     }
 }

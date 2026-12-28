@@ -20,7 +20,7 @@ use mcsm_ui::{
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
 use crate::{
     app::Page,
-    downloads::doing,
+    downloads::{can_cancel, doing},
     messages::{explain, explain_warning},
     pages::object,
     shell::line,
@@ -127,6 +127,7 @@ pub(super) fn view(
     window: &mut Window,
     cx: &mut Context<AddServerPage>,
 ) -> AnyElement {
+    let copy = page.model.read(cx).is_copy(job.id);
     let form = page.form.read(cx);
     let adds = form.adds_folder(job.id);
     let can_restore = form.can_restore(job.id);
@@ -135,10 +136,13 @@ pub(super) fn view(
 
     let heading = match &job.state {
         JobState::Active if adds => "서버 폴더를 추가하고 있습니다".to_string(),
+        JobState::Active if copy => "서버를 복사하고 있습니다".to_string(),
         JobState::Active => "서버를 만들고 있습니다".to_string(),
         JobState::Done if adds => "서버를 추가했습니다".to_string(),
+        JobState::Done if copy => "서버를 복사했습니다".to_string(),
         JobState::Done => "서버를 다 만들었습니다".to_string(),
         JobState::Failed(_) if adds => "서버를 추가하지 못했습니다".to_string(),
+        JobState::Failed(_) if copy => "서버를 복사하지 못했습니다".to_string(),
         JobState::Failed(_) => "서버를 만들지 못했습니다".to_string(),
         JobState::Cancelled => explain(&Error::Cancelled).what,
     };
@@ -160,25 +164,30 @@ pub(super) fn view(
             body = body.child(value("job-doing", doing(job)).text_color(color::DIM));
             if let Some(total) = job.total.filter(|total| *total > 0) {
                 let done = job.done as f32 / total as f32;
-                let name = format!("{title} 받는 중");
+                let name = match job.step {
+                    Step::Copy => format!("{title} 복사하는 중"),
+                    _ => format!("{title} 받는 중"),
+                };
                 body = body.child(progress_bar(done, name.into()).id("job-bar"));
             }
             if spigot && matches!(job.step, Step::Java | Step::Download | Step::Setup) {
                 body = body.child(caption("job-slow", SPIGOT_TAKES_LONG));
             }
             let model = page.model.clone();
-            let cancel = if adds {
-                "추가 취소"
-            } else {
-                "만들기 취소"
+            let cancel = match () {
+                () if adds => "추가 취소",
+                () if copy => "복사 취소",
+                () => "만들기 취소",
             };
-            actions = actions.child(
-                button("job-cancel", "취소", BtnStyle::Secondary)
-                    .name(cancel)
-                    .on_click(move |_, _, cx| {
-                        model.update(cx, |model, cx| model.cancel_job(id, cx));
-                    }),
-            );
+            if can_cancel(job) {
+                actions = actions.child(
+                    button("job-cancel", "취소", BtnStyle::Secondary)
+                        .name(cancel)
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |model, cx| model.cancel_job(id, cx));
+                        }),
+                );
+            }
         }
         JobState::Done => {
             body = body.children(warnings(job));
@@ -196,7 +205,7 @@ pub(super) fn view(
         JobState::Failed(_) | JobState::Cancelled => {
             body = body.children(warnings(job));
             if let JobState::Failed(error) = &job.state {
-                let notice = explain(error);
+                let notice = page.model.read(cx).job_failure(job.id, error);
                 body = body
                     .child(value("job-what", notice.what).text_color(color::FAIL))
                     .child(value("job-fix", notice.fix).text_color(color::DIM));
@@ -230,8 +239,8 @@ pub(super) fn view(
         }
     }
 
-    // Adding a folder runs no installer.
-    if !adds {
+    // Adding a folder runs no installer, and copying a server none either.
+    if !adds && !copy {
         let open = page.output_open;
         let shown = cx.entity();
         let label = if open {

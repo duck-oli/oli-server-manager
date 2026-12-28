@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mcsm_core::catalog::Catalog;
 use mcsm_core::config;
+use mcsm_core::cores::Cores;
 use mcsm_core::http::{Artifact, Fetch, Hash, Http};
 use mcsm_core::import::{ImportRequest, Seen, import};
 use mcsm_core::install::{
@@ -154,6 +155,7 @@ impl World {
             jobs: Arc::new(Jobs::new().with_providers(|_, _| Box::new(Unreachable))),
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
+            cores: Cores::open(&paths),
             http,
         };
         let world = World {
@@ -1103,6 +1105,8 @@ async fn spigot_hash_difference_is_a_warning() {
         ("c", None, vec![InstallWarning::NotVerified]),
     ] {
         let fake = world.build_tools(&built, sha).await;
+        // Each is to be built, not copied.
+        world.ctx.cores.empty().unwrap();
         let (result, progress) = world.install(&fake, request(name)).await;
         let server = result.unwrap();
         assert_eq!(warnings(&progress), expected);
@@ -1173,6 +1177,8 @@ async fn the_build_folder_is_gone_after_success_failure_and_cancel() {
     let good = world.build_tools(&format!("{noted}\n{jar}"), None).await;
     world.install(&good, request("a")).await.0.unwrap();
     gone();
+    // The next ones are to build too.
+    world.ctx.cores.empty().unwrap();
 
     // Git makes files that cannot be changed.
     let orders = format!("{noted}\nwrite=half\nreadonly=pack\nexit=1");
@@ -2145,4 +2151,486 @@ async fn a_port_that_cannot_be_written_leaves_the_usual_one() {
     let mut permissions = std::fs::metadata(&file).unwrap().permissions();
     permissions.set_readonly(false);
     std::fs::set_permissions(&file, permissions).unwrap();
+}
+
+// The cores that are kept
+
+fn steps(progress: &[Progress]) -> Vec<Step> {
+    progress
+        .iter()
+        .filter_map(|p| match p {
+            Progress::Step(step) => Some(*step),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What was counted: how much was done, of how much.
+fn counted(progress: &[Progress]) -> Vec<(u64, Option<u64>)> {
+    progress
+        .iter()
+        .filter_map(|p| match p {
+            Progress::Bytes { done, total } => Some((*done, *total)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What lies in a server's folder, without what writing its port left of the
+/// settings.
+fn files_of(server: &Server) -> Vec<String> {
+    let mut files = names(&server.dir);
+    files.retain(|file| file != "server.properties.bak");
+    files
+}
+
+/// The paths of the files that were noted as the core of a server.
+fn noted_files(world: &World, server: &Server) -> Vec<String> {
+    let file = format!("cores/{}.json", server.config.id);
+    let body = std::fs::read(world.paths.state.join(file)).unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let files = list["files"].as_array().unwrap();
+    files
+        .iter()
+        .map(|file| file["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The file at `path` of the one core that is kept.
+fn kept_file(world: &World, path: &str) -> PathBuf {
+    let store = world.paths.cache.join("cores");
+    let [core] = names(&store).try_into().expect("one core");
+    store.join(core).join("files").join(path)
+}
+
+#[tokio::test]
+async fn the_second_server_of_a_core_downloads_nothing() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    world.made(&fake, "a").await;
+    let before = world.requests().await;
+
+    let (result, progress) = world.install(&fake, request("b")).await;
+
+    let server = result.unwrap();
+    assert_eq!(world.requests().await, before);
+    assert_eq!(
+        steps(&progress),
+        [Step::Java, Step::Kept, Step::Settings, Step::Finish]
+    );
+    // What is not downloaded is not counted.
+    let counted = counted(&progress);
+    assert!(
+        counted
+            .iter()
+            .all(|(done, total)| *done == 0 && total.unwrap_or(0) == 0),
+        "{counted:?}"
+    );
+    assert_eq!(warnings(&progress), []);
+    assert_eq!(server.config.build, "7");
+    assert_eq!(server.config.java_major, 25);
+    assert!(server.dir.join("eula.txt").is_file());
+}
+
+#[tokio::test]
+async fn both_servers_start_the_same_files() {
+    let world = World::new().await;
+    let fake = world.installer(&["write=libraries/a/b.jar:library"]).await;
+    let first = world.made(&fake, "a").await;
+
+    let second = world.made(&fake, "b").await;
+
+    assert_eq!(first.config.launch, second.config.launch);
+    for file in ["run.jar", "libraries/a/b.jar"] {
+        assert_eq!(
+            std::fs::read(first.dir.join(file)).unwrap(),
+            std::fs::read(second.dir.join(file)).unwrap(),
+            "{file}"
+        );
+    }
+    assert_eq!(files_of(&first), files_of(&second));
+    for server in [&first, &second] {
+        assert_eq!(
+            noted_files(&world, server),
+            ["libraries/a/b.jar", "run.jar"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_core_is_downloaded_anew() {
+    let world = World::new().await;
+    let fake = world.installer(&["write=libraries/a/b.jar:library"]).await;
+    world.made(&fake, "a").await;
+    // Read after the library, which is copied out by then.
+    std::fs::write(kept_file(&world, "run.jar"), "MADE").unwrap();
+    // It makes no library, so none may be in the folder.
+    let fake = world.installer(&[]).await;
+    let before = world.requests().await;
+
+    let (result, progress) = world.install(&fake, request("b")).await;
+
+    let server = result.unwrap();
+    assert_eq!(world.requests().await, before + 1);
+    assert_eq!(
+        std::fs::read_to_string(server.dir.join("run.jar")).unwrap(),
+        "made"
+    );
+    assert_eq!(
+        files_of(&server),
+        ["eula.txt", "run.jar", "server.json", "server.properties"]
+    );
+    // The screen does not speak of the kept core while the new one is fetched.
+    assert_eq!(
+        steps(&progress),
+        [
+            Step::Java,
+            Step::Kept,
+            Step::Java,
+            Step::Download,
+            Step::Setup,
+            Step::Settings,
+            Step::Finish
+        ]
+    );
+    assert_eq!(warnings(&progress), []);
+    // And the new one is kept in its place.
+    let before = world.requests().await;
+    world.made(&fake, "c").await;
+    assert_eq!(world.requests().await, before);
+}
+
+#[tokio::test]
+async fn a_new_checksum_of_the_publisher_downloads_anew() {
+    let world = World::new().await;
+    world.made(&world.jar().await, "a").await;
+    // The same build, but another file.
+    let fake = world
+        .provider("server.jar", b"a newer server", Method::RunJar)
+        .await;
+    let before = world.requests().await;
+
+    let server = world.made(&fake, "b").await;
+
+    assert_eq!(world.requests().await, before + 1);
+    let jar = std::fs::read(server.dir.join("server.jar")).unwrap();
+    assert_eq!(jar, b"a newer server");
+    world.made(&fake, "c").await;
+    assert_eq!(world.requests().await, before + 1);
+}
+
+/// A publisher that says the build is not one it has.
+struct Gone;
+
+#[async_trait]
+impl Provider for Gone {
+    async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+        unreachable!("installing asks for no versions")
+    }
+
+    async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+        unreachable!("the build is named")
+    }
+
+    async fn plan(&self, _: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {
+        Err(Error::UnknownBuild {
+            game: game.to_string(),
+            build: build.to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn without_the_internet_a_kept_build_installs() {
+    let world = World::new().await;
+    world.made(&world.jar().await, "a").await;
+    let install = async |p: &dyn Provider, name: &str, build: Option<&str>| {
+        let mut req = request(name);
+        req.build = build.map(str::to_string);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let result = install_with(&world.ctx, p, req, tx, CancellationToken::new()).await;
+        (result, all(rx))
+    };
+
+    let (result, progress) = install(&Unreachable, "b", Some("7")).await;
+
+    let server = result.unwrap();
+    assert_eq!(server.config.build, "7");
+    assert_eq!(server.config.java_major, 25);
+    let jar = std::fs::read(server.dir.join("server.jar")).unwrap();
+    assert_eq!(jar, b"a server");
+    assert_eq!(warnings(&progress), []);
+
+    // Which build is the newest cannot be asked, and one that is not kept
+    // cannot be had.
+    for build in [None, Some("8")] {
+        let (result, _) = install(&Unreachable, "c", build).await;
+        assert!(matches!(result, Err(Error::Offline)), "{result:?}");
+    }
+    // Anything but the network that fails is told of.
+    let (result, _) = install(&Gone, "c", Some("7")).await;
+    assert!(
+        matches!(result, Err(Error::UnknownBuild { .. })),
+        "{result:?}"
+    );
+    assert_eq!(names(&world.paths.servers), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn an_install_goes_on_when_its_core_cannot_be_kept() {
+    let world = World::new().await;
+    // A file where the folder of the store would be.
+    std::fs::create_dir_all(&world.paths.cache).unwrap();
+    std::fs::write(world.paths.cache.join("cores"), "").unwrap();
+    let fake = world.jar().await;
+
+    for name in ["a", "b"] {
+        let before = world.requests().await;
+        let (result, progress) = world.install(&fake, request(name)).await;
+
+        let server = result.unwrap();
+        assert_eq!(world.requests().await, before + 1, "{name}");
+        assert_eq!(warnings(&progress), []);
+        // What the app put in is known all the same.
+        assert_eq!(noted_files(&world, &server), ["server.jar"]);
+    }
+}
+
+#[tokio::test]
+async fn two_installs_that_take_in_one_core_at_once_keep_one() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+
+    let (first, second) = tokio::join!(world.made(&fake, "a"), world.made(&fake, "b"));
+
+    assert_eq!(world.ctx.cores.totals(), (1, "a server".len() as u64));
+    for server in [first, second] {
+        assert_eq!(noted_files(&world, &server), ["server.jar"]);
+    }
+}
+
+#[tokio::test]
+async fn of_a_first_run_that_broke_off_only_what_was_there_before_it_is_kept() {
+    let unpack = "write=libraries/a.jar:half";
+    let list = "write=server.properties:a=1|b=1|c=1|d=1|e=1|f=1|g=1|h=1|i=1|j=1|k=1";
+    let failed = format!("{unpack}\nexit=1");
+    let listed_and_failed = format!("{list}\n{unpack}\nexit=1");
+    for (kind, orders, kept) in [
+        (ServerKind::Paper, failed.as_str(), &["server.jar"][..]),
+        // Vanilla unpacks on its first run too, and so do others.
+        (ServerKind::Vanilla, &failed, &["server.jar"]),
+        // Its settings are its own, and the run still ended badly.
+        (ServerKind::Paper, &listed_and_failed, &["server.jar"]),
+        // One that ended well has unpacked all of it.
+        (ServerKind::Paper, unpack, &["libraries", "server.jar"]),
+    ] {
+        let world = World::new().await;
+        let fake = world
+            .provider("server.jar", orders.as_bytes(), Method::RunJar)
+            .await;
+        let mut req = request("a");
+        req.kind = kind;
+
+        let (result, _) = world.install(&fake, req.clone()).await;
+
+        let server = result.unwrap();
+        // What a run that did not end with 0 unpacked may be half there: it
+        // goes neither into the store nor into the server, which unpacks it
+        // anew at its first start. What is in the folder is noted as its core.
+        let whole = orders == unpack;
+        let noted: &[&str] = match whole {
+            true => &["libraries/a.jar", "server.jar"],
+            false => &["server.jar"],
+        };
+        assert_eq!(noted_files(&world, &server), noted, "{orders}");
+        assert_eq!(
+            server.dir.join("libraries/a.jar").exists(),
+            whole,
+            "{orders}"
+        );
+        // The list it made is its own all the same.
+        let listed = orders.contains("server.properties");
+        let settings = std::fs::read_to_string(server.dir.join("server.properties"));
+        assert_eq!(
+            settings.unwrap_or_default().contains("a=1"),
+            listed,
+            "{orders}"
+        );
+        assert_eq!(names(&kept_file(&world, "")), kept, "{orders}");
+        // The next one takes what is kept, and unpacks the rest itself.
+        let before = world.requests().await;
+        world.install(&fake, req).await.0.unwrap();
+        assert_eq!(world.requests().await, before, "{orders}");
+    }
+}
+
+#[tokio::test]
+async fn a_kept_core_is_run_with_the_java_the_publisher_names_now() {
+    let world = World::new().await;
+    let mut fake = world.jar().await;
+    world.made(&fake, "a").await;
+    world.java("mojang-21-jre");
+    // Set right since the core was kept.
+    fake.plan.java_major = 21;
+    let before = world.requests().await;
+
+    let server = world.made(&fake, "b").await;
+
+    assert_eq!(world.requests().await, before);
+    assert_eq!(server.config.java_major, 21);
+}
+
+#[tokio::test]
+async fn a_folder_that_is_added_keeps_no_core() {
+    let world = World::new().await;
+    let dir = world.outside("added");
+    std::fs::create_dir(&dir).unwrap();
+    let mut jar = ZipWriter::new(Cursor::new(Vec::new()));
+    jar.start_file("version.json", SimpleFileOptions::default())
+        .unwrap();
+    jar.write_all(br#"{"java_version":25}"#).unwrap();
+    std::fs::write(dir.join("server.jar"), jar.finish().unwrap().into_inner()).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let add = ImportRequest {
+        seen: Seen::of(&dir).unwrap(),
+        dir: dir.clone(),
+        name: "added".to_string(),
+        kind: ServerKind::Paper,
+        loader: None,
+        game: GAME.to_string(),
+        build: Some("7".to_string()),
+        memory_mb: 2048,
+        java: JavaChoice::Auto,
+        launch: LaunchSpec::Jar {
+            file: "server.jar".to_string(),
+        },
+        eula_accepted: true,
+    };
+
+    import(&world.ctx, add, tx, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(world.ctx.cores.totals(), (0, 0));
+    assert!(!world.paths.cache.join("cores").exists());
+    assert!(!world.paths.state.join("cores").exists());
+}
+
+#[tokio::test]
+async fn the_note_of_a_core_goes_with_its_server() {
+    let world = World::new().await;
+    let server = world.made(&world.jar().await, "a").await;
+    let note = world
+        .paths
+        .state
+        .join(format!("cores/{}.json", server.config.id));
+    assert!(note.is_file());
+
+    world.ctx.store.forget(&server.config.id).unwrap();
+
+    assert!(!note.exists());
+    // The core itself is for the next server.
+    assert_eq!(world.ctx.cores.totals().0, 1);
+}
+
+#[tokio::test]
+async fn the_java_a_kept_core_needs_is_downloaded_and_only_that_is_counted() {
+    let world = World::new().await;
+    let (fake, req, total) = java_then_server(&world, 500_000).await;
+    world.install(&fake, req.clone()).await.0.unwrap();
+    std::fs::remove_dir_all(world.paths.java.join("adoptium-21-jre")).unwrap();
+
+    let (result, progress) = world.install(&fake, req).await;
+
+    result.unwrap();
+    assert_eq!(
+        steps(&progress),
+        [
+            Step::Java,
+            Step::Kept,
+            Step::Java,
+            Step::Settings,
+            Step::Finish
+        ]
+    );
+    let java = total - 500_000;
+    let counted = counted(&progress);
+    let (last, downloads) = counted.split_last().unwrap();
+    assert_eq!(*last, (java, None));
+    assert!(
+        downloads.iter().all(|(_, total)| *total == Some(java)),
+        "{counted:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_spigot_needs_no_java_to_build_with() {
+    let world = World::new().await;
+    let built = format!("result=spigot-{GAME}.jar:built");
+    let Hash::Sha256(right) = sha256(b"built") else {
+        unreachable!()
+    };
+    let fake = world.build_tools(&built, Some(right)).await;
+    world.made(&fake, "a").await;
+    // The build takes Adoptium's JDK, which is not there any more.
+    std::fs::remove_dir_all(world.paths.java.join("adoptium-25-jdk")).unwrap();
+    let before = world.requests().await;
+
+    let (result, progress) = world.install(&fake, request("b")).await;
+
+    let server = result.unwrap();
+    assert_eq!(world.requests().await, before);
+    assert_eq!(warnings(&progress), []);
+    assert!(!steps(&progress).contains(&Step::Setup), "{progress:?}");
+    let jar = format!("spigot-{GAME}.jar");
+    assert_eq!(server.config.launch, LaunchSpec::Jar { file: jar });
+
+    // Spigot has mended it since: it is built again. What differs from what
+    // Spigot built says so every time it is used.
+    let fake = world.build_tools(&built, Some("0".repeat(64))).await;
+    for name in ["c", "d"] {
+        let (result, progress) = world.install(&fake, request(name)).await;
+        result.unwrap();
+        assert_eq!(warnings(&progress), [InstallWarning::SpigotHashDiffers]);
+        assert_eq!(steps(&progress).contains(&Step::Setup), name == "c");
+    }
+}
+
+#[tokio::test]
+async fn a_kept_file_without_a_checksum_is_still_a_warning() {
+    let world = World::new().await;
+    let mut fake = world.jar().await;
+    fake.plan.artifact.hash = None;
+    world.made(&fake, "a").await;
+    let before = world.requests().await;
+
+    let (result, progress) = world.install(&fake, request("b")).await;
+
+    result.unwrap();
+    assert_eq!(world.requests().await, before);
+    assert_eq!(warnings(&progress), [InstallWarning::NotVerified]);
+}
+
+#[tokio::test]
+async fn cancel_while_a_kept_core_is_taken_leaves_nothing() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let first = world.made(&fake, "a").await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let installing = install_with(&world.ctx, &fake, request("b"), tx, cancel.clone());
+    let stop = async {
+        while let Some(progress) = rx.recv().await {
+            if progress == Progress::Step(Step::Kept) {
+                cancel.cancel();
+            }
+        }
+    };
+
+    let (result, ()) = tokio::join!(installing, stop);
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    until(|| world.installing().is_empty()).await;
+    assert_eq!(names(&world.paths.servers), ["a"]);
+    assert_eq!(world.ctx.store.servers(), [Listed::Ok(first)]);
 }

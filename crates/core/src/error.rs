@@ -8,6 +8,19 @@ use crate::files::LockReason;
 use crate::places::{Kind, Refused};
 use crate::plans::BadSchedule;
 
+/// What helps where the worlds of a backup do not go back alone, see
+/// [`Error::WorldOfOtherKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instead {
+    /// All of the server goes back from it.
+    Whole,
+    /// It holds only worlds, and the change of the core since can be taken
+    /// back first.
+    UndoFirst,
+    /// It holds only worlds: they can be exported.
+    Export,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Windows did not say where a user folder is.
@@ -309,10 +322,33 @@ pub enum Error {
     /// The backup holds no world with a `level.dat`, so none is put back from it.
     #[error("the backup holds no world")]
     NoWorldInBackup,
-    /// A backup was being put into the folder of the server when that broke off, and
-    /// what was there could not be put back yet. The server is not started as it is.
-    #[error("server {0} is between how it was and a backup")]
+    /// The worlds of the backup are as another kind of server keeps them, and
+    /// cannot be moved to where the kind the server has now looks for them.
+    /// Only all of the server goes back from it, with the kind it had.
+    #[error("the worlds of the backup are of another kind of server")]
+    WorldOfOtherKind(Instead),
+    /// Something was being exchanged in the folder of the server when that broke
+    /// off, a backup that was put back or another core, and what was there could
+    /// not be put back yet. The server is not started as it is.
+    #[error("server {0} is between how it was and what was to come")]
     RestoreUnfinished(String),
+    /// The core of the server is not changed to the kind that was asked for:
+    /// its world could not be taken along, or nobody has tried it.
+    #[error("the core is not changed: {0:?}")]
+    CoreChangeRefused(crate::core_change::Why),
+    /// What the app wrote down of the last change of the core of this server,
+    /// or of taking one back, cannot be read or brought to its end just now.
+    /// Until it can, which is tried at each start of the app and before each
+    /// job of the server, its core is not changed and no change is taken back.
+    #[error("what is noted of the core of server {0} is not settled")]
+    CoreUnsettled(String),
+    /// What is kept of a core is not what was stored, or is not there. Whoever
+    /// wanted it downloads it anew, so this is not shown.
+    #[error("the kept core is damaged")]
+    CoreDamaged,
+    /// A `level.dat` that cannot be read as one.
+    #[error("{0} cannot be read as the file of a world")]
+    BadLevelFile(PathBuf),
 }
 
 impl Error {
@@ -406,7 +442,12 @@ impl Error {
             Error::NotSaved(_) => "not saved",
             Error::SavingMayBeOff(_) => "saving may be off",
             Error::NoWorldInBackup => "no world in the backup",
+            Error::WorldOfOtherKind(_) => "world of another kind",
             Error::RestoreUnfinished(_) => "restore unfinished",
+            Error::CoreChangeRefused(_) => "core change refused",
+            Error::CoreUnsettled(_) => "core unsettled",
+            Error::CoreDamaged => "core damaged",
+            Error::BadLevelFile(_) => "bad level file",
         }
     }
 }

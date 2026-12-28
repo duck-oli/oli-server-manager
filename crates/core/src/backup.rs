@@ -19,12 +19,12 @@ mod measure;
 pub mod moment;
 mod pieces;
 pub mod place;
-mod restore;
+pub(crate) mod restore;
 pub mod service;
 pub mod world;
 
 pub use pieces::PieceId;
-pub use restore::{What, is_newer};
+pub use restore::{TakenBack, What, is_newer};
 pub use service::{BackupJob, Backups, Overview, Stage, Tab, Work};
 
 /// Why a backup was made.
@@ -41,6 +41,8 @@ pub enum Cause {
     },
     OnStop,
     BeforeRestore,
+    /// Before the server got another core, of all of it.
+    BeforeCoreChange,
     /// Asked for by the user.
     Manual,
     /// One that a later version of the app has a name for, as that wrote it. Such
@@ -117,6 +119,11 @@ pub trait Contents: Send {
     fn worlds(&self) -> &[String];
     /// What `level-name` was then.
     fn level_name(&self) -> &str;
+    /// The kind of server it was then, which tells where its worlds keep the
+    /// Nether and the End. `None` if it does not say.
+    fn kind(&self) -> Option<crate::model::ServerKind> {
+        None
+    }
     /// All that is in it, a folder before what is in it.
     fn entries(&self) -> &[Entry];
     /// What was there and could not be taken, with `/` between the names. When
