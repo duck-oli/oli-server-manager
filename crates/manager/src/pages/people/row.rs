@@ -74,8 +74,11 @@ impl PeoplePage {
         let (name, key, line) = (shown.name().to_string(), shown.key(), shown.line());
         let read = self.model.read(cx);
         let doing = read.player_doing(&server, &line);
-        let held = menu::blocked(read, &server);
-        let is_running = menu::running(read, &server);
+        let held = menu::held(read, &server, &line);
+        let new_kind = match shown {
+            Shown::Address(ban) => menu::new_kind(read, &server, &ban.ip),
+            Shown::Person(_) => None,
+        };
         let said = said(shown, tab, doing, SystemTime::now());
         let page = cx.entity().downgrade();
 
@@ -125,8 +128,6 @@ impl PeoplePage {
                         })
                     }),
                 };
-                // The commands take no address of the new kind.
-                let is_new_kind = matches!(shown, Shown::Address(ban) if ban.ip.contains(':'));
                 let list = match shown {
                     Shown::Address(_) => List::BannedIps,
                     Shown::Person(_) => List::Banned,
@@ -134,10 +135,7 @@ impl PeoplePage {
                 let why = held
                     .map(str::to_string)
                     .or_else(|| self.is_unread(list).then(|| text::unreadable(list)))
-                    .or_else(|| {
-                        (is_new_kind && is_running)
-                            .then(|| "서버를 끈 뒤에 풀 수 있습니다".to_string())
-                    });
+                    .or_else(|| new_kind.map(str::to_string));
                 let model = self.model.clone();
                 let server = server.clone();
                 let pardon = button(
@@ -148,7 +146,7 @@ impl PeoplePage {
                 .name(format!("{name} 밴 풀기"))
                 .compact()
                 .tab_stop(cursor)
-                .disabled(why.is_some() || doing.is_some() || act.is_none())
+                .disabled(why.is_some() || act.is_none())
                 .on_click(move |_: &ClickEvent, _, cx| {
                     if let Some(act) = act.clone() {
                         model.update(cx, |model, cx| model.change_player(&server, act, cx));

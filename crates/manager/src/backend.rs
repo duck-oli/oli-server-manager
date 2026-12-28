@@ -316,7 +316,7 @@ pub enum Changed {
     Done(Option<WayBack>),
     /// The server did not take it. `said` are the first lines its console had,
     /// and none where nothing was sent to it.
-    NotTaken { said: Vec<String> },
+    NotTaken { said: Vec<String>, sent: bool },
 }
 
 pub trait Backend: 'static {
@@ -785,7 +785,7 @@ fn way_back(back: Option<lists::Undo>, by_command: bool) -> Option<WayBack> {
 fn changed(told: live::Told) -> Changed {
     match told {
         live::Told::Done(back) => Changed::Done(way_back(back, true)),
-        live::Told::NotTaken { said } => Changed::NotTaken { said },
+        live::Told::NotTaken { said, sent } => Changed::NotTaken { said, sent },
     }
 }
 

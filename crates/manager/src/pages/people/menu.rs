@@ -1,5 +1,5 @@
 //! The menu of a player, of a line of the page of players and of one who is
-//! there on the overview.
+//! there on the overview, and that of a banned address.
 
 use gpui_kit::{App, Entity, Pixels, Point, Window};
 use mcsm_core::{
@@ -9,19 +9,17 @@ use mcsm_core::{
 use mcsm_ui::{IconName, context_menu, menu_entry};
 
 use super::text;
-use crate::app::{Act, AppModel, Line};
+use crate::app::{Act, AppModel, Held, Line};
 
-/// Why nothing of the players of `server` can be changed now.
-pub(super) fn blocked(model: &AppModel, server: &str) -> Option<&'static str> {
-    let item = model.servers().iter().find(|item| item.id == server)?;
-    match item.view()?.state {
-        RunState::Starting { .. } => Some("서버를 켜는 중입니다"),
-        RunState::Stopping { .. } => Some("서버를 끄는 중입니다"),
-        RunState::Left { .. } => Some("구동기 밖에서 켜져 있습니다"),
-        RunState::Unknown => Some("확인하고 있습니다"),
-        _ if model.busy_starting(server) => Some("서버를 켜는 중입니다"),
-        _ => None,
-    }
+/// Why the line `line` of `server` cannot be changed now.
+pub(super) fn held(model: &AppModel, server: &str, line: &Line) -> Option<&'static str> {
+    let held = model.people_held(server).map(Held::why);
+    held.or_else(|| model.player_doing(server, line).map(text::doing))
+}
+
+/// The commands take no address of the new kind.
+pub(super) fn new_kind(model: &AppModel, server: &str, ip: &str) -> Option<&'static str> {
+    (ip.contains(':') && running(model, server)).then_some("서버를 끈 뒤에 풀 수 있습니다")
 }
 
 /// Whether commands reach the server.
@@ -43,10 +41,7 @@ pub(crate) fn open(
     cx: &mut App,
 ) {
     let read = model.read(cx);
-    let held = blocked(read, server).or_else(|| {
-        let line = Line::Player(person.name.clone());
-        read.player_doing(server, &line).map(|_| "바꾸는 중입니다")
-    });
+    let held = held(read, server, &Line::Player(person.name.clone()));
     let is_there = person.online && running(read, server);
     let reason = |list: Option<List>| {
         let unread = list.filter(|list| unread.contains(list));
@@ -114,5 +109,39 @@ pub(crate) fn open(
         );
         menu = menu.entry(pardon.reason(reason(Some(List::Banned))));
     }
+    menu.open(at, window, cx);
+}
+
+/// Opens the menu of the banned address `ip` at `at`.
+pub(super) fn open_address(
+    model: &Entity<AppModel>,
+    server: &str,
+    ip: &str,
+    unread: &[List],
+    at: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let read = model.read(cx);
+    let why = held(read, server, &Line::Address(ip.to_string()))
+        .map(str::to_string)
+        .or_else(|| {
+            let unread = unread.contains(&List::BannedIps);
+            unread.then(|| text::unreadable(List::BannedIps))
+        })
+        .or_else(|| new_kind(read, server, ip).map(str::to_string));
+    let (model, server) = (model.clone(), server.to_string());
+    let act = Act::PardonIp(ip.to_string());
+    let pardon = menu_entry(
+        "people-pardon",
+        "밴 풀기",
+        IconName::Undo2,
+        move |_, cx| {
+            model.update(cx, |model, cx| {
+                model.change_player(&server, act.clone(), cx)
+            });
+        },
+    );
+    let menu = context_menu(ip.to_string()).entry(pardon.reason(why));
     menu.open(at, window, cx);
 }

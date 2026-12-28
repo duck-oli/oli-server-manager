@@ -22,8 +22,12 @@ use crate::{app::Doing, pages::people::text::tile, shell::line};
 pub(super) struct Roster {
     scroll: ScrollHandle,
     focus: FocusHandle,
-    /// Which of them the keyboard stands at, as they are listed.
-    cursor: usize,
+    /// Who the keyboard stands at: the first until another is chosen.
+    cursor: Option<String>,
+    /// Where they were listed last, for when they are gone.
+    at: usize,
+    /// Who was there at the last look.
+    names: Vec<String>,
     /// Where each of them that was drawn is.
     places: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
 }
@@ -33,15 +37,53 @@ impl Roster {
         Roster {
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
-            cursor: 0,
+            cursor: None,
+            at: 0,
+            names: Vec::new(),
             places: Rc::default(),
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.scroll = ScrollHandle::new();
-        self.cursor = 0;
+        self.cursor = None;
+        self.at = 0;
+        self.names.clear();
         self.places.borrow_mut().clear();
+    }
+
+    /// Takes over who is there: the keyboard stays with who it is at, or moves
+    /// on to the neighbour of one who left.
+    pub(super) fn keep(&mut self, names: &[String], window: &Window) {
+        // A list that has the keyboard is at someone, if only at the top.
+        if self.cursor.is_none() && self.focus.is_focused(window) {
+            self.cursor = self.names.first().cloned();
+            self.at = 0;
+        }
+        if let Some(cursor) = &self.cursor {
+            match names.iter().position(|name| name == cursor) {
+                Some(at) => self.at = at,
+                None => {
+                    self.at = self.at.min(names.len().saturating_sub(1));
+                    self.cursor = names.get(self.at).cloned();
+                }
+            }
+        }
+        self.names = names.to_vec();
+    }
+
+    pub(super) fn point_at(&mut self, name: &str, names: &[String]) {
+        if let Some(at) = names.iter().position(|other| other == name) {
+            self.cursor = Some(name.to_string());
+            self.at = at;
+        }
+    }
+
+    /// Where the keyboard stands among `names`.
+    fn index(&self, names: &[String]) -> usize {
+        let cursor = self.cursor.as_ref();
+        let found = cursor.and_then(|cursor| names.iter().position(|name| name == cursor));
+        found.unwrap_or(0)
     }
 
     /// Below the first of those who are listed, if that is drawn.
@@ -65,10 +107,12 @@ impl Roster {
         let Some(last) = names.len().checked_sub(1) else {
             return (false, None);
         };
-        let at = self.cursor.min(last);
+        let at = self.index(names);
         let to = match key {
             "up" => at.saturating_sub(1),
             "down" => (at + 1).min(last),
+            "home" => 0,
+            "end" => last,
             _ if menu || key == "enter" => {
                 let places = self.places.borrow();
                 let place = places.get(&at).map(|at| point(at.left(), at.bottom()));
@@ -76,7 +120,7 @@ impl Roster {
             }
             _ => return (false, None),
         };
-        self.cursor = to;
+        self.point_at(&names[to], names);
         // With the last one comes what is said below the names.
         match to == last {
             true => self.scroll.scroll_to_bottom(),
@@ -124,7 +168,7 @@ impl Roster {
             RunState::Unknown => rows.push(note("확인하고 있습니다")),
             _ if online == 0 => rows.push(note("아직 아무도 없습니다")),
             _ => {
-                let cursor = self.cursor.min(players.names.len().saturating_sub(1));
+                let cursor = self.index(&players.names);
                 let focused = self.focus.is_focused(window);
                 for (ix, name) in players.names.iter().enumerate() {
                     let said = busy.get(ix).copied().flatten().map(|doing| match doing {

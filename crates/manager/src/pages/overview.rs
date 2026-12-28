@@ -39,7 +39,7 @@ pub use crate::lan::lan_address;
 
 use command::{Command, Typing};
 use console::Log;
-use plain::plain;
+pub(crate) use plain::plain;
 use players::Roster;
 
 pub const TITLE: &str = "현황";
@@ -154,6 +154,8 @@ impl OverviewPage {
         let other = id != self.server;
         if other {
             self.server = id;
+            // A menu that was asked for is of the server that was left.
+            self.menu_asked += 1;
             self.log.clear();
             self.roster.clear();
             self.command = Command::new(window, cx);
@@ -174,6 +176,7 @@ impl OverviewPage {
         let kept = model.command_line(&item.id);
         let kept = kept.map(|kept| (kept.text().to_string(), kept.revision()));
         self.log.sync(&view.console);
+        self.roster.keep(&view.overview.players.names, window);
         self.command.set_typing(typing, window, cx);
         self.command.take_over(kept, window, cx);
         if shown {
@@ -211,6 +214,11 @@ impl OverviewPage {
         let Some(server) = self.server.clone() else {
             return;
         };
+        if let Some(view) = self.model.read(cx).current() {
+            // The keyboard goes on from the one the mouse was last on.
+            self.roster.point_at(&name, &view.overview.players.names);
+            cx.notify();
+        }
         self.menu_asked += 1;
         let asked = self.menu_asked;
         let people = self.model.read(cx).backend().people(&server);

@@ -33,7 +33,7 @@ fn day(at: SystemTime, now: SystemTime) -> String {
     }
 }
 
-pub(super) fn doing(doing: Doing) -> &'static str {
+pub(crate) fn doing(doing: Doing) -> &'static str {
     match doing {
         Doing::Changing => "바꾸는 중입니다",
         Doing::SendingAway => "내보내는 중입니다",

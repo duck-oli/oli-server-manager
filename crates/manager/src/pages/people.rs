@@ -108,6 +108,11 @@ impl Shown<'_> {
         }
     }
 
+    /// What the keyboard keeps of the line it stands at.
+    fn place(&self) -> (String, Line) {
+        (self.key(), self.line())
+    }
+
     /// What is changed when this line is.
     fn line(&self) -> Line {
         match self {
@@ -138,16 +143,26 @@ pub struct PeoplePage {
     seen_there: (Vec<String>, Option<std::mem::Discriminant<RunState>>),
     search: Entity<InputState>,
     _search_heard: Subscription,
-    /// The line the keyboard stands at.
-    cursor: Option<String>,
+    /// The line the keyboard stands at, by what tells it from the others and
+    /// by what is changed with it.
+    cursor: Option<(String, Line)>,
     focus: FocusHandle,
     /// Of the tab that is chosen.
     tab_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     /// Where what stands at the right of each line that was drawn is.
     places: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    /// The notice of what was done last, and its server.
-    toast: Option<(String, ToastId)>,
+    /// The notice of what was done last.
+    toast: Option<Notified>,
+}
+
+/// A notice of what was done, as the page keeps it.
+struct Notified {
+    server: String,
+    id: ToastId,
+    /// How many changes of the server had been begun when it offered a way
+    /// back: `None` if it offers none.
+    way_back_of: Option<u64>,
 }
 
 impl PeoplePage {
@@ -210,6 +225,14 @@ impl PeoplePage {
                 (names, Some(std::mem::discriminant(&view.state)))
             });
         let changes = model.people_changes();
+        // A way back goes with a new change, and with the server starting or
+        // stopping.
+        let is_past = self.toast.as_ref().is_some_and(|toast| {
+            toast.way_back_of.is_some_and(|begun| {
+                begun != model.people_begun(&toast.server)
+                    || model.people_held(&toast.server).is_some()
+            })
+        });
 
         let other = server != self.server;
         if other {
@@ -221,14 +244,16 @@ impl PeoplePage {
             self.back_to_top();
             self.search
                 .update(cx, |search, cx| search.set_value("", window, cx));
-            // A notice does not stay over another server.
-            if let Some((of, shown)) = self.toast.take() {
-                if self.server.as_ref() == Some(&of) {
-                    self.toast = Some((of, shown));
-                } else {
-                    close_toast(shown, window, cx);
-                }
-            }
+        }
+        // Nor does a notice stay over another server.
+        let elsewhere = self.toast.as_ref().is_some_and(|toast| {
+            let over = self.server.as_ref();
+            over != Some(&toast.server)
+        });
+        if (is_past || elsewhere)
+            && let Some(toast) = self.toast.take()
+        {
+            close_toast(toast.id, window, cx);
         }
 
         let opened = front && (other || self.ticking.is_none());
@@ -290,7 +315,17 @@ impl PeoplePage {
                     tracing::warn!(kind = kind_of(&error), "cannot read the players");
                     explain(&error)
                 });
+                // Where the list has the keyboard, it is at a line even if none
+                // was chosen: that of the top.
+                if page.cursor.is_none() && page.focus.contains_focused(window, cx) {
+                    let first = page.shown(cx).first().map(Shown::place);
+                    page.cursor = first;
+                }
+                let was_at = page.cursor_place(cx);
                 page.read = Some(people);
+                if page.people().is_some() {
+                    page.keep_cursor_by(was_at, cx);
+                }
                 page.places.borrow_mut().clear();
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
@@ -305,7 +340,14 @@ impl PeoplePage {
     /// Says what was done, with the way back.
     fn say(&mut self, said: crate::app::Said, window: &mut Window, cx: &mut Context<Self>) {
         let mut shown = toast(said.words);
-        if let Some((line, way)) = said.back {
+        let read = self.model.read(cx);
+        let begun = read.people_begun(&said.server);
+        // None is offered to a server that is starting or stopping by now.
+        let back = said
+            .back
+            .filter(|_| read.people_held(&said.server).is_none());
+        let way_back_of = back.as_ref().map(|_| begun);
+        if let Some((line, way)) = back {
             let (model, server) = (self.model.clone(), said.server.clone());
             let page = cx.entity().downgrade();
             shown = shown.action("되돌리기", move |_, cx| {
@@ -317,7 +359,11 @@ impl PeoplePage {
             });
         }
         let number = shown.show_numbered(window, cx);
-        self.toast = number.map(|number| (said.server, number));
+        self.toast = number.map(|id| Notified {
+            server: said.server,
+            id,
+            way_back_of,
+        });
     }
 
     /// Gives the focus that nothing has to the list, or to the tab if there is
@@ -352,6 +398,23 @@ impl PeoplePage {
     fn has_search(&self) -> bool {
         self.people()
             .is_some_and(|people| people.persons.len() > SEARCH_ABOVE)
+    }
+
+    /// The lists of whose files a tab says that they cannot be read: its own,
+    /// and among everyone, with no one to show, those that would name someone.
+    fn lists_of(&self, tab: Tab) -> &'static [List] {
+        match tab {
+            Tab::All if self.of(tab).next().is_none() => {
+                &[List::Ops, List::Whitelist, List::Banned]
+            }
+            _ => tab.lists(),
+        }
+    }
+
+    /// Whether something of what a tab shows is not known.
+    fn is_unknown(&self, tab: Tab) -> bool {
+        let lists = self.lists_of(tab).iter();
+        lists.copied().any(|list| self.is_unread(list))
     }
 
     /// The lines of a tab, whatever is looked for.
@@ -398,8 +461,12 @@ impl PeoplePage {
 
     /// The keyboard goes on from the line the mouse was last on.
     fn point_at(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.cursor = Some(key.to_string());
-        cx.notify();
+        let lines = self.shown(cx);
+        let line = lines.iter().find(|line| line.key() == key);
+        if let Some(place) = line.map(Shown::place) {
+            self.cursor = Some(place);
+            cx.notify();
+        }
     }
 
     /// Opens the menu of the line `key` at `place`, or below its ⋯.
@@ -414,30 +481,63 @@ impl PeoplePage {
             let left = at.right() - size::CONTEXT_MENU;
             point(left, at.bottom() + size::CONTENT_MENU_GAP)
         });
-        let person = self.shown(cx).into_iter().find_map(|line| match line {
-            Shown::Person(person) if line.key() == key => Some(person.clone()),
-            _ => None,
-        });
-        let (Some(place), Some(person), Some(server), Some(people)) =
-            (place.or(below), person, self.server.clone(), self.people())
-        else {
+        let lines = self.shown(cx);
+        let (Some(place), Some(line), Some(server), Some(people)) = (
+            place.or(below),
+            lines.iter().find(|line| line.key() == key),
+            self.server.as_deref(),
+            self.people(),
+        ) else {
             return;
         };
-        let unread = people.unread.clone();
-        menu::open(&self.model, &server, &person, &unread, place, window, cx);
+        let unread = &people.unread;
+        match line {
+            Shown::Person(person) => {
+                menu::open(&self.model, server, person, unread, place, window, cx);
+            }
+            Shown::Address(ban) => {
+                menu::open_address(&self.model, server, &ban.ip, unread, place, window, cx);
+            }
+        }
     }
 
     /// The line the keyboard stands at: the first until another is chosen.
     fn cursor_at(&self, lines: &[Shown<'_>]) -> usize {
-        let cursor = self.cursor.as_ref();
-        let found = cursor.and_then(|cursor| lines.iter().position(|l| l.key() == *cursor));
-        found.unwrap_or(0)
+        self.find_cursor(lines).unwrap_or(0)
+    }
+
+    /// Where the line is that the keyboard stands at: the very one, or else the
+    /// one of the same name, whose number was learned or changed meanwhile.
+    fn find_cursor(&self, lines: &[Shown<'_>]) -> Option<usize> {
+        let (key, line) = self.cursor.as_ref()?;
+        let same = lines.iter().position(|shown| shown.key() == *key);
+        same.or_else(|| lines.iter().position(|shown| shown.line() == *line))
+    }
+
+    /// Which line of the tab the cursor is at, if it was put at one.
+    fn cursor_place(&self, cx: &App) -> Option<usize> {
+        self.find_cursor(&self.shown(cx))
+    }
+
+    /// Stays with who the cursor is at, or moves on to the neighbour of a line
+    /// that is gone.
+    fn keep_cursor_by(&mut self, was_at: Option<usize>, cx: &App) {
+        let lines = self.shown(cx);
+        let last = lines.len().checked_sub(1);
+        let at = self
+            .find_cursor(&lines)
+            .or_else(|| Some(was_at?.min(last?)));
+        // What is not among the lines and never was is kept: a search or a tab
+        // can bring it back.
+        if let Some(place) = at.and_then(|at| lines.get(at)).map(Shown::place) {
+            self.cursor = Some(place);
+        }
     }
 
     fn move_to(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let key = self.shown(cx).get(ix).map(Shown::key);
-        if let Some(key) = key {
-            self.cursor = Some(key);
+        let place = self.shown(cx).get(ix).map(Shown::place);
+        if let Some(place) = place {
+            self.cursor = Some(place);
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             cx.notify();
         }
@@ -454,7 +554,9 @@ impl PeoplePage {
             return;
         };
         let at = self.cursor_at(&lines);
-        let line = lines[at].key();
+        let place = lines[at].place();
+        let line = place.0.clone();
+        drop(lines);
         let menu = key == "menu" || (key == "f10" && held.shift);
         if held.modified() && !menu {
             return;
@@ -464,8 +566,11 @@ impl PeoplePage {
             "down" => self.move_to((at + 1).min(last), cx),
             "home" => self.move_to(0, cx),
             "end" => self.move_to(last, cx),
-            "enter" => self.open_menu(&line, None, window, cx),
-            _ if menu => self.open_menu(&line, None, window, cx),
+            _ if menu || key == "enter" => {
+                // The keyboard is at this line now, also if none was chosen.
+                self.cursor = Some(place);
+                self.open_menu(&line, None, window, cx);
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -527,10 +632,9 @@ impl PeoplePage {
             .into_iter()
             .map(|tab| {
                 let mut item = TabItem::new(tab.name());
-                let unread = tab.lists().iter().any(|list| self.is_unread(*list));
                 item.count = self
                     .people()
-                    .filter(|_| !unread)
+                    .filter(|_| !self.is_unknown(tab))
                     .map(|_| self.of(tab).count() as u32);
                 item
             })
@@ -566,7 +670,7 @@ impl PeoplePage {
     /// What stands between the tabs and the lines: the files of this tab that
     /// cannot be read.
     fn head(&self) -> Vec<AnyElement> {
-        let lists = self.tab().lists().iter();
+        let lists = self.lists_of(self.tab()).iter();
         lists
             .filter(|list| self.is_unread(**list))
             .map(|list| {
@@ -596,7 +700,7 @@ impl PeoplePage {
         let count = lines.len();
         if count == 0 {
             // Nothing is known of a list that cannot be read.
-            if self.tab().lists().iter().any(|list| self.is_unread(*list)) {
+            if self.is_unknown(self.tab()) {
                 return div().into_any_element();
             }
             return div()

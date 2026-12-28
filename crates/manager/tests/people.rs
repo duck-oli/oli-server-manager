@@ -225,6 +225,52 @@ impl Run {
             .count()
     }
 
+    /// Of `names`, the lines the keyboard stands at.
+    fn at_cursor(&self, cx: &mut TestAppContext, names: &[&str]) -> Vec<String> {
+        self.step(cx, |window, _| {
+            names
+                .iter()
+                .filter(|name| {
+                    window
+                        .try_find_by_label(name)
+                        .is_some_and(|found| found.selected() == Some(true))
+                })
+                .map(|name| name.to_string())
+                .collect()
+        })
+    }
+
+    fn close_window(&self, cx: &mut TestAppContext) {
+        let window = self.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            self.model
+                .update(cx, |model, cx| model.close_requested(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| self.model.read(cx).window()).is_none());
+    }
+
+    fn reopen(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| self.model.update(cx, |model, cx| model.show_window(cx)));
+        cx.run_until_parked();
+    }
+
+    /// Who is there on the server, by name.
+    fn there(&self, cx: &mut TestAppContext, names: &[&str]) {
+        let mut overview = self.backend.overview_now(OAK);
+        overview.players.online = names.len() as u32;
+        overview.players.names = names.iter().map(|name| name.to_string()).collect();
+        self.backend.set_overview(OAK, overview);
+        cx.run_until_parked();
+    }
+
+    /// Lets the page read the lists anew.
+    fn tick(&self, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    }
+
     /// The names of the lines, from the top.
     fn lines(&self, cx: &mut TestAppContext, names: &[&str]) -> Vec<String> {
         self.step(cx, |window, _| {
@@ -487,7 +533,10 @@ fn a_name_that_is_not_found_is_told_and_nothing_is_changed(cx: &mut TestAppConte
 
     for (found, said) in [
         (Found::NoSuchPlayer, "그런 이름의 유저가 없습니다."),
-        (Found::StartFirst, "인터넷 연결을 확인하고 다시 시도하세요."),
+        (
+            Found::StartFirst,
+            "인터넷 연결을 확인하거나 그 사람이 한 번 접속한 뒤 다시 시도하세요.",
+        ),
     ] {
         run.backend.set_player_found("Haneul7", found);
         run.menu(cx, "Haneul7");
@@ -547,7 +596,144 @@ fn where_nothing_was_sent_it_is_said_to_wait_for_the_server_to_be_off(cx: &mut T
     run.menu(cx, "Mindeulle");
     run.click(cx, "내보내기");
     assert!(run.has(cx, "내보내지 못했습니다"));
+    assert!(run.has(cx, "이미 나갔을 수 있습니다."));
     assert!(!run.has(cx, "서버를 끈 뒤 다시 시도하세요."));
+}
+
+#[gpui_kit::test]
+fn a_server_that_answers_nothing_to_what_was_sent_is_said_to_be_silent(cx: &mut TestAppContext) {
+    let run = players(cx);
+    let silent = |run: &Run, cx: &mut TestAppContext, title: &str| {
+        assert!(run.has(cx, title), "{title}");
+        assert!(run.has(cx, "서버가 답하지 않았습니다."), "{title}");
+        assert!(run.has(cx, "잠시 뒤 목록을 확인하세요."), "{title}");
+        run.close_dialog(cx);
+    };
+    run.backend.set_people_unanswered();
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    silent(&run, cx, "바꾸지 못했습니다");
+
+    run.backend.set_people_unanswered();
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "내보내기");
+    silent(&run, cx, "내보내지 못했습니다");
+
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    run.backend.set_people_unanswered();
+    run.click(cx, "되돌리기");
+    silent(&run, cx, "되돌리지 못했습니다");
+
+    // Words that are nothing once they are cleaned are no words.
+    run.backend.set_people_not_taken(&["§r", "\u{200b}"]);
+    run.menu(cx, "dotori");
+    run.click(cx, "OP 빼기");
+    silent(&run, cx, "바꾸지 못했습니다");
+}
+
+#[gpui_kit::test]
+fn the_words_of_a_server_are_shown_without_what_colors_or_hides_them(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend
+        .set_people_not_taken(&["§c\u{202e}그럴 수 없습니다§r\u{7}"]);
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    assert!(run.has(cx, "그럴 수 없습니다"));
+}
+
+#[gpui_kit::test]
+fn what_ends_while_no_window_is_open_leaves_nothing_for_the_next_one(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.hold_people_changes();
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    run.close_window(cx);
+    run.backend.release_people_changes();
+    cx.run_until_parked();
+    run.reopen(cx);
+    assert!(!run.has(cx, "Mindeulle: OP를 뺐습니다"));
+    assert!(!run.has(cx, "되돌리기"));
+
+    run.backend.hold_people_changes();
+    run.backend
+        .fail_people_change(Error::NotRunning(OAK.to_string()));
+    run.menu(cx, "dotori");
+    run.click(cx, "OP 빼기");
+    run.close_window(cx);
+    run.backend.release_people_changes();
+    cx.run_until_parked();
+    assert!(
+        cx.read(|cx| run.model.read(cx).window()).is_none(),
+        "a failure brings no window back"
+    );
+    run.reopen(cx);
+    assert!(!run.has(cx, "바꾸지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_new_change_takes_the_way_back_of_the_one_before_away(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    assert!(run.has(cx, "되돌리기"));
+
+    run.backend.hold_people_changes();
+    run.menu(cx, "dotori");
+    run.click(cx, "OP 빼기");
+    assert!(!run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_server_that_starts_or_stops_takes_the_way_back_away(cx: &mut TestAppContext) {
+    let run = players(cx);
+    for state in ["starting", "stopping"] {
+        run.set_state(cx, RunState::Stopped);
+        run.menu(cx, "Mindeulle");
+        run.click(cx, "화이트리스트에서 빼기");
+        assert!(run.has(cx, "되돌리기"), "{state}");
+        run.set_state(cx, not_running(state));
+        assert!(!run.has(cx, "되돌리기"), "{state}");
+        run.set_state(cx, RunState::Stopped);
+        run.menu(cx, "Mindeulle");
+        run.click(cx, "화이트리스트에 넣기");
+    }
+
+    // What is done by then has no way back to press.
+    run.backend.hold_people_changes();
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    run.set_state(cx, not_running("stopping"));
+    run.backend.release_people_changes();
+    cx.run_until_parked();
+    assert!(run.has(cx, "Mindeulle: OP를 뺐습니다"));
+    assert!(!run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_press_that_comes_too_late_says_why(cx: &mut TestAppContext) {
+    let run = players(cx);
+    for (state, why, fix) in [
+        (
+            "starting",
+            "서버를 켜는 중입니다.",
+            "다 켜진 뒤 다시 하세요.",
+        ),
+        (
+            "stopping",
+            "서버를 끄는 중입니다.",
+            "다 꺼진 뒤 다시 하세요.",
+        ),
+    ] {
+        run.set_state(cx, RunState::Stopped);
+        run.menu(cx, "Mindeulle");
+        run.set_state(cx, not_running(state));
+        run.click(cx, "OP 빼기");
+        assert!(run.has(cx, why), "{why}");
+        assert!(run.has(cx, fix), "{fix}");
+        run.close_dialog(cx);
+    }
+    assert!(run.edits().is_empty());
 }
 
 #[gpui_kit::test]
@@ -834,6 +1020,181 @@ fn the_keyboard_goes_through_the_lines_and_opens_their_menu(cx: &mut TestAppCont
 
     run.press(cx, "home");
     run.tab_to(cx, "BamBird 메뉴");
+}
+
+#[gpui_kit::test]
+fn the_keyboard_stays_with_who_it_is_at(cx: &mut TestAppContext) {
+    let run = players(cx);
+    let names = ["BamBird", "dotori", "Haneul7", "Mindeulle", "SnowFox"];
+    run.backend
+        .set_people(OAK, names.map(person).into(), Vec::new());
+    run.there(cx, &["BamBird"]);
+    run.tick(cx);
+    run.tab_to(cx, "유저 목록");
+    assert_eq!(run.at_cursor(cx, &names), ["BamBird"]);
+
+    // One who comes and sorts above does not take the keyboard over.
+    run.there(cx, &["Aaa", "BamBird"]);
+    assert_eq!(run.at_cursor(cx, &["Aaa", "BamBird"]), ["BamBird"]);
+
+    run.press(cx, "down");
+    run.press(cx, "down");
+    assert_eq!(run.at_cursor(cx, &names), ["Haneul7"]);
+    // The one it is at is gone: on to the neighbour.
+    let rest = ["BamBird", "dotori", "Mindeulle", "SnowFox"];
+    run.backend
+        .set_people(OAK, rest.map(person).into(), Vec::new());
+    run.tick(cx);
+    assert_eq!(run.at_cursor(cx, &names), ["Mindeulle"]);
+}
+
+#[gpui_kit::test]
+fn a_menu_opened_at_the_top_keeps_the_keyboard_with_that_line(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.click(cx, "OP");
+    run.tab_to(cx, "유저 목록");
+    run.press(cx, "enter");
+    assert!(run.has(cx, "OP 빼기"));
+    // One who sorts above comes while the menu is open.
+    let mut ops: Vec<Person> = ["Mindeulle", "dotori", "Aaa"].map(person).into();
+    for person in &mut ops {
+        person.op = Some(4);
+    }
+    run.backend.set_people(OAK, ops, Vec::new());
+    run.there(cx, &["Aaa", "Mindeulle"]);
+    run.press(cx, "escape");
+    assert_eq!(run.at_cursor(cx, &["Aaa", "Mindeulle"]), ["Mindeulle"]);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_on_the_overview_stays_with_who_it_is_at(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::users_mockup());
+    let all = ["Mindeulle", "BamBird", "gorani_22", "SnowFox", "Zed"];
+    run.there(cx, &all);
+    run.tab_to(cx, "접속자 이름");
+    run.press(cx, "down");
+    run.press(cx, "down");
+    assert_eq!(run.at_cursor(cx, &all), ["gorani_22"]);
+
+    run.there(cx, &all[1..]);
+    assert_eq!(run.at_cursor(cx, &all), ["gorani_22"]);
+    run.there(cx, &["BamBird", "SnowFox", "Zed"]);
+    assert_eq!(run.at_cursor(cx, &all), ["SnowFox"]);
+
+    run.press(cx, "end");
+    assert_eq!(run.at_cursor(cx, &all), ["Zed"]);
+    run.press(cx, "home");
+    assert_eq!(run.at_cursor(cx, &all), ["BamBird"]);
+
+    // And with the line the mouse was last on.
+    run.click(cx, "SnowFox");
+    run.press(cx, "escape");
+    assert_eq!(run.at_cursor(cx, &all), ["SnowFox"]);
+}
+
+#[gpui_kit::test]
+fn a_menu_of_a_server_that_was_left_does_not_open_later(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::users_mockup());
+    run.backend.hold_people_reads();
+    run.click(cx, "Mindeulle");
+    run.select(cx, "lab");
+    run.select(cx, OAK);
+    run.backend.release_people_read(0);
+    cx.run_until_parked();
+    assert!(!run.has(cx, "OP 빼기"));
+}
+
+#[gpui_kit::test]
+fn an_address_among_the_bans_has_a_menu_of_its_own(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.click(cx, "밴");
+    run.tab_to(cx, "유저 목록");
+    run.press(cx, "end");
+    run.press(cx, "enter");
+    assert!(run.has(cx, "밴 풀기"));
+    assert!(!run.has(cx, "내보내기"));
+    assert!(!run.has(cx, "화이트리스트에 넣기"));
+    run.click(cx, "밴 풀기");
+    assert_eq!(run.edits(), [Edit::PardonIp("203.0.113.50".to_string())]);
+
+    // A player there has the menu of the other tabs.
+    run.press(cx, "home");
+    run.press(cx, "enter");
+    assert!(run.has(cx, "화이트리스트에 넣기"));
+    assert!(run.has(cx, "밴 풀기"));
+}
+
+#[gpui_kit::test]
+fn everyone_with_nobody_to_show_says_which_lists_cannot_be_read(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.set_people(OAK, Vec::new(), Vec::new());
+    run.backend.set_people_unread(OAK, vec![List::Ops]);
+    run.off(cx);
+
+    assert!(run.has(cx, "ops.json을 읽을 수 없습니다"));
+    assert!(!run.has(cx, "아무도 없습니다"));
+    assert_eq!(run.description(cx, "모두"), "");
+}
+
+#[gpui_kit::test]
+fn what_is_greyed_while_a_line_is_busy_says_what_goes_on(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.hold_people_changes();
+    run.menu(cx, "gorani_22");
+    run.click(cx, "내보내기");
+    run.menu(cx, "gorani_22");
+    assert_eq!(
+        run.description(cx, "화이트리스트에 넣기"),
+        "내보내는 중입니다"
+    );
+    run.press(cx, "escape");
+
+    run.click(cx, "밴");
+    run.click(cx, "xX_boom_Xx 밴 풀기");
+    assert!(run.disabled(cx, "xX_boom_Xx 밴 풀기"));
+    assert_eq!(run.description(cx, "xX_boom_Xx 밴 풀기"), "바꾸는 중입니다");
+}
+
+#[gpui_kit::test]
+fn what_to_do_about_a_number_or_a_value_fits_what_it_is(cx: &mut TestAppContext) {
+    let run = players(cx);
+    let mut bedrock = person(".Bedrock");
+    bedrock.trusted = false;
+    let mut java = person("Haneul7");
+    java.trusted = false;
+    run.backend.set_people(OAK, vec![bedrock, java], Vec::new());
+    run.tick(cx);
+    for (name, fix) in [
+        (
+            "Haneul7",
+            "인터넷 연결을 확인하거나 그 사람이 한 번 접속한 뒤 다시 시도하세요.",
+        ),
+        (".Bedrock", "그 사람이 한 번 접속한 뒤 다시 시도하세요."),
+    ] {
+        run.backend.set_player_found(name, Found::StartFirst);
+        run.menu(cx, name);
+        run.click(cx, "화이트리스트에 넣기");
+        assert!(run.has(cx, fix), "{fix}");
+        run.close_dialog(cx);
+    }
+
+    run.backend.fail_people_change(Error::BadValue {
+        key: "ip".to_string(),
+        reason: "",
+    });
+    run.backend.set_people(
+        OAK,
+        Vec::new(),
+        vec![IpBan {
+            ip: "203.0.113.7".to_string(),
+            reason: None,
+            created: None,
+        }],
+    );
+    run.tick(cx);
+    run.click(cx, "밴");
+    run.click(cx, "203.0.113.7 밴 풀기");
+    assert!(run.has(cx, "이 주소는 바꿀 수 없습니다."));
 }
 
 #[gpui_kit::test]

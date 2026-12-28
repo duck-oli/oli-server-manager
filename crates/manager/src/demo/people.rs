@@ -35,7 +35,9 @@ pub(super) struct DemoPeople {
     held_changes: Option<watch::Sender<bool>>,
     /// What the next change answers instead of being made.
     change_error: Option<Error>,
-    not_taken: Option<Vec<String>>,
+    /// What the next change says instead of being made, and whether anything
+    /// was sent.
+    not_taken: Option<(Vec<String>, bool)>,
     without_way_back: bool,
     found: HashMap<String, Found>,
 }
@@ -225,8 +227,8 @@ fn change(inner: &mut Inner, id: &str, edit: &Edit) -> Result<Changed> {
     if let Some(error) = inner.people.change_error.take() {
         return Err(error);
     }
-    if let Some(said) = inner.people.not_taken.take() {
-        return Ok(Changed::NotTaken { said });
+    if let Some((said, sent)) = inner.people.not_taken.take() {
+        return Ok(Changed::NotTaken { said, sent });
     }
     let without = inner.people.without_way_back;
     let known = inner.people.known.entry(id.to_string()).or_default();
@@ -282,8 +284,8 @@ impl DemoBackend {
             if let Some(error) = inner.people.change_error.take() {
                 return Err(error);
             }
-            if let Some(said) = inner.people.not_taken.take() {
-                return Ok(Changed::NotTaken { said });
+            if let Some((said, sent)) = inner.people.not_taken.take() {
+                return Ok(Changed::NotTaken { said, sent });
             }
             let server = inner.servers.iter_mut().find(|s| s.config.id == id);
             if let Some(server) = server {
@@ -374,8 +376,14 @@ impl DemoBackend {
     /// The next change of the lists or kick is not taken by the server, which
     /// said `said`; nothing was sent where it said nothing.
     pub fn set_people_not_taken(&self, said: &[&str]) {
-        let said = said.iter().map(|line| line.to_string()).collect();
-        self.lock().people.not_taken = Some(said);
+        let said: Vec<String> = said.iter().map(|line| line.to_string()).collect();
+        let sent = !said.is_empty();
+        self.lock().people.not_taken = Some((said, sent));
+    }
+
+    /// The next change of the lists or kick is sent, and nothing is answered.
+    pub fn set_people_unanswered(&self) {
+        self.lock().people.not_taken = Some((Vec::new(), true));
     }
 
     /// Changes from now on cannot be taken back.
