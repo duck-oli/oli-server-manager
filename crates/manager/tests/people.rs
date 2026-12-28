@@ -24,7 +24,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, BrokenWhy, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -1281,6 +1281,22 @@ impl Run {
         })
     }
 
+    fn value(&self, cx: &mut TestAppContext, name: &str) -> String {
+        self.step(cx, |window, _| {
+            let found = window.find_by_label(name);
+            found.value().unwrap_or_default().to_string()
+        })
+    }
+
+    /// Where the things of this name are in the window.
+    fn places(&self, cx: &mut TestAppContext, name: &str) -> String {
+        self.step(cx, |window, _| {
+            let found = window.find_all_by_label(name);
+            let paths = found.iter().map(|found| format!("{:?}", found.path()));
+            paths.collect::<Vec<_>>().join("\n")
+        })
+    }
+
     /// Whether a window of this title is open.
     fn asks(&self, cx: &mut TestAppContext, title: &str) -> bool {
         self.step(cx, |window, _| {
@@ -1330,6 +1346,7 @@ impl Run {
 }
 
 const SWITCH: &str = "화이트리스트 사용";
+const IN_SETTINGS: &str = "허용한 사람만 접속";
 const NAME: &str = "마인크래프트 이름";
 const NAME_OR_IP: &str = "이름 또는 IP";
 const REASON: &str = "이유 (안 적어도 됨)";
@@ -1960,7 +1977,6 @@ fn the_switch_waits_while_the_server_starts_and_tells_what_was_not_taken(cx: &mu
 
 #[gpui_kit::test]
 fn an_open_settings_page_shows_what_was_switched(cx: &mut TestAppContext) {
-    const IN_SETTINGS: &str = "허용한 사람만 접속";
     let run = players(cx);
     run.open_page(cx, Page::Settings);
     run.click(cx, "게임");
@@ -1974,6 +1990,200 @@ fn an_open_settings_page_shows_what_was_switched(cx: &mut TestAppContext) {
     run.open_page(cx, Page::Settings);
     assert!(run.checked(cx, IN_SETTINGS));
     assert!(run.disabled(cx, "저장"));
+}
+
+/// The settings page is in front while the switch is still being turned on.
+fn switching_behind(cx: &mut TestAppContext) -> Run {
+    let run = players(cx);
+    run.backend.hold_people_changes();
+    run.click(cx, "화이트리스트");
+    run.switch(cx);
+    run.answer(cx, "그냥 켜기");
+    run.open_page(cx, Page::Settings);
+    run.click(cx, "게임");
+    assert!(!run.checked(cx, IN_SETTINGS), "not switched yet");
+    run
+}
+
+fn switched(run: &Run, cx: &mut TestAppContext) {
+    run.backend.release_people_changes();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn an_open_settings_page_follows_a_switch_that_ends_while_it_is_open(cx: &mut TestAppContext) {
+    let run = switching_behind(cx);
+    switched(&run, cx);
+    assert!(run.checked(cx, IN_SETTINGS));
+    assert!(run.disabled(cx, "저장"));
+}
+
+#[gpui_kit::test]
+fn what_is_typed_in_the_settings_stays_when_a_switch_ends(cx: &mut TestAppContext) {
+    let run = switching_behind(cx);
+    run.fill(cx, "최대 인원", "30");
+    switched(&run, cx);
+    assert!(run.checked(cx, IN_SETTINGS));
+    assert_eq!(run.value(cx, "최대 인원"), "30");
+    assert!(!run.disabled(cx, "저장"));
+}
+
+#[gpui_kit::test]
+fn a_switch_chosen_in_the_settings_is_no_change_once_the_file_says_it(cx: &mut TestAppContext) {
+    let run = switching_behind(cx);
+    run.click(cx, IN_SETTINGS);
+    assert!(run.checked(cx, IN_SETTINGS));
+    assert!(!run.disabled(cx, "저장"));
+    switched(&run, cx);
+    assert!(run.checked(cx, IN_SETTINGS));
+    assert!(run.disabled(cx, "저장"));
+}
+
+#[gpui_kit::test]
+fn a_server_without_the_file_is_the_same_on_both_pages(cx: &mut TestAppContext) {
+    let backend = DemoBackend::users_mockup();
+    backend.remove_file(OAK, "server.properties");
+    let run = shown(cx, backend);
+    run.click(cx, "화이트리스트");
+    assert!(run.checked(cx, SWITCH), "the game has it on since 26.3");
+
+    run.open_page(cx, Page::Settings);
+    run.click(cx, "게임");
+    assert!(run.checked(cx, IN_SETTINGS));
+    run.fill(cx, "최대 인원", "30");
+    run.click(cx, "저장");
+    let written = run.backend.file_text(OAK, "server.properties").unwrap();
+    assert!(written.contains("max-players=30"), "{written}");
+    assert!(written.contains("white-list=true"), "{written}");
+
+    run.open_page(cx, Page::Users);
+    assert!(run.checked(cx, SWITCH));
+}
+
+#[gpui_kit::test]
+fn enter_in_a_question_does_only_what_the_button_with_the_focus_does(cx: &mut TestAppContext) {
+    const TITLE: &str = "gorani_22에게 OP를 줄까요?";
+    let run = players(cx);
+    let ask = |cx: &mut TestAppContext| {
+        run.menu(cx, "gorani_22");
+        run.entry(cx, "OP 주기");
+    };
+    ask(cx);
+    run.tab_to(cx, "OP 주기");
+    run.press(cx, "enter");
+    assert!(!run.asks(cx, TITLE));
+    assert_eq!(run.edits(), [Edit::Op(account("gorani_22"))]);
+}
+
+#[gpui_kit::test]
+fn enter_on_one_answer_of_the_whitelist_does_not_give_the_other(cx: &mut TestAppContext) {
+    const TITLE: &str = "화이트리스트를 켤까요?";
+    let run = whitelist(cx);
+    run.switch(cx);
+    run.tab_to(cx, "그냥 켜기");
+    run.press(cx, "enter");
+    assert!(!run.asks(cx, TITLE));
+    assert_eq!(run.edits(), [Edit::WhitelistOn(true)]);
+
+    run.switch(cx);
+    run.switch(cx);
+    run.tab_to(cx, "함께 넣고 켜기");
+    run.press(cx, "enter");
+    assert!(!run.asks(cx, TITLE));
+    let edits = run.edits();
+    assert!(edits.len() > 3, "{edits:?}");
+    assert_eq!(edits.last(), Some(&Edit::WhitelistOn(true)));
+}
+
+#[gpui_kit::test]
+fn the_question_of_the_whitelist_goes_when_it_has_nothing_to_ask(cx: &mut TestAppContext) {
+    const TITLE: &str = "화이트리스트를 켤까요?";
+    let run = whitelist(cx);
+    run.switch(cx);
+    run.there(cx, &[]);
+    assert!(!run.asks(cx, TITLE), "nobody is missing any more");
+    assert!(!run.checked(cx, SWITCH));
+
+    run.there(cx, &["gorani_22"]);
+    run.switch(cx);
+    assert!(run.asks(cx, TITLE));
+    run.off(cx);
+    assert!(!run.asks(cx, TITLE), "the server is off");
+    assert!(!run.checked(cx, SWITCH));
+    assert!(run.edits().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_window_goes_when_its_server_cannot_be_read_any_more(cx: &mut TestAppContext) {
+    let run = players(cx);
+    // One that runs is kept as it was read; one that is off is not.
+    run.off(cx);
+    run.menu(cx, "gorani_22");
+    run.entry(cx, "OP 주기");
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    cx.run_until_parked();
+    assert!(!run.asks(cx, "gorani_22에게 OP를 줄까요?"));
+    assert!(run.edits().is_empty());
+}
+
+#[gpui_kit::test]
+fn what_is_chosen_cannot_be_changed_while_a_name_is_looked_up(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.set_player_found("Steve", Found::NoSuchPlayer);
+    run.backend.hold_player_search();
+    run.click(cx, "유저 추가");
+    run.fill(cx, NAME, "Steve");
+    run.answer(cx, "추가");
+    for choice in ["화이트리스트에 넣기", "OP 주기"] {
+        assert!(run.disabled(cx, choice), "{choice}");
+        run.click(cx, choice);
+    }
+    run.backend.release_player_search();
+    cx.run_until_parked();
+    assert!(!run.disabled(cx, "OP 주기"));
+    assert!(run.checked(cx, "화이트리스트에 넣기"));
+    assert!(!run.checked(cx, "OP 주기"));
+    run.answer(cx, "취소");
+
+    let mut stale = person("Haneul7");
+    stale.uuid = Some(offline_uuid("elsewhere"));
+    stale.trusted = false;
+    run.backend.set_people(OAK, vec![stale], Vec::new());
+    run.there(cx, &["Haneul7"]);
+    run.tick(cx);
+    run.backend.hold_player_search();
+    run.menu(cx, "Haneul7");
+    run.entry(cx, "밴");
+    run.answer(cx, "밴");
+    assert!(run.disabled(cx, "IP도 밴"));
+    run.backend.release_player_search();
+}
+
+#[gpui_kit::test]
+fn why_no_account_was_found_is_not_said_of_the_reason_of_a_ban(cx: &mut TestAppContext) {
+    const SAID: &str = "그런 이름의 계정이 없습니다";
+    let run = players(cx);
+    let mut stale = person("Haneul7");
+    stale.uuid = Some(offline_uuid("elsewhere"));
+    stale.trusted = false;
+    run.backend.set_people(OAK, vec![stale], Vec::new());
+    run.tick(cx);
+    run.backend.set_player_found("Haneul7", Found::NoSuchPlayer);
+    run.menu(cx, "Haneul7");
+    run.entry(cx, "밴");
+    run.answer(cx, "밴");
+    let places = run.places(cx, SAID);
+    assert!(places.contains("people-ban-unfound"), "{places}");
+    assert!(!places.contains("input-error"), "{places}");
+}
+
+#[gpui_kit::test]
+fn the_switch_says_itself_why_it_cannot_be_turned(cx: &mut TestAppContext) {
+    let run = whitelist(cx);
+    assert_eq!(run.description(cx, SWITCH), "");
+    run.set_state(cx, not_running("starting"));
+    assert_eq!(run.description(cx, SWITCH), "서버를 켜는 중입니다");
 }
 
 #[gpui_kit::test]

@@ -26,7 +26,7 @@ use super::world::{
 };
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
-use crate::config::{Properties, level_name, world_path};
+use crate::config::{Properties, basic_entries, level_name, world_path};
 use crate::core_change::worlds::{dimension_places, is_plain_old, never_tried, taken_into};
 use crate::core_change::{Move, Verdict, Why, world_moves};
 use crate::error::Instead;
@@ -608,7 +608,7 @@ fn prepared(
         unchanged(root, root, &unit.at, &held)?;
     }
     let files = match asked.what {
-        What::World => level_named(root, &coming.level_name)?,
+        What::World => level_named(root, &coming.level_name, &server.config.game)?,
         What::Whole => merged(server, root, coming.config.as_ref())?,
     };
     Ok((units, files.into_iter().collect(), held))
@@ -936,11 +936,14 @@ fn merged(
 
 /// The settings with the world of the backup as the one to open, unless they
 /// name it already.
-fn level_named(root: &Path, level: &str) -> Result<Option<Rewritten>> {
+fn level_named(root: &Path, level: &str, game: &str) -> Result<Option<Rewritten>> {
     // Both from one reading: what is written anew is what was there but for
     // the name of the world.
     let before = read_whole(&root.join(PROPERTIES_FILE), MAX_SETTINGS)?;
-    let mut settings = Properties::of_file(before.as_deref());
+    let mut settings = match &before {
+        Some(bytes) => Properties::parse(bytes),
+        None => Properties::parse(&basic_entries(Some(game))),
+    };
     if world_path(level_name(&settings)).as_deref() == Some(level) {
         return Ok(None);
     }

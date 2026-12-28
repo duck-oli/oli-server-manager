@@ -1,7 +1,8 @@
 //! What the windows of the page of players and of the menu have in common. A
 //! window is about one server, the one it was opened for: it goes when another
-//! one comes to the front. It stays while the account of a name is looked up,
-//! and whoever cancels it meanwhile has asked for nothing.
+//! one comes to the front, or that one cannot be read any more. It stays while
+//! the account of a name is looked up, and whoever cancels it meanwhile has
+//! asked for nothing.
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -34,6 +35,11 @@ pub(super) trait Question: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<Asked<Self>>,
     ) -> AnyElement;
+
+    /// Whether there is nothing left to ask, and the window goes unanswered.
+    fn over(_asked: &Asked<Self>, _cx: &App) -> bool {
+        false
+    }
 }
 
 /// A window that is open.
@@ -66,8 +72,10 @@ pub(super) fn asked<Q: Question>(
         search: None,
         dialog: None,
         _watching: cx.observe_in(model, window, |asked: &mut Asked<Q>, model, window, cx| {
-            let front = model.read(cx).selected().map(|item| item.id.as_str());
-            if front != Some(asked.server.as_str()) {
+            let selected = model.read(cx).selected();
+            let front = selected.filter(|item| item.view().is_some());
+            let front = front.map(|item| item.id.as_str());
+            if front != Some(asked.server.as_str()) || Q::over(asked, cx) {
                 asked.close(window, cx);
             }
             cx.notify();

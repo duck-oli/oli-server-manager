@@ -8,7 +8,10 @@ use gpui_kit::{
     SharedString, Styled as _, Window, div,
 };
 use mcsm_core::people::{Account, is_player_name, lists::List, reason_of};
-use mcsm_ui::{BtnStyle, InputState, checkbox, dialog, tokens::size};
+use mcsm_ui::{
+    BtnStyle, InputState, checkbox, dialog,
+    tokens::{color, size},
+};
 
 use super::{
     text,
@@ -17,6 +20,7 @@ use super::{
 use crate::{
     app::{Act, AppModel},
     pages::object,
+    shell::line,
 };
 
 const REASON: &str = "이유 (안 적어도 됨)";
@@ -53,16 +57,19 @@ fn there(asked: &Asked<Ban>, cx: &App) -> bool {
 
 impl Question for Ban {
     fn draw(asked: &mut Asked<Ban>, _: &mut Window, cx: &mut Context<Asked<Ban>>) -> AnyElement {
-        let wrong = wrong_reason(&asked.what.reason, cx).or_else(|| asked.unfound.clone());
-        let field = named_field(REASON, &asked.what.reason, wrong, asked.searching());
+        let wrong = wrong_reason(&asked.what.reason, cx);
+        let searching = asked.searching();
+        let field = named_field(REASON, &asked.what.reason, wrong, searching);
         let with_ip = there(asked, cx).then(|| {
             let this = cx.entity().downgrade();
-            checkbox("ban-ip", "IP도 밴", asked.what.with_ip).on_change(move |on, _, cx| {
-                let _ = this.update(cx, |asked, cx| {
-                    asked.what.with_ip = on;
-                    cx.notify();
-                });
-            })
+            checkbox("ban-ip", "IP도 밴", asked.what.with_ip)
+                .disabled(searching)
+                .on_change(move |on, _, cx| {
+                    let _ = this.update(cx, |asked, cx| {
+                        asked.what.with_ip = on;
+                        cx.notify();
+                    });
+                })
         });
         div()
             .flex()
@@ -70,6 +77,12 @@ impl Question for Ban {
             .gap(size::DIALOG_GAP)
             .child(field)
             .children(with_ip)
+            // Why no account was found is of the name, not of the reason.
+            .children(asked.unfound.clone().map(|why| {
+                div()
+                    .text_color(color::FAIL)
+                    .child(line("people-ban-unfound", why))
+            }))
             .into_any_element()
     }
 }

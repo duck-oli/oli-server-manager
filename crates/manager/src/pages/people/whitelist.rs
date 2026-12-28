@@ -80,6 +80,17 @@ impl Question for Left {
             .children(said.map(|said| line("people-whitelist-left", said)))
             .into_any_element()
     }
+
+    /// Nobody is missing any more, or the server is off: the switch was not
+    /// turned.
+    fn over(asked: &Asked<Left>, cx: &App) -> bool {
+        let model = asked.model.read(cx);
+        let item = model.servers().iter().find(|item| item.id == asked.server);
+        let view = item.and_then(|item| item.view());
+        let off = view.is_some_and(|view| view.state.is_off());
+        let none = left_out(model, &asked.server, &asked.what.allowed).is_empty();
+        off || (menu::running(model, &asked.server) && none)
+    }
 }
 
 /// Asks what to do with those who are there and not on the list.
@@ -143,11 +154,16 @@ impl PeoplePage {
             (None, None) => "지금은 누구나 접속할 수 있습니다",
         };
         let page = cx.entity().downgrade();
-        let pressed = switch("user-whitelist", TITLE, on)
-            .disabled(busy.is_some() || held.is_some())
-            .on_change(move |on, window, cx| {
-                let _ = page.update(cx, |page, cx| page.switch_whitelist(on, window, cx));
-            });
+        let disabled = busy.is_some() || held.is_some();
+        let pressed = switch("user-whitelist", TITLE, on).disabled(disabled);
+        // Why it cannot be turned is of the switch, not only written beside it.
+        let pressed = match disabled {
+            true => pressed.reason(under),
+            false => pressed,
+        };
+        let pressed = pressed.on_change(move |on, window, cx| {
+            let _ = page.update(cx, |page, cx| page.switch_whitelist(on, window, cx));
+        });
         let words = div()
             .flex_1()
             .min_w_0()

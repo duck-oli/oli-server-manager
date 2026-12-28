@@ -8,12 +8,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use super::{read_file, rewrite};
-use crate::Result;
+use crate::{Result, model::ServerConfig, people::whitelist_by_default};
 
 const FILE: &str = "server.properties";
 const BOM: &[u8] = b"\xEF\xBB\xBF";
-/// What a server without the file is shown, and starts from.
-pub(super) const DEFAULTS: &[u8] = b"server-port=25565\r\n\
+/// The entries of [`basic_entries`], the whitelist off.
+const DEFAULTS: &[u8] = b"server-port=25565\r\n\
 motd=A Minecraft Server\r\n\
 max-players=20\r\n\
 difficulty=easy\r\n\
@@ -21,6 +21,25 @@ gamemode=survival\r\n\
 view-distance=10\r\n\
 white-list=false\r\n\
 online-mode=true\r\n";
+
+/// What a server without the file is shown, and starts from, where it is of
+/// this version of the game: the whitelist is on where the game has it on by
+/// itself, and off where the version is not known.
+pub fn basic_entries(game: Option<&str>) -> Vec<u8> {
+    let mut entries = Properties::parse(DEFAULTS);
+    if game.is_some_and(whitelist_by_default) {
+        entries.set("white-list", "true");
+    }
+    entries.to_bytes()
+}
+
+/// [`basic_entries`] of the server in `server_dir`, whose `server.json` says
+/// what version it is of.
+pub(super) fn basic_of(server_dir: &Path) -> Vec<u8> {
+    let saved = crate::import::read_config(server_dir).ok().flatten();
+    let config = saved.and_then(|bytes| serde_json::from_slice::<ServerConfig>(&bytes).ok());
+    basic_entries(config.as_ref().map(|config| config.game.as_str()))
+}
 
 /// A `server.properties` file.
 #[derive(Debug, Clone)]
@@ -54,9 +73,12 @@ struct Entry {
 
 impl Properties {
     /// The settings that a file with these bytes holds. Without a file they are
-    /// the basic entries.
+    /// the basic entries of a server whose version is not known.
     pub fn of_file(bytes: Option<&[u8]>) -> Properties {
-        Properties::parse(bytes.unwrap_or(DEFAULTS))
+        bytes.map_or_else(
+            || Properties::parse(&basic_entries(None)),
+            Properties::parse,
+        )
     }
 
     pub fn parse(bytes: &[u8]) -> Properties {
@@ -450,7 +472,8 @@ fn escape(text: &str, is_key: bool) -> String {
 /// Reads a server's settings. Without a file this is the basic entries.
 pub fn load(server_dir: &Path) -> Result<Properties> {
     let bytes = read_file(server_dir, FILE)?;
-    Ok(Properties::of_file(bytes.as_deref()))
+    let bytes = bytes.unwrap_or_else(|| basic_of(server_dir));
+    Ok(Properties::parse(&bytes))
 }
 
 /// Puts the user's changes into the file as it is now, so that what the server
@@ -471,7 +494,10 @@ fn save_with(
         server_dir,
         FILE,
         |before| {
-            let mut properties = Properties::parse(before.unwrap_or(DEFAULTS));
+            let mut properties = match before {
+                Some(bytes) => Properties::parse(bytes),
+                None => Properties::parse(&basic_of(server_dir)),
+            };
             for (key, value) in changes {
                 properties.set(key, value);
             }

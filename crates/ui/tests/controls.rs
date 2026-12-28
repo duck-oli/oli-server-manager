@@ -2538,3 +2538,60 @@ fn careful_dialog_focuses_cancel_and_ignores_enter_outside_its_button(cx: &mut T
     step(cx, window, |window, cx| window.press("enter", cx));
     assert_eq!(runs.get(), 1);
 }
+
+#[gpui_kit::test]
+fn a_dialog_that_starts_on_cancel_gives_no_answer_to_an_enter_off_its_buttons(
+    cx: &mut TestAppContext,
+) {
+    let (alone, alones) = counter();
+    let (both, boths) = counter();
+    let window = open(cx, move |_, _| {
+        let (alone, both) = (alone.clone(), both.clone());
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let (alone, both) = (alone.clone(), both.clone());
+            let name = cx.new(|cx| InputState::new(window, cx));
+            dialog("켤까요?")
+                .cancel_first()
+                // Something that has the focus and hands an Enter on.
+                .body(move |_, _| text_input(&name, "이름", Surface::Card))
+                .action("그냥", BtnStyle::Secondary, move |_, _| {
+                    alone.set(alone.get() + 1);
+                    true
+                })
+                .action("함께", BtnStyle::Primary, move |_, _| {
+                    both.set(both.get() + 1);
+                    true
+                })
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let tab_to = |cx: &mut TestAppContext, name: &'static str| {
+        for _ in 0..6 {
+            step(cx, window, |window, cx| window.press("tab", cx));
+            if step(cx, window, |window, _| {
+                window.find_by_label(name).focused() == Some(true)
+            }) {
+                return;
+            }
+        }
+        panic!("could not reach {name} with Tab");
+    };
+
+    step(cx, window, |window, cx| window.click("ask", cx));
+    tab_to(cx, "이름");
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!((alones.get(), boths.get()), (0, 0));
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("함께").is_some(), "it stays open");
+    });
+
+    tab_to(cx, "그냥");
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!((alones.get(), boths.get()), (1, 0));
+
+    step(cx, window, |window, cx| window.click("ask", cx));
+    tab_to(cx, "함께");
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!((alones.get(), boths.get()), (1, 1));
+}
