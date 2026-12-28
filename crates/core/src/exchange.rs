@@ -36,7 +36,7 @@ use crate::files::handles::{
 };
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
-use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic, write_atomic_if};
+use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic_if};
 use crate::{Error, Result};
 
 /// The folder among the app's records in which it is written down what is being
@@ -1485,12 +1485,14 @@ fn exchange(
     }
     for file in &record.files {
         let path = root.join(&file.name);
-        let now = read_whole(&path, MAX_SETTINGS)?;
-        // Not over what someone wrote there meanwhile.
-        if now != file.before {
-            return Err(Error::ChangedOnDisk(path));
-        }
-        write_atomic(&path, &file.after)?;
+        // Not over what someone wrote there meanwhile: asked before each
+        // try, as a program that has the file open may save while this waits
+        // for it to let go.
+        let is_same = || match read_whole(&path, MAX_SETTINGS)? == file.before {
+            true => Ok(()),
+            false => Err(Error::ChangedOnDisk(path.clone())),
+        };
+        write_atomic_if(&path, &file.after, is_same)?;
     }
     Ok(())
 }
@@ -2734,6 +2736,39 @@ mod tests {
         let (told, kept) = swap.recover_naming(|| Ok(()), &|_| {}).unwrap();
         assert_eq!(told, Recovered::TakenBack(Purpose::Core));
         assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn what_is_saved_while_a_file_waits_to_be_written_anew_is_not_written_over() {
+        use std::io::{Seek, SeekFrom, Write};
+        let place = Place::new();
+        let path = place.root.join(PROPERTIES_FILE);
+        std::fs::write(&path, "a=b").unwrap();
+        let swap = place.swap();
+        let (begun, units) = unpacked_for(&swap, Purpose::Restore);
+        let files = vec![Rewritten {
+            name: PROPERTIES_FILE.to_string(),
+            before: Some(b"a=b".to_vec()),
+            after: b"c=d".to_vec(),
+        }];
+        // An editor has the file open, so that nothing takes its place, and
+        // saves while the exchange waits for it to let go.
+        let mut editor = OpenOptions::new();
+        let editor = editor.read(true).write(true).share_mode(3);
+        let mut editor = editor.open(&path).unwrap();
+        let saving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            editor.set_len(0).unwrap();
+            editor.seek(SeekFrom::Start(0)).unwrap();
+            editor.write_all(b"mine").unwrap();
+        });
+        let failed = begun.run(units, files, &free, &|_| {});
+        saving.join().unwrap();
+        assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
+        let now = all_in(&place.root);
+        assert!(now.iter().any(|(_, holds)| holds == "mine"), "{now:?}");
+        assert!(!now.iter().any(|(_, holds)| holds == "c=d"), "{now:?}");
+        assert!(!place.is_unfinished() && !place.has_rest());
     }
 
     #[test]
