@@ -862,6 +862,9 @@ async fn the_nether_of_paper_is_found_by_vanilla() {
         write(&new, &format!("{of_paper}/{name}"), name.as_bytes());
     }
     write(&new, &format!("{of_paper}/raids.dat"), b"stays");
+    // The clock lies at both places, the one Paper does not use at 0.
+    write(&new, &format!("{of_paper}/world_clocks.dat"), b"day 12");
+    write(&new, "world/data/minecraft/world_clocks.dat", b"day 0");
     world.change("new", ServerKind::Vanilla).await.unwrap();
     let now = all_in(&new);
     for name in ["game_rules.dat", "weather.dat", "world_gen_settings.dat"] {
@@ -870,6 +873,20 @@ async fn the_nether_of_paper_is_found_by_vanilla() {
         assert!(!now.contains_key(&format!("{of_paper}/{name}")), "{name}");
     }
     assert!(now.contains_key(&format!("{of_paper}/raids.dat")));
+    let clock = bytes_of(&now, "world/data/minecraft/world_clocks.dat");
+    assert_eq!(clock.as_deref(), Some(&b"day 12"[..]));
+    assert!(!now.contains_key(&format!("{of_paper}/world_clocks.dat")));
+    let is_old =
+        |held: &Option<(Vec<u8>, _)>| held.as_ref().is_some_and(|(held, _)| held == b"day 0");
+    assert!(!now.values().any(is_old));
+    // The one that went is in the backup of before, and comes back with it.
+    let undo = world.backups().undo_of_core("new").expect("there is one");
+    world.backups().undo_core("new", &undo, true).await.unwrap();
+    let now = all_in(&new);
+    let clock = bytes_of(&now, "world/data/minecraft/world_clocks.dat");
+    assert_eq!(clock.as_deref(), Some(&b"day 0"[..]));
+    let clock = bytes_of(&now, &format!("{of_paper}/world_clocks.dat"));
+    assert_eq!(clock.as_deref(), Some(&b"day 12"[..]));
 
     // Where the Nether is at both places nothing is changed, and it is said why
     // before anything is asked for.
@@ -960,12 +977,19 @@ async fn worlds_from_before_a_change_go_back_to_where_the_core_of_now_looks() {
         write(&new, &format!("{of_paper}/{name}"), name.as_bytes());
     }
     write(&new, &format!("{of_paper}/raids.dat"), b"stays");
+    write(&new, &format!("{of_paper}/world_clocks.dat"), b"day 12");
+    write(&new, "world/data/minecraft/world_clocks.dat", b"day 0");
     let auto = worlds_backed_up(&world, "new").await;
     world.change("new", ServerKind::Vanilla).await.unwrap();
     write(&new, "world/data/minecraft/weather.dat", b"since");
+    write(&new, "world/data/minecraft/world_clocks.dat", b"day 40");
     let put_back = backups.restore("new", Tab::Auto, &auto, What::World, true);
     put_back.await.unwrap();
     let now = all_in(&new);
+    // The clock of the backup, from where Paper kept it: one, and whole.
+    let clock = held(&now, "world/data/minecraft/world_clocks.dat");
+    assert_eq!(clock.as_deref(), Some(&b"day 12"[..]));
+    assert!(!now.contains_key(&format!("{of_paper}/world_clocks.dat")));
     for name in ["game_rules.dat", "weather.dat", "world_gen_settings.dat"] {
         let moved = held(&now, &format!("world/data/minecraft/{name}"));
         assert_eq!(moved.as_deref(), Some(name.as_bytes()), "{name}");
@@ -2363,6 +2387,10 @@ fn about_to_change(root: &Path) -> World {
     let of_paper = "world/dimensions/minecraft/overworld/data/minecraft";
     write(&dir, &format!("{of_paper}/game_rules.dat"), b"rules");
     write(&dir, &format!("{of_paper}/weather.dat"), b"weather");
+    // The clock is at both places: whenever it ends there is one whole
+    // clock where the core of then looks, the old two or the new one.
+    write(&dir, &format!("{of_paper}/world_clocks.dat"), b"day 12");
+    write(&dir, "world/data/minecraft/world_clocks.dat", b"day 0");
     world
 }
 
@@ -2559,8 +2587,10 @@ fn changed_since_and_taken_back(ending: bool) {
         // The jar, the folder that came, the rules and a copy of the `server.json`
         // are kept beside. What came and was changed goes to where it was put for
         // it first, the weather goes back, and so do the three files of the core.
+        // The clock goes back to where Paper keeps it, and the one that was
+        // put aside for it comes back.
         assert_eq!(times("KeptBeside"), 4, "{ends:?}");
-        assert_eq!(times("MovedBack"), 7, "{ends:?}");
+        assert_eq!(times("MovedBack"), 9, "{ends:?}");
         for moment in ["Noting", "Concluded", "Unmarked", "Marked", "Cleared"] {
             assert_eq!(times(moment), 1, "{moment}: {ends:?}");
         }

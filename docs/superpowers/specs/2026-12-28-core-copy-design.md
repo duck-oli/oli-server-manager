@@ -90,13 +90,13 @@
 | Vanilla, Fabric, Quilt, Forge, NeoForge | 이 다섯 사이 | 없음 |
 | 위의 다섯 | Paper, Purpur | 없음. 처음 켤 때 스스로 바꾼다 |
 | 위의 다섯 (월드가 26.1 전, `<월드>_nether`나 `<월드>_the_end` 폴더가 이미 있음) | Paper, Purpur | 그 폴더에 `DIM-1`/`DIM1`이 없으면 `<월드>/DIM-1`을 `<월드>_nether/DIM-1`로, `<월드>/DIM1`을 `<월드>_the_end/DIM1`로 옮긴다. 폴더가 이미 있으면 서버가 스스로 옮기지 못하고 새로 시작한다(2026-12-28에 1.20.1로 확인). 폴더가 없는 쪽은 서버에 맡긴다 |
-| Paper, Purpur (월드가 26.1 이상) | 위의 다섯 | `<월드>/dimensions/minecraft/overworld/data/minecraft/`의 `game_rules.dat`, `scheduled_events.dat`, `wandering_trader.dat`, `weather.dat`, `world_gen_settings.dat`를 `<월드>/data/minecraft/`로 옮긴다 |
+| Paper, Purpur (월드가 26.1 이상) | 위의 다섯 | `<월드>/dimensions/minecraft/overworld/data/minecraft/`의 `game_rules.dat`, `scheduled_events.dat`, `wandering_trader.dat`, `weather.dat`, `world_gen_settings.dat`, `world_clocks.dat`를 `<월드>/data/minecraft/`로 옮긴다. `world_clocks.dat`만은 옮길 자리에 이미 있어도(Paper가 0으로 남겨 둔 것) 그 위로 옮기고, 있던 것은 옛 코어와 함께 치운다. 반대쪽으로는 할 일이 없다(Paper가 스스로 가져간다). 2026-12-28에 26.4.1의 Paper와 Purpur로 확인 |
 | Paper, Purpur, Spigot (월드가 26.1 전) | 위의 다섯 | `<월드>_nether/DIM-1`을 `<월드>/DIM-1`로, `<월드>_the_end/DIM1`을 `<월드>/DIM1`로 옮긴다 |
 | Spigot (월드가 26.1 이상) | 다른 종류 | 고를 수 없다. Paper의 안내에 바로 옮길 수 없다고 적혀 있다 |
 | Arclight | 다른 종류, 또는 그 반대 | 안내를 찾지 못했다. 시험해서 정한다 |
 
 - 기준은 `level.dat`에 적힌 월드의 버전이다. 새 게임 버전이 아니다.
-- 옮길 자리에 이미 파일이 있으면 덮어쓰지 않고 그만둔다. 바뀐 것은 없다.
+- 옮길 자리에 이미 파일이 있으면 덮어쓰지 않고 그만둔다. 바뀐 것은 없다. `world_clocks.dat`만 위의 표대로 다르다.
 - **진짜 서버로 확인한 조합만 고를 수 있게 한다.** 나머지는 고를 수 없게 하고 까닭을 적는다. [제안]
 
 ### 되돌리기

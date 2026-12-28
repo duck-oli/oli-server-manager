@@ -607,16 +607,16 @@ fn moved_for_kind(this: &Backups, server: &Server, new: &Path, coming: &Coming) 
         Verdict::Refused(_) => return Err(Error::WorldOfOtherKind),
     };
     let mut made = HashSet::new();
-    // In what a backup holds nothing is put aside for another: a file at
-    // both places is not known to be the world's.
-    if moves.iter().any(|one| one.over) {
-        return Err(Error::WorldOfOtherKind);
-    }
-    for Move { from, to, .. } in moves {
+    for Move { from, to, over } in moves {
         if let Some((folder, _)) = to.rsplit_once('/') {
             make_folders(new, folder, &mut made)?;
         }
         let (from, to) = (path_of(new, &from), path_of(new, &to));
+        // One that goes over another takes its place in one step. What it
+        // replaces here is a copy: the backup holds it still.
+        if !over && to.symlink_metadata().is_ok() {
+            return Err(Error::WorldOfOtherKind);
+        }
         std::fs::rename(&from, &to).map_err(|error| failed(&from, error))?;
         // Nothing is written down yet: an end here leaves what is tidied
         // away at the next start, as while it was unpacked.

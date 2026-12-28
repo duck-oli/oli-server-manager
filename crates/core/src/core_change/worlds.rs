@@ -19,13 +19,15 @@ const FIRST_NEW: &str = "26.1";
 /// changed it on the way, so a world of one of those is not guessed at.
 const LAST_OLD: &str = "1.21.11";
 /// What Paper keeps with the overworld since 26.1, and the five other kinds in the
-/// world itself.
-const DATA_FILES: [(&str, Lands); 5] = [
+/// world itself. Of the clock Paper leaves one at 0 there as well, the only
+/// file that was found at both places with real servers.
+const DATA_FILES: [(&str, Lands); 6] = [
     ("game_rules.dat", Lands::Free),
     ("scheduled_events.dat", Lands::Free),
     ("wandering_trader.dat", Lands::Free),
     ("weather.dat", Lands::Free),
     ("world_gen_settings.dat", Lands::Free),
+    ("world_clocks.dat", Lands::Over),
 ];
 /// The folders beside the world that Paper and Spigot kept the Nether and the
 /// End in before 26.1, and what is in each as the others have it in the world.
@@ -37,7 +39,6 @@ enum Lands {
     /// Nothing: with something there the kind is not changed.
     Free,
     /// One that the other kind made anew, which goes aside with the old core.
-    #[allow(dead_code, reason = "no file is known to need it until it was tried")]
     Over,
 }
 
@@ -58,7 +59,7 @@ pub struct Move {
     pub from: String,
     pub to: String,
     /// Whether it goes over what is at `to`, which is put aside with the old
-    /// core. Any other is moved only to where nothing is.
+    /// core. Any other is moved to where nothing is.
     pub over: bool,
 }
 
@@ -273,7 +274,11 @@ fn moves_among(root: &Path, places: Vec<Move>) -> Result<Verdict> {
             continue;
         }
         match found(root, &place.to)? {
-            Found::Nothing => moves.push(place),
+            // Nothing is put aside where nothing is.
+            Found::Nothing => moves.push(Move {
+                over: false,
+                ..place
+            }),
             Found::There if place.over => moves.push(place),
             Found::There => return Ok(Verdict::Refused(Why::InTheWay(place.to))),
             Found::FileAt(at) => return Ok(Verdict::Refused(Why::InTheWay(at))),
@@ -782,6 +787,40 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_of_paper_goes_over_the_one_that_is_left_in_the_world() {
+        let of_paper = "world/dimensions/minecraft/overworld/data/minecraft/world_clocks.dat";
+        let of_world = "world/data/minecraft/world_clocks.dat";
+        let clock = |over| Move {
+            over,
+            ..moved(of_paper, of_world)
+        };
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        folder.write(of_paper, b"day 12");
+        // Nothing is there to put aside.
+        let alone = Verdict::Moves(vec![clock(false)]);
+        assert_eq!(folder.verdict("world", Paper, Vanilla), alone);
+        // Paper leaves one at 0 where the others keep theirs.
+        folder.write(of_world, b"day 0");
+        let over = Verdict::Moves(vec![clock(true)]);
+        assert_eq!(folder.verdict("world", Purpur, Fabric), over);
+        // No other file may lie at both places.
+        let weather = "world/data/minecraft/weather.dat";
+        folder.write(
+            "world/dimensions/minecraft/overworld/data/minecraft/weather.dat",
+            b"x",
+        );
+        folder.write(weather, b"x");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            Verdict::Refused(Why::InTheWay(weather.to_string()))
+        );
+        // The way back is Paper's own: it takes the clock over as the others.
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        folder.write(of_world, b"day 12");
+        assert_eq!(folder.verdict("world", Vanilla, Paper), Verdict::Fine);
+    }
+
+    #[test]
     fn a_file_that_is_marked_so_goes_over_the_one_that_is_there() {
         let folder = Folder::with_world("world", &fixtures::as_26_4_1());
         folder.write("world/a.dat", b"a");
@@ -799,6 +838,12 @@ mod tests {
             moves_among(&root, vec![place(true)]).unwrap(),
             Verdict::Moves(vec![place(true)])
         );
+        std::fs::remove_file(folder.path("world/data/a.dat")).unwrap();
+        assert_eq!(
+            moves_among(&root, vec![place(true)]).unwrap(),
+            Verdict::Moves(vec![place(false)])
+        );
+        folder.write("world/data/a.dat", b"made anew");
         // Never through a file where a folder has to be.
         folder.write("world/b.dat", b"b");
         let through = Move {
