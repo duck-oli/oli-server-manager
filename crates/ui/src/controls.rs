@@ -716,6 +716,8 @@ struct Place {
     current: Option<usize>,
     count: usize,
     on_select: Option<SelectHandler>,
+    /// Choosing the one that is on is told too.
+    again: bool,
 }
 
 impl Place {
@@ -733,6 +735,7 @@ impl Place {
             current: count.checked_sub(1).map(|last| selected.min(last)),
             count,
             on_select,
+            again: false,
         }
     }
 
@@ -819,8 +822,8 @@ impl Place {
             .on_click(move |_, window, cx| {
                 window.focus(&place.focus, cx);
                 // Asking again for the open tab is told to the caller; a
-                // radio that is on stays on.
-                if role == Role::Tab || ix != place.selected {
+                // radio that is on stays on, told only to who asks for it.
+                if role == Role::Tab || place.again || ix != place.selected {
                     place.select(ix, window, cx);
                 }
             })
@@ -852,6 +855,7 @@ pub struct Segmented {
     name: Option<SharedString>,
     surface: Surface,
     none_chosen: bool,
+    told_again: bool,
     on_select: Option<SelectHandler>,
 }
 
@@ -866,6 +870,7 @@ pub fn segmented(id: impl Into<ElementId>, options: &[&str], selected: usize) ->
         name: None,
         surface: Surface::Card,
         none_chosen: false,
+        told_again: false,
         on_select: None,
     }
 }
@@ -875,6 +880,13 @@ impl Segmented {
     /// have the focus.
     pub fn none_chosen(mut self, none: bool) -> Self {
         self.none_chosen = none;
+        self
+    }
+
+    /// Tells also of the choice that is on when it is asked for again: for a
+    /// caller that may still be looking at another one.
+    pub fn told_again(mut self) -> Self {
+        self.told_again = true;
         self
     }
 
@@ -917,6 +929,10 @@ impl RenderOnce for Segmented {
             place.unset()
         } else {
             place
+        };
+        let place = Place {
+            again: self.told_again,
+            ..place
         };
         let of = self.of.clone();
         let options: Vec<_> = self
