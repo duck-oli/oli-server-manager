@@ -137,6 +137,9 @@ pub enum Error {
     /// Neither Mojang nor Adoptium has this Java.
     #[error("no Java {major} can be downloaded")]
     NoJava { major: u32 },
+    /// A Java of the user's own that the server cannot run with.
+    #[error("Java {has} is too old: Java {needs} is needed")]
+    JavaTooOld { has: u32, needs: u32 },
     /// The program did not answer `-version` the way Java does.
     #[error("{0} is not a Java that can be used")]
     NotJava(PathBuf),
@@ -471,6 +474,7 @@ impl Error {
             Error::BadBundle { .. } => "bad bundle",
             Error::MissingLoader => "missing loader",
             Error::NoJava { .. } => "no java",
+            Error::JavaTooOld { .. } => "java too old",
             Error::NotJava(_) => "not java",
             Error::BadName(_) => "bad name",
             Error::NameUnkept(_) => "name unkept",

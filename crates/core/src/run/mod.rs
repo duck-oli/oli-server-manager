@@ -755,18 +755,18 @@ impl Supervisor {
             (_, vendor) => {
                 let vendor = vendor.unwrap_or(default);
                 let (java, major) = (&self.ctx.java, config.java_major);
-                match java.find(vendor, major, JavaNeed::Run) {
-                    Some(java) => java.exe,
-                    None => {
-                        let http = &self.ctx.http;
-                        let java = java
-                            .ensure(http, vendor, major, JavaNeed::Run, &|_, _| {}, cancel)
-                            .await?;
-                        // Much can have changed since.
-                        settings = self.check(server, ignore_low_memory).await?;
-                        java.exe
-                    }
+                let http = &self.ctx.http;
+                // One that does not run is got anew here, not after the server
+                // has ended: that says nothing of its Java.
+                let prepared = java
+                    .prepare_to_run(http, vendor, major, JavaNeed::Run, cancel)
+                    .await?;
+                let java = java.fetch(http, &prepared, &|_, _| {}, cancel).await?;
+                if prepared.downloads() {
+                    // Much can have changed since.
+                    settings = self.check(server, ignore_low_memory).await?;
                 }
+                java.exe
             }
         };
         let shared = self.shared.program_data.as_deref();

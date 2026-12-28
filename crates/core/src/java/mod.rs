@@ -2,13 +2,15 @@
 //! own Java, `JAVA_HOME` and `PATH` are neither read nor changed.
 //!
 //! One Java is the folder `<java>/<vendor>-<major>-<jre|jdk>`. It is made in
-//! `<name>.tmp` beside it and gets its name only once it is whole.
+//! `<name>.tmp` beside it and gets its name only once it is whole. One that does
+//! not run when a server is to have it is made again the same way.
 
 mod adoptium;
 mod arg_file;
 mod mojang;
 
 use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,6 +38,8 @@ const ADOPTIUM_API: &str = "https://api.adoptium.net";
 const MAX_UNPACKED: u64 = 2 << 30;
 /// Most files and folders of one Java. The largest JDK has a few thousand.
 const MAX_ENTRIES: usize = 20_000;
+/// The list of its files that a Java is given, so that one that went is missed.
+const FILES: &str = "mcsm-files";
 /// How long `java -version` may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 /// How much of each stream of `java -version` is read for the version.
@@ -111,6 +115,8 @@ enum Source {
 enum Choice {
     Installed(JavaHome),
     Download(JavaVendor, Package),
+    /// The installed one does not run, and this is what takes its place.
+    Anew(JavaHome, Package),
 }
 
 /// A Java that `JavaStore::prepare` found or asked its publisher about.
@@ -125,6 +131,11 @@ impl Prepared {
     /// How much there is to download: 0 if the Java is installed.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Whether `fetch` downloads it, which takes a while.
+    pub fn downloads(&self) -> bool {
+        !matches!(self.choice, Choice::Installed(_))
     }
 }
 
@@ -142,6 +153,9 @@ pub struct JavaStore {
     adoptium_api: String,
     /// The downloads under way, by folder name.
     downloads: Downloads,
+    /// The folders whose Java was got anew and did not run either: something of
+    /// this PC is in the way, which the next download would meet too.
+    hopeless: Mutex<HashSet<String>>,
 }
 
 impl JavaStore {
@@ -152,6 +166,7 @@ impl JavaStore {
             mojang_list: mojang::LIST.to_string(),
             adoptium_api: ADOPTIUM_API.to_string(),
             downloads: Downloads::default(),
+            hopeless: Mutex::default(),
         }
     }
 
@@ -212,16 +227,9 @@ impl JavaStore {
         let mut choice = self.choose(http, vendor, major, need, cancel).await?;
         let size = match &mut choice {
             Choice::Installed(_) => 0,
-            Choice::Download(_, package) => match &mut package.source {
-                Source::Mojang(manifest, known) => {
-                    let failed = |source| file_error(&self.root, source);
-                    std::fs::create_dir_all(&self.root).map_err(failed)?;
-                    let folder = tempfile::tempdir_in(&self.root).map_err(failed)?;
-                    let tree = mojang::read(http, manifest, folder.path(), cancel).await?;
-                    known.insert(tree).total
-                }
-                Source::Adoptium(zip) => zip.size.unwrap_or(0),
-            },
+            Choice::Download(_, package) | Choice::Anew(_, package) => {
+                self.size_of(http, package, cancel).await?
+            }
         };
         Ok(Prepared {
             choice,
@@ -229,6 +237,86 @@ impl JavaStore {
             need,
             size,
         })
+    }
+
+    /// `prepare` for a Java that a server is about to be started or made with:
+    /// an installed one that does not run is to be got anew. While a program runs
+    /// from it, or where no new one can be had, it is left and used as it is.
+    pub async fn prepare_to_run(
+        &self,
+        http: &Http,
+        vendor: JavaVendor,
+        major: u32,
+        need: JavaNeed,
+        cancel: &CancellationToken,
+    ) -> Result<Prepared> {
+        let mut prepared = self.prepare(http, vendor, major, need, cancel).await?;
+        if let Choice::Installed(java) = &prepared.choice
+            && let Some((package, size)) = self.anew(http, java, cancel).await?
+        {
+            prepared.choice = Choice::Anew(java.clone(), package);
+            prepared.size = size;
+        }
+        Ok(prepared)
+    }
+
+    /// What takes the place of `java`, and its size, if it does not run.
+    async fn anew(
+        &self,
+        http: &Http,
+        java: &JavaHome,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(Package, u64)>> {
+        let jdk = folder(java.vendor, java.major, Image::Jdk);
+        let (name, need) = match self.root.join(&jdk).join("bin/java.exe") == java.exe {
+            true => (jdk, JavaNeed::Build),
+            false => (folder(java.vendor, java.major, Image::Jre), JavaNeed::Run),
+        };
+        let home = self.root.join(&name);
+        if sound(&home).await || lock(&self.hopeless).contains(&name) || in_use(&home) {
+            return Ok(None);
+        }
+        tracing::warn!(folder = %name, "a Java does not run and is got anew");
+        let asked = async {
+            let package = self.package(http, java.vendor, java.major, need).await?;
+            // Only what takes the same place: `find` would give the broken one.
+            let Some(mut package) = package.filter(|package| package.folder == name) else {
+                return Ok(None);
+            };
+            let size = self.size_of(http, &mut package, cancel).await?;
+            Ok(Some((package, size)))
+        };
+        let asked: Result<_> = cancel
+            .run_until_cancelled(asked)
+            .await
+            .ok_or(Error::Cancelled)?;
+        match asked {
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(error) => {
+                tracing::warn!(kind = error.kind(), "a Java that does not run stays");
+                Ok(None)
+            }
+            found => found,
+        }
+    }
+
+    /// How much there is to download of `package`. Mojang's list is read for that.
+    async fn size_of(
+        &self,
+        http: &Http,
+        package: &mut Package,
+        cancel: &CancellationToken,
+    ) -> Result<u64> {
+        match &mut package.source {
+            Source::Mojang(manifest, known) => {
+                let failed = |source| file_error(&self.root, source);
+                std::fs::create_dir_all(&self.root).map_err(failed)?;
+                let folder = tempfile::tempdir_in(&self.root).map_err(failed)?;
+                let tree = mojang::read(http, manifest, folder.path(), cancel).await?;
+                Ok(known.insert(tree).total)
+            }
+            Source::Adoptium(zip) => Ok(zip.size.unwrap_or(0)),
+        }
     }
 
     /// The other half of `ensure`: downloads what `prepare` found, without
@@ -305,10 +393,23 @@ impl JavaStore {
         match choice {
             Choice::Installed(java) => Ok(java.clone()),
             Choice::Download(vendor, package) => {
-                self.install(http, package, &Progress::new(on), cancel)
+                self.install(http, package, false, &Progress::new(on), cancel)
                     .await?;
                 self.find(*vendor, major, need)
                     .ok_or(Error::NoJava { major })
+            }
+            // The new one takes the name of the old one. Where it cannot, the
+            // old one is what there is.
+            Choice::Anew(java, package) => {
+                let progress = Progress::new(on);
+                match self.install(http, package, true, &progress, cancel).await {
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => {
+                        tracing::warn!(kind = error.kind(), "a Java that does not run stays");
+                    }
+                    Ok(()) => {}
+                }
+                Ok(java.clone())
             }
         }
     }
@@ -350,11 +451,13 @@ impl JavaStore {
         }
     }
 
-    /// Downloads the package, or waits for whoever does.
+    /// Downloads the package, or waits for whoever does. `anew`: in place of an
+    /// installed one that does not run.
     async fn install(
         &self,
         http: &Http,
         package: &Package,
+        anew: bool,
         progress: &Progress<'_>,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -367,10 +470,15 @@ impl JavaStore {
                         lead.report(done, total);
                     };
                     // Another call may have finished it since this one looked.
-                    let result = if java_exe(&self.root.join(&package.folder)).is_file() {
+                    let target = self.root.join(&package.folder);
+                    let there = match anew {
+                        true => sound(&target).await,
+                        false => java_exe(&target).is_file(),
+                    };
+                    let result = if there {
                         Ok(())
                     } else {
-                        self.make(http, package, &lead, &on, cancel).await
+                        self.make(http, package, anew, &lead, &on, cancel).await
                     };
                     // A cancelled download says nothing to the callers waiting:
                     // letting go without a result makes one of them start anew.
@@ -405,6 +513,7 @@ impl JavaStore {
         &self,
         http: &Http,
         package: &Package,
+        anew: bool,
         lead: &Arc<Lead>,
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         cancel: &CancellationToken,
@@ -428,8 +537,63 @@ impl JavaStore {
                 &zip.url,
             ),
         };
-        stage.publish(url, cancel).await
+        // The one that is there goes only for one that does run.
+        if anew && !runs(&java_exe(&stage.home)).await {
+            lock(&self.hopeless).insert(package.folder.clone());
+            return Err(Error::NotJava(java_exe(&stage.target)));
+        }
+        stage.publish(url, anew, cancel).await
     }
+}
+
+/// Whether the Java in the folder `home` has all its files and tells its version.
+async fn sound(home: &Path) -> bool {
+    let whole = match std::fs::read_to_string(home.join(FILES)) {
+        Ok(list) => list.lines().all(|file| home.join(file).is_file()),
+        // Got before lists were written.
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    };
+    whole && runs(&java_exe(home)).await
+}
+
+async fn runs(java_exe: &Path) -> bool {
+    let mut command = std::process::Command::new(java_exe);
+    own_environment(&mut command, java_exe);
+    command.arg("-version");
+    ask_version(java_exe, command).await.is_ok()
+}
+
+/// Whether a program runs from the Java in `home`: what Windows has loaded cannot
+/// be opened to be written to. Nothing is written.
+fn in_use(home: &Path) -> bool {
+    files_under(home).unwrap_or_default().iter().any(|file| {
+        let loaded = file.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("dll")
+        });
+        loaded
+            && OpenOptions::new()
+                .write(true)
+                .open(file)
+                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+    })
+}
+
+/// The files in `dir` and in the folders in it. Links are not followed.
+fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// Keeps the settings of the PC's own Java from `command`, which runs `java_exe`.
@@ -711,9 +875,23 @@ impl Stage {
         Ok(stage)
     }
 
+    /// Writes down which files the Java has, see [`sound`].
+    fn list_files(&self) -> Result<()> {
+        let failed = |source| file_error(&self.home, source);
+        let mut list = String::new();
+        for file in files_under(&self.home).map_err(failed)? {
+            if let Ok(within) = file.strip_prefix(&self.home) {
+                list.push_str(&within.to_string_lossy());
+                list.push('\n');
+            }
+        }
+        std::fs::write(self.home.join(FILES), list).map_err(failed)
+    }
+
     /// Gives the Java its name, replacing a broken one, unless cancelled first.
-    /// `url` is where it came from.
-    async fn publish(&self, url: &str, cancel: &CancellationToken) -> Result<()> {
+    /// `url` is where it came from. `anew`: the one that has the name makes way
+    /// only if nothing runs from it, and comes back if the new one cannot have it.
+    async fn publish(&self, url: &str, anew: bool, cancel: &CancellationToken) -> Result<()> {
         if !java_exe(&self.home).is_file() {
             return Err(Error::BadAnswer {
                 url: url.to_string(),
@@ -724,8 +902,27 @@ impl Stage {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        self.list_files()?;
         refuse_server(&self.state, &self.target)?;
-        remove(&self.target)?;
+        // Removed with the rest of the folder it is made in.
+        let aside = self.tmp.join("broken");
+        if anew {
+            let busy = || file_error(&self.target, io::ErrorKind::ResourceBusy.into());
+            if in_use(&self.target) {
+                return Err(busy());
+            }
+            std::fs::rename(&self.target, &aside).map_err(|_| busy())?;
+        } else {
+            remove(&self.target)?;
+        }
+        let named = self.take_name(cancel).await;
+        if named.is_err() && anew && std::fs::rename(&aside, &self.target).is_err() {
+            tracing::warn!("a Java that was there is lost");
+        }
+        named
+    }
+
+    async fn take_name(&self, cancel: &CancellationToken) -> Result<()> {
         let mut tries = 1;
         loop {
             if cancel.is_cancelled() {
@@ -931,7 +1128,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let result = stage.publish("url", &cancel).await;
+        let result = stage.publish("url", false, &cancel).await;
 
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         assert_eq!(std::fs::read(old).unwrap(), b"the old one");
@@ -952,7 +1149,7 @@ mod tests {
             .unwrap();
         let cancel = CancellationToken::new();
         {
-            let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
+            let mut publishing = std::pin::pin!(stage.publish("url", false, &cancel));
             // Publishing waits only after a rename that failed, so one poll
             // that does not end it says that there was one.
             let first = std::future::poll_fn(|context| {

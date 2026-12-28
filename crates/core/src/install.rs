@@ -225,6 +225,26 @@ struct Making<'a> {
     cancel: &'a CancellationToken,
 }
 
+/// A Java of the user's own, and the version it says it is.
+struct Own {
+    path: PathBuf,
+    major: u32,
+}
+
+/// The file of a Java of the user's own for a core that runs with Java `needs`.
+/// No new server is made with one that is too old for it: it could not be
+/// started. For a server there is already, `name` is `None`, and the user was
+/// told.
+fn fit(own: Option<Own>, needs: u32, name: Option<&str>) -> Result<Option<PathBuf>> {
+    match own {
+        Some(own) if name.is_some() && own.major < needs => Err(Error::JavaTooOld {
+            has: own.major,
+            needs,
+        }),
+        own => Ok(own.map(|own| own.path)),
+    }
+}
+
 /// The Java an install works with.
 struct Javas {
     /// Sets the server up: with BuildTools, the one that builds.
@@ -375,7 +395,7 @@ impl<'a> Install<'a> {
         write_atomic(&eula, b"eula=true\n")?;
         write_config(stage.dir(), &config)?;
         // After it: a server without settings starts from those of its version.
-        write_port(stage.dir(), &config.id, port.port());
+        write_port(stage.dir(), port.port())?;
         noted(&config)?;
         let server = stage
             .publish(&tools.store, &self.req.name, making.cancel)
@@ -407,10 +427,10 @@ impl Making<'_> {
         };
         // First of all: with a Java that does not work nothing else is of use.
         let own = match &want.java {
-            JavaChoice::Custom { path } => {
-                probe(path).await?;
-                Some(path.clone())
-            }
+            JavaChoice::Custom { path } => Some(Own {
+                major: probe(path).await?,
+                path: path.clone(),
+            }),
             _ => None,
         };
         let key = CoreKey {
@@ -444,11 +464,12 @@ impl Making<'_> {
     async fn finish_kept(
         &self,
         list: CoreList,
-        own: Option<PathBuf>,
+        own: Option<Own>,
         stage: &Stage,
         name: Option<&str>,
     ) -> Result<Gathered> {
         self.check_launch(&list.launch, stage, name)?;
+        let own = fit(own, list.java_major, name)?;
         let java = self
             .download(list.java_major, own, None, stage.dir())
             .await?;
@@ -472,13 +493,14 @@ impl Making<'_> {
         plan: InstallPlan,
         key: CoreKey,
         published: Option<String>,
-        own: Option<PathBuf>,
+        own: Option<Own>,
         stage: &Stage,
         name: Option<&str>,
     ) -> Result<Gathered> {
         if let Some(name) = name {
             self.check_length(&plan, stage, name)?;
         }
+        let own = fit(own, plan.java_major, name)?;
         let java = self
             .download(plan.java_major, own, Some(&plan), stage.dir())
             .await?;
@@ -811,7 +833,9 @@ impl Making<'_> {
         }
         let mut javas = Vec::new();
         for (vendor, need) in needs {
-            let prepared = java.prepare(http, vendor, major, need, self.cancel).await?;
+            let prepared = java
+                .prepare_to_run(http, vendor, major, need, self.cancel)
+                .await?;
             javas.push((prepared, vendor));
         }
         Ok(javas)
@@ -979,21 +1003,14 @@ fn published(plan: &InstallPlan) -> Option<String> {
 }
 
 /// Puts the port into the settings of a new server, unless they name it
-/// already: the usual one is what a server takes without being told. A server
-/// whose settings cannot be written keeps what they name, and is installed all
-/// the same.
-fn write_port(dir: &Path, id: &str, port: u16) {
-    if listed_port(dir) == port {
-        return;
+/// already: the usual one is what a server takes without being told. Without it
+/// there is no server: it would keep a port that another one has.
+fn write_port(dir: &Path, port: u16) -> Result<()> {
+    if listed_port(dir) != port {
+        let change = BTreeMap::from([("server-port".to_string(), port.to_string())]);
+        save_changes(dir, &change)?;
     }
-    let change = BTreeMap::from([("server-port".to_string(), port.to_string())]);
-    if let Err(error) = save_changes(dir, &change) {
-        let kind = match &error {
-            Error::Io { source, .. } => Some(source.kind()),
-            _ => None,
-        };
-        tracing::warn!(server = id, ?kind, "cannot write the port of a new server");
-    }
+    Ok(())
 }
 
 /// Copies a file to where nothing is.
@@ -1285,16 +1302,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("server.properties");
         // The usual one is what a server takes without being told.
-        write_port(dir.path(), "a", DEFAULT_PORT);
+        write_port(dir.path(), DEFAULT_PORT).unwrap();
         assert!(!file.exists());
 
         let theirs = "# as it came\nserver-port=25570\n";
         std::fs::write(&file, theirs).unwrap();
-        write_port(dir.path(), "a", 25570);
+        write_port(dir.path(), 25570).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
         // Settings that name another port do not keep it because the usual one
         // was chosen.
-        write_port(dir.path(), "a", DEFAULT_PORT);
+        write_port(dir.path(), DEFAULT_PORT).unwrap();
         assert_eq!(listed_port(dir.path()), DEFAULT_PORT);
     }
 

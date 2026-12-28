@@ -238,6 +238,14 @@ pub fn explain(e: &Error) -> Notice {
             format!("받을 수 있는 Java {major}이(가) 없습니다."),
             "Java 제공처를 바꾸거나 이 PC의 Java를 직접 고르세요.",
         ),
+        // As the form says it of the same Java.
+        Error::JavaTooOld { has, needs } => Notice::new(
+            format!(
+                "Java {has}입니다. 이 버전에는 Java {needs}{} 필요합니다.",
+                subject(needs)
+            ),
+            "Java를 다시 고르세요.",
+        ),
         Error::NotJava(_) => n(
             "고른 파일은 쓸 수 있는 Java가 아닙니다.",
             "java.exe 파일을 다시 고르세요.",

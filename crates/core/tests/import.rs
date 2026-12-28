@@ -1,6 +1,10 @@
 //! Adding a server folder that is already there. Every jar here is a small zip
 //! with the names that the publishers' files have; nothing is ever started.
 
+// Only the program is wanted of it.
+#[allow(dead_code)]
+mod fake;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -130,11 +134,11 @@ impl World {
         world
     }
 
-    /// Puts a file where an installed Java would be.
+    /// Puts a Java that runs where an installed one would be.
     fn java(&self, folder: &str) {
         let exe = self.paths.java.join(folder).join("bin").join("java.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(exe, "").unwrap();
+        std::fs::write(exe, fake::fake_server()).unwrap();
     }
 
     /// The temporary folder spelled the way the store spells folders.
@@ -1636,6 +1640,46 @@ async fn java_comes_from_the_jar_or_the_version() {
     req.kind = ServerKind::Fabric;
     let added = world.import(req).await.0.unwrap();
     assert_eq!(added.config.java_major, 17);
+}
+
+#[tokio::test]
+async fn a_java_of_the_users_own_that_is_too_old_adds_no_server() {
+    let world = World::new().await;
+    let own = world.root().join("own.exe");
+    // It says that it is Java 25.
+    std::fs::write(&own, fake::fake_server()).unwrap();
+    let dir = world.folder("a", &[("server.jar", &paperclip("paper", GAME, 26))]);
+    let mut req = request(&dir, jar_launch("server.jar"));
+    req.java = JavaChoice::Custom { path: own };
+
+    let (result, _) = world.import(req).await;
+
+    assert!(
+        matches!(result, Err(Error::JavaTooOld { has: 25, needs: 26 })),
+        "{result:?}"
+    );
+    assert_eq!(world.listed(), []);
+    for written in ["server.json", "eula.txt"] {
+        assert!(!dir.join(written).exists(), "{written}");
+    }
+}
+
+#[tokio::test]
+async fn adding_a_server_asks_for_java_anew_when_the_one_there_does_not_run() {
+    let world = World::new().await;
+    let java = world.paths.java.join("mojang-25-jre/bin/java.exe");
+    std::fs::write(java, "no program").unwrap();
+    let (_dir, req) = paper_folder(&world, "a");
+
+    // No publisher has it here.
+    world.import(req).await.0.ok();
+
+    let asked = world.server.received_requests().await.unwrap();
+    assert!(
+        asked
+            .iter()
+            .any(|request| request.url.path() == "/all.json")
+    );
 }
 
 /// A jar in a folder below is not one that is offered, and is still read.

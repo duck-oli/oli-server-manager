@@ -1784,6 +1784,40 @@ async fn a_start_that_is_let_go_can_be_made_again() {
 }
 
 #[tokio::test]
+async fn a_start_asks_for_java_anew_when_the_one_there_does_not_run() {
+    let world = World::new().await;
+    world.add("a", "");
+    std::fs::write(java_exe(&world.paths), "no program").unwrap();
+
+    // No publisher has it here, so the start fails as before.
+    let started = world.start("a").await;
+
+    assert!(started.is_err(), "{started:?}");
+    assert!(!world.http.received_requests().await.unwrap().is_empty());
+}
+
+/// Why a server ended says nothing of its Java.
+#[tokio::test]
+async fn a_server_that_ended_badly_does_not_have_java_got_anew() {
+    let world = World::new().await;
+    let dir = world.add("a", "--exit-before-ready");
+    world.start("a").await.unwrap();
+    world.until("a", RunState::is_off).await;
+
+    world.start("a").await.unwrap();
+    world.until("a", RunState::is_off).await;
+
+    assert_eq!(
+        runs(&dir)
+            .iter()
+            .filter(|(what, _)| what == "start")
+            .count(),
+        2
+    );
+    assert!(world.http.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_running_server_stays_listed() {
     let world = World::new().await;
     let dir = world.add("a", "");

@@ -428,6 +428,7 @@ fn every_error() -> Vec<Error> {
         Error::MissingLoader,
         Error::NoJava { major: 25 },
         Error::NotJava(path()),
+        Error::JavaTooOld { has: 17, needs: 25 },
         Error::BadName("con".into()),
         Error::NameUnkept("world/a.".into()),
         Error::NamesAlike("world/i.dat".into()),
