@@ -704,6 +704,11 @@ fn undone(this: &Backups, job: &Job, id: &str, agreed: &Undo, may_stop: bool) ->
         }),
     };
     let done = restore(this, job, id, asked, may_stop);
+    if done.is_ok() {
+        // As after any whole backup that is put back: the world is the one
+        // of before the change, whatever became of a run since.
+        this.supervisor.has_other_world(id, false);
+    }
     let _ = settle(this, id);
     done
 }

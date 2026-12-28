@@ -1187,6 +1187,33 @@ async fn undoing_brings_back_the_core_and_the_world() {
 }
 
 #[tokio::test]
+async fn a_world_that_an_undo_brought_back_is_in_order_again() {
+    let world = World::new();
+    let dir = world.add_fake("a");
+    write(&dir, "world/level.dat", &level(Some(GAME)));
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let undo = world.backups().undo_of_core("a").expect("there is one");
+    // Whether the list of an automatic backup says that the world may be
+    // half written.
+    let says = |id: &str| {
+        let dir = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+        let list = dir.join("auto").join("lists").join(format!("{id}.json"));
+        fs::read_to_string(list)
+            .unwrap()
+            .contains(r#""unclean":true"#)
+    };
+    // The run with the new core does not end in order.
+    world.run("a").await;
+    world.place.supervisor.kill("a").unwrap();
+    world.until("a", |state| state.is_off()).await;
+    assert!(says(&worlds_backed_up(&world, "a").await));
+
+    // The world of before the change was backed up while the server was off.
+    world.backups().undo_core("a", &undo, true).await.unwrap();
+    assert!(!says(&worlds_backed_up(&world, "a").await));
+}
+
+#[tokio::test]
 async fn the_undo_is_gone_with_its_backup_and_waits_for_a_drive() {
     let world = World::new();
     world.add("a");
@@ -1704,6 +1731,32 @@ async fn a_server_that_is_copied_gets_no_other_core_and_not_its_old_one() {
     assert_eq!(world.backups().undo_of_core("a"), Some(undo.clone()));
     world.backups().undo_core("a", &undo, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Paper);
+}
+
+#[tokio::test]
+async fn a_copy_settles_what_is_noted_of_the_core_before_it_reads_it() {
+    let world = World::new();
+    world.add("a");
+    world.note("a", &[("server.jar", b"the old jar")]);
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let undo = world.backups().undo_of_core("a").expect("there is one");
+    // The change is taken back while something keeps its notes from being
+    // settled.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(world.undo_file("a"))
+        .unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
+    assert!(world.pending_file("a").exists());
+    drop(held);
+
+    let job = begin_copy(&world, "a");
+    let ended = copied(&world, job).await;
+    assert!(matches!(ended, JobState::Done), "{ended:?}");
+    // Nothing is left to settle, so what it read is the note as it stays.
+    assert!(!world.pending_file("a").exists());
+    assert!(!world.undo_file("a").exists());
 }
 
 #[tokio::test]
