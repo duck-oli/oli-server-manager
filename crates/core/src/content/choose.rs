@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use tokio::time::Instant;
 
-use super::list::{Look, fit_of, known, takes, within};
+use super::list::{Look, NEWEST_FOR, fit_of, known, takes, within};
 use super::modrinth::{Channel, How, Need, Project, Version};
-use super::{Contents, Held, Item, ItemId, Kind, Known, lock};
+use super::{Contents, Fit, Held, Item, ItemId, Kind, Known, Wait, lock};
 use crate::model::Server;
+use crate::provider::bad_answer;
 use crate::{Error, Result};
 
 /// How long choosing may take as a whole, however many questions it takes.
@@ -29,6 +31,9 @@ const KINDS: [Kind; 3] = [Kind::Mod, Kind::Plugin, Kind::DataPack];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub puts: Vec<Put>,
+    /// What is there and off, and is turned on because it is needed. One that a
+    /// put takes the place of is among them if something else needs it.
+    pub on: Vec<ItemId>,
     /// The titles of what comes along because something of `puts` needs it.
     pub along: Vec<String>,
     pub clashes: Vec<Clash>,
@@ -57,11 +62,19 @@ pub struct Clash {
 }
 
 /// The newest release, a beta if there is none, and an alpha if there is neither.
-/// With `betas`, a beta counts as much as a release.
+/// With `betas`, a beta counts as much as a release. Of two of one second the
+/// release is taken before the beta, and that before the alpha.
 pub fn best(versions: &[Version], betas: bool) -> Option<&Version> {
     let newest = |taken: &dyn Fn(Channel) -> bool| {
         let of = versions.iter().filter(|version| taken(version.channel));
-        of.max_by_key(|version| version.published)
+        of.max_by_key(|version| {
+            let rank = match version.channel {
+                Channel::Release => 2,
+                Channel::Beta => 1,
+                Channel::Alpha => 0,
+            };
+            (version.published, rank)
+        })
     };
     newest(&|channel| channel == Channel::Release || betas && channel == Channel::Beta)
         .or_else(|| newest(&|channel| channel == Channel::Beta))
@@ -72,18 +85,55 @@ pub fn best(versions: &[Version], betas: bool) -> Option<&Version> {
 struct Here {
     item: Item,
     kind: Kind,
-    /// What is noted of it, if Modrinth knows which version it is.
+    /// What is noted of the file.
     known: Option<Known>,
 }
 
-/// The one of this kind that is of the project, one that is on before one that
-/// is off.
-fn of_project<'a>(here: &'a [Here], project: &str, kind: Kind) -> Option<&'a Here> {
-    let of = here.iter().filter(|here| {
+/// The place in `here` of the one of this kind that is of the project: one that
+/// is on, else one that a put takes the place of, else one that is off.
+fn of_project(here: &[Here], puts: &[Put], project: &str, kind: Kind) -> Option<usize> {
+    let of = here.iter().enumerate().filter(|(_, here)| {
         let known = here.known.as_ref();
         here.kind == kind && known.and_then(|known| known.project.as_deref()) == Some(project)
     });
-    of.min_by_key(|here| !here.item.on)
+    of.min_by_key(|(_, here)| {
+        let replaced = puts
+            .iter()
+            .any(|put| put.over.as_ref() == Some(&here.item.at));
+        (!here.item.on, !replaced)
+    })
+    .map(|(at, _)| at)
+}
+
+/// Whether what is put in runs: it takes no place, or that of one that is on or
+/// is turned on.
+fn runs(put: &Put, here: &[Here], on: &[usize]) -> bool {
+    let Some(over) = &put.over else { return true };
+    let mut replaced = here.iter().enumerate();
+    replaced.any(|(at, here)| here.item.at == *over && (here.item.on || on.contains(&at)))
+}
+
+/// What is gone through for what it needs.
+enum Node {
+    /// One that is put in, by its place among the puts.
+    Put(usize),
+    /// The same once more: what was to stay off is turned on.
+    Woken(usize),
+    /// One that is there and is turned on, by its place in `here`.
+    On(usize),
+}
+
+/// Turns on the one at `at`, if it is off: `on` gets it, and `next` what it needs
+/// in turn.
+fn wake(at: usize, here: &[Here], puts: &[Put], on: &mut Vec<usize>, next: &mut Vec<Node>) {
+    if here[at].item.on || on.contains(&at) {
+        return;
+    }
+    on.push(at);
+    let replacing = puts
+        .iter()
+        .position(|put| put.over.as_ref() == Some(&here[at].item.at));
+    next.push(replacing.map_or(Node::On(at), Node::Woken));
 }
 
 /// Something that is needed and not there.
@@ -92,13 +142,15 @@ struct Want {
     version: Option<String>,
     /// The kind of what needs it.
     kind: Kind,
+    /// Something that needs it runs.
+    runs: bool,
 }
 
 /// What was found for a [`Want`].
 enum Got {
     Version(Kind, Box<Version>),
-    /// It is there as another kind than that of what needs it.
-    There,
+    /// It is there as another kind than that of what needs it, at this place.
+    There(usize),
     Nothing,
 }
 
@@ -130,7 +182,7 @@ impl Contents {
                 .into_iter()
                 .find(|listed| listed.id == project || listed.slug == project)
                 .ok_or(Error::HttpStatus(404))?;
-            let there = of_project(&here, &listed.id, kind);
+            let there = of_project(&here, &[], &listed.id, kind).map(|at| &here[at]);
             let same = |there: &Here| {
                 let noted = there
                     .known
@@ -174,6 +226,8 @@ impl Contents {
             let held = self.held(id);
             let _turn = held.asking.lock().await;
             let (look, _) = self.recognise_in_turn(id, &held).await?;
+            // An answer about the newest that was fresh when this began will do.
+            let asking = Instant::now();
             let mut unusable = None;
             for (kind, entries) in &look.found {
                 let wanted = entries
@@ -197,19 +251,31 @@ impl Contents {
             let mut updates = Vec::new();
             {
                 let memory = lock(&held.memory);
+                // Not answered about is not the same as up to date.
+                let unanswered = |path: &str| bad_answer(path, "not answered about");
                 for here in picked {
                     let Some(known) = &here.known else { continue };
-                    let fit = fit_of(&look.server, here.kind);
-                    let offer = memory.newer.get(&(here.kind, known.sha512));
-                    let offer = offer.filter(|offer| Some(&offer.fit) == fit.as_ref());
-                    // Not answered about: that is not the same as up to date.
-                    if offer.is_none()
-                        && let Some(error) = unusable.take()
-                    {
-                        return Err(error);
+                    if known.version.is_none() {
+                        if memory.waits(&Wait::Version(known.sha512)) {
+                            return Err(unanswered("version_files"));
+                        }
+                        // Modrinth does not know it: it is one's own.
+                        continue;
                     }
-                    let newer = offer.and_then(|offer| offer.version.as_ref());
-                    if let Some(version) = newer.filter(|_| here.item.newer.is_some())
+                    let Some(fit) = fit_of(&look.server, here.kind) else {
+                        continue;
+                    };
+                    let offer = memory.newer.get(&(here.kind, known.sha512));
+                    let offer = offer.filter(|offer| {
+                        offer.fit == fit && asking.duration_since(offer.at) < NEWEST_FOR
+                    });
+                    let waits = memory.waits(&Wait::Newest(here.kind, known.sha512));
+                    let Some(offer) = offer.filter(|_| !waits) else {
+                        let error = unusable.take();
+                        return Err(error.unwrap_or_else(|| unanswered("version_files/update")));
+                    };
+                    if let Some(version) = offer.version.as_ref()
+                        && here.item.newer.is_some()
                         && projects.insert((version.project.clone(), here.kind))
                     {
                         updates.push((here, version.clone()));
@@ -283,10 +349,7 @@ impl Contents {
                 let record = contents.record(&id, &mut memory);
                 here.extend(items.into_iter().map(|item| {
                     let of = entries.iter().find(|entry| entry.at == item.at.as_str());
-                    let known = of
-                        .and_then(|entry| known(record, entry))
-                        .filter(|known| known.version.is_some())
-                        .cloned();
+                    let known = of.and_then(|entry| known(record, entry)).cloned();
                     Here {
                         item,
                         kind: *kind,
@@ -319,37 +382,71 @@ impl Contents {
     ) -> Result<Choice> {
         let chosen = puts.len();
         let mut missing = Vec::new();
-        // By project and the kind of what needs it, so that a circle ends.
-        let mut seen: HashSet<(String, Kind)> = puts
+        // What is off and turned on, by its place in `here`.
+        let mut on = Vec::new();
+        // By project and kind, so that a circle ends: what was looked for, and
+        // where it is if it is there as another kind.
+        let mut found: HashMap<(String, Kind), Option<usize>> = puts
             .iter()
-            .map(|put| (put.version.project.clone(), put.kind))
+            .map(|put| ((put.version.project.clone(), put.kind), None))
             .collect();
         // Level by level: what the last level brought in may need more.
-        let mut level = 0;
+        let mut level: Vec<Node> = (0..chosen).map(Node::Put).collect();
         for depth in 1.. {
-            let mut wanted = Vec::new();
-            for put in &puts[level..] {
-                let needs = put.version.needs.iter();
-                for need in needs.filter(|need| need.how == How::Required) {
+            let mut wanted: Vec<Want> = Vec::new();
+            let mut places = HashMap::new();
+            let mut next = Vec::new();
+            for node in level {
+                let (needs, kind, running) = match node {
+                    Node::Put(at) | Node::Woken(at) => {
+                        let put = &puts[at];
+                        (&put.version.needs[..], put.kind, runs(put, here, &on))
+                    }
+                    Node::On(at) => {
+                        let known = here[at].known.as_ref();
+                        let needs = known.map_or(&[][..], |known| &known.needs);
+                        (needs, here[at].kind, true)
+                    }
+                };
+                for need in needs.iter().filter(|need| need.how == How::Required) {
                     let Some(project) = &need.project else {
-                        missing.push(String::new());
+                        // Counted when it was gone through the first time.
+                        if !matches!(node, Node::Woken(_)) {
+                            missing.push(String::new());
+                        }
                         continue;
                     };
-                    if of_project(here, project, put.kind).is_none()
-                        && seen.insert((project.clone(), put.kind))
-                    {
-                        wanted.push(Want {
-                            project: project.clone(),
-                            version: need.version.clone(),
-                            kind: put.kind,
-                        });
+                    let there = match of_project(here, &puts, project, kind) {
+                        Some(at) => Some(at),
+                        None => {
+                            let key = (project.clone(), kind);
+                            if let Some(&place) = places.get(&key) {
+                                let want: &mut Want = &mut wanted[place];
+                                want.runs |= running;
+                                continue;
+                            }
+                            let Some(&there) = found.get(&key) else {
+                                places.insert(key.clone(), wanted.len());
+                                found.insert(key, None);
+                                wanted.push(Want {
+                                    project: project.clone(),
+                                    version: need.version.clone(),
+                                    kind,
+                                    runs: running,
+                                });
+                                continue;
+                            };
+                            there
+                        }
+                    };
+                    if let Some(at) = there.filter(|_| running) {
+                        wake(at, here, &puts, &mut on, &mut next);
                     }
                 }
             }
-            if wanted.is_empty() {
+            if wanted.is_empty() && next.is_empty() {
                 break;
             }
-            level = puts.len();
 
             let room = match depth <= DEPTH {
                 true => MOST.saturating_sub(taken),
@@ -369,41 +466,60 @@ impl Contents {
             };
             missing.extend(beyond.iter().map(title));
 
-            let got: Vec<(Want, Result<Got>)> = futures_util::stream::iter(wanted)
-                .map(|want| {
+            // As they are answered, so that the first error ends the asking.
+            let puts_now = &puts;
+            let mut asking = futures_util::stream::iter(wanted.into_iter().enumerate())
+                .map(|(place, want)| {
                     let is_listed = listed.contains_key(&want.project);
                     async move {
                         let got = match is_listed {
-                            true => self.find(server, here, &want).await,
+                            true => self.find(server, here, puts_now, &want).await,
                             false => Ok(Got::Nothing),
                         };
-                        (want, got)
+                        (place, want, got)
                     }
                 })
-                .buffered(AT_ONCE)
-                .collect()
-                .await;
-            for (want, got) in got {
-                match got? {
+                .buffer_unordered(AT_ONCE);
+            let mut answered = Vec::new();
+            while let Some((place, want, got)) = asking.next().await {
+                answered.push((place, want, got?));
+            }
+            drop(asking);
+            answered.sort_by_key(|(place, ..)| *place);
+
+            for (_, want, got) in answered {
+                match got {
                     Got::Version(kind, version) => {
-                        let in_already = puts
-                            .iter()
-                            .any(|put| put.kind == kind && put.version.project == want.project);
+                        found.entry((want.project.clone(), kind)).or_default();
+                        let in_already = puts.iter().any(|put| put.version.project == want.project);
                         if let Some(listed) = listed.get(&want.project)
                             && !in_already
                         {
+                            next.push(Node::Put(puts.len()));
                             puts.push(Put::of(kind, *version, listed.clone(), None));
                         }
                     }
-                    Got::There => {}
+                    Got::There(at) => {
+                        found.insert((want.project.clone(), want.kind), Some(at));
+                        found.insert((want.project, here[at].kind), Some(at));
+                        if want.runs {
+                            wake(at, here, &puts, &mut on, &mut next);
+                        }
+                    }
                     Got::Nothing => missing.push(title(&want)),
                 }
             }
+            level = next;
         }
 
-        let along = puts[chosen..].iter().map(|put| put.title.clone()).collect();
-        let clashes = clashes(&puts, here);
+        let along = puts[chosen..]
+            .iter()
+            .map(|put| put.title.clone())
+            .chain(on.iter().map(|&at| here[at].item.name.clone()))
+            .collect();
+        let clashes = clashes(&puts, here, &on);
         Ok(Choice {
+            on: on.iter().map(|&at| here[at].item.at.clone()).collect(),
             puts,
             along,
             clashes,
@@ -411,28 +527,58 @@ impl Contents {
         })
     }
 
-    /// The version that comes in for a need: of the kind of what needs it, or,
-    /// with none of that kind, of another one the server takes. The version the
-    /// need names is taken if it is one of those.
-    async fn find(&self, server: &Server, here: &[Here], want: &Want) -> Result<Got> {
-        let others = KINDS.into_iter().filter(|kind| *kind != want.kind);
-        for kind in std::iter::once(want.kind).chain(others) {
-            if kind != want.kind && of_project(here, &want.project, kind).is_some() {
-                return Ok(Got::There);
-            }
+    /// The version that comes in for a need, of the kind of what needs it. A mod
+    /// or a plugin and a data pack stand in for one another, but only for a
+    /// project that has nothing of the first kind for any game. The version the
+    /// need names is taken if it is one of those that fit.
+    async fn find(&self, server: &Server, here: &[Here], puts: &[Put], want: &Want) -> Result<Got> {
+        let Some(fit) = fit_of(server, want.kind) else {
+            return Ok(Got::Nothing);
+        };
+        if let Some(version) = self.fitting(want, &fit).await? {
+            return Ok(Got::Version(want.kind, Box::new(version)));
+        }
+        let of_any_game = self.modrinth.versions_of_any_game(&want.project, &fit);
+        let made_so = within(of_any_game).await?.iter().any(|version| {
+            let mut loaders = version.loaders.iter();
+            version.project == want.project
+                && loaders.any(|loader| fit.loaders.contains(&loader.as_str()))
+                && version.environment.as_deref() != Some("client_only")
+        });
+        if made_so {
+            return Ok(Got::Nothing);
+        }
+        let others: &[Kind] = match want.kind {
+            Kind::Mod | Kind::Plugin => &[Kind::DataPack],
+            Kind::DataPack => &[Kind::Mod, Kind::Plugin],
+        };
+        // What is there as any of them counts before any of them is asked for.
+        let there = others
+            .iter()
+            .filter_map(|&kind| of_project(here, puts, &want.project, kind))
+            .min_by_key(|&at| !here[at].item.on);
+        if let Some(at) = there {
+            return Ok(Got::There(at));
+        }
+        for &kind in others {
             let Some(fit) = fit_of(server, kind) else {
                 continue;
             };
-            let mut versions = within(self.modrinth.versions(&want.project, &fit)).await?;
-            versions.retain(|version| version.project == want.project && takes(version, &fit));
-            let named = versions
-                .iter()
-                .find(|version| Some(&version.id) == want.version.as_ref());
-            if let Some(version) = named.or_else(|| best(&versions, false)) {
-                return Ok(Got::Version(kind, Box::new(version.clone())));
+            if let Some(version) = self.fitting(want, &fit).await? {
+                return Ok(Got::Version(kind, Box::new(version)));
             }
         }
         Ok(Got::Nothing)
+    }
+
+    /// The version of what is wanted that fits: the one named, or else the best.
+    async fn fitting(&self, want: &Want, fit: &Fit) -> Result<Option<Version>> {
+        let mut versions = within(self.modrinth.versions(&want.project, fit)).await?;
+        versions.retain(|version| version.project == want.project && takes(version, fit));
+        let named = versions
+            .iter()
+            .find(|version| Some(&version.id) == want.version.as_ref());
+        Ok(named.or_else(|| best(&versions, false)).cloned())
     }
 }
 
@@ -441,6 +587,7 @@ impl Choice {
     fn nothing(missing: Vec<String>) -> Choice {
         Choice {
             puts: Vec::new(),
+            on: Vec::new(),
             along: Vec::new(),
             clashes: Vec::new(),
             missing,
@@ -471,18 +618,13 @@ struct Party<'a> {
 }
 
 /// The pairs of which either says that it does not go with the other, and of
-/// which at least one is new.
-fn clashes(puts: &[Put], here: &[Here]) -> Vec<Clash> {
+/// which at least one is new: put in, or turned on.
+fn clashes(puts: &[Put], here: &[Here], on: &[usize]) -> Vec<Clash> {
     let replaced: HashSet<&ItemId> = puts.iter().filter_map(|put| put.over.as_ref()).collect();
-    // What is off, and what stays off under a new version, is in nobody's way.
-    let off: HashSet<&ItemId> = here
-        .iter()
-        .filter(|here| !here.item.on)
-        .map(|here| &here.item.at)
-        .collect();
+    // What stays off under a new version is in nobody's way.
     let new = puts
         .iter()
-        .filter(|put| !put.over.as_ref().is_some_and(|over| off.contains(over)))
+        .filter(|put| runs(put, here, on))
         .map(|put| Party {
             title: &put.title,
             project: &put.version.project,
@@ -490,20 +632,21 @@ fn clashes(puts: &[Put], here: &[Here]) -> Vec<Clash> {
             needs: &put.version.needs,
             new: true,
         });
-    let stays = here
+    let there = here
         .iter()
-        .filter(|here| here.item.on && !replaced.contains(&here.item.at))
-        .filter_map(|here| {
+        .enumerate()
+        .filter(|(at, here)| (here.item.on || on.contains(at)) && !replaced.contains(&here.item.at))
+        .filter_map(|(at, here)| {
             let known = here.known.as_ref()?;
             Some(Party {
                 title: &here.item.name,
                 project: known.project.as_deref()?,
                 version: known.version.as_deref()?,
                 needs: &known.needs,
-                new: false,
+                new: on.contains(&at),
             })
         });
-    let parties: Vec<Party> = new.chain(stays).collect();
+    let parties: Vec<Party> = new.chain(there).collect();
     let mut by_project: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut by_version: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, party) in parties.iter().enumerate() {

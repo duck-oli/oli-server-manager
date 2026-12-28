@@ -235,15 +235,34 @@ impl Modrinth {
 
     /// The versions of a project that fit, newest first.
     pub async fn versions(&self, project: &str, fit: &Fit) -> Result<Vec<Version>> {
+        self.versions_of(project, fit, Some(&fit.game)).await
+    }
+
+    /// The versions of a project for the loaders of `fit`, whatever game they
+    /// are for.
+    pub(super) async fn versions_of_any_game(
+        &self,
+        project: &str,
+        fit: &Fit,
+    ) -> Result<Vec<Version>> {
+        self.versions_of(project, fit, None).await
+    }
+
+    async fn versions_of(
+        &self,
+        project: &str,
+        fit: &Fit,
+        game: Option<&str>,
+    ) -> Result<Vec<Version>> {
         // Anything else could name another address than that of a project.
         if !is_slug(project) {
             return Err(Error::BadName(project.to_string()));
         }
-        let pairs = [
+        let mut pairs = vec![
             ("loaders", json!(fit.loaders).to_string()),
-            ("game_versions", json!([fit.game]).to_string()),
             ("include_changelog", "false".to_string()),
         ];
+        pairs.extend(game.map(|game| ("game_versions", json!([game]).to_string())));
         let url = self.address(&["project", project, "version"], &pairs)?;
         let mut versions = self.version_list(&url).await?;
         versions.sort_by_key(|version| Reverse(version.published));

@@ -35,7 +35,7 @@ const UNKNOWN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long nothing is asked again of what got an answer that cannot be used.
 const UNUSABLE_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long an answer about the newest version of a file is taken as it is.
-const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
+pub(super) const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
 /// The end of the name of a file that is off.
 const OFF: &str = ".disabled";
 
@@ -625,11 +625,13 @@ fn version_fits(known: &Known, fit: &Fit) -> bool {
     game && any_fits(&known.loaders, fit)
 }
 
-/// Whether a version can be put into the server: it is made for it, is not for
-/// players alone, and has a file.
+/// Whether a version can be put into the server: it names its game and a loader
+/// of it, is not for players alone, and has a file. What is chosen has to say so;
+/// of what is there already, saying nothing is let pass.
 pub(super) fn takes(version: &Version, fit: &Fit) -> bool {
-    let game = version.games.is_empty() || version.games.contains(&fit.game);
-    game && any_fits(&version.loaders, fit)
+    let loader = |loader: &String| fit.loaders.contains(&loader.as_str());
+    version.games.contains(&fit.game)
+        && version.loaders.iter().any(loader)
         && version.environment.as_deref() != Some("client_only")
         && version.main_file().is_some()
 }
@@ -951,7 +953,7 @@ fn sha512_as(opened: &File, mut from: impl Read, size: u64, modified: i64) -> io
 /// An answer of Modrinth's that cannot be used says nothing of what it was asked
 /// about, and the other questions are still asked: it is kept in `unusable` for
 /// the end, and `None` is given. Any other error ends the asking at once.
-pub(super) fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<T>> {
+fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<T>> {
     match answer {
         Ok(answer) => Ok(Some(answer)),
         Err(error @ Error::BadAnswer { .. }) => {

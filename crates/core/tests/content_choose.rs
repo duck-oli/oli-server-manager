@@ -13,7 +13,7 @@ use mcsm_core::content::choose::{Choice, Clash, best};
 use mcsm_core::content::modrinth::{Channel, Modrinth, Version};
 use mcsm_core::content::{Contents, ItemId, Kind};
 use mcsm_core::http::{Fetch, Http};
-use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+use mcsm_core::model::{ArclightLoader, JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::store::Store;
 use mcsm_core::{Error, Result};
@@ -74,7 +74,7 @@ fn config(kind: ServerKind) -> ServerConfig {
         id: ID.to_string(),
         name: "서버".to_string(),
         kind,
-        loader: None,
+        loader: (kind == ServerKind::Arclight).then_some(ArclightLoader::Forge),
         game: "1.21.1".to_string(),
         build: "7".to_string(),
         java: JavaChoice::Auto,
@@ -160,15 +160,19 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap()
 }
 
-fn list(request: &Request, name: &str) -> Vec<String> {
+fn list(request: &Request, name: &str) -> Option<Vec<String>> {
     let mut pairs = request.url.query_pairs();
-    let value = pairs.find(|(key, _)| key == name).unwrap().1;
-    serde_json::from_str(&value).unwrap()
+    let value = pairs.find(|(key, _)| key == name)?.1;
+    Some(serde_json::from_str(&value).unwrap())
 }
 
-fn shares(version: &Value, field: &str, wanted: &[String]) -> bool {
+/// Whether the version is to be given to who asks for one of `wanted`. One that
+/// names none is given as well, as a Modrinth that is wrong might.
+fn shares(version: &Value, field: &str, wanted: Option<&[String]>) -> bool {
     let has = version[field].as_array().unwrap();
-    has.iter().any(|one| wanted.iter().any(|w| w == text(one)))
+    wanted.is_none_or(|wanted| {
+        has.is_empty() || has.iter().any(|one| wanted.iter().any(|w| w == text(one)))
+    })
 }
 
 async fn modrinth(shop: Shop) -> MockServer {
@@ -210,6 +214,7 @@ async fn modrinth(shop: Shop) -> MockServer {
         .and(path("/v2/projects"))
         .respond_with(move |request: &Request| {
             let projects: Vec<Value> = list(request, "ids")
+                .unwrap()
                 .into_iter()
                 // Modrinth takes a slug for an id here.
                 .map(|asked| asked.trim_end_matches("-slug").to_string())
@@ -238,8 +243,8 @@ async fn modrinth(shop: Shop) -> MockServer {
             let fitting: Vec<&Value> = versions
                 .iter()
                 .filter(|version| text(&version["project_id"]) == project)
-                .filter(|version| shares(version, "loaders", &loaders))
-                .filter(|version| shares(version, "game_versions", &games))
+                .filter(|version| shares(version, "loaders", loaders.as_deref()))
+                .filter(|version| shares(version, "game_versions", games.as_deref()))
                 .collect();
             ResponseTemplate::new(200).set_body_json(fitting)
         })
@@ -261,6 +266,10 @@ async fn asked(server: &MockServer, project: &str) -> usize {
 fn ids(choice: &Choice) -> Vec<&str> {
     let puts = choice.puts.iter();
     puts.map(|put| put.version.id.as_str()).collect()
+}
+
+fn turned_on(choice: &Choice) -> Vec<&str> {
+    choice.on.iter().map(ItemId::as_str).collect()
 }
 
 fn clash(new: &str, has: &str) -> Clash {
@@ -313,6 +322,9 @@ async fn the_newest_release_that_fits_is_chosen_and_a_beta_only_without_one() {
     assert_eq!(chosen(&no_release, false).as_deref(), Some("beta"));
     assert_eq!(chosen(&no_release[..1], false).as_deref(), Some("alpha"));
     assert_eq!(chosen(&[], false), None);
+    // Of two of one second the release, however they are listed.
+    let at_once = [parsed("release", Release, 5), parsed("beta", Beta, 5)];
+    assert_eq!(chosen(&at_once, true).as_deref(), Some("release"));
 
     let elsewhere = with(
         version("a", "a9", "release", 9),
@@ -433,7 +445,9 @@ async fn what_is_there_already_is_not_put_again() {
 
     let choice = world.choose(Kind::Plugin, "a").await;
     assert_eq!(ids(&choice), ["a1"]);
-    assert!(choice.along.is_empty() && choice.missing.is_empty());
+    assert_eq!(turned_on(&choice), ["plugins/c.jar"]);
+    assert_eq!(choice.along, ["C"]);
+    assert!(choice.missing.is_empty());
     assert_eq!(asked(&shop, "b").await + asked(&shop, "c").await, 0);
 
     // What is there is not put again for being asked for, also by its slug.
@@ -716,9 +730,26 @@ async fn an_update_that_cannot_be_used_is_not_offered() {
             version("a", "a1", "release", 1),
             version("b", "b1", "release", 1),
             version("c", "c1", "release", 1),
+            version("d", "d2", "release", 2),
+            version("e", "e1", "release", 1),
+            version("f", "f1", "release", 1),
+            version("g", "g1", "release", 1),
         ],
         newest: vec![
             ("a1", for_players),
+            // Published before what is there.
+            ("d2", version("d", "d1", "release", 1)),
+            // A beta for a release that fits.
+            ("e1", version("e", "e2", "beta", 5)),
+            // Naming no game, and no loader.
+            (
+                "f1",
+                with(version("f", "f2", "release", 5), "game_versions", json!([])),
+            ),
+            (
+                "g1",
+                with(version("g", "g2", "release", 5), "loaders", json!([])),
+            ),
             // Of another project than the file is.
             ("b1", version("z", "z9", "release", 5)),
             // For another game than the server's.
@@ -734,7 +765,7 @@ async fn an_update_that_cannot_be_used_is_not_offered() {
     })
     .await;
     let world = World::new(ServerKind::Paper, &shop);
-    for id in ["a1", "b1", "c1"] {
+    for id in ["a1", "b1", "c1", "d2", "e1", "f1", "g1"] {
         world.put(&format!("plugins/{id}.jar"), &jar(id));
     }
     world.contents.look_for_updates(ID).await.unwrap();
@@ -757,7 +788,11 @@ async fn an_update_that_was_not_answered_is_an_error() {
     world.put("plugins/a.jar", &jar("a1"));
     let a = item(&world, Kind::Plugin, "plugins/a.jar").await;
 
-    let chosen = world.contents.choose_updates(ID, &[a]).await;
+    let asked = [a];
+    let chosen = world.contents.choose_updates(ID, &asked).await;
+    assert!(matches!(chosen, Err(Error::BadAnswer { .. })), "{chosen:?}");
+    // Nothing is asked again for a while, and that is no answer either.
+    let chosen = world.contents.choose_updates(ID, &asked).await;
     assert!(matches!(chosen, Err(Error::BadAnswer { .. })), "{chosen:?}");
 }
 
@@ -825,4 +860,313 @@ async fn the_whole_choosing_is_given_up_after_a_minute() {
     let waited = started.elapsed();
     assert!(waited >= Duration::from_secs(60), "{waited:?}");
     assert!(waited < Duration::from_secs(61), "{waited:?}");
+}
+
+/// Answers every question at `at` with what cannot be used.
+async fn garble(shop: &MockServer, at: &str) {
+    shop.reset().await;
+    Mock::given(path(at))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!("nothing")))
+        .mount(shop)
+        .await;
+}
+
+#[tokio::test]
+async fn an_old_answer_does_not_stand_for_one_that_cannot_be_used() {
+    let newer = version("a", "a2", "release", 5);
+    let shop = modrinth(Shop {
+        versions: vec![version("a", "a1", "release", 1), newer.clone()],
+        newest: vec![("a1", newer)],
+    })
+    .await;
+    let world = World::new(ServerKind::Paper, &shop);
+    world.put("plugins/a.jar", &jar("a1"));
+    world.contents.look_for_updates(ID).await.unwrap();
+    let a = item(&world, Kind::Plugin, "plugins/a.jar").await;
+
+    garble(&shop, "/v2/version_files/update").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6 * 60)).await;
+    tokio::time::resume();
+    let chosen = world.contents.choose_updates(ID, &[a]).await;
+    assert!(matches!(chosen, Err(Error::BadAnswer { .. })), "{chosen:?}");
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_recognised_is_one_of_ones_own_but_has_no_update() {
+    let shop = modrinth(Shop {
+        versions: vec![version("b", "b1", "release", 1)],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Paper, &shop);
+    world.put("plugins/a.jar", &jar("a1"));
+    let a = item(&world, Kind::Plugin, "plugins/a.jar").await;
+    Mock::given(path("/v2/version_files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!("nothing")))
+        .with_priority(1)
+        .mount(&shop)
+        .await;
+
+    let asked = [a];
+    // Asked for the first time, and then while that waits.
+    for _ in 0..2 {
+        let chosen = world.contents.choose_updates(ID, &asked).await;
+        assert!(matches!(chosen, Err(Error::BadAnswer { .. })), "{chosen:?}");
+    }
+    assert_eq!(ids(&world.choose(Kind::Plugin, "b").await), ["b1"]);
+}
+
+#[tokio::test]
+async fn a_version_that_names_no_game_or_no_loader_is_not_taken() {
+    let silent = |project: &str, id: &str, field: &str| {
+        with(version(project, id, "release", 9), field, json!([]))
+    };
+    let shop = modrinth(Shop {
+        versions: vec![
+            needs(version("a", "a1", "release", 1), &["b"]),
+            silent("a", "a2", "game_versions"),
+            silent("a", "a3", "loaders"),
+            silent("b", "b1", "game_versions"),
+            silent("b", "b2", "loaders"),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Paper, &shop);
+
+    let choice = world.choose(Kind::Plugin, "a").await;
+    assert_eq!(ids(&choice), ["a1"]);
+    assert_eq!(choice.missing, ["B"]);
+    world.put("plugins/a.jar", &jar("a1"));
+    world.contents.recognise(ID).await.unwrap();
+    let a = item(&world, Kind::Plugin, "plugins/a.jar").await;
+    let versions = world.contents.versions(ID, &a).await.unwrap();
+    let listed: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(listed, ["a1"]);
+}
+
+/// The version as one made for these.
+fn made_for(version: Value, loader: &str) -> Value {
+    with(version, "loaders", json!([loader]))
+}
+
+#[tokio::test]
+async fn a_library_with_nothing_for_this_game_yet_is_not_met_by_its_data_pack() {
+    let root = made_for(needs(version("a", "a1", "release", 1), &["lib"]), "fabric");
+    let as_mod = with(
+        made_for(version("lib", "old", "release", 1), "fabric"),
+        "game_versions",
+        json!(["1.20.1"]),
+    );
+    let as_pack = made_for(version("lib", "pack", "release", 1), "datapack");
+    let shop = modrinth(Shop {
+        versions: vec![root, as_mod, as_pack],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Fabric, &shop);
+
+    let choice = world.choose(Kind::Mod, "a").await;
+    assert_eq!(ids(&choice), ["a1"]);
+    assert_eq!(choice.missing, ["LIB"]);
+    // Nor by the pack that is there already.
+    world.put("world/datapacks/lib.zip", &jar("pack"));
+    let choice = world.choose(Kind::Mod, "a").await;
+    assert_eq!(choice.missing, ["LIB"]);
+}
+
+#[tokio::test]
+async fn mods_and_plugins_do_not_stand_for_one_another() {
+    let root = made_for(
+        needs(version("a", "a1", "release", 1), &["x", "y"]),
+        "forge",
+    );
+    let shop = modrinth(Shop {
+        versions: vec![
+            root,
+            made_for(version("x", "x1", "release", 1), "spigot"),
+            made_for(version("y", "y1", "release", 1), "spigot"),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Arclight, &shop);
+    world.put("plugins/x.jar", &jar("x1"));
+
+    let choice = world.choose(Kind::Mod, "a").await;
+    assert_eq!(ids(&choice), ["a1"]);
+    let mut missing = choice.missing;
+    missing.sort();
+    assert_eq!(missing, ["X", "Y"]);
+}
+
+#[tokio::test]
+async fn what_is_met_by_another_kind_is_looked_for_once_and_put_once() {
+    let pack = |of: Value| made_for(of, "datapack");
+    let shop = modrinth(Shop {
+        versions: vec![
+            made_for(needs(version("a", "a1", "release", 1), &["b"]), "fabric"),
+            pack(version("a", "a-pack", "release", 1)),
+            pack(needs(version("b", "b1", "release", 1), &["a", "c"])),
+            pack(needs(version("c", "c1", "release", 1), &["b"])),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Fabric, &shop);
+
+    let choice = world.choose(Kind::Mod, "a").await;
+    assert_eq!(ids(&choice), ["a1", "b1", "c1"]);
+    assert!(choice.missing.is_empty());
+    // As a mod for this game, as a mod for any, and as a data pack.
+    assert_eq!(asked(&shop, "b").await, 3);
+}
+
+#[tokio::test]
+async fn what_is_needed_and_off_is_turned_on_with_all_it_needs() {
+    let incompatible = |of: Value, with_what: &str| {
+        let need = on("incompatible", with_what, Value::Null);
+        with(of, "dependencies", json!([need]))
+    };
+    let d = incompatible(version("d", "d1", "release", 1), "e");
+    let shop = modrinth(Shop {
+        versions: vec![
+            needs(version("a", "a1", "release", 1), &["b"]),
+            needs(version("b", "b1", "release", 1), &["c", "d"]),
+            version("c", "c1", "release", 1),
+            d,
+            version("e", "e1", "release", 1),
+            incompatible(version("f", "f1", "release", 1), "b"),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Paper, &shop);
+    world.put("plugins/b.jar.disabled", &jar("b1"));
+    world.put("plugins/d.jar.disabled", &jar("d1"));
+    world.put("plugins/e.jar", &jar("e1"));
+    world.put("plugins/f.jar", &jar("f1"));
+
+    let choice = world.choose(Kind::Plugin, "a").await;
+    assert_eq!(ids(&choice), ["a1", "c1"]);
+    assert_eq!(turned_on(&choice), ["plugins/b.jar", "plugins/d.jar"]);
+    assert_eq!(choice.along, ["C", "B", "D"]);
+    let mut clashes = choice.clashes.clone();
+    clashes.sort_by(|a, b| a.new.cmp(&b.new));
+    assert_eq!(clashes, [clash("B", "F"), clash("D", "E")]);
+}
+
+#[tokio::test]
+async fn an_update_of_one_that_is_off_stays_off_unless_something_needs_it() {
+    let a2 = with(
+        version("a", "a2", "release", 5),
+        "dependencies",
+        json!([
+            on("required", "c", Value::Null),
+            on("incompatible", "x", Value::Null),
+        ]),
+    );
+    let b2 = needs(version("b", "b2", "release", 5), &["a"]);
+    let shop = modrinth(Shop {
+        versions: vec![
+            version("a", "a1", "release", 1),
+            a2.clone(),
+            version("b", "b1", "release", 1),
+            b2.clone(),
+            version("c", "c1", "release", 1),
+            version("x", "x1", "release", 1),
+        ],
+        newest: vec![("a1", a2), ("b1", b2)],
+    })
+    .await;
+    let world = World::new(ServerKind::Paper, &shop);
+    world.put("plugins/a.jar.disabled", &jar("a1"));
+    world.put("plugins/b.jar", &jar("b1"));
+    world.put("plugins/c.jar.disabled", &jar("c1"));
+    world.put("plugins/x.jar", &jar("x1"));
+    let a = item(&world, Kind::Plugin, "plugins/a.jar").await;
+    let b = item(&world, Kind::Plugin, "plugins/b.jar").await;
+
+    let alone = world.contents.choose_updates(ID, std::slice::from_ref(&a));
+    let alone = alone.await.unwrap();
+    assert_eq!(ids(&alone), ["a2"]);
+    assert!(alone.on.is_empty(), "{alone:?}");
+    assert!(alone.clashes.is_empty(), "{alone:?}");
+    // Another version that is picked for it stays off as well.
+    let picked = world.contents.choose(ID, Kind::Plugin, "a", Some("a2"));
+    assert!(picked.await.unwrap().on.is_empty());
+
+    let both = world.contents.choose_updates(ID, &[a, b]).await.unwrap();
+    assert_eq!(ids(&both), ["b2", "a2"]);
+    assert_eq!(turned_on(&both), ["plugins/a.jar", "plugins/c.jar"]);
+    assert_eq!(both.along, ["A", "C"]);
+    assert_eq!(both.clashes, [clash("A", "X")]);
+}
+
+/// A Modrinth where one project needs ten, of which the first is slow and the
+/// others are refused.
+struct Refusing(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl Fetch for Refusing {
+    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+        let answer = if url.contains("/project/a/") {
+            let many: Vec<String> = (0..10).map(|n| format!("p{n}")).collect();
+            let many: Vec<&str> = many.iter().map(String::as_str).collect();
+            json!([needs(version("a", "a1", "release", 1), &many)])
+        } else if url.contains("/project/") {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if url.contains("/project/p0/") {
+                tokio::time::sleep(Duration::from_secs(14)).await;
+                json!([])
+            } else {
+                return Err(Error::HttpStatus(429));
+            }
+        } else {
+            let names = url.split("%22").skip(1).step_by(2);
+            names
+                .map(|id| json!({ "id": id, "slug": id, "title": id, "categories": [] }))
+                .collect()
+        };
+        Ok(answer.to_string().into_bytes())
+    }
+
+    async fn post_json(&self, _: &str, _: &Value) -> Result<Vec<u8>> {
+        Ok(b"{}".to_vec())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_error_ends_the_asking() {
+    let refusing = Arc::new(Refusing(Default::default()));
+    let fetch = refusing.clone();
+    let world = World::with(ServerKind::Paper, |_| Modrinth::new(fetch));
+
+    let started = tokio::time::Instant::now();
+    let chosen = world.contents.choose(ID, Kind::Plugin, "a", None).await;
+    assert!(matches!(chosen, Err(Error::TooManyRequests)), "{chosen:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let asked = refusing.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(asked <= 4, "{asked}");
+}
+
+#[tokio::test]
+async fn what_is_there_as_any_kind_that_may_stand_in_is_not_put_beside_it() {
+    let root = made_for(needs(version("a", "a1", "release", 1), &["x"]), "datapack");
+    let shop = modrinth(Shop {
+        versions: vec![
+            root,
+            made_for(version("x", "as-mod", "release", 1), "forge"),
+            made_for(version("x", "as-plugin", "release", 1), "spigot"),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Arclight, &shop);
+    world.put("plugins/x.jar", &jar("as-plugin"));
+
+    let choice = world.choose(Kind::DataPack, "a").await;
+    assert_eq!(ids(&choice), ["a1"]);
+    assert!(choice.missing.is_empty(), "{choice:?}");
 }
