@@ -408,6 +408,8 @@ pub mod size {
     pub const DIALOG_WIDE: Pixels = px(500.);
     pub const DIALOG_PAD: Pixels = px(24.);
     pub const DIALOG_GAP: Pixels = px(12.);
+    /// The names of the fields of a form in a dialog.
+    pub const DIALOG_LABEL: Pixels = px(84.);
     /// Where the list of downloads stands, from the window's edges.
     pub const DOWNLOADS_LEFT: Pixels = px(74.);
     pub const DOWNLOADS_BOTTOM: Pixels = px(18.);

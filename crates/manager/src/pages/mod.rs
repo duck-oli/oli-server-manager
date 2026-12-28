@@ -35,6 +35,18 @@ pub(crate) fn subject(word: impl ToString) -> &'static str {
     particle(&word.to_string(), ["이", "가", "이(가)"])
 }
 
+/// What something turns into or goes back to: "26.3으로", "26.4.1로".
+pub(crate) fn toward(word: impl ToString) -> &'static str {
+    let word = word.to_string();
+    let last = word.chars().rev().find(|letter| letter.is_alphanumeric());
+    // After ㄹ it is as after a vowel.
+    match last.map(|letter| letter.to_ascii_lowercase()) {
+        Some(letter @ '가'..='힣') if (letter as u32 - '가' as u32) % 28 == 8 => "로",
+        Some('1' | '7' | '8' | 'l') => "로",
+        _ => particle(&word, ["으로", "로", "(으)로"]),
+    }
+}
+
 /// `subject` for what something is done to: "'참나무 마을'을".
 pub(crate) fn object(word: impl ToString) -> &'static str {
     particle(&word.to_string(), ["을", "를", "을(를)"])
@@ -180,5 +192,18 @@ mod tests {
             assert_eq!(subject(number), expected, "{number}");
         }
         assert_eq!(subject("건축 서버"), "가");
+        for (word, expected) in [
+            ("26.3", "으로"),
+            ("26.4", "로"),
+            ("26.4.1", "로"),
+            ("1.20.6", "으로"),
+            ("1.21.8", "로"),
+            ("26.10", "으로"),
+            ("24w14a", "로"),
+            ("Paper 마을", "로"),
+            ("Paper", "로"),
+        ] {
+            assert_eq!(toward(word), expected, "{word}");
+        }
     }
 }

@@ -59,6 +59,9 @@ pub(super) struct BackupState {
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
     total_demo: bool,
+    /// Counts the changes of what `backups` may give, for whoever reads them
+    /// itself.
+    changes: u64,
     /// How much the backend has in hand of the backups: its own count, read
     /// when the app is about to leave, and no copy of it.
     work: Option<watch::Receiver<usize>>,
@@ -193,6 +196,8 @@ impl AppModel {
     /// Something about the backups may be different: what a page has read of them
     /// is read again, and it is looked whether a server may not be saving.
     fn backups_changed(&mut self, cx: &mut Context<Self>) {
+        self.backups.changes += 1;
+        cx.notify();
         let shown: Vec<String> = self.backups.overviews.keys().cloned().collect();
         for id in shown {
             self.load_backups(&id, cx);
@@ -270,6 +275,11 @@ impl AppModel {
         let mut jobs = self.backups.jobs.iter().filter(of);
         let active = jobs.clone().find(|job| is_active(job));
         active.or_else(|| jobs.next_back())
+    }
+
+    /// How often the backups may have changed, as far as it was heard.
+    pub(crate) fn backup_changes(&self) -> u64 {
+        self.backups.changes
     }
 
     /// Whether something is done with the backups of any server.

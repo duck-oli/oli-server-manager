@@ -1869,6 +1869,45 @@ fn choice_chips_start_with_nothing_chosen_and_take_arrows_and_clicks(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn a_chip_that_cannot_be_chosen_says_why_and_is_passed_over(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(Some(0usize)));
+    let window = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let to = chosen.clone();
+            choice_chips(
+                "kinds",
+                vec![
+                    Chip::new("하나"),
+                    Chip::new("둘").blocked("이 월드는 옮길 수 없습니다"),
+                    Chip::new("셋"),
+                ],
+                chosen.get(),
+            )
+            .on_select(move |ix, _, _| to.set(Some(ix)))
+        }
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("둘").disabled(), Some(true));
+        assert_ne!(window.find_by_label("셋").disabled(), Some(true));
+        let tree = a11y_tree(window);
+        let node = a11y_node(&tree, "둘").unwrap().to_string();
+        assert!(node.contains("이 월드는 옮길 수 없습니다"), "{node}");
+    });
+
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(chosen.get(), Some(2), "the arrow passes over it");
+    step(cx, window, |window, cx| window.press("left", cx));
+    assert_eq!(chosen.get(), Some(0));
+    step(cx, window, |window, cx| {
+        window.click((ElementId::from("kinds"), "1".to_string()), cx)
+    });
+    assert_eq!(chosen.get(), Some(0), "a press chooses nothing");
+}
+
+#[gpui_kit::test]
 fn a_link_is_read_as_one_and_works_with_the_keyboard(cx: &mut TestAppContext) {
     let (opened, opens) = counter();
     let window = open(cx, move |_, _| {
@@ -2022,6 +2061,59 @@ fn a_click_consents_if_it_began_on_the_button_once_it_was_there(cx: &mut TestApp
     mouse(cx, window, at, true);
     mouse(cx, window, at, false);
     assert_eq!(agreements.get(), 1);
+}
+
+#[gpui_kit::test]
+fn an_answer_that_changes_is_read_and_dimmed_as_it_stands(cx: &mut TestAppContext) {
+    let (ran, runs) = counter();
+    let usable = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let usable = usable.clone();
+        move |_, _| {
+            let (ran, usable) = (ran.clone(), usable.clone());
+            button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+                let (ran, usable) = (ran.clone(), usable.clone());
+                dialog("바꿀까요?")
+                    .live_action(
+                        move |_| {
+                            let label = if usable.get() {
+                                "끄고 바꾸기"
+                            } else {
+                                "바꾸기"
+                            };
+                            (label.into(), usable.get())
+                        },
+                        BtnStyle::Primary,
+                        move |_, _| {
+                            ran.set(ran.get() + 1);
+                            true
+                        },
+                    )
+                    .open(window, cx);
+            })
+        }
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor().advance_clock(motion::ARM * 2);
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("바꾸기").disabled(), Some(true));
+    });
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(runs.get(), 0, "a dimmed answer does nothing");
+
+    usable.set(true);
+    step(cx, window, |window, _| window.refresh());
+    step(cx, window, |window, _| {
+        assert_ne!(window.find_by_label("끄고 바꾸기").disabled(), Some(true));
+    });
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(runs.get(), 1);
 }
 
 #[gpui_kit::test]

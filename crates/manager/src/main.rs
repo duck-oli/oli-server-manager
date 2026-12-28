@@ -34,6 +34,13 @@
 //! `--demo backup-empty`, and `--demo backup-restore` show the backup page states,
 //! `--demo backup-settings` its settings, and `--demo backup-folder` the question
 //! about a new folder for the backups.
+//! `--demo core` shows the line of the core in a server's settings with a change
+//! that can be taken back, and `core-plain` without one. `core-dialog` opens its
+//! window, `core-dialog-plugins`, `core-dialog-older`, `core-dialog-java` and
+//! `core-dialog-refused` with something to say in it, `core-players` the question
+//! about those who are on the server, `core-changing` a change under way and
+//! `core-undo` the question of the undo. `--demo kept-cores` shows the kept cores
+//! in the app's settings.
 //! `--demo total` shows the limit of all backups in the app's settings, and
 //! `--demo total-question` what is asked before a limit that deletes some.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
@@ -52,12 +59,16 @@ use std::{
 
 use gpui_kit::{App, Entity, QuitMode, Window};
 use mcsm_core::{
-    APP_ID, APP_NAME,
+    APP_ID, APP_NAME, Error,
+    backup::{BackupJob, Stage, Work},
+    core_change::{CanChange, Concern, Why},
+    jobs::JobState,
+    model::ServerKind,
     paths::Paths,
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, BackupDemo, CoreBackend, Desktop, HomeDemo, Notification, Page,
+    AppModel, Backend, BackupDemo, CoreBackend, CoreDemo, Desktop, HomeDemo, Notification, Page,
     ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
@@ -210,8 +221,19 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "backup-empty" => DemoBackend::empty_backup_mockup(),
         "total" => DemoBackend::total_mockup(),
         "total-question" => DemoBackend::total_question_mockup(),
+        "core-plain"
+        | "core-dialog"
+        | "core-dialog-plugins"
+        | "core-dialog-older"
+        | "core-dialog-java"
+        | "core-dialog-refused"
+        | "core-players"
+        | "core-changing"
+        | "kept-cores" => DemoBackend::core_mockup(),
+        "core" | "core-undo" => DemoBackend::changed_core_mockup(),
         _ => DemoBackend::mockup(),
     };
+    let core_demo = core_demo(variant, &backend);
     let home_demo = match variant {
         "home-find" => Some(HomeDemo::Search("생존")),
         "home-running" => Some(HomeDemo::Running),
@@ -233,7 +255,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     );
     let folder = matches!(variant, "folder" | "saved");
     let total = matches!(variant, "total" | "total-question");
-    let settings = total || matches!(variant, "update" | "places" | "moving");
+    let settings = total || matches!(variant, "update" | "places" | "moving" | "kept-cores");
+    let core = variant.starts_with("core");
     let schedule_demo = match variant {
         "schedule-open" => Some(ScheduleDemo::Open),
         "schedule-add" => Some(ScheduleDemo::Add),
@@ -266,6 +289,12 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if total {
             model.update(cx, |model, cx| model.set_total_demo(cx));
+        }
+        if let Some(demo) = core_demo {
+            model.update(cx, |model, cx| model.set_core_demo(demo, cx));
+        }
+        if core {
+            model.update(cx, |model, cx| model.open(Page::Settings, cx));
         }
         if schedule {
             model.update(cx, |model, cx| {
@@ -309,6 +338,58 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         });
     };
     run(Rc::new(backend), false, events, heard, || {}, first);
+}
+
+/// What a `--demo core*` or `kept-cores` variant shows on top of the page, with
+/// what the backend says for it.
+fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
+    let concern = |concern| {
+        backend.set_core_answers(move |_| CanChange::Yes {
+            concerns: vec![concern],
+            may_exceed: false,
+        });
+    };
+    match variant {
+        "core-dialog" => Some(CoreDemo::Window(None, None)),
+        "core-dialog-plugins" => {
+            concern(Concern::ContentStops);
+            Some(CoreDemo::Window(Some(ServerKind::Vanilla), None))
+        }
+        "core-dialog-older" => {
+            concern(Concern::OlderVersion);
+            Some(CoreDemo::Window(None, Some("1.21.11".to_string())))
+        }
+        "core-dialog-java" => {
+            concern(Concern::JavaDoesNotFit);
+            Some(CoreDemo::Window(None, None))
+        }
+        "core-dialog-refused" => {
+            let kinds = [ServerKind::Spigot, ServerKind::Arclight];
+            backend.set_refused_kinds(kinds.map(|kind| (kind, Why::NotTried)).to_vec());
+            backend.set_core_answers(|_| CanChange::No(Error::RunsElsewhere("oak".into())));
+            Some(CoreDemo::Window(None, None))
+        }
+        "core-players" => Some(CoreDemo::Players),
+        "core-undo" => Some(CoreDemo::Undo),
+        "core-changing" => {
+            backend.hold_core_change();
+            backend.set_backup_jobs(vec![BackupJob {
+                id: 1,
+                server_id: "oak".to_string(),
+                work: Work::Core,
+                stage: Stage::Fetching,
+                done: 0,
+                total: None,
+                state: JobState::Active,
+            }]);
+            Some(CoreDemo::Change)
+        }
+        "kept-cores" => {
+            backend.set_kept_cores(4, 640 * 1024 * 1024);
+            Some(CoreDemo::Kept)
+        }
+        _ => None,
+    }
 }
 
 /// Gives back what is to be done once the app is over, if anything.

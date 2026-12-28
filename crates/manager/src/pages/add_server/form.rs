@@ -810,6 +810,25 @@ impl AddForm {
 
     // What the user does
 
+    /// Starts the choices at a server's own core, for the window that changes
+    /// it: it stays chosen while the list it is in lacks it, as one the user
+    /// chose. No build is chosen: the newest is taken.
+    pub(crate) fn start_from(
+        &mut self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        game: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.new.kind = kind;
+        if let Some(loader) = loader {
+            self.new.loader = loader;
+        }
+        self.new.game = Some(game.to_string());
+        self.new.chosen_from = Some((kind, self.loader()));
+        cx.notify();
+    }
+
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.tried = false;

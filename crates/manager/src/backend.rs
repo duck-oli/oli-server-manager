@@ -24,6 +24,7 @@ use crate::{
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
+    pages::add_server::KINDS,
     update::{After, Exchange},
     win,
 };
@@ -35,8 +36,9 @@ use mcsm_core::{
         place::BadPlace,
     },
     catalog::{Cached, Catalog},
+    config::load,
     config::{self, Change, ConfigFile, Document},
-    core_change::{CanChange, CoreWish, Undo as CoreUndo},
+    core_change::{CanChange, CoreWish, Undo as CoreUndo, Verdict, world_moves},
     cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
@@ -491,12 +493,18 @@ pub trait Backend: 'static {
 
     // The core of a server
     /// Whether the core of a server can be changed to this, and what is to
-    /// be said first. Nothing is changed for it.
-    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange>;
+    /// be said first. Nothing is changed for it. With the answer comes what
+    /// it was given of, which `change_core` takes back.
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<(CanChange, CoreSeen)>;
+    /// The kinds that the server cannot be changed to at all, as its world is,
+    /// with why. Reads the disk.
+    fn refused_core_kinds(&self, id: &str) -> Fut<Vec<(ServerKind, Error)>>;
     /// Changes the core after a backup of all of the server, which is stopped
     /// for it if it runs and is not started afterwards. It is among
     /// [`Backend::backup_jobs`], by which it is stopped while that can be.
-    fn change_core(&self, id: &str, wish: CoreWish) -> Fut<Result<()>>;
+    /// `seen` came with the answer the user agreed to: if that is not how the
+    /// server is any more it is `Error::Changing`, with nothing stopped.
+    fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>>;
     /// The core the server had before its last change, while that can be
     /// taken back.
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>>;
@@ -513,6 +521,13 @@ pub trait Backend: 'static {
     fn layout(&self) -> Fut<Layout>;
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
 }
+
+/// What the core saw of a server when it said that its core can be changed: its
+/// core, the version of its world and what is to be said first. A stand-in of
+/// this app until the core gives it with its answer; [`CoreBackend`] has
+/// nothing to hand on until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreSeen(pub u64);
 
 /// The error of a task that broke off.
 fn broke_off() -> Error {
@@ -1706,15 +1721,42 @@ impl Backend for CoreBackend {
 
     // The core of a server
 
-    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange> {
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<(CanChange, CoreSeen)> {
         let id = id.to_string();
         let asked = self.with_backups(move |backups| async move {
             Ok(backups.can_change_core(&id, &wish).await)
         });
-        Box::pin(async move { asked.await.unwrap_or_else(CanChange::No) })
+        Box::pin(async move { (asked.await.unwrap_or_else(CanChange::No), CoreSeen(0)) })
     }
 
-    fn change_core(&self, id: &str, wish: CoreWish) -> Fut<Result<()>> {
+    fn refused_core_kinds(&self, id: &str) -> Fut<Vec<(ServerKind, Error)>> {
+        let (store, catalog) = (self.ctx.store.clone(), self.ctx.catalog.clone());
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        blocking(&self.runtime, Vec::new, move || {
+            let refused = store.with_server(&id, |server| {
+                // Of one that runs, the world it was started with.
+                let level = supervisor.world(&id).or_else(|| {
+                    let properties = load(&server.dir).ok()?;
+                    let name = properties.get("level-name");
+                    name.filter(|name| !name.is_empty()).map(str::to_string)
+                });
+                let level = level.unwrap_or_else(|| "world".to_string());
+                let versions = catalog.versions(ServerKind::Vanilla, None).items;
+                let from = server.config.kind;
+                let refused = KINDS.into_iter().filter(|to| *to != from).filter_map(|to| {
+                    // What cannot be looked at is told of when it is asked for.
+                    match world_moves(&server.dir, &level, from, to, &versions) {
+                        Ok(Verdict::Refused(why)) => Some((to, Error::CoreChangeRefused(why))),
+                        _ => None,
+                    }
+                });
+                Ok(refused.collect())
+            });
+            refused.unwrap_or_default()
+        })
+    }
+
+    fn change_core(&self, id: &str, wish: CoreWish, _seen: CoreSeen) -> Fut<Result<()>> {
         let id = id.to_string();
         self.with_backups(move |backups| async move { backups.change_core(&id, wish).await })
     }

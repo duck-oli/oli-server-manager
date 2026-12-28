@@ -36,7 +36,7 @@ use super::{
 use crate::{
     app::AppModel,
     eula::eula_dialog,
-    messages::explain_warning,
+    messages::{Notice, explain_warning},
     shell::{kind_name, line},
     win,
 };
@@ -50,6 +50,14 @@ pub use progress::plain_line;
 pub const TITLE: &str = "서버 추가";
 
 const SPIGOT_TAKES_LONG: &str = "처음에는 오래 걸립니다";
+/// What the list of builds says while there is none, and why.
+pub(crate) const BUILDS_LOADING: &str = "빌드 목록을 불러오는 중입니다";
+pub(crate) const NO_BUILDS: &str = "이 버전에는 설치할 수 있는 빌드가 없습니다";
+pub(crate) const NO_VERSIONS: &str = "버전 목록이 없습니다";
+
+pub(crate) fn builds_unread(why: &Notice) -> String {
+    format!("빌드 목록을 받지 못했습니다. {}", why.fix)
+}
 // An orange word says which row it is about.
 const KIND_UNSURE: &str = "종류를 확인해 주세요";
 const KIND_MISSING: &str = "종류를 찾지 못했습니다. 직접 고르세요";
@@ -67,7 +75,7 @@ const OLD_LIST: Duration = Duration::from_secs(24 * 3600);
 /// Not fewer than the rows the form can have.
 const ROWS: usize = 9;
 
-fn loader_name(loader: ArclightLoader) -> &'static str {
+pub(crate) fn loader_name(loader: ArclightLoader) -> &'static str {
     match loader {
         ArclightLoader::Forge => "Forge",
         ArclightLoader::NeoForge => "NeoForge",
@@ -75,7 +83,7 @@ fn loader_name(loader: ArclightLoader) -> &'static str {
     }
 }
 
-fn build_name(id: &str, channel: Channel) -> String {
+pub(crate) fn build_name(id: &str, channel: Channel) -> String {
     match channel {
         Channel::Stable => id.to_string(),
         Channel::Test => format!("{id}, 시험판"),
@@ -360,7 +368,7 @@ impl AddServerPage {
             )
         });
         let missing = form.mode == Mode::Existing && form.game().is_none();
-        let empty = versions.is_empty().then_some("버전 목록이 없습니다");
+        let empty = versions.is_empty().then_some(NO_VERSIONS);
         let test = form.test_versions();
         let gone = form
             .version_gone()
@@ -408,10 +416,10 @@ impl AddServerPage {
                 "build",
                 format!("빌드 {}", build_name(&build.id, build.channel)),
             ),
-            (Some(_), None) => warning("build", "이 버전에는 설치할 수 있는 빌드가 없습니다"),
+            (Some(_), None) => warning("build", NO_BUILDS),
             (None, _) => match form.builds_failed() {
-                Some(why) => warning("build", format!("빌드 목록을 받지 못했습니다. {}", why.fix)),
-                None => caption("build", "빌드 목록을 불러오는 중입니다"),
+                Some(why) => warning("build", builds_unread(why)),
+                None => caption("build", BUILDS_LOADING),
             },
         };
         let again = builds.is_none() && form.builds_failed().is_some();
