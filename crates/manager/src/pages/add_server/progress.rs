@@ -20,7 +20,7 @@ use mcsm_ui::{
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
 use crate::{
     app::Page,
-    downloads::doing,
+    downloads::{can_cancel, doing},
     messages::{explain, explain_warning},
     pages::object,
     shell::line,
@@ -179,13 +179,15 @@ pub(super) fn view(
                 () if copy => "복사 취소",
                 () => "만들기 취소",
             };
-            actions = actions.child(
-                button("job-cancel", "취소", BtnStyle::Secondary)
-                    .name(cancel)
-                    .on_click(move |_, _, cx| {
-                        model.update(cx, |model, cx| model.cancel_job(id, cx));
-                    }),
-            );
+            if can_cancel(job) {
+                actions = actions.child(
+                    button("job-cancel", "취소", BtnStyle::Secondary)
+                        .name(cancel)
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |model, cx| model.cancel_job(id, cx));
+                        }),
+                );
+            }
         }
         JobState::Done => {
             body = body.children(warnings(job));

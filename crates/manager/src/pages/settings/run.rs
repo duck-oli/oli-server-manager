@@ -31,8 +31,8 @@ use crate::{
 /// The longest name a server is given here.
 pub(super) const NAME_MAX: usize = 64;
 /// The lines of the card, in their order.
-const ROWS: usize = 6;
-const JAVA_ROW: usize = 2;
+const ROWS: usize = 7;
+const JAVA_ROW: usize = 3;
 
 pub(crate) fn wrong_name(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
@@ -392,10 +392,12 @@ impl SettingsPage {
                 });
             }));
 
+        let (core_notes, core) = self.core_line(&config, cx);
         let lines: [Div; ROWS] = [
             row(&rows[0], "서버 이름", Vec::new(), narrow().child(name)),
+            row(&rows[1], "코어", core_notes, core),
             row(
-                &rows[1],
+                &rows[2],
                 "서버 메모리",
                 pc.into_iter().collect(),
                 memory_control(
@@ -405,10 +407,10 @@ impl SettingsPage {
                     Some(&self.run.memory_focus),
                 ),
             ),
-            row(&rows[2], "Java", Vec::new(), self.java_control(&config, cx)),
-            row(&rows[3], "JVM 옵션", Vec::new(), narrow().child(options)),
+            row(&rows[3], "Java", Vec::new(), self.java_control(&config, cx)),
+            row(&rows[4], "JVM 옵션", Vec::new(), narrow().child(options)),
             row(
-                &rows[4],
+                &rows[5],
                 "서버 폴더",
                 std::iter::once(note("server-folder", dir.display().to_string()))
                     // Why the server cannot be copied, if it cannot.
@@ -419,7 +421,7 @@ impl SettingsPage {
             div().child(
                 div()
                     .id("remove-row")
-                    .track_focus(&rows[5])
+                    .track_focus(&rows[6])
                     .child(self.remove_row(cx)),
             ),
         ];

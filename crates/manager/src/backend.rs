@@ -24,6 +24,7 @@ use crate::{
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
+    pages::add_server::KINDS,
     update::{After, Exchange},
     win,
 };
@@ -37,7 +38,7 @@ use mcsm_core::{
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
     copy::{CopyRequest, CopySizes, copy_sizes},
-    core_change::{CanChange, CoreWish, Seen as CoreSeen, Undo as CoreUndo},
+    core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
@@ -286,6 +287,10 @@ pub trait FilesApi: Send + Sync {
     fn write_text(&self, path: RelPath, original: TextFile, text: String) -> Fut<Result<TextFile>>;
 }
 
+/// What a yes to a change of a core was given of, which [`Backend::change_core`]
+/// takes back.
+pub use mcsm_core::core_change::Seen as CoreSeen;
+
 pub trait Backend: 'static {
     /// Every listed server, also those that cannot be read.
     fn servers(&self) -> Fut<Vec<ServerEntry>>;
@@ -517,6 +522,9 @@ pub trait Backend: 'static {
     /// be said first. Nothing is changed for it. A yes comes with what was
     /// looked at, for `change_core`.
     fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange>;
+    /// The kinds that the server cannot be changed to at all, as its world is,
+    /// with why. Reads the disk.
+    fn refused_core_kinds(&self, id: &str) -> Fut<Vec<(ServerKind, Error)>>;
     /// Changes the core after a backup of all of the server, which is stopped
     /// for it if it runs and is not started afterwards. It is among
     /// [`Backend::backup_jobs`], by which it is stopped while that can be.
@@ -1793,6 +1801,24 @@ impl Backend for CoreBackend {
             Ok(backups.can_change_core(&id, &wish).await)
         });
         Box::pin(async move { asked.await.unwrap_or_else(CanChange::No) })
+    }
+
+    fn refused_core_kinds(&self, id: &str) -> Fut<Vec<(ServerKind, Error)>> {
+        let (store, catalog) = (self.ctx.store.clone(), self.ctx.catalog.clone());
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        blocking(&self.runtime, Vec::new, move || {
+            let refused = store.with_server(&id, |server| {
+                // Of one that runs, the world it was started with.
+                let running = supervisor.world(&id);
+                let versions = catalog.versions(ServerKind::Vanilla, None).items;
+                let from = server.config.kind;
+                Ok(refused_kinds(&server.dir, running, from, &KINDS, &versions))
+            });
+            let refused = refused.unwrap_or_default().into_iter();
+            refused
+                .map(|(kind, why)| (kind, Error::CoreChangeRefused(why)))
+                .collect()
+        })
     }
 
     fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {

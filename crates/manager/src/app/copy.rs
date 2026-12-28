@@ -4,12 +4,21 @@
 use gpui_kit::Context;
 use mcsm_core::{
     Error,
+    backup::{BackupJob, Work},
     copy::CopyRequest,
     jobs::{JobState, JobView},
 };
 
 use super::AppModel;
 use crate::messages::{Notice, explain, explain_copy};
+
+/// A job whose end the app may wait for.
+#[derive(Clone, Copy)]
+pub(super) enum Waited<'a> {
+    /// One of the list of downloads, by its number.
+    Download(u64),
+    Backup(&'a BackupJob),
+}
 
 impl AppModel {
     /// Copies a server into a new one. The new one is neither opened nor
@@ -62,10 +71,15 @@ impl AppModel {
 
     /// What the app says while its end waits for this job, as it waits for a
     /// backup: such a job is neither asked about nor cancelled for the end.
-    /// `None` for a download, which is. Whatever else changes a server as a job
-    /// belongs here too.
-    pub(super) fn waited_as(&self, job: u64) -> Option<&'static str> {
-        self.is_copy(job).then_some("복사를 마치는 중")
+    /// `None` for a download, which is, and for a job of the backups that is
+    /// waited for as one. Whatever else changes a server as a job belongs here
+    /// too.
+    pub(super) fn waited_as(&self, job: Waited) -> Option<&'static str> {
+        match job {
+            Waited::Download(job) => self.is_copy(job).then_some("복사를 마치는 중"),
+            // Among the jobs of the backups, and none of them.
+            Waited::Backup(job) => (job.work == Work::Core).then_some("코어를 바꾸는 중"),
+        }
     }
 
     /// What holds up the end of the app beside downloads and backups. Windows
@@ -76,7 +90,7 @@ impl AppModel {
         }
         let active = |job: &&JobView| matches!(job.state, JobState::Active);
         let mut active = self.downloads().filter(active);
-        active.find_map(|job| self.waited_as(job.id))
+        active.find_map(|job| self.waited_as(Waited::Download(job.id)))
     }
 
     /// Why a job failed, in the words that fit what it did.

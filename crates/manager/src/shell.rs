@@ -813,7 +813,7 @@ impl Shell {
         } else if live > 0 {
             (format!("서버 {live}개를 저장하고 끄는 중"), None)
         } else if model.held_by_backups() {
-            ("백업을 마치는 중".to_string(), None)
+            (model.backups_waited_as().to_string(), None)
         } else if let Some(title) = model.held_by_work() {
             (title.to_string(), None)
         } else {

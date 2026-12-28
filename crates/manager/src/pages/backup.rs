@@ -272,13 +272,13 @@ impl BackupPage {
                                     .child(line("backup-job-step", doing)),
                             ),
                     )
-                    .child(
+                    .children(downloads::can_cancel(job).then(|| {
                         button("backup-job-cancel", "취소", BtnStyle::Secondary).on_click(
                             move |_, _, cx| {
                                 model.update(cx, |model, cx| model.cancel_backup(id, cx));
                             },
-                        ),
-                    ),
+                        )
+                    })),
             )
             .child({
                 let name = SharedString::from(format!("{title} 진행"));

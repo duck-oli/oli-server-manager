@@ -34,8 +34,8 @@ use crate::{
 };
 
 const REMOVING: &str = "서버를 삭제하고 있습니다";
-const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
-const LEFT: &str = "구동기 밖에서 켜져 있습니다";
+pub(crate) const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
+pub(crate) const LEFT: &str = "구동기 밖에서 켜져 있습니다";
 const STARTING: &str = "서버를 켜는 중입니다";
 const STOPPING: &str = "서버를 끄는 중입니다";
 /// What the notice says once the address is on the clipboard.

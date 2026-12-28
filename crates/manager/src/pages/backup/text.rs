@@ -13,7 +13,7 @@ const GIB: f64 = 1024. * MIB;
 
 /// Formats a backup timestamp relative to `now`, matching the backup mockup:
 /// "오늘 18:00", "내일 21:00", "어제 23:48", "12월 25일 22:02".
-pub(super) fn format_backup_time(at: SystemTime, now: SystemTime) -> String {
+pub(crate) fn format_backup_time(at: SystemTime, now: SystemTime) -> String {
     let at = WindowsClock.local(at);
     let now = WindowsClock.local(now);
     let diff = day_number(&at) - day_number(&now);

@@ -19,7 +19,7 @@ use mcsm_core::{
 };
 use tokio::sync::watch;
 
-use super::{AppModel, Notification, Page};
+use super::{AppModel, Notification, Page, Waited};
 use crate::{
     backend::Fut,
     messages::{Notice, core_taken_back, explain, explain_open, kind_of, taken_back},
@@ -62,6 +62,9 @@ pub(super) struct BackupState {
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
     total_demo: bool,
+    /// Counts the changes of what `backups` may give, for whoever reads them
+    /// itself.
+    changes: u64,
     /// How much the backend has in hand of the backups: its own count, read
     /// when the app is about to leave, and no copy of it.
     work: Option<watch::Receiver<usize>>,
@@ -193,6 +196,8 @@ impl AppModel {
     /// Something about the backups may be different: those on the screen are
     /// read again, and it is looked whether a server may not be saving.
     fn backups_changed(&mut self, cx: &mut Context<Self>) {
+        self.backups.changes += 1;
+        cx.notify();
         // A restore, done or not, may have made such a folder whole.
         for id in self.backups.unfinished.clone() {
             self.look_at_folder(&id, cx);
@@ -310,9 +315,21 @@ impl AppModel {
         active.or_else(|| jobs.next_back())
     }
 
+    /// How often the backups may have changed, as far as it was heard.
+    pub(crate) fn backup_changes(&self) -> u64 {
+        self.backups.changes
+    }
+
     /// Whether something is done with the backups of any server.
     pub fn backing_up(&self) -> bool {
         self.backups.jobs.iter().any(is_active)
+    }
+
+    /// What the app says while its end waits for the jobs of the backups.
+    pub(crate) fn backups_waited_as(&self) -> &'static str {
+        let mut active = self.backups.jobs.iter().filter(|job| is_active(job));
+        let named = active.find_map(|job| self.waited_as(Waited::Backup(job)));
+        named.unwrap_or("백업을 마치는 중")
     }
 
     /// Whether the backend has something of the backups in hand, also what was

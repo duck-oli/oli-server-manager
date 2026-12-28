@@ -8,12 +8,15 @@
 
 mod backup;
 mod copy;
+use copy::Waited;
+mod core_change;
 mod layout;
 mod places;
 pub(crate) mod schedule;
 mod update;
 
 pub use backup::BackupDemo;
+pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
 pub use schedule::ScheduleDemo;
 pub use update::Update;
@@ -441,6 +444,7 @@ pub struct AppModel {
     places: places::Places,
     schedules: schedule::ScheduleState,
     backups: backup::BackupState,
+    cores: core_change::CoreState,
     layout: layout::LayoutState,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
@@ -519,6 +523,7 @@ impl AppModel {
                 places: places::Places::default(),
                 schedules: schedule::ScheduleState::default(),
                 backups: backup::BackupState::default(),
+                cores: core_change::CoreState::default(),
                 layout: layout::LayoutState::default(),
                 settling: 0,
                 said_stays: false,
@@ -749,9 +754,10 @@ impl AppModel {
 
     /// The jobs that the end of the app offers to cancel.
     fn active_downloads(&self) -> impl Iterator<Item = &JobView> {
-        self.jobs
-            .iter()
-            .filter(|job| matches!(job.state, JobState::Active) && self.waited_as(job.id).is_none())
+        self.jobs.iter().filter(|job| {
+            matches!(job.state, JobState::Active)
+                && self.waited_as(Waited::Download(job.id)).is_none()
+        })
     }
 
     /// The dot on the download button.
@@ -1602,6 +1608,11 @@ impl AppModel {
 
     /// Reads the list of servers again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reread(cx).detach();
+    }
+
+    /// As [`Self::reload`], for who goes on once the list is read.
+    pub(crate) fn reread(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.lists_asked += 1;
         let asked = self.lists_asked;
         let servers = self.backend.servers();
@@ -1614,7 +1625,6 @@ impl AppModel {
                 }
             });
         })
-        .detach();
     }
 
     fn apply_servers(&mut self, entries: Vec<ServerEntry>, cx: &mut Context<Self>) {

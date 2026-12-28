@@ -21,7 +21,7 @@ use mcsm_core::{
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     copy::{CopyRequest, CopySizes},
-    core_change::{CanChange, CoreWish, Seen as CoreSeen, Undo as CoreUndo},
+    core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
@@ -46,8 +46,8 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{
-        Backend, BrokenWhy, FilesApi, Fut, KeptIn, NoAddress, ParentFolder, ScheduleChange,
-        ServerChanges, ServerEntry, apply_schedule_change,
+        Backend, BrokenWhy, CoreSeen, FilesApi, Fut, KeptIn, NoAddress, ParentFolder,
+        ScheduleChange, ServerChanges, ServerEntry, apply_schedule_change,
     },
     messages::explain,
     open::{OpenError, Place},
@@ -121,7 +121,8 @@ pub enum Call {
     ChangeLayout(LayoutChange),
     TotalBackupDeletes(u32),
     // The core of a server
-    ChangeCore(String, CoreWish),
+    CanChangeCore(String, CoreWish),
+    ChangeCore(String, CoreWish, CoreSeen),
     UndoCore(String),
     EmptyCores,
     // Copies, by the server that is copied.
@@ -235,6 +236,8 @@ struct DemoSchedules {
     reviving: bool,
 }
 
+type CoreAnswers = Box<dyn Fn(&CoreWish) -> CanChange + Send>;
+
 #[derive(Default)]
 struct DemoBackups {
     overviews: HashMap<String, backup::Overview>,
@@ -246,9 +249,20 @@ struct DemoBackups {
     core_recovered: Vec<(String, Result<Vec<String>>)>,
     /// What each server can be changed back to.
     undos: HashMap<String, CoreUndo>,
+    /// What is said of a change of a core, if not that it can be made with
+    /// nothing to tell.
+    answers: Option<CoreAnswers>,
     /// How often a core was changed or changed back: what was asked before
     /// the last time is not what is there.
     core_changes: u64,
+    /// The answers that are held back, oldest first, once they are.
+    held_core_answers: Option<VecDeque<watch::Sender<bool>>>,
+    /// Holds back the end of a change and of an undo.
+    held_core_change: Option<watch::Sender<bool>>,
+    /// The readings of an undo that are held back, oldest first, once they are.
+    held_core_undos: Option<VecDeque<watch::Sender<bool>>>,
+    /// The kinds a world cannot be taken to.
+    refused_kinds: Vec<(ServerKind, Why)>,
     /// How many cores are kept, and what they take.
     kept_cores: (usize, u64),
     not_saving: Vec<String>,
@@ -1502,6 +1516,81 @@ impl DemoBackend {
     /// What the app finds of the servers that were getting another core.
     pub fn set_core_recovered(&self, recovered: Vec<(String, Result<Vec<String>>)>) {
         self.lock().backups.core_recovered = recovered;
+    }
+
+    /// What is said of a change of a core from now on.
+    pub fn set_core_answers(&self, answers: impl Fn(&CoreWish) -> CanChange + Send + 'static) {
+        self.lock().backups.answers = Some(Box::new(answers));
+    }
+
+    /// From now on what is said of a change of a core is not answered until it
+    /// is let go, one answer at a time.
+    pub fn hold_core_answers(&self) {
+        self.lock().backups.held_core_answers = Some(VecDeque::new());
+    }
+
+    /// Lets go the oldest answer that is held back, or, with `which` 1, the one
+    /// after it, and so on.
+    pub fn release_core_answer(&self, which: usize) {
+        let mut inner = self.lock();
+        let held = inner.backups.held_core_answers.as_mut();
+        if let Some(gate) = held.and_then(|held| held.remove(which)) {
+            gate.send_replace(false);
+        }
+    }
+
+    /// Makes what was answered so far not be of the server as it is any more.
+    pub fn outdate_core_answers(&self) {
+        self.lock().backups.core_changes += 1;
+    }
+
+    /// From now on a change of a core and its undo do not end until let go.
+    pub fn hold_core_change(&self) {
+        self.lock().backups.held_core_change = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_core_change(&self) {
+        if let Some(gate) = self.lock().backups.held_core_change.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    /// From now on a reading of what a core can be changed back to is not
+    /// answered until it is let go.
+    pub fn hold_core_undos(&self) {
+        self.lock().backups.held_core_undos = Some(VecDeque::new());
+    }
+
+    /// Lets go the newest reading that is held back, if one is.
+    pub fn release_newest_core_undo(&self) -> bool {
+        let mut inner = self.lock();
+        let held = inner.backups.held_core_undos.as_mut();
+        let Some(gate) = held.and_then(VecDeque::pop_back) else {
+            return false;
+        };
+        gate.send_replace(false);
+        true
+    }
+
+    /// Another config for a server, of which nobody is told.
+    pub fn alter_config(&self, id: &str, alter: impl FnOnce(&mut ServerConfig)) {
+        self.with_server_mut(id, |server| alter(&mut server.config));
+    }
+
+    /// The kinds that no server can be changed to, as if for its world.
+    pub fn set_refused_kinds(&self, refused: Vec<(ServerKind, Why)>) {
+        self.lock().backups.refused_kinds = refused;
+    }
+
+    /// What a server can be changed back to.
+    pub fn set_core_undo(&self, id: &str, undo: Option<CoreUndo>) {
+        let mut inner = self.lock();
+        match undo {
+            Some(undo) => inner.backups.undos.insert(id.to_string(), undo),
+            None => inner.backups.undos.remove(id),
+        };
+        drop(inner);
+        self.backups_changed.send_modify(|count| *count += 1);
     }
 
     /// The cores that are said to be kept.
@@ -2865,28 +2954,53 @@ impl Backend for DemoBackend {
         ready(std::mem::take(&mut self.lock().backups.core_recovered))
     }
 
-    fn can_change_core(&self, _id: &str, _wish: CoreWish) -> Fut<CanChange> {
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange> {
+        self.call(Call::CanChangeCore(id.to_string(), wish.clone()));
         let mut inner = self.lock();
-        let refused = inner.backups.error.take();
-        ready(match refused {
-            Some(error) => CanChange::No(error),
-            None => CanChange::Yes {
+        let backups = &mut inner.backups;
+        let mut answer = match (backups.error.take(), &backups.answers) {
+            (Some(error), _) => CanChange::No(error),
+            (None, Some(answers)) => answers(&wish),
+            (None, None) => CanChange::Yes {
                 concerns: Vec::new(),
                 may_exceed: false,
-                seen: CoreSeen::stand_in(inner.backups.core_changes),
+                seen: CoreSeen::stand_in(backups.core_changes),
             },
-        })
+        };
+        // Whatever a test has set, it is said of the server as it is now.
+        if let CanChange::Yes { seen, .. } = &mut answer {
+            *seen = CoreSeen::stand_in(backups.core_changes);
+        }
+        let gate = backups.held_core_answers.as_mut().map(|held| {
+            let gate = watch::Sender::new(true);
+            held.push_back(gate.clone());
+            gate.subscribe()
+        });
+        past(gate, answer)
+    }
+
+    fn refused_core_kinds(&self, id: &str) -> Fut<Vec<(ServerKind, Error)>> {
+        let now = self.with_server_mut(id, |server| server.config.kind);
+        let refused = self.lock().backups.refused_kinds.clone();
+        let refused = refused.into_iter().filter(|(kind, _)| Some(*kind) != now);
+        ready(
+            refused
+                .map(|(kind, why)| (kind, Error::CoreChangeRefused(why)))
+                .collect(),
+        )
     }
 
     fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {
-        self.call(Call::ChangeCore(id.to_string(), wish.clone()));
+        self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen.clone()));
         let mut inner = self.lock();
+        let held = inner.backups.held_core_change.as_ref();
+        let gate = held.map(watch::Sender::subscribe);
         if let Some(error) = inner.backups.error.take() {
-            return ready(Err(error));
+            return past(gate, Err(error));
         }
         // Only the server that the user was told of.
         if seen != CoreSeen::stand_in(inner.backups.core_changes) {
-            return ready(Err(Error::Changing(id.to_string())));
+            return past(gate, Err(Error::Changing(id.to_string())));
         }
         inner.backups.core_changes += 1;
         let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) else {
@@ -2907,18 +3021,27 @@ impl Backend for DemoBackend {
             server.config.build = build;
         }
         inner.backups.undos.insert(id.to_string(), undo);
-        ready(Ok(()))
+        let gate = inner.backups.held_core_change.as_ref();
+        past(gate.map(watch::Sender::subscribe), Ok(()))
     }
 
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
-        ready(self.lock().backups.undos.get(id).cloned())
+        let mut inner = self.lock();
+        let undo = inner.backups.undos.get(id).cloned();
+        let gate = inner.backups.held_core_undos.as_mut().map(|held| {
+            let gate = watch::Sender::new(true);
+            held.push_back(gate.clone());
+            gate.subscribe()
+        });
+        past(gate, undo)
     }
 
     fn undo_core(&self, id: &str, agreed: CoreUndo) -> Fut<Result<()>> {
         self.call(Call::UndoCore(id.to_string()));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
-            return ready(Err(error));
+            let held = inner.backups.held_core_change.as_ref();
+            return past(held.map(watch::Sender::subscribe), Err(error));
         }
         // Only what the user was told of.
         if inner.backups.undos.get(id) != Some(&agreed) {
@@ -2933,7 +3056,8 @@ impl Backend for DemoBackend {
             server.config.loader = undo.loader;
             server.config.game = undo.game;
         }
-        ready(Ok(()))
+        let gate = inner.backups.held_core_change.as_ref();
+        past(gate.map(watch::Sender::subscribe), Ok(()))
     }
 
     fn kept_cores(&self) -> Fut<(usize, u64)> {
@@ -3349,6 +3473,45 @@ impl DemoBackend {
             total: Some(38 * MIB),
             state: JobState::Active,
         }]);
+        demo
+    }
+
+    /// The mockup with the newest builds of the first server's version, one of
+    /// which is older than the newest, as the window that changes its core has
+    /// them (`docs/design/core-copy.html`).
+    pub fn core_mockup() -> DemoBackend {
+        let demo = DemoBackend::settings_mockup();
+        let builds = ["95", "94", "93"].map(|id| Build {
+            id: id.to_string(),
+            channel: Channel::Stable,
+            recommended: false,
+        });
+        let builds = Some(builds.to_vec());
+        demo.set_builds(ServerKind::Paper, None, "26.4.1", builds);
+        demo.with_server_mut("oak", |oak| oak.config.build = "93".to_string());
+        demo
+    }
+
+    /// [`DemoBackend::core_mockup`] after a change from Vanilla 26.3, made
+    /// yesterday evening.
+    pub fn changed_core_mockup() -> DemoBackend {
+        let demo = DemoBackend::core_mockup();
+        let yesterday = SystemTime::now() - Duration::from_secs(24 * 3600);
+        let evening = Local {
+            hour: 21,
+            minute: 10,
+            second: 0,
+            ..WindowsClock.local(yesterday)
+        };
+        let undo = CoreUndo {
+            kind: ServerKind::Vanilla,
+            loader: None,
+            game: "26.3".to_string(),
+            backup: "before the change".to_string(),
+            at: WindowsClock.system(&evening).unwrap_or(yesterday),
+            reachable: true,
+        };
+        demo.set_core_undo("oak", Some(undo));
         demo
     }
 

@@ -102,6 +102,35 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
     format!("{server} {what}")
 }
 
+/// A job that the app shows, which may have a way to give it up.
+pub(crate) trait Going {
+    /// See [`can_cancel`].
+    fn can_be_given_up(&self) -> bool;
+}
+
+impl Going for BackupJob {
+    /// A change of a core only can while the new core is got: what follows
+    /// goes to its end or back by itself.
+    fn can_be_given_up(&self) -> bool {
+        self.work != Work::Core || self.stage == Stage::Fetching
+    }
+}
+
+impl Going for JobView {
+    /// Making, adding and copying a server leave nothing behind when they are
+    /// given up, at whatever step.
+    fn can_be_given_up(&self) -> bool {
+        matches!(self.state, JobState::Active)
+    }
+}
+
+/// Whether it can be given up now: the one rule for every place that offers
+/// that, the list of downloads, the page of a job, the page of the backups and
+/// the line of the core.
+pub(crate) fn can_cancel(job: &impl Going) -> bool {
+    job.can_be_given_up()
+}
+
 /// How far that is.
 pub(crate) fn backup_doing(job: &BackupJob) -> String {
     let what = match (job.stage, job.work) {
@@ -153,7 +182,7 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
         .justify_between()
         .gap(size::DOWNLOAD_GAP)
         .child(text_block)
-        .child(
+        .children(can_cancel(job).then(|| {
             icon_button(
                 SharedString::from(format!("cancel-backup-{id}")),
                 IconName::X,
@@ -163,8 +192,8 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
             .on_raised()
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.cancel_backup(id, cx));
-            }),
-        )
+            })
+        }))
         .into_any_element()
         .pipe_bar(fraction.map(|f| (f, format!("{title} 진행"), u64::MAX - id)));
     div().py(size::DOWNLOAD_PAD).child(row).into_any_element()
@@ -236,7 +265,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                 _ => format!("{title} 받는 중"),
             };
             row.child(text_block)
-                .child(
+                .children(can_cancel(job).then(|| {
                     icon_button(
                         SharedString::from(format!("cancel-{id}")),
                         IconName::X,
@@ -246,8 +275,8 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                     .on_raised()
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| model.cancel_job(id, cx));
-                    }),
-                )
+                    })
+                }))
                 .into_any_element()
                 .pipe_bar(fraction.map(|f| (f, bar, id)))
         }
