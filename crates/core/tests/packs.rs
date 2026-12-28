@@ -565,6 +565,28 @@ fn what_a_pack_may_not_bring_is_left_out() {
     assert_eq!(found.bytes, kept.len() as u64);
 }
 
+#[test]
+fn what_the_app_writes_beside_its_files_is_not_taken_from_a_pack() {
+    let refused = [
+        "config/.mcsm-part",
+        "config/a.toml.bak",
+        "config/deep/B.BAK",
+        "server.properties.bak",
+    ];
+    let kept = ["config/a.bak.toml", "config/bak", "server.properties"];
+    let entries: Vec<(String, &[u8])> = refused
+        .iter()
+        .chain(&kept)
+        .map(|name| (format!("overrides/{name}"), &b"x"[..]))
+        .collect();
+    let entries: Vec<(&str, &[u8])> = entries.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+
+    let found = pack(&mrpack(&index(Vec::new()), &entries));
+
+    assert_eq!(places(&found).1, kept);
+    assert_eq!(found.left_out, refused);
+}
+
 /// A jar with this manifest and this beside it.
 fn jar(main: &str, entries: &[(&str, &str)]) -> Vec<u8> {
     let manifest = format!("Main-Class: {main}\r\n");
@@ -1517,6 +1539,7 @@ fn every_loader_that_the_list_marks_counts() {
 // server made up here stands in for the publishers and for the hosts of a pack.
 
 mod making {
+    use std::io::ErrorKind;
     use std::path::Path;
     use std::process::Command;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -1532,7 +1555,7 @@ mod making {
     use mcsm_core::install::Step;
     use mcsm_core::java::JavaStore;
     use mcsm_core::jobs::{JobState, JobView, Jobs};
-    use mcsm_core::model::{JavaChoice, LaunchSpec, Server};
+    use mcsm_core::model::{ArclightLoader, JavaChoice, LaunchSpec, Server};
     use mcsm_core::packs::{PackRequest, Source, memory_for};
     use mcsm_core::paths::Paths;
     use mcsm_core::plans::{PlanStore, Plans};
@@ -1578,6 +1601,7 @@ mod making {
     #[derive(Clone)]
     struct Publisher {
         kind: ServerKind,
+        loader: Option<ArclightLoader>,
         plan: InstallPlan,
         asked: Arc<Mutex<Vec<(ServerKind, String, String)>>>,
     }
@@ -1607,7 +1631,12 @@ mod making {
                     build: build.to_string(),
                 });
             }
-            let asked = (self.kind, game.to_string(), build.to_string());
+            // Arclight says so with the loader it is asked for.
+            let build = match self.loader {
+                Some(loader) => format!("{build} {loader:?}"),
+                None => build.to_string(),
+            };
+            let asked = (self.kind, game.to_string(), build);
             self.asked.lock().unwrap().push(asked);
             Ok(self.plan.clone())
         }
@@ -1623,11 +1652,16 @@ mod making {
 
     impl World {
         async fn new() -> World {
-            World::with_room(None).await
+            World::with(None, Duration::ZERO).await
         }
 
         /// With this much room on every drive, if it is told.
         async fn with_room(free: Option<u64>) -> World {
+            World::with(free, Duration::ZERO).await
+        }
+
+        /// With a publisher that takes this long to give the server.
+        async fn with(free: Option<u64>, slow: Duration) -> World {
             let dir = tempfile::tempdir().unwrap();
             let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
             let server = MockServer::start().await;
@@ -1645,7 +1679,11 @@ mod making {
             let core = format!("a server\n{LISTED}\nwrite=cache/kept.txt:of the core");
             Mock::given(method("GET"))
                 .and(path("/core/server.jar"))
-                .respond_with(ResponseTemplate::new(200).set_body_string(core.clone()))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(core.clone())
+                        .set_delay(slow),
+                )
                 .mount(&server)
                 .await;
             let plan = InstallPlan {
@@ -1661,9 +1699,10 @@ mod making {
             let asked = Arc::new(Mutex::new(Vec::new()));
             let publisher = {
                 let asked = asked.clone();
-                move |kind, _| -> Box<dyn Provider> {
+                move |kind, loader| -> Box<dyn Provider> {
                     Box::new(Publisher {
                         kind,
+                        loader,
                         plan: plan.clone(),
                         asked: asked.clone(),
                     })
@@ -1768,7 +1807,8 @@ mod making {
             let installing = self.paths.state.join("installing.json");
             let left: Vec<Value> = match std::fs::read(installing) {
                 Ok(body) => serde_json::from_slice(&body).unwrap(),
-                Err(_) => Vec::new(),
+                Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("{error}"),
             };
             assert_eq!(left, [] as [Value; 0]);
             for noted in ["content", "cores", "plans"] {
@@ -1799,6 +1839,7 @@ mod making {
         PackRequest {
             source,
             kind: None,
+            loader: None,
             name: "Cobble".to_string(),
             memory_mb: 4096,
             java: JavaChoice::Auto,
@@ -1809,8 +1850,10 @@ mod making {
 
     /// What lies in a folder, sorted. Nothing if there is no such folder.
     fn names(dir: &Path) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Vec::new();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
+            Err(error) => panic!("{error}"),
         };
         let mut names: Vec<String> = entries
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -2299,5 +2342,221 @@ mod making {
                 ("own.jar".to_string(), false)
             ]
         );
+    }
+
+    /// The SHA-512 of the file at `at` in a server, as hex digits.
+    fn hash_in(server: &Server, at: &str) -> String {
+        sha512(&std::fs::read(server.dir.join(at)).unwrap()).hex()
+    }
+
+    #[tokio::test]
+    async fn the_pack_cannot_be_changed_while_its_server_is_made() {
+        for of_modrinth in [false, true] {
+            // The publisher takes a while, and is asked once the pack is read.
+            let world = World::with(None, Duration::from_millis(1500)).await;
+            let a_mod = world.hosted("mods/a.jar", b"a mod").await;
+            let pack = mrpack(
+                &index_for("0.16.9", vec![a_mod]),
+                &[("overrides/config/a.toml", b"of the pack")],
+            );
+            // Another pack of the same names.
+            let other = mrpack(
+                &index_for("0.16.9", vec![listed("mods/a.jar", b"b mod")]),
+                &[("overrides/config/a.toml", b"of another")],
+            );
+            let (source, file) = match of_modrinth {
+                false => {
+                    let source = world.file("own.mrpack", &pack);
+                    (source, world.dir.path().join("own.mrpack"))
+                }
+                true => {
+                    let response = ResponseTemplate::new(200).set_body_bytes(pack.clone());
+                    world.serve("/files/pack.mrpack", response).await;
+                    let file = VersionFile {
+                        name: "Cobble.mrpack".to_string(),
+                        url: format!("{}/files/pack.mrpack", world.server.uri()),
+                        sha512: sha512(&pack),
+                        size: pack.len() as u64,
+                    };
+                    let version = Version {
+                        id: "VERSION".to_string(),
+                        project: "PROJECT".to_string(),
+                        number: "1.2.3".to_string(),
+                        channel: Stage::Release,
+                        published: SystemTime::UNIX_EPOCH,
+                        games: Vec::new(),
+                        loaders: Vec::new(),
+                        environment: None,
+                        needs: Vec::new(),
+                        files: vec![file],
+                    };
+                    let source = Source::Modrinth {
+                        project: "PROJECT".to_string(),
+                        version,
+                    };
+                    let kept = world.paths.cache.join("content");
+                    (source, kept.join(sha512(&pack).hex()))
+                }
+            };
+            let id = world
+                .ctx
+                .jobs
+                .start_pack(world.ctx.clone(), request(source));
+            let asked_for_core = async {
+                loop {
+                    let requests = world.server.received_requests().await.unwrap();
+                    let core =
+                        |request: &wiremock::Request| request.url.path() == "/core/server.jar";
+                    if requests.iter().any(core) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(PATIENCE, asked_for_core)
+                .await
+                .unwrap();
+
+            let written = std::fs::write(&file, &other);
+            let moved = std::fs::rename(&file, file.with_extension("away"));
+            let removed = std::fs::remove_file(&file);
+
+            assert!(written.is_err(), "{of_modrinth}: written over");
+            assert!(moved.is_err(), "{of_modrinth}: moved away");
+            assert!(removed.is_err(), "{of_modrinth}: removed");
+            let job = world.ended(id).await;
+            let server = world.server(&job);
+            let read = |at: &str| std::fs::read_to_string(server.dir.join(at)).unwrap();
+            assert_eq!(read("mods/a.jar"), "a mod", "{of_modrinth}");
+            assert_eq!(read("config/a.toml"), "of the pack", "{of_modrinth}");
+            // And it is let go once the server is made.
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn every_noted_hash_is_of_the_file_that_is_there() {
+        let world = World::new().await;
+        let entries: [(&str, &[u8]); 4] = [
+            ("overrides/server.properties", b"motd=Of the pack\n"),
+            // Where the app keeps what its settings were.
+            ("overrides/server.properties.bak", b"motd=A backup\n"),
+            ("overrides/config/a.toml", b"of the pack"),
+            ("overrides/config/a.toml.bak", b"a backup"),
+        ];
+        let pack = mrpack(&index_for("0.16.9", vec![]), &entries);
+        // The second one gets a port that is written into its settings.
+        for name in ["first", "second"] {
+            let req = PackRequest {
+                name: name.to_string(),
+                ..request(world.file(&format!("{name}.mrpack"), &pack))
+            };
+            let job = world.make(req).await;
+
+            let server = world.server(&job);
+            let noted = world.record(&server.config.id)["pack"]["files"].clone();
+            let noted = noted.as_object().unwrap();
+            let places: Vec<&String> = noted.keys().collect();
+            assert_eq!(places, ["config/a.toml", "server.properties"], "{name}");
+            for (at, hash) in noted {
+                assert_eq!(hash, &json!(hash_in(&server, at)), "{name}: {at}");
+            }
+            assert!(!server.dir.join("config/a.toml.bak").exists(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mod_that_comes_off_is_of_the_pack() {
+        let world = World::new().await;
+        let on = world.hosted("mods/a.jar", b"a mod").await;
+        let twin = world.hosted("mods/a.jar.disabled", b"its twin").await;
+        let off = world
+            .hosted("mods/c.jar.disabled", b"one that is off")
+            .await;
+        let pack = mrpack(&index_for("0.16.9", vec![on, twin, off]), &[]);
+        let job = world.make(request(world.file("a.mrpack", &pack))).await;
+        let server = world.server(&job);
+        let id = &server.config.id;
+        let listed = async || {
+            let items = world.ctx.contents.list(id, Kind::Mod).await.unwrap();
+            let told = |item: &mcsm_core::content::Item| (item.file.clone(), item.on, item.in_pack);
+            let mut told: Vec<_> = items.iter().map(told).collect();
+            told.sort();
+            told
+        };
+        let is = |file: &str, on: bool| (file.to_string(), on, true);
+
+        // At once, before any file is looked into.
+        assert_eq!(
+            listed().await,
+            [
+                is("a.jar", true),
+                is("a.jar.disabled", false),
+                is("c.jar.disabled", false)
+            ]
+        );
+
+        // Turned on, and off again.
+        let (on, off) = ("mods/c.jar", "mods/c.jar.disabled");
+        std::fs::rename(server.dir.join(off), server.dir.join(on)).unwrap();
+        assert_eq!(listed().await[2], is("c.jar", true));
+        std::fs::rename(server.dir.join(on), server.dir.join(off)).unwrap();
+        assert_eq!(listed().await[2], is("c.jar.disabled", false));
+    }
+
+    #[tokio::test]
+    async fn arclight_is_made_with_the_mod_loader_that_was_chosen() {
+        let world = World::new().await;
+        let pack = zip_of(&[("mods/a.jar", "a mod"), ("plugins/b.jar", "a plugin")]);
+        let answered = |loader| PackRequest {
+            kind: Some((ServerKind::Arclight, "1.21.1".to_string())),
+            loader,
+            ..request(world.file("Server pack.zip", &pack))
+        };
+
+        // Without one it cannot be made.
+        let job = world.make(answered(None)).await;
+        assert!(
+            matches!(failure(&job), Error::MissingLoader),
+            "{:?}",
+            job.state
+        );
+        world.assert_nothing(&job);
+        assert_eq!(*world.asked.lock().unwrap(), []);
+
+        let job = world.make(answered(Some(ArclightLoader::NeoForge))).await;
+
+        let server = world.server(&job);
+        assert_eq!(server.config.kind, ServerKind::Arclight);
+        assert_eq!(server.config.loader, Some(ArclightLoader::NeoForge));
+        let asked = (ServerKind::Arclight, "1.21.1".into(), "7 NeoForge".into());
+        assert_eq!(*world.asked.lock().unwrap(), [asked]);
+        assert!(server.dir.join("plugins/b.jar").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_file_where_the_core_has_a_folder_is_not_put() {
+        let world = World::new().await;
+        let entries: [(&str, &[u8]); 2] = [
+            ("overrides/cache", b"a file of the pack"),
+            ("overrides/config/a.toml", b"of the pack"),
+        ];
+        let pack = mrpack(&index_for("0.16.9", vec![]), &entries);
+
+        let job = world.make(request(world.file("a.mrpack", &pack))).await;
+
+        let server = world.server(&job);
+        let noted = &world.record(&server.config.id)["pack"];
+        assert_eq!(noted["of_core"], json!(["cache"]));
+        assert_eq!(
+            noted["files"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["config/a.toml"]
+        );
+        let kept = std::fs::read_to_string(server.dir.join("cache/kept.txt")).unwrap();
+        assert_eq!(kept, "of the core");
     }
 }
