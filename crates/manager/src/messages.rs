@@ -425,6 +425,10 @@ pub fn explain(e: &Error) -> Notice {
         ),
         // The core is downloaded anew instead, so this is not seen.
         Error::CoreDamaged => n("보관한 코어가 손상되었습니다.", "다시 시도하세요."),
+        Error::BadLevelFile(_) => n(
+            "월드의 level.dat 파일을 읽을 수 없습니다.",
+            "백업에서 월드를 되살리세요.",
+        ),
     }
 }
 

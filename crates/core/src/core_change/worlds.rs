@@ -1,0 +1,626 @@
+//! Where each kind of server looks for a world, and what has to be moved so that
+//! another kind finds it. A server that does not find its Nether or End makes them
+//! anew, which looks like a lost world.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::backup::world::{path_of, resolved};
+use crate::config::world_path;
+use crate::files::handles::failed;
+use crate::level::{LevelVersion, level_version};
+use crate::model::ServerKind;
+use crate::provider::GameVersion;
+use crate::{Error, Result};
+
+/// The first release that keeps a world the new way.
+const FIRST_NEW: &str = "26.1";
+/// The last release that keeps it the old way. The snapshots between the two
+/// changed it on the way, so a world of one of those is not guessed at.
+const LAST_OLD: &str = "1.21.11";
+/// What Paper keeps with the overworld since 26.1, and the five other kinds in the
+/// world itself.
+const DATA_FILES: [&str; 5] = [
+    "game_rules.dat",
+    "scheduled_events.dat",
+    "wandering_trader.dat",
+    "weather.dat",
+    "world_gen_settings.dat",
+];
+
+/// Whether a server of another kind finds the world of this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// As it is.
+    Fine,
+    /// Once all of these are moved.
+    Moves(Vec<Move>),
+    /// The kind is not to be changed.
+    Refused(Why),
+}
+
+/// What is moved, with `/` between the names, both places in the server folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// A world as Spigot keeps it since 26.1, which no other kind can take.
+    SpigotWorld,
+    /// No one has tried this change with a real server.
+    NotTried,
+    /// Something is at this place already, where something of the world has to go.
+    InTheWay(String),
+    /// The list of versions does not tell whether the world is from before 26.1:
+    /// it lacks the version, or that is one of 26.1 before its release.
+    UnknownVersion,
+}
+
+/// How a kind keeps the Nether and the End.
+#[derive(Clone, Copy)]
+enum Keeps {
+    /// In the world, as Mojang's server does.
+    InWorld,
+    /// As Paper does.
+    Paper,
+    Spigot,
+    Arclight,
+}
+
+fn keeps(kind: ServerKind) -> Keeps {
+    use ServerKind as Kind;
+    match kind {
+        Kind::Vanilla | Kind::Fabric | Kind::Quilt | Kind::Forge | Kind::NeoForge => Keeps::InWorld,
+        Kind::Paper | Kind::Purpur => Keeps::Paper,
+        Kind::Spigot => Keeps::Spigot,
+        Kind::Arclight => Keeps::Arclight,
+    }
+}
+
+/// What a change between two kinds asks of a world.
+#[derive(Clone, Copy)]
+enum Rule {
+    /// Nothing: it is found as it is.
+    Stays,
+    /// Moves, which ones by the version of the world.
+    FromPaper,
+    /// As Spigot left it, of which only a world from before 26.1 can be taken,
+    /// and that only where `open`.
+    FromSpigot {
+        open: bool,
+    },
+    NeverTried,
+}
+
+/// The changes that are open. What was never tried with a real server is refused,
+/// and this is the only place to open it once it was.
+fn rule(from: ServerKind, to: ServerKind) -> Rule {
+    use Keeps::{Arclight, InWorld, Paper, Spigot};
+    match (keeps(from), keeps(to)) {
+        _ if from == to => Rule::Stays,
+        (InWorld, InWorld | Paper) | (Paper, Paper) => Rule::Stays,
+        (Paper, InWorld) => Rule::FromPaper,
+        (Spigot, InWorld) => Rule::FromSpigot { open: true },
+        (Spigot, Paper) => Rule::FromSpigot { open: false },
+        (Arclight, _) | (_, Arclight) | (InWorld | Paper, Spigot) | (Spigot, Spigot) => {
+            Rule::NeverTried
+        }
+    }
+}
+
+/// What has to be done in the server folder `root` for a server of the kind `to`
+/// to find the world `level_name` of one of the kind `from`. `versions` is the
+/// Vanilla list of the catalog, the newest first.
+///
+/// Moves nothing. [`Error::BadName`] if `level_name` leads out of the folder, and
+/// [`Error::WorldIsLink`] if what is to be looked at or moved is a link or is
+/// reached through one.
+pub fn world_moves(
+    root: &Path,
+    level_name: &str,
+    from: ServerKind,
+    to: ServerKind,
+    versions: &[GameVersion],
+) -> Result<Verdict> {
+    let rule = rule(from, to);
+    if matches!(rule, Rule::Stays) {
+        return Ok(Verdict::Fine);
+    }
+    let world = world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
+    let root = resolved(root)?;
+    let Some(level) = level_file(&root, &world)? else {
+        return Ok(Verdict::Fine);
+    };
+    if matches!(rule, Rule::NeverTried) {
+        return Ok(Verdict::Refused(Why::NotTried));
+    }
+    let version = level_version(&level)?;
+    let Some(new_way) = since_26_1(version.as_ref(), versions) else {
+        return Ok(Verdict::Refused(Why::UnknownVersion));
+    };
+    let places = match (rule, new_way) {
+        (Rule::FromPaper, true) => data_files(&world),
+        (Rule::FromPaper | Rule::FromSpigot { open: true }, false) => dimensions(&world),
+        (Rule::FromSpigot { .. }, true) => return Ok(Verdict::Refused(Why::SpigotWorld)),
+        _ => return Ok(Verdict::Refused(Why::NotTried)),
+    };
+    let mut moves = Vec::new();
+    for place in places {
+        if !matches!(found(&root, &place.from)?, Found::There) {
+            continue;
+        }
+        match found(&root, &place.to)? {
+            Found::Nothing => moves.push(place),
+            Found::There => return Ok(Verdict::Refused(Why::InTheWay(place.to))),
+            Found::FileAt(at) => return Ok(Verdict::Refused(Why::InTheWay(at))),
+        }
+    }
+    Ok(if moves.is_empty() {
+        Verdict::Fine
+    } else {
+        Verdict::Moves(moves)
+    })
+}
+
+/// The file that says what the world `world` is, if there is a world. The game
+/// takes the older one where a save broke off and left no newer one.
+fn level_file(root: &Path, world: &str) -> Result<Option<PathBuf>> {
+    for name in ["level.dat", "level.dat_old"] {
+        let at = format!("{world}/{name}");
+        if matches!(found(root, &at)?, Found::There) {
+            return Ok(Some(path_of(root, &at)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a world of this version is kept the way of 26.1, or `None` if the list
+/// does not tell.
+fn since_26_1(world: Option<&LevelVersion>, versions: &[GameVersion]) -> Option<bool> {
+    // One that names no version is from before 1.9.
+    let Some(world) = world else {
+        return Some(false);
+    };
+    let place = |id: &str| versions.iter().position(|version| version.id == id);
+    // The newest first, so the newer mark has to be above the older one.
+    let (new, old) = (place(FIRST_NEW)?, place(LAST_OLD)?);
+    if new >= old {
+        return None;
+    }
+    let at = place(&world.name)?;
+    // The list goes by the day of release, and a 1.x can still get one.
+    if at >= old || world.name.starts_with("1.") {
+        Some(false)
+    } else {
+        (at <= new).then_some(true)
+    }
+}
+
+/// The Nether and End as Paper and Spigot kept them before 26.1, and where the
+/// others look for them.
+fn dimensions(world: &str) -> Vec<Move> {
+    [("_nether", "DIM-1"), ("_the_end", "DIM1")]
+        .map(|(suffix, dimension)| Move {
+            from: format!("{world}{suffix}/{dimension}"),
+            to: format!("{world}/{dimension}"),
+        })
+        .into()
+}
+
+fn data_files(world: &str) -> Vec<Move> {
+    DATA_FILES
+        .map(|name| Move {
+            from: format!("{world}/dimensions/minecraft/overworld/data/minecraft/{name}"),
+            to: format!("{world}/data/minecraft/{name}"),
+        })
+        .into()
+}
+
+/// What is at a place of the server folder.
+enum Found {
+    Nothing,
+    There,
+    /// A file, at this place on the way, where a folder would have to be.
+    FileAt(String),
+}
+
+/// What is at `at` in `root`. [`Error::WorldIsLink`] for a link there or on the
+/// way: what is moved through one leaves the server folder.
+fn found(root: &Path, at: &str) -> Result<Found> {
+    let mut path = root.to_path_buf();
+    let mut parts = at.split('/').peekable();
+    let mut walked = Vec::new();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        walked.push(part);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Found::Nothing),
+            Err(error) => return Err(failed(&path, error)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(Error::WorldIsLink(walked.join("/")));
+        }
+        if parts.peek().is_some() && !meta.is_dir() {
+            return Ok(Found::FileAt(walked.join("/")));
+        }
+    }
+    Ok(Found::There)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::level::fixtures;
+
+    use ServerKind::{Arclight, Fabric, Forge, NeoForge, Paper, Purpur, Quilt, Spigot, Vanilla};
+
+    const FIVE: [ServerKind; 5] = [Vanilla, Fabric, Quilt, Forge, NeoForge];
+    const ALL: [ServerKind; 9] = [
+        Vanilla, Fabric, Quilt, Forge, NeoForge, Paper, Purpur, Spigot, Arclight,
+    ];
+    const DATA_FILES: [&str; 5] = [
+        "game_rules.dat",
+        "scheduled_events.dat",
+        "wandering_trader.dat",
+        "weather.dat",
+        "world_gen_settings.dat",
+    ];
+
+    /// As the Vanilla list of the catalog orders them.
+    fn versions() -> Vec<GameVersion> {
+        [
+            "26.4.1",
+            "26.4",
+            "26.1.1",
+            "26.1",
+            "26.1-rc-3",
+            "26.1-snapshot-1",
+            "1.21.11",
+            "1.20.1",
+            "1.8.9",
+        ]
+        .map(release)
+        .into()
+    }
+
+    fn release(id: &str) -> GameVersion {
+        GameVersion {
+            id: id.to_string(),
+            stable: true,
+        }
+    }
+
+    /// A server folder.
+    struct Folder(TempDir);
+
+    impl Folder {
+        fn new() -> Folder {
+            Folder(tempfile::tempdir().unwrap())
+        }
+
+        /// With a world `name` whose `level.dat` holds `level`.
+        fn with_world(name: &str, level: &[u8]) -> Folder {
+            let folder = Folder::new();
+            folder.write(&format!("{name}/level.dat"), level);
+            folder
+        }
+
+        fn path(&self, at: &str) -> PathBuf {
+            let mut path = self.0.path().to_path_buf();
+            path.extend(at.split('/'));
+            path
+        }
+
+        fn write(&self, at: &str, bytes: &[u8]) {
+            let path = self.path(at);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+
+        fn mkdir(&self, at: &str) {
+            fs::create_dir_all(self.path(at)).unwrap();
+        }
+
+        fn moves(&self, level_name: &str, from: ServerKind, to: ServerKind) -> Result<Verdict> {
+            world_moves(self.0.path(), level_name, from, to, &versions())
+        }
+
+        fn verdict(&self, level_name: &str, from: ServerKind, to: ServerKind) -> Verdict {
+            self.moves(level_name, from, to).unwrap()
+        }
+    }
+
+    fn moved(from: &str, to: &str) -> Move {
+        Move {
+            from: from.to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    fn dimensions(world: &str) -> Verdict {
+        Verdict::Moves(vec![
+            moved(&format!("{world}_nether/DIM-1"), &format!("{world}/DIM-1")),
+            moved(&format!("{world}_the_end/DIM1"), &format!("{world}/DIM1")),
+        ])
+    }
+
+    /// A Paper world from before 26.1 with its Nether and End, named `world`.
+    fn split(world: &str, level: &[u8]) -> Folder {
+        let folder = Folder::with_world(world, level);
+        folder.write(&format!("{world}_nether/DIM-1/region/r.0.0.mca"), b"n");
+        folder.write(&format!("{world}_the_end/DIM1/region/r.0.0.mca"), b"e");
+        folder
+    }
+
+    /// A Paper world since 26.1 with its five data files.
+    fn overworld_data(level: &[u8]) -> Folder {
+        let folder = Folder::with_world("world", level);
+        for name in DATA_FILES {
+            let at = format!("world/dimensions/minecraft/overworld/data/minecraft/{name}");
+            folder.write(&at, b"x");
+        }
+        folder
+    }
+
+    #[test]
+    fn among_the_five_nothing_moves() {
+        // Also where the level file cannot be read: it is not asked.
+        let folder = split("world", b"broken");
+        for from in FIVE {
+            for to in FIVE.into_iter().chain([Paper, Purpur]) {
+                assert_eq!(folder.verdict("world", from, to), Verdict::Fine);
+            }
+        }
+    }
+
+    #[test]
+    fn paper_and_purpur_keep_the_world_alike_and_a_kind_keeps_its_own() {
+        let folder = split("world", b"broken");
+        assert_eq!(folder.verdict("world", Paper, Purpur), Verdict::Fine);
+        assert_eq!(folder.verdict("world", Purpur, Paper), Verdict::Fine);
+        for kind in ALL {
+            assert_eq!(folder.verdict("world", kind, kind), Verdict::Fine);
+        }
+    }
+
+    #[test]
+    fn where_there_is_no_world_nothing_is_to_be_done() {
+        let folder = Folder::new();
+        folder.mkdir("world");
+        for from in ALL {
+            for to in ALL {
+                assert_eq!(folder.verdict("world", from, to), Verdict::Fine);
+            }
+        }
+    }
+
+    #[test]
+    fn paper_from_before_26_1_gets_its_nether_and_end_in_place() {
+        let folder = split("mine", &fixtures::as_1_20_1());
+        for from in [Paper, Purpur, Spigot] {
+            for to in FIVE {
+                assert_eq!(folder.verdict("mine", from, to), dimensions("mine"));
+            }
+        }
+        // From before 1.9 is before 26.1 too.
+        let folder = split("mine", &fixtures::from_before_1_9());
+        assert_eq!(folder.verdict("mine", Paper, Vanilla), dimensions("mine"));
+    }
+
+    #[test]
+    fn only_what_is_there_is_moved() {
+        let folder = Folder::with_world("world", &fixtures::as_1_20_1());
+        assert_eq!(folder.verdict("world", Paper, Vanilla), Verdict::Fine);
+        folder.mkdir("world_the_end/DIM1");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            Verdict::Moves(vec![moved("world_the_end/DIM1", "world/DIM1")])
+        );
+        // What is in the other dimension's way is of no matter.
+        folder.mkdir("world/DIM-1");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            Verdict::Moves(vec![moved("world_the_end/DIM1", "world/DIM1")])
+        );
+    }
+
+    #[test]
+    fn a_world_in_a_folder_of_its_own_is_followed_there() {
+        let folder = split("maps/mine", &fixtures::as_1_20_1());
+        assert_eq!(
+            folder.verdict("maps\\mine", Paper, Vanilla),
+            dimensions("maps/mine")
+        );
+    }
+
+    #[test]
+    fn paper_since_26_1_moves_its_five_data_files() {
+        let expected = Verdict::Moves(
+            DATA_FILES
+                .into_iter()
+                .map(|name| {
+                    moved(
+                        &format!("world/dimensions/minecraft/overworld/data/minecraft/{name}"),
+                        &format!("world/data/minecraft/{name}"),
+                    )
+                })
+                .collect(),
+        );
+        for level in [fixtures::as_26_4_1(), fixtures::level_dat("26.1", 4786)] {
+            let folder = overworld_data(&level);
+            // Another file of the game in the folder they go to.
+            folder.write("world/data/minecraft/random_sequences.dat", b"r");
+            for from in [Paper, Purpur] {
+                for to in FIVE {
+                    assert_eq!(folder.verdict("world", from, to), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_the_list_does_not_tell_of_is_refused() {
+        // Not listed, or between 1.21.11 and 26.1, where the places changed.
+        for name in ["99.9", "26.1-rc-3", "26.1-snapshot-1"] {
+            let folder = split("world", &fixtures::level_dat(name, 4700));
+            assert_eq!(
+                folder.verdict("world", Paper, Vanilla),
+                Verdict::Refused(Why::UnknownVersion),
+                "{name}"
+            );
+        }
+        let folder = split("world", &fixtures::as_1_20_1());
+        let got = world_moves(folder.0.path(), "world", Spigot, Vanilla, &[]);
+        assert_eq!(got.unwrap(), Verdict::Refused(Why::UnknownVersion));
+    }
+
+    #[test]
+    fn a_1_x_release_is_never_of_the_new_way_wherever_the_list_has_it() {
+        let folder = split("world", &fixtures::level_dat("1.21.12", 4700));
+        let mut list = versions();
+        list.insert(0, release("1.21.12"));
+        let got = world_moves(folder.0.path(), "world", Paper, Vanilla, &list);
+        assert_eq!(got.unwrap(), dimensions("world"));
+    }
+
+    #[test]
+    fn a_list_without_its_marks_in_order_tells_nothing() {
+        let folder = split("world", &fixtures::as_1_20_1());
+        let mut wrong_way_round = versions();
+        wrong_way_round.reverse();
+        let mut without_the_last_old = versions();
+        without_the_last_old.retain(|version| version.id != "1.21.11");
+        for list in [wrong_way_round, without_the_last_old] {
+            let got = world_moves(folder.0.path(), "world", Paper, Vanilla, &list);
+            assert_eq!(got.unwrap(), Verdict::Refused(Why::UnknownVersion));
+        }
+    }
+
+    #[test]
+    fn what_is_in_the_way_stops_it() {
+        let refused = |at: &str| Verdict::Refused(Why::InTheWay(at.to_string()));
+
+        let folder = split("world", &fixtures::as_1_20_1());
+        folder.mkdir("world/DIM1");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            refused("world/DIM1")
+        );
+        folder.write("world/DIM-1", b"a file");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            refused("world/DIM-1")
+        );
+
+        let folder = overworld_data(&fixtures::as_26_4_1());
+        folder.write("world/data/minecraft/weather.dat", b"x");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            refused("world/data/minecraft/weather.dat")
+        );
+        // A file where a folder would have to be made.
+        let folder = overworld_data(&fixtures::as_26_4_1());
+        folder.write("world/data", b"x");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            refused("world/data")
+        );
+    }
+
+    #[test]
+    fn what_was_never_tried_is_refused() {
+        let never = Verdict::Refused(Why::NotTried);
+        let folder = split("world", &fixtures::as_1_20_1());
+        for other in ALL.into_iter().filter(|&kind| kind != Arclight) {
+            assert_eq!(folder.verdict("world", Arclight, other), never);
+            assert_eq!(folder.verdict("world", other, Arclight), never);
+        }
+        for from in FIVE.into_iter().chain([Paper, Purpur]) {
+            assert_eq!(folder.verdict("world", from, Spigot), never, "{from:?}");
+        }
+        for to in [Paper, Purpur] {
+            assert_eq!(folder.verdict("world", Spigot, to), never, "{to:?}");
+        }
+
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        for to in ALL.into_iter().filter(|&kind| kind != Spigot) {
+            let expected = if to == Arclight {
+                Why::NotTried
+            } else {
+                Why::SpigotWorld
+            };
+            assert_eq!(
+                folder.verdict("world", Spigot, to),
+                Verdict::Refused(expected),
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_older_level_file_counts_where_the_newer_one_is_gone() {
+        // As after a save that broke off: the game then loads the older one.
+        let folder = split("world", &fixtures::as_1_20_1());
+        fs::rename(
+            folder.path("world/level.dat"),
+            folder.path("world/level.dat_old"),
+        )
+        .unwrap();
+        assert_eq!(folder.verdict("world", Paper, Vanilla), dimensions("world"));
+    }
+
+    #[test]
+    fn a_level_file_that_cannot_be_read_is_an_error() {
+        let folder = split("world", b"broken");
+        let got = folder.moves("world", Paper, Vanilla);
+        assert!(matches!(got, Err(Error::BadLevelFile(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_world_name_that_leads_out_of_the_folder_is_refused() {
+        let folder = Folder::new();
+        let got = folder.moves("../world", Paper, Vanilla);
+        assert!(matches!(got, Err(Error::BadName(_))), "{got:?}");
+    }
+
+    #[test]
+    fn nothing_is_moved_through_a_link() {
+        let junction = |folder: &Folder, link: &str, target: &str| {
+            fs::rename(folder.path(link), folder.path(target)).unwrap();
+            // `mklink` takes a `/` for the start of an option.
+            let at = |at: &str| folder.path(at).display().to_string().replace('/', "\\");
+            let made = Command::new("cmd")
+                .args(["/C", "mklink", "/J", &at(link), &at(target)])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        for link in ["world", "world_nether", "world_nether/DIM-1"] {
+            let folder = split("world", &fixtures::as_1_20_1());
+            junction(&folder, link, "elsewhere");
+            let got = folder.moves("world", Paper, Vanilla);
+            assert!(
+                matches!(&got, Err(Error::WorldIsLink(at)) if at == link),
+                "{link}: {got:?}"
+            );
+        }
+        // And nothing into one.
+        let folder = overworld_data(&fixtures::as_26_4_1());
+        folder.mkdir("world/data");
+        junction(&folder, "world/data", "elsewhere");
+        let got = folder.moves("world", Paper, Vanilla);
+        assert!(
+            matches!(&got, Err(Error::WorldIsLink(at)) if at == "world/data"),
+            "{got:?}"
+        );
+    }
+}

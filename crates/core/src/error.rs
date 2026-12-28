@@ -296,6 +296,9 @@ pub enum Error {
     /// wanted it downloads it anew, so this is not shown.
     #[error("the kept core is damaged")]
     CoreDamaged,
+    /// A `level.dat` that cannot be read as one.
+    #[error("{0} cannot be read as the file of a world")]
+    BadLevelFile(PathBuf),
 }
 
 impl Error {
@@ -386,6 +389,7 @@ impl Error {
             Error::NoWorldInBackup => "no world in the backup",
             Error::RestoreUnfinished(_) => "restore unfinished",
             Error::CoreDamaged => "core damaged",
+            Error::BadLevelFile(_) => "bad level file",
         }
     }
 }
