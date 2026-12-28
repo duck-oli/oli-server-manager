@@ -60,6 +60,10 @@ use windows_sys::Win32::System::Threading::{
 #[path = "live/stage2.rs"]
 mod stage2;
 
+/// The trials of kept cores, the change of a core and the copy of a server.
+#[path = "live/stage25.rs"]
+mod stage25;
+
 /// How long a server may take to get ready, which can include making a world.
 const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 const STOP_LIMIT: Duration = Duration::from_secs(2 * 60);
@@ -162,10 +166,19 @@ impl World {
     /// The app whose folders are below `root`. Its user has a name with a space
     /// and Korean letters, unless it is `plain`.
     fn open(name: &str, root: PathBuf, plain: bool) -> World {
+        World::open_sharing(name, root, plain, None)
+    }
+
+    /// `open`, with a cache of its own if none is given: that is where cores are
+    /// kept.
+    fn open_sharing(name: &str, root: PathBuf, plain: bool, cache: Option<PathBuf>) -> World {
         let common = Common::get();
         let local = root.join(if plain { "data" } else { "내 자료" });
         let mut paths = Paths::with_roots(&root.join("우리 집"), &local);
         paths.java = common.java_dir.clone();
+        if let Some(cache) = cache {
+            paths.cache = cache;
+        }
         let shared = root.join("shared");
         std::fs::create_dir_all(&shared).unwrap();
         let http = Arc::new(Http::new(&paths).unwrap());
@@ -567,6 +580,18 @@ async fn live<F>(name: &str, plain: bool, body: impl FnOnce(Arc<World>) -> F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    live_sharing(name, plain, None, body).await;
+}
+
+/// `live` with a cache that is not the world's own.
+async fn live_sharing<F>(
+    name: &str,
+    plain: bool,
+    cache: Option<PathBuf>,
+    body: impl FnOnce(Arc<World>) -> F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
     accepted();
     // However many threads the tests have.
     static TWO: Semaphore = Semaphore::const_new(2);
@@ -575,7 +600,7 @@ where
     let root = common.dir.join(name);
     let _ = std::fs::remove_file(common.dir.join("results").join(format!("{name}.txt")));
     assert!(!root.exists(), "{} is left", root.display());
-    let world = Arc::new(World::open(name, root.clone(), plain));
+    let world = Arc::new(World::open_sharing(name, root.clone(), plain, cache));
     let ended = tokio::spawn(body(world.clone())).await;
     let left = world.clean_up().await;
     drop(world);
@@ -881,8 +906,20 @@ fn knock_and_wait(address: SocketAddr) {
 
 // ---- What Windows says
 
+/// Waits while the file that `MCSM_LIVE_HOLD` names is there: someone else on
+/// this PC has a server on then.
+async fn held() {
+    let Some(hold) = std::env::var_os("MCSM_LIVE_HOLD").map(PathBuf::from) else {
+        return;
+    };
+    while hold.exists() {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 /// Waits until the PC has memory for one more server or installer.
 async fn room() {
+    held().await;
     let start = Instant::now();
     loop {
         let mut status = MEMORYSTATUSEX {
