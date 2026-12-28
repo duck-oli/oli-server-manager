@@ -113,10 +113,15 @@ pub(super) fn restore(
     let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
-    recover_one(this, id).map_err(|error| {
+    let (_, kept) = recover_one(this, id).map_err(|error| {
         tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
         unfinished()
     })?;
+    // Nobody is told here: whoever asked for this one hears of this one.
+    if !kept.is_empty() {
+        let kept_beside = kept.len();
+        tracing::info!(server = %id, kept_beside, "took back what was broken off before another is put back");
+    }
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
