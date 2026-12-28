@@ -985,6 +985,34 @@ async fn would_delete_tells_what_a_lower_limit_takes() {
 }
 
 #[tokio::test]
+async fn the_limit_leaves_the_last_one_from_before_a_restore() {
+    let world = World::with(|options| options.gigabyte = 1000);
+    let dir = world.add_off("a");
+    world.change_plan("a", |plan| plan.limit_gb = None);
+    let mut made = Vec::new();
+    for (number, cause) in [EVERY, Cause::BeforeRestore, Cause::BeforeRestore, EVERY]
+        .into_iter()
+        .enumerate()
+    {
+        fs::write(dir.join("world/region"), noise(40 + number as u64, 20_000)).unwrap();
+        made.push(world.make("a", cause).await.id);
+    }
+    // Room for one of them beside the next.
+    let plan = BackupPlan {
+        limit_gb: Some(30),
+        ..world.plan("a")
+    };
+    let said = world.backups.would_delete("a", &plan).await.unwrap();
+    world.backups.set_plan("a", plan, false).await.unwrap();
+    fs::write(dir.join("world/region"), noise(50, 20_000)).unwrap();
+    let newest = world.make("a", EVERY).await.id;
+    // The world as it was before the last restore is only in that one.
+    let left = world.listing("a").await;
+    assert_eq!(world.ids(&left), [&newest, &made[2]]);
+    assert_eq!(said, 3);
+}
+
+#[tokio::test]
 async fn moving_the_folder_takes_all_or_nothing() {
     let world = World::new();
     let dir = world.add_off("a");

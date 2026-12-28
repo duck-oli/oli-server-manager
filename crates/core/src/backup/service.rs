@@ -398,6 +398,11 @@ impl Backups {
             let home = this.open(&id, &dir)?;
             let now = SystemTime::now();
             let (mut all, can_be_limited) = weighed(&home)?;
+            // What the limit leaves, as `tidy` has it.
+            let spared = match can_be_limited {
+                true => home.newest_before_restore()?,
+                false => Vec::new(),
+            };
             let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
                 return Ok(0);
             };
@@ -413,6 +418,9 @@ impl Backups {
                 None => HashSet::new(),
             };
             all.retain(|backup| !old.contains(&backup.id));
+            for backup in &mut all {
+                backup.kept |= spared.contains(&backup.id);
+            }
             let too_much = match this.limit_of(&plan) {
                 Some(limit) if can_be_limited => over_limit(&all, beside_pieces(&home)?, limit),
                 _ => Vec::new(),
@@ -822,8 +830,10 @@ impl Backups {
             delete(too_old(&weighed(home)?.0, SystemTime::now(), days));
         }
         home.sweep()?;
+        // The last one from before a restore stays, as with the limit of all
+        // servers: the world as it was then is only in that one.
         if let Some(limit) = self.limit_of(&plan)
-            && let (all, true) = weighed(home)?
+            && let Some(all) = home.weigh_for_total()?
         {
             let too_much = over_limit(&all, beside_pieces(home)?, limit);
             if !too_much.is_empty() {

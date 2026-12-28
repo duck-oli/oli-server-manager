@@ -424,8 +424,15 @@ impl Home {
         Ok(weighed.collect())
     }
 
-    /// As `weigh`, for the limit of all servers: the last of those that were made
-    /// before a backup was put back counts as kept, which that limit leaves too.
+    /// The last that was made before a backup was put back, as
+    /// `weigh_for_total` has it kept. None while a list cannot be read.
+    pub fn newest_before_restore(&self) -> Result<Vec<String>> {
+        let weighed = self.weigh_with_newest_before_restore()?;
+        Ok(weighed.map(|(_, last)| last).unwrap_or_default())
+    }
+
+    /// As `weigh`, for the limits of the room: the last of those that were made
+    /// before a backup was put back counts as kept, which those limits leave too.
     pub fn weigh_for_total(&self) -> Result<Option<Vec<Weighed>>> {
         let weighed = self.weigh_with_newest_before_restore()?;
         Ok(weighed.map(|(mut all, last)| {
