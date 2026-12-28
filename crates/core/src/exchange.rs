@@ -34,7 +34,7 @@ use crate::files::handles::{
 };
 use crate::http::long_path;
 use crate::paths::{is_file_name, is_stored_name};
-use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic};
+use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic, write_atomic_if};
 use crate::{Error, Result};
 
 /// The folder among the app's records in which it is written down what is being
@@ -59,6 +59,9 @@ pub(crate) const PROPERTIES_FILE: &str = "server.properties";
 /// Begins the names of what the app itself puts together in a server folder, which
 /// no backup holds and nothing takes away.
 const OWN_PREFIX: &str = ".mcsm-";
+/// How often settings that someone goes on writing are kept beside before it is
+/// given up to put those from before in their place.
+const KEEPS: u32 = 8;
 /// How often it is tried again to move what something holds.
 const HELD_POLL: Duration = Duration::from_millis(50);
 
@@ -1088,21 +1091,36 @@ fn take_back(
     }
     for file in record.files.iter().rev() {
         let path = root.join(&file.name);
-        let now = read_whole(&path, MAX_SETTINGS)?;
-        if now == file.before {
-            continue;
-        }
-        // Neither as it was nor as it was written here: someone's own, of which
-        // a copy is kept beside. Only then the one from before takes its place,
-        // in one step: at no moment is there none, without which the server could
-        // not even be read. With the one from before the folder is whole.
-        if let Some(now) = now.as_ref().filter(|now| **now != file.after) {
-            keep_beside(root, &file.name, now, record)?;
-            reached(Moment::KeptBeside);
-        }
-        match &file.before {
-            Some(before) => write_atomic(&path, before)?,
-            None => remove_file(&path)?,
+        let mut tries = 0;
+        loop {
+            let now = read_whole(&path, MAX_SETTINGS)?;
+            if now == file.before {
+                break;
+            }
+            // Neither as it was nor as it was written here: someone's own, of
+            // which a copy is kept beside. Only then the one from before takes
+            // its place, in one step: at no moment is there none, without which
+            // the server could not even be read. With the one from before the
+            // folder is whole.
+            if let Some(now) = now.as_ref().filter(|now| **now != file.after) {
+                keep_beside(root, &file.name, now, record)?;
+                reached(Moment::KeptBeside);
+            }
+            // Asked before each try: what is written while a program still has
+            // the file open is not what was kept, and is kept first.
+            let is_same = || match read_whole(&path, MAX_SETTINGS)? == now {
+                true => Ok(()),
+                false => Err(Error::ChangedOnDisk(path.clone())),
+            };
+            let put_back = match &file.before {
+                Some(before) => write_atomic_if(&path, before, is_same),
+                None => is_same().and_then(|()| remove_file(&path)),
+            };
+            tries += 1;
+            match put_back {
+                Err(Error::ChangedOnDisk(_)) if tries < KEEPS => {}
+                put_back => break put_back?,
+            }
         }
     }
     for unit in units.iter().rev() {
@@ -1769,6 +1787,31 @@ mod tests {
         ];
         assert_eq!(place.holds(), expected);
         assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn what_is_written_while_the_settings_cannot_be_replaced_is_kept_too() {
+        let place = Place::new();
+        settings_edited_after(&place, "mine");
+        // An editor has them open, so that they cannot be replaced, and writes
+        // once more before it lets go.
+        let mut editor = OpenOptions::new();
+        let editor = editor.write(true).share_mode(3);
+        let mut editor = editor.open(place.root.join(PROPERTIES_FILE)).unwrap();
+        let writing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            editor.write_all(b"mine too").unwrap();
+        });
+        let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        writing.join().unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        let expected = [
+            pair(PROPERTIES_FILE, "a=b"),
+            pair("server.properties.edited", "earlier"),
+            pair("server.properties.edited-2", "mine"),
+            pair("server.properties.edited-3", "mine too"),
+        ];
+        assert_eq!(place.holds()[2..], expected);
     }
 
     #[test]
