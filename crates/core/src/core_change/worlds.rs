@@ -29,6 +29,8 @@ const DATA_FILES: [(&str, Lands); 6] = [
     ("world_gen_settings.dat", Lands::Free),
     ("world_clocks.dat", Lands::Over),
 ];
+/// What Spigot writes behind the name of the version in a `level.dat`.
+const SPIGOT_ENDING: &str = " Unobfuscated";
 /// The folders beside the world that Paper and Spigot kept the Nether and the
 /// End in before 26.1, and what is in each as the others have it in the world.
 const DIMENSIONS: [(&str, &str); 2] = [("_nether", "DIM-1"), ("_the_end", "DIM1")];
@@ -404,9 +406,16 @@ fn since_26_1(world: Option<&LevelVersion>, versions: &[GameVersion]) -> Option<
     if new >= old {
         return None;
     }
-    let at = place(&world.name)?;
+    // Spigot adds this to the name of the version since 1.21.11. Only that
+    // ending is read past, and only where the whole name is not listed.
+    let plain = world.name.strip_suffix(SPIGOT_ENDING);
+    let name = match place(&world.name) {
+        None => plain.unwrap_or(&world.name),
+        Some(_) => &world.name,
+    };
+    let at = place(name)?;
     // The list goes by the day of release, and a 1.x can still get one.
-    if at >= old || world.name.starts_with("1.") {
+    if at >= old || name.starts_with("1.") {
         Some(false)
     } else {
         (at <= new).then_some(true)
@@ -759,6 +768,29 @@ mod tests {
         let folder = split("world", &fixtures::as_1_20_1());
         let got = world_moves(folder.0.path(), "world", Spigot, Vanilla, &[]);
         assert_eq!(got.unwrap(), Verdict::Refused(Why::UnknownVersion));
+    }
+
+    #[test]
+    fn the_name_spigot_gives_a_version_is_read_as_that_version() {
+        // As Spigot 1.21.11 writes it.
+        let folder = split("world", &fixtures::level_dat("1.21.11 Unobfuscated", 4671));
+        assert_eq!(
+            folder.verdict("world", Spigot, Vanilla),
+            dimensions("world")
+        );
+        // Any other name that the list does not have stays unknown.
+        for name in [
+            "1.21.11 Obfuscated",
+            "1.21.11 unobfuscated",
+            "99.9 Unobfuscated",
+        ] {
+            let folder = split("world", &fixtures::level_dat(name, 4671));
+            assert_eq!(
+                folder.verdict("world", Spigot, Vanilla),
+                Verdict::Refused(Why::UnknownVersion),
+                "{name}"
+            );
+        }
     }
 
     #[test]
