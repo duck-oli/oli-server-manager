@@ -760,9 +760,14 @@ impl Place {
         self
     }
 
+    /// The chosen one, if it can have the focus.
+    fn at(&self) -> Option<usize> {
+        self.current.filter(|current| !self.is_blocked(*current))
+    }
+
     /// The choice that has the focus of the row.
     fn holds_focus(&self, ix: usize) -> bool {
-        self.current
+        self.at()
             .map_or(ix == self.first_open(), |current| current == ix)
     }
 
@@ -809,7 +814,7 @@ impl Place {
     /// Where a key leads. The ends are joined.
     fn after(&self, key: &str, role: Role) -> Option<usize> {
         let last = self.count.checked_sub(1)?;
-        let Some(current) = self.current else {
+        let Some(current) = self.at() else {
             return matches!(key, "left" | "up" | "right" | "down").then(|| self.first_open());
         };
         let tabs = role == Role::TabList;

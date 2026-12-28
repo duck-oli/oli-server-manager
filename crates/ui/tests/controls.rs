@@ -1908,6 +1908,40 @@ fn a_chip_that_cannot_be_chosen_says_why_and_is_passed_over(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn a_row_whose_chosen_chip_cannot_be_chosen_still_takes_the_keyboard(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(Some(1usize)));
+    let window = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let to = chosen.clone();
+            choice_chips(
+                "kinds",
+                vec![
+                    Chip::new("하나"),
+                    Chip::new("둘").blocked("이 월드는 옮길 수 없습니다"),
+                    Chip::new("셋"),
+                ],
+                chosen.get(),
+            )
+            .on_select(move |ix, _, _| to.set(Some(ix)))
+        }
+    });
+    listen(cx, window);
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("하나").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(
+        chosen.get(),
+        Some(0),
+        "an arrow chooses the one with the focus"
+    );
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(chosen.get(), Some(2));
+}
+
+#[gpui_kit::test]
 fn a_link_is_read_as_one_and_works_with_the_keyboard(cx: &mut TestAppContext) {
     let (opened, opens) = counter();
     let window = open(cx, move |_, _| {
