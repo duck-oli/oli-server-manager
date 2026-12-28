@@ -402,6 +402,7 @@ fn mockup(kind: Kind) -> Vec<Found> {
         description: description.to_string(),
         categories: categories.iter().map(|c| c.to_string()).collect(),
         loaders: Vec::new(),
+        games: Vec::new(),
         downloads,
         modified: SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60),
         icon: None,

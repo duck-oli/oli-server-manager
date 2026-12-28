@@ -84,7 +84,7 @@ impl DemoContent {
         ChangeId::stand_in(&format!("change-{}", self.changes))
     }
 
-    fn tell(&self) {
+    pub(super) fn tell(&self) {
         self.changed.send_modify(|count| *count += 1);
     }
 }
@@ -251,7 +251,7 @@ fn locked(inner: &Arc<std::sync::Mutex<Inner>>) -> MutexGuard<'_, Inner> {
 }
 
 /// `value`, once `gate` says `false` if there is one.
-fn later<T: Send + 'static>(
+pub(super) fn later<T: Send + 'static>(
     gate: Option<watch::Receiver<bool>>,
     value: impl FnOnce() -> T + Send + 'static,
 ) -> Fut<T> {
@@ -681,7 +681,7 @@ fn newer_version(project: String, newer: &Newer) -> Version {
 
 /// One of the mockup's, of Modrinth with a version, and with a newer one if
 /// there is one.
-fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
+pub(super) fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
     let slug = name.to_lowercase().replace(' ', "-");
     let file = format!("{slug}-{version}.jar");
     Item {
@@ -714,7 +714,7 @@ fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
 }
 
 /// One the user put in by hand.
-fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
+pub(super) fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
     Item {
         at: ItemId::stand_in(&format!("{dir}/{file}")),
         file: file.to_string(),

@@ -86,6 +86,7 @@ impl ContentPage {
             add: "넣기",
             adding: "넣는 중",
             added: "넣음",
+            icon: Some(IconName::Plus),
         };
         let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, cx));
         let told = [

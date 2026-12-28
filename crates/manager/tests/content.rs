@@ -1063,6 +1063,7 @@ fn hit(title: &str, icon: Option<&str>) -> Found {
         description: "하는 일".to_string(),
         categories: Vec::new(),
         loaders: Vec::new(),
+        games: Vec::new(),
         downloads: 12,
         modified: SystemTime::now(),
         icon: icon.map(str::to_string),

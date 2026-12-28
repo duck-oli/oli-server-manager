@@ -38,6 +38,7 @@ use crate::{
 
 mod actions;
 mod editor;
+mod kept;
 mod list;
 
 use editor::Open;
@@ -145,6 +146,10 @@ pub struct FilesPage {
     chosen_server: Option<String>,
     /// The number of the latest folder that was asked for from elsewhere.
     asked_for: u64,
+    /// A kept file of the user's own that is shown in place of the list, and
+    /// the number of the latest one that was asked for.
+    mine: Option<kept::Mine>,
+    asked_kept: u64,
     _tick: Task<()>,
 }
 
@@ -190,6 +195,8 @@ impl FilesPage {
             notice: None,
             chosen_server: None,
             asked_for: 0,
+            mine: None,
+            asked_kept: 0,
             _tick: tick,
             model,
         };
@@ -263,6 +270,7 @@ impl FilesPage {
             self.refresh(window, cx);
         }
         self.go_where_asked(window, cx);
+        self.show_kept_asked(window, cx);
         cx.notify();
     }
 
@@ -302,6 +310,7 @@ impl FilesPage {
         self.rename = None;
         self.search = None;
         self.open = None;
+        self.mine = None;
         self.opening += 1;
     }
 
@@ -327,7 +336,10 @@ impl FilesPage {
 
     /// Whether the list is on the screen.
     fn listing(&self, window: &Window, cx: &App) -> bool {
-        self.front(window, cx) && self.open.is_none() && self.search.is_none()
+        self.front(window, cx)
+            && self.open.is_none()
+            && self.mine.is_none()
+            && self.search.is_none()
     }
 
     fn out_for(&mut self, spot: &Spot) -> Option<&mut (Spot, bool)> {
@@ -490,6 +502,7 @@ impl FilesPage {
     ) {
         self.search = None;
         self.rename = None;
+        self.mine = None;
         self.opening += 1;
         if dir != self.dir {
             self.entries.clear();
@@ -1108,9 +1121,10 @@ impl Render for FilesPage {
         if self.server.is_none() {
             return div().into_any_element();
         }
-        match &self.open {
-            Some(_) => self.editor_view(cx),
-            None => self.list_view(window, cx),
+        match (&self.open, &self.mine) {
+            (Some(_), _) => self.editor_view(cx),
+            (None, Some(mine)) => self.kept_view(mine, cx),
+            (None, None) => self.list_view(window, cx),
         }
     }
 }

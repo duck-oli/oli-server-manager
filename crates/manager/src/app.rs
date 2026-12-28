@@ -12,6 +12,7 @@ mod copy;
 use copy::Waited;
 mod core_change;
 mod layout;
+mod packs;
 mod places;
 pub(crate) mod schedule;
 mod update;
@@ -20,6 +21,8 @@ pub use backup::BackupDemo;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
+pub use packs::PackDemo;
+pub(crate) use packs::{Look, Narrow, PackForm, ServerPack, kinds_for, numbers};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -442,6 +445,9 @@ pub struct AppModel {
     saving: Option<Task<()>>,
     /// What was chosen on the page for adding a server.
     add: Entity<AddForm>,
+    /// What was chosen there for a server that is to be made of a modpack.
+    pack_form: Entity<PackForm>,
+    packs: packs::PackState,
     /// The job that page shows instead of its form.
     watching: Option<u64>,
     /// The finished jobs whose server a list read since has, or never will.
@@ -498,6 +504,7 @@ impl AppModel {
                 },
             )
             .detach();
+            let pack_form = Self::new_pack_form(backend.clone(), cx);
             let mut model = AppModel {
                 backend,
                 desktop,
@@ -534,6 +541,8 @@ impl AppModel {
                 minimized: false,
                 saving: None,
                 add,
+                pack_form,
+                packs: Default::default(),
                 watching: None,
                 arrived: HashSet::new(),
                 copies: HashMap::new(),
@@ -1167,6 +1176,7 @@ impl AppModel {
         self.retried.insert(id);
         self.copy_tried_again(id, again);
         self.add.update(cx, |form, _| form.retried(id, again));
+        self.pack_form.update(cx, |form, _| form.retried(id, again));
         if self.watching == Some(id) {
             self.watching = Some(again);
         }
@@ -2050,6 +2060,7 @@ impl AppModel {
         }
         for job in &made {
             self.add.update(cx, |form, cx| form.made(*job, cx));
+            self.pack_form.update(cx, |form, cx| form.made(*job, cx));
         }
         if !made.is_empty() {
             self.reload(cx);

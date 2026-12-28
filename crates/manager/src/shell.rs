@@ -493,7 +493,9 @@ impl Shell {
         let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
             // What of the server's mods and plugins has something newer.
             let updates = match to {
-                Page::Content => model.backend().content_updates(&item.id),
+                Page::Content => {
+                    model.backend().content_updates(&item.id) + model.pack_updates(&item.id)
+                }
                 _ => 0,
             };
             let badge = (updates > 0).then_some(Badge::New(updates as u32));

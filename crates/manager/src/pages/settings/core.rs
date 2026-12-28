@@ -38,7 +38,7 @@ use crate::{
     pages::{
         add_server::{
             AddForm, BUILDS_LOADING, KINDS, LOADERS, NO_BUILDS, NO_VERSIONS, build_name,
-            builds_unread, description, loader_name,
+            builds_unread, description, forge_support, loader_name,
         },
         backup::text::format_backup_time,
         subject, toward,
@@ -57,6 +57,8 @@ const PLAYERS_TITLE: &str = "서버를 끄고 바꿀까요?";
 const AWAY: &str = "백업이 있는 드라이브를 확인해 주세요";
 const OLDER: &str = "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다.";
 const JAVA: &str = "고른 Java가 새 버전에 맞지 않습니다.";
+/// Said of a server that was made of a modpack.
+const PACK_MAY_NOT_FIT: &str = "모드팩과 맞지 않을 수 있습니다.";
 
 /// What the line knows beside what the model does.
 #[derive(Default)]
@@ -598,6 +600,8 @@ struct CoreWindow {
     /// The server as it is, as far as it was heard.
     now: ServerConfig,
     facts: Facts,
+    /// The server was made of a modpack.
+    of_pack: bool,
     form: Entity<AddForm>,
     /// The kinds that cannot be chosen at all, with why, and the number of
     /// the newest asking for them.
@@ -638,11 +642,21 @@ impl CoreWindow {
             cx.observe(&model, |window, _, cx| window.heed(cx)),
         ];
         let facts = facts(model.read(cx), &server);
+        let about = backend.pack_about(&server);
+        cx.spawn(async move |window, cx| {
+            let of_pack = about.await.is_some();
+            let _ = window.update(cx, |window: &mut CoreWindow, cx| {
+                window.of_pack = of_pack;
+                cx.notify();
+            });
+        })
+        .detach();
         let mut window = CoreWindow {
             model,
             server,
             now,
             facts,
+            of_pack: false,
             form,
             refused: Vec::new(),
             refused_asked: 0,
@@ -849,7 +863,17 @@ impl CoreWindow {
             .on_select(move |ix, _, cx| {
                 form.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
             });
-        field("종류", kinds)
+        let support =
+            (chosen == ServerKind::Forge).then(|| forge_support("core-forge").justify_start());
+        field(
+            "종류",
+            div()
+                .flex()
+                .flex_col()
+                .gap(size::FORM_GAP)
+                .child(kinds)
+                .children(support),
+        )
     }
 
     fn loaders(&self, cx: &App) -> Option<Div> {
@@ -976,7 +1000,8 @@ impl CoreWindow {
         if let Some(why) = unheld(self.model.read(cx), &self.server) {
             return vec![warning("core-unheld", why)];
         }
-        match &self.answer {
+        let pack = self.of_pack.then(|| warning("core-pack", PACK_MAY_NOT_FIT));
+        let of_the_wish = match &self.answer {
             Answer::Asking => Vec::new(),
             Answer::No(why) => vec![warning("core-refused", format!("{} {}", why.what, why.fix))],
             Answer::Yes { concerns, .. } => concerns
@@ -987,7 +1012,8 @@ impl CoreWindow {
                     Concern::JavaDoesNotFit => warning("core-java", JAVA),
                 })
                 .collect(),
-        }
+        };
+        pack.into_iter().chain(of_the_wish).collect()
     }
 
     /// Which of what the server has does not work with the chosen kind.

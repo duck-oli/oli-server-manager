@@ -2586,7 +2586,10 @@ mod updating {
     use mcsm_core::jobs::{JobState, Jobs};
     use mcsm_core::model::ArclightLoader;
     use mcsm_core::model::ServerConfig;
-    use mcsm_core::packs::{PackChanged, PackRequest, Source, forget_kept_settings, kept_settings};
+    use mcsm_core::packs::{
+        PackChanged, PackRequest, Source, forget_kept_settings, kept_name, kept_settings,
+        pack_about, read_kept,
+    };
     use mcsm_core::paths::Paths;
     use mcsm_core::plans::PlanStore;
     use mcsm_core::provider::{InstallPlan, Method, Provider};
@@ -3180,6 +3183,30 @@ mod updating {
         assert_eq!(read(&mine, "config/a.toml"), "my a");
         assert_eq!(read(&mine, "config/a (2).toml"), "my a again");
         assert_eq!(config::load(&dir).unwrap().get("motd"), Some("Mine"));
+
+        // What the screens ask of it.
+        let about = pack_about(&world.ctx, &id).unwrap();
+        assert_eq!(about.number.as_deref(), Some("3.0.0"));
+        assert_eq!(about.project, None, "it was made of a file");
+        let newest = |place| kept_name(&kept, place);
+        assert_eq!(
+            newest("config/a.toml").as_deref(),
+            Some("config/a (2).toml")
+        );
+        assert_eq!(newest("mods/extra.jar").as_deref(), Some("mods/extra.jar"));
+        assert_eq!(newest("config/b.toml"), None);
+        let read_of = |name| read_kept(&world.ctx, &id, name);
+        assert_eq!(read_of("config/a.toml").unwrap().text, "my a");
+        // Only text, and only what is listed as kept.
+        for other in [
+            "mods/extra.jar",
+            "config/b.toml",
+            "server.properties",
+            "../mine/config/a.toml",
+            "Config/A.toml",
+        ] {
+            assert!(read_of(other).is_err(), "{other}");
+        }
     }
 
     #[tokio::test]

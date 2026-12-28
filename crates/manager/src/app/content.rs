@@ -126,6 +126,13 @@ impl AppModel {
                             "cannot look for updates"
                         );
                     }
+                    // A newer version of its modpack counts on the menu too.
+                    if this
+                        .update(cx, |model, cx| model.read_pack(&server, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 cx.background_executor().timer(LOOK_EVERY).await;
             }

@@ -54,6 +54,10 @@ use mcsm_core::{
     layout::{Layout, LayoutChange, LayoutStore},
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
+    packs::{
+        PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
+        forget_kept_settings, kept_settings, pack_about, read_kept,
+    },
     paths::Paths,
     places::{self, Kind, Spots, can_write},
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
@@ -540,6 +544,34 @@ pub trait Backend: 'static {
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
     /// Where the settings of a plugin or mod are, if it has made any.
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
+
+    // Modpacks
+    /// The versions of a modpack of Modrinth's that a server can be made of,
+    /// newest first.
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<modrinth::Version>>>;
+    /// What a modpack is, before a server is made of it: Modrinth's is
+    /// downloaded into the cache first. Dropping the future gives it up.
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>>;
+    /// Makes a server of a modpack, shown and stopped as an install is, and
+    /// gives the job's id.
+    fn make_pack(&self, request: PackRequest) -> u64;
+    /// The modpack that a server was made of, if it was made of one.
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>>;
+    /// A newer version of the modpack of a server, if Modrinth has one.
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>>;
+    /// Exchanges the modpack of a server. Without `may_stop`, a server that
+    /// is on is not stopped for it.
+    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>>;
+    /// The modpack the server had before its last update, if that can be
+    /// taken back.
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>>;
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>>;
+    /// The files of the user's own that updates of the modpack took the place
+    /// of, by their places.
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>>;
+    /// Sends them to the Recycle Bin.
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>>;
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -1823,6 +1855,78 @@ impl Backend for CoreBackend {
             &self.runtime,
             async move { contents.versions(&id, &item).await },
         )
+    }
+
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<modrinth::Version>>> {
+        let (contents, project) = (self.ctx.contents.clone(), project.to_string());
+        task(&self.runtime, async move {
+            contents.modpack_versions(&project).await
+        })
+    }
+
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>> {
+        let contents = self.ctx.contents.clone();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let looking = self
+            .runtime
+            .spawn(async move { contents.look_at_pack(&source, &stop).await });
+        // What it downloads goes on in another task, which the token ends.
+        let looking = (AbortOnDrop(looking), cancel.drop_guard());
+        Box::pin(async move {
+            let (mut looking, _stop) = looking;
+            let done = (&mut looking.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn make_pack(&self, request: PackRequest) -> u64 {
+        let _runtime = self.runtime.enter();
+        self.ctx.jobs.start_pack(self.ctx.clone(), request)
+    }
+
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || pack_about(&ctx, &id))
+    }
+
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move { backups.newer_pack(&id).await })
+    }
+
+    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move {
+            backups.update_pack(&id, to, may_stop).await
+        })
+    }
+
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || backups.undo_of_pack(&id))
+    }
+
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move {
+            backups.undo_pack(&id, &undo, may_stop).await
+        })
+    }
+
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        blocking(&self.runtime, Vec::new, move || kept_settings(&ctx, &id))
+    }
+
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || forget_kept_settings(&ctx, &id))
+    }
+
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        let (ctx, id, name) = (self.ctx.clone(), id.to_string(), name.to_string());
+        result(&self.runtime, move || read_kept(&ctx, &id, &name))
     }
 
     fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {

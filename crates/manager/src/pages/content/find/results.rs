@@ -39,7 +39,12 @@ pub(crate) struct Words {
     pub add: &'static str,
     pub adding: &'static str,
     pub added: &'static str,
+    /// Before the word of the button, if the owner has one.
+    pub icon: Option<IconName>,
 }
+
+/// What a card says of a result before its categories.
+pub(crate) type Lead = Rc<dyn Fn(&Found) -> Option<String>>;
 
 /// What the owner of the results knows of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,6 +64,7 @@ pub(crate) struct Results {
     words: Words,
     /// The categories that are shown, by Modrinth's name and as each is called.
     tags: &'static [(&'static str, &'static str)],
+    lead: Option<Lead>,
     query: Option<Query>,
     hits: Vec<Found>,
     /// How many there are on all pages, as far as the first one told.
@@ -109,6 +115,7 @@ impl Results {
             backend,
             words,
             tags,
+            lead: None,
             query: None,
             hits: Vec::new(),
             total: None,
@@ -122,6 +129,11 @@ impl Results {
             scroll: UniformListScrollHandle::new(),
             pictures: Pictures::default(),
         }
+    }
+
+    pub(crate) fn set_lead(&mut self, lead: Lead, cx: &mut Context<Self>) {
+        self.lead = Some(lead);
+        cx.notify();
     }
 
     pub(crate) fn query(&self) -> Option<&Query> {
@@ -355,7 +367,7 @@ impl Results {
         let results = cx.entity().downgrade();
         button(id.clone(), words.add, BtnStyle::Secondary)
             .name(format!("{title} {}", words.add))
-            .icon(IconName::Plus)
+            .when_some(words.icon, |button, icon| button.icon(icon))
             .compact()
             .disabled(self.marks.busy)
             .tab_stop(ix == self.cursor)
@@ -370,14 +382,12 @@ impl Results {
     fn found(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let hit = self.hits.get(ix).cloned()?;
         let cursor = ix == self.cursor;
-        let tags: Vec<&str> = hit
-            .categories
-            .iter()
-            .filter_map(|category| {
-                let found = self.tags.iter().find(|(tag, _)| tag == category);
-                found.map(|(_, label)| *label)
-            })
-            .collect();
+        let categories = hit.categories.iter().filter_map(|category| {
+            let found = self.tags.iter().find(|(tag, _)| tag == category);
+            found.map(|(_, label)| label.to_string())
+        });
+        let lead = self.lead.as_ref().and_then(|lead| lead(&hit));
+        let tags: Vec<String> = lead.into_iter().chain(categories).collect();
         let count = text::amount(hit.downloads);
         let downloads = format!("받은 횟수 {count}");
         let changed = format!("{} 수정", text::since(hit.modified, SystemTime::now()));
@@ -669,6 +679,7 @@ mod tests {
                 description: "하는 일".to_string(),
                 categories: vec!["kitchen-sink".to_string()],
                 loaders: Vec::new(),
+                games: Vec::new(),
                 downloads: 12,
                 modified: SystemTime::now(),
                 icon: None,
@@ -679,6 +690,7 @@ mod tests {
             add: "넣기",
             adding: "넣는 중",
             added: "넣음",
+            icon: Some(IconName::Plus),
         };
         let results = cx.add_window(|_, cx| Results::new(backend, words, TAGS, cx));
         results

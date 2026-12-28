@@ -4,6 +4,7 @@
 //! asked about, and one that comes late changes nothing that is shown.
 
 pub(crate) mod find;
+mod pack;
 mod text;
 mod versions;
 
@@ -60,6 +61,15 @@ enum Said {
     },
 }
 
+/// Which of the two lists of a tab a line is of.
+#[derive(Clone, Copy)]
+enum RowsOf {
+    /// What the user put in.
+    Own,
+    /// What came with the modpack.
+    Pack,
+}
+
 pub struct ContentPage {
     model: Entity<AppModel>,
     /// The chosen server, if it could be read.
@@ -96,6 +106,8 @@ pub struct ContentPage {
     menu_asked: u64,
     /// While something is being found, in place of the lists.
     finding: Option<find::Finding>,
+    /// The modpack of the server, if it has one.
+    pack: pack::PackPart,
 }
 
 /// What the switch of a line shows: how it is to be.
@@ -160,6 +172,7 @@ impl ContentPage {
             shown: false,
             menu_asked: 0,
             finding: None,
+            pack: pack::PackPart::new(cx),
         };
         page.sync(window, cx);
         page
@@ -184,6 +197,7 @@ impl ContentPage {
             self.scroll = UniformListScrollHandle::new();
             self.dots.borrow_mut().clear();
             self.finding = None;
+            self.pack.forget();
             // A notice does not stay over another server.
             if let Some((of, shown)) = self.toast.take() {
                 if self.server.as_ref() == Some(&of) {
@@ -198,6 +212,10 @@ impl ContentPage {
         if opened {
             self.load(window, cx);
             self.look(cx);
+            if let Some(server) = self.server.clone() {
+                self.model
+                    .update(cx, |model, cx| model.read_pack(&server, cx));
+            }
         } else if front && changes != self.seen_changes {
             self.load(window, cx);
         }
@@ -244,7 +262,9 @@ impl ContentPage {
     }
 
     fn item(&self, at: &ItemId, cx: &App) -> Option<&Item> {
-        self.items(cx).iter().find(|item| item.at == *at)
+        let packed = self.kind(cx).map_or(&[][..], |kind| self.pack.of(kind));
+        let mut items = self.items(cx).iter().chain(packed);
+        items.find(|item| item.at == *at)
     }
 
     fn busy(&self) -> Option<&Vec<ItemId>> {
@@ -288,11 +308,14 @@ impl ContentPage {
                     match list {
                         Ok(items) => {
                             page.unreadable.remove(&kind);
-                            page.lists.insert(kind, items);
+                            let (packed, own) = items.into_iter().partition(|item| item.in_pack);
+                            page.lists.insert(kind, own);
+                            page.pack.items.insert(kind, packed);
                         }
                         Err(error) => {
                             tracing::warn!(kind = kind_of(&error), "cannot list the contents");
                             page.lists.remove(&kind);
+                            page.pack.items.remove(&kind);
                             page.unreadable.insert(kind, explain(&error));
                         }
                     }
@@ -376,6 +399,8 @@ impl ContentPage {
         self.cursor = None;
         self.scroll = UniformListScrollHandle::new();
         self.dots.borrow_mut().clear();
+        self.pack.cursor = None;
+        self.pack.scroll = UniformListScrollHandle::new();
         cx.notify();
     }
 
@@ -732,7 +757,9 @@ impl ContentPage {
         let busy = self.busy().is_some().then_some("바꾸는 중입니다");
         let mut menu = context_menu(item.name.clone());
         // Not for one that already waits to be changed.
-        if matches!(item.from, From::Modrinth { .. }) && item.waiting.is_none() {
+        // What a pack brought changes its version with the pack.
+        let own = !item.in_pack;
+        if own && matches!(item.from, From::Modrinth { .. }) && item.waiting.is_none() {
             let (page, at) = (page.clone(), at.clone());
             menu = menu.entry(
                 menu_entry(
@@ -747,7 +774,7 @@ impl ContentPage {
                 .reason(busy),
             );
         }
-        if let (Some(before), None) = (&item.before, &item.waiting) {
+        if own && let (Some(before), None) = (&item.before, &item.waiting) {
             let (page, at) = (page.clone(), at.clone());
             let label = format!("{before}{} 되돌리기", toward(before));
             menu = menu.entry(
@@ -815,6 +842,13 @@ impl ContentPage {
         found.unwrap_or(0)
     }
 
+    fn put_cursor(&mut self, at: ItemId, of: RowsOf) {
+        match of {
+            RowsOf::Own => self.cursor = Some(at),
+            RowsOf::Pack => self.pack.cursor = Some(at),
+        }
+    }
+
     fn move_to(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(item) = self.items(cx).get(ix) {
             self.cursor = Some(item.at.clone());
@@ -854,6 +888,7 @@ impl ContentPage {
 
     /// Does what `--demo` asks for, once the lists are there.
     fn show_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_pack_demo(window, cx);
         let Some(demo) = self.model.update(cx, |model, _| model.take_content_demo()) else {
             return;
         };
@@ -977,7 +1012,8 @@ impl ContentPage {
             .iter()
             .map(|of| {
                 let mut item = TabItem::new(text::kind_name(*of));
-                item.count = self.lists.get(of).map(|list| list.len() as u32);
+                let packed = self.pack.of(*of).len();
+                item.count = self.lists.get(of).map(|list| (list.len() + packed) as u32);
                 item
             })
             .collect();
@@ -1010,21 +1046,28 @@ impl ContentPage {
             .child(find)
     }
 
-    /// The line at `ix` of the tab, with the cursor at `cursor_at`.
+    /// The line at `ix` of one of the lists of the tab, with the cursor at
+    /// `cursor_at`.
     fn row(
         &self,
         ix: usize,
         cursor_at: usize,
+        of: RowsOf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let items = self.items(cx);
+        let (items, list_focus, row_id) = match of {
+            RowsOf::Own => (self.items(cx), &self.focus, "content-row"),
+            RowsOf::Pack => (self.pack.of(self.kind(cx)?), &self.pack.focus, "packed-row"),
+        };
+        let list_focus = list_focus.clone();
         let count = items.len();
         let item = items.get(ix)?.clone();
         let cursor = cursor_at == ix;
         let busy = self.busy();
         let receiving = item.waiting.is_none() && busy.is_some_and(|ids| ids.contains(&item.at));
-        let busy = busy.is_some();
+        // Nothing of a pack is changed while the pack is.
+        let busy = busy.is_some() || (item.in_pack && self.pack_doing(cx).is_some());
         let page = cx.entity().downgrade();
         let at = item.at.clone();
         let on = wished_on(&item);
@@ -1110,19 +1153,19 @@ impl ContentPage {
                 )
         };
         let out = size::FOCUS_LINE + size::FOCUS_GAP;
-        let mark = (cursor && self.focus.is_focused(window)).then(|| {
+        let mark = (cursor && list_focus.is_focused(window)).then(|| {
             div()
                 .absolute()
                 .top(out)
                 .bottom(out)
                 .left(out)
                 .right(out)
-                .children(focus_mark(&self.focus, radius::CONTROL, window))
+                .children(focus_mark(&list_focus, radius::CONTROL, window))
         });
         let is_on = if item.on { "켜짐" } else { "꺼짐" };
         let described = format!("{}, {is_on}", said.whole());
         let row = div()
-            .id(("content-row", ix))
+            .id((row_id, ix))
             .test_support()
             .role(Role::ListBoxOption)
             .aria_label(SharedString::from(item.name.clone()))
@@ -1143,13 +1186,13 @@ impl ContentPage {
             .hover(|row| row.bg(color::RAIL))
             .on_mouse_down(MouseButton::Left, {
                 let (page, at) = (page.clone(), at.clone());
-                move |_, _, cx| point_at(&page, &at, cx)
+                move |_, _, cx| point_at(&page, &at, of, cx)
             })
             .on_mouse_down(MouseButton::Right, {
                 move |event: &MouseDownEvent, window, cx| {
                     let place = event.position;
                     let _ = page.update(cx, |page, cx| {
-                        page.cursor = Some(at.clone());
+                        page.put_cursor(at.clone(), of);
                         page.open_menu(at.clone(), Some(place), window, cx);
                     });
                 }
@@ -1235,6 +1278,10 @@ impl ContentPage {
         };
         let count = items.len();
         if count == 0 {
+            // With a pack above, the empty list of the user's own says itself.
+            if self.pack_on(kind, cx).is_some() {
+                return div().into_any_element();
+            }
             let name = text::kind_name(kind);
             let none = format!("{name}{} 없습니다", crate::pages::subject(name));
             return div()
@@ -1252,7 +1299,7 @@ impl ContentPage {
             cx.processor(|page, range: std::ops::Range<usize>, window, cx| {
                 let cursor = page.cursor_at(page.items(cx));
                 range
-                    .filter_map(|ix| page.row(ix, cursor, window, cx))
+                    .filter_map(|ix| page.row(ix, cursor, RowsOf::Own, window, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -1291,9 +1338,9 @@ impl ContentPage {
 }
 
 /// The keyboard goes on from the line the mouse was last on.
-fn point_at(page: &WeakEntity<ContentPage>, at: &ItemId, cx: &mut App) {
+fn point_at(page: &WeakEntity<ContentPage>, at: &ItemId, of: RowsOf, cx: &mut App) {
     let _ = page.update(cx, |page, cx| {
-        page.cursor = Some(at.clone());
+        page.put_cursor(at.clone(), of);
         cx.notify();
     });
 }
@@ -1314,6 +1361,7 @@ impl Render for ContentPage {
             .child(self.tab_bar(kind, cx))
             .children(self.waiting_card(cx))
             .children(self.updates_card(cx))
+            .children(self.pack_view(kind, window, cx))
             .child(self.list(kind, window, cx))
             .into_any_element()
     }

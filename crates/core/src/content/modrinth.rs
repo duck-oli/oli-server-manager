@@ -114,6 +114,9 @@ pub struct Found {
     pub description: String,
     pub categories: Vec<String>,
     pub loaders: Vec<String>,
+    /// The versions of the game it has been made for, as Modrinth lists them,
+    /// the oldest first.
+    pub games: Vec<String>,
     pub downloads: u64,
     pub modified: SystemTime,
     pub icon: Option<String>,
@@ -396,6 +399,7 @@ impl Modrinth {
             description: hit.description,
             categories,
             loaders,
+            games: hit.versions,
             downloads: hit.downloads,
             icon: hit.icon_url.filter(|url| self.is_ours(url)),
         })
@@ -672,6 +676,8 @@ struct RawHit {
     author: String,
     description: String,
     categories: Vec<String>,
+    #[serde(default)]
+    versions: Vec<String>,
     downloads: u64,
     date_modified: String,
     icon_url: Option<String>,

@@ -227,6 +227,8 @@ pub(super) fn view(
                 actions = actions.child(button("job-change", label, BtnStyle::Primary).on_click(
                     move |_, _, cx| {
                         form.update(cx, |form, cx| form.restore(id, cx));
+                        let packs = model.read(cx).pack_form().clone();
+                        packs.update(cx, |packs, cx| packs.set_front(false, cx));
                         let chose_build = form.read(cx).new.build.is_some();
                         shown.update(cx, |page, cx| {
                             page.builds_open |= chose_build;
@@ -235,6 +237,18 @@ pub(super) fn view(
                         model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                     },
                 ));
+            }
+            let model = page.model.clone();
+            if model.read(cx).pack_form().read(cx).makes(id) {
+                actions = actions.child(
+                    button("job-change", "고쳐서 다시 만들기", BtnStyle::Primary).on_click(
+                        move |_, _, cx| {
+                            let packs = model.read(cx).pack_form().clone();
+                            packs.update(cx, |packs, cx| packs.set_front(true, cx));
+                            model.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                        },
+                    ),
+                );
             }
         }
     }
