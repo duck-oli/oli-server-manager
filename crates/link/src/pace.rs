@@ -4,57 +4,44 @@
 //! queue of the line, where all wait alike. In the trial a voice came 100 ms late
 //! instead of 16, and 17 with the files held below what the line carries.
 
-use std::{sync::Mutex, time::Duration};
+use std::{future::poll_fn, io, pin::Pin, sync::Mutex, task::Poll, time::Duration};
 
 use tokio::{
-    sync::Notify,
-    time::{Instant, timeout},
+    io::AsyncWrite,
+    time::{Instant, sleep},
 };
 
-/// Until the line has been measured.
+/// Until the line has been measured, in bytes in a second.
 const FIRST: f64 = 1_000_000.0;
 /// Where the measure gave nothing.
 const LEAST: f64 = 50_000.0;
-/// So much time may be made up for: a wait takes up to a thousandth of a second longer
-/// than it was to.
-const SLACK: f64 = 0.005;
-/// Of the bytes on their way when a game begins, no more than what takes this many
-/// seconds is waited for. With friends who do not read, the rest may not go at all.
-const MOST_BEFORE: f64 = 2.0;
-/// The shortest wait: a clock does not tell less apart, and one that does not move on
-/// would be looked at for ever.
-const TICK: f64 = 0.001;
-/// The longest wait before the clock is looked at again.
-const LOOK: f64 = 3600.0;
+/// The shortest wait: a clock does not tell less apart.
+const TICK: Duration = Duration::from_millis(1);
+/// The longest, after which it is looked again whether anybody still plays, and what
+/// the line was measured to carry.
+const LOOK: Duration = Duration::from_millis(250);
+/// A wait takes a little longer than it was to. So much may be made up for.
+const LATE: Duration = Duration::from_millis(5);
+/// No friend waits longer than this for what is on its way to them.
+const MOST: Duration = Duration::from_secs(2);
 
-/// One for all friends, as they share the line.
+/// The line, which all friends share.
 pub(crate) struct Pace {
     line: Mutex<Line>,
-    /// In the order they came. Who waits for a turn has taken nothing yet, and so
-    /// leaves nothing behind.
+    /// Who waits, in the order they came.
     turn: tokio::sync::Mutex<()>,
-    changed: Notify,
 }
 
 struct Line {
-    /// Bytes in a second.
     rate: f64,
-    /// The bytes that were let through and have not passed, at `at`.
-    owed: f64,
-    at: Instant,
+    /// When all that was charged has passed.
+    free: Instant,
 }
 
 impl Line {
-    fn look(&mut self) {
-        let now = Instant::now();
-        let passed = (now - self.at).as_secs_f64() * self.rate;
-        self.owed = (self.owed - passed).max(-SLACK * self.rate);
-        self.at = now;
-    }
-
-    /// How long until nothing is owed.
-    fn wait(&self) -> Duration {
-        Duration::from_secs_f64((self.owed / self.rate).clamp(TICK, LOOK))
+    fn time_of(&self, bytes: usize) -> Duration {
+        // An hour is as good as any longer.
+        Duration::from_secs_f64((bytes as f64 / self.rate).min(3600.0))
     }
 }
 
@@ -63,86 +50,157 @@ impl Pace {
         Pace {
             line: Mutex::new(Line {
                 rate: FIRST,
-                owed: 0.0,
-                at: Instant::now(),
+                free: Instant::now(),
             }),
             turn: tokio::sync::Mutex::new(()),
-            changed: Notify::new(),
         }
     }
 
-    /// Four fifths of what the line was measured to carry, in bytes in a second. With
-    /// 0 it is not known.
-    pub fn measured(&self, line: u64) {
-        let mut now = self.line.lock().unwrap();
-        now.look();
-        now.rate = match line {
+    /// Four fifths of what the line was measured to carry. With 0 it is not known.
+    pub fn measured(&self, bytes_per_second: u64) {
+        let rate = match bytes_per_second {
             0 => LEAST,
             line => line as f64 * 0.8,
         };
-        drop(now);
-        self.changed.notify_one();
-    }
-
-    /// Somebody begins to play, while so many bytes of files are on their way. They
-    /// went without a pace, so the next wait until they have passed.
-    pub fn begun(&self, on_way: usize) {
         let mut line = self.line.lock().unwrap();
-        line.look();
-        let before = (on_way as f64).min(MOST_BEFORE * line.rate);
-        line.owed = line.owed.max(before);
+        // What was charged passes at the new rate from here on.
+        let left = line.free.saturating_duration_since(Instant::now());
+        let left = left.as_secs_f64() * line.rate / rate;
+        line.free = Instant::now() + Duration::from_secs_f64(left.min(3600.0));
+        line.rate = rate;
     }
 
-    /// Waits for the turn of so many bytes, behind all that asked before.
-    pub async fn take(&self, bytes: usize) -> Grant<'_> {
-        let _turn = self.turn.lock().await;
+    /// Writes some of `bytes`, and says how many. While somebody plays it waits for
+    /// the line to be free, and charges what `to` accepted at the moment it does. One
+    /// that accepts nothing is charged nothing, and holds up nobody.
+    async fn write(
+        &self,
+        to: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+        played: &impl Fn() -> bool,
+    ) -> io::Result<Written> {
         loop {
-            let wait = {
+            let turn = self.turn.lock().await;
+            while played()
+                && let Some(wait) = self.wait()
+            {
+                sleep(wait).await;
+            }
+            drop(turn);
+            // `None` if another was faster, while `to` accepted nothing.
+            let written = poll_fn(|cx| {
                 let mut line = self.line.lock().unwrap();
-                line.look();
-                if line.owed <= 0.0 {
-                    line.owed += bytes as f64;
-                    return Grant {
-                        pace: self,
-                        bytes: bytes as f64,
-                    };
+                let now = Instant::now();
+                let paced = played();
+                if paced && line.free > now {
+                    return Poll::Ready(None);
                 }
-                line.wait()
-            };
-            // Sooner if the line turns out to be another. A change since the look
-            // above is not missed.
-            timeout(wait, self.changed.notified()).await.ok();
+                Pin::new(&mut *to).poll_write(cx, bytes).map(|wrote| {
+                    let wrote = wrote.map(|bytes| Written { bytes, paced });
+                    if let Ok(Written { bytes, paced: true }) = wrote {
+                        let start = now.checked_sub(LATE).map_or(now, |at| line.free.max(at));
+                        line.free = start + line.time_of(bytes);
+                    }
+                    Some(wrote)
+                })
+            });
+            if let Some(written) = written.await {
+                return written;
+            }
         }
+    }
+
+    /// How long to wait before the line is looked at again. `None` if it is free.
+    fn wait(&self) -> Option<Duration> {
+        let free = self.line.lock().unwrap().free;
+        let left = free.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| left.clamp(TICK, LOOK))
     }
 }
 
-/// The turn of some bytes, given back unless they are `sent`.
-pub(crate) struct Grant<'a> {
-    pace: &'a Pace,
-    bytes: f64,
+struct Written {
+    bytes: usize,
+    paced: bool,
 }
 
-impl Grant<'_> {
-    pub fn sent(mut self) {
-        self.bytes = 0.0;
+/// What of the files of one friend went without a pace, before anybody played. When a
+/// game begins it is still on its way, and that friend's files wait until it has
+/// passed. Nobody else's do.
+pub(crate) struct Backlog(Mutex<Behind>);
+
+struct Behind {
+    /// Not waited for yet.
+    bytes: usize,
+    until: Instant,
+}
+
+impl Backlog {
+    pub fn new() -> Backlog {
+        Backlog(Mutex::new(Behind {
+            bytes: 0,
+            until: Instant::now(),
+        }))
     }
-}
 
-impl Drop for Grant<'_> {
-    fn drop(&mut self) {
-        if self.bytes > 0.0 {
-            self.pace.line.lock().unwrap().owed -= self.bytes;
-            self.pace.changed.notify_one();
+    /// Writes some of `bytes` at the pace, and says how many.
+    pub async fn write(
+        &self,
+        pace: &Pace,
+        to: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+        played: impl Fn() -> bool,
+    ) -> io::Result<usize> {
+        while played()
+            && let Some(wait) = self.wait(pace)
+        {
+            sleep(wait).await;
         }
+        let written = pace.write(to, bytes, &played).await?;
+        if !written.paced {
+            self.0.lock().unwrap().bytes += written.bytes;
+        }
+        Ok(written.bytes)
+    }
+
+    /// So much is no longer on its way.
+    pub fn arrived(&self, bytes: usize) {
+        let mut behind = self.0.lock().unwrap();
+        behind.bytes = behind.bytes.saturating_sub(bytes);
+    }
+
+    /// As `Pace::wait`. The bytes are turned into time once, however often games begin.
+    fn wait(&self, pace: &Pace) -> Option<Duration> {
+        let mut behind = self.0.lock().unwrap();
+        let now = Instant::now();
+        let bytes = std::mem::take(&mut behind.bytes);
+        let time = pace.line.lock().unwrap().time_of(bytes);
+        behind.until = (behind.until.max(now) + time).min(now + MOST);
+        let left = behind.until - now;
+        (!left.is_zero()).then(|| left.clamp(TICK, LOOK))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::{io::sink, time::timeout};
 
     const PIECE: usize = 16 << 10;
+
+    /// Writes all of it, as if somebody played.
+    async fn all(pace: &Pace, bytes: usize) {
+        let mut left = bytes;
+        while left > 0 {
+            let piece = vec![0; left.min(PIECE)];
+            let wrote = pace.write(&mut sink(), &piece, &|| true).await.unwrap();
+            assert!(wrote.paced);
+            left -= wrote.bytes;
+        }
+    }
 
     /// Three friends take a file at once. The clock is the test's: it goes on when
     /// all wait.
@@ -151,11 +209,7 @@ mod tests {
         let friends: Vec<_> = (0..3)
             .map(|_| {
                 let pace = pace.clone();
-                tokio::spawn(async move {
-                    for _ in 0..pieces {
-                        pace.take(PIECE).await.sent();
-                    }
-                })
+                tokio::spawn(async move { all(&pace, pieces * PIECE).await })
             })
             .collect();
         for friend in friends {
@@ -180,70 +234,11 @@ mod tests {
         pace.measured(0);
         let rate = three_take(&pace, 100).await;
         assert!((48_000.0..52_000.0).contains(&rate), "{rate}");
+        // Measures that cannot be, one after the other.
+        pace.measured(1);
+        all(&pace, PIECE).await;
         pace.measured(u64::MAX);
-        pace.take(PIECE).await.sent();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_what_is_sent_takes_time() {
-        let pace = Arc::new(Pace::new());
-        pace.measured(5);
-        let wait = async |pace: &Pace| {
-            let began = Instant::now();
-            tokio::time::timeout(Duration::from_secs(1000), pace.take(1))
-                .await
-                .unwrap()
-                .sent();
-            began.elapsed()
-        };
-        // Those who wait and go take nothing with them.
-        pace.take(4).await.sent();
-        for _ in 0..50 {
-            let gone = tokio::time::timeout(Duration::from_millis(1), pace.take(PIECE));
-            assert!(gone.await.is_err());
-        }
-        let waited = wait(&pace).await;
-        assert!(waited < Duration::from_millis(1010), "{waited:?}");
-        // Nor do those whose turn came, and who did not send.
-        tokio::time::advance(Duration::from_secs(1)).await;
-        drop(pace.take(PIECE).await);
-        assert!(wait(&pace).await < Duration::from_millis(10));
-        // A better measure counts at once for one who waits.
-        pace.take(PIECE).await.sent();
-        let (waited, ()) = tokio::join!(wait(&pace), async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            pace.measured(5_000_000);
-        });
-        assert!(waited < Duration::from_millis(1100), "{waited:?}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn what_is_on_its_way_when_a_game_begins_goes_first() {
-        let pace = Pace::new();
-        pace.begun(500_000);
-        let began = Instant::now();
-        pace.take(PIECE).await.sent();
-        let waited = began.elapsed();
-        assert!((490..510).contains(&waited.as_millis()), "{waited:?}");
-        // Of friends who do not read it may be much, which does not go at all.
-        tokio::time::advance(Duration::from_secs(1)).await;
-        pace.begun(1 << 30);
-        let began = Instant::now();
-        pace.take(PIECE).await.sent();
-        assert!(began.elapsed() < Duration::from_millis(2100));
-    }
-
-    #[test]
-    fn a_wait_is_never_nothing_and_never_without_end() {
-        let wait = |owed, rate| {
-            let at = Instant::now();
-            Line { rate, owed, at }.wait()
-        };
-        // What is left of a byte by the rounding: without a wait it would be asked
-        // again and again.
-        assert_eq!(wait(1e-10, 1e6), Duration::from_millis(1));
-        assert_eq!(wait(1e6, 1e6), Duration::from_secs(1));
-        assert_eq!(wait(1e9, 0.8), Duration::from_secs(3600));
+        all(&pace, PIECE).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -252,5 +247,85 @@ mod tests {
         tokio::time::advance(Duration::from_secs(60)).await;
         let rate = three_take(&pace, 1000).await;
         assert!(rate < 1_010_000.0, "{rate}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_what_is_accepted_is_charged() {
+        let pace = Pace::new();
+        // It has room for 100 bytes, and then for none.
+        let (mut slow, _unread) = tokio::io::duplex(100);
+        let free = || pace.line.lock().unwrap().free;
+        let wrote = pace.write(&mut slow, &[0; PIECE], &|| true).await;
+        assert_eq!(wrote.unwrap().bytes, 100);
+        assert!(free() <= Instant::now() + Duration::from_micros(100));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let before = free();
+        let second = Duration::from_secs(1);
+        let held = timeout(second, pace.write(&mut slow, &[0; PIECE], &|| true));
+        // Others go on meanwhile, at the pace.
+        let began = Instant::now();
+        let (held, ()) = tokio::join!(held, all(&pace, 500_000));
+        let took = began.elapsed();
+        assert!(held.is_err());
+        assert_eq!(took, second);
+        let charged = free() - before.max(began - LATE);
+        assert!((charged.as_secs_f64() - 0.5).abs() < 0.01, "{charged:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_goes_on_when_the_last_game_ends_or_the_line_is_better() {
+        let pace = Pace::new();
+        pace.measured(1000);
+        let plays = AtomicBool::new(true);
+        for ends in [true, false] {
+            all(&pace, PIECE).await;
+            let began = Instant::now();
+            let played = || plays.load(Ordering::SeqCst);
+            let mut to = sink();
+            let write = pace.write(&mut to, &[0; PIECE], &played);
+            let change = async {
+                sleep(Duration::from_secs(1)).await;
+                match ends {
+                    true => plays.store(false, Ordering::SeqCst),
+                    false => pace.measured(10_000_000),
+                }
+            };
+            let (wrote, ()) = tokio::join!(write, change);
+            assert_eq!(wrote.unwrap().paced, !ends);
+            assert!(began.elapsed() < Duration::from_millis(1300));
+            plays.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_went_before_a_game_is_waited_for_once_and_by_that_friend() {
+        let pace = Pace::new();
+        let (one, other) = (Backlog::new(), Backlog::new());
+        let wait = async |friend: &Backlog, played: bool| {
+            let began = Instant::now();
+            let mut to = sink();
+            let wrote = friend.write(&pace, &mut to, &[0; 1000], || played);
+            assert_eq!(wrote.await.unwrap(), 1000);
+            began.elapsed().as_millis()
+        };
+        for _ in 0..500 {
+            assert_eq!(wait(&one, false).await, 0);
+        }
+        one.arrived(100_000);
+        assert!(wait(&other, true).await <= 1);
+        assert!((399..=402).contains(&wait(&one, true).await));
+        // Games that end and begin again bring nothing new.
+        for _ in 0..10 {
+            assert!(wait(&one, true).await <= 2);
+        }
+        // However much it is, and also when the friend has read nothing.
+        for _ in 0..10_000 {
+            wait(&one, false).await;
+        }
+        assert!((1999..=2002).contains(&wait(&one, true).await));
+        // Nor is it waited for when nobody plays any more.
+        wait(&one, false).await;
+        one.0.lock().unwrap().until = Instant::now() + MOST;
+        assert_eq!(wait(&one, false).await, 0);
     }
 }

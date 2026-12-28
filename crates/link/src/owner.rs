@@ -2,7 +2,7 @@
 
 use std::{
     ffi::OsString,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -93,12 +93,13 @@ fn rows<const N: usize>(proto: Proto, address: usize) -> Option<Vec<(SocketAddrV
     None
 }
 
-/// Whether this program still has a UDP port, at any address.
-pub(crate) fn is_ours(port: u16) -> bool {
+/// Whether this program still has one of these UDP ports. Those of IPv6 are closed
+/// together with the others, and not looked at.
+pub(crate) fn has_one_of(sockets: &[SocketAddr]) -> Result<bool, Unknown> {
     let owners = rows::<{ size_of::<MIB_UDPROW_OWNER_PID>() / 4 }>(Proto::Udp, 0);
     let this = std::process::id();
-    let ours = |(at, pid): &(SocketAddrV4, u32)| at.port() == port && *pid == this;
-    owners.is_some_and(|owners| owners.iter().any(ours))
+    let mut owners = owners.ok_or(Unknown)?.into_iter();
+    Ok(owners.any(|(at, pid)| pid == this && sockets.contains(&at.into())))
 }
 
 impl Owner {

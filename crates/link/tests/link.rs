@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::*;
+use common::{wrong as wrong_secret, *};
 use mcsm_link::{Ask, Door, Invite, Linked, NetError, Pack, Reachable, Secret, Told, body_length};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -91,9 +91,7 @@ async fn a_wrong_secret_hears_nothing() {
 
     // From outside a wrong secret and what is no secret at all look alike.
     let stranger = Stranger::connect(&host).await;
-    let mut bytes = first(&door);
-    bytes[31] ^= 1;
-    let (_send, mut recv) = stranger.say(&bytes).await;
+    let (_send, mut recv) = stranger.say(&wrong_secret(&door)).await;
     let wrong = stranger.thrown_out().await;
     assert!(recv.read(&mut [0; 1]).await.is_err());
 
@@ -109,7 +107,7 @@ async fn one_who_says_nothing_is_put_out_after_five_seconds() {
     let door = TestDoor::new();
     let host = open(&door).await;
     let wrong = Stranger::connect(&host).await;
-    let _wrong = wrong.say(&[0; 60]).await;
+    let _wrong = wrong.say(&wrong_secret(&door)).await;
     let silent = Stranger::connect(&host).await;
     let began = Instant::now();
     // Not even all of the secret, and no second stream to say more on.
@@ -149,7 +147,7 @@ async fn the_house_holds_sixty_four() {
     let door = TestDoor::new();
     let host = open(&door).await;
     let wrong = Stranger::connect(&host).await;
-    let _wrong = wrong.say(&[0; 60]).await;
+    let _wrong = wrong.say(&wrong_secret(&door)).await;
     let wrong = wrong.thrown_out().await;
 
     let mut inside = vec![];
@@ -813,7 +811,7 @@ async fn nothing_is_left_of_what_has_ended() {
     // The echo of the game is the server's own task.
     friend.close().await;
     let at = host.port();
-    host.close().await;
+    assert_eq!(host.close().await, mcsm_link::Released::Free);
     assert!(std::net::UdpSocket::bind(("127.0.0.1", at)).is_ok());
     assert_eq!(Arc::strong_count(&door), 1);
     drop(game);
@@ -829,7 +827,7 @@ async fn a_first_ask_that_is_none_gets_no_seat() {
     let door = TestDoor::new();
     let host = open(&door).await;
     let wrong = Stranger::connect(&host).await;
-    let _wrong = wrong.say(&[0; 60]).await;
+    let _wrong = wrong.say(&wrong_secret(&door)).await;
     let wrong = wrong.thrown_out().await;
     let mut friends = host.friends();
     friends.mark_unchanged();
@@ -901,7 +899,7 @@ async fn what_is_carried_ends_with_the_run_of_the_server() {
 
     // It stopped while it was gone to.
     reach(3, ports);
-    door.once.store(true, std::sync::atomic::Ordering::SeqCst);
+    door.asks.store(1, std::sync::atomic::Ordering::SeqCst);
     let began = Instant::now();
     let (_send, mut recv) = stranger.say(&game(port)).await;
     assert!(
@@ -1022,6 +1020,75 @@ async fn files_leave_room_on_the_way() {
     assert_eq!(drain(&mut files[0].1).await, 3 * (32 << 10));
     files.remove(0);
     assert_eq!(drain(&mut recv).await, 1 + (256 << 10));
+}
+
+#[tokio::test]
+async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
+    let (port, _comes) = echo().await;
+    let door = TestDoor::with(vec![tcp(port)]);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("mod"), noise(1_500_000)).unwrap();
+    door.list([5; 64], folder.path().join("mod"));
+    let host = open(&door).await;
+    let ask = Ask::Bytes {
+        sha512: [5; 64],
+        from: 0,
+    };
+    let ask = ask.frame().unwrap();
+    // As much as can be is on its way to this one.
+    let stranger = Stranger::inside(&host, &door).await;
+    let mut unread = vec![];
+    for _ in 0..4 {
+        unread.push(stranger.say(&ask).await);
+    }
+    sleep(Duration::from_millis(300)).await;
+    let friend = join(3, &door, &host).await;
+    let games = async {
+        for _ in 0..10 {
+            let (_send, _recv) = stranger.say(&game(port)).await;
+            sleep(Duration::from_millis(100)).await;
+        }
+        // The last goes on, so that the rest comes at the pace.
+        let last = stranger.say(&game(port)).await;
+        sleep(LONG).await;
+        drop(last);
+    };
+    let began = Instant::now();
+    let file = async {
+        let mut read = vec![];
+        let mut coming = friend.bytes([5; 64], 0).await.unwrap();
+        coming.read_to_end(&mut read).await.unwrap();
+        assert_eq!(read.len(), 1_500_000);
+    };
+    tokio::select! {
+        () = games => panic!("it does not come"),
+        () = file => {}
+    }
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(2600), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_flow_does_not_begin_to_a_server_that_has_stopped_meanwhile() {
+    let (voice, _voices) = echo_udp().await;
+    let door = TestDoor::with(vec![udp(voice)]);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let reach = door.reach.lock().unwrap().clone();
+    // It is gone after the first look, or after the second.
+    for asks in [1, 2] {
+        *door.reach.lock().unwrap() = reach.clone();
+        door.asks.store(asks, std::sync::atomic::Ordering::SeqCst);
+        let began = Instant::now();
+        let (_send, mut recv) = stranger.say(&flow(voice, asks as u16)).await;
+        let open = recv.read_exact(&mut [0; 1]).await.is_ok();
+        assert!(!open || asks == 2, "it was opened");
+        if open {
+            let end = timeout(LONG, recv.read(&mut [0; 1])).await.unwrap();
+            assert!(end.is_err());
+        }
+        assert!(began.elapsed() < Duration::from_millis(800), "{asks}");
+    }
 }
 
 #[tokio::test]

@@ -164,3 +164,18 @@ fn what_a_server_listens_on_says_where_friends_come_from() {
         assert_eq!(way.bans_by_address(), bans, "{server_ip}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn whether_the_ports_are_free_is_said_as_it_was_seen() {
+    let began = Instant::now();
+    let mut looks = 0;
+    let soon = released(|| {
+        looks += 1;
+        Ok(looks < 5)
+    });
+    assert_eq!(soon.await, Released::Free);
+    assert_eq!(released(|| Err(owner::Unknown)).await, Released::Unknown);
+    assert!(began.elapsed() < Duration::from_millis(50));
+    assert_eq!(released(|| Ok(true)).await, Released::Held);
+    assert!(began.elapsed() < Duration::from_millis(1100));
+}

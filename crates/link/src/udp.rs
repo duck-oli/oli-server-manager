@@ -148,6 +148,11 @@ impl Datagrams {
         })
     }
 
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.flows.lock().unwrap().open.len()
+    }
+
     /// A flow of a number that is free. There are far fewer streams than numbers.
     pub fn open_next(self: &Arc<Self>) -> Flow {
         loop {

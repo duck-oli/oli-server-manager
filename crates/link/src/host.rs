@@ -34,7 +34,7 @@ use crate::{
         Stream, WINDOW,
     },
     owner,
-    pace::Pace,
+    pace::{Backlog, Pace},
     udp::Datagrams,
     words::{Ask, Pack, Port, Proto, Told},
 };
@@ -48,6 +48,8 @@ const MAX_STRANGERS: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(5);
 /// For how long a server on this PC may take to answer the knock.
 const KNOCK: Duration = Duration::from_secs(5);
+/// How long the ports are waited for at the end.
+const RELEASE: Duration = Duration::from_secs(1);
 /// How many friends' addresses are kept. Whoever has the link can make new keys
 /// without end.
 const MAX_KEPT: usize = 4096;
@@ -160,23 +162,45 @@ impl Host {
     }
 
     /// Takes leave of every friend, so that they know at once, and leaves no port
-    /// open. A file that is being looked for is waited for.
-    pub async fn close(mut self) {
+    /// open. A file that is being looked for is waited for. iroh lets go of the ports
+    /// in a task of its own, which is waited for up to `RELEASE`, a second: only with
+    /// `Released::Free` can they be taken again for certain.
+    pub async fn close(mut self) -> Released {
         self.stop.cancel();
         while self.tasks.join_next().await.is_some() {}
         // What looks at the disk cannot be stopped. Nobody waits for it any more.
         self.house.disk.close();
         self.house.disk.wait().await;
-        let port = self.port();
+        let sockets = self.endpoint.bound_sockets();
         self.endpoint.close().await;
         drop(self.endpoint);
-        // iroh lets go of it in a task of its own.
-        let gone = async {
-            while owner::is_ours(port) {
-                sleep(Duration::from_millis(2)).await;
-            }
-        };
-        timeout(Duration::from_secs(1), gone).await.ok();
+        let released = released(|| owner::has_one_of(&sockets)).await;
+        if released != Released::Free {
+            tracing::warn!(?released, "a port of the connection may still be open");
+        }
+        released
+    }
+}
+
+/// What was seen of the ports after `Host::close`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    Free,
+    /// This program still had one after `RELEASE`.
+    Held,
+    /// Windows does not tell.
+    Unknown,
+}
+
+async fn released(mut held: impl FnMut() -> Result<bool, owner::Unknown>) -> Released {
+    let end = Instant::now() + RELEASE;
+    loop {
+        match held() {
+            Ok(false) => return Released::Free,
+            Err(owner::Unknown) => return Released::Unknown,
+            Ok(true) if Instant::now() >= end => return Released::Held,
+            Ok(true) => sleep(Duration::from_millis(2)).await,
+        }
     }
 }
 
@@ -185,8 +209,6 @@ struct House {
     pace: Pace,
     /// How many games are carried.
     games: AtomicUsize,
-    /// Bytes of files that friends have not said to have read.
-    on_way: AtomicUsize,
     looks: Arc<Semaphore>,
     /// Everything that reads the disk, also for friends who are gone meanwhile.
     disk: TaskTracker,
@@ -217,7 +239,6 @@ impl House {
             door,
             pace: Pace::new(),
             games: AtomicUsize::new(0),
-            on_way: AtomicUsize::new(0),
             looks: Arc::new(Semaphore::new(LOOKS)),
             disk: TaskTracker::new(),
             count: watch::Sender::new(0),
@@ -490,6 +511,7 @@ async fn serve(
         datagrams: datagrams.clone(),
         long: Semaphore::new(1),
         files: Semaphore::new(FILES),
+        backlog: Backlog::new(),
     });
     let mut streams = JoinSet::new();
     streams.spawn(guest.clone().answer(ask, first));
@@ -526,6 +548,7 @@ struct Guest {
     long: Semaphore,
     /// How many files come at a time.
     files: Semaphore,
+    backlog: Backlog,
 }
 
 impl Guest {
@@ -608,7 +631,11 @@ impl Guest {
         let mut left = length.checked_sub(from).ok_or(NetError::NotThere)?;
         send(&mut stream, &[1]).await?;
         let servers = house.door.servers();
-        let mut on_way = OnWay { house, bytes: 0 };
+        let played = || house.is_played(&servers);
+        let mut on_way = OnWay {
+            backlog: &self.backlog,
+            bytes: 0,
+        };
         let mut piece = vec![0; PIECE];
         while left > 0 {
             while on_way.bytes + PIECE > FILE_ON_WAY {
@@ -628,15 +655,14 @@ impl Guest {
             if read == 0 {
                 return Err(NetError::NotThere);
             }
-            let grant = match house.is_played(&servers) {
-                true => Some(house.pace.take(read).await),
-                false => None,
-            };
-            send(&mut stream, &piece[..read]).await?;
-            if let Some(grant) = grant {
-                grant.sent();
+            let mut rest = &piece[..read];
+            while !rest.is_empty() {
+                let to = &mut stream.send;
+                let wrote = self.backlog.write(&house.pace, to, rest, played).await;
+                let wrote = wrote.map_err(|_| NetError::Away)?;
+                on_way.bytes += wrote;
+                rest = &rest[wrote..];
             }
-            on_way.sent(read);
             left -= read as u64;
         }
         stream.end();
@@ -672,7 +698,17 @@ impl Guest {
         let mut flow = self.datagrams.open(number).ok_or(NetError::NotThere)?;
         let socket = UdpSocket::bind((source(way.at, self.address), 0)).await?;
         socket.connect((way.at, port)).await?;
-        send(&mut stream, &[1]).await?;
+        // Asked again at once, as each of these can take a while: a friend may not even
+        // let the answer through.
+        let answer = timeout(PATIENCE, send(&mut stream, &[1]));
+        tokio::select! {
+            biased;
+            () = self.house.withdrawn(&way) => return Ok(()),
+            sent = answer => sent.map_err(|_| NetError::Away)??,
+        }
+        if !self.house.holds(&way) {
+            return Ok(());
+        }
 
         let mut looked = Instant::now();
         let mut more = [0; 1];
@@ -705,21 +741,17 @@ impl Guest {
 
 /// What of one file is on its way. Whatever becomes of it, it is not for ever.
 struct OnWay<'a> {
-    house: &'a House,
+    backlog: &'a Backlog,
     bytes: usize,
 }
 
 impl OnWay<'_> {
-    fn sent(&mut self, bytes: usize) {
-        self.bytes += bytes;
-        self.house.on_way.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    /// The friend can say anything.
+    /// The friend says so. One who says it too early fills the way of their own game
+    /// only: each connection has its own `SEND_WINDOW`.
     fn read(&mut self, bytes: usize) {
         let bytes = bytes.min(self.bytes);
         self.bytes -= bytes;
-        self.house.on_way.fetch_sub(bytes, Ordering::Relaxed);
+        self.backlog.arrived(bytes);
     }
 }
 
@@ -760,9 +792,7 @@ struct Game<'a>(&'a House);
 
 impl Game<'_> {
     fn begin(house: &House) -> Game<'_> {
-        if house.games.fetch_add(1, Ordering::Relaxed) == 0 {
-            house.pace.begun(house.on_way.load(Ordering::Relaxed));
-        }
+        house.games.fetch_add(1, Ordering::Relaxed);
         Game(house)
     }
 }
