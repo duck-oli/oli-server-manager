@@ -32,9 +32,9 @@
 
 | 작업 | 앞서야 할 것 | 만드는 모델 | 검토 |
 |---|---|---|---|
-| 1 왼쪽 목록과 분류표 | 없음 | Sonnet high | Opus medium |
-| 2 서버 설정 | 1 | Sonnet high | Opus medium |
-| 3 절전 막기와 구동기 설정 | 1 | Sonnet high | Opus medium |
+| 1 왼쪽 목록과 분류표 | 없음 | Sonnet high | Sol high |
+| 2 서버 설정 | 1 | Sonnet high | Sol high |
+| 3 절전 막기와 구동기 설정 | 1 | Sonnet high | Sol high |
 
 2와 3은 함께 한다. 3은 구동기 설정의 시험을 `tests/settings.rs`에서 새 파일 `tests/app_settings.rs`로 옮기고, 2는 그 시험을 건드리지 않는다.
 
