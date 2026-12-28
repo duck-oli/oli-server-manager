@@ -16,11 +16,10 @@ use mcsm_core::{
     backup::{BackupJob, Overview, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
-    plans::BackupPlan,
 };
 use tokio::sync::watch;
 
-use super::{AppModel, Notification};
+use super::{AppModel, Notification, Page};
 use crate::{
     backend::Fut,
     messages::{Notice, explain, explain_open, kind_of},
@@ -194,8 +193,7 @@ impl AppModel {
                 continue;
             };
             tracing::warn!(server = %job.server_id, kind = kind_of(error), "a backup job failed");
-            // The server is on and was not to be stopped: whoever asked is asked
-            // anew.
+            // Told by [`AppModel::restore_backup`], which may ask anew instead.
             if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
                 continue;
             }
@@ -383,9 +381,10 @@ impl AppModel {
 
     /// Puts a backup back into the folder of its server, which is stopped for it
     /// if `may_stop` says that the user agreed to that. The task gives `true`
-    /// if the server turned out to be on without it, so that the user is to be
-    /// asked anew. It goes on whether the task is waited for or not, and how it
-    /// fails otherwise is told with the other backups.
+    /// if the server turned out to be on without it and the page of its backups
+    /// is in front: that is to ask anew. A server that is on is told of in the
+    /// task otherwise, so it is to be waited for or detached; how it fails
+    /// else is told with the other backups.
     pub fn restore_backup(
         &mut self,
         id: &str,
@@ -401,42 +400,31 @@ impl AppModel {
         tracing::info!(server = %id, "a backup is to be put back");
         let done = self.backend.restore_backup(id, tab, backup, what, may_stop);
         cx.notify();
-        cx.spawn(async move |_, _| !may_stop && matches!(done.await, Err(Error::AlreadyRunning(_))))
+        let of = id.to_string();
+        cx.spawn(async move |this, cx| {
+            if !matches!(done.await, Err(Error::AlreadyRunning(_))) {
+                return false;
+            }
+            let asks_anew = this.update(cx, |model, cx| {
+                let in_front = model.window.is_some()
+                    && model.page() == Page::Backup
+                    && model.selected().is_some_and(|item| item.id == of);
+                let asks_anew = !may_stop && in_front;
+                if !asks_anew {
+                    model.tell_restore_refused(&of, cx);
+                }
+                asks_anew
+            });
+            asks_anew.unwrap_or(false)
+        })
     }
 
-    /// Changes how the backups of a server are kept, and where.
-    pub fn set_backup_plan(
-        &mut self,
-        id: &str,
-        plan: BackupPlan,
-        take_along: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.quitting() {
-            return;
-        }
-        self.preview_backup_plan(id, &plan);
-        cx.notify();
-        let (set, of) = (
-            self.backend.set_backup_plan(id, plan, take_along),
-            id.to_string(),
-        );
-        cx.spawn(async move |this, cx| {
-            let set = set.await;
-            let _ = this.update(cx, |model, cx| {
-                match set {
-                    Ok(()) | Err(Error::Cancelled) => {}
-                    Err(error) => {
-                        tracing::warn!(server = %of, kind = kind_of(&error), "cannot change the backup plan");
-                        model.fail("백업 설정을 바꾸지 못했습니다", vec![explain(&error)], cx);
-                    }
-                }
-                // The interval of the backups is a schedule, and the plan is read
-                // with them.
-                model.load_schedules(&of, cx);
-            });
-        })
-        .detach();
+    /// A restore that left a server alone which is on, told as any other that
+    /// fails.
+    pub(crate) fn tell_restore_refused(&mut self, id: &str, cx: &mut Context<Self>) {
+        let title = format!("{} 되살리지 못했습니다", self.quoted(id));
+        let notice = explain(&Error::AlreadyRunning(id.to_string()));
+        self.tell(Notification::BackupFailed, &title, vec![notice], cx);
     }
 
     /// Shows a whole backup in Explorer.

@@ -27,6 +27,7 @@ fn check_note(note: &str) -> Option<&'static str> {
 
 /// What a restore is asked about.
 pub(super) struct Restore {
+    pub(super) server: String,
     pub(super) tab: Tab,
     pub(super) backup: BackupInfo,
     /// What is chosen when the dialog opens.
@@ -201,9 +202,10 @@ impl BackupPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(server) = self.server.clone() else {
+        let server = asked_for.server.clone();
+        if self.server.as_deref() != Some(server.as_str()) {
             return;
-        };
+        }
         let newer = {
             let model = self.model.read(cx);
             let now_game = model
@@ -237,24 +239,26 @@ impl BackupPage {
     /// - When the restore button is pressed, the server's live run state is
     ///   checked again: if it started after the dialog opened, the dialog
     ///   reopens with [끄고 되살리기] instead of stopping silently.
+    ///
+    /// `false` if there is nothing to ask about any more.
     fn open_restore_dialog(
         &mut self,
         asked_for: Restore,
         newer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Restore {
+            server,
             tab,
             backup,
             what: initial_what,
             is_on,
         } = asked_for;
-        let Some(server) = self.server.clone() else {
-            return;
-        };
-        if !self.is_listed(&server, tab, &backup.id, cx) {
-            return;
+        if self.server.as_deref() != Some(server.as_str())
+            || !self.is_listed(&server, tab, &backup.id, cx)
+        {
+            return false;
         }
         let was_running = is_on
             || self
@@ -345,9 +349,11 @@ impl BackupPage {
                 if !was_running && now_running {
                     let page = page.clone();
                     let backup = backup_for_reopen.clone();
+                    let server = server.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = page.update(cx, |page, cx| {
                             let again = Restore {
+                                server,
                                 tab,
                                 backup,
                                 what,
@@ -362,22 +368,26 @@ impl BackupPage {
                 let done = model.update(cx, |model, cx| {
                     model.restore_backup(&server, tab, &backup_id, what, was_running, cx)
                 });
-                let (page, backup) = (page.clone(), backup_for_reopen.clone());
-                let server = server.clone();
+                let again = Restore {
+                    server: server.clone(),
+                    tab,
+                    backup: backup_for_reopen.clone(),
+                    what,
+                    is_on: true,
+                };
+                let (page, model) = (page.clone(), model.clone());
                 window
                     .spawn(cx, async move |cx| {
-                        if done.await {
-                            let _ = page.update_in(cx, |page, window, cx| {
-                                if page.server.as_deref() == Some(server.as_str()) {
-                                    let again = Restore {
-                                        tab,
-                                        backup,
-                                        what,
-                                        is_on: true,
-                                    };
-                                    page.ask_restore(again, window, cx);
-                                }
-                            });
+                        if !done.await {
+                            return;
+                        }
+                        let server = again.server.clone();
+                        // What the dialog said of the game version still holds.
+                        let asked = page.update_in(cx, |page, window, cx| {
+                            page.open_restore_dialog(again, newer, window, cx)
+                        });
+                        if !matches!(asked, Ok(true)) {
+                            model.update(cx, |model, cx| model.tell_restore_refused(&server, cx));
                         }
                     })
                     .detach();
@@ -385,5 +395,6 @@ impl BackupPage {
             })
             .open(window, cx);
         self.asks(asked, &of, Some((tab, &of_backup)));
+        true
     }
 }

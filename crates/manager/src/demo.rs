@@ -240,6 +240,8 @@ struct DemoBackups {
     links_left_out: usize,
     /// Holds back the list of the backups.
     held_listing: Option<watch::Sender<bool>>,
+    /// Holds back what is answered about a plan or a restore.
+    held_answers: Option<watch::Sender<bool>>,
 }
 
 #[derive(Default)]
@@ -1346,6 +1348,29 @@ impl DemoBackend {
         if let Some(gate) = self.lock().backups.held_listing.take() {
             gate.send_replace(false);
         }
+    }
+
+    /// From now on how many backups go by a plan, a plan that was written and a
+    /// restore are not answered until they are let go.
+    pub fn hold_backup_answers(&self) {
+        self.lock().backups.held_answers = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_backup_answers(&self) {
+        if let Some(gate) = self.lock().backups.held_answers.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    fn held<T: Send + 'static>(&self, answer: Fut<T>) -> Fut<T> {
+        let gate = self
+            .lock()
+            .backups
+            .held_answers
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        let held = past(gate, answer);
+        Box::pin(async move { held.await.await })
     }
 
     /// How many automatic backups any new plan is said to delete.
@@ -2748,18 +2773,20 @@ impl Backend for DemoBackend {
             .iter()
             .any(|server| server.config.id == id && !server.state.borrow().state.is_off());
         if on && !may_stop {
-            return ready(Err(Error::AlreadyRunning(id.to_string())));
+            return self.held(ready(Err(Error::AlreadyRunning(id.to_string()))));
         }
-        self.backed(id, |_, _| ())
+        self.held(self.backed(id, |_, _| ()))
     }
 
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {
         self.call(Call::BackupPlanDeletes(id.to_string(), plan));
         let mut inner = self.lock();
-        ready(match inner.backups.error.take() {
+        let answer = match inner.backups.error.take() {
             Some(error) => Err(error),
             None => Ok(inner.backups.plan_deletes),
-        })
+        };
+        drop(inner);
+        self.held(ready(answer))
     }
 
     fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>> {
@@ -2779,7 +2806,8 @@ impl Backend for DemoBackend {
         ));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
-            return ready(Err(error));
+            drop(inner);
+            return self.held(ready(Err(error)));
         }
         let limit = plan.limit_gb.map(|gb| u64::from(gb) << 30);
         if let Some(overview) = inner.backups.overviews.get_mut(id) {
@@ -2796,7 +2824,7 @@ impl Backend for DemoBackend {
         *saved = BackupPlan { dir, ..plan };
         drop(inner);
         self.backups_changed.send_modify(|count| *count += 1);
-        ready(Ok(()))
+        self.held(ready(Ok(())))
     }
 
     fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>> {

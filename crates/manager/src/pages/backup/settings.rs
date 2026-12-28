@@ -24,7 +24,8 @@ use mcsm_ui::{
 
 use super::BackupPage;
 use crate::{
-    messages::{explain, kind_of},
+    app::AppModel,
+    messages::{Notice, explain, kind_of},
     pages::app_settings::ONE_DRIVE,
     shell::line,
 };
@@ -154,7 +155,12 @@ impl BackupPage {
         cx.spawn_in(window, async move |page, cx| {
             let count = count.await;
             let _ = page.update_in(cx, |page, window, cx| {
-                if page.asked != asked || page.server.as_deref() != Some(server.as_str()) {
+                if page.server.as_deref() != Some(server.as_str()) {
+                    return;
+                }
+                // Another question has overtaken this one: nothing is saved.
+                if page.asked != asked {
+                    page.put_back(window, cx);
                     return;
                 }
                 match count {
@@ -218,13 +224,9 @@ impl BackupPage {
             cx.notify();
             return;
         }
-        let Some(gb) = typed.parse::<u32>().ok().filter(|gb| *gb > 0) else {
-            self.limit.bad = true;
-            cx.notify();
+        let Some(gb) = self.typed_limit(cx) else {
             return;
         };
-        self.limit.bad = false;
-        self.limit.shown = typed;
         let on = self
             .model
             .read(cx)
@@ -232,17 +234,18 @@ impl BackupPage {
             .is_some_and(|plan| plan.limit_gb.is_some());
         // While the limit is off, the number waits for the switch.
         if on {
+            self.limit.shown = typed;
             self.change_plan(server, Change::Limit(Some(gb)), window, cx);
         }
     }
 
-    /// The number the limit has when it is switched on.
-    fn limit_when_on(&self) -> Option<u32> {
-        self.limit
-            .shown
-            .parse()
-            .ok()
-            .or(BackupPlan::default().limit_gb)
+    /// The limit that is in the field. What is none is said at the field.
+    fn typed_limit(&mut self, cx: &mut Context<Self>) -> Option<u32> {
+        let typed = self.limit.input.read(cx).value();
+        let gb = typed.trim().parse().ok().filter(|gb| *gb > 0);
+        self.limit.bad = gb.is_none();
+        cx.notify();
+        gb
     }
 
     /// Brings the field of the limit up to the plan, and asks about the folder.
@@ -310,11 +313,20 @@ impl BackupPage {
         });
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(dir) = paths.into_iter().next() else {
-                return;
+            let dir = match picked(chosen.await) {
+                Ok(Some(dir)) => dir,
+                Ok(None) => return,
+                // Its text can name a folder of the user.
+                Err(()) => {
+                    tracing::warn!("cannot open the dialog for files");
+                    let notice = Notice::new("고르는 창을 열지 못했습니다.", "다시 눌러 보세요.");
+                    let title = "백업 설정을 바꾸지 못했습니다";
+                    let _ = page.update(cx, |page, cx| {
+                        page.model
+                            .update(cx, |model, cx| model.fail(title, vec![notice], cx));
+                    });
+                    return;
+                }
             };
             let Ok((asked, now)) = page.update(cx, |page, cx| {
                 let plan = page.model.read(cx).backup_plan_of(&server);
@@ -426,8 +438,10 @@ impl BackupPage {
 
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = true;
-        // Asked anew: a folder can have come to be inside OneDrive.
+        // Asked anew: a folder can have come to be inside OneDrive. And the
+        // field says what is saved.
         self.folder = None;
+        self.limit.forget();
         self.sync_settings(window, cx);
         window.focus(&self.back_focus, cx);
         cx.notify();
@@ -492,19 +506,9 @@ impl BackupPage {
         match self.settings_rows(server, cx) {
             Some(rows) => view.child(rows),
             None => match self.model.read(cx).schedules_error(server).cloned() {
-                Some(notice) => view.child(
-                    card()
-                        .p(size::DIALOG_PAD)
-                        .flex()
-                        .flex_col()
-                        .gap(size::DIALOG_GAP)
-                        .child(line("backup-plan-error-what", notice.what))
-                        .child(
-                            div()
-                                .text_color(color::DIM)
-                                .child(line("backup-plan-error-fix", notice.fix)),
-                        ),
-                ),
+                Some(notice) => {
+                    view.child(self.cannot_read(server, notice, AppModel::load_schedules))
+                }
                 None => view,
             },
         }
@@ -589,7 +593,13 @@ impl BackupPage {
         )
         .on_change(move |on, window, cx| {
             let _ = page.update(cx, |page, cx| {
-                let limit = if on { page.limit_when_on() } else { None };
+                let limit = if on { page.typed_limit(cx) } else { None };
+                if on && limit.is_none() {
+                    return;
+                }
+                if let Some(gb) = limit {
+                    page.limit.shown = gb.to_string();
+                }
                 page.change_plan(of.clone(), Change::Limit(limit), window, cx);
             });
         });
@@ -690,4 +700,32 @@ fn row(label: &'static str, said: Option<impl IntoElement>, control: impl IntoEl
                 .children(said),
         )
         .child(div().flex_none().child(control))
+}
+
+/// The folder that came of the window of Windows, `Err` if that failed.
+fn picked<E, C>(answer: Result<Result<Option<Vec<PathBuf>>, E>, C>) -> Result<Option<PathBuf>, ()> {
+    match answer {
+        Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+        Ok(Err(_)) => Err(()),
+        // Closed with the app.
+        Err(_) => Ok(None),
+    }
+}
+
+/// The test platform has no folder window that fails, so what is made of its
+/// answer is tried by itself.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_window_that_fails_is_not_taken_for_a_closed_one() {
+        let dir = PathBuf::from(r"D:\new");
+        let chosen = Ok::<_, ()>(Ok::<_, ()>(Some(vec![dir.clone()])));
+        assert_eq!(picked(chosen), Ok(Some(dir)));
+        // Closed without a choice, or gone with the app.
+        assert_eq!(picked(Ok::<_, ()>(Ok::<_, ()>(None))), Ok(None));
+        assert_eq!(picked(Err::<Result<_, ()>, _>(())), Ok(None));
+        assert_eq!(picked(Ok::<_, ()>(Err(()))), Err(()));
+    }
 }

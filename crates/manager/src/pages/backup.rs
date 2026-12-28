@@ -128,7 +128,11 @@ impl BackupPage {
                     self.tab = Tab::Manual;
                     if let Some(first) = overview.manual.backups.into_iter().next() {
                         cx.defer_in(window, move |page, window, cx| {
+                            let Some(server) = page.server.clone() else {
+                                return;
+                            };
                             let asked_for = Restore {
+                                server,
                                 tab: Tab::Manual,
                                 backup: first,
                                 what: What::World,
@@ -287,7 +291,12 @@ impl BackupPage {
     }
 
     /// Why the backups cannot be read, and to look again.
-    fn cannot_read(&self, server: &str, notice: Notice) -> Div {
+    fn cannot_read(
+        &self,
+        server: &str,
+        notice: Notice,
+        again: fn(&mut AppModel, &str, &mut Context<AppModel>),
+    ) -> Div {
         let (model, server) = (self.model.clone(), server.to_string());
         card()
             .flex_none()
@@ -305,7 +314,7 @@ impl BackupPage {
             .child(
                 button("backup-retry", "다시 확인", BtnStyle::Secondary).on_click(
                     move |_, _, cx| {
-                        model.update(cx, |model, cx| model.load_backups(&server, cx));
+                        model.update(cx, |model, cx| again(model, &server, cx));
                     },
                 ),
             )
@@ -582,11 +591,13 @@ impl BackupPage {
         };
 
         let restore_info = info.clone();
+        let of_server = self.server.clone().unwrap_or_default();
         let restore_btn = button(key("restore"), "되살리기", BtnStyle::Secondary)
             .small()
             .name(format!("{at}, 되살리기"))
             .on_click(cx.listener(move |page, _, window, cx| {
                 let asked_for = Restore {
+                    server: of_server.clone(),
                     tab,
                     backup: restore_info.clone(),
                     what: What::World,
@@ -696,7 +707,8 @@ impl Render for BackupPage {
             && let Some(job) = &active_job
         {
             let job_card = self.job_card(job);
-            let said = error.map(|notice| self.cannot_read(&server, notice));
+            let said =
+                error.map(|notice| self.cannot_read(&server, notice, AppModel::load_backups));
             return div()
                 .flex_1()
                 .flex()
@@ -714,7 +726,7 @@ impl Render for BackupPage {
                 .flex()
                 .flex_col()
                 .child(settings_row(self, cx))
-                .child(self.cannot_read(&server, notice))
+                .child(self.cannot_read(&server, notice, AppModel::load_backups))
                 .into_any_element();
         }
 
