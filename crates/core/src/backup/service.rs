@@ -67,6 +67,8 @@ pub enum Work {
     Core,
     /// The server is given another world to open.
     World,
+    /// The modpack of the server is updated.
+    Pack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,7 +278,7 @@ impl Backups {
         let jobs = self.board.views.borrow();
         let is_active = |job: &&BackupJob| matches!(job.state, JobState::Active);
         let mut jobs = jobs.iter().filter(is_active);
-        jobs.any(|job| job.server_id == id && job.work == Work::Core)
+        jobs.any(|job| job.server_id == id && matches!(job.work, Work::Core | Work::Pack))
     }
 
     /// Whether a backup is being put back into the server or it is getting
@@ -287,7 +289,7 @@ impl Backups {
         let is_one = |job: &BackupJob| {
             job.server_id == id
                 && matches!(job.state, JobState::Active)
-                && matches!(job.work, Work::Restore | Work::Core)
+                && matches!(job.work, Work::Restore | Work::Core | Work::Pack)
         };
         jobs.iter().any(is_one) || self.is_copied(id)
     }
@@ -598,6 +600,15 @@ impl Backups {
         what: What,
         may_stop: bool,
     ) -> Result<()> {
+        // The backup from before the last update of the modpack is the way
+        // back of that: what is noted of the contents goes back with it.
+        if (tab, what) == (Tab::Manual, What::Whole) {
+            let (this, server) = (self.clone(), id.to_string());
+            let undo = blocking(move || Ok(this.undo_of_pack(&server))).await?;
+            if let Some(undo) = undo.filter(|undo| undo.reachable && undo.backup == backup) {
+                return self.undo_pack(id, &undo, may_stop).await;
+            }
+        }
         let (server, backup) = (id.to_string(), backup.to_string());
         self.run(id, Work::Restore, move |this, job| {
             let is_bad = tab == Tab::Auto && !this.is_clean(&server, &backup);
@@ -822,7 +833,7 @@ impl Backups {
         // Whatever it stopped the server for: it is backed up by this.
         if matches!(
             cause,
-            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld
+            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld | Cause::BeforePack
         ) {
             job.has_backup();
         }
@@ -860,7 +871,10 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, true);
-        if matches!(cause, Cause::BeforeRestore | Cause::BeforeCoreChange) {
+        if matches!(
+            cause,
+            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforePack
+        ) {
             job.has_backup();
         }
         Ok(made)
@@ -1293,13 +1307,14 @@ impl Backups {
     }
 
     /// As `run`, with something that is had first, before it is the turn of
-    /// the server: `first` is given what stops the job, and is let go of when
-    /// that happens or when this is. What it gives is `todo`'s.
+    /// the server: `first` is given what stops the job and what shows how
+    /// far it is, and is let go of when the job is stopped or when this is.
+    /// What it gives is `todo`'s.
     pub(crate) async fn run_after<P, T, F>(
         self: &Arc<Self>,
         id: &str,
         work: Work,
-        first: impl FnOnce(CancellationToken) -> F,
+        first: impl FnOnce(CancellationToken, Shows) -> F,
         todo: impl FnOnce(&Backups, &Job, P) -> Result<T> + Send + 'static,
     ) -> Result<T>
     where
@@ -1310,7 +1325,9 @@ impl Backups {
         let job = Job::begin(&self.board, id, work);
         job.stage(Stage::Fetching);
         let cancel = job.cancel.clone();
-        let had = cancel.run_until_cancelled(first(cancel.clone())).await;
+        let had = cancel
+            .run_until_cancelled(first(cancel.clone(), job.shows()))
+            .await;
         let had = match had.unwrap_or(Err(Error::Cancelled)) {
             Ok(had) => had,
             Err(error) => {
@@ -1334,7 +1351,7 @@ impl Backups {
         let turn = self.desk(id).turn.clone();
         let copies = matches!(
             work,
-            Work::Auto | Work::Manual | Work::Restore | Work::Core | Work::World
+            Work::Auto | Work::Manual | Work::Restore | Work::Core | Work::World | Work::Pack
         );
         let copying = copies.then(|| self.copying.clone());
         let turns = async {
@@ -2028,7 +2045,9 @@ struct Board {
 /// Whether a job is in the way of starting the server, see
 /// [`Backups::until_free`].
 fn holds_starts(jobs: &[BackupJob], id: &str) -> bool {
-    let fetches = |job: &BackupJob| (job.work, job.stage) == (Work::Core, Stage::Fetching);
+    let fetches = |job: &BackupJob| {
+        matches!(job.work, Work::Core | Work::Pack) && job.stage == Stage::Fetching
+    };
     jobs.iter()
         .any(|job| job.server_id == id && matches!(job.state, JobState::Active) && !fetches(job))
 }
@@ -2076,6 +2095,9 @@ impl Drop for OwnStop {
         self.change(|ended| ended.is_over = true);
     }
 }
+
+/// Told the bytes that are had and all there are to have, from any thread.
+pub(crate) type Shows = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// A job that goes on. If it is dropped before its end it was given up or broke off.
 pub(crate) struct Job {
@@ -2139,6 +2161,31 @@ impl Job {
             own_stop: Mutex::default(),
             has_ended: false,
         }
+    }
+
+    /// Shows how far the job is while something is had for it, as `show`
+    /// does, from wherever that is done.
+    fn shows(&self) -> Shows {
+        let (board, id) = (self.board.clone(), self.id);
+        let shown = Mutex::new(None::<Instant>);
+        Arc::new(move |done, total| {
+            let mut shown = locked(&shown);
+            let is_new = shown.is_none_or(|shown| shown.elapsed() >= SHOW);
+            if !is_new && done < total {
+                return;
+            }
+            *shown = Some(Instant::now());
+            board.views.send_if_modified(|jobs| {
+                let job = jobs.iter_mut().find(|job| job.id == id);
+                // Only while it is had: what comes after counts for itself.
+                let job = job.filter(|job| job.stage == Stage::Fetching);
+                let is_there = job.is_some();
+                if let Some(job) = job {
+                    (job.done, job.total) = (done, Some(total));
+                }
+                is_there
+            });
+        })
     }
 
     /// Fails once the user has stopped it.
@@ -2287,6 +2334,11 @@ fn again(error: &Error) -> Error {
         Error::Changed { name } => Error::Changed { name: name.clone() },
         Error::CoreChangeRefused(why) => Error::CoreChangeRefused(why.clone()),
         Error::CoreUnsettled(id) => Error::CoreUnsettled(id.clone()),
+        Error::ContentWaits(id) => Error::ContentWaits(id.clone()),
+        Error::BadPack => Error::BadPack,
+        Error::PackWithoutMods => Error::PackWithoutMods,
+        Error::BuildGone => Error::BuildGone,
+        Error::HashMismatch { file } => Error::HashMismatch { file: file.clone() },
         Error::Offline => Error::Offline,
         Error::NothingToStart => Error::NothingToStart,
         // None of the others comes from the work on backups.

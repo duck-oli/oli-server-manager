@@ -255,7 +255,7 @@ impl AppModel {
                 // Told to whoever asked for it, with the rest of the settings.
                 Work::Move => continue,
                 // Told in the window in which it was asked for.
-                Work::Core | Work::World => continue,
+                Work::Core | Work::World | Work::Pack => continue,
             };
             self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
         }
@@ -341,10 +341,11 @@ impl AppModel {
 
     /// Whether the start of a server waits for what is done with its backups.
     pub fn waits_for_backup(&self, id: &str) -> bool {
-        // No start waits for a core that is only fetched yet.
-        let holds = |job: &BackupJob| {
-            is_active(job) && (job.work, job.stage) != (Work::Core, Stage::Fetching)
+        // No start waits for a core or a modpack that is only fetched yet.
+        let fetches = |job: &BackupJob| {
+            matches!(job.work, Work::Core | Work::Pack) && job.stage == Stage::Fetching
         };
+        let holds = |job: &BackupJob| is_active(job) && !fetches(job);
         self.busy_starting(id) && self.backup_job_of(id).is_some_and(holds)
     }
 
@@ -356,6 +357,7 @@ impl AppModel {
             return Some(match work {
                 Some(Work::Core) => "코어를 바꾼 뒤 켭니다",
                 Some(Work::World) => "월드를 바꾼 뒤 켭니다",
+                Some(Work::Pack) => "모드팩을 업데이트한 뒤 켭니다",
                 _ => "백업이 끝나면 켭니다",
             });
         }

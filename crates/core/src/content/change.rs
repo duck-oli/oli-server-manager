@@ -591,6 +591,21 @@ impl Contents {
         Ok(())
     }
 
+    /// Keeps the contents of the server from being changed until what this
+    /// gives is let go of, for whoever exchanges its folder as a whole:
+    /// [`Error::Changing`] if they are being changed just now, and
+    /// [`Error::ContentWaits`] if something waits to be done with them or is
+    /// not brought to its end. What cannot be read says neither, and fails.
+    pub(crate) fn hold_for_exchange(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let held = self.held(id);
+        let alone = held.changing.clone().try_lock_owned();
+        let alone = alone.map_err(|_| Error::Changing(id.to_string()))?;
+        match self.read_next_anew(id, &held)? {
+            Some(_) => Err(Error::ContentWaits(id.to_string())),
+            None => Ok(alone),
+        }
+    }
+
     /// Has `bin` take what is taken out, in place of the Recycle Bin.
     #[doc(hidden)]
     pub fn trash_with(&self, bin: Bin) {

@@ -100,6 +100,7 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
         Work::Move => "백업 옮기기",
         Work::Core => "코어 바꾸기",
         Work::World => "월드 바꾸기",
+        Work::Pack => "모드팩 업데이트",
     };
     format!("{server} {what}")
 }
@@ -111,10 +112,10 @@ pub(crate) trait Going {
 }
 
 impl Going for BackupJob {
-    /// A change of a core only can while the new core is got: what follows
-    /// goes to its end or back by itself.
+    /// A change of a core, or an update of a modpack, only can while what
+    /// comes is got: what follows goes to its end or back by itself.
     fn can_be_given_up(&self) -> bool {
-        self.work != Work::Core || self.stage == Stage::Fetching
+        !matches!(self.work, Work::Core | Work::Pack) || self.stage == Stage::Fetching
     }
 }
 
@@ -137,6 +138,7 @@ pub(crate) fn can_cancel(job: &impl Going) -> bool {
 pub(crate) fn backup_doing(job: &BackupJob) -> String {
     let what = match (job.stage, job.work) {
         (Stage::Waiting, _) => "기다리는 중",
+        (Stage::Fetching, Work::Pack) => "모드팩 파일 받는 중",
         (Stage::Fetching, _) => "새 코어를 준비하는 중",
         (Stage::Saving, _) => "서버가 월드를 저장하는 중",
         (Stage::Copying, Work::Restore) => "백업을 꺼내는 중",
@@ -147,6 +149,7 @@ pub(crate) fn backup_doing(job: &BackupJob) -> String {
         (Stage::Tidying, _) => "정리하는 중",
         (Stage::Stopping, _) => "서버를 끄는 중",
         (Stage::Swapping, Work::Core) => "코어를 바꾸는 중",
+        (Stage::Swapping, Work::Pack) => "모드팩을 바꾸는 중",
         (Stage::Swapping, _) => "서버 폴더에 넣는 중",
     };
     match job.total {

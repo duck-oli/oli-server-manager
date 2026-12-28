@@ -301,15 +301,42 @@ impl Record {
     pub(crate) fn of_pack(dir: &Path, pack: &PackNote) -> Record {
         let mut record = Record::default();
         for (at, sha512) in &pack.files {
-            if let Some(id) = list::id_of_jar(at)
-                && let Some(known) = list::known_as(&dir.join(at), *sha512)
-            {
-                record.files.insert(id, known);
-            }
+            record.know_jar(at, &dir.join(at), *sha512);
         }
         // Names and hashes: nothing of it fails to be written.
         record.pack = serde_json::to_value(pack).ok();
         record
+    }
+
+    /// Notes the mod or plugin whose place is `at` while it is on as the
+    /// file at `file`, which has this hash. Nothing of what is no such jar.
+    pub(crate) fn know_jar(&mut self, at: &str, file: &Path, sha512: Sha512) {
+        if let Some(id) = list::id_of_jar(at)
+            && let Some(known) = list::known_as(file, sha512)
+        {
+            self.files.insert(id, known);
+        }
+    }
+
+    /// Drops what is noted of the file with this hash whose place is `at`
+    /// while it is on: it is in the folder no more.
+    pub(crate) fn forget_jar(&mut self, at: &str, sha512: &Sha512) {
+        let off = format!("{at}{}", list::OFF);
+        self.files.retain(|id, known| {
+            let is_it = id.eq_ignore_ascii_case(at) || id.eq_ignore_ascii_case(&off);
+            !(is_it && known.sha512 == *sha512)
+        });
+    }
+
+    /// The project of Modrinth's that the file with this hash at `at` is
+    /// known as.
+    pub(crate) fn project_of(&self, at: &str, sha512: &Sha512) -> Option<&str> {
+        let off = format!("{at}{}", list::OFF);
+        let mut found = self.files.iter().filter(|(id, known)| {
+            let is_it = id.eq_ignore_ascii_case(at) || id.eq_ignore_ascii_case(&off);
+            is_it && known.sha512 == *sha512
+        });
+        found.find_map(|(_, known)| known.project.as_deref())
     }
 }
 
@@ -388,8 +415,9 @@ pub struct Contents {
 struct Held {
     /// Held by whoever asks Modrinth about it, so that nothing is asked twice.
     asking: tokio::sync::Mutex<()>,
-    /// Held by whoever writes down what waits, or does it.
-    changing: tokio::sync::Mutex<()>,
+    /// Held by whoever writes down what waits, or does it, or exchanges the
+    /// folder of the server as a whole.
+    changing: Arc<tokio::sync::Mutex<()>>,
     /// What waits for the next start, once it was read: `Some(None)` is
     /// nothing.
     next: Mutex<Option<Option<Next>>>,
@@ -513,6 +541,46 @@ impl Contents {
             source,
         })?;
         write_json(&file, record)
+    }
+
+    /// What is noted of the contents of a server, as it is now.
+    pub(crate) fn record_now(&self, id: &str) -> Record {
+        let held = self.held(id);
+        let mut memory = lock(&held.memory);
+        self.record(id, &mut memory).clone()
+    }
+
+    /// Puts `record` in the place of what is noted of a server whose folder
+    /// was exchanged as a whole: what was noted before is of other files.
+    /// Fails if it cannot be written. It counts in memory all the same, and
+    /// can be put there again.
+    pub(crate) fn replace_record(&self, id: &str, record: Record) -> crate::Result<()> {
+        let held = self.held(id);
+        lock(&held.memory).record = Some(record);
+        lock(&held.updates).clear();
+        let written = self.try_save(id, &held).map(drop);
+        self.tell();
+        written
+    }
+
+    /// The versions of a modpack of Modrinth's for these loaders, whatever
+    /// game they are for, newest first.
+    pub(crate) async fn pack_versions(
+        &self,
+        project: &str,
+        loaders: Vec<&'static str>,
+    ) -> crate::Result<Vec<Version>> {
+        let fit = Fit {
+            kind: Kind::Mod,
+            loaders,
+            game: String::new(),
+        };
+        self.modrinth.versions_of_any_game(project, &fit).await
+    }
+
+    /// These versions of Modrinth's, as far as it has them.
+    pub(crate) async fn versions_by_id(&self, ids: &[String]) -> crate::Result<Vec<Version>> {
+        self.modrinth.by_ids(ids).await
     }
 
     /// Whether a file of Modrinth's may be taken from this address.
