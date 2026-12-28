@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess}
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{Unwritable, config, fake_server, free_port, java_exe};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The one server of most tests.
@@ -3049,4 +3049,64 @@ fn ends_at(runtime: &Runtime, cdn: &str, (moment, count): (Moment, u32)) {
     let back = runtime.block_on(world.change(vec![Edit::Back(alpha.at.clone())]));
     back.unwrap_or_else(|error| panic!("{name}: {error:?}"));
     assert_eq!(fs::read(plugins.join("alpha-1.jar")).unwrap(), b"alpha one");
+}
+
+/// Has the server back up on its own, with no folder for that yet and none that
+/// could be made.
+fn backs_up_nowhere(world: &World) -> Unwritable {
+    let every = |plans: &mut mcsm_core::plans::Plans| {
+        plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+        Ok(())
+    };
+    world.ctx.plans.change(ID, every).unwrap();
+    // Where the backups go unless the user chooses.
+    let servers = world.root.join("locked");
+    let locked = Unwritable::new(&servers);
+    let mut app = world.ctx.store.settings();
+    app.servers_dir = servers;
+    world.ctx.store.save_settings(&app).unwrap();
+    locked
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_fetched_for_a_change_without_a_folder_for_its_backup() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    let _locked = backs_up_nowhere(&world);
+
+    // Of a server that is off, and of one whose change would wait.
+    for runs in [false, true] {
+        if runs {
+            world.run(ID).await;
+        }
+        let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+
+        let refused = world.change(vec![one]).await;
+
+        assert!(matches!(refused, Err(Error::NoRights(_))), "{refused:?}");
+        assert!(files.received_requests().await.unwrap().is_empty());
+        assert_eq!(world.contents.waiting(ID), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_not_noted_to_be_taken_back_without_a_folder_for_its_backup() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+    let done = world.change(vec![one]).await.unwrap();
+    let _locked = backs_up_nowhere(&world);
+    world.run(ID).await;
+
+    let told = world
+        .contents
+        .take_back(&world.backups, ID, done.change)
+        .await;
+
+    assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+    assert_eq!(world.contents.waiting(ID), 0);
+    assert!(dir.join("plugins/one.jar").is_file());
 }

@@ -393,6 +393,16 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
     }
     // Before it is stopped: afterwards nothing tells what it was started with.
     let ran = this.supervisor.world(id);
+    // Nor is it stopped if the backup that is made before the change takes
+    // rights. None is made of a world that never was.
+    let to_lose = ran.is_some()
+        || this.ctx.store.with_server(id, |server| {
+            let properties = load(&server.dir)?;
+            is_made(&server.dir, level_name(&properties))
+        })?;
+    if to_lose {
+        this.ask_for_backup_folder(id)?;
+    }
     let _stopped = stopped(this, job, id, may_stop)?;
     let _kept = this.ctx.store.reserve_change(id)?;
     job.stage(Stage::Waiting);

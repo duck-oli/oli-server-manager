@@ -39,7 +39,7 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{Unwritable, config, fake_server, free_port, java_exe};
 use restore::{PATIENCE, Place, Snapshot, all_in, write};
 
 /// How long it is watched that something does not happen.
@@ -687,6 +687,29 @@ async fn nothing_changes_when_the_download_the_backup_or_the_copy_fails() {
     assert_eq!(world.config("a"), config);
     // Whatever failed, the server starts as it was.
     assert!(!mcsm_core_unfinished(&world, "a"));
+}
+
+/// Without a folder for its backups yet, and with none that could be made.
+#[tokio::test]
+async fn nothing_is_asked_of_the_publisher_without_a_folder_for_the_backup() {
+    let world = World::new();
+    let dir = world.add("a");
+    let before = all_in(&dir);
+    // Where the backups go unless the user chooses.
+    let servers = world.root.join("locked");
+    let _locked = Unwritable::new(&servers);
+    let store = &world.place.ctx.store;
+    let mut app = store.settings();
+    app.servers_dir = servers;
+    store.save_settings(&app).unwrap();
+    // Whoever asks the publisher hears this and nothing else.
+    *world.offer.0.lock().unwrap() = Mode::Offline;
+
+    let failed = world.change("a", ServerKind::Purpur).await;
+
+    assert!(matches!(failed, Err(Error::NoRights(_))), "{failed:?}");
+    world.assert_untouched("a", &before);
+    assert!(world.backups().jobs().borrow().is_empty());
 }
 
 /// Whether the server is refused as one whose folder is not whole.

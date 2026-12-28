@@ -933,4 +933,16 @@ pub(super) mod tests {
         assert!(is_as_new(&holder), "{}", access_of(&holder));
         drop(stage);
     }
+
+    #[test]
+    fn a_new_folder_reached_through_a_link_to_a_drive_is_for_this_user_alone() {
+        let mut home = Home::new();
+        let drive = testing::stand_in(home.root.path(), &mut home.paths);
+        let link = home.root.path().join("link");
+        junction(&link, &drive);
+        let stage = Stage::new(&home.paths, &home.store, &link.join("new")).unwrap();
+        let new = drive.join("new");
+        assert!(is_as_new(&new), "{}", access_of(&new));
+        drop(stage);
+    }
 }

@@ -428,6 +428,9 @@ impl Contents {
         let (drafts, fetches) = self
             .blocking(move |contents| contents.drafts(&of, edits))
             .await?;
+        if !drafts.is_empty() {
+            self.ask_for_backup(backups, id).await?;
+        }
         self.fetch(fetches, &on, &cancel).await?;
         self.note_and_do(backups, id, drafts, false).await
     }
@@ -505,6 +508,9 @@ impl Contents {
         let drafts = self
             .blocking(move |contents| contents.drafts_back(&of, &change))
             .await?;
+        if !drafts.is_empty() {
+            self.ask_for_backup(backups, id).await?;
+        }
         let done = self.note_and_do(backups, id, drafts, true).await?;
         Ok(done.told)
     }

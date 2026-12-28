@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use super::*;
-use crate::install::private::tests::{folder_with, is_as_new, junction};
+use crate::install::private::tests::{access_of, folder_with, is_as_new, junction};
 use crate::rights::testing::{self, Locked};
 use crate::rights::{Never, Use};
 
@@ -1713,4 +1713,49 @@ fn a_new_folder_right_below_a_drive_takes_java_and_is_for_this_user_alone() {
     assert!(is_full(&home.paths().java));
     // The drive itself is refused as it was.
     assert_eq!(refused(wanting(drive.clone())), Refused::Locked(Spot::Java));
+}
+
+/// As when the installer runs again after a removal took the empty folder.
+#[test]
+fn a_chosen_folder_that_went_is_made_again_for_this_user_alone() {
+    let mut home = Home::new();
+    let drive = testing::stand_in(home.root.path(), &mut home.base);
+    let parent = drive.join("oli");
+    let wanted = Spots {
+        java: parent.clone(),
+        ..home.spots()
+    };
+    take(&home.base, &wanted).unwrap();
+    std::fs::remove_dir_all(&parent).unwrap();
+
+    take(&home.base, &wanted).unwrap();
+
+    assert!(is_as_new(&parent), "{}", access_of(&parent));
+}
+
+#[test]
+fn a_folder_of_another_program_among_the_programs_is_not_taken() {
+    let mut home = Home::new();
+    let drive = testing::stand_in(home.root.path(), &mut home.base);
+    let programs = drive.join("Program Files");
+    home.base.protected.locked.push(programs.clone());
+    let before = home.spots();
+    let wanting = |parent: PathBuf| {
+        let wanted = Spots {
+            java: parent,
+            ..before.clone()
+        };
+        check(&home.base, &before, &wanted)
+    };
+    // All of it can be written to.
+    assert_eq!(
+        refused(wanting(programs.join("Other"))),
+        Refused::Locked(Spot::Java)
+    );
+    // Nothing there, or a folder of the app's already.
+    wanting(programs.join("new")).unwrap();
+    std::fs::create_dir(programs.join("held")).unwrap();
+    std::fs::create_dir(programs.join("held").join(CACHE_FOLDER)).unwrap();
+    std::fs::write(programs.join("held").join("more.txt"), "more").unwrap();
+    wanting(programs.join("held")).unwrap();
 }

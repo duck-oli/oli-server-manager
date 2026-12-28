@@ -130,6 +130,21 @@ impl Contents {
         applied
     }
 
+    /// A change is backed up for when it is done, now or before the next
+    /// start. Where the folder for that takes rights, this says so before
+    /// anything is fetched or noted.
+    pub(super) async fn ask_for_backup(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+    ) -> Result<()> {
+        // A plan that cannot be read is told when the change is done.
+        if !self.backs_up(backups, id).await.unwrap_or(false) {
+            return Ok(());
+        }
+        backups.ask_ahead(id).await
+    }
+
     /// Whether the server makes automatic backups. A plan that is there and
     /// cannot be read is an error: nobody knows then whether it is to be
     /// backed up, and it is not changed without.

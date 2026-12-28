@@ -369,6 +369,23 @@ impl Backups {
         self.auto_of(id, cause, false).await
     }
 
+    /// [`Self::ask_for_backup_folder`] before a server is stopped that is to be
+    /// backed up while it is off. What fails is told as the backup it stands
+    /// for, and nothing is to be stopped then.
+    pub async fn check_before_stop(self: &Arc<Self>, id: &str) -> Result<()> {
+        let asked = self.ask_ahead(id).await;
+        if let Err(error) = &asked {
+            Job::begin(&self.board, id, Work::Auto).end(Some(error));
+        }
+        asked
+    }
+
+    /// [`Self::ask_for_backup_folder`] for a task.
+    pub(crate) async fn ask_ahead(self: &Arc<Self>, id: &str) -> Result<()> {
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || this.ask_for_backup_folder(&id)).await
+    }
+
     /// Makes a whole backup.
     pub async fn manual(self: &Arc<Self>, id: &str, note: &str) -> Result<FullMade> {
         let (server, note) = (id.to_string(), note.to_string());
@@ -561,12 +578,7 @@ impl Backups {
                 Some(to) if is_moving || !stays_in(&to) => {
                     // Asked here too, so that no job is begun for a folder that
                     // takes rights.
-                    let ctx = &this.ctx;
-                    if let Err(why) = rights::check(&ctx.paths, &to, Use::Backups) {
-                        // One that is refused anyway is not asked about.
-                        place::check(&ctx.paths, &ctx.store.dirs(), &to)?;
-                        return Err(why);
-                    }
+                    this.check_new_folder(&to)?;
                     Ok(Some((plan, to)))
                 }
                 _ => {
@@ -1176,6 +1188,30 @@ impl Backups {
                 }
             }
         }
+    }
+
+    /// Asks for the folder the next backup of a server is made in, so that
+    /// work which backs up on the way can say that it takes rights before it
+    /// stops or fetches anything. Nothing is made. Of a server that has its
+    /// folder nothing is asked: with backups in it that one is never given, and
+    /// the backup fails as it would.
+    pub(crate) fn ask_for_backup_folder(&self, id: &str) -> Result<()> {
+        if self.ctx.plans.get(id)?.backup.dir.is_some() {
+            return Ok(());
+        }
+        self.ctx.store.with_server(id, |server| {
+            let servers = self.ctx.store.settings().servers_dir;
+            self.check_new_folder(&place::default_dir(&servers, &server.config.name))
+        })
+    }
+
+    /// Whether a new backup folder at `dir` takes rights. One that is refused
+    /// anyway is refused, and not asked about.
+    fn check_new_folder(&self, dir: &Path) -> Result<()> {
+        rights::check(&self.ctx.paths, dir, Use::Backups).or_else(|why| {
+            place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+            Err(why)
+        })
     }
 
     /// Makes the default folder and notes it in the plan.
@@ -2474,5 +2510,40 @@ pub(crate) mod tests {
             "{:?}",
             job.state
         );
+    }
+
+    #[tokio::test]
+    async fn before_a_stop_it_is_told_like_a_backup_that_takes_rights() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = testing::stand_in(dir.path(), &mut paths);
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = drive.join("servers");
+        backups.ctx.store.save_settings(&settings).unwrap();
+        let to = settings.servers_dir.join(r"_backups\a");
+        {
+            let _locked = Locked::new(&drive);
+
+            let told = backups.check_before_stop("a").await;
+
+            let needs = |error: &Error| matches!(error, Error::NeedsRights { folder, what: Use::Backups } if *folder == to);
+            assert!(told.as_ref().is_err_and(needs), "{told:?}");
+            let failed = backups.take_failed();
+            let [job] = failed.as_slice() else {
+                panic!("{failed:?}");
+            };
+            assert_eq!(job.work, Work::Auto);
+            assert!(
+                matches!(&job.state, JobState::Failed(error) if needs(error)),
+                "{:?}",
+                job.state
+            );
+        }
+        // Nothing was made, and nothing is said where it can be.
+        assert!(!settings.servers_dir.exists());
+        backups.check_before_stop("a").await.unwrap();
+        assert!(backups.take_failed().is_empty());
+        assert_eq!(backups.ctx.plans.get("a").unwrap().backup.dir, None);
     }
 }

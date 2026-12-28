@@ -215,6 +215,11 @@ struct FakeHands {
     /// Done once, just before a stop is over or just after.
     before_off: Mutex<Option<Hook>>,
     after_off: Mutex<Option<Hook>>,
+    /// The servers whose next backup takes rights.
+    no_rights: Mutex<HashSet<String>>,
+    /// Those that were asked about before a stop. Not among `calls`: nothing
+    /// is done to a server by asking.
+    asked: Mutex<Vec<String>>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -367,6 +372,17 @@ impl Hands for FakeHands {
         over.push((id.to_string(), now.is_off()));
     }
 
+    async fn ask_before_stop(&self, id: &str) -> Result<()> {
+        self.asked.lock().unwrap().push(id.to_string());
+        match self.no_rights.lock().unwrap().contains(id) {
+            false => Ok(()),
+            true => Err(Error::NeedsRights {
+                folder: id.into(),
+                what: mcsm_core::rights::Use::Backups,
+            }),
+        }
+    }
+
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
         let why = match cause {
             Cause::Every { minutes } => format!("every {minutes}"),
@@ -423,6 +439,8 @@ impl World {
             launching: Mutex::default(),
             before_off: Mutex::default(),
             after_off: Mutex::default(),
+            no_rights: Mutex::default(),
+            asked: Mutex::default(),
         });
         let plans = Arc::new(PlanStore::open(&paths));
         let settings = Arc::new(Mutex::new(Store::open(&paths).unwrap().settings()));
@@ -683,6 +701,62 @@ async fn a_failed_step_ends_the_rest_and_is_told() {
         }));
     }
     assert_eq!(told.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_is_not_stopped_for_a_backup_that_takes_rights() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.hands.no_rights.lock().unwrap().insert("a".to_string());
+    let steps = vec![power(Power::Stop), Step::Backup, power(Power::Start)];
+    w.put("a", at_six("x", steps));
+    w.go_to(6, 0, 0).await;
+    assert_eq!(*w.hands.asked.lock().unwrap(), ["a"]);
+    // Nothing was stopped, backed up or started.
+    assert_eq!(w.calls(), [""; 0]);
+    assert_eq!(
+        w.result("a", "x"),
+        Some(RunResult::Failed {
+            step: 0,
+            kind: "NeedsRights".to_string(),
+        })
+    );
+    assert_eq!(
+        w.told(),
+        [Told::Failed {
+            server_id: "a".to_string(),
+            schedule_id: "x".to_string(),
+        }]
+    );
+}
+
+/// Only a stop after which the server is backed up while it is off.
+#[tokio::test(start_paused = true)]
+async fn it_is_asked_only_before_a_stop_that_a_backup_follows() {
+    let cases = [
+        (vec![power(Power::Stop), Step::Backup], true),
+        (vec![command("stop"), Step::Backup], true),
+        (
+            vec![power(Power::Stop), Step::Wait { seconds: 1 }, Step::Backup],
+            true,
+        ),
+        (vec![power(Power::Stop)], false),
+        (
+            vec![power(Power::Stop), power(Power::Start), Step::Backup],
+            false,
+        ),
+        (vec![power(Power::Restart), Step::Backup], false),
+        (vec![command("list"), Step::Backup], false),
+        (vec![Step::Backup, power(Power::Stop)], false),
+    ];
+    for (steps, asked) in cases {
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", at_six("x", steps.clone()));
+        w.go_to(6, 1, 0).await;
+        let told = w.hands.asked.lock().unwrap().len();
+        assert_eq!(told, usize::from(asked), "{steps:?}: {:?}", w.calls());
+    }
 }
 
 #[tokio::test(start_paused = true)]

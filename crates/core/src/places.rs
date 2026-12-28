@@ -643,6 +643,18 @@ fn has_content(path: &Path) -> bool {
     }
 }
 
+/// Whether the folder at `path` is not one of another program: it is not there,
+/// is empty, or holds a folder of the app's own already.
+fn is_nobody_elses(path: &Path) -> bool {
+    let own = [
+        JAVA_FOLDER,
+        CACHE_FOLDER,
+        LONG_JAVA_FOLDER,
+        LONG_CACHE_FOLDER,
+    ];
+    !has_content(path) || own.iter().any(|name| path.join(name).is_dir())
+}
+
 /// A pre-existing directory may be replaced only if it is empty. A second
 /// process that wins creation of the new name never grants us ownership.
 fn clear_empty(path: &Path, kind: Kind) -> Result<()> {
@@ -1184,8 +1196,14 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         };
         let locked: Vec<&Path> = base.protected.locked.iter().map(PathBuf::as_path).collect();
         let inside = |_, relation| relation != Relation::Within;
+        // Among the programs a folder can be given, and one that is nobody
+        // else's taken. One that cannot be written to is for the question of
+        // rights below.
         if find_related(path, &locked, usize::MAX, inside).is_some()
-            && !given.is_some_and(|(parent, _)| rights::is_among_programs(base, parent))
+            && !given.is_some_and(|(parent, what)| {
+                rights::is_among_programs(base, parent)
+                    && (is_nobody_elses(parent) || rights::is_denied(parent, what))
+            })
         {
             return refuse(Refused::Locked(*spot));
         }
@@ -1330,7 +1348,7 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
         let parent = wanted.of(kind);
         let same = same_name(present.of(kind), parent);
         if same {
-            make_parent_again(&base.app, kind);
+            make_parent_again(base, kind);
         }
         match change(base, kind, parent) {
             // A drive that is away now is no reason not to install.
@@ -1350,8 +1368,8 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
 /// A chosen folder that was empty after a removal goes with it, such as the one folder
 /// of the installer. It is made again, but only on the drive the app's folder was on:
 /// the drive can be away, and another can have its letter.
-fn make_parent_again(app: &Path, kind: Kind) {
-    let Ok(chosen) = Chosen::read(app) else {
+fn make_parent_again(base: &Paths, kind: Kind) {
+    let Ok(chosen) = Chosen::read(&base.app) else {
         return;
     };
     let Some(choice) = chosen.choice(kind) else {
@@ -1361,10 +1379,12 @@ fn make_parent_again(app: &Path, kind: Kind) {
         return;
     }
     let there = choice.parent.ancestors().find(|there| there.exists());
-    if there.is_some_and(|there| Owned::read(there).is_ok_and(|there| there.id.0 == choice.id.0))
-        && std::fs::create_dir_all(&choice.parent).is_err()
-    {
-        tracing::warn!("cannot make a folder the user chose again");
+    if there.is_some_and(|there| Owned::read(there).is_ok_and(|there| there.id.0 == choice.id.0)) {
+        let mut made = NewFolders::default();
+        match made.make_chosen(base, &choice.parent) {
+            Ok(()) => made.done(),
+            Err(_) => tracing::warn!("cannot make a folder the user chose again"),
+        }
     }
 }
 

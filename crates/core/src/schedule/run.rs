@@ -283,10 +283,21 @@ impl Schedules {
             run.unless_stopped(until(&mut state, |now| *now != RunState::Unknown))
                 .await?;
             let now = self.look(run, index, &state, seen).await?;
+            // A backup that takes rights would end the run here and leave the
+            // server off, so it is asked about while it is still on.
+            if stops(step)
+                && !now.state.is_off()
+                && backs_up_while_off(&run.schedule.steps[index + 1..])
+            {
+                let asked = self.hands.ask_before_stop(&run.server);
+                if let Err(error) = run.unless_stopped(asked).await? {
+                    return Err(ended_by(index, &error));
+                }
+            }
             match step {
                 Step::Say { text } => self.send(run, index, &now, &format!("say {text}"))?,
                 Step::Command { text } => {
-                    let ends = matches!(text.trim(), "stop" | "/stop");
+                    let ends = stops(step);
                     if ends {
                         self.is_last_word(run, seen)?;
                     }
@@ -628,6 +639,29 @@ pub(super) fn kind_of(error: &impl Debug) -> String {
         .chars()
         .take_while(char::is_ascii_alphanumeric)
         .collect()
+}
+
+/// Whether the step tells the server to stop.
+fn stops(step: &Step) -> bool {
+    match step {
+        Step::Power { action } => *action == Power::Stop,
+        Step::Command { text } => matches!(text.trim(), "stop" | "/stop"),
+        _ => false,
+    }
+}
+
+/// Whether these steps back the server up before one of them starts it again.
+fn backs_up_while_off(rest: &[Step]) -> bool {
+    let next = rest.iter().find(|step| {
+        let starts = matches!(
+            step,
+            Step::Power {
+                action: Power::Start | Power::Restart
+            }
+        );
+        starts || matches!(step, Step::Backup)
+    });
+    matches!(next, Some(Step::Backup))
 }
 
 pub(super) fn start_kind(error: &StartError) -> String {

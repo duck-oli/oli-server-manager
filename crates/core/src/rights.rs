@@ -52,6 +52,10 @@ const FAILED: i32 = 26;
 /// And if it could not take back what it had begun: something may be left.
 const NOT_PUT_BACK: i32 = 29;
 
+/// How often and how far apart the removal of a trial folder is tried.
+const REMOVE_TRIES: u32 = 10;
+const REMOVE_PAUSE: Duration = Duration::from_millis(20);
+
 /// What a folder is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
@@ -215,15 +219,27 @@ impl Spot {
     }
 }
 
+/// Removes the folder that was made as a trial. A virus scanner holds what is
+/// new for a moment, so it is tried for a while; one that stays is left.
+fn remove_trial(folder: &Path) {
+    for _ in 0..REMOVE_TRIES {
+        match std::fs::remove_dir(folder) {
+            Err(error) if error.kind() != ErrorKind::NotFound => std::thread::sleep(REMOVE_PAUSE),
+            _ => return,
+        }
+    }
+}
+
 /// Makes a folder and removes it. The top of a drive takes folders from a user,
-/// but no files.
+/// but no files. Only the making tells whether it can be done.
 pub(crate) fn try_folder(folder: &Path) -> std::io::Result<()> {
     static TRIED: AtomicU64 = AtomicU64::new(0);
     let number = TRIED.fetch_add(1, Ordering::Relaxed);
     let name = format!(".mcsm-write-test-{}-{number}", std::process::id());
     let probe = folder.join(name);
     std::fs::create_dir(&probe)?;
-    std::fs::remove_dir(&probe)
+    remove_trial(&probe);
+    Ok(())
 }
 
 /// What it takes to use `folder`, which need not be there. Only reads, and tries
@@ -267,7 +283,7 @@ pub fn check(paths: &Paths, folder: &Path, what: Use) -> Result<()> {
 /// Whether Windows denies what the work makes first: folders in the one for new
 /// servers, Java and the cache, files where backups are kept or a server is
 /// brought in; and where the folder is not there, the folder itself.
-fn is_denied(folder: &Path, what: Use) -> bool {
+pub(crate) fn is_denied(folder: &Path, what: Use) -> bool {
     let Ok(full) = std::path::absolute(folder) else {
         return false;
     };
@@ -315,11 +331,17 @@ pub(crate) fn is_among_programs(paths: &Paths, folder: &Path) -> bool {
 /// Makes the folder `folder`, where none is. Right below a drive it is made as
 /// [`make_private`] makes one: every account of the PC could change it otherwise.
 pub(crate) fn make_folder(paths: &Paths, folder: &Path) -> std::io::Result<()> {
-    let right_on_a_drive = folder.parent().is_some_and(|above| is_drive(paths, above));
-    // Not on a share, which says for itself who gets in.
-    if right_on_a_drive && on_local_drive(folder) {
+    // By where the folder above really is: a link can lead to the top of a drive.
+    // What cannot be told, as on a share, which says for itself who gets in, is
+    // made as any folder.
+    let above = folder.parent().and_then(resolved);
+    if above.is_some_and(|above| is_drive(paths, &above)) {
         private::make_new(folder)?;
-        private::check_ours(folder).map_err(std::io::Error::other)
+        private::check_ours(folder).map_err(|error| {
+            // It would stay: only what comes back `Ok` is taken away again.
+            let _ = std::fs::remove_dir(folder);
+            std::io::Error::other(error)
+        })
     } else {
         std::fs::create_dir(folder)
     }
@@ -970,5 +992,38 @@ mod tests {
         assert!(check(&paths, &folder, Use::Servers).is_ok());
         // Asking left nothing there.
         assert!(!at("oli").exists() && !at("new").exists());
+    }
+
+    #[test]
+    fn a_trial_folder_that_cannot_be_removed_is_still_one_that_was_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        // Folders can be made, and none removed.
+        let _locked = Locked::to(&folder, "(OI)(CI)(RX,AD)");
+        try_folder(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_removal_of_a_trial_folder_is_tried_for_a_while() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("trial");
+        std::fs::create_dir(&folder).unwrap();
+        // As a scanner holds what is new: read and written, not to be removed.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .custom_flags(0x0200_0000)
+            .open(&folder)
+            .unwrap();
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(held);
+        });
+        remove_trial(&folder);
+        released.join().unwrap();
+        assert!(!folder.exists());
     }
 }

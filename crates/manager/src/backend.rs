@@ -3132,6 +3132,12 @@ impl Hands for Joined {
         self.stays_off(id);
     }
 
+    async fn ask_before_stop(&self, id: &str) -> Result<()> {
+        let _in_hand = InHand::of(self);
+        self.until_ready().await;
+        self.backups.check_before_stop(id).await
+    }
+
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
         let _in_hand = InHand::of(self);
         self.until_ready().await;
