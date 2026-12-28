@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod model;
 pub mod net_agent;
 mod output;
+pub mod packs;
 pub mod paths;
 pub mod ping;
 pub mod places;

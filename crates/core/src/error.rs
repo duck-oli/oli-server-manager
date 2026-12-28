@@ -368,6 +368,10 @@ pub enum Error {
     /// password, or holds more than is taken.
     #[error("{0} cannot be unpacked")]
     BadArchive(String),
+    /// A modpack that is damaged, or that holds or asks for what must not come
+    /// into a server. All of it is refused.
+    #[error("the modpack cannot be used")]
+    BadPack,
 }
 
 impl Error {
@@ -472,6 +476,7 @@ impl Error {
             Error::BadLevelFile(_) => "bad level file",
             Error::WorldInUse => "world in use",
             Error::BadArchive(_) => "bad archive",
+            Error::BadPack => "bad pack",
         }
     }
 }
