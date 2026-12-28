@@ -333,6 +333,152 @@ fn of_two_bans_of_one_player_the_last_counts() {
 }
 
 #[test]
+fn undoing_takes_out_only_what_was_written() {
+    let history = format!(
+        "[{},{}]",
+        ban_until("Alex", "forever"),
+        ban_until("Alex", PAST)
+    );
+    let dir = server(&[(BANNED, history.as_str())]);
+    let added = done(
+        &dir,
+        &Edit::Ban {
+            who: alex(),
+            reason: None,
+        },
+    );
+    undo(dir.path(), &added).unwrap();
+    // The ban for ever, which the one that ran out follows, is still there.
+    assert_eq!(text(&dir, BANNED), history);
+
+    // Somebody else's entry for the same player is not what was written.
+    let theirs = history.replace(
+        ']',
+        &format!(",{{\"uuid\":\"{ALEX}\",\"name\":\"Alex\",\"reason\":\"theirs\"}}]"),
+    );
+    fs::write(dir.path().join(BANNED), &theirs).unwrap();
+    undo(dir.path(), &added).unwrap();
+    assert_eq!(text(&dir, BANNED), theirs);
+
+    // Nor is one of an address, or one of a player on another list.
+    for (name, change) in [
+        (
+            BANNED_IPS,
+            Edit::BanIp {
+                ip: ip("203.0.113.9"),
+                reason: None,
+            },
+        ),
+        (OPS, Edit::Op(alex())),
+    ] {
+        let dir = server(&[]);
+        let added = done(&dir, &change);
+        let written = text(&dir, name);
+        let written_anew = written.replace("\n  {\n", "\n  {\n    \"note\": 1,\n");
+        assert_ne!(written_anew, written);
+        fs::write(dir.path().join(name), &written_anew).unwrap();
+        undo(dir.path(), &added).unwrap();
+        assert_eq!(text(&dir, name), written_anew);
+    }
+}
+
+#[test]
+fn a_zone_is_read_as_java_reads_it() {
+    let ban = Edit::Ban {
+        who: alex(),
+        reason: None,
+    };
+    for (expires, over) in [
+        ("2020-01-01 00:00:00 UTC", true),
+        ("2020-01-01 00:00:00 GMT", true),
+        ("2020-01-01 00:00:00 GMT+09:00", true),
+        ("2020-01-01 00:00:00 gmt-9:00", true),
+        // None of these is a time, and so for ever.
+        ("2020-01-01 00:00:00 +0060", false),
+        ("2020-01-01 00:00:00 +2400", false),
+        ("2020-02-30 00:00:00 +0000", false),
+        ("2020-01-01 24:00:00 +0000", false),
+        ("2020-01-01 00:00:00 KST", false),
+    ] {
+        let dir = server(&[(BANNED, &format!("[{}]", ban_until("Alex", expires)))]);
+        assert_eq!(
+            read(dir.path()).unwrap().banned.is_empty(),
+            over,
+            "{expires}"
+        );
+        assert_eq!(holds(dir.path(), &ban).unwrap(), !over, "{expires}");
+    }
+}
+
+#[test]
+fn the_last_entry_of_an_address_is_found_however_it_is_written() {
+    const SHORT: &str = "2001:db8::1";
+    const LONG: &str = "2001:0db8:0:0:0:0:0:1";
+    let ban = Edit::BanIp {
+        ip: ip(SHORT),
+        reason: None,
+    };
+    for (first, second) in [(SHORT, LONG), (LONG, SHORT)] {
+        let ran_out_last = format!(
+            "[{},{}]",
+            ban_until(first, "forever"),
+            ban_until(second, PAST)
+        );
+        let dir = server(&[(BANNED_IPS, ran_out_last.as_str())]);
+        assert!(read(dir.path()).unwrap().banned_ips.is_empty(), "{first}");
+        assert!(!holds(dir.path(), &ban).unwrap());
+        done(&dir, &ban);
+        assert!(holds(dir.path(), &ban).unwrap());
+
+        let runs_last = format!(
+            "[{},{}]",
+            ban_until(first, PAST),
+            ban_until(second, "forever")
+        );
+        let dir = server(&[(BANNED_IPS, runs_last.as_str())]);
+        assert_eq!(read(dir.path()).unwrap().banned_ips.len(), 1);
+        assert!(edit(dir.path(), &ban, now()).unwrap().is_none());
+    }
+}
+
+/// It could be about anybody, so it is not passed over.
+#[test]
+fn an_entry_that_cannot_be_taken_in_whole_makes_the_list_unreadable() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    for custom in ["1e400", deep.as_str()] {
+        let ops = format!(r#"[{{"uuid":"{JEB}","name":"jeb_","level":2,"custom":{custom}}}]"#);
+        let dir = server(&[(OPS, ops.as_str()), (WHITELIST, REAL_WHITELIST)]);
+        let lists = read(dir.path()).unwrap();
+        assert_eq!(lists.unread, [List::Ops]);
+        assert_eq!(lists.whitelist.len(), 1);
+        for change in changes_of(List::Ops) {
+            unreadable(edit(dir.path(), &change, now()), OPS);
+            unreadable(holds(dir.path(), &change), OPS);
+        }
+        assert_eq!(text(&dir, OPS), ops);
+    }
+}
+
+#[test]
+fn many_doubles_are_taken_out_at_once() {
+    let doubles = vec![r#"{"name":"jeb_","note":"the same again"}"#; 10_000];
+    let all = format!("[{}]", doubles.join(","));
+    let dir = server(&[(WHITELIST, all.as_str())]);
+    let started = std::time::Instant::now();
+    let taken = done(&dir, &Edit::Disallow(jeb()));
+    assert_eq!(text(&dir, WHITELIST), "[]");
+    undo(dir.path(), &taken).unwrap();
+    // The first of them is now written as the server writes it, the rest follow.
+    assert_eq!(
+        text(&dir, WHITELIST),
+        format!("[\n  {}\n]", doubles.join(",\n  "))
+    );
+    // One pass takes a moment; a pass for each of them takes minutes.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
 fn an_entry_is_added_and_the_rest_stays_to_the_byte() {
     // Unknown keys and entries, the same person twice, tabs and CRLF.
     let odd = "[\r\n\t7,\r\n\t{\"uuid\":\"853c80ef-3c37-49fd-aa49-938b674adae6\",\"name\":\"jeb_\"},\r\n\t{\r\n\t\t\"uuid\": \"853c80ef-3c37-49fd-aa49-938b674adae6\",\r\n\t\t\"name\": \"jeb_\",\r\n\t\t\"note\": [1, {\"a\": null}],\r\n\t\t\"big\": 123456789012345678901234567890\r\n\t}\r\n]\r\n";
@@ -826,6 +972,9 @@ fn names_reasons_and_addresses_with_line_breaks_are_refused() {
             !said.contains("op b") && !said.contains("1.2.3.4"),
             "{said}"
         );
+        // Nor is it asked about.
+        let asked = holds(dir.path(), &change);
+        assert!(matches!(asked, Err(Error::BadValue { .. })), "{change:?}");
     }
     assert_eq!(names(&dir), [PROPERTIES]);
 

@@ -5,7 +5,7 @@
 //! is about are touched: the others stay to the byte, also those the app cannot
 //! make sense of. A file that cannot be read is not written to.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use super::{Account, has_control, is_player_name, reason_of};
-use crate::config::{self, MAX_BYTES, Properties, read_own, rewrite};
+use crate::config::{self, MAX_BYTES, Properties, read_own, rewrite_or_leave};
 use crate::run::Supervisor;
 use crate::{APP_NAME, Error, Result};
 
@@ -24,6 +24,7 @@ use crate::{APP_NAME, Error, Result};
 const NO_REASON: &str = "Banned by an operator.";
 const BOM: char = '\u{FEFF}';
 const WHITE_LIST: &str = "white-list";
+const SETTINGS: &str = "server.properties";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum List {
@@ -63,21 +64,21 @@ impl List {
 
     /// The entries that count: not a ban that ran out, and none of a player or
     /// an address whose last entry ran out, which is the one the server takes.
-    fn standing(self, entries: &[&RawValue], now: SystemTime) -> Vec<Value> {
+    fn standing<'a>(self, entries: &'a [Entry], now: SystemTime) -> Vec<&'a Value> {
         let known_by = |entry: &Value| match self {
-            List::BannedIps => text(entry, "ip").map(String::from),
+            List::BannedIps => text(entry, "ip").map(address),
             _ => player(entry).map(|player| player.uuid.to_string()),
         };
-        let mut entries: Vec<Value> = entries.iter().map(|entry| value(entry)).collect();
+        let values = || entries.iter().map(|entry| &entry.value);
         // A later one takes the place of an earlier one here too.
-        let last: HashMap<String, bool> = entries
-            .iter()
+        let last: HashMap<String, bool> = values()
             .filter_map(|entry| Some((known_by(entry)?, self.ran_out(entry, now))))
             .collect();
-        entries.retain(|entry| {
-            !self.ran_out(entry, now) && !known_by(entry).is_some_and(|key| last[&key])
-        });
-        entries
+        values()
+            .filter(|entry| {
+                !self.ran_out(entry, now) && !known_by(entry).is_some_and(|key| last[&key])
+            })
+            .collect()
     }
 }
 
@@ -158,8 +159,8 @@ enum Step {
     Add(Whom, Vec<(&'static str, Value)>),
     /// Takes out every entry of theirs.
     Remove(Whom),
-    /// Takes back an `Add`: what the server did not read before stays.
-    Unadd(Whom),
+    /// Takes back an `Add`, of which this is the entry as it was written.
+    Unadd(Whom, String),
     /// Takes back a `Remove`, with the entries as they were written.
     Restore(Whom, Vec<String>),
 }
@@ -184,7 +185,9 @@ impl Whom {
                     }
                 }
             }
-            Whom::Address(ip) => text(entry, "ip").is_some_and(|other| same_address(ip, other)),
+            Whom::Address(ip) => {
+                text(entry, "ip").is_some_and(|other| address(other) == address(ip))
+            }
         }
     }
 
@@ -199,10 +202,16 @@ impl Step {
         match self {
             Step::Add(whom, _)
             | Step::Remove(whom)
-            | Step::Unadd(whom)
+            | Step::Unadd(whom, _)
             | Step::Restore(whom, _) => whom,
         }
     }
+}
+
+/// An entry of a list: the text that writes it, and what it reads as.
+struct Entry<'a> {
+    written: &'a str,
+    value: Value,
 }
 
 /// An entry that is to be written.
@@ -249,7 +258,8 @@ pub fn read(server_dir: &Path) -> Result<Lists> {
         let found = bytes_of(server_dir, list).and_then(|bytes| {
             let bytes = bytes.unwrap_or_default();
             let (_, body) = body_of(list, &bytes)?;
-            Ok(list.standing(&entries_of(list, body)?, now))
+            let entries = entries_of(list, body)?;
+            Ok(list.standing(&entries, now).into_iter().cloned().collect())
         });
         found.unwrap_or_else(|_| {
             unread.push(list);
@@ -302,6 +312,7 @@ pub fn read(server_dir: &Path) -> Result<Lists> {
 
 /// Whether the server would already find in the files what `edit` asks for.
 pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
+    check(edit)?;
     let (whom, adds) = match edit {
         Edit::WhitelistOn(on) => return Ok(whitelist_on(&config::load(server_dir)?) == *on),
         Edit::Op(who) => (Whom::Player(List::Ops, who.clone()), true),
@@ -316,7 +327,8 @@ pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
     let list = whom.list();
     let bytes = bytes_of(server_dir, list)?.unwrap_or_default();
     let (_, body) = body_of(list, &bytes)?;
-    let entries = list.standing(&entries_of(list, body)?, SystemTime::now());
+    let entries = entries_of(list, body)?;
+    let entries = list.standing(&entries, SystemTime::now());
     Ok(if adds {
         entries.iter().any(|entry| whom.stands_for(entry))
     } else {
@@ -346,7 +358,7 @@ pub fn edit(server_dir: &Path, edit: &Edit, now: SystemTime) -> Result<Option<Un
     };
     let player = |list, who: &Account| Whom::Player(list, who.clone());
     let step = match edit {
-        Edit::WhitelistOn(on) => return switch(server_dir, *on),
+        Edit::WhitelistOn(on) => return switch(server_dir, *on, || {}),
         Edit::Op(who) => {
             let mut fields = named(who);
             fields.push(("level", op_level(server_dir)?.into()));
@@ -373,11 +385,11 @@ pub fn edit(server_dir: &Path, edit: &Edit, now: SystemTime) -> Result<Option<Un
     Ok(back.map(|step| Undo(Back::List(step))))
 }
 
-/// Takes a change back. Whoever was taken out and is there again meanwhile
-/// stays as they are now.
+/// Takes a change back. What was added goes by its very text, and whoever was
+/// taken out and is there again meanwhile stays as they are now.
 pub fn undo(server_dir: &Path, undo: &Undo) -> Result<()> {
     match &undo.0 {
-        Back::Whitelist(on) => switch(server_dir, *on).map(drop),
+        Back::Whitelist(on) => switch(server_dir, *on, || {}).map(drop),
         Back::List(step) => write(server_dir, step, SystemTime::now(), || {}).map(drop),
     }
 }
@@ -422,17 +434,31 @@ fn check(edit: &Edit) -> Result<()> {
         Edit::PardonIp(ip) if has_control(ip) => {
             bad("ip", "it holds a line break or a control character")
         }
+        Edit::Ban {
+            reason: Some(reason),
+            ..
+        }
+        | Edit::BanIp {
+            reason: Some(reason),
+            ..
+        } => reason_of(reason).map(drop),
         _ => Ok(()),
     }
 }
 
-fn switch(server_dir: &Path, on: bool) -> Result<Option<Undo>> {
-    if whitelist_on(&config::load(server_dir)?) == on {
-        return Ok(None);
-    }
-    let change = BTreeMap::from([(WHITE_LIST.to_string(), on.to_string())]);
-    config::save_changes(server_dir, &change)?;
-    Ok(Some(Undo(Back::Whitelist(!on))))
+/// Switches the whitelist. How it was is judged on the bytes that are replaced:
+/// what somebody else switched meanwhile is not the app's to undo.
+fn switch(server_dir: &Path, on: bool, before_replace: impl FnMut()) -> Result<Option<Undo>> {
+    let make = |before: Option<&[u8]>| {
+        let mut properties = Properties::of_file(before);
+        if whitelist_on(&properties) == on {
+            return Ok((None, None));
+        }
+        properties.set(WHITE_LIST, &on.to_string());
+        let undo = Undo(Back::Whitelist(!on));
+        Ok((Some(undo), Some(properties.to_bytes())))
+    };
+    rewrite_or_leave(server_dir, SETTINGS, make, before_replace)
 }
 
 fn whitelist_on(properties: &Properties) -> bool {
@@ -450,7 +476,7 @@ fn op_level(server_dir: &Path) -> Result<u8> {
 
 /// Does a step to the file of its list and gives the step that takes it back.
 /// `None` if there is nothing to do, and then nothing is written.
-/// `before_replace` is that of [`rewrite`].
+/// `before_replace` is that of [`rewrite_or_leave`].
 fn write(
     server_dir: &Path,
     step: &Step,
@@ -458,22 +484,18 @@ fn write(
     before_replace: impl FnMut(),
 ) -> Result<Option<Step>> {
     let list = step.whom().list();
-    // Looked at first, so that a list that is not there is not made for nothing.
-    if apply(step, bytes_of(server_dir, list)?.as_deref(), now)?.is_none() {
-        return Ok(None);
+    let make = |before: Option<&[u8]>| {
+        not_only_old(server_dir, list, before)?;
+        Ok(match apply(step, before, now)? {
+            Some((after, back)) => (Some(back), Some(after)),
+            None => (None, None),
+        })
+    };
+    match rewrite_or_leave(server_dir, list.file(), make, before_replace) {
+        // It is larger than what is read.
+        Err(Error::Parse { .. }) => Err(unreadable(list)),
+        written => written,
     }
-    rewrite(
-        server_dir,
-        list.file(),
-        |before| {
-            Ok(match apply(step, before, now)? {
-                Some((after, back)) => (Some(back), after),
-                // Someone else did it meanwhile.
-                None => (None, before.map_or_else(|| b"[]".to_vec(), <[u8]>::to_vec)),
-            })
-        },
-        before_replace,
-    )
 }
 
 /// What a step makes of the bytes of its list, and the step that takes it back.
@@ -483,62 +505,53 @@ fn apply(step: &Step, bytes: Option<&[u8]>, now: SystemTime) -> Result<Option<(V
     let list = whom.list();
     let (mark, body) = body_of(list, bytes.unwrap_or_default())?;
     let entries = entries_of(list, body)?;
-    let mut expected: Vec<&str> = entries.iter().map(|entry| entry.get()).collect();
-    let mut after = body.to_string();
-    let back = match step {
+    let mut expected: Vec<&str> = entries.iter().map(|entry| entry.written).collect();
+    let (after, back) = match step {
         Step::Add(_, fields) => {
             let standing = list.standing(&entries, now);
             if standing.iter().any(|entry| whom.stands_for(entry)) {
                 return Ok(None);
             }
-            after = with(body, &entries, &New::Fields(fields));
-            Step::Unadd(whom.clone())
+            let after = with(body, &entries, &[New::Fields(fields)]);
+            // What was written, by which undoing finds it.
+            let added = entries_of(list, &after)?.pop();
+            let added = added.ok_or_else(|| unreadable(list))?.written.to_string();
+            (after, Step::Unadd(whom.clone(), added))
         }
-        Step::Remove(_) | Step::Unadd(_) => {
-            let goes = |entry: &&RawValue| {
-                let entry = value(entry);
-                match step {
-                    Step::Unadd(_) => whom.stands_for(&entry) && !list.ran_out(&entry, now),
-                    _ => whom.is(&entry),
+        Step::Remove(_) | Step::Unadd(..) => {
+            let goes: Vec<bool> = match step {
+                // That one entry and no other. It was put at the end.
+                Step::Unadd(_, added) => {
+                    let at = entries.iter().rposition(|entry| entry.written == added);
+                    (0..entries.len()).map(|index| Some(index) == at).collect()
                 }
+                _ => entries.iter().map(|entry| whom.is(&entry.value)).collect(),
             };
-            let taken: Vec<String> = entries
-                .iter()
-                .filter(|entry| goes(entry))
-                .map(|entry| entry.get().to_string())
-                .collect();
+            let (taken, kept): (Vec<_>, Vec<_>) =
+                entries.iter().zip(&goes).partition(|(_, goes)| **goes);
             if taken.is_empty() {
                 return Ok(None);
             }
-            expected.retain(|entry| !taken.iter().any(|gone| gone == entry));
-            for _ in &taken {
-                let left = entries_of(list, &after)?;
-                let at = left
-                    .iter()
-                    .position(&goes)
-                    .ok_or_else(|| unreadable(list))?;
-                after = without(&after, &left, at);
-            }
-            Step::Restore(whom.clone(), taken)
+            expected = kept.iter().map(|(entry, _)| entry.written).collect();
+            let taken = taken.iter().map(|(entry, _)| entry.written.to_string());
+            let back = Step::Restore(whom.clone(), taken.collect());
+            (without(body, &entries, &goes), back)
         }
         Step::Restore(_, taken) => {
             let standing = list.standing(&entries, now);
             if standing.iter().any(|entry| whom.is(entry)) {
                 return Ok(None);
             }
-            for entry in taken {
-                let there = entries_of(list, &after)?;
-                after = with(&after, &there, &New::Written(entry));
-                expected.push(entry);
-            }
-            Step::Remove(whom.clone())
+            expected.extend(taken.iter().map(String::as_str));
+            let taken: Vec<New> = taken.iter().map(|entry| New::Written(entry)).collect();
+            (with(body, &entries, &taken), Step::Remove(whom.clone()))
         }
     };
     // Put down only if it reads as what was meant, the new entry aside.
     let written = entries_of(list, &after)?;
     let added = usize::from(matches!(step, Step::Add(..)));
     let as_meant = written.len() == expected.len() + added
-        && written.iter().zip(&expected).all(|(a, b)| a.get() == *b);
+        && written.iter().zip(&expected).all(|(a, b)| a.written == *b);
     let after = [mark, &after].concat().into_bytes();
     if !as_meant || after.len() > MAX_BYTES {
         return Err(unreadable(list));
@@ -548,13 +561,22 @@ fn apply(step: &Step, bytes: Option<&[u8]>, now: SystemTime) -> Result<Option<(V
 
 /// What the file of a list holds now. `None` if there is none yet.
 fn bytes_of(server_dir: &Path, list: List) -> Result<Option<Vec<u8>>> {
-    match read_own(server_dir, list.file()) {
+    let bytes = match read_own(server_dir, list.file()) {
         // It is larger than what is read.
-        Err(Error::Parse { .. }) => Err(unreadable(list)),
-        // The server makes the new list from the old one when it starts.
-        Ok(None) if server_dir.join(list.old_file()).exists() => Err(unreadable(list)),
-        read => read,
+        Err(Error::Parse { .. }) => return Err(unreadable(list)),
+        read => read?,
+    };
+    not_only_old(server_dir, list, bytes.as_deref())?;
+    Ok(bytes)
+}
+
+/// Refuses a list of which there is only the old file: the server makes the new
+/// one from it when it starts.
+fn not_only_old(server_dir: &Path, list: List, bytes: Option<&[u8]>) -> Result<()> {
+    if bytes.is_none() && server_dir.join(list.old_file()).exists() {
+        return Err(unreadable(list));
     }
+    Ok(())
 }
 
 /// The text of a list file, apart from a byte order mark before it, which the
@@ -565,22 +587,32 @@ fn body_of(list: List, bytes: &[u8]) -> Result<(&str, &str)> {
     Ok((&text[..text.len() - body.len()], body))
 }
 
-/// The entries of a list, each as the text writes it.
-fn entries_of(list: List, body: &str) -> Result<Vec<&RawValue>> {
+/// The entries of a list. One that cannot be taken in whole, such as for a
+/// number out of range or for how deep it goes, could be about anybody: then
+/// the list cannot be read.
+fn entries_of(list: List, body: &str) -> Result<Vec<Entry<'_>>> {
     if is_blank(body) {
         return Ok(Vec::new());
     }
-    serde_json::from_str(body).map_err(|_| unreadable(list))
+    let written: Vec<&RawValue> = serde_json::from_str(body).map_err(|_| unreadable(list))?;
+    written
+        .into_iter()
+        .map(|raw| {
+            let written = raw.get();
+            let value = serde_json::from_str(written).map_err(|_| unreadable(list))?;
+            Ok(Entry { written, value })
+        })
+        .collect()
 }
 
 fn is_blank(body: &str) -> bool {
     body.trim_matches([' ', '\t', '\r', '\n']).is_empty()
 }
 
-/// Where in `body` an entry of it is.
-fn span(body: &str, entry: &RawValue) -> Range<usize> {
-    let start = entry.get().as_ptr() as usize - body.as_ptr() as usize;
-    start..start + entry.get().len()
+/// Where in `body` the text of an entry of it is.
+fn span(body: &str, entry: &str) -> Range<usize> {
+    let start = entry.as_ptr() as usize - body.as_ptr() as usize;
+    start..start + entry.len()
 }
 
 /// Where the brackets of the array are, around which JSON has only blanks.
@@ -590,54 +622,70 @@ fn brackets(body: &str) -> (usize, usize) {
     (open, close)
 }
 
-/// `body` without its entry `at`: the text of that and one comma go.
-fn without(body: &str, entries: &[&RawValue], at: usize) -> String {
-    let cut = if entries.len() == 1 {
+/// `body` without the entries that `goes` picks: the text of each and one comma
+/// go, all in one pass.
+fn without(body: &str, entries: &[Entry], goes: &[bool]) -> String {
+    let Some(first_kept) = goes.iter().position(|goes| !goes) else {
         let (open, close) = brackets(body);
-        open + 1..close
-    } else if at == 0 {
-        span(body, entries[0]).start..span(body, entries[1]).start
-    } else {
-        span(body, entries[at - 1]).end..span(body, entries[at]).end
+        return [&body[..=open], &body[close..]].concat();
     };
-    [&body[..cut.start], &body[cut.end..]].concat()
+    let at = |index: usize| span(body, entries[index].written);
+    let mut left = String::with_capacity(body.len());
+    let mut done = 0;
+    for index in (0..entries.len()).filter(|&index| goes[index]) {
+        // Before all that stay, the comma after it goes, else the one before it.
+        let cut = if index < first_kept {
+            at(index).start..at(index + 1).start
+        } else {
+            at(index - 1).end..at(index).end
+        };
+        left.push_str(&body[done..cut.start]);
+        done = cut.end;
+    }
+    left.push_str(&body[done..]);
+    left
 }
 
-/// `body` with one more entry at its end, laid out as the last one is. The first
-/// one is written as the server writes it.
-fn with(body: &str, entries: &[&RawValue], new: &New) -> String {
+/// `body` with more entries at its end, laid out as the last one is. The first
+/// one of a list is written as the server writes it.
+fn with(body: &str, entries: &[Entry], new: &[New]) -> String {
+    let joined = |lines, between: &str| {
+        let new: Vec<String> = new.iter().map(|new| new.text(lines)).collect();
+        new.join(&format!(",{between}"))
+    };
     let Some(last) = entries.last() else {
-        let entry = new.text(Some(("\n", "  ", "  ")));
+        let new = joined(Some(("\n", "  ", "  ")), "\n  ");
         if is_blank(body) {
-            return format!("[\n  {entry}\n]");
+            return format!("[\n  {new}\n]");
         }
         let (open, close) = brackets(body);
-        return format!("{}\n  {entry}\n{}", &body[..=open], &body[close..]);
+        return format!("{}\n  {new}\n{}", &body[..=open], &body[close..]);
     };
+    let last = last.written;
     let end = span(body, last).end;
     // The blanks between the last entry and what comes before it.
     let gap = match entries {
-        [.., before, _] => &body[span(body, before).end..span(body, last).start],
+        [.., before, _] => &body[span(body, before.written).end..span(body, last).start],
         _ => &body[brackets(body).0 + 1..span(body, last).start],
     };
     let gap = gap.split_once(',').map_or(gap, |(_, after)| after);
     let lines = gap
         .rsplit_once('\n')
         // An entry on one line is followed by one on one line.
-        .filter(|_| last.get().contains('\n'))
+        .filter(|_| last.contains('\n'))
         .map(|(_, indent)| {
             let newline = if gap.contains("\r\n") { "\r\n" } else { "\n" };
-            let second = last.get().lines().nth(1).unwrap_or_default();
+            let second = last.lines().nth(1).unwrap_or_default();
             let inner = &second[..second.len() - second.trim_start().len()];
             let step = inner.strip_prefix(indent).filter(|step| !step.is_empty());
             (newline, indent, step.unwrap_or("  "))
         });
-    format!("{},{gap}{}{}", &body[..end], new.text(lines), &body[end..])
-}
-
-fn value(entry: &RawValue) -> Value {
-    // One that cannot be read, such as for how deep it goes, is about nobody.
-    serde_json::from_str(entry.get()).unwrap_or(Value::Null)
+    format!(
+        "{},{gap}{}{}",
+        &body[..end],
+        joined(lines, gap),
+        &body[end..]
+    )
 }
 
 fn text<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
@@ -661,11 +709,9 @@ fn given_reason(entry: &Value) -> Option<String> {
 }
 
 /// An address is the same however it is written. What is none is only itself.
-fn same_address(a: &str, b: &str) -> bool {
-    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
+fn address(written: &str) -> String {
+    let address = written.parse::<IpAddr>().map(|address| address.to_string());
+    address.unwrap_or_else(|_| written.to_string())
 }
 
 fn unreadable(list: List) -> Error {
@@ -673,26 +719,61 @@ fn unreadable(list: List) -> Error {
 }
 
 /// The seconds since 1970 of a time as the game writes it,
-/// `yyyy-MM-dd HH:mm:ss Z`. `None` for what is none.
+/// `yyyy-MM-dd HH:mm:ss Z`. `None` for what is none, such as a day its month
+/// does not have.
 pub(super) fn time_of(written: &str) -> Option<i64> {
     let [date, time, zone] = parts(written, ' ')?;
     let [year, month, day] = parts(date, '-')?;
     let [hour, minute, second] = parts(time, ':')?;
-    let (east, zone) = match zone.split_at_checked(1)? {
-        ("+", zone) => (1, zone),
-        ("-", zone) => (-1, zone),
-        _ => return None,
-    };
-    let zone = number(zone).filter(|_| zone.len() == 4)?;
+    let year = number(year)?;
     let month = number(month).filter(|month| (1..=12).contains(month))?;
+    let day = number(day).filter(|day| (1..=days_in(year, month)).contains(day))?;
+    let hour = number(hour).filter(|hour| *hour < 24)?;
+    let minute = number(minute).filter(|minute| *minute < 60)?;
+    let second = number(second).filter(|second| *second < 60)?;
     // The count of days of a date, after Howard Hinnant: the reverse of `utc`.
-    let year = number(year)? - i64::from(month <= 2);
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + number(day)? - 1;
+    let year = year - i64::from(month <= 2);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let year_of_era = year.rem_euclid(400);
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = year.div_euclid(400) * 146_097 + day_of_era - 719_468;
-    let local = days * 86_400 + number(hour)? * 3600 + number(minute)? * 60 + number(second)?;
-    Some(local - east * (zone / 100 * 3600 + zone % 100 * 60))
+    let local = days * 86_400 + hour * 3600 + minute * 60 + second;
+    Some(local - east_of_utc(zone)?)
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The seconds a zone is east of UTC: `+hhmm`, `UTC`, `GMT` or `GMT+hh:mm`, as
+/// Java reads them. Java knows other names too, which are not read here.
+fn east_of_utc(zone: &str) -> Option<i64> {
+    if zone.eq_ignore_ascii_case("UTC") || zone.eq_ignore_ascii_case("GMT") {
+        return Some(0);
+    }
+    let gmt = zone
+        .get(..3)
+        .is_some_and(|name| name.eq_ignore_ascii_case("GMT"));
+    let offset = if gmt { &zone[3..] } else { zone };
+    let (east, digits) = match offset.split_at_checked(1)? {
+        ("+", digits) => (1, digits),
+        ("-", digits) => (-1, digits),
+        _ => return None,
+    };
+    let (hours, minutes) = if gmt {
+        let (hours, minutes) = digits.split_once(':')?;
+        (hours.len() <= 2 && minutes.len() == 2).then_some((hours, minutes))?
+    } else {
+        digits.split_at_checked(2).filter(|_| digits.len() == 4)?
+    };
+    let hours = number(hours).filter(|hours| *hours < 24)?;
+    let minutes = number(minutes).filter(|minutes| *minutes < 60)?;
+    Some(east * (hours * 3600 + minutes * 60))
 }
 
 fn parts<const N: usize>(text: &str, between: char) -> Option<[&str; N]> {
@@ -802,6 +883,11 @@ mod tests {
             "2026-12-28 21:34:56 +0900",
             "2026-12-28 03:34:56 -0900",
             "2026-12-28 18:04:56 +0530",
+            "2026-12-28 12:34:56 UTC",
+            "2026-12-28 12:34:56 utc",
+            "2026-12-28 12:34:56 GMT",
+            "2026-12-28 21:34:56 GMT+09:00",
+            "2026-12-28 03:34:56 gmt-9:00",
         ] {
             assert_eq!(time_of(written), Some(1_798_461_296), "{written}");
         }
@@ -813,13 +899,78 @@ mod tests {
             "forever",
             "",
             "2026-12-28 12:34:56",
-            "2026-12-28 12:34:56 UTC",
+            "2026-12-28 12:34:56 KST",
+            "2026-12-28 12:34:56 GMT+9",
+            "2026-12-28 12:34:56 GMT+0900",
+            "2026-12-28 12:34:56 GMT+24:00",
+            "2026-12-28 12:34:56 GMT+09:60",
+            "2026-12-28 12:34:56 +0060",
+            "2026-12-28 12:34:56 +2400",
             "2026-13-28 12:34:56 +0000",
+            "2026-00-28 12:34:56 +0000",
+            "2026-12-00 12:34:56 +0000",
+            "2026-12-32 12:34:56 +0000",
+            "2026-04-31 12:34:56 +0000",
+            "2026-02-29 12:34:56 +0000",
+            "1900-02-29 12:34:56 +0000",
+            "2026-12-28 24:00:00 +0000",
+            "2026-12-28 12:60:00 +0000",
+            "2026-12-28 12:34:60 +0000",
             "2026-12-28 12:34 +0000",
             "99999999999999999999-01-01 00:00:00 +0000",
         ] {
             assert_eq!(time_of(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn nothing_to_do_writes_nothing_where_the_file_went_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("whitelist.json");
+        fs::write(&file, format!("[{}]", entry("first", 1))).unwrap();
+        let remove = Step::Remove(Whom::Player(List::Whitelist, account("first", 1)));
+        let back = write(dir.path(), &remove, SystemTime::now(), || {
+            let _ = fs::remove_file(&file);
+        })
+        .unwrap();
+        assert!(back.is_none());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_old_list_is_looked_for_at_each_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("whitelist.json");
+        fs::write(&file, "[]").unwrap();
+        let add = Step::Add(
+            Whom::Player(List::Whitelist, account("mine", 2)),
+            vec![("name", "mine".into())],
+        );
+        let written = write(dir.path(), &add, SystemTime::now(), || {
+            let _ = fs::remove_file(&file);
+            fs::write(dir.path().join("white-list.txt"), "theirs\n").unwrap();
+        });
+        assert!(
+            matches!(written, Err(Error::ListUnreadable { .. })),
+            "{written:?}"
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_switch_somebody_else_made_is_not_undone_by_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.properties");
+        fs::write(&file, "white-list=true\n").unwrap();
+        let back = switch(dir.path(), false, || {
+            fs::write(&file, "white-list=false\n# theirs\n").unwrap();
+        })
+        .unwrap();
+        assert!(back.is_none(), "{back:?}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "white-list=false\n# theirs\n"
+        );
     }
 
     #[test]

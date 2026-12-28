@@ -1028,10 +1028,22 @@ fn read_with(
 /// stop. Neither is written through a link: that is [`Error::Link`], and nothing is
 /// written then. `before_replace` runs between reading and replacing, so that a test can
 /// write to the file there.
-pub(crate) fn rewrite<T>(
+fn rewrite<T>(
     dir: &Path,
     relative: &str,
     mut make: impl FnMut(Option<&[u8]>) -> Result<(T, Vec<u8>)>,
+    before_replace: impl FnMut(),
+) -> Result<T> {
+    let make = |before: Option<&[u8]>| make(before).map(|(made, after)| (made, Some(after)));
+    rewrite_or_leave(dir, relative, make, before_replace)
+}
+
+/// [`rewrite`] where `make` may find nothing to write: then the file is left as
+/// it is, also one that is not there.
+pub(crate) fn rewrite_or_leave<T>(
+    dir: &Path,
+    relative: &str,
+    mut make: impl FnMut(Option<&[u8]>) -> Result<(T, Option<Vec<u8>>)>,
     mut before_replace: impl FnMut(),
 ) -> Result<T> {
     // Nothing is left half done when a holder panics, so poison is ignored.
@@ -1053,6 +1065,9 @@ pub(crate) fn rewrite<T>(
     for _ in 0..ATTEMPTS {
         let before = read_own(dir, relative)?;
         let (made, after) = make(before.as_deref())?;
+        let Some(after) = after else {
+            return Ok(made);
+        };
         if before.as_ref() == Some(&after) {
             return Ok(made);
         }
