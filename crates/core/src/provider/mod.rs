@@ -28,6 +28,9 @@ use crate::{Error, Result};
 pub use neoforge::neoforge_game;
 pub use vanilla::mojang_java;
 
+/// Whether a version or build id can be put into an address as it is.
+pub(crate) use mcsm_link::is_url_segment;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameVersion {
     pub id: String,
@@ -204,15 +207,6 @@ fn version_key(version: &str) -> (Vec<u32>, bool, String, u32) {
         label,
         digits.parse().unwrap_or(0),
     )
-}
-
-/// Whether a version or build id can be put into an address as it is.
-pub(crate) fn is_url_segment(id: &str) -> bool {
-    !id.is_empty()
-        && !id.starts_with('.')
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 pub(crate) fn file_name(url: &str, name: String) -> Result<String> {

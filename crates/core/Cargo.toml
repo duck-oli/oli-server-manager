@@ -10,6 +10,7 @@ aws-lc-rs.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+mcsm-link = { path = "../link" }
 md-5.workspace = true
 reqwest.workspace = true
 saphyr-parser.workspace = true

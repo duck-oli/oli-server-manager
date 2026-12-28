@@ -4403,6 +4403,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "futures-util",
+ "mcsm-link",
  "md-5",
  "reqwest 0.13.5",
  "saphyr-parser",
@@ -4437,6 +4438,15 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mcsm-link"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

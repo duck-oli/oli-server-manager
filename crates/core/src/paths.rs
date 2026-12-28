@@ -13,15 +13,16 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
+// The rules for names are those of the link, which holds what a manager sends
+// against them too.
+pub(crate) use mcsm_link::{MAX_FILE_NAME, is_device, is_file_name, is_stored_name};
+
 use crate::places::Chosen;
 use crate::{APP_ID, Error, Result};
 
 /// Longest folder name made from a server name, in characters. Server folders
 /// hold deep library trees, so a long name can push files past Windows' limit.
 const MAX_DIR_NAME: usize = 64;
-
-/// The longest name a file can have, in units of UTF-16.
-pub(crate) const MAX_FILE_NAME: usize = 255;
 
 /// Where the default backup folders of the servers beside it are, so it is no
 /// server's: backups cannot be in a server's folder.
@@ -171,26 +172,6 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
     folder
 }
 
-/// Whether a name from outside can be a file in a folder of ours: no
-/// separator or drive, not `..`, and a name Windows keeps as it is.
-pub(crate) fn is_file_name(name: &str) -> bool {
-    is_stored_name(name) && !is_device(name.split('.').next().unwrap_or(name))
-}
-
-/// `is_file_name` for a name that is on the disk, in a backup or in a record
-/// of what is put back. There the name of a device is an ordinary one, as a
-/// server can be made to write such a file: all of these are reached by `\\?\`
-/// paths, which Windows takes as they are written.
-pub(crate) fn is_stored_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.encode_utf16().count() <= MAX_FILE_NAME
-        // Also refuses `..` itself.
-        && !name.ends_with(['.', ' '])
-        && !name
-            .chars()
-            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
-}
-
 /// Turns a server's display name into a folder name Windows accepts.
 ///
 /// `taken` says whether a name is in use; a number is added until it is not.
@@ -255,24 +236,6 @@ pub(crate) fn simplified(path: PathBuf) -> PathBuf {
             !is_device(stem) && !part.ends_with(['.', ' '])
         });
     if same { PathBuf::from(plain) } else { path }
-}
-
-/// Whether Windows reads this name, before any extension, as a device.
-fn is_device(stem: &str) -> bool {
-    let stem = stem.trim_end().to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    let port = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"));
-    port.is_some_and(|number| {
-        let mut chars = number.chars();
-        matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
-    })
 }
 
 #[cfg(test)]
