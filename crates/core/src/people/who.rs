@@ -23,6 +23,8 @@ use uuid::Uuid;
 use super::lists::{self, IpBan, Lists, player, time_of};
 use super::{Account, People, Person, is_player_name};
 use crate::config::{self, ConfigFile, Format, read_own};
+use crate::files::handles::is_link;
+use crate::files::reach;
 use crate::http::Http;
 use crate::{Error, Result};
 
@@ -150,7 +152,7 @@ fn profile_of(answer: &[u8], asked: &str) -> Option<Account> {
 enum Numbers {
     /// Those of their accounts, which are of version 4.
     Accounts,
-    /// Those it makes of their names, which are of version 3.
+    /// Those it makes of their names, as [`offline_uuid`] does.
     FromNames,
     /// Whatever the proxy before it sends.
     Proxied,
@@ -178,16 +180,17 @@ impl Numbers {
         name.starts_with('.')
             || match self {
                 Numbers::Accounts => uuid.get_version_num() == 4,
-                Numbers::FromNames => uuid.get_version_num() == 3,
+                Numbers::FromNames => uuid == offline_uuid(name),
                 Numbers::Proxied => true,
             }
     }
 
     /// Whether `written` can be how the server writes the name `name`. Where the
-    /// number is made of the name, "Steve" and "steve" are two players.
+    /// number is made of the name, "Steve" and "steve" are two players. Those of
+    /// Geyser have numbers of their own.
     fn same_player(self, written: &str, name: &str) -> bool {
         match self {
-            Numbers::FromNames => written == name,
+            Numbers::FromNames if !name.starts_with('.') => written == name,
             _ => written.eq_ignore_ascii_case(name),
         }
     }
@@ -202,20 +205,27 @@ fn switched_on(server_dir: &Path, file: &str, path: &[&str]) -> bool {
         format: Format::Yaml,
     };
     match config::read(server_dir, &file) {
-        Ok(document) => {
-            let entries = document.entries();
-            let entry = entries.iter().rfind(|entry| entry.path == path);
-            match entry.map(|entry| &entry.value) {
-                Some(config::Value::Bool(on)) => *on,
-                Some(config::Value::Text(text)) => text.eq_ignore_ascii_case("true"),
-                // Written in a way that is not followed here.
-                Some(config::Value::Complex) => true,
-                _ => false,
-            }
-        }
+        Ok(document) => document.entries().iter().any(|entry| match &entry.value {
+            config::Value::Bool(on) => *on && entry.path == path,
+            config::Value::Text(text) => text.eq_ignore_ascii_case("true") && entry.path == path,
+            // Written in a way that is not followed here: the switch, or what it
+            // is in, may hold it.
+            config::Value::Complex => leads_to(&entry.path, path),
+            _ => false,
+        }),
         Err(Error::Io { source, .. }) => source.kind() != ErrorKind::NotFound,
         Err(_) => true,
     }
+}
+
+/// Whether what is at `at` can hold what is at `path`: it is on the way there,
+/// or a `<<` which brings keys into a map that is.
+fn leads_to(at: &[String], path: &[&str]) -> bool {
+    let at = match at.split_last() {
+        Some((last, map)) if last == "<<" => map,
+        _ => at,
+    };
+    at.len() <= path.len() && at.iter().zip(path).all(|(a, b)| a == b)
 }
 
 /// An entry of `usercache.json`.
@@ -226,7 +236,8 @@ struct Seen {
 }
 
 /// What `usercache.json` holds, the oldest first. It is only a note of the
-/// server's: one that cannot be read is as none.
+/// server's: one that cannot be read is as none. The game writes the latest
+/// first, which tells entries of one time apart.
 fn seen(server_dir: &Path) -> Vec<Seen> {
     let bytes = read_own(server_dir, CACHE).ok().flatten();
     let bytes = bytes.unwrap_or_default();
@@ -234,6 +245,7 @@ fn seen(server_dir: &Path) -> Vec<Seen> {
     let entries: Vec<Value> = serde_json::from_slice(body).unwrap_or_default();
     let mut seen: Vec<Seen> = entries
         .iter()
+        .rev()
         .filter_map(|entry| {
             let expires = entry.get("expiresOn").and_then(Value::as_str);
             Some(Seen {
@@ -344,6 +356,18 @@ pub fn people(server_dir: &Path, online: &[String]) -> Result<People> {
             roll.person(&who).name.clone_from(&who.name);
         }
     }
+    // Without accounts the number of one who is there is that of their very name.
+    if numbers == Numbers::FromNames {
+        let players = online.iter().filter(|name| is_player_name(name));
+        for name in players.filter(|name| !name.starts_with('.')) {
+            let person = roll.person(&Account {
+                name: name.clone(),
+                uuid: offline_uuid(name),
+            });
+            person.name.clone_from(name);
+            person.online = true;
+        }
+    }
     for person in &mut roll.persons {
         let uuid = person.uuid;
         person.trusted = uuid.is_some_and(|uuid| numbers.fits(&person.name, uuid));
@@ -395,10 +419,18 @@ fn note_times(server_dir: &Path, roll: &mut Roll) {
     let Some(world) = config::world(server_dir) else {
         return;
     };
-    let world = server_dir.join(world);
     // Where the files are since 26.1, and where they were before.
     for folder in ["players/data", "playerdata"] {
-        let Ok(entries) = fs::read_dir(world.join(folder)) else {
+        let folder = format!("{world}/{folder}");
+        // A link can lead into another server's world, or anywhere at all. What is
+        // reached is held, so that nothing on the way becomes one while it is read.
+        let Ok(reached) = reach(server_dir, &folder) else {
+            continue;
+        };
+        if !reached.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(server_dir.join(&folder)) else {
             continue;
         };
         for entry in entries
@@ -413,7 +445,9 @@ fn note_times(server_dir: &Path, roll: &mut Roll) {
             let Some(&at) = number.and_then(|number| roll.by_number.get(&number)) else {
                 continue;
             };
-            let written = entry.metadata().and_then(|file| file.modified()).ok();
+            let file = entry.metadata().ok();
+            let plain = file.filter(|file| file.is_file() && !is_link(file));
+            let written = plain.and_then(|file| file.modified().ok());
             let person = &mut roll.persons[at];
             person.last = person.last.max(written);
         }

@@ -1148,11 +1148,11 @@ async fn a_name_is_found_on_the_disk_first() {
     assert_eq!(find(&mojang, &dir, "alex").await, found("Alex", JEB));
 
     // Without accounts, and behind a proxy, the files are believed however old.
-    let number = offline_uuid("Alex").to_string();
-    for (proxy, uuid) in [("false", number.as_str()), ("true", NOTCH)] {
-        let used = cache(&[("Alex", uuid, PAST)]);
-        let ops = listed(&[("jeb_", uuid)]);
-        let banned = listed(&[("Dinnerbone", uuid)]);
+    for (proxy, sent) in [("false", None), ("true", Some(NOTCH))] {
+        let number = |name| sent.map_or_else(|| offline_uuid(name).to_string(), String::from);
+        let used = cache(&[("Alex", &number("Alex"), PAST)]);
+        let ops = listed(&[("jeb_", &number("jeb_"))]);
+        let banned = listed(&[("Dinnerbone", &number("Dinnerbone"))]);
         let proxy = format!("settings:\n  bungeecord: {proxy}\n");
         let dir = server(&[
             (PROPERTIES, OFFLINE),
@@ -1162,7 +1162,8 @@ async fn a_name_is_found_on_the_disk_first() {
             (BANNED, &banned),
         ]);
         for name in ["Alex", "jeb_", "Dinnerbone"] {
-            assert_eq!(find(&mojang, &dir, name).await, found(name, uuid));
+            let expected = found(name, &number(name));
+            assert_eq!(find(&mojang, &dir, name).await, expected);
         }
     }
     assert_eq!(questions(&mojang).await, 0);
@@ -1359,6 +1360,20 @@ async fn behind_a_proxy_only_the_disk_is_asked() {
         // What cannot be read may say so.
         ("spigot.yml", "settings: [\n"),
         ("config/paper-global.yml", "a: b: c\n"),
+        ("spigot.yml", "settings: &kept\n  bungeecord: false\n"),
+        (
+            "config/paper-global.yml",
+            "proxies: !!map\n  velocity:\n    enabled: false\n",
+        ),
+        (
+            "paper.yml",
+            "off: &off\n  enabled: false\nsettings:\n  velocity-support: *off\n",
+        ),
+        (
+            "spigot.yml",
+            "off: &off\n  bungeecord: false\nsettings:\n  <<: *off\n",
+        ),
+        ("spigot.yml", "- settings\n"),
     ];
     for (file, text) in proxies {
         let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used)]);
@@ -1381,7 +1396,8 @@ async fn behind_a_proxy_only_the_disk_is_asked() {
         (PROPERTIES, OFFLINE),
         (
             "spigot.yml",
-            "settings:\n  bungeecord: false\n  other: true\n",
+            // What is not followed beside the switch does not hide it.
+            "a: &a 1\nsettings:\n  bungeecord: false\n  other: *a\n",
         ),
         (
             "paper.yml",
@@ -1601,7 +1617,82 @@ fn who_is_there_is_the_one_the_server_now_means() {
     let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used)]);
     let found = people(dir.path(), &["steve".to_string()]).unwrap().persons;
     assert_eq!(person_names(&found), ["steve", "Steve"]);
-    assert_eq!((found[0].online, found[0].uuid), (true, None));
+}
+
+#[test]
+fn without_accounts_who_is_there_has_the_number_of_their_very_name() {
+    let (big, small) = (offline_uuid("Steve"), offline_uuid("steve"));
+    let ops = listed(&[("Steve", &big.to_string())]);
+    let used = cache(&[("Steve", &big.to_string(), FUTURE)]);
+    let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used), (OPS, &ops)]);
+    player_file(&dir, "world/playerdata", &small.to_string(), 10);
+    let found = people(dir.path(), &["steve".to_string()]).unwrap().persons;
+    let rows: Vec<_> = found
+        .iter()
+        .map(|p| (&*p.name, p.uuid, p.trusted, p.online, p.op))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("steve", Some(small), true, true, None),
+            ("Steve", Some(big), true, false, Some(0)),
+        ]
+    );
+    assert_eq!(found[0].last, Some(day_of(10)));
+
+    // The very name is the row on the disk.
+    let found = people(dir.path(), &["Steve".to_string()]).unwrap().persons;
+    assert_eq!(person_names(&found), ["Steve"]);
+    assert!(found[0].online && found[0].trusted && found[0].op.is_some());
+    // What cannot be a name is given no number.
+    let found = people(dir.path(), &["Welcome home!".to_string()]).unwrap();
+    assert_eq!(found.persons[0].uuid, None);
+    assert!(!found.persons[0].trusted);
+}
+
+#[tokio::test]
+async fn without_accounts_a_number_is_that_of_the_name_written_with_it() {
+    let mojang = mojang(ResponseTemplate::new(500)).await;
+    let other = offline_uuid("Alice").to_string();
+    let used = cache(&[("Bob", &other, FUTURE)]);
+    let ops = listed(&[("Bob", &other)]);
+    let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used), (OPS, &ops)]);
+    assert_eq!(find(&mojang, &dir, "Bob").await, computed("Bob"));
+    let found = people(dir.path(), &[]).unwrap().persons;
+    assert_eq!(person_names(&found), ["Bob"]);
+    assert_eq!(found[0].uuid, Some(offline_uuid("Alice")));
+    assert!(!found[0].trusted);
+}
+
+#[test]
+fn a_name_with_a_dot_is_matched_in_any_case() {
+    let used = cache(&[(".Steve", BEDROCK, FUTURE)]);
+    let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &used)]);
+    let online = [".steve", ".Kai"].map(String::from);
+    let found = people(dir.path(), &online).unwrap().persons;
+    assert_eq!(person_names(&found), [".Kai", ".steve"]);
+    assert_eq!(found[1].uuid, Some(Uuid::parse_str(BEDROCK).unwrap()));
+    // Only Geyser knows the number of the other one.
+    assert_eq!(found[0].uuid, None);
+}
+
+/// The game writes the newest first, and may write two of the same time.
+#[tokio::test]
+async fn of_entries_of_the_same_time_the_first_written_is_the_latest() {
+    let mojang = mojang(ResponseTemplate::new(500)).await;
+    for end in [FUTURE, ""] {
+        let used = cache(&[("Alex", JEB, end), ("Alex", NOTCH, end)]);
+        let dir = server(&[
+            (PROPERTIES, OFFLINE),
+            ("spigot.yml", "settings:\n  bungeecord: true\n"),
+            (CACHE, &used),
+        ]);
+        assert_eq!(find(&mojang, &dir, "Alex").await, found("Alex", JEB));
+        let persons = people(dir.path(), &["Alex".to_string()]).unwrap().persons;
+        assert!(persons[0].online);
+        assert_eq!(persons[0].uuid, Some(Uuid::parse_str(JEB).unwrap()));
+    }
+    assert_eq!(questions(&mojang).await, 0);
 }
 
 #[test]
@@ -1622,6 +1713,38 @@ fn the_last_time_is_that_of_the_newer_player_file() {
         .map(|person| (&*person.name, person.last))
         .collect();
     assert_eq!(times, [("B", Some(day_of(40))), ("A", Some(day_of(20)))]);
+}
+
+#[test]
+fn only_plain_files_of_the_server_give_times() {
+    let a = numbered(1);
+    let used = cache(&[("A", &a, FUTURE)]);
+    let elsewhere = server(&[]);
+    player_file(&elsewhere, "playerdata", &a, 10);
+    player_file(&elsewhere, "players/data", &a, 10);
+    let last = |dir: &TempDir| people(dir.path(), &[]).unwrap().persons[0].last;
+
+    // The world is a link.
+    let dir = server(&[(CACHE, &used)]);
+    junction(&dir.path().join("world"), elsewhere.path());
+    assert_eq!(last(&dir), None);
+    // Folders in it are.
+    let dir = server(&[(CACHE, &used)]);
+    let world = dir.path().join("world");
+    fs::create_dir(&world).unwrap();
+    junction(
+        &world.join("playerdata"),
+        &elsewhere.path().join("playerdata"),
+    );
+    junction(&world.join("players"), &elsewhere.path().join("players"));
+    assert_eq!(last(&dir), None);
+    // A folder and a link where a file would be.
+    let dir = server(&[(CACHE, &used)]);
+    fs::create_dir_all(dir.path().join(format!("world/playerdata/{a}.dat"))).unwrap();
+    fs::create_dir_all(dir.path().join("world/players/data")).unwrap();
+    let link = dir.path().join(format!("world/players/data/{a}.dat"));
+    junction(&link, elsewhere.path());
+    assert_eq!(last(&dir), None);
 }
 
 #[test]

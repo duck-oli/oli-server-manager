@@ -28,7 +28,7 @@ pub struct Account {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
     pub name: String,
-    /// `None` for one who is there now and whose number no file tells.
+    /// `None` for one who is there now and whose number nothing tells.
     pub uuid: Option<Uuid>,
     /// Whether `uuid` is of the kind the server now knows players by. Rights are
     /// only given to such a number: for another one, [`Names::find`] is asked. A
