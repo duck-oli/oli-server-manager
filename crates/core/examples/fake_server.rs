@@ -28,6 +28,7 @@
 //! - `--saves-silently` never answers `save-all`.
 //! - `--close-on-save` closes its console after it has answered `save-all`.
 //! - `--exit-on-save` ends when told `save-all`, as when told to stop.
+//! - `--system-chat` says what goes to all as 26.4.1 does, with that before it.
 //! - `--says <text>` answers `save-all` with this, of which `_` stands for a space.
 //! - `-version` prints what Java prints for it, and nothing else is done. With an
 //!   agent it fails if there is a file `refuses-agents` beside the program.
@@ -186,6 +187,11 @@ fn main() {
         end(code);
     }
 
+    // What is said to all, which 26.4.1 puts a prefix before.
+    let say = |message: &str| match has("--system-chat") {
+        true => info(&format!("System chat: {message}")),
+        false => info(message),
+    };
     if let Some(file) = value("--read-when") {
         wait_for(&file);
     }
@@ -200,7 +206,7 @@ fn main() {
             "stop" if has("--close-on-stop") => close_input(),
             "stop" | "/stop" if has("--ignore-stop") => info("no"),
             "stop" | "/stop" => {
-                info("Stopping the server");
+                say("Stopping the server");
                 if let Some(file) = value("--stop-when") {
                     wait_for(&file);
                 }
@@ -209,13 +215,13 @@ fn main() {
             "save-off" | "save-on" => {
                 saved(&line);
                 with_world(|world| world.saves = verb == "save-on");
-                info("Automatic saving is now something else");
+                say("Automatic saving is now something else");
             }
             "save-all" => {
                 saved(&line);
-                info("Saving the game (this may take a moment!)");
+                say("Saving the game (this may take a moment!)");
                 if has("--exit-on-save") {
-                    info("Stopping the server");
+                    say("Stopping the server");
                     end(0);
                 }
                 if has("--saves-silently") {
@@ -226,13 +232,16 @@ fn main() {
                     info("[Not Secure] <a> Saved the game");
                     info("[Server] Saved the game");
                     info("Saved the game, or did I?");
+                    info("System chat: System chat: Saved the game");
+                    say("[a: Saved the game]");
+                    say("a Saved the game");
                     print("Saved the game");
                     std::fs::write("asked", "").unwrap();
                     wait_for(&file);
                 }
                 with_world(World::save);
                 let text = value("--says").unwrap_or("Saved the game".to_string());
-                info(&text.replace('_', " "));
+                say(&text.replace('_', " "));
                 if has("--close-on-save") {
                     close_input();
                 }
