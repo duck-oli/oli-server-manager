@@ -190,7 +190,9 @@ impl Stage {
 
     /// `between` runs after the move to the folder it is given and before that is
     /// listed, so that a test can do what someone else may do there.
-    async fn publish_with(
+    /// As [`Self::publish`], with `between` called on the folder once it has its
+    /// name and before it is listed: the moment in which another can list it.
+    pub(crate) async fn publish_with(
         &self,
         store: &Store,
         name: &str,

@@ -31,7 +31,7 @@ use crate::install::{
     note_core, noted_core, remove,
 };
 use crate::model::{Server, ServerConfig, ServerKind};
-use crate::plans::{AUTO_BACKUP, Plans, Schedule};
+use crate::plans::{AUTO_BACKUP, PlanStore, Plans, Schedule};
 use crate::run::{DEFAULT_PORT, arg_files, split_args};
 use crate::store::{PortGuard, Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
@@ -262,17 +262,9 @@ impl Copy<'_> {
             *new = plans.clone();
             Ok(())
         })?;
-        match stage.publish(store, &req.name, self.cancel).await {
-            Ok(server) => Ok((server, taken)),
-            Err(error) => {
-                // No server has the id. If this fails too, what stays is a
-                // small record that nothing reads.
-                if tools.plans.forget(&config.id).is_err() {
-                    tracing::warn!("the plans of a copy that failed stay");
-                }
-                Err(error)
-            }
-        }
+        let id = (&*tools.plans, config.id.as_str());
+        let server = list(stage, store, id, &req.name, self.cancel, |_| {}).await?;
+        Ok((server, taken))
     }
 
     /// Whether the copy can be started where it goes, has all it is started with,
@@ -828,6 +820,32 @@ impl Listening {
 
 /// A port for the game of a copy that no listed server listens at, for whatever
 /// it does: the store looks only at the ports of the games. Held until dropped.
+/// Lists the copy in `stage` by `name`. Its plans are written down under the
+/// id it will have, both in `planned`. `between` is called once the folder
+/// has its name and before it is listed.
+async fn list(
+    stage: &Stage,
+    store: &Store,
+    planned: (&PlanStore, &str),
+    name: &str,
+    cancel: &CancellationToken,
+    between: impl FnMut(&Path),
+) -> Result<Server> {
+    let error = match stage.publish_with(store, name, cancel, between).await {
+        Ok(server) => return Ok(server),
+        Err(error) => error,
+    };
+    let (plans, id) = planned;
+    // An error does not say that the copy is not listed: another can have
+    // listed the folder in the moment it had its name, and then the plans are
+    // that server's. If nobody has the id and this fails too, what stays is a
+    // small record that nothing reads.
+    if store.unless_has(id, || plans.forget(id)).is_some_and(|gone| gone.is_err()) {
+        tracing::warn!("the plans of a copy that failed stay");
+    }
+    Err(error)
+}
+
 fn free_game_port<'a>(store: &'a Store, taken: &HashSet<u16>) -> PortGuard<'a> {
     let mut passed = Vec::new();
     loop {
@@ -868,4 +886,85 @@ fn own_port(settings: &mut Properties, listener: &Listener, taken: &mut HashSet<
         settings.set(listener.1, &free.to_string());
     }
     taken.insert(free);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::Seen;
+    use crate::paths::Paths;
+
+    /// A copy that is ready to be listed as the server `a`, with its plans.
+    struct Ready {
+        _root: tempfile::TempDir,
+        paths: Paths,
+        store: Store,
+        plans: PlanStore,
+        stage: Stage,
+    }
+
+    impl Ready {
+        fn new() -> Ready {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+            let store = Store::open(&paths).unwrap();
+            let stage = Stage::for_copy(&paths, &store, &paths.servers).unwrap();
+            let config = serde_json::json!({
+                "schema": 1, "id": "a", "name": "a", "kind": "paper", "loader": null,
+                "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+                "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+                "color": 0
+            });
+            std::fs::write(stage.dir().join("server.json"), config.to_string()).unwrap();
+            let plans = PlanStore::open(&paths);
+            let keeps = |plans: &mut Plans| {
+                plans.backup.keep_days = Some(7);
+                Ok(())
+            };
+            plans.change("a", keeps).unwrap();
+            Ready {
+                _root: root,
+                paths,
+                store,
+                plans,
+                stage,
+            }
+        }
+
+        async fn list(&self, between: impl FnMut(&Path)) -> Result<Server> {
+            let cancel = CancellationToken::new();
+            let planned = (&self.plans, "a");
+            list(&self.stage, &self.store, planned, "a", &cancel, between).await
+        }
+
+        fn has_plans(&self) -> bool {
+            self.paths.state.join("plans").join("a.json").is_file()
+        }
+    }
+
+    /// Someone lists the folder in the moment before the copy does: the copy
+    /// ends with an error, and yet there is a server with its id.
+    #[tokio::test]
+    async fn a_copy_that_another_listed_meanwhile_keeps_its_plans() {
+        let ready = Ready::new();
+        let relist = |dir: &Path| {
+            let seen = Seen::of(dir).unwrap();
+            ready.store.relist(dir, &seen).unwrap();
+        };
+        let listed = ready.list(relist).await;
+        assert!(matches!(listed, Err(Error::AlreadyListed(_))), "{listed:?}");
+        assert_eq!(ready.store.ids(), ["a"]);
+        assert!(ready.has_plans());
+        assert_eq!(ready.plans.get("a").unwrap().backup.keep_days, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_nobody_listed_leaves_no_plans() {
+        let ready = Ready::new();
+        let spoil = |dir: &Path| std::fs::remove_file(dir.join("server.json")).unwrap();
+        let listed = ready.list(spoil).await;
+        assert!(listed.is_err());
+        assert_eq!(ready.store.ids(), [] as [&str; 0]);
+        assert!(!ready.has_plans());
+    }
 }
