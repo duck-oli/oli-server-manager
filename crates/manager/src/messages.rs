@@ -509,6 +509,14 @@ pub fn explain(e: &Error) -> Notice {
             "월드의 level.dat 파일을 읽을 수 없습니다.",
             "백업에서 월드를 되살리세요.",
         ),
+        Error::WorldInUse => n(
+            "쓰는 중인 월드는 지울 수 없습니다.",
+            "서버를 끄거나 다른 월드로 바꾼 뒤 지우세요.",
+        ),
+        Error::BadArchive(name) => Notice::new(
+            format!("{}의 압축을 풀 수 없습니다.", file_name(name)),
+            "파일을 다시 받거나 다시 압축해 주세요.",
+        ),
     }
 }
 

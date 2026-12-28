@@ -43,6 +43,8 @@ pub enum Cause {
     BeforeRestore,
     /// Before the server got another core, of all of it.
     BeforeCoreChange,
+    /// Before the server was given another world to open.
+    BeforeWorld,
     /// Asked for by the user.
     Manual,
     /// One that a later version of the app has a name for, as that wrote it. Such

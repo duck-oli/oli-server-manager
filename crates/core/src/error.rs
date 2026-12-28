@@ -336,6 +336,14 @@ pub enum Error {
     /// A `level.dat` that cannot be read as one.
     #[error("{0} cannot be read as the file of a world")]
     BadLevelFile(PathBuf),
+    /// A world the settings have the server open, or that is open now, so it is
+    /// not deleted.
+    #[error("the world is in use")]
+    WorldInUse,
+    /// A file that was to be unpacked is not a zip, is damaged or locked with a
+    /// password, or holds more than is taken.
+    #[error("{0} cannot be unpacked")]
+    BadArchive(String),
 }
 
 impl Error {
@@ -435,6 +443,8 @@ impl Error {
             Error::CoreUnsettled(_) => "core unsettled",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
+            Error::WorldInUse => "world in use",
+            Error::BadArchive(_) => "bad archive",
         }
     }
 }

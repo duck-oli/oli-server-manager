@@ -520,6 +520,8 @@ fn every_error() -> Vec<Error> {
         Error::CoreUnsettled("oak".into()),
         Error::CoreDamaged,
         Error::BadLevelFile(path()),
+        Error::WorldInUse,
+        Error::BadArchive(name()),
     ]
     .into_iter()
     .chain(
