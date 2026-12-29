@@ -1980,6 +1980,10 @@ impl Inner {
             let Some(asking) = cancel.run_until_cancelled(inner.asking.lock()).await else {
                 return;
             };
+            // It can be given up in the very moment its turn comes.
+            if cancel.is_cancelled() {
+                return;
+            }
             let session = inner.hands.session().await;
             drop(asking);
             let mut state = lock(&inner.state);

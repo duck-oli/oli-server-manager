@@ -262,25 +262,26 @@ fn is_link(found: &std::fs::Metadata) -> bool {
     found.file_attributes() & 0x400 != 0
 }
 
-/// Whether a folder is called as the launcher calls its own: by its name, by its id, or
-/// by its id and what was made of the user, see [`default_folder`].
-fn is_named_ours(one: &Path) -> bool {
-    let name = one.file_name().unwrap_or_default().to_string_lossy();
-    let name = name.to_lowercase();
-    name == APP_NAME || name == APP_ID || name.starts_with(&format!("{APP_ID}-"))
+/// Whether `one` is a folder that only the launcher makes: the one with its records, or
+/// the one that is offered, see [`default_folder`].
+fn is_usual(pc: &Pc, one: &Path) -> bool {
+    [pc.local.join(APP_ID), default_folder(pc)]
+        .iter()
+        .any(|usual| names(usual) == names(one))
 }
 
 /// Whether the folder at `one` is the launcher's, or can become it: it holds the
-/// program or the mark of the setup, or it bears the launcher's name and holds nothing
-/// but folders under the names the launcher gives its own, as after a removal that left
-/// the games. The names in it alone say nothing: a player calls folders of their own
-/// `minecraft` and `games`, and the removal would take those. A link is none of them,
-/// and an `app` without the program in it is another program's.
-fn is_ours(one: &Path) -> bool {
+/// program or the mark of the setup, or it is the usual one and holds nothing but
+/// folders under the names the launcher gives its own, as after a removal that left the
+/// records. Its name and the names in it say nothing of any other: a player calls
+/// folders of their own `minecraft` and `games`, and a copy as they like, and the
+/// removal would take those. A link is none of them, and an `app` without the program in
+/// it is another program's.
+fn is_ours(pc: &Pc, one: &Path) -> bool {
     if one.join(PROGRAM).join(EXE).is_file() || one.join(MARK).is_file() {
         return true;
     }
-    if !is_named_ours(one) {
+    if !is_usual(pc, one) {
         return false;
     }
     let ours = |entry: std::fs::DirEntry| {
@@ -312,9 +313,9 @@ pub fn settle(pc: &Pc, wanted: &Path) -> Result<PathBuf, Why> {
     if std::fs::metadata(&one).is_ok_and(|found| !found.is_dir()) {
         return Err(Why::Others);
     }
-    if one.parent().is_none() || (has_content(&one) && !is_ours(&one)) {
+    if one.parent().is_none() || (has_content(&one) && !is_ours(pc, &one)) {
         one.push(APP_NAME);
-        if has_content(&one) && !is_ours(&one) {
+        if has_content(&one) && !is_ours(pc, &one) {
             return Err(Why::Others);
         }
     }
@@ -467,17 +468,21 @@ mod tests {
     fn what_the_launcher_left_there_is_its_own() {
         let temp = tempfile::tempdir().unwrap();
         let pc = pc(temp.path());
-        // After a removal that left the games and what is kept, in a folder that
-        // bears the launcher's name.
-        for named in [
-            "oli launcher",
-            "OLI-Launcher",
-            "oli-launcher-0123456789abcdef",
-        ] {
-            let one = temp.path().join(named);
+        // After a removal that left the games and what is kept, in the usual folder.
+        let left_in = |one: &Path| {
             for left in ["games", "state", "LOG"] {
                 std::fs::create_dir_all(one.join(left).join("inner")).unwrap();
             }
+        };
+        let usual = pc.local.join("OLI-Launcher");
+        left_in(&usual);
+        assert_eq!(settle(&pc, &usual), Ok(usual.clone()));
+        // A name alone says nothing: a copy of the friend's own can be called so.
+        for named in ["oli launcher", "oli-launcher", "oli-launcher-backup"] {
+            let one = temp.path().join(named);
+            left_in(&one);
+            assert_eq!(settle(&pc, &one), Ok(one.join("oli launcher")), "{named}");
+            std::fs::write(one.join(MARK), "").unwrap();
             assert_eq!(settle(&pc, &one), Ok(one.clone()), "{named}");
         }
         let one = temp.path().join("one");

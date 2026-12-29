@@ -814,9 +814,7 @@ fn a_file_comes_from_another_server_that_has_it_while_one_is_put_back() {
         ..Options::default()
     };
     let temp = tempfile::tempdir().unwrap();
-    let world = World::started(temp, |paths, at| {
-        CoreBackend::open_released_with(paths, at, options)
-    });
+    let world = World::started(temp, |paths, at| CoreBackend::open_with(paths, at, options));
     let (door, _, mod_file) = with_a_backup(&world);
     let dir = world.add("b", "fabric", "");
     std::fs::create_dir(dir.join("mods")).unwrap();
@@ -860,9 +858,7 @@ fn a_file_goes_to_friends_while_the_server_is_only_backed_up() {
         ..Options::default()
     };
     let temp = tempfile::tempdir().unwrap();
-    let world = World::started(temp, |paths, at| {
-        CoreBackend::open_with(paths, at, options)
-    });
+    let world = World::started(temp, |paths, at| CoreBackend::open_with(paths, at, options));
     let (door, _, mod_file) = with_a_backup(&world);
     held.store(true, Ordering::SeqCst);
 

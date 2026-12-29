@@ -1599,7 +1599,7 @@ fn the_folder_of_the_game_is_shown_whole_with_the_focus_beside_it(cx: &mut TestA
         }
         assert!(run.has_focus(cx, name), "{name}");
         let shown = whole(cx).unwrap_or_else(|| panic!("not shown at {name}"));
-        assert_eq!(shown.label().as_deref(), Some(folder), "{name}");
+        assert_eq!(shown.label(), Some(folder), "{name}");
     }
     run.press(cx, "tab");
     assert!(whole(cx).is_none());
