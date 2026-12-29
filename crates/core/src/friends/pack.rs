@@ -290,13 +290,24 @@ impl Contents {
     /// server that friends see, is still what was hashed, and this PC is who
     /// sends it. With it, the id of the server it is given for.
     pub fn friends_bytes(&self, sha512: [u8; 64]) -> Option<(File, String)> {
+        self.friends_bytes_from(sha512, |_| true)
+    }
+
+    /// The same from a server that `may` give files now. It is asked before a
+    /// file is opened, so that its folder can be moved, and once more after.
+    pub fn friends_bytes_from(
+        &self,
+        sha512: [u8; 64],
+        may: impl Fn(&str) -> bool,
+    ) -> Option<(File, String)> {
         let friends = Friends::at(self.state());
         self.listings().into_iter().find_map(|(id, listing)| {
             let given = lock(&listing.given).get(&sha512).cloned()?;
             let listed = self.store().ids().contains(&id);
-            (listed && friends.shown(&id))
+            (listed && friends.shown(&id) && may(&id))
                 .then(|| given.open())
                 .flatten()
+                .filter(|_| may(&id))
                 .map(|file| (file, id))
         })
     }
