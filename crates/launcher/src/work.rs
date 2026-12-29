@@ -284,6 +284,7 @@ impl Work {
             last: choices.last().cloned(),
             told_tray: choices.told_tray(),
             memory_mb,
+            place: hands.place(),
             ..Shown::default()
         };
         let inner = Arc::new(Inner {
@@ -2502,6 +2503,10 @@ impl Desk for Work {
     fn open_folder(&self, id: &Id) {
         let folder = self.0.hands.folder(&self.0.site(id));
         self.0.hands.open_folder(&folder);
+    }
+
+    fn open_place(&self) {
+        self.0.hands.open_folder(&self.0.hands.place());
     }
 
     fn take_out(&self, id: &Id, bin: Option<PathBuf>) {

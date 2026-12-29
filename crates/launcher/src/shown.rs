@@ -296,6 +296,8 @@ pub struct Shown {
     pub memory_mb: u32,
     /// The notice that the launcher stays was given once.
     pub told_tray: bool,
+    /// The one folder of the launcher, where the game files are.
+    pub place: PathBuf,
 }
 
 impl Default for Shown {
@@ -319,6 +321,7 @@ impl Default for Shown {
             notices: Vec::new(),
             memory_mb: 0,
             told_tray: false,
+            place: PathBuf::new(),
         }
     }
 }

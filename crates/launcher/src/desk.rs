@@ -83,6 +83,8 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn set_jvm(&self, id: &Id, options: Option<String>);
     async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved;
     fn open_folder(&self, id: &Id);
+    /// Opens the one folder of the launcher, where the game files are.
+    fn open_place(&self) {}
     /// Takes the server out of the list. `bin` is the folder of its game that the friend
     /// was asked about, to go to the Recycle Bin: that one, or none.
     fn take_out(&self, id: &Id, bin: Option<PathBuf>);

@@ -579,7 +579,8 @@ fn the_settings_are_one_card(cx: &mut TestAppContext) {
     let page = sizes::RAIL + sizes::PAGE_PAD_X;
     let mut cards = grounds(&run, cx, color::CARD);
     cards.retain(|card| card.left() >= page && card.size.width > px(400.));
-    let high = sizes::APP_ROW * 2. + sizes::APP_ROWS_PAD_Y * 2.;
+    // The account, the folder and the version.
+    let high = sizes::APP_ROW * 3. + sizes::APP_ROWS_PAD_Y * 2.;
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert_eq!(cards[0].size.height, high);
 }
