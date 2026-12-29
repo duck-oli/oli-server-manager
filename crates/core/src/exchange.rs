@@ -83,7 +83,7 @@ const HELD_POLL: Duration = Duration::from_millis(50);
 /// finds one that was broken off knows what it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Purpose {
+pub enum Purpose {
     /// A backup is put back. Also what a record says that names nothing: it was
     /// written when nothing else was exchanged.
     #[default]
@@ -111,7 +111,7 @@ impl Purpose {
 
 /// How far an exchange is, told to whoever asked for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SwapStep {
+pub enum SwapStep {
     /// It is written down what is exchanged, and nothing is moved yet.
     Swapping,
     /// The next thing has its turn.
@@ -126,7 +126,7 @@ pub(crate) enum SwapStep {
 
 /// What was done for a server whose folder may not have been whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Recovered {
+pub enum Recovered {
     /// Nothing was left, or the folder was whole and its record said so.
     Nothing,
     /// Only what was put together for an exchange that never began was
@@ -139,13 +139,13 @@ pub(crate) enum Recovered {
 /// The folder `root` of the server `id` as a place where something is
 /// exchanged, with its record among the app's own in `state`.
 #[derive(Clone, Copy)]
-pub(crate) struct Swap<'a> {
-    pub(crate) state: &'a Path,
-    pub(crate) id: &'a str,
+pub struct Swap<'a> {
+    pub state: &'a Path,
+    pub id: &'a str,
     /// The folder of the server, with no link on the way to it.
-    pub(crate) root: &'a Path,
+    pub root: &'a Path,
     /// How long it is tried again to move or remove what something holds.
-    pub(crate) held_limit: Duration,
+    pub held_limit: Duration,
 }
 
 /// An exchange that is begun: `.mcsm-restore` is made and says that it is the
@@ -157,7 +157,7 @@ pub(crate) struct Swap<'a> {
 /// there. That is what an end of the program at this point leaves. The server
 /// starts, no other exchange is begun in it ([`Error::Exists`]), and the next
 /// [`Swap::recover`] removes it and tells [`Recovered::Tidied`].
-pub(crate) struct Begun<'a> {
+pub struct Begun<'a> {
     swap: Swap<'a>,
     purpose: Purpose,
     new: PathBuf,
@@ -179,7 +179,7 @@ impl<'a> Swap<'a> {
     /// there, also what an earlier one left that is only in the way, it is
     /// [`Error::Exists`] and that stays, for `recover` to remove if it is the
     /// app's.
-    pub(crate) fn new_folder(&self, purpose: Purpose) -> Result<Begun<'a>> {
+    pub fn new_folder(&self, purpose: Purpose) -> Result<Begun<'a>> {
         let (id, root) = (self.id, self.root);
         // Without a name for its record nothing is exchanged.
         let file = record_file(self.state, id);
@@ -226,9 +226,7 @@ impl<'a> Swap<'a> {
     /// `may_move` is asked before anything is moved back, and what it gives is
     /// kept until all is: by it the caller keeps the server from being started
     /// or removed meanwhile, or refuses one that runs.
-    // For whoever exchanges something that is never changed by hand.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn recover<G>(
+    pub fn recover<G>(
         &self,
         may_move: impl FnOnce() -> Result<G>,
         on_step: &dyn Fn(SwapStep),
@@ -301,7 +299,7 @@ impl<'a> Begun<'a> {
 
     /// Has `check` asked once all is in its place and before anything says
     /// that it is: if it fails, all is taken back as after any other failure.
-    pub(crate) fn checking(mut self, check: impl Fn() -> Result<()> + 'a) -> Begun<'a> {
+    pub fn checking(mut self, check: impl Fn() -> Result<()> + 'a) -> Begun<'a> {
         self.check = Some(Box::new(check));
         self
     }
@@ -309,7 +307,7 @@ impl<'a> Begun<'a> {
     /// Where what is to come is put, each thing at the place that its unit
     /// names as `comes`. What is there when the exchange ends without it, or is
     /// given up, is removed: nothing may be moved there that is to be kept.
-    pub(crate) fn folder(&self) -> &Path {
+    pub fn folder(&self) -> &Path {
         &self.new
     }
 
@@ -348,7 +346,7 @@ impl<'a> Begun<'a> {
     /// failure to read the mark: `.mcsm-restore` does not say any more that it
     /// is the folder that was made, so nothing is moved and nothing in it is
     /// removed.
-    pub(crate) fn run(
+    pub fn run(
         self,
         units: Vec<Unit>,
         files: Vec<Rewritten>,
@@ -462,7 +460,7 @@ impl<'a> Begun<'a> {
     /// Removes what was put together for one that is given up. If that fails it
     /// goes with the next [`Swap::recover`]. Nothing goes from a folder that is
     /// not the one that was made any more, or in which something is put aside.
-    pub(crate) fn discard(self) {
+    pub fn discard(self) {
         let Swap {
             state, id, root, ..
         } = self.swap;
@@ -831,7 +829,7 @@ struct Record {
 
 /// One file or folder that goes, comes, or both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Unit {
+pub struct Unit {
     /// Its place in the server folder, with `/` between the names, spelled as it
     /// is there.
     pub(crate) at: String,
@@ -869,7 +867,7 @@ impl Unit {
         Some(names.join("/"))
     }
 
-    pub(crate) fn new(at: impl Into<String>, was_there: bool, comes: Option<&str>) -> Unit {
+    pub fn new(at: impl Into<String>, was_there: bool, comes: Option<&str>) -> Unit {
         Unit {
             at: at.into(),
             was_there,
@@ -908,7 +906,7 @@ impl Unit {
 /// A file that is not exchanged but written anew: the `server.json` when the whole
 /// server goes back, and the settings when the world has another name.
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Rewritten {
+pub struct Rewritten {
     pub(crate) name: String,
     /// `None` if there was none.
     pub(crate) before: Option<Vec<u8>>,
@@ -1316,16 +1314,16 @@ pub(crate) fn is_there(path: &Path) -> Result<bool> {
 }
 
 /// A place in a folder, as far as it leads through folders that are there.
-pub(crate) struct Spot {
+pub struct Spot {
     /// Spelled as it is on the disk. If nothing is there, it ends with the first
     /// name that is missing, as it was asked for.
-    pub(crate) at: String,
-    pub(crate) is_there: bool,
+    pub at: String,
+    pub is_there: bool,
 }
 
 /// Looks for the place `at` in `folder`. A link on the way there is not followed,
 /// and neither is a file one: both are in the way.
-pub(crate) fn spot(folder: &Path, at: &str) -> Result<Spot> {
+pub fn spot(folder: &Path, at: &str) -> Result<Spot> {
     let mut path = folder.to_path_buf();
     let mut names: Vec<String> = Vec::new();
     let mut parts = at.split('/').peekable();

@@ -428,7 +428,7 @@ fn worlds(level_name: &str) -> Vec<Vec<String>> {
 
 /// What this user may still write to the drive `dir` is on. `None` if Windows does
 /// not say.
-pub(crate) fn drive_free(dir: &Path) -> Option<u64> {
+pub fn drive_free(dir: &Path) -> Option<u64> {
     // A share has to end in one.
     let units = dir.as_os_str().encode_wide();
     let path: Vec<u16> = units.chain([u16::from(b'\\'), 0]).collect();

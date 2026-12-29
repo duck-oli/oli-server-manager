@@ -1,0 +1,1270 @@
+//! The files of a server are fitted into a game folder of a test's own, from a
+//! manager and a Modrinth that are only told of.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{self, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use async_trait::async_trait;
+use mcsm_core::Error as CoreError;
+use mcsm_core::backup::moment::{self, Moment};
+use mcsm_core::http::Artifact;
+use mcsm_launcher::Error;
+use mcsm_launcher::fit::{Ask, Game, Job, OnBytes, Outside, Plan, fit, plan, take};
+use mcsm_launcher::paths::Paths;
+use mcsm_link::{File, Modpack, Pack, Place, Source};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+const NAME: &str = "abcd1234-one";
+/// What a child that was ended on purpose ends with.
+const ENDED: u32 = 77;
+const WHERE: &str = "OLI_TEST_FIT_DIR";
+const WHEN: &str = "OLI_TEST_FIT_WHEN";
+
+/// The manager and Modrinth, and what the PC says of itself.
+#[derive(Default)]
+struct Fake {
+    /// What the manager sends, by its hash.
+    host: Mutex<HashMap<[u8; 64], Vec<u8>>>,
+    /// What Modrinth has, by its address.
+    web: Mutex<HashMap<String, Vec<u8>>>,
+    /// What was asked for: `host <from>` and the addresses.
+    asked: Mutex<Vec<String>>,
+    runs: AtomicBool,
+    free: Mutex<Option<u64>>,
+    /// The manager is gone after so many bytes of a file, once.
+    breaks_after: Mutex<Option<usize>>,
+}
+
+/// Bytes that end with an error where the manager went away.
+struct Sent {
+    bytes: Cursor<Vec<u8>>,
+    broken: bool,
+}
+
+impl AsyncRead for Sent {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let left = buffer.initialize_unfilled();
+        let read = io::Read::read(&mut self.bytes, left)?;
+        buffer.set_filled(before + read);
+        if read == 0 && self.broken {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[async_trait]
+impl Outside for Fake {
+    async fn sent_by_manager(
+        &self,
+        sha512: [u8; 64],
+        from: u64,
+    ) -> mcsm_core::Result<Box<dyn AsyncRead + Send + Unpin>> {
+        self.asked.lock().unwrap().push(format!("host {from}"));
+        let all = self.host.lock().unwrap().get(&sha512).cloned();
+        let all = all.ok_or(CoreError::Offline)?;
+        let mut rest = all[(from as usize).min(all.len())..].to_vec();
+        let breaks = self.breaks_after.lock().unwrap().take();
+        if let Some(after) = breaks {
+            rest.truncate(after);
+        }
+        Ok(Box::new(Sent {
+            bytes: Cursor::new(rest),
+            broken: breaks.is_some(),
+        }))
+    }
+
+    async fn download(
+        &self,
+        file: &Artifact,
+        dest: &Path,
+        on: OnBytes<'_>,
+        _: &CancellationToken,
+    ) -> mcsm_core::Result<()> {
+        self.asked.lock().unwrap().push(file.url.clone());
+        let bytes = self.web.lock().unwrap().get(&file.url).cloned();
+        let bytes = bytes.ok_or(CoreError::HttpStatus(404))?;
+        // Whatever it is: who uses it looks at it.
+        fs::write(dest, &bytes).unwrap();
+        on(bytes.len() as u64, file.size);
+        Ok(())
+    }
+
+    fn runs(&self, _: &Path) -> bool {
+        self.runs.load(Ordering::SeqCst)
+    }
+
+    fn free(&self, _: &Path) -> Option<u64> {
+        *self.free.lock().unwrap()
+    }
+}
+
+struct World {
+    dir: TempDir,
+    fake: Arc<Fake>,
+}
+
+impl World {
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        World::open(dir)
+    }
+
+    fn open(dir: TempDir) -> World {
+        for folder in ["games", "state", "cache"] {
+            fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        World {
+            dir,
+            fake: Arc::default(),
+        }
+    }
+
+    fn game(&self) -> Game {
+        self.game_of(NAME)
+    }
+
+    fn game_of(&self, name: &str) -> Game {
+        game_in(self.dir.path(), name, self.fake.clone())
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.dir.path().join("games").join(NAME)
+    }
+
+    /// A file the manager sends.
+    fn host(&self, place: Place, name: &str, bytes: &[u8]) -> File {
+        self.fake
+            .host
+            .lock()
+            .unwrap()
+            .insert(sha(bytes), bytes.to_vec());
+        file(place, name, bytes, Source::Host)
+    }
+
+    /// A file Modrinth has.
+    fn modrinth(&self, place: Place, name: &str, bytes: &[u8]) -> File {
+        let from = at_modrinth(name);
+        let Source::Modrinth { url, .. } = &from else {
+            unreachable!()
+        };
+        self.fake
+            .web
+            .lock()
+            .unwrap()
+            .insert(url.clone(), bytes.to_vec());
+        file(place, name, bytes, from)
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.fake.asked.lock().unwrap())
+    }
+
+    /// Plans and fits, as after [받고 플레이].
+    async fn fit(&self, pack: &Pack) -> mcsm_launcher::Result<()> {
+        let game = self.game();
+        let planned = plan(&game, pack).await?;
+        fit(&game, pack, planned, &job()).await
+    }
+
+    fn write(&self, at: &str, bytes: &[u8]) {
+        let path = self.folder().join(at);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn files(&self) -> BTreeMap<String, Vec<u8>> {
+        files_below(&self.folder())
+    }
+
+    fn record(&self) -> Value {
+        let file = self
+            .dir
+            .path()
+            .join("state/fit")
+            .join(format!("{NAME}.json"));
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+}
+
+fn game_in(root: &Path, name: &str, outside: Arc<dyn Outside>) -> Game {
+    Game {
+        folder: root.join("games").join(name),
+        name: name.to_string(),
+        state: root.join("state"),
+        store: root.join("cache").join("files"),
+        outside,
+        off: Vec::new(),
+        minecraft: Some(root.join(".minecraft")),
+    }
+}
+
+fn job() -> Job {
+    Job {
+        on: Box::new(|_, _| {}),
+        cancel: CancellationToken::new(),
+    }
+}
+
+fn sha(bytes: &[u8]) -> [u8; 64] {
+    Sha512::digest(bytes).into()
+}
+
+fn at_modrinth(name: &str) -> Source {
+    Source::Modrinth {
+        url: format!("https://cdn.modrinth.com/data/proj/versions/ver/{name}"),
+        project: "proj".to_string(),
+        version: "ver".to_string(),
+    }
+}
+
+fn file(place: Place, name: &str, bytes: &[u8], from: Source) -> File {
+    File {
+        place,
+        name: name.to_string(),
+        title: name.to_string(),
+        number: None,
+        size: bytes.len() as u64,
+        sha512: sha(bytes),
+        must: true,
+        from,
+    }
+}
+
+fn optional(file: File) -> File {
+    File {
+        must: false,
+        ..file
+    }
+}
+
+fn pack(files: Vec<File>) -> Pack {
+    Pack {
+        list: 1,
+        memory_mb: 2048,
+        jvm: Vec::new(),
+        modpack: None,
+        files,
+        left_out: 0,
+        left_out_needed: false,
+    }
+}
+
+/// A jar of the mod `id` for Fabric, which `text` makes another file of.
+fn jar(id: &str, text: &str) -> Vec<u8> {
+    let about = json!({ "schemaVersion": 1, "id": id, "version": text }).to_string();
+    zipped(&[("fabric.mod.json", about.as_bytes())])
+}
+
+fn zipped(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for &(name, bytes) in entries {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// An `.mrpack` with these in it, whose list names these files.
+fn mrpack(files: Value, entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let index = json!({
+        "formatVersion": 1,
+        "game": "minecraft",
+        "name": "a",
+        "files": files,
+        "dependencies": { "minecraft": "1.21.1", "fabric-loader": "0.16.0" },
+    })
+    .to_string();
+    let mut all = vec![("modrinth.index.json", index.as_bytes())];
+    all.extend_from_slice(entries);
+    zipped(&all)
+}
+
+/// Every file below `dir`, by its place.
+fn files_below(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut left = vec![(String::new(), dir.to_path_buf())];
+    while let Some((at, path)) = left.pop() {
+        let Ok(entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let at = match at.is_empty() {
+                true => name,
+                false => format!("{at}/{name}"),
+            };
+            match entry.file_type().unwrap().is_dir() {
+                true => left.push((at, entry.path())),
+                false => {
+                    found.insert(at, fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+    }
+    found
+}
+
+fn names(files: &BTreeMap<String, Vec<u8>>) -> Vec<&str> {
+    files.keys().map(String::as_str).collect()
+}
+
+fn core_error<T: std::fmt::Debug>(result: mcsm_launcher::Result<T>) -> CoreError {
+    match result {
+        Err(Error::Core(error)) => error,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn junction(link: &Path, to: &Path) {
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[test]
+fn the_folder_of_a_game_is_named_by_its_manager_and_its_server() {
+    let paths = Paths::under(Path::new(r"X:\local"));
+    let manager = [0xab; 32];
+    let game = Game::of(&paths, &manager, "survival", Arc::new(Fake::default())).unwrap();
+    assert_eq!(game.folder, paths.games.join("abababab-survival"));
+    assert!(game.store.starts_with(&paths.cache));
+    assert_eq!(game.state, paths.state);
+    // No id leads out of the folder of the games.
+    for id in ["..", "a/b", r"a\b", "", "a:b"] {
+        let refused = Game::of(&paths, &manager, id, Arc::new(Fake::default()));
+        assert!(refused.is_err(), "{id:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_first_time_all_is_fetched_and_laid_at_once() {
+    let world = World::new();
+    let official = world.dir.path().join(".minecraft");
+    fs::create_dir_all(&official).unwrap();
+    let options = "version:3955\nkey_key.jump:key.keyboard.space\nlang:ko_kr\n\
+        soundCategory_master:0.5\nfov:0.3\nlastServer:mine.example\n\
+        resourcePacks:[\"file/mine.zip\"]\nskipMultiplayerWarning:false\n";
+    fs::write(official.join("options.txt"), options).unwrap();
+    let files = vec![
+        world.modrinth(Place::Mod, "a.jar", b"mod a"),
+        world.host(Place::Mod, "b.jar", b"mod b"),
+        world.host(Place::ResourcePack, "look.zip", b"a look"),
+        optional(world.modrinth(Place::Shader, "shade.zip", b"a shade")),
+    ];
+    let pack = pack(files.clone());
+    let game = world.game();
+
+    let planned = plan(&game, &pack).await.unwrap();
+
+    assert_eq!(planned.fetch, files);
+    assert_eq!(planned.bytes, 5 + 5 + 6 + 7);
+    assert_eq!(planned.ask, Ask::First);
+    assert!(planned.gone.is_empty() && planned.by_hand.is_empty() && !planned.lacking);
+    // Nothing is made or asked before the friend agrees.
+    assert!(!world.folder().exists());
+    assert!(world.asked().is_empty());
+
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let told = said.clone();
+    let job = Job {
+        on: Box::new(move |done, total| told.lock().unwrap().push((done, total))),
+        cancel: CancellationToken::new(),
+    };
+    fit(&game, &pack, planned, &job).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(
+        names(&now),
+        [
+            "mods/a.jar",
+            "mods/b.jar",
+            "options.txt",
+            "resourcepacks/look.zip",
+            "shaderpacks/shade.zip"
+        ]
+    );
+    assert_eq!(now["mods/a.jar"], b"mod a");
+    assert_eq!(now["resourcepacks/look.zip"], b"a look");
+    let made = String::from_utf8(now["options.txt"].clone()).unwrap();
+    let lines: Vec<&str> = made.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "version:3955",
+            "key_key.jump:key.keyboard.space",
+            "lang:ko_kr",
+            "soundCategory_master:0.5",
+            "fov:0.3",
+            "skipMultiplayerWarning:true",
+            "onboardAccessibility:false"
+        ]
+    );
+    // The friend's own game is as it was.
+    let theirs = fs::read_to_string(official.join("options.txt")).unwrap();
+    assert_eq!(theirs, options);
+    assert_eq!(said.lock().unwrap().last(), Some(&(23, 23)));
+}
+
+#[tokio::test]
+async fn where_nothing_changed_nothing_is_fetched_or_asked() {
+    let world = World::new();
+    let pack = pack(vec![
+        world.modrinth(Place::Mod, "a.jar", b"mod a"),
+        world.host(Place::Mod, "b.jar", b"mod b"),
+    ]);
+    world.fit(&pack).await.unwrap();
+    let before = world.files();
+    world.asked();
+    // The friend sets the game up as they like it.
+    world.write("options.txt", b"lang:en_us");
+
+    let planned = plan(&world.game(), &pack).await.unwrap();
+
+    let nothing = Plan {
+        fetch: Vec::new(),
+        bytes: 0,
+        gone: Vec::new(),
+        by_hand: Vec::new(),
+        ask: Ask::Nothing,
+        lacking: false,
+    };
+    assert_eq!(planned, nothing);
+    fit(&world.game(), &pack, planned, &job()).await.unwrap();
+    assert!(world.asked().is_empty());
+    let now = world.files();
+    assert_eq!(now["options.txt"], b"lang:en_us");
+    assert_eq!(names(&now), names(&before));
+}
+
+#[tokio::test]
+async fn one_file_that_changed_is_exchanged_and_no_other_is_fetched() {
+    let world = World::new();
+    let b = world.host(Place::Mod, "b.jar", b"mod b");
+    let first = pack(vec![
+        world.modrinth(Place::Mod, "a-1.jar", b"a one"),
+        b.clone(),
+    ]);
+    world.fit(&first).await.unwrap();
+    world.asked();
+    let newer = world.modrinth(Place::Mod, "a-2.jar", b"a two!");
+    let second = pack(vec![newer.clone(), b]);
+
+    let planned = plan(&world.game(), &second).await.unwrap();
+
+    assert_eq!(planned.fetch, [newer]);
+    assert_eq!(planned.bytes, 6);
+    assert_eq!(planned.gone, ["a-1.jar"]);
+    // What Modrinth has is not asked about.
+    assert_eq!(planned.ask, Ask::Nothing);
+    fit(&world.game(), &second, planned, &job()).await.unwrap();
+    assert_eq!(world.asked().len(), 1);
+    let now = world.files();
+    assert_eq!(names(&now), ["mods/a-2.jar", "mods/b.jar", "options.txt"]);
+    assert_eq!(now["mods/a-2.jar"], b"a two!");
+}
+
+#[tokio::test]
+async fn what_the_friend_deleted_or_changed_of_the_servers_comes_back_unfetched() {
+    let world = World::new();
+    let pack = pack(vec![
+        world.modrinth(Place::Mod, "a.jar", b"mod a"),
+        world.host(Place::Mod, "b.jar", b"mod b"),
+    ]);
+    world.fit(&pack).await.unwrap();
+    world.asked();
+    fs::remove_file(world.folder().join("mods/a.jar")).unwrap();
+    // Another file in its place, as an editor leaves one.
+    fs::remove_file(world.folder().join("mods/b.jar")).unwrap();
+    world.write("mods/b.jar", b"changed by hand");
+
+    let planned = plan(&world.game(), &pack).await.unwrap();
+    assert!(planned.fetch.is_empty());
+    assert_eq!((planned.bytes, &planned.ask), (0, &Ask::Nothing));
+    fit(&world.game(), &pack, planned, &job()).await.unwrap();
+
+    assert!(world.asked().is_empty());
+    let now = world.files();
+    assert_eq!(now["mods/a.jar"], b"mod a");
+    assert_eq!(now["mods/b.jar"], b"mod b");
+    // What they made of it is not lost: it is off, beside the server's.
+    assert_eq!(now["mods/b.jar.disabled"], b"changed by hand");
+    assert_eq!(now.len(), 4);
+}
+
+#[tokio::test]
+async fn a_file_of_the_friends_under_a_name_of_the_servers_stays_as_it_is() {
+    let world = World::new();
+    world.write("resourcepacks/look.zip", b"my own look");
+    world.write("mods/mine.jar", &jar("mine", "1"));
+    let mine = world.files();
+    let look = world.host(Place::ResourcePack, "look.zip", b"the server's look");
+    let both = pack(vec![look, world.host(Place::Mod, "b.jar", &jar("b", "1"))]);
+
+    world.fit(&both).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(now["resourcepacks/look.zip"], b"my own look");
+    assert_eq!(now["resourcepacks/look.server.zip"], b"the server's look");
+    assert_eq!(now["mods/mine.jar"], mine["mods/mine.jar"]);
+    // Fitted again, nothing more comes of it.
+    let planned = plan(&world.game(), &both).await.unwrap();
+    assert!(planned.fetch.is_empty() && planned.gone.is_empty());
+
+    // The server has none of it any more: only what came from it goes.
+    world.fit(&pack(Vec::new())).await.unwrap();
+    let mut left = world.files();
+    left.remove("options.txt");
+    assert_eq!(left, mine);
+}
+
+/// The friend put a mod in, and then the modpack of the server changed.
+#[tokio::test]
+async fn of_a_mod_that_both_have_only_the_servers_is_on() {
+    let world = World::new();
+    let first = pack(vec![world.host(Place::Mod, "b.jar", &jar("b", "1"))]);
+    world.fit(&first).await.unwrap();
+    let (old, other) = (jar("sodium", "old"), jar("other", "1"));
+    world.write("mods/sodium-old.jar", &old);
+    world.write("mods/other.jar", &other);
+    let new = jar("sodium", "new");
+    let second = pack(vec![
+        world.host(Place::Mod, "b.jar", &jar("b", "1")),
+        world.modrinth(Place::Mod, "sodium-new.jar", &new),
+    ]);
+
+    world.fit(&second).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(
+        names(&now),
+        [
+            "mods/b.jar",
+            "mods/other.jar",
+            "mods/sodium-new.jar",
+            "mods/sodium-old.jar.disabled",
+            "options.txt"
+        ]
+    );
+    assert_eq!(now["mods/sodium-old.jar.disabled"], old);
+    assert_eq!(now["mods/other.jar"], other);
+    // It is written down that the app did it.
+    let turned = world.record()["now"]["turned_off"].clone();
+    assert_eq!(
+        turned,
+        json!([{ "was": "mods/sodium-old.jar", "now": "mods/sodium-old.jar.disabled" }])
+    );
+    // Nothing more comes of fitting it again.
+    world.fit(&second).await.unwrap();
+    assert_eq!(world.files(), now);
+
+    // Once the server has it no longer, the friend's is on again.
+    world.fit(&first).await.unwrap();
+    let now = world.files();
+    assert_eq!(
+        names(&now),
+        [
+            "mods/b.jar",
+            "mods/other.jar",
+            "mods/sodium-old.jar",
+            "options.txt"
+        ]
+    );
+    assert_eq!(now["mods/sodium-old.jar"], old);
+    assert_eq!(world.record()["now"]["turned_off"], json!([]));
+}
+
+#[tokio::test]
+async fn a_mod_of_the_friends_under_the_name_of_one_of_the_servers_is_turned_off() {
+    let world = World::new();
+    world.write("mods/Thing.jar", b"no jar at all");
+    let pack = pack(vec![world.host(Place::Mod, "thing.jar", b"the server's")]);
+
+    world.fit(&pack).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(now["mods/thing.jar"], b"the server's");
+    assert_eq!(now["mods/Thing.jar.disabled"], b"no jar at all");
+    assert_eq!(now.len(), 3);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_what_its_hash_says_is_not_used() {
+    let world = World::new();
+    let good = world.modrinth(Place::Mod, "a.jar", b"mod a");
+    world.fit(&pack(vec![good.clone()])).await.unwrap();
+    let before = world.files();
+    // The manager sends something else, of the same length.
+    let lied = world.host(Place::Mod, "b.jar", b"mod b");
+    world
+        .fake
+        .host
+        .lock()
+        .unwrap()
+        .insert(lied.sha512, b"mod X".to_vec());
+    // And so does what answers for Modrinth, and longer than was said.
+    let other = world.modrinth(Place::Mod, "c.jar", b"mod c");
+    let Source::Modrinth { url, .. } = &other.from else {
+        unreachable!()
+    };
+    world
+        .fake
+        .web
+        .lock()
+        .unwrap()
+        .insert(url.clone(), b"something else".to_vec());
+
+    for bad in [lied, other] {
+        let refused = world.fit(&pack(vec![good.clone(), bad])).await;
+        let error = core_error(refused);
+        assert!(matches!(error, CoreError::HashMismatch { .. }), "{error:?}");
+        assert_eq!(world.files(), before);
+    }
+    // Nor is it kept for the next time.
+    let kept = files_below(&world.dir.path().join("cache"));
+    assert_eq!(kept.len(), 1, "{:?}", names(&kept));
+}
+
+#[tokio::test]
+async fn after_a_break_it_goes_on_where_it_broke_off() {
+    let world = World::new();
+    let first = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    world.fit(&first).await.unwrap();
+    let before = world.files();
+    world.asked();
+    let big: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    let second = pack(vec![
+        world.modrinth(Place::Mod, "a.jar", b"mod a"),
+        world.modrinth(Place::Mod, "c.jar", b"mod c"),
+        world.host(Place::Mod, "big.jar", &big),
+    ]);
+    *world.fake.breaks_after.lock().unwrap() = Some(70_000);
+
+    let game = world.game();
+    let planned = plan(&game, &second).await.unwrap();
+    assert_eq!(planned.bytes, 200_005);
+    let broken = fit(&game, &second, planned, &job()).await;
+
+    assert!(broken.is_err(), "{broken:?}");
+    // What worked before still does.
+    assert_eq!(world.files(), before);
+    let asked = world.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+
+    // What came is not fetched again.
+    let planned = plan(&game, &second).await.unwrap();
+    assert_eq!(planned.bytes, 130_000);
+    assert_eq!(planned.fetch.len(), 1);
+    fit(&game, &second, planned, &job()).await.unwrap();
+    assert_eq!(world.asked(), ["host 70000"]);
+    let now = world.files();
+    assert_eq!(now["mods/big.jar"], big);
+    assert_eq!(now["mods/c.jar"], b"mod c");
+}
+
+#[tokio::test]
+async fn where_there_is_no_room_nothing_is_fetched() {
+    let world = World::new();
+    let pack = pack(vec![
+        world.modrinth(Place::Mod, "a.jar", &[1; 600]),
+        world.host(Place::Mod, "b.jar", &[2; 500]),
+    ]);
+    *world.fake.free.lock().unwrap() = Some(100);
+
+    let refused = world.fit(&pack).await;
+
+    // How much is lacking.
+    let error = core_error(refused);
+    assert!(
+        matches!(error, CoreError::DiskFull { need: Some(1000) }),
+        "{error:?}"
+    );
+    assert!(world.asked().is_empty());
+    assert!(world.files().is_empty());
+    *world.fake.free.lock().unwrap() = Some(1100);
+    world.fit(&pack).await.unwrap();
+}
+
+#[tokio::test]
+async fn while_a_game_runs_from_the_folder_nothing_is_changed() {
+    let world = World::new();
+    let first = pack(vec![world.modrinth(Place::Mod, "a-1.jar", b"a one")]);
+    world.fit(&first).await.unwrap();
+    let before = world.files();
+    world.asked();
+    let second = pack(vec![world.modrinth(Place::Mod, "a-2.jar", b"a two")]);
+    let game = world.game();
+    let planned = plan(&game, &second).await.unwrap();
+    world.fake.runs.store(true, Ordering::SeqCst);
+
+    // What is to do can still be told.
+    assert_eq!(plan(&game, &second).await.unwrap(), planned);
+    let refused = fit(&game, &second, planned, &job()).await;
+
+    let error = core_error(refused);
+    assert!(matches!(error, CoreError::AlreadyRunning(_)), "{error:?}");
+    assert!(world.asked().is_empty());
+    assert_eq!(world.files(), before);
+}
+
+#[tokio::test]
+async fn what_may_be_left_out_and_is_turned_off_is_neither_fetched_nor_kept() {
+    let world = World::new();
+    let must = world.modrinth(Place::Mod, "must.jar", b"needed");
+    let may = optional(world.modrinth(Place::Mod, "may.jar", b"as you like"));
+    let shade = optional(world.host(Place::Shader, "shade.zip", b"a shade"));
+    let pack = pack(vec![must.clone(), may.clone(), shade.clone()]);
+    let mut game = world.game();
+    // Also what the game may not be without, which has no switch.
+    game.off = vec![
+        (Place::Shader, "SHADE.zip".to_string()),
+        (Place::Mod, "must.jar".to_string()),
+    ];
+
+    let planned = plan(&game, &pack).await.unwrap();
+    assert_eq!(planned.fetch, [must, may]);
+    assert_eq!(planned.bytes, 6 + 11);
+    fit(&game, &pack, planned, &job()).await.unwrap();
+    assert_eq!(
+        names(&world.files()),
+        ["mods/may.jar", "mods/must.jar", "options.txt"]
+    );
+
+    // Turned off later, it goes; turned on again, it comes back.
+    game.off = vec![(Place::Mod, "may.jar".to_string())];
+    let planned = plan(&game, &pack).await.unwrap();
+    assert_eq!(planned.gone, ["may.jar"]);
+    assert_eq!(planned.fetch, [shade]);
+    fit(&game, &pack, planned, &job()).await.unwrap();
+    assert_eq!(
+        names(&world.files()),
+        ["mods/must.jar", "options.txt", "shaderpacks/shade.zip"]
+    );
+}
+
+#[tokio::test]
+async fn a_list_is_a_strangers_word() {
+    let world = World::new();
+    let good = |name: &str| file(Place::Mod, name, b"x", Source::Host);
+    let sized = |size: u64| File {
+        size,
+        ..good("a.jar")
+    };
+    let from = |url: &str| Source::Modrinth {
+        url: url.to_string(),
+        project: "proj".to_string(),
+        version: "ver".to_string(),
+    };
+    let lists: Vec<(&str, Vec<File>)> = vec![
+        ("leads up", vec![good("../a.jar")]),
+        ("a folder", vec![good("sub/a.jar")]),
+        ("another folder", vec![good(r"sub\a.jar")]),
+        ("a drive", vec![good("C:a.jar")]),
+        ("a short name", vec![good("ABCDEF~1.JAR")]),
+        ("a device", vec![good("NUL.jar")]),
+        ("a program", vec![good("a.exe")]),
+        ("no jar", vec![good("a.jar.disabled")]),
+        (
+            "no zip",
+            vec![file(Place::ResourcePack, "a.jar", b"x", Source::Host)],
+        ),
+        ("two of one name", vec![good("a.jar"), good("A.JAR")]),
+        ("too large", vec![sized((2 << 30) + 1)]),
+        (
+            "too much",
+            (0..20)
+                .map(|n| File {
+                    name: format!("{n}.jar"),
+                    ..sized(2 << 30)
+                })
+                .collect(),
+        ),
+        (
+            "not https",
+            vec![file(
+                Place::Mod,
+                "a.jar",
+                b"x",
+                from("http://cdn.modrinth.com/data/proj/versions/ver/a.jar"),
+            )],
+        ),
+        (
+            "another host",
+            vec![file(
+                Place::Mod,
+                "a.jar",
+                b"x",
+                from("https://cdn.modrinth.com.evil.example/data/proj/versions/ver/a.jar"),
+            )],
+        ),
+        (
+            "a port",
+            vec![file(
+                Place::Mod,
+                "a.jar",
+                b"x",
+                from("https://cdn.modrinth.com:8443/data/proj/versions/ver/a.jar"),
+            )],
+        ),
+    ];
+    for (what, files) in lists {
+        let pack = pack(files);
+        let refused = plan(&world.game(), &pack).await;
+        assert!(refused.is_err(), "{what}");
+        let nothing = Plan {
+            fetch: Vec::new(),
+            bytes: 0,
+            gone: Vec::new(),
+            by_hand: Vec::new(),
+            ask: Ask::First,
+            lacking: false,
+        };
+        let refused = fit(&world.game(), &pack, nothing, &job()).await;
+        assert!(refused.is_err(), "{what}");
+    }
+    assert!(world.asked().is_empty());
+    assert!(!world.folder().exists());
+    assert!(files_below(&world.dir.path().join("cache")).is_empty());
+}
+
+#[tokio::test]
+async fn nothing_is_laid_through_a_link_or_over_a_folder() {
+    let world = World::new();
+    let pack = pack(vec![world.host(Place::Mod, "a.jar", b"mod a")]);
+    let elsewhere = world.dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+
+    // The folder of the mods leads elsewhere.
+    fs::create_dir_all(world.folder()).unwrap();
+    junction(&world.folder().join("mods"), &elsewhere);
+    let error = core_error(world.fit(&pack).await);
+    assert!(matches!(error, CoreError::Link { .. }), "{error:?}");
+    assert!(files_below(&elsewhere).is_empty());
+    fs::remove_dir(world.folder().join("mods")).unwrap();
+
+    // A folder is where the file should be.
+    world.write("mods/a.jar/within.txt", b"the friend's");
+    let error = core_error(world.fit(&pack).await);
+    assert!(matches!(error, CoreError::Exists { .. }), "{error:?}");
+    assert_eq!(names(&world.files()), ["mods/a.jar/within.txt"]);
+    fs::remove_dir_all(world.folder().join("mods")).unwrap();
+
+    // The folder of the game itself leads elsewhere.
+    fs::remove_dir_all(world.folder()).unwrap();
+    junction(&world.folder(), &elsewhere);
+    let error = core_error(world.fit(&pack).await);
+    assert!(matches!(error, CoreError::Link { .. }), "{error:?}");
+    assert!(files_below(&elsewhere).is_empty());
+}
+
+#[tokio::test]
+async fn new_files_of_the_managers_own_are_asked_about_before_they_are_taken() {
+    let world = World::new();
+    let a = world.host(Place::Mod, "a.jar", b"mod a");
+    let first = pack(vec![a.clone()]);
+    world.fit(&first).await.unwrap();
+    world.asked();
+    let own = world.host(Place::Mod, "own.jar", b"the host's own");
+    let second = pack(vec![
+        a,
+        own.clone(),
+        world.modrinth(Place::Mod, "c.jar", b"mod c"),
+    ]);
+    let game = world.game();
+
+    // A plan from before does not say that the friend agreed.
+    let old = plan(&game, &first).await.unwrap();
+    assert_eq!(old.ask, Ask::Nothing);
+    let refused = fit(&game, &second, old, &job()).await;
+    let error = core_error(refused);
+    assert!(matches!(error, CoreError::Changed { .. }), "{error:?}");
+    assert!(world.asked().is_empty());
+    assert_eq!(names(&world.files()), ["mods/a.jar", "options.txt"]);
+
+    let planned = plan(&game, &second).await.unwrap();
+    assert_eq!(planned.ask, Ask::NewFromHost(vec!["own.jar".to_string()]));
+    fit(&game, &second, planned, &job()).await.unwrap();
+    assert_eq!(world.files()["mods/own.jar"], b"the host's own");
+
+    // Asked once: also when it is deleted and comes again.
+    fs::remove_file(world.folder().join("mods/own.jar")).unwrap();
+    let planned = plan(&game, &second).await.unwrap();
+    assert_eq!(planned.ask, Ask::Nothing);
+    assert_eq!(own.from, Source::Host);
+}
+
+#[tokio::test]
+async fn the_settings_of_a_modpack_are_laid_once_and_never_over_the_friends() {
+    let world = World::new();
+    let look = b"a look for both";
+    let listed = |name: &str, bytes: &[u8]| {
+        json!({
+            "path": format!("resourcepacks/{name}"),
+            "hashes": { "sha512": hex(&sha(bytes)) },
+            "env": { "client": "required", "server": "required" },
+            "downloads": [format!("https://cdn.modrinth.com/data/proj/versions/ver/{name}")],
+            "fileSize": bytes.len(),
+        })
+    };
+    world.modrinth(Place::ResourcePack, "both.zip", look);
+    let first = mrpack(
+        json!([listed("both.zip", look)]),
+        &[
+            ("overrides/config/a.toml", b"a = 1"),
+            ("overrides/server.properties", b"motd=x"),
+            ("overrides/mods/b.jar", b"the pack's b"),
+            ("client-overrides/options.txt", b"lang:de_de\nfov:1.0"),
+        ],
+    );
+    let modpack = |bytes: &[u8]| {
+        world
+            .fake
+            .host
+            .lock()
+            .unwrap()
+            .insert(sha(bytes), bytes.to_vec());
+        Some(Modpack {
+            title: "the pack".to_string(),
+            number: None,
+            size: bytes.len() as u64,
+            sha512: sha(bytes),
+            from: Source::Host,
+        })
+    };
+    let b = world.host(Place::Mod, "b.jar", b"the server's b");
+    let mut pack = pack(vec![b]);
+    pack.modpack = modpack(&first);
+    let game = world.game();
+
+    let planned = plan(&game, &pack).await.unwrap();
+    assert_eq!(planned.bytes, 14 + first.len() as u64);
+    fit(&game, &pack, planned, &job()).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(
+        names(&now),
+        [
+            "config/a.toml",
+            "mods/b.jar",
+            "options.txt",
+            "resourcepacks/both.zip"
+        ]
+    );
+    assert_eq!(now["config/a.toml"], b"a = 1");
+    // The list says which mods the server has.
+    assert_eq!(now["mods/b.jar"], b"the server's b");
+    assert_eq!(now["resourcepacks/both.zip"], look);
+    let options = String::from_utf8(now["options.txt"].clone()).unwrap();
+    let lines: Vec<&str> = options.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "lang:de_de",
+            "fov:1.0",
+            "skipMultiplayerWarning:true",
+            "onboardAccessibility:false"
+        ]
+    );
+
+    // The friend changes one and deletes another, and the pack is fitted again.
+    world.write("config/a.toml", b"a = 2");
+    fs::remove_file(world.folder().join("resourcepacks/both.zip")).unwrap();
+    world.asked();
+    world.fit(&pack).await.unwrap();
+    assert!(world.asked().is_empty());
+    assert_eq!(world.files()["config/a.toml"], b"a = 2");
+    assert!(!world.folder().join("resourcepacks/both.zip").exists());
+
+    // Another version of the pack brings what is new in it, and no more.
+    let second = mrpack(
+        json!([]),
+        &[
+            ("overrides/config/a.toml", b"a = 3"),
+            ("overrides/config/sub/b.toml", b"b = 1"),
+        ],
+    );
+    pack.modpack = modpack(&second);
+    world.fit(&pack).await.unwrap();
+    let now = world.files();
+    assert_eq!(now["config/a.toml"], b"a = 2");
+    assert_eq!(now["config/sub/b.toml"], b"b = 1");
+}
+
+#[tokio::test]
+async fn a_modpack_that_is_not_read_keeps_the_game_from_nothing() {
+    let world = World::new();
+    let bytes = zipped(&[("manifest.json", b"{}"), ("overrides/config/a.toml", b"a")]);
+    world
+        .fake
+        .host
+        .lock()
+        .unwrap()
+        .insert(sha(&bytes), bytes.clone());
+    let mut pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    pack.modpack = Some(Modpack {
+        title: "a pack".to_string(),
+        number: None,
+        size: bytes.len() as u64,
+        sha512: sha(&bytes),
+        from: Source::Host,
+    });
+
+    world.fit(&pack).await.unwrap();
+
+    assert_eq!(names(&world.files()), ["mods/a.jar", "options.txt"]);
+    // It is not fetched again and again.
+    let planned = plan(&world.game(), &pack).await.unwrap();
+    assert_eq!((planned.bytes, planned.ask), (0, Ask::Nothing));
+}
+
+#[tokio::test]
+async fn a_file_of_curseforge_is_taken_by_hand_if_it_is_the_one() {
+    let world = World::new();
+    let page = "https://www.curseforge.com/minecraft/mc-mods/boss-arena";
+    let web = Source::Web {
+        page: page.to_string(),
+    };
+    let boss = file(Place::Mod, "boss.jar", b"the boss", web);
+    let pack = pack(vec![
+        world.modrinth(Place::Mod, "a.jar", b"mod a"),
+        boss.clone(),
+    ]);
+    let game = world.game();
+
+    let planned = plan(&game, &pack).await.unwrap();
+    assert_eq!(planned.fetch.len(), 1);
+    assert_eq!(planned.bytes, 5);
+    let [by_hand] = &planned.by_hand[..] else {
+        panic!("{:?}", planned.by_hand)
+    };
+    assert_eq!((&*by_hand.title, &*by_hand.page), ("boss.jar", page));
+    assert_eq!(
+        (by_hand.sha512, by_hand.size, by_hand.must),
+        (boss.sha512, 8, true)
+    );
+    // The rest is fitted meanwhile.
+    fit(&game, &pack, planned, &job()).await.unwrap();
+    assert_eq!(names(&world.files()), ["mods/a.jar", "options.txt"]);
+
+    let downloads = world.dir.path().join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::write(downloads.join("other.jar"), b"not that").unwrap();
+    fs::write(downloads.join("boss-1.0.jar"), b"the boss").unwrap();
+    assert!(
+        !take(&game, &pack, &downloads.join("other.jar"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        take(&game, &pack, &downloads.join("boss-1.0.jar"))
+            .await
+            .unwrap()
+    );
+
+    let planned = plan(&game, &pack).await.unwrap();
+    assert!(planned.by_hand.is_empty() && planned.fetch.is_empty());
+    fit(&game, &pack, planned, &job()).await.unwrap();
+    assert_eq!(world.files()["mods/boss.jar"], b"the boss");
+    // The download is the friend's, and stays.
+    assert!(downloads.join("boss-1.0.jar").exists());
+    assert!(world.asked().len() == 1);
+}
+
+#[tokio::test]
+async fn the_plan_says_that_something_needed_is_not_on_the_list() {
+    let world = World::new();
+    let mut pack = pack(Vec::new());
+    pack.left_out = 2;
+    pack.left_out_needed = true;
+    assert!(plan(&world.game(), &pack).await.unwrap().lacking);
+}
+
+#[tokio::test]
+async fn servers_share_what_was_fetched() {
+    let world = World::new();
+    let pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    world.fit(&pack).await.unwrap();
+    world.asked();
+    let other = world.game_of("abcd1234-two");
+
+    let planned = plan(&other, &pack).await.unwrap();
+    assert!(planned.fetch.is_empty());
+    assert_eq!(planned.ask, Ask::First);
+    fit(&other, &pack, planned, &job()).await.unwrap();
+
+    assert!(world.asked().is_empty());
+    let there = files_below(&other.folder);
+    assert_eq!(there["mods/a.jar"], b"mod a");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+// What follows ends the launcher in the middle of a fit, as the tests of the
+// exchange in the core do it.
+
+/// The files that the server has first, and then.
+fn before_and_after(world: &World) -> (Pack, Pack) {
+    let keeps = world.host(Place::Mod, "keeps.jar", &jar("keeps", "1"));
+    let first = pack(vec![
+        keeps.clone(),
+        world.modrinth(Place::Mod, "alpha-1.jar", &jar("alpha", "1")),
+        world.modrinth(Place::Mod, "goes.jar", &jar("goes", "1")),
+        world.host(Place::ResourcePack, "look.zip", b"a look"),
+    ]);
+    let second = pack(vec![
+        keeps,
+        world.modrinth(Place::Mod, "alpha-2.jar", &jar("alpha", "2")),
+        world.modrinth(Place::Mod, "sodium-new.jar", &jar("sodium", "new")),
+        world.host(Place::ResourcePack, "look.zip", b"another look"),
+        world.host(Place::Shader, "shade.zip", b"a shade"),
+    ]);
+    (first, second)
+}
+
+/// Ends this process where it stands. Unlike `abort` it leaves no report of a
+/// crash with Windows, which would be in the profile of whoever runs the tests.
+fn end() -> ! {
+    // SAFETY: the handle is that of this process and needs no closing.
+    unsafe { TerminateProcess(GetCurrentProcess(), ENDED) };
+    unreachable!("the process has ended")
+}
+
+#[test]
+#[ignore = "is started by the other test, to be ended"]
+fn child() {
+    let Some(root) = std::env::var_os(WHERE) else {
+        return;
+    };
+    let when = std::env::var(WHEN).unwrap();
+    let (awaited, count) = when.split_once(' ').unwrap();
+    static AWAITED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+    LEFT.store(count.parse().unwrap(), Ordering::SeqCst);
+    AWAITED.set(awaited.to_string()).unwrap();
+    moment::watch(|reached| {
+        let is_awaited = AWAITED.get() == Some(&format!("{reached:?}"));
+        if is_awaited && LEFT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            end();
+        }
+    });
+    let world = World::open(tempfile::Builder::new().tempdir_in(&root).unwrap());
+    let (_, second) = before_and_after(&world);
+    let game = game_in(Path::new(&root), NAME, world.fake.clone());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let planned = plan(&game, &second).await.unwrap();
+        fit(&game, &second, planned, &job()).await.unwrap();
+    });
+}
+
+#[test]
+fn whenever_the_launcher_ends_the_folder_is_as_before_or_as_it_is_to_be() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let moments = [
+        Moment::Begun,
+        Moment::Owned,
+        Moment::Recorded,
+        Moment::Moving,
+        Moment::Moved,
+        Moment::Unmarked,
+        Moment::Marked,
+        Moment::PartCleared,
+        Moment::Cleared,
+    ];
+    let mut ended = 0;
+    let (mut as_before, mut as_after) = (0, 0);
+    for moment in moments {
+        for count in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let world = World::open(dir);
+            let (first, second) = before_and_after(&world);
+            runtime.block_on(world.fit(&first)).unwrap();
+            world.write("mods/sodium-old.jar", &jar("sodium", "old"));
+            world.write("mods/mine.jar", &jar("mine", "1"));
+            let before = world.files();
+
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "child", "--ignored"])
+                .env(WHERE, &root)
+                .env(WHEN, format!("{moment:?} {count}"))
+                .output()
+                .unwrap();
+            let code = child.status.code();
+            assert!(code == Some(ENDED as i32) || code == Some(0), "{child:?}");
+
+            // The next start: nothing is fetched again, and the game has what
+            // it had or what it was to get.
+            world.asked();
+            let game = world.game();
+            let planned = runtime.block_on(plan(&game, &second)).unwrap();
+            let found = world.files();
+            assert!(planned.bytes == 0, "{moment:?} {count}");
+            let is_before = found == before;
+            runtime
+                .block_on(fit(&game, &second, planned, &job()))
+                .unwrap();
+            assert!(world.asked().is_empty(), "{moment:?} {count}");
+            let after = world.files();
+            assert_eq!(
+                names(&after),
+                [
+                    "mods/alpha-2.jar",
+                    "mods/keeps.jar",
+                    "mods/mine.jar",
+                    "mods/sodium-new.jar",
+                    "mods/sodium-old.jar.disabled",
+                    "options.txt",
+                    "resourcepacks/look.zip",
+                    "shaderpacks/shade.zip"
+                ],
+                "{moment:?} {count}"
+            );
+            assert_eq!(after["resourcepacks/look.zip"], b"another look");
+            assert_eq!(after["mods/sodium-old.jar.disabled"], jar("sodium", "old"));
+            assert!(
+                is_before || found == after,
+                "{moment:?} {count}: {:?}",
+                names(&found)
+            );
+            // Nothing is left of the exchange, and it knows what is its own.
+            runtime.block_on(world.fit(&first)).unwrap();
+            assert_eq!(world.files(), before, "{moment:?} {count}");
+
+            if code == Some(0) {
+                break;
+            }
+            ended += 1;
+            as_before += u32::from(is_before);
+            as_after += u32::from(!is_before);
+        }
+    }
+    // It was ended at every kind of moment, before and after the exchange counted.
+    assert!(ended >= 20, "{ended}");
+    assert!(as_before > 0 && as_after > 0, "{as_before} {as_after}");
+}
