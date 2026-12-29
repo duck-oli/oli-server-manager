@@ -831,6 +831,55 @@ fn what_turns_the_direction_of_writing_is_not_shown() {
     }
 }
 
+/// Sign by sign, in every text of a list that comes to the screen: a title and what
+/// its maker names a version are cleaned as the name of a server is, and the version
+/// of a game or a loader, and an address, are not taken with one.
+#[test]
+fn every_text_that_is_shown_is_without_what_turns_or_hides() {
+    let signs = [
+        '\u{61c}',
+        '\u{200f}',
+        '\u{202e}',
+        '\u{2066}',
+        '\u{ad}',
+        '\u{200b}',
+        '\u{2060}',
+        '\u{3164}',
+        '\u{feff}',
+        '\u{e0041}',
+    ];
+    for sign in signs {
+        let text = format!("1{sign}2");
+        let read = told_with("/servers/0/name", json!(text)).unwrap();
+        assert_eq!(read.servers[0].name, "12", "{sign:?}");
+        let mut json = json_of(pack().frame());
+        for at in ["/files/0/title", "/files/0/number", "/modpack/title"] {
+            *json.pointer_mut(at).unwrap() = json!(text);
+        }
+        json["modpack"]["number"] = json!(text);
+        let read = read_pack(&json).unwrap();
+        let modpack = read.modpack.unwrap();
+        let shown = [
+            Some(&read.files[0].title),
+            read.files[0].number.as_ref(),
+            Some(&modpack.title),
+            modpack.number.as_ref(),
+        ];
+        assert_eq!(shown, [Some(&"12".to_string()); 4], "{sign:?}");
+        for at in [
+            "/servers/0/game",
+            "/servers/0/loader/version",
+            "/servers/0/address",
+        ] {
+            let read = told_with(at, json!(text));
+            assert!(
+                matches!(read, Err(Error::Bad(_))),
+                "{at} {sign:?}: {read:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn what_is_under_a_new_tag_may_have_any_shape() {
     // Ports.
