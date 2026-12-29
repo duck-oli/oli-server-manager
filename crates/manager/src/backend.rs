@@ -5164,6 +5164,26 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_is_removed_takes_its_history_with_it() {
+        for how in ["forget", "trash"] {
+            let (temp, _runtime, backend) = core();
+            let dir = temp.path().join("a");
+            add_with_world(&backend, &dir, "a", true);
+            gpui_kit::block_on(backend.back_up("a", String::new())).unwrap();
+            let marks = || backend.supervisor.overview("a").borrow().marks.len();
+            assert_eq!(marks(), 1);
+            if how == "forget" {
+                gpui_kit::block_on(backend.forget("a")).unwrap();
+            } else {
+                // Nothing goes to the Recycle Bin of this PC.
+                std::fs::remove_dir_all(&dir).unwrap();
+                gpui_kit::block_on(backend.trash("a")).unwrap();
+            }
+            assert_eq!(marks(), 0, "{how}");
+        }
+    }
+
+    #[test]
     fn files_are_opened_anew_once_a_server_was_listed_or_unlisted() {
         for how in ["forget", "trash", "relist"] {
             let (temp, _runtime, backend) = core();
