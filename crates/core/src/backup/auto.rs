@@ -24,8 +24,8 @@ use windows_sys::Win32::System::Threading::{
 use super::keep::{MayGo, Weighed, Weight, removable};
 use super::moment::{Moment, reached};
 use super::pieces::{
-    self, PIECE, Packer, Writer, hold_folder, is_unfinished, make_folder, refuse_link, remove_held,
-    unwritten,
+    self, PIECE, Packer, PieceFile, Writer, hold_folder, is_unfinished, make_folder, refuse_link,
+    remove_held, unwritten,
 };
 use super::place::BadPlace;
 use super::place::Home;
@@ -95,6 +95,10 @@ struct List {
     /// Each before those in it.
     dirs: Vec<String>,
     files: Vec<Listed>,
+    /// The hash its file began with when it was read, which tells it from any
+    /// other list. Empty of one that was not read.
+    #[serde(skip)]
+    hash: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -175,6 +179,7 @@ impl List {
             game: self.game.clone(),
             new_bytes: self.new_bytes,
             whole_bytes: self.whole_bytes(),
+            hash: self.hash.clone(),
         }
     }
 
@@ -199,7 +204,8 @@ impl List {
         if hex(&Sha256::digest(body)).as_bytes() != hash {
             return None;
         }
-        let list: List = serde_json::from_slice(body).ok()?;
+        let mut list: List = serde_json::from_slice(body).ok()?;
+        list.hash = String::from_utf8_lossy(hash).into_owned();
         let sound = list.schema == SCHEMA && list.at <= MAX_MILLIS && list.unsound().is_none();
         sound.then_some(list)
     }
@@ -217,6 +223,8 @@ struct Head {
     game: String,
     new_bytes: u64,
     whole_bytes: u64,
+    /// As `List::hash`.
+    hash: String,
 }
 
 impl Head {
@@ -470,6 +478,7 @@ impl Home {
                     new_bytes: 0,
                     dirs,
                     files,
+                    hash: String::new(),
                 };
                 // Such a list would be refused when it is read, the whole backup with it.
                 if let Some(name) = list.unsound() {
@@ -724,6 +733,27 @@ impl Home {
         std::fs::remove_file(&path).map_err(|error| failed(&path, error))
     }
 
+    /// [`Home::delete_auto`] of one that `known` has read and that someone decided
+    /// by that to delete. It is looked at once more itself before: it goes only
+    /// if it is still the very list that was read. Another one under its name
+    /// is [`Error::UnknownBackup`] and stays, and nothing is known any more.
+    pub fn delete_auto_known(&self, known: &mut Known, id: &str) -> Result<()> {
+        let _changing = self.change();
+        let _held = self.hold_auto()?;
+        let path = self.existing(id)?;
+        if self.is_kept(id) {
+            return Err(Error::BackupKept);
+        }
+        let is_read = |list: List| known.has_read(id, &list.hash);
+        if !read_list(&path, id).is_ok_and(is_read) {
+            known.read = None;
+            return Err(Error::UnknownBackup(id.to_string()));
+        }
+        std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
+        known.deleted(id);
+        Ok(())
+    }
+
     pub fn keep_auto(&self, id: &str, kept: bool) -> Result<()> {
         let _changing = self.change();
         let _held = self.hold_auto()?;
@@ -782,6 +812,13 @@ impl Home {
             .chain(found.unfinished)
             .chain(unfinished)
             .collect();
+        self.remove(&to_go, freed);
+        Ok(())
+    }
+
+    /// Removes these files, which are of the app's and of no backup, and adds
+    /// what that freed to `freed`.
+    fn remove(&self, to_go: &[(PathBuf, u64)], freed: &mut u64) {
         let sizes: HashMap<&Path, u64> = to_go
             .iter()
             .map(|(path, bytes)| (path.as_path(), *bytes))
@@ -798,7 +835,6 @@ impl Home {
             }
             reached(Moment::PieceDeleted);
         });
-        Ok(())
     }
 
     pub(super) fn change(&self) -> MutexGuard<'_, ()> {
@@ -1037,9 +1073,15 @@ impl Home {
         Ok(self.weigh_heads(&read.there().map(|(_, head)| head).collect::<Vec<_>>()))
     }
 
-    /// [`Home::sweep`] by what `known` has read of the lists: a piece goes if
-    /// none of the lists that were read and are still there uses it. The rules
-    /// are those of `sweep`, and what is among the pieces is looked at now.
+    /// [`Home::sweep`] for whoever has `known`. What that has read of the lists
+    /// only tells whether there is a piece to remove: one that none of the
+    /// lists that were read and are still there uses. If there is none, no list
+    /// is read. If there is, all lists are read afresh right before, with the
+    /// folders held, as `sweep` reads them, and only what that reading finds
+    /// unused too goes; if one cannot be read then, nothing goes. So a piece
+    /// never goes by what was read earlier alone, whatever was done to the
+    /// lists since. The rules are those of `sweep`, and what is among the
+    /// pieces is looked at now.
     pub fn sweep_known(&self, known: &mut Known) -> Result<u64> {
         let _changing = self.change();
         // The pieces are tidied whatever is wrong with the folder of the whole ones.
@@ -1061,7 +1103,32 @@ impl Home {
                 .zip(&there)
                 .any(|(users, there)| users & there != 0)
         };
-        self.remove_unused(&is_used, unfinished, &mut freed)?;
+        let found = pieces::look(&self.pieces_dir())?;
+        let unused = found.pieces.into_iter();
+        let mut unused: Vec<PieceFile> = unused.filter(|piece| !is_used(&piece.id)).collect();
+        if !unused.is_empty() {
+            // Only of those that may go is it noted who uses them now.
+            let asked: HashSet<PieceId> = unused.iter().map(|piece| piece.id).collect();
+            let mut used = HashSet::new();
+            let lists = self.scan(|_, list| {
+                used.extend(list.pieces().filter(|piece| asked.contains(piece)));
+            })?;
+            if lists.unreadable > 0 || !used.is_empty() {
+                // The lists are not what was read of them.
+                known.read = None;
+            }
+            if lists.unreadable > 0 {
+                return Ok(freed);
+            }
+            unused.retain(|piece| !used.contains(&piece.id));
+        }
+        let to_go: Vec<(PathBuf, u64)> = unused
+            .into_iter()
+            .map(|piece| (piece.path, piece.bytes))
+            .chain(found.unfinished)
+            .chain(unfinished)
+            .collect();
+        self.remove(&to_go, &mut freed);
         Ok(freed)
     }
 
@@ -1224,17 +1291,29 @@ fn bits(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
 /// ([`Known::deleted`]), a list has come, gone or been written to, and all are
 /// read again: then it is as if each of these had read them itself, as they
 /// did before. A list that changed without its size or its times showing it
-/// is not found out. What was read of it before is then what counts, so the
-/// pieces it needed when it could be read stay.
+/// is not found out by that. So nothing is deleted by this alone: a list goes
+/// only if it is still the one that was read ([`Home::delete_auto_known`]), and
+/// a piece only if a reading of all lists right before finds it unused too
+/// ([`Home::sweep_known`]).
 #[derive(Default)]
 pub struct Known {
     read: Option<AllRead>,
 }
 
 impl Known {
+    /// Whether the list of the backup `id` was read with this hash, and is not
+    /// deleted since.
+    fn has_read(&self, id: &str, hash: &str) -> bool {
+        let Some(read) = &self.read else {
+            return false;
+        };
+        let mut there = read.there();
+        !hash.is_empty() && there.any(|(_, head)| head.id == id && head.hash == hash)
+    }
+
     /// The automatic backup `id` was deleted by whoever has this, and is not
     /// among them any more.
-    pub fn deleted(&mut self, id: &str) {
+    fn deleted(&mut self, id: &str) {
         let place = self.read.as_ref().and_then(|read| {
             let mut heads = read.lists.readable.iter();
             heads.position(|head| head.id == id)
@@ -1850,6 +1929,7 @@ impl Home {
             worlds: vec!["world".to_string()],
             all_read: at,
             new_bytes: 0,
+            hash: String::new(),
             dirs: vec!["world".to_string(), "world/region".to_string()],
             files: files
                 .into_iter()
@@ -2045,15 +2125,13 @@ mod tests {
     fn tidy_known(home: &Home, now: SystemTime, limit: u64) -> (u64, Option<Weight>) {
         let mut known = Known::default();
         for id in too_old(&home.weigh_readable_known(&mut known).unwrap(), now, 14) {
-            home.delete_auto(&id).unwrap();
-            known.deleted(&id);
+            home.delete_auto_known(&mut known, &id).unwrap();
         }
         let mut freed = home.sweep_known(&mut known).unwrap();
         let weight = home.weight_known(&mut known).unwrap();
         if let Some(weight) = &weight {
             for id in weight.over(0, limit) {
-                home.delete_auto(&id).unwrap();
-                known.deleted(&id);
+                home.delete_auto_known(&mut known, &id).unwrap();
             }
             freed += home.sweep_known(&mut known).unwrap();
         }
@@ -2078,8 +2156,15 @@ mod tests {
             let once = reads(|| tidied = Some(tidy_known(&new, now, limit)));
             assert_eq!(tidied, expected, "{limit}");
             assert_eq!(there(&new), there(&old), "{limit}");
-            // Each of the six once, where they were read three times and more.
-            assert_eq!(once, 6, "{limit}");
+            // Each of the six once to decide by. Then each that goes once more
+            // itself, and those that are left before pieces go: after the two
+            // that are too old, and after those that go for the room.
+            let expected = match limit {
+                u64::MAX => 6 + 2 + 4,
+                0 => 6 + 2 + 4 + 2 + 2,
+                _ => 6 + 2 + 4 + 1 + 3,
+            };
+            assert_eq!(once, expected, "{limit}");
             assert!(many >= 6 + 4 + 4, "{many}");
 
             // The first and the third were too old, and the one that is kept stays.
@@ -2092,6 +2177,73 @@ mod tests {
                 _ => assert_eq!(pieces, pieces_of(&[2, 3, 5, 6, 7])),
             }
         }
+    }
+
+    /// As a copy from outside can do it, between the reading and the removing.
+    #[test]
+    fn a_list_exchanged_under_the_same_name_size_and_times_keeps_its_pieces() {
+        use std::fs::FileTimes;
+        use std::os::windows::fs::FileTimesExt as _;
+
+        let (dir, beside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let now = SystemTime::now();
+        let (home, ids) = made_up(dir.path(), now);
+        let has = |number: u8| there(&home).1.contains(&piece(number).to_string());
+        let mut known = Known::default();
+        let all = home.weigh_readable_known(&mut known).unwrap();
+
+        // The fourth, which stays, now uses the piece that only the first used,
+        // which is too old.
+        let other = Home::create(&beside.path().join("backups"), &a_server(beside.path()));
+        let other = other.unwrap();
+        let files = vec![(
+            "world/region/r.4.0.mca".to_string(),
+            vec![piece(1), piece(5)],
+        )];
+        let same = other.make_up(now - 2 * DAY, 4, files);
+        assert_eq!(same, ids[3]);
+        let path = home.list_path(&ids[3]);
+        let before = std::fs::metadata(&path).unwrap();
+        let exchanged = std::fs::read(other.list_path(&same)).unwrap();
+        assert_eq!(exchanged.len() as u64, before.len());
+        std::fs::write(&path, exchanged).unwrap();
+        let times = FileTimes::new()
+            .set_created(before.created().unwrap())
+            .set_modified(before.modified().unwrap());
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_times(times).unwrap();
+        drop(file);
+
+        for id in too_old(&all, now, 14) {
+            home.delete_auto_known(&mut known, &id).unwrap();
+        }
+        let freed = home.sweep_known(&mut known).unwrap();
+        assert!(has(1), "a piece that a backup needs is gone");
+        // What neither reading has in use goes.
+        assert!(freed == 2 && !has(0));
+
+        // Nor does a list go that is another one than was decided about.
+        let mut known = Known::default();
+        assert!(home.weigh_readable_known(&mut known).is_ok());
+        let path = home.list_path(&ids[4]);
+        let before = std::fs::read(&path).unwrap();
+        let files = vec![(
+            "world/region/r.5.0.mca".to_string(),
+            vec![piece(5), piece(7)],
+        )];
+        let same = other.make_up(now - DAY, 5, files);
+        std::fs::write(&path, std::fs::read(other.list_path(&same)).unwrap()).unwrap();
+        let refused = home.delete_auto_known(&mut known, &ids[4]);
+        assert!(
+            matches!(refused, Err(Error::UnknownBackup(_))),
+            "{refused:?}"
+        );
+        assert!(path.exists());
+        // The one that was read does.
+        std::fs::write(&path, before).unwrap();
+        assert!(home.weigh_readable_known(&mut known).is_ok());
+        home.delete_auto_known(&mut known, &ids[4]).unwrap();
+        assert!(!path.exists());
     }
 
     /// A piece that a backup needs is not deleted by what was read before the
@@ -2116,15 +2268,19 @@ mod tests {
         assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 0);
         assert_eq!(freed, 0);
 
-        // It goes again, without a word.
+        // It goes again, without a word. All are read again, and once more as a
+        // piece is to go.
         std::fs::remove_file(home.list_path(&came)).unwrap();
-        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 6);
+        assert_eq!(
+            reads(|| freed = home.sweep_known(&mut known).unwrap()),
+            6 + 6
+        );
         assert!(freed == 2 && !has(0));
 
-        // One is deleted by whoever tidies, who says so: nothing is read for it.
-        home.delete_auto(&ids[0]).unwrap();
-        known.deleted(&ids[0]);
-        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 0);
+        // One is deleted by whoever tidies: only those that are left are read
+        // before its piece goes.
+        home.delete_auto_known(&mut known, &ids[0]).unwrap();
+        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 5);
         assert!(freed == 2 && !has(1) && has(2));
         let mut weight = None;
         assert_eq!(reads(|| weight = home.weight_known(&mut known).unwrap()), 0);
