@@ -39,7 +39,7 @@ use self::grant::{Ask, Stop};
 use self::policy::{Pc, Seen};
 use crate::elevated::place::{is_plain_path, on_local_drive, resolved};
 use crate::elevated::{self, Ended};
-use crate::files::handles::{identity, is_link};
+use crate::files::handles::{identity, is_link, names_of};
 use crate::install::private;
 use crate::paths::Paths;
 use crate::places::{can_write, try_write};
@@ -607,9 +607,15 @@ pub fn make_private(folder: &Path) -> Result<()> {
 /// and administrators gets into it. Where the user owns it and others are let in,
 /// its rights are set anew; what is in a folder keeps its own.
 ///
-/// [`Error::UnsafeFolder`] for a link, and for what others get into and is not the
-/// user's. Nothing for what is not there, and on a drive that keeps no rights.
+/// [`Error::UnsafeFolder`] for a link, for a file that has a second name, for what
+/// is on a drive that keeps no rights, and for what others get into and is not the
+/// user's. None of those is changed. Nothing for what is not there.
 pub fn keep_closed(path: &Path) -> Result<()> {
+    keep_closed_on(path, private::keeps_access)
+}
+
+/// [`keep_closed`], on the drive that `keeps` tells of: the tests have their own.
+fn keep_closed_on(path: &Path, keeps: fn(&File) -> std::io::Result<bool>) -> Result<()> {
     let failed = |source| Error::Io {
         path: path.to_path_buf(),
         source,
@@ -620,7 +626,8 @@ pub fn keep_closed(path: &Path) -> Result<()> {
         Err(error) => return Err(failed(error)),
     };
     let user = private::User::current().map_err(failed)?;
-    if closed(path, &open, &user)? {
+    let closed = |open: &File| is_closed(path, open, &user, keeps);
+    if closed(&open)? {
         return Ok(());
     }
     // Only what is the user's is changed, through the handle it was seen by.
@@ -628,7 +635,7 @@ pub fn keep_closed(path: &Path) -> Result<()> {
         return Err(Error::UnsafeFolder(path.to_path_buf()));
     }
     let open = open_to_look(path, WRITE_DAC).map_err(failed)?;
-    if !closed(path, &open, &user)? {
+    if !closed(&open)? {
         if !private::owned_by_user(open.as_raw_handle()).map_err(failed)? {
             return Err(Error::UnsafeFolder(path.to_path_buf()));
         }
@@ -638,7 +645,7 @@ pub fn keep_closed(path: &Path) -> Result<()> {
         let list = new.dacl().map_err(failed)?;
         list::write(&open, list, SE_DACL_PROTECTED).map_err(failed)?;
     }
-    if closed(path, &open, &user)? {
+    if closed(&open)? {
         Ok(())
     } else {
         Err(Error::UnsafeFolder(path.to_path_buf()))
@@ -653,17 +660,23 @@ fn open_to_look(path: &Path, more: u32) -> std::io::Result<File> {
         .open(path)
 }
 
-/// Whether nobody else gets in. A link is refused at once.
-fn closed(path: &Path, open: &File, user: &private::User) -> Result<bool> {
+/// Whether nobody else gets in. What can never be closed is refused at once: a
+/// link, a file with a second name, by which it is reached from elsewhere and
+/// changed with this one, and what is on a drive that keeps no rights.
+fn is_closed(
+    path: &Path,
+    open: &File,
+    user: &private::User,
+    keeps: fn(&File) -> std::io::Result<bool>,
+) -> Result<bool> {
     let failed = |source| Error::Io {
         path: path.to_path_buf(),
         source,
     };
-    if is_link(&open.metadata().map_err(failed)?) {
+    let found = open.metadata().map_err(failed)?;
+    let second_name = !found.is_dir() && names_of(open).map_err(failed)? > 1;
+    if is_link(&found) || second_name || !keeps(open).map_err(failed)? {
         return Err(Error::UnsafeFolder(path.to_path_buf()));
-    }
-    if !private::keeps_access(open).map_err(failed)? {
-        return Ok(true);
     }
     let access = private::Descriptor::of(open).map_err(failed)?;
     Ok(access.lets_others(0, user))
@@ -1371,5 +1384,44 @@ mod tests {
         let theirs = Path::new(&system).join(r"System32\notepad.exe");
         assert!(matches!(keep_closed(&theirs), Err(Error::UnsafeFolder(_))));
         keep_closed(&temp.path().join("nothing")).unwrap();
+    }
+
+    /// Also the second name is one of the file, whatever folder it is in: its
+    /// rights would change with this one's, and what is kept in it could be read
+    /// there.
+    #[test]
+    fn a_file_with_a_second_name_is_neither_changed_nor_taken() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("own");
+        make_private(&folder).unwrap();
+        let file = folder.join("file");
+        std::fs::write(&file, "kept").unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::hard_link(&file, &elsewhere).unwrap();
+        // As closed as a new one, and yet not taken.
+        keep_closed(&folder).unwrap();
+        assert!(matches!(keep_closed(&file), Err(Error::UnsafeFolder(_))));
+        let_in(&file, "*S-1-1-0:F");
+        let before = access_of(&elsewhere);
+        assert!(others(&before));
+        assert!(matches!(keep_closed(&file), Err(Error::UnsafeFolder(_))));
+        assert_eq!(access_of(&elsewhere), before);
+        // A folder counts otherwise, with folders in it.
+        std::fs::create_dir(folder.join("inner")).unwrap();
+        keep_closed(&folder).unwrap();
+    }
+
+    #[test]
+    fn what_is_on_a_drive_that_keeps_no_rights_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("own");
+        make_private(&folder).unwrap();
+        let file = folder.join("file");
+        std::fs::write(&file, "kept").unwrap();
+        for path in [&folder, &file] {
+            let kept = keep_closed_on(path, |_| Ok(false));
+            assert!(matches!(kept, Err(Error::UnsafeFolder(_))), "{path:?}");
+        }
+        keep_closed_on(&temp.path().join("nothing"), |_| Ok(false)).unwrap();
     }
 }
