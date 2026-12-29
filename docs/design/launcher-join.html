@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- One file, nothing from outside. The real page reads the link after # and neither stores nor sends it;
+     in this draft # chooses the state, and the row .hint with its script part is only of the draft. -->
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><meta name="color-scheme" content="dark"><title>마인크래프트 서버 초대</title>
+<style>
+:root{color-scheme:dark;--main:#101113;--card:#1e1f23;--raised:#313238;--over:#3d3e45;--text:#f3f3f4;--dim:#a0a1a8;--accent:#3d5ff0;--bar:#5b7bff;--run:#7fdb92}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;box-sizing:border-box;background:var(--main);color:var(--text);font:400 15px/23px Pretendard,'Malgun Gothic','Apple SD Gothic Neo',system-ui,sans-serif;display:flex;flex-direction:column}
+main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;padding:40px 16px;width:100%}
+h1{margin:0;font-size:24px;line-height:32px;font-weight:700;letter-spacing:-.02em;text-align:center;word-break:keep-all}
+.card{width:100%;max-width:430px;background:var(--card);border-radius:14px;padding:10px 18px}
+.step{display:flex;align-items:center;gap:14px;min-height:64px}.step b{flex:1;font-weight:600}
+.no{width:28px;height:28px;border-radius:50%;background:var(--raised);display:grid;place-items:center;font-weight:600;font-size:14px;flex:none}.no.ok{color:var(--run)}
+button{font:inherit;font-weight:600;color:var(--text);border:0;border-radius:9px;height:40px;padding:0 18px;background:var(--raised);cursor:pointer;white-space:nowrap;transition:background .12s}button:hover{background:var(--over)}
+button.main{background:var(--accent);color:#fff}button.main:hover{background:#3352db}button:focus-visible{outline:2px solid var(--bar);outline-offset:2px}
+.say{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;width:100%;max-width:430px;min-height:46px;padding:0 18px;word-break:keep-all}.say span{flex:1 1 220px}.say.mid{justify-content:center;text-align:center}.say.mid span{flex:0 1 auto}
+.in{animation:in .2s cubic-bezier(.2,0,0,1)}@keyframes in{from{opacity:0;transform:translateY(8px)}}
+footer{color:var(--dim);font-size:13px;text-align:center;padding:0 16px 24px}[hidden]{display:none!important}
+.still *{animation:none!important;transition:none!important}@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.hint{display:flex;flex-wrap:wrap;gap:4px;padding:0 0 8px;background:#fff}.hint button{font-size:13px;font-weight:500;height:29px;padding:0 9px;border-radius:7px;background:#ececec;color:#222}.hint button[aria-pressed=true]{background:#222;color:#fff}
+.narrow main,.narrow footer{max-width:360px;margin:0 auto}
+</style></head><body>
+<div class="hint" role="group" aria-label="시안의 상태"></div>
+<main><h1 id="t"></h1><div class="card" id="steps"><div class="step"><span class="no" id="n1">1</span><b>런처 받기</b><button id="get">받기</button></div><div class="step"><span class="no">2</span><b>런처 열기</b><button id="open">열기</button></div></div>
+<div class="say" id="say" role="status"></div></main><footer>마인크래프트의 공식 제품이 아닙니다</footer>
+<script>
+const $=s=>document.querySelector(s);let st='first';
+const T={first:'마인크래프트 서버에 초대받았습니다',got:0,opened:0,failed:0,phone:'PC에서 열어 주세요',bad:'초대 링크가 아닙니다'};
+const COPY='<button id="cp">링크 복사</button>';
+const SAY={first:'',got:'<span>설치가 끝나면 [열기]를 누르세요</span>',opened:'<span>브라우저가 물으면 열기를 허용하세요</span>',failed:'<span>안 열리면 런처의 [+]에 링크를 넣으세요</span>'+COPY,phone:COPY.replace('id="cp"','id="cp" class="main"'),bad:'<span>서버 주인에게 링크를 다시 받으세요</span>'};
+const show=s=>{st=s;const got=s==='got'||s==='opened'||s==='failed';$('#t').textContent=T[s]||T.first;$('#steps').hidden=s==='phone'||s==='bad';
+$('#n1').textContent=s==='got'?'✓':'1';$('#n1').className='no'+(s==='got'?' ok':'');$('#get').className=got?'':'main';$('#open').className=got?'main':'';
+const y=$('#say');y.className='say in'+(s==='phone'||s==='bad'?' mid':'');y.innerHTML=SAY[s];if($('#cp'))$('#cp').onclick=e=>{e.target.textContent='복사했습니다';setTimeout(()=>e.target.textContent='링크 복사',2000)};
+document.body.classList.toggle('narrow',s==='phone');hint()};
+// The real page starts the download, and opens oli-launcher:… ; it stays in sight when no launcher took it.
+$('#get').onclick=()=>show('got');$('#open').onclick=()=>{show('opened');setTimeout(()=>st==='opened'&&show('failed'),2500)};
+const H=[['first','처음'],['got','받기를 누른 뒤'],['opened','열기를 누른 뒤'],['failed','열리지 않을 때'],['phone','휴대폰'],['bad','잘못된 링크']];
+const hint=()=>{const h=$('.hint');if(!h.children.length)h.innerHTML=H.map(([k,n])=>'<button data-s="'+k+'">'+n+'</button>').join('');for(const b of h.children){b.setAttribute('aria-pressed',b.dataset.s===st);b.onclick=()=>show(b.dataset.s)}};
+const hs=location.hash.slice(1).split(',');if(hs.includes('still'))document.body.classList.add('still');show(H.some(x=>x[0]===hs[0])?hs[0]:'first');
+</script></body></html>
