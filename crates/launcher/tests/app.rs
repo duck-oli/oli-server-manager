@@ -1529,8 +1529,8 @@ fn a_record_is_read_once_and_its_button_says_that_it_is(cx: &mut TestAppContext)
     run.click(cx, "기록 보기");
     let reads = "기록을 읽는 중";
     assert!(run.names(cx).iter().any(|name| name == reads));
-    assert!(run.disabled(cx, reads) && run.disabled(cx, "기록 복사"));
-    run.click(cx, reads);
+    assert!(run.disabled(cx, "기록 보기") && run.disabled(cx, "기록 복사"));
+    run.click(cx, "기록 보기");
     run.click(cx, "기록 복사");
     assert_eq!(run.asked(), ["log"]);
     run.desk.reads.send_replace(false);
@@ -1644,7 +1644,8 @@ fn the_memory_and_the_options_are_those_recommended_until_they_are_set(cx: &mut 
 /// Each way out of the field keeps what can be used.
 #[gpui_kit::test]
 fn a_jvm_option_is_kept_however_the_field_is_left(cx: &mut TestAppContext) {
-    let ways: [(&str, fn(&Run, &mut TestAppContext)); 5] = [
+    type Leave = fn(&Run, &mut TestAppContext);
+    let ways: [(&str, Leave); 5] = [
         ("the keyboard", |run, cx| run.press(cx, "tab")),
         ("another tab", |run, cx| run.click(cx, "모드")),
         ("another server", |run, cx| {
@@ -1728,9 +1729,9 @@ fn each_server_keeps_its_tab_and_each_list_its_place(cx: &mut TestAppContext) {
     }
     run.click(cx, "설정");
     run.click(cx, "참나무 마을, 꺼짐");
-    assert!(!run.shows(cx, "서버 빼기"));
+    assert!(!run.shows(cx, "목록에서 빼기"));
     run.click(cx, "모드 실험실, 켜짐");
-    assert!(run.shows(cx, "서버 빼기"));
+    assert!(run.shows(cx, "목록에서 빼기"));
 }
 
 /// Something can begin for it while the question stands there.
@@ -2472,7 +2473,7 @@ fn a_press_that_began_on_another_offer_is_no_answer(cx: &mut TestAppContext) {
 fn a_press_on_a_button_that_becomes_another_does_nothing(cx: &mut TestAppContext) {
     for (from, to, button) in [
         ("away", "updatefail", "다시 시도"),
-        ("away", "shutout", "다시 시도"),
+        ("away", "blocked", "다시 시도"),
         ("browser", "check", "취소"),
         ("none-away", "none-updatefail", "다시 시도"),
     ] {

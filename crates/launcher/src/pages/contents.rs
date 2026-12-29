@@ -13,7 +13,7 @@ use std::{
 use gpui_kit::{
     AnyElement, App, Context, Div, ExternalPaths, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point,
-    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, base::ElementExt as _, div, point, prelude::FluentBuilder as _,
 };
 use mcsm_link::{File, Pack, Place, Source};
@@ -197,6 +197,8 @@ enum Chosen {
 #[derive(Clone)]
 struct Row {
     title: String,
+    /// Of its tile: by the whole title, as on the page of the manager.
+    ground: Rgba,
     /// The name of its file.
     name: String,
     /// By this its parts are told apart: of two files that have one name while they are
@@ -253,6 +255,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
         let reason = one.reason();
         Row {
             title: shown_name(&one.title).into(),
+            ground: color::tile_of(&one.title),
             name: one.name.clone(),
             key: {
                 let key = format!("{}#{}", one.name, one.at.mark());
@@ -297,6 +300,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
             is_new: is_new(file),
             on: (!fit::must(file)).then(|| !of.own.is_off(place, &file.name)),
             title: shown_name(&file.title).into(),
+            ground: color::tile_of(&file.title),
             name: file.name.clone(),
             key: file.name.clone(),
             mine: None,
@@ -735,6 +739,7 @@ impl Shell {
         let focused = cursor && list.focus.is_focused(window) && window.last_input_was_keyboard();
         let Row {
             title,
+            ground,
             name,
             key,
             said: says,
@@ -751,7 +756,6 @@ impl Shell {
             Some(false) => tokens::OFF_OPACITY,
             Some(true) | None => 1.,
         };
-        let ground = color::tile_of(&title);
         let is_on = match on {
             Some(true) => ", 켜짐",
             Some(false) => ", 꺼짐",
