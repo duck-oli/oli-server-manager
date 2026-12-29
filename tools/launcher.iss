@@ -1,0 +1,251 @@
+﻿; Makes the installer of the launcher. `tools/release.py --launcher` calls it:
+;
+;     ISCC /DVersion=0.3.0 /DExe=<the exe> /O<folder> tools\launcher.iss
+;
+; Setup is for the user alone and never asks for an administrator. There is no folder
+; to choose: the program goes to `%LOCALAPPDATA%\Programs\oli launcher`, and what the
+; launcher keeps is always in `%LOCALAPPDATA%\oli-launcher`, see `paths.rs` of the
+; launcher. `oli-launcher:` is registered for this user, by which the page of a link
+; opens the launcher, and goes with it.
+;
+; The removal asks what goes with the launcher. Without windows all of it stays. To try
+; it out beside the real one, give another /DAppId, /DAppName and /DSetupName. Such a
+; one leaves `oli-launcher:` alone, but its removal asks about the same folder.
+
+#ifndef Version
+  #error Give the version: /DVersion=0.1.0
+#endif
+#ifndef Exe
+  #error Give the exe: /DExe=C:\...\oli-launcher.exe
+#endif
+#define ExeName "oli-launcher.exe"
+#ifdef AppId
+  ; Another app beside the real one.
+  #define TryOut
+#endif
+#ifndef AppId
+  ; Never another one: Windows would take the next version for another app.
+  #define AppId "57453D5D-B9FE-49F1-B4D2-BA3264D6F32C"
+#endif
+#ifndef AppName
+  #define AppName "oli launcher"
+#endif
+#ifndef SetupName
+  #define SetupName "oli-launcher-setup"
+#endif
+
+[Setup]
+AppId={{{#AppId}}
+AppName={#AppName}
+AppVersion={#Version}
+AppVerName={#AppName}
+AppPublisher=duck-oli
+AppPublisherURL=https://github.com/duck-oli/oli-server-manager
+VersionInfoVersion={#Version}
+OutputBaseFilename={#SetupName}
+; The manager's icon for now, as the launcher's exe has it.
+SetupIconFile=..\crates\manager\assets\app.ico
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+DefaultDirName={autopf}\{#AppName}
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+UninstallDisplayName={#AppName}
+UninstallDisplayIcon={app}\{#ExeName}
+; As `plain_name` in `single.rs`. The user ends the launcher, setup never does.
+AppMutex=oli-launcher-running
+SetupMutex={#SetupName}
+CloseApplications=no
+RestartApplications=no
+WizardStyle=modern
+Compression=lzma2/max
+
+[Languages]
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+
+[Messages]
+SetupAppRunningError=%1이(가) 켜져 있습니다.%n%n런처를 끝낸 뒤 확인을 누르세요.
+UninstallAppRunningError=%1이(가) 켜져 있습니다.%n%n런처를 끝낸 뒤 확인을 누르세요.
+WizardSelectTasks=바로가기
+SelectTasksDesc=시작 메뉴에는 항상 만듭니다.
+SelectTasksLabel2=
+FinishedHeadingLabel=설치했습니다
+FinishedLabelNoIcons=
+FinishedLabel=
+ClickFinish=
+
+[Tasks]
+Name: "desktop"; Description: "바탕 화면에 바로가기 만들기"; Flags: unchecked
+
+[Files]
+Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktop
+
+[Registry]
+; What the page of a link opens. The launcher takes one argument, so the address is in
+; quotes of its own.
+#ifndef TryOut
+Root: HKCU; Subkey: "Software\Classes\oli-launcher"; ValueType: string; ValueData: "URL:{#AppName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\oli-launcher"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\oli-launcher\DefaultIcon"; ValueType: string; ValueData: """{app}\{#ExeName}"",0"
+Root: HKCU; Subkey: "Software\Classes\oli-launcher\shell\open\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+#endif
+
+[Run]
+Filename: "{app}\{#ExeName}"; Description: "런처 켜기"; Flags: nowait postinstall skipifsilent
+
+[Code]
+var
+  RemoveDownloads, RemoveRecords, RemoveGames: Boolean;
+
+{ Removing }
+
+function Choice(Form: TSetupForm; Top: Integer; Caption: String; Checked: Boolean): TNewCheckBox;
+begin
+  Result := TNewCheckBox.Create(Form);
+  Result.Parent := Form;
+  Result.SetBounds(ScaleX(20), ScaleY(Top), ScaleX(380), ScaleY(20));
+  Result.Caption := Caption;
+  Result.Checked := Checked;
+end;
+
+{ The one question. False if the user wants the launcher to stay. }
+function AskWhatGoes(): Boolean;
+var
+  Form: TSetupForm;
+  Title, Path: TNewStaticText;
+  Downloads, Records, Games: TNewCheckBox;
+  Go, Stay: TNewButton;
+begin
+  Form := CreateCustomForm(ScaleX(420), ScaleY(196), False, True);
+  try
+    Form.Caption := '{#AppName} 제거';
+    Title := TNewStaticText.Create(Form);
+    Title.Parent := Form;
+    Title.SetBounds(ScaleX(20), ScaleY(18), ScaleX(380), ScaleY(18));
+    Title.Caption := '함께 지울 것을 고르세요.';
+
+    Downloads := Choice(Form, 46, '게임 파일과 Java', RemoveDownloads);
+    Records := Choice(Form, 72, '설정, 서버 목록, 로그인', RemoveRecords);
+    Games := Choice(Form, 98, '게임 폴더 (월드, 설정, 내 모드)', RemoveGames);
+
+    Path := TNewStaticText.Create(Form);
+    Path.Parent := Form;
+    Path.SetBounds(ScaleX(20), ScaleY(124), ScaleX(380), ScaleY(18));
+    Path.Caption := '%LOCALAPPDATA%\oli-launcher';
+    Path.Enabled := False;
+
+    Go := TNewButton.Create(Form);
+    Go.Parent := Form;
+    Go.SetBounds(ScaleX(224), ScaleY(154), ScaleX(84), ScaleY(26));
+    Go.Caption := '제거';
+    Go.ModalResult := mrOk;
+
+    Stay := TNewButton.Create(Form);
+    Stay.Parent := Form;
+    Stay.SetBounds(ScaleX(316), ScaleY(154), ScaleX(84), ScaleY(26));
+    Stay.Caption := '취소';
+    Stay.ModalResult := mrCancel;
+    Stay.Cancel := True;
+
+    Form.ActiveControl := Stay;
+    Result := Form.ShowModal() = mrOk;
+    RemoveDownloads := Downloads.Checked;
+    RemoveRecords := Records.Checked;
+    RemoveGames := Games.Checked;
+  finally
+    Form.Free();
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  RemoveDownloads := False;
+  RemoveRecords := False;
+  RemoveGames := False;
+  { Without anyone to ask, all of the launcher's folder stays. }
+  if UninstallSilent() then
+    exit;
+  { What can be fetched again. What the friend made goes only if chosen. }
+  RemoveDownloads := True;
+  Result := AskWhatGoes();
+end;
+
+{ Whether `Path` is a link to another place, such as a junction the friend made. }
+function IsLink(Path: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Found) then
+  try
+    { FILE_ATTRIBUTE_REPARSE_POINT }
+    Result := (Found.Attributes and $400) <> 0;
+  finally
+    FindClose(Found);
+  end;
+end;
+
+{ Removes a folder with all in it, but nothing that a link leads to: the link stays, and
+  so do the folders around it. `saves` in a game folder can be a link to the worlds of
+  the friend's own Minecraft. }
+procedure Clear(Path: String);
+var
+  Found: TFindRec;
+  Below: String;
+begin
+  if IsLink(Path) then
+    exit;
+  if FindFirst(Path + '\*', Found) then
+  try
+    repeat
+      if (Found.Name <> '.') and (Found.Name <> '..') then
+      begin
+        Below := Path + '\' + Found.Name;
+        { FILE_ATTRIBUTE_DIRECTORY. Of a link to a file, only the link goes. }
+        if (Found.Attributes and $10) <> 0 then
+          Clear(Below)
+        else
+          DeleteFile(Below);
+      end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  RemoveDir(Path);
+end;
+
+function Data(): String;
+begin
+  Result := ExpandConstant('{localappdata}\oli-launcher');
+end;
+
+{ Removes one folder of the launcher's. }
+procedure Gone(Name: String);
+begin
+  if not IsLink(Data()) then
+    Clear(Data() + '\' + Name);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep <> usPostUninstall then
+    exit;
+  if RemoveDownloads then Gone('minecraft');
+  if RemoveDownloads then Gone('java');
+  if RemoveDownloads then Gone('cache');
+  if RemoveDownloads then Gone('tmp');
+  if RemoveRecords then Gone('state');
+  if RemoveRecords then Gone('log');
+  if RemoveGames then Gone('games');
+  { Only if nothing is left in it. }
+  if not IsLink(Data()) then
+    RemoveDir(Data());
+end;

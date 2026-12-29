@@ -161,6 +161,22 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 - Spigot을 만들 때 BuildTools는 `%USERPROFILE%\.m2`에 라이브러리를 약 170MB 받아 두고, `%USERPROFILE%\.config\jgit\config`에 설정 몇 줄을 적습니다. 앱은 이 둘을 지우지 않습니다. Maven이나 JGit을 쓰는 다른 프로그램이 없으면 지워도 됩니다. Spigot을 다시 만들면 또 생깁니다.
 - 받은 파일은 제공하는 곳이 알려준 해시와 비교하고, 다르면 버립니다. BuildTools는 해시가 공개되지 않아 비교하지 못합니다. 만들어진 Spigot의 해시가 다르거나 비교할 값이 없으면 알려줍니다.
 
+### 친구가 쓰는 런처 (아직 공개 전)
+
+런처(oli launcher)는 다음에 연결합니다.
+
+| 누구에게 | 무엇을 |
+|---|---|
+| 서버 주인의 PC | 서버 목록, 콘텐츠 목록과 파일, 게임과 음성 접속. 마인크래프트 닉네임과 UUID를 보냅니다 |
+| iroh의 찾기 서비스와 중계 (`dns.iroh.link`, `*.relay.n0.iroh.link`) | 서버 주인의 PC를 찾고, 바로 이어지지 않으면 암호화된 내용을 중계합니다. 중계와 찾기 서비스는 내 IP 주소를 볼 수 있습니다 |
+| Microsoft, Xbox, Minecraft (`login.microsoftonline.com`, `user.auth.xboxlive.com`, `xsts.auth.xboxlive.com`, `api.minecraftservices.com`) | 로그인. 비밀번호는 브라우저의 Microsoft 화면에만 넣습니다 |
+| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `libraries.minecraft.net`, `resources.download.minecraft.net`), Adoptium | 게임 파일과 Java |
+| Fabric, Quilt, Forge, NeoForge | 모드 로더 |
+| Modrinth (`api.modrinth.com`, `cdn.modrinth.com`) | 모드, 리소스팩, 셰이더 |
+
+- 직접 연결하면 서버 주인과 친구는 서로의 인터넷 주소를 알게 됩니다.
+- 초대 링크의 웹 페이지(`docs/pages/join`, 아직 올리지 않음)는 스스로 아무것도 요청하거나 저장하지 않습니다. 링크의 `#` 뒤는 웹 서버로 가지 않습니다. [받기]를 누르면 GitHub에서 설치 파일을 받습니다.
+
 ## 앱에 넣은 것과 라이선스
 
 | 넣은 것 | 라이선스 | 라이선스 파일 |
@@ -172,6 +188,9 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 | 네트워크를 재는 Java 도구 `net-agent.jar` | 이 앱의 것. 소스는 [crates/core/agent](crates/core/agent). 다른 라이브러리는 들어 있지 않습니다 | |
 | 화면을 그리는 `gpui-kit` 1.1.0 | Apache License 2.0 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 | 그 밖의 Rust 라이브러리와 Rust 표준 라이브러리 | 저마다 다름 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
+| 런처가 서버 주인의 PC와 잇는 `iroh` 1.7.0 | MIT 또는 Apache License 2.0 | 아직 없음 |
+
+런처에만 든 라이브러리(`iroh`와 그것이 쓰는 것)의 이름과 라이선스 글은 아직 `THIRD-PARTY-NOTICES.txt`에 없습니다. 런처를 공개하기 전에 넣습니다.
 
 `THIRD-PARTY-NOTICES.txt`에는 앱에 들어간 글꼴, 아이콘, 라이브러리의 이름과 라이선스 글이 모두 있습니다. 앱 파일 안에도 들어 있어 앱 파일만 옮겨도 함께 갑니다. 구동기 설정의 [라이선스 보기]를 누르면 열립니다.
 

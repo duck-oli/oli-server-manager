@@ -5,6 +5,12 @@ draft.
     python tools/release.py --upload NOTES.md   also makes the draft release
     python tools/release.py --upload NOTES.md --prerelease
                                                 the same, marked as a pre-release
+    python tools/release.py --launcher          also builds the setup file of the
+                                                launcher, which is one more file of the
+                                                draft with --upload
+
+The page of a link, docs/pages/join, fetches the launcher's setup file from the newest
+release: once that page is out, every release needs --launcher.
 
 A draft is not seen by the apps that are out: they get the version once someone
 publishes it on GitHub. A pre-release they do not get even then, only who downloads it
@@ -35,6 +41,9 @@ KEY = Path.home() / ".oli-release" / "update-key.pk8"
 EXE = "oli-server-manager.exe"
 SETUP = "oli-server-manager-setup.exe"
 FILES = [SETUP, EXE, "update.json", "update.json.sig"]
+# The exe as `tools/launcher.iss` names it, and its setup file as the page of a link.
+LAUNCHER_EXE = "oli-launcher.exe"
+LAUNCHER_SETUP = "oli-launcher-setup.exe"
 # LOAD_LIBRARY_SEARCH_SYSTEM32, which `crates/manager/build.rs` sets.
 SYSTEM32_ONLY = 0x800
 
@@ -66,9 +75,9 @@ def check_source(tag):
         sys.exit(f"{tag} is there already")
 
 
-def build():
-    """The exe without the names of folders of this PC, and with what it needs of
-    the Visual C++ runtime in it."""
+def build(package):
+    """The exe of a package, without the names of folders of this PC, and with what it
+    needs of the Visual C++ runtime in it."""
     cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     flags = [
         f"--remap-path-prefix={cargo}=cargo",
@@ -83,9 +92,9 @@ def build():
     }
     # A folder nothing else is built into.
     target = ROOT / "target" / "release-only"
-    run("cargo", "build", "--release", "--locked", "--package", "mcsm-manager",
+    run("cargo", "build", "--release", "--locked", "--package", package,
         "--target-dir", str(target), env=env)
-    return target / "release" / "mcsm-manager.exe"
+    return target / "release" / f"{package}.exe"
 
 
 def inno():
@@ -98,14 +107,14 @@ def inno():
     sys.exit("Inno Setup 6 is not on this PC")
 
 
-def build_setup(compiler, number, out):
-    """The installer around the very exe that is signed."""
+def build_setup(compiler, number, out, script, exe, setup):
+    """The installer around the very exe that was checked."""
     # What an earlier run left must not be taken for this one.
-    (out / SETUP).unlink(missing_ok=True)
-    run(str(compiler), "/Q", f"/DVersion={number}", f"/DExe={out / EXE}", f"/O{out}",
-        str(ROOT / "tools" / "installer.iss"))
-    check_name(out / SETUP)
-    return hashlib.sha256((out / SETUP).read_bytes()).hexdigest()
+    (out / setup).unlink(missing_ok=True)
+    run(str(compiler), "/Q", f"/DVersion={number}", f"/DExe={out / exe}", f"/O{out}",
+        str(ROOT / "tools" / script))
+    check_name(out / setup)
+    return hashlib.sha256((out / setup).read_bytes()).hexdigest()
 
 
 def dll_flags(data):
@@ -145,11 +154,14 @@ def check_name(file):
             sys.exit(f"{file.name} holds the name of the user of this PC")
 
 
-def draft(tag, out, notes, digest, prerelease):
+def draft(tag, out, notes, digests, prerelease):
+    """`digests` are those of the setup files, by their names."""
     told = out / "notes.md"
-    told.write_text(f"{notes.read_text(encoding='utf-8-sig').rstrip()}\n\n"
-                    f"`{SETUP}` SHA-256: `{digest}`\n", encoding="utf-8")
-    run("gh", "release", "create", tag, *(str(out / name) for name in FILES),
+    listed = "".join(f"`{name}` SHA-256: `{digest}`\n" for name, digest in digests.items())
+    told.write_text(f"{notes.read_text(encoding='utf-8-sig').rstrip()}\n\n{listed}",
+                    encoding="utf-8")
+    files = FILES + [name for name in digests if name not in FILES]
+    run("gh", "release", "create", tag, *(str(out / name) for name in files),
         "--repo", REPO, "--target", ask("git", "rev-parse", "HEAD"), "--draft",
         *(["--prerelease"] if prerelease else []),
         "--title", tag, "--notes-file", str(told))
@@ -159,6 +171,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--upload", metavar="NOTES", type=Path)
     parser.add_argument("--prerelease", action="store_true")
+    parser.add_argument("--launcher", action="store_true")
     given = parser.parse_args()
     notes = given.upload
     if given.prerelease and not notes:
@@ -172,18 +185,24 @@ def main():
     tag = f"v{number}"
     if notes:
         check_source(tag)
-    exe = build()
+    exe = build("mcsm-manager")
     out = ROOT / "target" / "releases" / tag
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(exe, out / EXE)
     check(out / EXE)
     run("cargo", "run", "--quiet", "--locked", "--package", "mcsm-core", "--example",
         "sign_update", "--", "sign", str(KEY), str(out / EXE), number, str(out))
-    digest = build_setup(compiler, number, out)
+    digests = {SETUP: build_setup(compiler, number, out, "installer.iss", EXE, SETUP)}
+    if given.launcher:
+        shutil.copyfile(build("mcsm-launcher"), out / LAUNCHER_EXE)
+        check(out / LAUNCHER_EXE)
+        digests[LAUNCHER_SETUP] = build_setup(
+            compiler, number, out, "launcher.iss", LAUNCHER_EXE, LAUNCHER_SETUP)
     print(f"{tag} is in {out.relative_to(ROOT)}")
-    print(f"SHA-256 of {SETUP}: {digest}")
+    for name, digest in digests.items():
+        print(f"SHA-256 of {name}: {digest}")
     if notes:
-        draft(tag, out, notes, digest, given.prerelease)
+        draft(tag, out, notes, digests, given.prerelease)
         print("It is a draft: publish it on GitHub to give it to everyone.")
 
 
