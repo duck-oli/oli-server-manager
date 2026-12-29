@@ -302,7 +302,8 @@ impl ConnectionPage {
             .gap(size::ACTIONS_GAP)
             .mt(size::CARD_GAP)
             .py(size::REACH_FOOT_PAD)
-            .pr(size::REACH_FOOT_PAD)
+            // Its buttons end where those of the other cards do.
+            .pr(size::REACH_PAD)
             .pl(size::REACH_FOOT_PAD_LEFT)
             .child(
                 div()
