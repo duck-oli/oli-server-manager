@@ -446,7 +446,7 @@ async fn who_was_signed_out_meanwhile_signs_in_and_goes_on() {
     world.until(|shown| shown.login != Login::In).await;
     let line = world.line("lab");
     assert_eq!(line.big, Big::SignIn);
-    assert_eq!(line.text, "마이크로소프트 계정으로 로그인하세요");
+    assert_eq!(line.text, "마인크래프트를 산 계정으로 로그인하세요");
     assert!(!world.fake.calls().contains(&"fit lab".into()));
     world.press("lab");
     // Without another press.
@@ -475,7 +475,10 @@ async fn an_account_that_cannot_be_asked_is_asked_again() {
     world.fake.told(|told| told.sessions.push_back(Out::NoNet));
     world.press("lab");
     world.until(|shown| shown.doing.is_none()).await;
-    assert_eq!(world.text("lab"), "로그인을 확인할 수 없습니다");
+    assert_eq!(
+        world.text("lab"),
+        "인터넷이 안 돼 로그인을 확인할 수 없습니다"
+    );
     world.work.act(&id("lab"), &Act::Again);
     world.called("go oli_friend").await;
 }
@@ -494,14 +497,14 @@ async fn the_managers_are_told_who_plays() {
         server.card.as_mut().unwrap().let_in = Some(false)
     });
     world.rest().await;
-    assert!(world.text("lab").contains("화이트리스트"));
+    assert!(world.text("lab").contains("들여보내지 않았습니다"));
     world.work.act(&id("lab"), &Act::AskAgain);
     assert_eq!(world.managers.took(), ["me oli_friend"]);
     world.managers.change("lab", |server| {
         server.card.as_mut().unwrap().let_in = Some(true)
     });
     world.rest().await;
-    assert!(!world.text("lab").contains("화이트리스트"));
+    assert!(!world.text("lab").contains("들여보내지 않았습니다"));
 
     world.work.sign_out();
     let shown = world.until(|shown| shown.login == Login::Out(None)).await;
@@ -772,7 +775,7 @@ async fn a_file_that_another_program_holds_is_tried_again_by_itself() {
     world.fake.told(|told| told.refusals.clear());
     world.work.act(&id("lab"), &Act::Again);
     sleep(Duration::from_secs(20)).await;
-    assert_eq!(world.line("lab").mark, Mark::None);
+    assert_eq!(world.line("lab").mark, Mark::Players);
 }
 
 /// All that comes is held against what there is, and not one file after another.
@@ -870,7 +873,7 @@ async fn a_port_of_another_program_is_told_by_its_name() {
         .told(|told| told.taken = Some(Some("Discord.exe".into())));
     world.plays("lab").await;
     let line = world.line("lab");
-    let text = "Discord.exe 때문에 음성 채팅이 안 될 수 있습니다";
+    let text = "Discord.exe 때문에 음성 채팅이 안 될 수 있습니다. 끄고 다시 플레이하세요";
     assert_eq!(line.text, text);
 }
 
@@ -906,7 +909,7 @@ async fn files_of_a_server_that_is_off_are_had_early() {
     world.rest().await;
     assert_eq!(world.now().doing, None);
     assert!(!world.fake.calls().iter().any(|it| it.starts_with("go ")));
-    assert_eq!(world.text("lab"), "서버가 꺼져 있습니다");
+    assert_eq!(world.text("lab"), "서버 주인이 켜면 들어갈 수 있습니다");
     // It is on: the button changes by itself.
     set(State::On);
     world.rest().await;
@@ -926,7 +929,7 @@ async fn a_server_that_went_off_while_its_files_came_is_not_played_on() {
     world.fake.let_on();
     world.until(|shown| shown.doing.is_none()).await;
     assert!(!world.fake.calls().contains(&"go oli_friend".into()));
-    assert_eq!(world.text("lab"), "서버가 꺼져 있습니다");
+    assert_eq!(world.text("lab"), "서버 주인이 켜면 들어갈 수 있습니다");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1071,6 +1074,11 @@ async fn what_goes_wrong_is_told_by_its_kind() {
         let failed = failed.unwrap_or_else(|| panic!("nothing is told of {point}"));
         assert!(is_right(&failed), "{point}: {failed:?}");
         assert_eq!(world.line("lab").mark, Mark::Fail);
+        if failed == Failed::LoaderTooOld {
+            // It ends the same way each time.
+            assert_eq!(world.line("lab").big, Big::Dead);
+            continue;
+        }
         // Pressed again it is tried again, and the room is looked at again.
         world.fake.told(|told| told.refusals.clear());
         if world.line("lab").acts == [Act::ChangeFolder] {
@@ -1586,7 +1594,7 @@ async fn a_link_tells_what_came_of_it() {
     world.work.add(invite(1, 2)).await.unwrap();
     assert_eq!(
         last().text,
-        "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요"
+        "이 링크는 더 쓸 수 없습니다. 서버 주인에게 새 링크를 받으세요"
     );
     assert_eq!(world.now().links, links);
     answers(Added::Same);
@@ -1923,14 +1931,14 @@ async fn what_the_owner_changes_in_the_last_wait_before_the_game_is_not_started_
                 let off = |server: &mut Server| server.card.as_mut().unwrap().state = State::Off;
                 world.managers.change("lab", off);
             },
-            "서버가 꺼져 있습니다",
+            "서버 주인이 켜면 들어갈 수 있습니다",
         ),
         (
             |world| {
                 let out = |server: &mut Server| server.card.as_mut().unwrap().let_in = Some(false);
                 world.managers.change("lab", out);
             },
-            "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요",
+            "서버 주인이 아직 들여보내지 않았습니다. 닉네임을 알려 주세요",
         ),
         (|world| unlist(world, "lab"), ""),
     ];
@@ -2326,7 +2334,10 @@ async fn a_modpack_that_is_not_read_stops_the_game_and_a_mod_that_is_lacking_doe
     assert_eq!(count(&world, "fit lab"), 1);
     assert_eq!(count(&world, "loader lab"), 0);
     let line = world.line("lab");
-    assert_eq!(line.text, "파일을 확인하지 못했습니다");
+    assert_eq!(
+        line.text,
+        "서버 파일에 문제가 있습니다. 서버 주인에게 알려 주세요"
+    );
     assert_eq!(line.acts, [Act::Again]);
     world.fake.told(|told| told.unread = false);
     world.work.act(&id("lab"), &Act::Again);
@@ -2418,7 +2429,7 @@ async fn the_line_follows_the_whitelist_of_a_manager_that_is_told_who_plays() {
         secret,
     };
     real.add(link).await.unwrap();
-    let stranger = until(&|line| line.text.contains("화이트리스트")).await;
+    let stranger = until(&|line| line.text.contains("들여보내지 않았습니다")).await;
     assert_eq!(stranger.big, Big::Dead);
     let (connection, first, who) = said();
     assert_eq!(who.as_ref(), Some(&me));
@@ -2532,7 +2543,10 @@ async fn a_server_that_is_another_each_time_is_given_up() {
     // Once, and five times anew.
     assert_eq!(count(&world, "loader lab"), 6);
     let line = world.line("lab");
-    assert_eq!(line.text, "파일을 확인하지 못했습니다");
+    assert_eq!(
+        line.text,
+        "서버 파일에 문제가 있습니다. 서버 주인에게 알려 주세요"
+    );
     assert_eq!(line.acts, [Act::Again]);
 }
 
@@ -3389,6 +3403,7 @@ async fn the_folder_of_downloads_is_walked_once_in_a_step_for_all_who_wait() {
 #[tokio::test(start_paused = true)]
 async fn a_wait_rests_while_its_page_is_not_seen() {
     let world = by_hand().await;
+    world.fake.hold("take");
     world.work.act(&id("lab"), &Act::OpenPage);
     sleep(Duration::from_secs(3)).await;
     world.work.look(&id("oak"));
@@ -3406,6 +3421,7 @@ async fn a_wait_rests_while_its_page_is_not_seen() {
 #[tokio::test(start_paused = true)]
 async fn a_wait_has_no_time_while_its_page_is_not_seen() {
     let world = by_hand().await;
+    world.fake.hold("take");
     world.work.act(&id("lab"), &Act::OpenPage);
     sleep(Duration::from_secs(3)).await;
     world.work.look(&id("oak"));
@@ -3562,7 +3578,10 @@ async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() 
     relist(&world.managers, "lab");
     world.work.look(&id("lab"));
     world.rest().await;
-    assert_eq!(world.text("lab"), "게임이 오류로 끝났습니다");
+    assert_eq!(
+        world.text("lab"),
+        "게임이 오류로 끝났습니다. 서버 주인에게 기록을 보내 주세요"
+    );
     assert!(!world.work.log(&id("lab")).await.is_empty());
     // Until it is started anew.
     world.plays("lab").await;

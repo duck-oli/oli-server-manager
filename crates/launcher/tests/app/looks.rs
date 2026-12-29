@@ -383,24 +383,24 @@ fn the_keyboard_does_not_stay_at_a_switch_that_is_gone(cx: &mut TestAppContext) 
 fn a_line_that_is_seen_is_not_moved(cx: &mut TestAppContext) {
     let run = small(cx, "mine-many");
     tab_to(&run, cx, "모드 목록");
-    let before = named(&run, cx, "내 모드 1.jar").top();
+    let before = named(&run, cx, "내 모드 1").top();
     run.press(cx, "down");
-    assert_eq!(named(&run, cx, "내 모드 1.jar").top(), before);
+    assert_eq!(named(&run, cx, "내 모드 1").top(), before);
     for _ in 0..8 {
         run.press(cx, "down");
     }
     let area = of_id(&run, cx, "contents-area");
-    assert!(is_within(named(&run, cx, "내 모드 10.jar"), area));
-    let before = named(&run, cx, "내 모드 9.jar").top();
+    assert!(is_within(named(&run, cx, "내 모드 10"), area));
+    let before = named(&run, cx, "내 모드 9").top();
     run.press(cx, "up");
-    assert_eq!(named(&run, cx, "내 모드 9.jar").top(), before);
+    assert_eq!(named(&run, cx, "내 모드 9").top(), before);
 }
 
 /// Who is at the top sees what came there.
 #[gpui_kit::test]
 fn a_list_at_its_top_stays_there(cx: &mut TestAppContext) {
     let run = small(cx, "mine-many");
-    let before = named(&run, cx, "내 모드 1.jar").top();
+    let before = named(&run, cx, "내 모드 1").top();
     run.change(cx, |shown| {
         let of = shown.of.get_mut(&id("lab")).unwrap();
         let files = &mut Arc::make_mut(&mut of.mine).files;
@@ -409,13 +409,13 @@ fn a_list_at_its_top_stays_there(cx: &mut TestAppContext) {
         first.at = At::new(Place::Mod, "앞.jar");
         files.insert(0, first);
     });
-    assert_eq!(named(&run, cx, "앞.jar").top(), before);
+    assert_eq!(named(&run, cx, "앞").top(), before);
 }
 
 #[gpui_kit::test]
 fn the_bar_of_a_list_has_its_own_place(cx: &mut TestAppContext) {
     let run = small(cx, "mine-many");
-    assert!(named(&run, cx, "내 모드 1.jar 메뉴").right() <= bar());
+    assert!(named(&run, cx, "내 모드 1 메뉴").right() <= bar());
     tab_to(&run, cx, "모드 목록");
     let area = of_id(&run, cx, "contents-area");
     let lines = framed(&run, cx, color::BAR);
@@ -544,7 +544,7 @@ fn below_ones_own_it_is_said_that_the_list_of_the_server_comes(cx: &mut TestAppC
         (of.pack, of.files) = (None, Files::Unknown);
     };
     run.change(cx, await_it);
-    assert!(run.shows(cx, "내 모드 1.jar"));
+    assert!(run.shows(cx, "내 모드 1"));
     let (area, words) = (
         of_id(&run, cx, "contents-area"),
         of_id(&run, cx, "contents-wait"),

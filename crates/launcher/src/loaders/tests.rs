@@ -1023,10 +1023,10 @@ async fn what_the_user_installed_after_a_run_broke_off_is_theirs() {
         broken_off(&mut pc).await;
         pc.put(&version_path(), &theirs);
 
-        let failed = forge_ready(&mut pc).await;
+        forge_ready(&mut pc).await.unwrap();
 
-        assert!(told(&failed, &format!("{ID}.json")), "{failed:?}");
-        assert_eq!(pc.read(&version_path()), theirs);
+        assert_eq!(pc.read(&version_path()), version_file());
+        assert_eq!(pc.read(&format!("{}.oli-aside", version_path())), theirs);
     }
 }
 
@@ -1148,17 +1148,18 @@ async fn a_run_is_noted_before_its_first_file_and_one_that_broke_off_is_gone_thr
 }
 
 #[tokio::test]
-async fn a_version_file_that_was_there_is_not_taken_for_ours_though_it_is_the_same() {
+async fn a_version_file_that_is_cut_is_put_aside_whoever_laid_it() {
     let mut pc = Pc::with_java();
     forge(&pc, &profile(), &work());
     pc.put(&version_path(), &version_file());
     forge_ready(&mut pc).await.unwrap();
     pc.put(&version_path(), "cut of");
 
-    let failed = forge_ready(&mut pc).await;
+    forge_ready(&mut pc).await.unwrap();
 
-    assert!(told(&failed, &format!("{ID}.json")), "{failed:?}");
-    assert_eq!(pc.read(&version_path()), "cut of");
+    assert_eq!(pc.read(&version_path()), version_file());
+    let aside = format!("{}.oli-aside", version_path());
+    assert_eq!(pc.read(&aside), "cut of");
 }
 
 #[tokio::test]
