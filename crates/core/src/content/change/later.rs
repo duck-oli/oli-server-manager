@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{FoundIn, Step, is_off, key};
+use crate::content::choose::serves;
 use crate::content::list;
 use crate::content::modrinth::How;
 use crate::content::{Contents, Held, Kind, Known, lock};
@@ -116,6 +117,14 @@ pub(super) fn needers<'a>(
 pub(super) fn has_kind(there: &[There], project: &str, kind: Kind) -> bool {
     let mut of_it = there.iter().filter(|one| one.project() == Some(project));
     of_it.any(|one| one.kind == kind)
+}
+
+/// Whether what one of the kind `needer` needs of the project is there: a
+/// file of it that is on, of a kind that serves it. `has_own` as in
+/// [`serves`].
+pub(super) fn is_there(there: &[There], project: &str, needer: Kind, has_own: bool) -> bool {
+    let mut on = there.iter().filter(|one| one.on);
+    on.any(|one| one.project() == Some(project) && serves(needer, one.kind, has_own))
 }
 
 /// The kind and project of what the step turns off or takes out, if it does

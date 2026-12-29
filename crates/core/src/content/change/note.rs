@@ -11,7 +11,7 @@ use serde_json::Map;
 
 use super::apply::ids_and_stamps;
 use super::keep::{OLD_DEPTH, Place, is_plain, own_files};
-use super::{Applied, Before, ChangeId, LastChange, Next, SCHEMA, key, last_change, turned};
+use super::{Applied, Before, LastChange, Next, key, last_change, turned};
 use crate::backup::moment::{Moment, reached};
 use crate::backup::world::path_of;
 use crate::content::list::{seconds, sha512_of, without_off};
@@ -167,19 +167,7 @@ impl Contents {
             }
         }
         reached(Moment::ContentNoted);
-        // What was not done and may pass waits on, as a change of its own.
-        let waits = next.noting.as_ref().map(|noting| &noting.waits);
-        let waits = waits.filter(|steps| !steps.is_empty());
-        let waits = waits.map(|steps| Next {
-            schema: SCHEMA,
-            change: ChangeId::new(),
-            undo: next.undo,
-            steps: steps.clone(),
-            earlier: None,
-            noting: None,
-            later: next.later.clone(),
-        });
-        self.write_next(id, held, waits.as_ref())?;
+        self.write_next(id, held, None)?;
         Ok(is_new)
     }
 
@@ -195,7 +183,6 @@ impl Contents {
                 changed: next.steps.iter().filter(|step| step.done).count(),
                 left: next.noting.clone().unwrap_or_default().left,
                 left_at: Vec::new(),
-                still_waits: false,
             },
             Ok(false) => Applied::default(),
             Err(error) => {

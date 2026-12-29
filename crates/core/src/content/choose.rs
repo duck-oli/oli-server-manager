@@ -105,11 +105,20 @@ struct Here {
 }
 
 /// The kinds whose files can do for what is needed of `kind`.
-pub(super) fn stand_ins(kind: Kind) -> &'static [Kind] {
+fn stand_ins(kind: Kind) -> &'static [Kind] {
     match kind {
         Kind::Mod | Kind::Plugin => &[Kind::DataPack],
         Kind::DataPack => &[Kind::Mod, Kind::Plugin],
     }
+}
+
+/// Whether a file of the kind `of` does for one of the kind `needer` that
+/// needs its project. One of the same kind does. One that stands in does only
+/// for a project that has nothing of the needer's kind, which `has_own` says:
+/// by Modrinth where it is chosen, by what the server has and awaits at a
+/// start.
+pub(super) fn serves(needer: Kind, of: Kind, has_own: bool) -> bool {
+    of == needer || (!has_own && stand_ins(needer).contains(&of))
 }
 
 /// Whether a put takes the place of the one at `at`.
@@ -704,15 +713,15 @@ impl Contents {
                 && loaders.any(|loader| fit.loaders.contains(&loader.as_str()))
                 && version.environment.as_deref() != Some("client_only")
         });
-        if made_so {
-            return Ok(Got::Nothing);
-        }
-        let others = stand_ins(want.kind);
+        let others = stand_ins(want.kind).iter().copied();
+        let others: Vec<Kind> = others
+            .filter(|&of| serves(want.kind, of, made_so))
+            .collect();
         // What is there as any of them counts before any of them is asked for.
-        if let Some(at) = of_project(here, puts, &want.project, others) {
+        if let Some(at) = of_project(here, puts, &want.project, &others) {
             return Ok(Got::There(at));
         }
-        for &kind in others {
+        for kind in others {
             let Some(fit) = fit_of(server, kind) else {
                 continue;
             };

@@ -4059,9 +4059,8 @@ async fn a_file_to_go_in_that_cannot_be_read_just_now_is_not_used_up() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_removal_that_fails_for_a_moment_waits_for_the_next_start() {
-    // Why it cannot go just now: it cannot be moved, or it cannot be read
-    // any more once the rest is exchanged.
+async fn a_removal_that_fails_after_the_rest_is_exchanged_is_told_and_given_up() {
+    // It cannot be moved, or it cannot be read any more by then.
     for unreadable in [false, true] {
         let world = World::new(NOWHERE);
         let dir = world.add(ID);
@@ -4081,16 +4080,9 @@ async fn a_removal_that_fails_for_a_moment_waits_for_the_next_start() {
                 kept.lock().unwrap().get_or_insert_with(|| shut(&file));
             }));
         } else {
-            let fails = AtomicBool::new(true);
-            let bin = world.root.join("moved");
-            world.contents.trash_with(Arc::new(move |server, at| {
-                if fails.swap(false, Ordering::SeqCst) {
-                    return Err(Error::Cancelled);
-                }
-                fs::create_dir_all(&bin).unwrap();
-                fs::rename(server.dir.join(at), bin.join("a.jar")).unwrap();
-                Ok(())
-            }));
+            world
+                .contents
+                .trash_with(Arc::new(|_, _| Err(Error::Cancelled)));
         }
 
         let applied = world.apply().await;
@@ -4099,78 +4091,11 @@ async fn a_removal_that_fails_for_a_moment_waits_for_the_next_start() {
             why: Why::NotTakenOut,
         }];
         assert_eq!((applied.changed, applied.left), (1, left), "{unreadable}");
-        assert!(applied.still_waits, "{unreadable}");
-        assert_eq!(world.contents.waiting(ID), 1, "{unreadable}");
-
-        // The next start, once it can.
+        assert_eq!(world.contents.waiting(ID), 0, "{unreadable}");
         *world.hook.lock().unwrap() = None;
         holds.lock().unwrap().take();
-        let applied = world.apply().await;
-        assert_eq!(
-            (applied.changed, applied.left, applied.still_waits),
-            (1, Vec::new(), false),
-            "{unreadable}"
-        );
         let now = files_below(&dir.join("plugins"));
-        assert_eq!(names(&now), ["b.jar.disabled"], "{unreadable}");
-    }
-}
-
-/// What fails to go and is not there any more cannot be waited for.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_removal_of_what_is_gone_by_then_does_not_wait() {
-    let world = World::new(NOWHERE);
-    let dir = world.add(ID);
-    write(&dir, "plugins/a.jar", b"a");
-    world.run(ID).await;
-    let a = world.item(Kind::Plugin, "a.jar").await;
-    world.change(vec![Edit::Out(a)]).await.unwrap();
-    world.stop(ID).await;
-    world.contents.trash_with(Arc::new(|server, at| {
-        fs::remove_file(server.dir.join(at)).unwrap();
-        Err(Error::Cancelled)
-    }));
-
-    let applied = world.apply().await;
-    assert_eq!((applied.changed, applied.still_waits), (0, false));
-    assert_eq!(world.contents.waiting(ID), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn what_waits_on_outlasts_a_record_that_cannot_be_written() {
-    for given_up in [false, true] {
-        let world = World::new(NOWHERE);
-        let dir = world.add(ID);
-        write(&dir, "plugins/a.jar", b"a");
-        write(&dir, "plugins/b.jar", b"b");
-        // Done at once, so that there is a record to hold.
-        write(&dir, "plugins/c.jar", b"c");
-        let c = world.item(Kind::Plugin, "c.jar").await;
-        world.change(vec![Edit::Off(c)]).await.unwrap();
-        world.run(ID).await;
-        let a = world.item(Kind::Plugin, "a.jar").await;
-        let b = world.item(Kind::Plugin, "b.jar").await;
-        let edits = vec![Edit::Out(a), Edit::Off(b)];
-        world.change(edits).await.unwrap();
-        world.stop(ID).await;
-        world
-            .contents
-            .trash_with(Arc::new(|_, _| Err(Error::Cancelled)));
-        let record = world.paths.state.join("content").join(format!("{ID}.json"));
-        let reading = held(&record);
-        let applied = world.apply().await;
-        assert_eq!((applied.changed, applied.still_waits), (1, true));
-        drop(reading);
-
-        if given_up {
-            let dropped = world.contents.drop_waiting(&world.backups, ID);
-            dropped.await.unwrap();
-            assert_eq!(world.contents.waiting(ID), 0);
-        } else {
-            world.apply().await;
-            assert_eq!(world.contents.waiting(ID), 1);
-        }
-        assert!(dir.join("plugins/a.jar").exists());
+        assert_eq!(names(&now), ["a.jar", "b.jar.disabled"], "{unreadable}");
     }
 }
 
@@ -4284,4 +4209,50 @@ async fn a_data_pack_that_comes_does_not_stand_for_a_plugin_that_does_not() {
     let expected = [left("The lib", Why::NotHad), left("The needy", Why::Needs)];
     assert_eq!(applied.left, expected);
     assert!(files_below(&dir.join("plugins")).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_is_left_takes_nothing_from_what_needs_the_old_one() {
+    let files = cdn(&[
+        ("lib.jar", b"lib"),
+        ("lib-2.jar", b"lib two"),
+        ("needy.jar", b"needy"),
+        ("needy.zip", b"needy"),
+    ])
+    .await;
+    let uri = files.uri();
+    // A plugin is served by the old plugin, and a data pack with nothing of
+    // its own kind of the project by the plugin that stands in for it.
+    for (needer, at) in [
+        (Kind::Plugin, "plugins/needy.jar"),
+        (Kind::DataPack, "world/datapacks/needy.zip"),
+    ] {
+        let world = World::new(&uri);
+        let dir = world.add(ID);
+        world
+            .change(vec![lib_as(&uri, Kind::Plugin)])
+            .await
+            .unwrap();
+        let lib = world.item(Kind::Plugin, "lib.jar").await;
+        world.run(ID).await;
+        let newer = version(&uri, "lib", "2", "lib-2.jar", b"lib two");
+        let name = at.rsplit('/').next().unwrap();
+        let edits = vec![
+            put(Kind::Plugin, newer, Some(lib)),
+            needing_lib(&uri, needer, name),
+        ];
+        world.change(edits).await.unwrap();
+        world.stop(ID).await;
+        let fetched = sha512(b"lib two").hex();
+        fs::remove_file(world.paths.cache.join("content").join(fetched)).unwrap();
+
+        let applied = world.apply().await;
+        let left = vec![Left {
+            title: "The lib".to_string(),
+            why: Why::NotHad,
+        }];
+        assert_eq!((applied.changed, applied.left), (1, left), "{needer:?}");
+        assert!(dir.join(at).is_file(), "{needer:?}");
+        assert!(dir.join("plugins/lib.jar").is_file(), "{needer:?}");
+    }
 }

@@ -137,12 +137,10 @@ pub struct Done {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
     pub changed: usize,
-    /// What was not done.
+    /// What was not done and is given up.
     pub left: Vec<Left>,
     /// Which each of those is about, by the id it has while it is on.
     pub left_at: Vec<ItemId>,
-    /// Something of `left` is not given up: it waits for the next start.
-    pub still_waits: bool,
 }
 
 /// One thing that was not done, by the name the user knows it by.
@@ -214,9 +212,6 @@ struct Noting {
     /// The server was on since.
     #[serde(default)]
     ran: bool,
-    /// What was left and is not given up: it waits again once this is noted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    waits: Vec<Step>,
 }
 
 impl Next {
