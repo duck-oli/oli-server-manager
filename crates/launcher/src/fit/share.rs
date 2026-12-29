@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lines::{self, Lines, Read};
 use super::{Game, options, packs};
+use crate::shown::Base;
 
 /// The last values, among what the launcher keeps.
 const SHARED: &str = "shared-options.json";
@@ -32,6 +33,9 @@ const MAX_VALUE: usize = 4096;
 /// What the game takes a file without a version for is older than the names of
 /// the keys: this is that of 1.13.
 const FIRST_NAMED: &str = "1519";
+/// The number of 1.21.8. Of a later one it is not known here whether it is that of a
+/// version before 26.3.
+const LAST_KNOWN: u32 = 4440;
 /// The game leaves this line out where it is set to "Current". A line that is gone tells
 /// that, or that the file was cut short: it stays gone there, and says nothing to the
 /// other games.
@@ -88,6 +92,20 @@ impl Version {
         })
     }
 
+    /// The version that writes this number into the first line of its options, as far as
+    /// values are written differently there. Before 1.9 there was none.
+    fn of_marker(marker: Option<u32>) -> Version {
+        match marker {
+            None => Version(1, 8, 0),
+            Some(..819) => Version(1, 9, 0),
+            Some(..1519) => Version(1, 11, 0),
+            Some(..3105) => Version(1, 13, 0),
+            Some(..3337) => Version(1, 19, 0),
+            Some(..=LAST_KNOWN) => Version(1, 19, 4),
+            Some(_) => Version(u32::MAX, 0, 0),
+        }
+    }
+
     /// Since 1.13 keys have names, and a pack is listed as `file/<name>`.
     pub(super) fn has_named_keys(self) -> bool {
         self >= Version(1, 13, 0)
@@ -103,6 +121,11 @@ struct Writes {
 }
 
 impl Writes {
+    fn of(version: Version, loader: Option<LoaderKind>) -> Writes {
+        let held = matches!(loader, Some(LoaderKind::Forge | LoaderKind::NeoForge));
+        Writes { version, held }
+    }
+
     /// The way the value is written, if it is one this game writes so: values
     /// of one way are put over each other. `None` for what is none of this
     /// game's, and for no value at all.
@@ -163,6 +186,38 @@ fn is_shared(key: &str, of_pack: bool) -> bool {
         true => options::is_the_friends(key),
         false => key != "version" && options::is_taken_over(key),
     }
+}
+
+/// Of the lines of the friend's own game those that the game of `base` reads, by what is
+/// asked of a value that the servers share. The number of their version comes along where
+/// both write alike since before or after 1.13: by it the game turns older lines.
+pub(super) fn readable(mut lines: Vec<String>, base: Option<&Base>) -> Vec<String> {
+    let known = base.and_then(|(game, loader)| Some((Version::of(game)?, loader)));
+    let Some((version, loader)) = known else {
+        return Vec::new();
+    };
+    let writes = Writes::of(version, loader.as_ref().map(|loader| loader.kind));
+    let marker = |line: &String| line.strip_prefix("version:")?.parse::<u32>().ok();
+    let marker = lines.iter().find_map(marker);
+    let theirs = Writes {
+        version: Version::of_marker(marker),
+        held: true,
+    };
+    let is_alike = theirs.version.has_named_keys() == version.has_named_keys();
+    lines.retain(|line| {
+        let Some((key, value)) = line.split_once(':') else {
+            return false;
+        };
+        let form = writes.form(key, value);
+        match key {
+            "version" => is_alike && marker.is_some(),
+            LEFT_OUT if marker > Some(LAST_KNOWN) => false,
+            // How they are written tells it by itself.
+            _ if key.starts_with("key_") => form.is_some(),
+            _ => form.is_some() && form == theirs.form(key, value),
+        }
+    });
+    lines
 }
 
 fn shared_of(lines: &Lines, of_pack: bool) -> BTreeMap<String, String> {
@@ -439,10 +494,7 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
         _ => None,
     };
     if let (Some(known), Some(mut text)) = (Version::of(version), read) {
-        let writes = Writes {
-            version: known,
-            held: matches!(loader, Some(LoaderKind::Forge | LoaderKind::NeoForge)),
-        };
+        let writes = Writes::of(known, loader);
         let of_pack = pack.modpack.is_some();
         let before = text.bytes();
         if let Some(shared) = read_shared(&game.state).filter(|_| !waits) {

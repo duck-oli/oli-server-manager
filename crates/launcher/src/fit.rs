@@ -40,6 +40,7 @@ use self::check::Wanted;
 pub(crate) use self::check::must;
 use crate::Result;
 use crate::paths::Paths;
+use crate::shown::Base;
 
 mod check;
 #[cfg(test)]
@@ -197,13 +198,16 @@ pub struct Game {
     /// The `.minecraft` of the official launcher, of which only `options.txt`
     /// is read.
     pub minecraft: Option<PathBuf>,
+    /// The version of the server's game and its loader, as far as they are known: what of
+    /// those options such a game reads.
+    pub base: Option<Base>,
     /// The folders of the games of all other servers.
     pub others: Vec<PathBuf>,
 }
 
 impl Game {
     /// The game of the server `id` of a manager, in the folders of the launcher.
-    /// Nothing is turned off, and no `.minecraft` is known.
+    /// Nothing is turned off, and neither a `.minecraft` nor its version is known.
     pub fn of(
         paths: &Paths,
         manager: &[u8; 32],
@@ -226,6 +230,7 @@ impl Game {
             outside,
             off: Vec::new(),
             minecraft: None,
+            base: None,
             others: Vec::new(),
         })
     }

@@ -21,7 +21,7 @@ use mcsm_launcher::{
     account::{Account, Ends},
     backend::{Backend, Reach, Real as Managers},
     desk::Moved,
-    fit::Had,
+    fit::{Had, Job},
     game::Home,
     hands::{Hands, Real, Site, minecraft_in, overlap},
     loaders::Web,
@@ -672,5 +672,36 @@ async fn no_settings_are_written_into_a_folder_that_is_anothers() {
     world.hands.before_start(&site, &server, &pack, &turn).await;
     let text = fs::read_to_string(&options).unwrap();
     assert_eq!(text, "version:3955\nresourcePacks:[]\n");
+    world.managers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_game_reads_of_the_friends_options_what_its_manager_says_it_can() {
+    let mut world = world().await;
+    let theirs = world.temp.path().join(".minecraft");
+    fs::create_dir_all(&theirs).unwrap();
+    // The one of numbers is of a version that this server's does not read.
+    let options = "version:1343\nlang:ko_kr\nkey_key.jump:45\n";
+    fs::write(theirs.join("options.txt"), options).unwrap();
+    world.hands.minecraft = Some(theirs);
+    let pack = Pack {
+        list: 1,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: Vec::new(),
+        left_out: 0,
+        left_out_needed: false,
+    };
+    let site = world.site(None);
+    let job = Job {
+        on: Arc::new(|_, _| {}),
+        cancel: CancellationToken::new(),
+    };
+    let plan = world.hands.plan(&site, &pack, &job.cancel).await.unwrap();
+    world.hands.fit(&site, &pack, plan, &job).await.unwrap();
+    let made = fs::read_to_string(world.hands.folder(&site).join("options.txt")).unwrap();
+    assert!(made.contains("lang:ko_kr"), "{made}");
+    assert!(!made.contains("key_key"), "{made}");
     world.managers.close().await;
 }

@@ -301,6 +301,12 @@ impl Real {
         game.off.clone_from(&site.own.off);
         game.minecraft.clone_from(&self.minecraft);
         game.others.clone_from(&site.others);
+        // As the manager said it last.
+        let friend = self.friends.of(&host);
+        let told = friend.and_then(|friend| friend.servers().borrow().clone());
+        let cards = told.into_iter().flat_map(|told| told.servers);
+        let card = cards.into_iter().find(|card| card.id == site.id.server);
+        game.base = card.map(|card| (card.game, card.loader));
         Ok(game)
     }
 

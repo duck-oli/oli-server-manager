@@ -26,8 +26,10 @@ struct Server {
 }
 
 fn server(world: &World, name: &str, version: &'static str) -> Server {
+    let mut game = world.game_of(name);
+    game.base = Some((version.to_string(), None));
     Server {
-        game: world.game_of(name),
+        game,
         version,
         loader: None,
     }
@@ -479,6 +481,54 @@ async fn what_is_changed_on_one_server_is_so_on_the_others() {
     let official = world.dir.path().join(".minecraft/options.txt");
     let official = fs::read_to_string(official).unwrap();
     assert!(official.contains("key.keyboard.space"));
+}
+
+#[tokio::test]
+async fn a_new_game_gets_of_the_friends_only_what_its_version_reads() {
+    let new = "version:4189\nkey_key.jump:key.keyboard.x\nlang:ko_kr\nfov:0.5\n\
+               fullscreenResolution:2560x1440@165:24\nao:true\n";
+    let old = "version:1343\nkey_key.jump:45\nlang:ko_kr\nfov:0.5\nao:2\n";
+    let oldest = "key_key.jump:45\nlang:ko_KR\nfov:0.5\n";
+    let of_new = [
+        "version",
+        "key_key.jump",
+        "lang",
+        "fullscreenResolution",
+        "ao",
+    ];
+    let of_old = ["version", "key_key.jump", "lang", "ao"];
+    // What they have, the version of the server, and what of it is there beside `fov`.
+    let all: [(&str, &str, &[&str]); 8] = [
+        (new, "1.21.1", &of_new),
+        (
+            new,
+            "1.17.1",
+            &["version", "key_key.jump", "lang", "fullscreenResolution"],
+        ),
+        // Its keys are numbers, and its names of languages have large letters.
+        (new, "1.10.2", &[]),
+        (new, "1.12.2", &["lang"]),
+        (new, "26.3", &["version", "key_key.jump", "lang", "ao"]),
+        (old, "1.21.1", &["lang"]),
+        (old, "1.12.2", &of_old),
+        (oldest, "1.8.9", &["key_key.jump", "lang"]),
+    ];
+    for (has, version, gets) in all {
+        let world = World::new();
+        theirs(&world, has);
+        let one = server(&world, ONE, version);
+        let (list, job) = (pack(Vec::new()), job());
+        let planned = plan(&one.game, &list, &job.cancel).await.unwrap();
+        fit(&one.game, &list, planned, &job).await.unwrap();
+        let text = one.text();
+        let is_set = |key: &str| ["skipMultiplayerWarning", "onboardAccessibility"].contains(&key);
+        let keys = text.lines().map(|line| line.split_once(':').unwrap().0);
+        let mut found: Vec<&str> = keys.filter(|key| !is_set(key)).collect();
+        let mut gets = [gets, &["fov"]].concat();
+        found.sort_unstable();
+        gets.sort_unstable();
+        assert_eq!(found, gets, "{version}: {has}");
+    }
 }
 
 #[tokio::test]

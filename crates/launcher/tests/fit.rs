@@ -277,6 +277,7 @@ fn game_in(root: &Path, name: &str, outside: Arc<dyn Outside>) -> Game {
         outside,
         off: Vec::new(),
         minecraft: Some(root.join(".minecraft")),
+        base: Some(("1.21.1".to_string(), None)),
     }
 }
 

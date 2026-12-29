@@ -664,7 +664,11 @@ pub(super) fn lay(
             if of_pack.is_some() {
                 std::fs::remove_file(&staged).map_err(failed(&staged))?;
             }
-            let made = options::made(of_pack.as_deref(), game.minecraft.as_deref());
+            let made = options::made(
+                of_pack.as_deref(),
+                game.minecraft.as_deref(),
+                game.base.as_ref(),
+            );
             let mut file = std::fs::OpenOptions::new();
             let file = file.write(true).create_new(true).open(&staged);
             let written = file.and_then(|mut file| std::io::Write::write_all(&mut file, &made));

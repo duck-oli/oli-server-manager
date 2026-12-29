@@ -6,6 +6,9 @@ use std::path::Path;
 
 use mcsm_core::store::read_up_to;
 
+use super::share;
+use crate::shown::Base;
+
 /// The name of the settings of the game, in its folder and in `.minecraft`.
 pub(super) const FILE: &str = "options.txt";
 /// More than the game writes there.
@@ -131,10 +134,15 @@ fn lines_of(bytes: &[u8]) -> Vec<String> {
 
 /// The settings of a new game folder: what is taken over of the friend's own
 /// game, whose `.minecraft` is only read. Where the modpack brought settings,
-/// they are those, with the friend's language and volumes.
-pub(super) fn made(of_pack: Option<&[u8]>, minecraft: Option<&Path>) -> Vec<u8> {
+/// they are those, with the friend's language and volumes. Of the friend's comes only
+/// what the game of the server reads, whose version `base` tells.
+pub(super) fn made(
+    of_pack: Option<&[u8]>,
+    minecraft: Option<&Path>,
+    base: Option<&Base>,
+) -> Vec<u8> {
     let theirs = minecraft.and_then(|folder| read_up_to(&folder.join(FILE), MAX).ok());
-    let theirs = lines_of(&theirs.unwrap_or_default());
+    let theirs = share::readable(lines_of(&theirs.unwrap_or_default()), base);
     let is_set = |key: &str| SET.iter().any(|(set, _)| *set == key);
     let mut made: Vec<String> = match of_pack {
         Some(bytes) => {
@@ -165,6 +173,10 @@ pub(super) fn made(of_pack: Option<&[u8]>, minecraft: Option<&Path>) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn made(of_pack: Option<&[u8]>, minecraft: Option<&Path>) -> Vec<u8> {
+        super::made(of_pack, minecraft, Some(&("1.21.4".to_string(), None)))
+    }
 
     fn lines(bytes: &[u8]) -> Vec<String> {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
