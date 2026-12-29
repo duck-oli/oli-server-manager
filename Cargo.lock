@@ -4396,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -4427,7 +4427,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-manager"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "gpui-kit",
@@ -4445,7 +4445,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "gpui-kit",
  "serde_json",
