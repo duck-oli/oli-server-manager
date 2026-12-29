@@ -17,7 +17,7 @@ use gpui_kit::Context;
 use mcsm_core::{
     handover::{Origin, came_up_well},
     http::Http,
-    update::{Feed, Places, Release, Version},
+    update::{Feed, LAUNCHER, Places, Release, Version},
 };
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
@@ -58,6 +58,20 @@ pub fn installed(exe: &Path, local: &Path) -> Option<Places> {
 pub fn own_places() -> Option<Places> {
     let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())?;
     installed(&std::env::current_exe().ok()?, &PathBuf::from(local))
+}
+
+/// Where new versions of the launcher come from.
+pub fn feed() -> Feed {
+    // Never in what is shipped: it lets the environment say whom to believe.
+    #[cfg(feature = "update-rehearsal")]
+    if let (Ok(releases), Ok(key)) = (
+        std::env::var("MCSM_UPDATE_FEED"),
+        std::env::var("MCSM_UPDATE_KEY"),
+    ) && let Ok(key) = std::fs::read(key).unwrap_or_default().try_into()
+    {
+        return Feed::new(&releases, key).for_app(LAUNCHER);
+    }
+    Feed::official().for_app(LAUNCHER)
 }
 
 /// The licenses of what others made and is in the exe, which the setup puts beside

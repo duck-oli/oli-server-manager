@@ -11,13 +11,7 @@
 use std::{panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{AppContext as _, Context, QuitMode};
-use mcsm_core::{
-    handover,
-    http::Http,
-    installed::note_version,
-    logfile::LogFile,
-    update::{Feed, LAUNCHER, Version},
-};
+use mcsm_core::{handover, http::Http, installed::note_version, logfile::LogFile, update::Version};
 use mcsm_launcher::{
     Error,
     account::{Account, Ends},
@@ -135,7 +129,7 @@ fn real(link: Option<Invite>, came: Came) {
                 note_version(places.exe());
                 updates::keep_notices(places);
                 Some(Updater::new(
-                    Feed::official().for_app(LAUNCHER),
+                    updates::feed(),
                     Http::named(&paths.core(), APP_ID)?,
                     places.clone(),
                     Version::own(),
