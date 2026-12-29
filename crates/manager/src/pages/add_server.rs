@@ -257,7 +257,7 @@ pub struct AddServerPage {
     memory: Option<MemoryField>,
     more: bool,
     /// Since when "더 보기" opens, while it does: the form stays at its end.
-    opens_more: Option<Instant>,
+    follows_more: Option<Instant>,
     /// How much of what is below the ways of adding a server has arrived.
     arrived: f32,
     builds_open: bool,
@@ -312,7 +312,7 @@ impl AddServerPage {
             shown_name: String::new(),
             memory: None,
             more: false,
-            opens_more: None,
+            follows_more: None,
             arrived: 1.,
             builds_open: false,
             output_open: false,
@@ -362,6 +362,10 @@ impl AddServerPage {
             .position(|row| row.contains_focused(window, cx));
         if focused != self.focused_row {
             self.focused_row = focused;
+            // The form is where the user goes now, not at its end.
+            if focused.is_some() {
+                self.follows_more = None;
+            }
             if let Some(row) = focused
                 && window.last_input_was_keyboard()
             {
@@ -666,7 +670,7 @@ impl AddServerPage {
                     page.update(cx, |page, cx| {
                         page.more = !page.more;
                         // What it holds is at the end of the form.
-                        page.opens_more = page.more.then(|| cx.background_executor().now());
+                        page.follows_more = page.more.then(|| cx.background_executor().now());
                         cx.notify();
                     });
                 }),
@@ -1193,12 +1197,18 @@ impl AddServerPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.follow_focus(window, cx);
-        if let Some(since) = self.opens_more {
-            self.scroll.scroll_to_bottom();
-            // A frame longer than it opens, so that it is all there by then.
+        if let Some(since) = self.follows_more {
             let passed = cx.background_executor().now() - since;
-            if cx.reduce_motion() || passed > motion::ENTER + motion::QUICK {
-                self.opens_more = None;
+            // After the first frame it is at the end, unless the user scrolled.
+            let left = self.scroll.offset().y + self.scroll.max_offset().y;
+            if !passed.is_zero() && left > Pixels::from(1.) {
+                self.follows_more = None;
+            } else {
+                self.scroll.scroll_to_bottom();
+                // By now all of it is there.
+                if cx.reduce_motion() || passed >= motion::ENTER {
+                    self.follows_more = None;
+                }
             }
         }
         let arrived = self.arrived;
