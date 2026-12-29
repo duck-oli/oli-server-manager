@@ -401,6 +401,18 @@ fn only_so_much_waits_to_be_written() {
 }
 
 #[test]
+fn nothing_waits_of_a_server_that_is_removed() {
+    let mut noted = Noted::default();
+    noted.came("a", [1; 32], &player("Steve", 1), now());
+    noted.answered("a", "Kim");
+    noted.came("b", [1; 32], &player("Steve", 1), now());
+
+    noted.forget("a");
+
+    assert_eq!(noted.len(), 1, "only what is of the other one");
+}
+
+#[test]
 fn nothing_is_noted_of_a_server_that_is_gone_by_then() {
     let state = State::new();
     state.friends.invite().unwrap();

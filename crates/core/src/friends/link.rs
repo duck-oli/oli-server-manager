@@ -292,6 +292,12 @@ impl Noted {
         }
     }
 
+    /// Drops what waits of a server that is removed.
+    pub fn forget(&mut self, server: &str) {
+        self.came.retain(|(of, _), _| of != server);
+        self.answered.retain(|(of, _)| of != server);
+    }
+
     fn has_answered(&self, server: &str, name: &str) -> bool {
         let mut answered = self.answered.iter();
         answered.any(|(of, answered)| of == server && same_name(answered, name))

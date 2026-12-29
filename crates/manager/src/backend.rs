@@ -1477,6 +1477,8 @@ impl CoreBackend {
             #[cfg(test)]
             processes: Mutex::default(),
             #[cfg(test)]
+            slow: Mutex::default(),
+            #[cfg(test)]
             stops_begun: AtomicU64::new(0),
         });
         let store = ctx.store.clone();
@@ -1586,6 +1588,11 @@ impl CoreBackend {
     #[cfg(test)]
     pub(crate) fn stand_in_process(&self, id: &str, pid: u32) {
         locked(&self.joined.processes).insert(id.to_string(), pid);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slow_to_be_read(&self, id: &str, slow: Arc<Mutex<()>>) {
+        locked(&self.joined.slow).insert(id.to_string(), slow);
     }
 
     #[cfg(test)]
@@ -2349,11 +2356,12 @@ impl Backend for CoreBackend {
     fn forget(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
-        let contents = self.ctx.contents.clone();
+        let (contents, link) = (self.ctx.contents.clone(), self.link.clone());
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
             open_anew(&files, &id);
+            link.forget_server(&id);
             contents.forget(&id);
             Ok(())
         })
@@ -2362,11 +2370,12 @@ impl Backend for CoreBackend {
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
-        let contents = self.ctx.contents.clone();
+        let (contents, link) = (self.ctx.contents.clone(), self.link.clone());
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.trash(&id)?;
             open_anew(&files, &id);
+            link.forget_server(&id);
             contents.forget(&id);
             Ok(())
         })
@@ -3532,6 +3541,9 @@ struct Joined {
     /// The number of a process that a test says runs a server.
     #[cfg(test)]
     processes: Mutex<HashMap<String, u32>>,
+    /// Servers that are slow to be read, as long as a test holds what is here.
+    #[cfg(test)]
+    slow: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// How often all servers were told to stop.
     #[cfg(test)]
     stops_begun: AtomicU64,
@@ -3629,6 +3641,11 @@ impl Joined {
 
     /// [`Supervisor::process_of_server`], or the process that a test stands in.
     fn process_of(&self, id: &str, run: Option<u64>) -> Option<ProcessId> {
+        #[cfg(test)]
+        {
+            let slow = locked(&self.slow).get(id).cloned();
+            drop(slow.as_ref().map(|slow| slow.lock()));
+        }
         #[cfg(test)]
         if let Some(&pid) = locked(&self.processes).get(id) {
             return ProcessId::of(pid);

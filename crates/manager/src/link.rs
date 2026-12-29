@@ -66,13 +66,8 @@ pub(crate) type States = Arc<dyn Fn(&str) -> watch::Receiver<RunSnapshot> + Send
 /// The process of a run of a server, see [`Supervisor::process_of_server`].
 pub(crate) type Processes = Arc<dyn Fn(&str, Option<u64>) -> Option<ProcessId> + Send + Sync>;
 
-/// What an opening asks about, all as of one moment: the servers that friends
-/// see, each with the run and the process of what runs it, and what Windows says
-/// of their ports.
-struct Moment {
-    shown: HashMap<String, Option<(u64, ProcessId)>>,
-    holders: Holders,
-}
+/// How long an opening waits to be told who has a port.
+const ANSWER: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
@@ -99,6 +94,9 @@ fn broke_off() -> Error {
     }
 }
 
+#[cfg(test)]
+type Slow = Option<Arc<Mutex<()>>>;
+
 /// What all of the link works with.
 #[derive(Clone)]
 struct Core {
@@ -108,10 +106,13 @@ struct Core {
     processes: Processes,
     runtime: Handle,
     /// The one place that Windows is asked about ports through.
-    asking: Arc<Asking<Moment>>,
+    asking: Arc<Asking<Holders>>,
     /// How often that was.
     #[cfg(test)]
-    moments: Arc<std::sync::atomic::AtomicUsize>,
+    questions: Arc<std::sync::atomic::AtomicUsize>,
+    /// What a test holds while Windows is to be slow to answer.
+    #[cfg(test)]
+    slow: Arc<Mutex<Slow>>,
     /// What a test has done before the host is closed.
     #[cfg(test)]
     closing: Arc<Mutex<Option<Hook>>>,
@@ -140,27 +141,37 @@ impl Core {
         Friends::open(&self.ctx.paths)
     }
 
-    /// Reads the disk and asks Windows.
-    fn moment(&self) -> Moment {
+    /// Asks Windows, of its tables alone. Only through [`Core::asking`].
+    fn holders(&self) -> Holders {
         #[cfg(test)]
-        self.moments
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let friends = self.friends();
-        let ids = self.ctx.store.ids().into_iter();
-        let shown = ids.filter(|id| friends.shown(id)).map(|id| {
-            let (running, run) = {
-                let states = (self.states)(&id);
-                let now = states.borrow();
-                (runs(&now.state), now.run)
-            };
-            let process = running.then(|| (self.processes)(&id, run)).flatten();
-            let process = process.map(|process| (run.unwrap_or(0), process));
-            (id, process)
-        });
-        Moment {
-            shown: shown.collect(),
-            holders: Holders::read(),
+        {
+            self.questions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let slow = locked(&self.slow).clone();
+            drop(slow.as_ref().map(|slow| slow.lock()));
         }
+        Holders::read()
+    }
+
+    /// Whether friends see the server, which is there. Reads the disk.
+    fn shows(&self, id: &str) -> bool {
+        self.ctx.store.ids().iter().any(|listed| listed == id) && self.friends().shown(id)
+    }
+
+    /// The run and the process of a server that friends see and that runs. Reads
+    /// the disk, of this server alone.
+    fn server_of(&self, id: &str) -> Option<(u64, ProcessId)> {
+        if !self.shows(id) {
+            return None;
+        }
+        let (running, run) = {
+            // Let go before the supervisor is asked for anything.
+            let states = (self.states)(id);
+            let now = states.borrow();
+            (runs(&now.state), now.run)
+        };
+        let process = running.then(|| (self.processes)(id, run)).flatten()?;
+        Some((run.unwrap_or(0), process))
     }
 
     fn write_later(&self, add: impl FnOnce(&mut Noted)) {
@@ -235,7 +246,9 @@ impl Link {
                 runtime,
                 asking: Default::default(),
                 #[cfg(test)]
-                moments: Default::default(),
+                questions: Default::default(),
+                #[cfg(test)]
+                slow: Default::default(),
                 #[cfg(test)]
                 closing: Default::default(),
                 notes: Default::default(),
@@ -347,9 +360,18 @@ impl Link {
         asked
     }
 
+    /// Drops what waits to be written of a server that is removed. In one order
+    /// with the writer: a batch that it cannot write is back by then.
+    pub(crate) fn forget_server(&self, id: &str) {
+        let _one = locked(&self.core.notes.writing);
+        locked(&self.core.notes.waiting).forget(id);
+    }
+
     pub(crate) fn forget_asked(&self, id: &str, name: &str) -> Result<()> {
-        // What waits is written first, so that it does not put them back.
-        self.core.write_noted();
+        // Not while a batch is written: one that fails is put back.
+        let _one = locked(&self.core.notes.writing);
+        // What waits goes too, also where the record cannot be written now.
+        locked(&self.core.notes.waiting).answered(id, name);
         self.core.friends().answered(id, &[name.to_string()])
     }
 
@@ -404,10 +426,18 @@ impl Link {
         self.core.write_later(add);
     }
 
+    /// Windows does not answer as long as the test holds `slow`.
+    #[cfg(test)]
+    pub(crate) fn slow_windows(&self, slow: Arc<Mutex<()>>) {
+        *locked(&self.core.slow) = Some(slow);
+    }
+
     /// How often Windows was asked about ports.
     #[cfg(test)]
-    pub(crate) fn moments(&self) -> usize {
-        self.core.moments.load(std::sync::atomic::Ordering::SeqCst)
+    pub(crate) fn questions(&self) -> usize {
+        self.core
+            .questions
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What holds up whoever opens or closes the link, as long as it is kept.
@@ -674,12 +704,11 @@ impl ServerDoor {
             .values()
             .any(|guest| guest.me.is_some());
         let mut lan = None;
-        let mut moment = None;
         let listed = self.core.ctx.store.servers().into_iter();
         let servers: Vec<Served> = listed
             .filter_map(|listed| match listed {
                 Listed::Ok(server) if friends.shown(&server.config.id) => {
-                    self.served(&server, named, &mut lan, &mut moment)
+                    self.served(&server, named, &mut lan)
                 }
                 _ => None,
             })
@@ -759,7 +788,6 @@ impl ServerDoor {
         server: &Server,
         named: bool,
         lan: &mut Option<Option<Ipv4Addr>>,
-        moment: &mut Option<Arc<Moment>>,
     ) -> Option<Served> {
         let ctx = &self.core.ctx;
         let (config, id) = (&server.config, server.config.id.as_str());
@@ -803,17 +831,13 @@ impl ServerDoor {
             let number = run.unwrap_or(0);
             let at = Reachable::new(number, ip, Vec::new()).at();
             // Only what the server's own process has. Asked again at each look,
-            // so that what is open ends when that is another.
-            let moment =
-                moment.get_or_insert_with(|| self.core.asking.ask_now(|| self.core.moment()));
-            let server = moment.shown.get(id).copied().flatten();
-            let server = server.filter(|&(of, _)| of == number);
+            // so that what is open ends when that is another. The process
+            // first, then who has the ports as of after that.
+            let server = (self.core.processes)(id, run);
+            let holders = self.core.asking.ask_now(|| self.core.holders());
             let held = ports.iter().filter(|port| {
                 let address = SocketAddr::new(at, port.number);
-                server.is_some_and(|(_, server)| {
-                    let holders = &moment.holders;
-                    holders.takes(server, address, proto_of(port.proto))
-                })
+                server.is_some_and(|server| holders.takes(server, address, proto_of(port.proto)))
             });
             (number, Reachable::new(number, ip, held.cloned().collect()))
         });
@@ -872,14 +896,6 @@ impl ServerDoor {
             }
         }
         Some(pack)
-    }
-
-    /// What is saved and what Windows says now, or as of a moment after this
-    /// was called.
-    async fn moment(&self) -> Option<Arc<Moment>> {
-        let core = self.core.clone();
-        let question = move || core.moment();
-        self.core.asking.ask(&self.core.runtime, question).await
     }
 }
 
@@ -945,10 +961,7 @@ impl Door for ServerDoor {
     async fn shows(&self, id: &str) -> bool {
         // By what is saved alone: this asks Windows nothing.
         let id = id.to_string();
-        let shows = self.core.blocking(move |core| {
-            let there = core.ctx.store.ids().contains(&id);
-            Ok(there && core.friends().shown(&id))
-        });
+        let shows = self.core.blocking(move |core| Ok(core.shows(&id)));
         shows.await.unwrap_or(false)
     }
 
@@ -960,19 +973,29 @@ impl Door for ServerDoor {
         to: SocketAddr,
         proto: mcsm_link::Proto,
     ) -> bool {
-        let Some(moment) = self.moment().await else {
+        // Of this server alone and before the turn: a folder that is slow holds
+        // up only who asks for its server.
+        let of = id.to_string();
+        let server = self.core.blocking(move |core| Ok(core.server_of(&of)));
+        let Ok(Some((now, server))) = server.await else {
             return false;
         };
-        let Some(&Some((now, server))) = moment.shown.get(id) else {
+        if now != run {
+            return false;
+        }
+        let core = self.core.clone();
+        let question = move || core.holders();
+        let asked = self.core.asking.ask(&self.core.runtime, question);
+        // Given up, it leaves its place in the turn.
+        let Ok(Some(holders)) = timeout(ANSWER, asked).await else {
             return false;
         };
-        now == run
-            && match proto {
-                // Of this very connection, whose server end has `to`.
-                mcsm_link::Proto::Tcp => moment.holders.serves(server, to, from),
-                // There is none to speak of: whoever takes what is sent there.
-                mcsm_link::Proto::Udp => moment.holders.takes(server, to, Proto::Udp),
-            }
+        match proto {
+            // Of this very connection, whose server end has `to`.
+            mcsm_link::Proto::Tcp => holders.serves(server, to, from),
+            // There is none to speak of: whoever takes what is sent there.
+            mcsm_link::Proto::Udp => holders.takes(server, to, Proto::Udp),
+        }
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {

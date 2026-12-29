@@ -3,10 +3,10 @@
 
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -24,6 +24,7 @@ use mcsm_link::{
 use tokio::{runtime::Runtime, sync::watch, time::timeout};
 use uuid::Uuid;
 
+use super::Link;
 use crate::backend::{Backend as _, CoreBackend};
 
 /// Longer than anything here takes on a busy PC.
@@ -191,6 +192,50 @@ fn ends(stream: &mut TcpStream) -> bool {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
         ),
     }
+}
+
+/// The server `id` as one that runs, as the process of this test.
+fn runs_here(world: &World, id: &str) {
+    let states = watch::Sender::new(running());
+    world.backend.stand_in(id, states.subscribe());
+    world.backend.stand_in_process(id, std::process::id());
+}
+
+/// A connection within this process, as an opening makes one to a server: the
+/// two ends of it, and their addresses, ours first.
+fn connected() -> ([TcpStream; 2], SocketAddr, SocketAddr) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    let (theirs, _) = server.accept().unwrap();
+    let (from, to) = (ours.local_addr().unwrap(), ours.peer_addr().unwrap());
+    ([ours, theirs], from, to)
+}
+
+/// Writes nothing can be written to the record of friends until this is called.
+fn hold_record(world: &World) -> impl FnOnce() + use<> {
+    // A folder in the record's place.
+    let (record, aside) = (world.record(), world.record().with_extension("aside"));
+    std::fs::rename(&record, &aside).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    move || {
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::rename(&aside, &record).unwrap();
+    }
+}
+
+/// A note that `name` came to `server`, as a look makes it, which could not be
+/// written and waits.
+fn left_waiting(link: &Link, server: &str, name: &str) {
+    let writes = link.writes();
+    link.note_later(|noted| {
+        let who = Account {
+            name: name.to_string(),
+            uuid: ALEX,
+        };
+        noted.came(server, [1; 32], &who, SystemTime::now());
+    });
+    until("it was tried", || link.writes() > writes);
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 fn running() -> RunSnapshot {
@@ -624,23 +669,110 @@ fn a_file_goes_on_only_while_its_server_is_shown_and_there() {
 fn many_openings_at_once_share_one_question_to_windows() {
     let world = World::new();
     world.add("a", "vanilla", "");
+    runs_here(&world, "a");
     world.invite();
     let link = world.backend.link();
     let door = world.block(link.door());
-    let before = link.moments();
+    let before = link.questions();
 
     world.block(async {
         let mut all = tokio::task::JoinSet::new();
         for _ in 0..50 {
             let door = door.clone();
-            let at = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+            let at = SocketAddr::from(([127, 0, 0, 1], 1));
             all.spawn(async move { door.reaches("a", 1, at, at, Proto::Tcp).await });
         }
         while all.join_next().await.is_some() {}
     });
 
-    let asked = link.moments() - before;
+    let asked = link.questions() - before;
     assert!((1..=3).contains(&asked), "asked {asked} times");
+}
+
+#[test]
+fn a_server_that_is_slow_to_be_read_holds_up_no_other_opening() {
+    let world = World::new();
+    for id in ["a", "b"] {
+        world.add(id, "vanilla", "");
+        runs_here(&world, id);
+    }
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let (_ends, from, to) = connected();
+    let slow = Arc::new(Mutex::new(()));
+    world.backend.slow_to_be_read("b", slow.clone());
+    let held = slow.lock().unwrap();
+    let of_b = door.clone();
+    world
+        .runtime
+        .spawn(async move { of_b.reaches("b", 1, from, to, Proto::Tcp).await });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let of_a = world.runtime.block_on(async {
+        let asked = door.reaches("a", 1, from, to, Proto::Tcp);
+        timeout(Duration::from_secs(3), asked).await
+    });
+
+    drop(held);
+    assert_eq!(of_a.ok(), Some(true), "its own folder is not slow");
+}
+
+#[test]
+fn an_opening_does_not_wait_for_windows_without_end() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    runs_here(&world, "a");
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    let (_ends, from, to) = connected();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_windows(slow.clone());
+    let held = slow.lock().unwrap();
+
+    let reached = world.runtime.block_on(async {
+        let asked = door.reaches("a", 1, from, to, Proto::Tcp);
+        timeout(Duration::from_secs(9), asked).await
+    });
+
+    drop(held);
+    assert_eq!(reached.ok(), Some(false), "it is refused");
+    // What held it up is over: the next one is answered.
+    assert!(world.block(door.reaches("a", 1, from, to, Proto::Tcp)));
+}
+
+#[test]
+fn a_request_that_is_deleted_is_not_brought_back_by_what_waited() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.invite();
+    let link = world.backend.link();
+    let free = hold_record(&world);
+    left_waiting(&link, "a", "Alex");
+
+    // Not even where the record cannot be written now.
+    let _ = world.block(world.backend.forget_asked("a", "Alex"));
+    free();
+
+    assert!(world.asked("a").is_empty());
+}
+
+#[test]
+fn what_waited_of_a_removed_server_is_not_of_one_that_is_added_again() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.invite();
+    let link = world.backend.link();
+    let free = hold_record(&world);
+    left_waiting(&link, "a", "Alex");
+
+    world.block(world.backend.forget("a")).unwrap();
+    // Another one by the same id, in a folder that is empty again.
+    std::fs::remove_dir_all(world.temp.path().join("a")).unwrap();
+    world.add("a", "vanilla", "white-list=true\n");
+    free();
+
+    assert!(world.asked("a").is_empty());
 }
 
 #[test]
