@@ -337,6 +337,8 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     let mut flows: HashMap<SocketAddr, Inlet> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut room = Room::default();
+    // How much waits of all programs at this port.
+    let waiting = udp::Count::default();
     loop {
         tokio::select! {
             Some(_) = tasks.join_next() => {
@@ -357,7 +359,7 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
         if let Some(inlet) = flows.get(&from) {
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
         } else if flows.len() < MAX_FLOWS {
-            let (inlet, outlet) = udp::queue();
+            let (inlet, outlet) = udp::queue(&waiting);
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
             flows.insert(from, inlet);
             tasks.spawn(flow(way.clone(), socket.clone(), from, port, outlet));
@@ -403,6 +405,8 @@ async fn go(
     };
     // The flow is free again if it does not open.
     let mut stream = timeout(OPENING, open).await.map_err(|_| NetError::Away)??;
+    // Only now can the manager send anything for it.
+    flow.allow();
     let mut more = [0; 1];
     let mut last = Instant::now();
     loop {

@@ -8,7 +8,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,27 +26,92 @@ const MAX_DATAGRAM: usize = 65_507;
 const MAX_AGE: Duration = Duration::from_millis(500);
 /// How many of a flow wait to be handed on.
 const QUEUE: usize = 64;
+/// And how many bytes: four of the largest, or all of a voice that can wait.
+const QUEUE_BYTES: usize = 256 << 10;
+/// How many bytes wait of all flows that share a count: those of one connection,
+/// which is one friend, or of the programs at one port. Parts of which some are
+/// missing are bounded by `MAX_PARTIAL` besides.
+const WAITING: usize = 1 << 20;
+const _: () = assert!(MAX_DATAGRAM <= QUEUE_BYTES && QUEUE_BYTES <= WAITING);
 /// How many of a friend's are held of which parts are missing.
 const MAX_PARTIAL: usize = 16;
 /// For how long the number of a flow that ended is not given to another. What was
 /// sent to the old one has arrived by then, or never does.
 const APART: Duration = Duration::from_secs(5);
 
-/// One that waits, since when.
-type Waiting = (Instant, Bytes);
+/// How many bytes wait, of all flows that share it.
+pub(crate) type Count = Arc<AtomicUsize>;
 
-/// A queue with an end. What finds it full is thrown away.
-pub(crate) fn queue() -> (Inlet, Outlet) {
+/// How many bytes of one flow wait, and of all it shares `all` with.
+struct Held {
+    flow: AtomicUsize,
+    all: Count,
+}
+
+impl Held {
+    /// Whether there is room for so many more, which are counted then.
+    fn takes(&self, bytes: usize) -> bool {
+        if self.flow.fetch_add(bytes, Ordering::SeqCst) + bytes > QUEUE_BYTES {
+            self.flow.fetch_sub(bytes, Ordering::SeqCst);
+            return false;
+        }
+        if self.all.fetch_add(bytes, Ordering::SeqCst) + bytes > WAITING {
+            self.gives_back(bytes);
+            return false;
+        }
+        true
+    }
+
+    fn gives_back(&self, bytes: usize) {
+        self.flow.fetch_sub(bytes, Ordering::SeqCst);
+        self.all.fetch_sub(bytes, Ordering::SeqCst);
+    }
+}
+
+/// One that waits, since when. Counted until it is dropped, wherever that is.
+struct Waiting {
+    since: Instant,
+    datagram: Bytes,
+    /// As long as the datagram was when it came.
+    bytes: usize,
+    held: Arc<Held>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.held.gives_back(self.bytes);
+    }
+}
+
+/// A queue with an end, in number and in bytes, which are counted in `all` too.
+/// What finds it full, or `all`, is thrown away.
+pub(crate) fn queue(all: &Count) -> (Inlet, Outlet) {
     let (inlet, outlet) = mpsc::channel(QUEUE);
-    (Inlet(inlet), Outlet(outlet))
+    let held = Arc::new(Held {
+        flow: AtomicUsize::new(0),
+        all: all.clone(),
+    });
+    (Inlet(inlet, held), Outlet(outlet))
 }
 
 #[derive(Clone)]
-pub(crate) struct Inlet(mpsc::Sender<Waiting>);
+pub(crate) struct Inlet(mpsc::Sender<Waiting>, Arc<Held>);
 
 impl Inlet {
     pub fn put(&self, since: Instant, datagram: Bytes) {
-        self.0.try_send((since, datagram)).ok();
+        let bytes = datagram.len();
+        if !self.1.takes(bytes) {
+            return;
+        }
+        let held = self.1.clone();
+        // One that does not go in is dropped, and so counted no longer.
+        let waiting = Waiting {
+            since,
+            datagram,
+            bytes,
+            held,
+        };
+        self.0.try_send(waiting).ok();
     }
 
     /// Whether nobody takes from it any more.
@@ -58,9 +126,9 @@ impl Outlet {
     /// The next that is not too old. `None` once nobody puts any in.
     pub async fn next(&mut self) -> Option<Bytes> {
         loop {
-            let (since, datagram) = self.0.recv().await?;
-            if since.elapsed() <= MAX_AGE {
-                return Some(datagram);
+            let mut waiting = self.0.recv().await?;
+            if waiting.since.elapsed() <= MAX_AGE {
+                return Some(std::mem::take(&mut waiting.datagram));
             }
         }
     }
@@ -74,7 +142,9 @@ pub(crate) struct Datagrams {
 
 #[derive(Default)]
 struct Flows {
-    open: HashMap<u16, Inlet>,
+    open: HashMap<u16, Gate>,
+    /// How many bytes wait in all of them.
+    waiting: Count,
     last: u16,
     partial: Partial,
     /// The numbers of flows that ended, the oldest first, and the same to look up.
@@ -82,8 +152,15 @@ struct Flows {
     resting: HashSet<u16>,
 }
 
+/// Where the datagrams of a flow go in, once its way is allowed.
+struct Gate {
+    inlet: Inlet,
+    allowed: bool,
+}
+
 impl Flows {
-    /// `None` if there is one of this number, or was within `APART`.
+    /// `None` if there is one of this number, or was within `APART`. Nothing is
+    /// taken for it before `allow`.
     fn open(&mut self, number: u16, now: Instant) -> Option<Outlet> {
         while let Some((since, old)) = self.ended.front()
             && now - *since >= APART
@@ -94,9 +171,21 @@ impl Flows {
         if self.open.contains_key(&number) || self.resting.contains(&number) {
             return None;
         }
-        let (inlet, outlet) = queue();
-        self.open.insert(number, inlet);
+        let (inlet, outlet) = queue(&self.waiting);
+        let allowed = false;
+        self.open.insert(number, Gate { inlet, allowed });
         Some(outlet)
+    }
+
+    fn allow(&mut self, number: u16) {
+        if let Some(gate) = self.open.get_mut(&number) {
+            gate.allowed = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 
     fn close(&mut self, number: u16, now: Instant) {
@@ -111,12 +200,12 @@ impl Flows {
         let Some(part) = Part::read(datagram) else {
             return;
         };
-        // Nothing is held for a flow there is not.
-        let Some(inlet) = self.open.get(&part.flow) else {
+        // Nothing is held for a flow there is not, or whose way is not allowed yet.
+        let Some(gate) = self.open.get(&part.flow).filter(|gate| gate.allowed) else {
             return;
         };
         if let Some((since, whole)) = self.partial.add(part, now) {
-            inlet.put(since, whole);
+            gate.inlet.put(since, whole);
         }
     }
 }
@@ -178,6 +267,11 @@ pub(crate) struct Flow {
 impl Flow {
     pub async fn next(&mut self) -> Option<Bytes> {
         self.outlet.next().await
+    }
+
+    /// From here on what comes for it is taken: its way is allowed.
+    pub fn allow(&self) {
+        self.all.flows.lock().unwrap().allow(self.number);
     }
 
     /// Never waits: a datagram that cannot go is thrown away.
@@ -264,7 +358,7 @@ struct Incomplete {
 
 impl Partial {
     /// The whole datagram, if this was the last part of it, and since when it waits.
-    fn add(&mut self, part: Part, now: Instant) -> Option<Waiting> {
+    fn add(&mut self, part: Part, now: Instant) -> Option<(Instant, Bytes)> {
         if part.count == 1 {
             return (part.bytes.len() <= MAX_DATAGRAM).then_some((now, part.bytes));
         }
@@ -413,7 +507,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_queue_has_an_end_and_what_is_old_is_thrown_away() {
-        let (inlet, mut outlet) = queue();
+        let (inlet, mut outlet) = queue(&Count::default());
         for at in 0..100 {
             inlet.put(Instant::now(), Bytes::copy_from_slice(&[at]));
         }
@@ -437,6 +531,7 @@ mod tests {
     async fn parts_wait_from_the_first_on() {
         let mut flows = Flows::default();
         let mut outlet = flows.open(1, Instant::now()).unwrap();
+        flows.allow(1);
         for (number, pause, comes) in [(1, 400, false), (2, 100, true)] {
             let parts: Vec<Bytes> = split(1, number, &[number as u8; 20], 16).collect();
             flows.take(parts[0].clone(), Instant::now());
@@ -454,6 +549,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let mut flows = Flows::default();
         let _first = flows.open(1, at(0)).unwrap();
+        flows.allow(1);
         flows.take(split(1, 1, &[0; 20], 16).next().unwrap(), at(0));
         assert_eq!(flows.partial.0.len(), 1);
         flows.close(1, at(100));
@@ -464,5 +560,76 @@ mod tests {
         assert!(flows.open(2, at(5000)).is_some());
         assert!(flows.open(1, at(5200)).is_some());
         assert!(flows.open(1, at(5200)).is_none());
+    }
+
+    /// A datagram of so many bytes in one part.
+    fn whole(flow: u16, number: u16, length: usize) -> Bytes {
+        let bytes = vec![number as u8; length];
+        split(flow, number, &bytes, length + HEAD).next().unwrap()
+    }
+
+    /// How many wait in it.
+    fn waiting_in(outlet: &mut Outlet) -> usize {
+        std::iter::from_fn(|| outlet.0.try_recv().ok()).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_taken_for_a_flow_before_its_way_is_allowed() {
+        let now = Instant::now();
+        let mut flows = Flows::default();
+        let mut outlet = flows.open(1, now).unwrap();
+        flows.take(whole(1, 1, 5), now);
+        flows.take(split(1, 2, &[0; 20], 16).next().unwrap(), now);
+        assert_eq!((flows.waiting(), flows.partial.0.len()), (0, 0));
+        flows.allow(1);
+        flows.take(whole(1, 3, 4), now);
+        assert_eq!(flows.waiting(), 4);
+        assert_eq!(outlet.next().await.unwrap(), [3; 4][..]);
+        assert_eq!((flows.waiting(), waiting_in(&mut outlet)), (0, 0));
+    }
+
+    #[test]
+    fn what_waits_has_an_end_in_bytes_for_a_flow_and_for_a_friend() {
+        let now = Instant::now();
+        let mut flows = Flows::default();
+        let mut outlets: Vec<Outlet> = (1..=6)
+            .map(|flow| {
+                let outlet = flows.open(flow, now).unwrap();
+                flows.allow(flow);
+                outlet
+            })
+            .collect();
+        // The largest answers of a mod: a flow holds four of them.
+        for number in 0..10 {
+            flows.take(whole(1, number, MAX_DATAGRAM), now);
+        }
+        assert_eq!(flows.waiting(), 4 * MAX_DATAGRAM);
+        // And a friend sixteen, however many flows they are in.
+        for flow in 2..=6 {
+            for number in 0..4 {
+                flows.take(whole(flow, number, MAX_DATAGRAM), now);
+            }
+        }
+        assert_eq!(flows.waiting(), 16 * MAX_DATAGRAM);
+        assert!(flows.waiting() <= WAITING);
+        // What is taken makes room, for that flow and for the others.
+        assert_eq!(waiting_in(&mut outlets[0]), 4);
+        assert_eq!(flows.waiting(), 12 * MAX_DATAGRAM);
+        flows.take(whole(6, 9, MAX_DATAGRAM), now);
+        assert_eq!(flows.waiting(), 13 * MAX_DATAGRAM);
+        // And so does a flow that ends with some still waiting.
+        flows.close(2, now);
+        drop(outlets.remove(1));
+        assert_eq!(flows.waiting(), 9 * MAX_DATAGRAM);
+
+        // A voice is held by its number long before: all that can wait of it fits.
+        let voice = 1275;
+        assert!(QUEUE * voice <= QUEUE_BYTES);
+        for number in 0..100 {
+            flows.take(whole(1, number, voice), now);
+        }
+        assert_eq!(waiting_in(&mut outlets[0]), QUEUE);
+        // One that is too old gives its room back as well.
+        assert_eq!(flows.waiting(), 9 * MAX_DATAGRAM);
     }
 }

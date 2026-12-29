@@ -814,6 +814,8 @@ impl Guest {
         if !self.house.holds(&way) {
             return Ok(());
         }
+        // Until here nothing was taken for it, whatever the friend sent.
+        flow.allow();
 
         let mut looked = Instant::now();
         let mut more = [0; 1];
