@@ -400,7 +400,6 @@ fn a_chosen_folder_that_takes_rights_is_not_marked_before_the_press(cx: &mut Tes
     demo.set_parent(r"D:\never", parent(Need::Never(Never::System)));
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.pick(cx, "만들 폴더 바꾸기", r"D:\rights");
     assert!(!run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
     run.pick(cx, "만들 폴더 바꾸기", r"D:\never");
