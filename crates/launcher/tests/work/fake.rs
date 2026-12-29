@@ -774,7 +774,7 @@ pub fn hands(paths: &Paths, mut told: Told) -> Arc<Fake> {
 
 /// A launcher over all that.
 pub struct World {
-    pub work: Work,
+    pub work: Arc<Work>,
     pub fake: Arc<Fake>,
     pub managers: Arc<Managers>,
     pub paths: Paths,
@@ -829,7 +829,7 @@ pub async fn world_after(
     choose(&mut choices);
     let work = Work::open(managers.clone(), fake.clone(), None, choices, 16 * 1024);
     let world = World {
-        work,
+        work: Arc::new(work),
         fake,
         managers,
         paths,

@@ -70,7 +70,7 @@ const LIST: Duration = Duration::from_secs(30);
 /// How often a game is looked at, at the most.
 const LOOK: Duration = Duration::from_millis(500);
 /// A game that shows no window that is seen counts as there after this.
-const NO_WINDOW: Duration = Duration::from_secs(180);
+const NO_WINDOW: Duration = Duration::from_secs(600);
 /// How often is looked whether this PC is on a net, while a manager is away. The
 /// hands know it without asking Windows each time, and tell when it is another:
 /// this is for the case that they were not told.
@@ -102,6 +102,9 @@ const RATE: Duration = Duration::from_secs(3);
 const END: Duration = Duration::from_secs(2);
 /// The longest the end of the launcher waits for what is still written.
 const WRITTEN: Duration = Duration::from_secs(60);
+/// How often the managers are asked anew who is let in, while the friend sees that
+/// they are not.
+const ASKS: Duration = Duration::from_secs(10);
 const NOTICES: usize = 8;
 const LATER: &str = "다음 플레이부터 적용됩니다";
 const NOT_PUT: &str = "넣지 못했습니다";
@@ -144,6 +147,8 @@ struct Inner {
     state: Mutex<State>,
     /// The server whose page is seen, for who rests until it is theirs.
     seen: watch::Sender<Option<Id>>,
+    /// The window is in front.
+    front: watch::Sender<bool>,
     /// Where the games of servers are that are gone, of which nothing else is kept: no
     /// other server gets one of them.
     gone: Mutex<HashMap<Id, PathBuf>>,
@@ -182,8 +187,11 @@ struct State {
     lists: HashMap<Id, Option<(u64, Base)>>,
     /// The number of the newest wait for a file by hand.
     waits: HashMap<Id, u64>,
-    /// The managers of new links, whose servers are told of once they are known.
-    awaited: HashSet<[u8; 32]>,
+    /// The managers of new links, whose servers are told of once they are known,
+    /// each with the number of its link.
+    awaited: HashMap<[u8; 32], u64>,
+    /// The number of the link that was put in last.
+    last_link: u64,
     /// The number of the last time a server of each manager was taken out or put back.
     hidden: HashMap<[u8; 32], u64>,
     /// The servers whose folder is on its way to the Recycle Bin.
@@ -313,6 +321,7 @@ impl Work {
             folders: tokio::sync::Mutex::default(),
             state: Mutex::default(),
             seen: watch::Sender::default(),
+            front: watch::Sender::default(),
             gone: Mutex::default(),
             walked: tokio::sync::Mutex::default(),
             stop: CancellationToken::new(),
@@ -338,6 +347,7 @@ impl Work {
                 // What was dialled before is of no use, and the wait was set then.
                 if slept(clocks, now) {
                     inner.backend.hurry(None);
+                    inner.ask_who();
                 }
                 clocks = now;
             }
@@ -353,6 +363,7 @@ impl Work {
         if let Some(updates) = inner.updates.clone() {
             inner.goes_on(|inner| async move { inner.watch_updates(&*updates).await });
         }
+        inner.goes_on(|inner| async move { inner.ask_while_not_let_in().await });
         Work(inner)
     }
 
@@ -432,6 +443,44 @@ impl Inner {
             let _writing = writing;
             work.await
         })
+    }
+
+    /// Asks the managers anew whether who plays here is let in: what they tell by
+    /// themselves can be missed. However often it is asked, each manager is told once
+    /// at a time, and the same again where it was still being told.
+    fn ask_who(&self) {
+        self.backend.tell_me(self.now().player);
+    }
+
+    /// Asks anew now and then while the friend looks at a server that does not let
+    /// them in. Nothing is asked for a window that is not in front, or for another
+    /// page.
+    async fn ask_while_not_let_in(&self) {
+        let (mut seen, mut front) = (self.seen.subscribe(), self.front.subscribe());
+        loop {
+            // While nothing is seen nothing is waited for, which costs nothing.
+            let is_seen = *front.borrow_and_update() && seen.borrow_and_update().is_some();
+            let again = async {
+                match is_seen {
+                    true => sleep(ASKS).await,
+                    false => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                changed = seen.changed() => if changed.is_err() {
+                    return;
+                },
+                changed = front.changed() => if changed.is_err() {
+                    return;
+                },
+                () = again => {
+                    let card = self.seen.borrow().as_ref().and_then(|id| self.card(id));
+                    if card.is_some_and(|card| card.let_in == Some(false)) {
+                        self.ask_who();
+                    }
+                }
+            }
+        }
     }
 
     // What the friend chose.
@@ -854,28 +903,33 @@ impl Inner {
     /// Tells of the servers of a new link once their manager has.
     fn welcome(&self) {
         let shown = self.now();
-        let there: Vec<&Manager> = {
+        let there: Vec<(&Manager, bool)> = {
             let mut state = lock(&self.state);
             let managers = shown.managers.iter();
             let there = managers.filter(|one| matches!(one.reach, Reach::There { .. }));
-            there
-                .filter(|one| state.awaited.remove(&one.host))
-                .collect()
+            let last = state.last_link;
+            let there = there.filter_map(|one| {
+                let link = state.awaited.remove(&one.host)?;
+                Some((one, link == last))
+            });
+            there.collect()
         };
-        for manager in there {
+        for (manager, is_last) in there {
             let ids: Vec<Id> = ids(manager).collect();
-            self.tell_of_new(&ids);
+            self.tell_of_new(&ids, is_last);
         }
     }
 
-    fn tell_of_new(&self, ids: &[Id]) {
+    /// `opens` if their page is to come by itself: not for a link that the friend put
+    /// in before another, whose answer would take them from where the newer one led.
+    fn tell_of_new(&self, ids: &[Id], opens: bool) {
         let open = match ids {
             [] => return,
             [one] => Goto::Server(one.clone()),
             _ => Goto::Home,
         };
         let text = format!("서버 {}개를 추가했습니다", ids.len());
-        self.change(|shown| notice(shown, text, false, Some(open)));
+        self.change(|shown| notice(shown, text, false, opens.then_some(open)));
     }
 
     /// Looks at the files of the server on the screen again when its list is another,
@@ -1836,14 +1890,13 @@ impl Inner {
     }
 
     fn signed(self: &Arc<Self>, number: u64, signed: Result<Player, Out>) {
-        {
-            let mut state = lock(&self.state);
-            // Only the newest is heard.
-            if state.signing.as_ref().is_none_or(|(one, _)| *one != number) {
-                return;
-            }
-            state.signing = None;
+        let mut state = lock(&self.state);
+        // Only the newest is heard.
+        if state.signing.as_ref().is_none_or(|(one, _)| *one != number) {
+            return;
         }
+        state.signing = None;
+        // Shown before the next one can begin: what it shows is not written over.
         match signed {
             Err(out) => self.change(|shown| {
                 shown.login = Login::Out(Some(out));
@@ -1851,13 +1904,15 @@ impl Inner {
                 notice(shown, String::new(), true, None);
             }),
             Ok(player) => {
-                self.backend.tell_me(Some(player.clone()));
+                let told = player.clone();
                 self.change(|shown| {
                     let text = format!("{} 로그인했습니다", to(&player.name));
                     notice(shown, text, true, None);
                     shown.player = Some(player);
                     shown.login = Login::In;
                 });
+                drop(state);
+                self.backend.tell_me(Some(told));
                 // Only now: the friend may have wanted something else meanwhile.
                 let mut state = lock(&self.state);
                 if let Some(then) = state.then.take() {
@@ -2297,10 +2352,20 @@ impl Inner {
         let host = invite.host;
         let _one = self.members.lock().await;
         // Before it is added: it can answer at once.
-        let was_awaited = !lock(&self.state).awaited.insert(host);
+        let before = {
+            let mut state = lock(&self.state);
+            state.number += 1;
+            state.last_link = state.number;
+            let link = state.number;
+            state.awaited.insert(host, link)
+        };
         let added = self.backend.add(invite).await;
-        if !matches!(added, Ok(Added::New)) && !was_awaited {
-            lock(&self.state).awaited.remove(&host);
+        if !matches!(added, Ok(Added::New)) {
+            let mut state = lock(&self.state);
+            match before {
+                Some(before) => state.awaited.insert(host, before),
+                None => state.awaited.remove(&host),
+            };
         }
         let added = added?;
         if added == Added::Refused {
@@ -2342,7 +2407,7 @@ impl Inner {
             Added::Changed => self.tell("초대 링크를 바꿨습니다"),
             Added::Later => self.tell("서버에 연결되면 초대 링크를 바꿉니다"),
             _ if back.is_empty() => self.tell("이미 있는 서버입니다"),
-            _ => self.tell_of_new(&back),
+            _ => self.tell_of_new(&back, true),
         }
         Ok(())
     }
@@ -2367,6 +2432,7 @@ impl Desk for Work {
         }
         self.0.seen.send_replace(Some(id.clone()));
         self.0.follow_the_list();
+        self.0.ask_who();
     }
 
     fn leave(&self, closed: bool) {
@@ -2418,6 +2484,15 @@ impl Desk for Work {
 
     fn window_shown(&self) {
         self.0.backend.hurry(None);
+        self.0.ask_who();
+    }
+
+    fn fronted(&self, front: bool) {
+        let is_new = |was: &mut bool| std::mem::replace(was, front) != front;
+        // The friend is back at the window, and may have told the owner meanwhile.
+        if self.0.front.send_if_modified(is_new) && front {
+            self.0.ask_who();
+        }
     }
 
     fn act(&self, id: &Id, act: &Act) {
@@ -2432,7 +2507,7 @@ impl Desk for Work {
             | Act::OpenXbox
             | Act::OpenFamily
             | Act::GamePass => self.act_on_account(act),
-            Act::AskAgain => inner.backend.tell_me(inner.now().player),
+            Act::CopyName => inner.ask_who(),
             Act::OpenPage => inner.open_page(id),
             Act::PutIn => _ = inner.put_in(id, None),
             Act::UpdateWindows => inner.hands.open_windows(Page::Updates),
@@ -2458,7 +2533,6 @@ impl Desk for Work {
             Act::GetSetup
             | Act::ChangeFolder
             | Act::AddLink
-            | Act::CopyName
             | Act::PickFile
             | Act::OpenServer(_)
             | Act::CopyLog

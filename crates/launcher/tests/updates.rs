@@ -388,6 +388,51 @@ fn while_it_is_looked_for_that_is_told_and_what_was_found_stays() {
     updater.close();
 }
 
+/// The first look is still under way when the friend presses [업데이트], gives that up
+/// and looks anew: what the first one finds then is not the answer to the second.
+#[test]
+fn an_older_look_does_not_answer_for_a_newer_one() {
+    let site = Site::new();
+    let offer = |of: &str, after: u64, first: bool| {
+        let manifest = manifest_of(LAUNCHER, version(of), NEW);
+        let signed = site.key.sign(&manifest);
+        for (name, body) in [
+            (LAUNCHER.manifest, manifest.clone()),
+            (LAUNCHER.signature, signed.as_ref().to_vec()),
+        ] {
+            let after = match name == LAUNCHER.manifest {
+                true => Duration::from_millis(after),
+                false => Duration::ZERO,
+            };
+            let answer = ResponseTemplate::new(200)
+                .set_body_bytes(body)
+                .set_delay(after);
+            let mock = Mock::given(method("GET"))
+                .and(path(format!("/latest/download/{name}")))
+                .respond_with(answer);
+            // The first answer goes to who asks first, and only to them.
+            let mock = match first {
+                true => mock.up_to_n_times(1).with_priority(1),
+                false => mock.with_priority(2),
+            };
+            site.runtime.block_on(mock.mount(&site.server));
+        }
+    };
+    offer("1.0.0", 400, true);
+    offer("1.2.0", 1200, false);
+    let updater = site.updater(Origin::User);
+    updater.look();
+    until("it is asked", || site.looked() == 1);
+    updater.fetch();
+    until("it is asked again", || site.looked() == 2);
+    updater.stop();
+    updater.look();
+    until("the newer look is answered", || {
+        now(&updater) == Update::New("1.2.0".into())
+    });
+    updater.close();
+}
+
 #[test]
 fn an_update_can_be_given_up_and_had_again() {
     let site = slow();

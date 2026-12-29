@@ -430,7 +430,7 @@ fn who_is_not_on_the_whitelist_is_told_what_to_do() {
     let text = "서버 주인이 아직 들여보내지 않았습니다. 닉네임을 알려 주세요";
     let stranger = put().stranger();
     stranger
-        .says(Big::Dead, text, "", &["닉네임 복사", "다시 확인"])
+        .says(Big::Dead, text, "", &["닉네임 복사"])
         .main(true);
     let mut unsaid = put();
     unsaid.card().let_in = None;

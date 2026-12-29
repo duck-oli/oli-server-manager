@@ -127,6 +127,9 @@ pub struct Launcher {
     seen: Option<Id>,
     /// The window is being made.
     opens: bool,
+    /// The friend went to another page since a link was put in last: what comes of
+    /// that link does not take them from there.
+    went: bool,
     /// The last notice that was followed, and the last that was shown.
     followed: u64,
     told: u64,
@@ -172,6 +175,7 @@ impl Launcher {
             unseen: false,
             seen: None,
             opens: false,
+            went: false,
             followed: 0,
             told: 0,
             big: None,
@@ -229,6 +233,7 @@ impl Launcher {
         let followed = self.followed;
         for notice in notices.iter().filter(|one| one.number > followed) {
             match &notice.open {
+                _ if self.went => {}
                 Some(Goto::Home) => self.open(Page::Home, cx),
                 Some(Goto::Server(id)) => self.open(Page::Server(id.clone()), cx),
                 None => {}
@@ -322,6 +327,12 @@ impl Launcher {
             self.shown.told_tray = true;
             self.desk.told_tray();
         }
+    }
+
+    /// Opens a page as the friend asks for it.
+    pub(crate) fn go_to(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.went |= self.page != page;
+        self.open(page, cx);
     }
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -481,7 +492,7 @@ impl Launcher {
 
     /// Opens a server and plays on it, from home.
     pub(crate) fn play_at(&mut self, id: Id, cx: &mut Context<Self>) {
-        self.open(Page::Server(id.clone()), cx);
+        self.go_to(Page::Server(id.clone()), cx);
         self.desk.press(&id, Big::Play, None);
     }
 
@@ -496,6 +507,7 @@ impl Launcher {
     }
 
     fn add_for(&mut self, invite: Invite, taken: Option<Taken>, cx: &mut Context<Self>) {
+        self.went = false;
         let desk = self.desk.clone();
         cx.spawn(async move |this, cx| {
             let added = desk.add(invite).await;

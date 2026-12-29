@@ -81,7 +81,6 @@ pub enum Act {
     /// Says what to do for who has the game by Game Pass.
     GamePass,
     CopyName,
-    AskAgain,
     OpenPage,
     PutIn,
     PickFile,
@@ -124,7 +123,6 @@ impl Act {
             Act::OpenFamily => "가족 설정 열기",
             Act::GamePass => "Game Pass",
             Act::CopyName => "닉네임 복사",
-            Act::AskAgain => "다시 확인",
             Act::OpenPage => "CurseForge 열기",
             Act::PutIn => "넣기",
             Act::PickFile => "파일 고르기",
@@ -458,7 +456,8 @@ impl At<'_> {
                 Big::Dead,
                 "서버 주인이 아직 들여보내지 않았습니다. 닉네임을 알려 주세요",
             )
-            .acts([Act::CopyName, Act::AskAgain])
+            // Nothing asks again by hand: the work does, see `Inner::ask_who`.
+            .acts([Act::CopyName])
         })
     }
 

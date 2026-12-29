@@ -361,6 +361,8 @@ impl Shell {
                 let name = player.map(|player| player.name.clone()).unwrap_or_default();
                 cx.write_to_clipboard(ClipboardItem::new_string(name));
                 toast("닉네임을 복사했습니다").show(window, cx);
+                // The owner is told it next, and the line is to follow soon.
+                self.launcher.read(cx).desk().act(id, act);
             }
             Act::PickFile => self.pick_file(id, cx),
             Act::CopyLog => self.read_log(id, act, window, cx, |log, window, cx| {

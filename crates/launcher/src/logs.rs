@@ -324,7 +324,8 @@ impl Listen {
         if line.is_empty() {
             return None;
         }
-        if line.contains(JOINS) {
+        // What is in the chat is no word of the game's: anybody can write this there.
+        if line.contains(JOINS) && !line.contains(CHAT) {
             self.since = Some(0);
             return Some(false);
         }
@@ -552,6 +553,21 @@ mod tests {
         let shown = read(&ran);
         assert!(!shown.contains("SECR") && !shown.contains("0123"));
         assert!(shown.starts_with("aaa") && shown.ends_with("bbb"));
+    }
+
+    /// Who is in for long is not taken to be joining because somebody writes so.
+    #[test]
+    fn a_word_in_the_chat_is_no_join() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let log = temp.path().join("logs").join(OUTPUT);
+        let mut listen = Listen::to(temp.path());
+        let mut text = "[Render thread/INFO]: [CHAT] <a> Connecting to 1.2.3.4, 5\n".to_string();
+        fs::write(&log, &text).unwrap();
+        assert_eq!(listen.shut_out(), None);
+        text.push_str("[Render thread/WARN]: Client disconnected with reason: Quitting\n");
+        fs::write(&log, &text).unwrap();
+        assert_eq!(listen.shut_out(), None);
     }
 
     #[test]
