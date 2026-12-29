@@ -2632,3 +2632,77 @@ async fn a_wait_ends_with_the_window() {
     assert_eq!(walks(&world), before);
     assert_eq!(world.line("lab").acts, [Act::OpenPage]);
 }
+
+/// The manager lists the server no more.
+fn unlist(world: &World, server: &str) {
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].servers.retain(|one| one.id != server));
+}
+
+fn is_kept(world: &World, server: &str) -> bool {
+    world.now().of.contains_key(&id(server))
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_kept_of_a_server_that_is_gone_goes() {
+    let world = world().await;
+    // A manager that is away can tell less than it has.
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::Away);
+    unlist(&world, "oak");
+    world.rest().await;
+    assert!(is_kept(&world, "oak"));
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::There { relayed: false });
+    world.rest().await;
+    assert!(!is_kept(&world, "oak") && is_kept(&world, "lab"));
+    // One that comes back is looked through as at the start.
+    world.managers.list.send_modify(|list| {
+        list[0]
+            .servers
+            .push(server("oak", "참나무 마을", State::On))
+    });
+    world.rest().await;
+    assert!(world.now().of[&id("oak")].fitted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() {
+    let world = world().await;
+    world.plays("lab").await;
+    unlist(&world, "lab");
+    world.rest().await;
+    assert!(is_kept(&world, "lab"));
+    // Its last words go with it.
+    world.ends(Ended::Failed { report: None }).await;
+    assert!(!is_kept(&world, "lab"));
+    assert_eq!(world.work.log(&id("lab")).await, "");
+
+    world.fake.hold("fit");
+    world.press("oak");
+    world.called("fit oak").await;
+    unlist(&world, "oak");
+    world.rest().await;
+    assert!(is_kept(&world, "oak"));
+    world.fake.let_on();
+    world.rest().await;
+    assert!(!is_kept(&world, "oak"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_folder_of_a_gone_server_is_still_not_that_of_another() {
+    let world = world().await;
+    let folder = world.paths.root.join("picked");
+    let moved = world.work.set_folder(&id("oak"), folder.clone()).await;
+    assert_ne!(moved, Moved::No);
+    unlist(&world, "oak");
+    world.rest().await;
+    let moved = world.work.set_folder(&id("lab"), folder).await;
+    assert_eq!(moved, Moved::No);
+}

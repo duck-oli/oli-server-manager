@@ -119,6 +119,9 @@ struct Inner {
     state: Mutex<State>,
     /// The server whose page is seen, for who rests until it is theirs.
     seen: watch::Sender<Option<Id>>,
+    /// Where the games of servers are that are gone, of which nothing else is kept: no
+    /// other server gets one of them.
+    gone: Mutex<HashMap<Id, PathBuf>>,
     /// The folder of downloads as it was walked through last, and when.
     walked: tokio::sync::Mutex<Option<(Instant, Arc<HashSet<String>>)>>,
     /// Ends all that goes on by itself.
@@ -257,6 +260,7 @@ impl Work {
             folders: tokio::sync::Mutex::default(),
             state: Mutex::default(),
             seen: watch::Sender::default(),
+            gone: Mutex::default(),
             walked: tokio::sync::Mutex::default(),
             stop: CancellationToken::new(),
         });
@@ -469,13 +473,57 @@ impl Inner {
             }
         });
         for id in new {
+            lock(&self.gone).remove(&id);
             self.goes_on(|inner| async move { inner.remember(&id).await });
         }
+        self.drop_gone(managers);
         self.welcome();
         self.follow_the_list();
         if managers.iter().any(|one| one.reach == Reach::Away) {
             self.goes_on(|inner| async move { inner.look_at_the_net().await });
         }
+    }
+
+    /// Lets go of what is kept of servers that their manager lists no more, or whose
+    /// manager is forgotten: all but of one that is played on or worked for.
+    fn drop_gone(&self, managers: &[Manager]) {
+        let mut state = lock(&self.state);
+        let worked = state.job.as_ref().map(|job| job.id.clone());
+        let (played, done) = {
+            let shown = self.shown.borrow();
+            let played = shown.playing.as_ref().and_then(|one| one.id.clone());
+            (played, shown.doing.as_ref().map(|one| one.id.clone()))
+        };
+        let stays = |id: &Id| {
+            let busy = [&worked, &played, &done];
+            busy.iter().any(|one| one.as_ref() == Some(id)) || may_have(managers, id)
+        };
+        state.looks.retain(|id, (_, look)| {
+            let stays = stays(id);
+            if !stays {
+                look.cancel();
+            }
+            stays
+        });
+        state.lists.retain(|id, _| stays(id));
+        state.waits.retain(|id, _| stays(id));
+        state.last_games.retain(|id, _| stays(id));
+        let gone: Vec<(Id, PathBuf)> = {
+            let shown = self.shown.borrow();
+            let gone = shown.of.iter().filter(|(id, _)| !stays(id));
+            gone.map(|(id, of)| (id.clone(), of.folder.clone()))
+                .collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        self.change(|shown| {
+            for (id, _) in &gone {
+                shown.of.remove(id);
+            }
+            shown.fetched.retain(&stays);
+        });
+        lock(&self.gone).extend(gone);
     }
 
     // What the friend has of their own.
@@ -1388,6 +1436,7 @@ impl Inner {
             if state.job.as_ref().is_none_or(|job| job.number != number) {
                 drop(state);
                 // It was stopped, and only now nothing changes there any more.
+                self.drop_gone(&self.backend.managers().borrow().clone());
                 return self.look_at(&id);
             }
             if let Ok(Done::Started) = ended {
@@ -1419,6 +1468,8 @@ impl Inner {
                 }
             });
         }
+        // It may have gone while it was worked for.
+        self.drop_gone(&self.backend.managers().borrow().clone());
         self.look_at(&id);
     }
 
@@ -1542,6 +1593,8 @@ impl Inner {
                 };
             }
         });
+        // It may have gone while it was played on.
+        self.drop_gone(&self.backend.managers().borrow().clone());
         if let Some(id) = id {
             self.look_at(&id);
         }
@@ -1897,11 +1950,15 @@ impl Inner {
     }
 
     /// The folders of the games of all other servers, also of those that are out of the
-    /// list.
+    /// list or gone.
     fn folders_of_others(&self, id: &Id) -> Vec<PathBuf> {
         let shown = self.shown.borrow();
         let others = shown.of.iter().filter(|(one, _)| *one != id);
-        others.map(|(_, of)| of.folder.clone()).collect()
+        let mut folders: Vec<PathBuf> = others.map(|(_, of)| of.folder.clone()).collect();
+        let gone = lock(&self.gone);
+        let others = gone.iter().filter(|(one, _)| *one != id);
+        folders.extend(others.map(|(_, folder)| folder.clone()));
+        folders
     }
 
     /// Whether another server has its game in this folder.
@@ -2471,6 +2528,15 @@ fn without_port(address: &str) -> &str {
         Some((host, port)) if port.parse::<u16>().is_ok() => host,
         _ => address,
     }
+}
+
+/// Whether the server may still be of its manager: only one that is there tells all
+/// it has.
+fn may_have(managers: &[Manager], id: &Id) -> bool {
+    managers.iter().any(|manager| {
+        let listed = manager.servers.iter().any(|one| one.id == id.server);
+        manager.host == id.host && (listed || !matches!(manager.reach, Reach::There { .. }))
+    })
 }
 
 fn ids(manager: &Manager) -> impl Iterator<Item = Id> {
