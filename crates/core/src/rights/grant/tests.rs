@@ -12,6 +12,7 @@ use crate::elevated::place::resolved;
 use crate::files::handles::identity;
 use crate::install::private::create;
 use crate::install::private::tests::junction;
+use crate::rights::list::MODIFY;
 
 fn me() -> String {
     own_sid().unwrap()
@@ -135,18 +136,41 @@ fn a_new_folder_lets_in_this_user_and_administrators_only() {
     for new in [pc.drive.join("oli"), pc.programs.join("oli server manager")] {
         assert_eq!(run(&pc.pc, &new, Use::Servers), Ok(()));
         let rights = access_of(&new);
-        let wanted = format!("D:PAI(A;OICI;{MODIFY:#x};;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        let wanted = format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
         assert!(rights.ends_with(&wanted), "{rights}");
         // What is made in it is the user's to change, and nobody else's.
         std::fs::create_dir(new.join("world")).unwrap();
         std::fs::write(new.join("world").join("level.dat"), "level").unwrap();
         let inside = access_of(&new.join("world").join("level.dat"));
-        assert!(
-            inside.contains(&format!("(A;ID;{MODIFY:#x};;;{me})")),
-            "{inside}"
-        );
+        assert!(inside.contains(&format!("(A;ID;FA;;;{me})")), "{inside}");
         assert_eq!(inside.matches('(').count(), 3, "{inside}");
     }
+}
+
+#[test]
+fn others_may_read_a_new_folder_where_they_could_before_and_change_nothing() {
+    let pc = made_up();
+    let me = me();
+    // Below a drive as Windows has one that is not its own.
+    let drive = pc.root.join("open");
+    folder_with(
+        &drive,
+        &format!(
+            "D:P(A;OICI;FA;;;{me})(A;OICIIO;SDGXGWGR;;;AU)(A;;0x1301bf;;;AU)(A;OICIIO;GXGR;;;BU)"
+        ),
+    );
+    let pc = Pc {
+        parents: vec![drive.to_str().unwrap().to_string()],
+        ..pc.pc
+    };
+    let new = drive.join("oli");
+    assert_eq!(run(&pc, &new, Use::Program), Ok(()));
+    let rights = access_of(&new);
+    let wanted =
+        format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)");
+    assert!(rights.ends_with(&wanted), "{rights}");
+    // It counts as given.
+    assert!(is_given(&new));
 }
 
 #[test]
@@ -585,7 +609,7 @@ fn a_new_folder_is_made_without_the_user_through_the_one_handle_that_made_it() {
     assert_eq!(went, Ok(()));
     assert!(shut);
     let rights = access_of(&new);
-    let wanted = format!("D:PAI(A;OICI;{MODIFY:#x};;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    let wanted = format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
     assert_eq!(rights, format!("O:{me}{wanted}"));
 
     // In a name of other case nothing is made beside it: it is there.

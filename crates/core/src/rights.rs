@@ -19,10 +19,12 @@
 mod grant;
 mod list;
 mod policy;
+#[cfg(test)]
+mod trial;
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -395,26 +397,34 @@ fn elevation(paths: &Paths) -> Elevation {
     grant::elevation()
 }
 
-/// Makes the folder `folder`, where none is. Right below a drive it is made as
-/// [`make_private`] makes one: every account of the PC could change it otherwise.
-pub(crate) fn make_folder(paths: &Paths, folder: &Path) -> std::io::Result<()> {
-    // By where the folder above really is: a link can lead to the top of a drive.
-    // Where Windows does not tell that, as of some drives of drivers, the path
-    // as it is written has to do.
+/// Makes the folder `folder`, where none is, as [`private::make_own`] makes one:
+/// every account of the PC could change it otherwise, on a drive that is not that
+/// of Windows. It keeps its rights wherever it is moved on its drive.
+pub(crate) fn make_folder(folder: &Path) -> std::io::Result<()> {
+    // By where the folder above really is: a link can lead to a share. Where
+    // Windows does not tell that, as of some drives of drivers, the path as it is
+    // written has to do.
     let above = folder
         .parent()
-        .map(|written| resolved(written).unwrap_or_else(|| written.to_path_buf()));
+        .and_then(|above| std::fs::canonicalize(above).ok());
+    let on_this_pc = |path: &Path| {
+        // A drive without a letter is one of this PC.
+        let named = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Verbatim(_))
+        );
+        named || on_local_drive(path)
+    };
     // Not on a share, which says for itself who gets in.
-    if above.is_some_and(|above| is_drive(paths, &above)) && on_local_drive(folder) {
-        private::make_new(folder)?;
-        private::check_ours(folder).map_err(|error| {
-            // It would stay: only what comes back `Ok` is taken away again.
-            let _ = std::fs::remove_dir(folder);
-            std::io::Error::other(error)
-        })
-    } else {
-        std::fs::create_dir(folder)
+    if !on_local_drive(folder) || above.is_some_and(|above| !on_this_pc(&above)) {
+        return std::fs::create_dir(folder);
     }
+    private::make_own(folder)?;
+    private::check_ours(folder).map_err(|error| {
+        // It would stay: only what comes back `Ok` is taken away again.
+        let _ = std::fs::remove_dir(folder);
+        std::io::Error::other(error)
+    })
 }
 
 /// `pc` says what Windows has where: the tests have a PC of their own.
@@ -1171,7 +1181,7 @@ mod tests {
         let _drive = Locked::to(&drive, "(X,WD,AD)");
         let _above = Locked::to(&above, "(X)");
         assert!(resolved(&drive).is_none());
-        make_folder(&paths, &drive.join("new")).unwrap();
+        make_folder(&drive.join("new")).unwrap();
         let new = drive.join("new");
         assert!(is_as_new(&new), "{}", access_of(&new));
     }

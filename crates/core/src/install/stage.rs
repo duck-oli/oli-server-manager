@@ -94,7 +94,7 @@ impl Stage {
         // And before anything is downloaded, stopped or copied.
         rights::check(paths, &full, Use::Servers)?;
         let mut made = NewFolders::default();
-        made.make_chosen(paths, &full).map_err(unusable)?;
+        made.make_chosen(&full).map_err(unusable)?;
         let parent = simplified(std::fs::canonicalize(&full).map_err(unusable)?);
         check_not_ours(paths, &parent.join(name))?;
         let holder = parent.join(HOLDER);
@@ -107,7 +107,7 @@ impl Stage {
         loop {
             // With the folders above: another install that ended may have taken
             // those it made away.
-            match made.make_chosen(paths, &holder) {
+            match made.make_chosen(&holder) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => {
                     tries += 1;
                     continue;
@@ -119,7 +119,9 @@ impl Stage {
             if !is_folder(&holder) {
                 return Err(unusable(io::ErrorKind::NotADirectory.into()));
             }
-            match std::fs::create_dir(&dir) {
+            // With rights of its own, which it keeps under the server's name: the folder
+            // above can be one of the user's that others may write to.
+            match rights::make_folder(&dir) {
                 // Another install that ended took the empty folder away.
                 Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => tries += 1,
                 folder => break folder.map_err(unusable)?,
@@ -375,7 +377,9 @@ pub(super) mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::install::private::tests::{access_of, is_as_new};
+    use crate::install::private::tests::{
+        access_of, folder_for_all, is_as_new, others_only_read, took_over_reading,
+    };
     use crate::rights::Never;
     use crate::rights::testing::{self, Locked};
 
@@ -918,12 +922,13 @@ pub(super) mod tests {
         // What was made for it goes with it as before.
         assert!(!new.exists());
 
-        // One that the user has stays as it is, and so is what is made deeper.
+        // One that the user has stays as it is. What is made in it has rights of its
+        // own, and nobody may read it who could not before.
         let theirs = drive.join("empty");
         let before = access_of(&theirs);
         let stage = Stage::new(&home.paths, &home.store, &theirs.join("servers")).unwrap();
         assert_eq!(access_of(&theirs), before);
-        assert!(!is_as_new(&theirs.join("servers")));
+        assert!(is_as_new(&theirs.join("servers")));
         drop(stage);
 
         // Servers right on the drive: the folder each is made in, and keeps the
@@ -944,5 +949,45 @@ pub(super) mod tests {
         let new = drive.join("new");
         assert!(is_as_new(&new), "{}", access_of(&new));
         drop(stage);
+    }
+
+    #[tokio::test]
+    async fn a_server_in_a_folder_all_may_change_is_only_read_by_others() {
+        let home = Home::new();
+        let theirs = home.root.path().join("games");
+        folder_for_all(&theirs);
+        let before = access_of(&theirs);
+        for parent in [theirs.clone(), theirs.join("servers")] {
+            for copy in [false, true] {
+                let id = Uuid::new_v4().to_string();
+                let stage = Stage::named(&home.paths, &home.store, &parent, &id, copy).unwrap();
+                let holder = parent.join(HOLDER);
+                // Also while it is being made.
+                for folder in [&holder, stage.dir()] {
+                    assert!(others_only_read(folder), "{}", access_of(folder));
+                }
+                fill(stage.dir());
+                let config = serde_json::json!({
+                    "schema": 1, "id": id, "name": "a", "kind": "paper", "loader": null,
+                    "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+                    "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+                    "color": 0
+                });
+                std::fs::write(stage.dir().join("server.json"), config.to_string()).unwrap();
+
+                let cancel = CancellationToken::new();
+                let server = stage.publish(&home.store, "a", &cancel).await.unwrap();
+
+                // It keeps them under its name, with all that is in it.
+                assert!(others_only_read(&server.dir), "{}", access_of(&server.dir));
+                for inside in ["world", r"world\level.dat", "server.json"] {
+                    let inside = server.dir.join(inside);
+                    assert!(took_over_reading(&inside), "{}", access_of(&inside));
+                }
+            }
+        }
+        assert!(others_only_read(&theirs.join("servers")));
+        // The folder that was there is as it was.
+        assert_eq!(access_of(&theirs), before);
     }
 }

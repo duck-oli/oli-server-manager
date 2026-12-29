@@ -325,10 +325,10 @@ impl NewFolders {
         self.make_by(dir, |folder| std::fs::create_dir(folder))
     }
 
-    /// [`Self::make`] on the way to a folder the user chose: a folder right
-    /// below a drive is made for this user and administrators alone.
-    pub(crate) fn make_chosen(&mut self, paths: &Paths, dir: &Path) -> std::io::Result<()> {
-        self.make_by(dir, |folder| rights::make_folder(paths, folder))
+    /// [`Self::make`] for a folder the user chose, on the way to it too: other
+    /// accounts of the PC may change none of those that are made.
+    pub(crate) fn make_chosen(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.make_by(dir, rights::make_folder)
     }
 
     fn make_by(
@@ -512,8 +512,7 @@ impl Store {
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
         check_not_ours(&self.paths, &dir)?;
         let mut made = NewFolders::default();
-        made.make_chosen(&self.paths, &dir)
-            .map_err(io_error(&dir))?;
+        made.make_chosen(&dir).map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
         check_not_ours(&self.paths, &dir)?;

@@ -883,7 +883,7 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     let destination = &comes[0];
     let above = destination.parent().unwrap_or(app);
     let mut parents = NewFolders::default();
-    parents.make_chosen(paths, above).map_err(io_error(above))?;
+    parents.make_chosen(above).map_err(io_error(above))?;
     let _above = Owned::read(above)?.pin()?;
     clear_empty(destination, kind)?;
     if let Some(source) = source {
@@ -1420,13 +1420,11 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
     let wanted = &wanted.clone().keeping(&present);
     present.program.clone_from(&wanted.program);
     check(base, &present, wanted)?;
-    // The one folder is made before the program is laid into it: right below a
-    // drive every account of the PC could change it otherwise.
+    // The folder of the program is made before the program is laid into it, with the
+    // one folder it is in: other accounts of the PC could change it otherwise.
     let mut made = NewFolders::default();
-    if let Some(one) = wanted.program.as_deref().and_then(Path::parent)
-        && one.is_absolute()
-    {
-        made.make_chosen(base, one).map_err(io_error(one))?;
+    if let Some(program) = wanted.program.as_deref().filter(|path| path.is_absolute()) {
+        made.make_chosen(program).map_err(io_error(program))?;
     }
     if matches!(Chosen::read(&base.app), Err(Error::PlacesDamaged)) {
         // What was chosen here counts, and the other one is kept to be looked at.
@@ -1480,7 +1478,7 @@ fn make_parent_again(base: &Paths, kind: Kind) {
     let there = choice.parent.ancestors().find(|there| there.exists());
     if there.is_some_and(|there| Owned::read(there).is_ok_and(|there| there.id.0 == choice.id.0)) {
         let mut made = NewFolders::default();
-        match made.make_chosen(base, &choice.parent) {
+        match made.make_chosen(&choice.parent) {
             Ok(()) => made.done(),
             Err(_) => tracing::warn!("cannot make a folder the user chose again"),
         }

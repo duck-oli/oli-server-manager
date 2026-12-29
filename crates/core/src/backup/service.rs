@@ -1279,7 +1279,7 @@ impl Backups {
         rights::check(&self.ctx.paths, dir, Use::Backups)?;
         let mut folders = NewFolders::default();
         folders
-            .make_chosen(&self.ctx.paths, dir)
+            .make_chosen(dir)
             .map_err(|error| match error.kind() {
                 ErrorKind::StorageFull => Error::DiskFull { need: None },
                 ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),
@@ -2678,5 +2678,37 @@ pub(crate) mod tests {
         assert!(backups.ask_ahead("a").await.is_err());
         backups.check_before_stop("a", Cause::OnStop).await.unwrap();
         assert!(backups.take_failed().is_empty());
+    }
+
+    #[test]
+    fn backups_in_a_folder_all_may_change_are_only_read_by_others() {
+        use crate::install::private::tests::{
+            access_of, folder_for_all, others_only_read, took_over_reading,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let backups = one_server_with(paths);
+        let theirs = dir.path().join("games");
+        folder_for_all(&theirs);
+        let before = access_of(&theirs);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = theirs.clone();
+        backups.ctx.store.save_settings(&settings).unwrap();
+
+        // The folder they go to unless the user chooses, and one that is chosen.
+        let first = backups.first_home("a").unwrap().dir().to_path_buf();
+        let chosen = theirs.join("chosen");
+        let made = |server: &Server| backups.make_home(server, &chosen);
+        let mut other = backups.ctx.store.with_server("a", made).unwrap();
+        other.make_folder(&theirs.join(r"chosen\manual")).unwrap();
+
+        for folder in [&first, first.parent().unwrap(), &theirs.join("chosen")] {
+            assert!(others_only_read(folder), "{}", access_of(folder));
+        }
+        for inside in [first.join(RECORD), theirs.join(r"chosen\manual")] {
+            assert!(took_over_reading(&inside), "{}", access_of(&inside));
+        }
+        assert_eq!(access_of(&theirs), before);
     }
 }
