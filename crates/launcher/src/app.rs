@@ -8,11 +8,11 @@ use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba, Role, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, base::Selectable as _, div, prelude::FluentBuilder as _, size,
 };
-use mcsm_link::{Invite, State};
+use mcsm_link::{Invite, State, Who};
 use mcsm_ui::{
     BtnStyle, Dot, IconName, InputState, Surface, WindowButtons, button, card, dialog,
     fields::InputEvent,
@@ -25,10 +25,17 @@ use mcsm_ui::{
 
 use crate::{
     Error,
-    backend::{Backend, Manager, Server},
+    backend::{Backend, Manager, Reach, Server},
+    one::Taken,
     paths::APP_NAME,
 };
 
+const NO_SERVER: &str = "아직 서버가 없습니다";
+const CONNECTING: &str = "연결하는 중입니다";
+const AWAY: &str = "서버 주인의 구동기가 꺼져 있거나 인터넷이 안 됩니다";
+const REFUSED: &str = "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요";
+const OLD_LAUNCHER: &str = "런처를 업데이트해 주세요";
+const OLD_MANAGER: &str = "서버 주인이 구동기를 업데이트해야 합니다";
 const NOT_A_LINK: &str = "초대 링크가 아닙니다";
 const SET_ASIDE: &str =
     "저장해 둔 서버 목록을 읽지 못해 따로 두었습니다. 초대 링크를 다시 넣어 주세요.";
@@ -77,12 +84,30 @@ impl Launcher {
 
     /// Adds the manager of a link, however it came.
     pub fn add(&mut self, invite: Invite, cx: &mut Context<Self>) {
+        self.add_for(invite, None, cx);
+    }
+
+    /// Adds the manager of a link that a second start handed over, and answers it.
+    pub fn take(&mut self, invite: Invite, taken: Taken, cx: &mut Context<Self>) {
+        self.add_for(invite, Some(taken), cx);
+    }
+
+    fn add_for(&mut self, invite: Invite, taken: Option<Taken>, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let Err(error) = backend.add(invite).await else {
+            let added = backend.add(invite).await;
+            // One that came while closing is not answered: the second start then
+            // tries again. All else is the user's to see here.
+            if let Some(taken) = taken
+                && !matches!(added, Err(Error::Closed))
+            {
+                taken.answer();
+            }
+            let Err(error) = added else {
                 return;
             };
             let said = match error {
+                Error::Closed => return,
                 Error::TooMany => TOO_MANY,
                 _ => NOT_ADDED,
             };
@@ -154,7 +179,7 @@ impl Launcher {
                 server_tile(
                     SharedString::from(format!("server-{manager}-{}", server.id)),
                     letter,
-                    color::SERVER_TILES[number % color::SERVER_TILES.len()],
+                    tile_colour(number, server),
                     dot,
                     false,
                     SharedString::from(format!("{}, {word}", server.name)),
@@ -211,7 +236,9 @@ impl Launcher {
     }
 
     fn home(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.managers.is_empty();
+        // What stands in the middle while there is no server to show.
+        let empty = self.managers.iter().all(|one| one.servers.is_empty());
+        let (said, offers) = no_server(&self.managers);
         div()
             .flex_1()
             .min_w_0()
@@ -250,18 +277,18 @@ impl Launcher {
                         .items_center()
                         .justify_center()
                         .gap(sizes::DIALOG_PAD)
-                        .child(
-                            div()
-                                .text(text::SERVER_NAME)
-                                .child(line("empty", "아직 서버가 없습니다")),
-                        )
-                        .child(
-                            button("home-add", "링크로 추가", BtnStyle::Primary)
-                                .icon(IconName::Plus)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.ask_link(window, cx)),
-                                ),
-                        ),
+                        .child(div().text(text::SERVER_NAME).child(line("empty", said)))
+                        .when(offers, |this| {
+                            this.child(
+                                button("home-add", "링크로 추가", BtnStyle::Primary)
+                                    .icon(IconName::Plus)
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.ask_link(window, cx)
+                                        }),
+                                    ),
+                            )
+                        }),
                 )
             })
     }
@@ -320,6 +347,31 @@ impl Render for AddLink {
     }
 }
 
+/// What home says while no server is known, and whether it offers to add a link.
+fn no_server(managers: &[Manager]) -> (&'static str, bool) {
+    let any = |reach: fn(Reach) -> bool| managers.iter().any(|one| reach(one.reach));
+    if any(|reach| reach == Reach::Connecting) {
+        (CONNECTING, false)
+    } else if any(|reach| reach == Reach::Away) {
+        (AWAY, false)
+    } else if managers.is_empty() || any(|reach| matches!(reach, Reach::There { .. })) {
+        // There is none to show.
+        (NO_SERVER, true)
+    } else if any(|reach| reach == Reach::Refused) {
+        (REFUSED, true)
+    } else if any(|reach| reach == Reach::Outdated(Who::Launcher)) {
+        (OLD_LAUNCHER, false)
+    } else {
+        (OLD_MANAGER, false)
+    }
+}
+
+/// The ground of the tile of the server that is so far down the rail.
+fn tile_colour(number: usize, server: &Server) -> Rgba {
+    let place = server.color.map_or(number, usize::from);
+    color::SERVER_TILES[place % color::SERVER_TILES.len()]
+}
+
 /// The dot of a server, and its state in words.
 fn state_of(server: &Server) -> (Dot, &'static str) {
     match server.card.as_ref().map(|card| card.state) {
@@ -355,4 +407,23 @@ pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
     })
     .detach();
     cx.activate(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::Demo;
+
+    #[test]
+    fn the_tiles_of_the_demo_have_the_colours_of_the_draft() {
+        let managers = Demo::new("").managers().borrow().clone();
+        let tiles: Vec<Rgba> = managers[0]
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(number, server)| tile_colour(number, server))
+            .collect();
+        // The first is blue, the second yellow.
+        assert_eq!(tiles, [color::SERVER_TILES[1], color::SERVER_TILES[0]]);
+    }
 }

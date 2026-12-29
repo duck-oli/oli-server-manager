@@ -40,7 +40,7 @@ impl Demo {
 
 /// The servers of the draft, of which something is said now only while there.
 fn manager(reach: Reach) -> Manager {
-    let server = |id: &str, name: &str, kind, state, online| {
+    let server = |id: &str, name: &str, kind, color, state, online| {
         let card = ServerCard {
             id: id.into(),
             name: name.into(),
@@ -58,6 +58,7 @@ fn manager(reach: Reach) -> Manager {
             name: card.name.clone(),
             kind,
             game: card.game.clone(),
+            color: Some(color),
             card: matches!(reach, Reach::There { .. }).then_some(card),
         }
     };
@@ -65,8 +66,8 @@ fn manager(reach: Reach) -> Manager {
         host: [1; 32],
         reach,
         servers: vec![
-            server("lab", "모드 실험실", Kind::Fabric, State::On, 3),
-            server("oak", "참나무 마을", Kind::Paper, State::Off, 0),
+            server("lab", "모드 실험실", Kind::Fabric, 1, State::On, 3),
+            server("oak", "참나무 마을", Kind::Paper, 0, State::Off, 0),
         ],
     }
 }

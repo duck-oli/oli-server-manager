@@ -11,25 +11,46 @@ use gpui_kit::{
 use mcsm_launcher::{
     Error,
     app::{Launcher, open_window},
-    backend::{Backend, Manager},
+    backend::{Backend, Manager, Reach},
     demo::Demo,
+    one::Taken,
 };
-use mcsm_link::{Invite, Secret};
+use mcsm_link::{Invite, Secret, Who};
 use tokio::sync::watch;
+
+/// How a link that is added is answered.
+#[derive(Clone, Copy)]
+enum Answer {
+    Added,
+    Full,
+    Closing,
+}
 
 /// A demo that remembers what it was asked, and can be made to refuse.
 struct Asked {
     demo: Demo,
+    /// Shown in place of the demo's managers.
+    told: Option<watch::Sender<Vec<Manager>>>,
     added: Mutex<Vec<Invite>>,
-    refuse: bool,
+    answer: Answer,
 }
 
 impl Asked {
-    fn new(variant: &str, refuse: bool) -> Arc<Asked> {
+    fn new(variant: &str, answer: Answer) -> Arc<Asked> {
         Arc::new(Asked {
             demo: Demo::new(variant),
+            told: None,
             added: Mutex::default(),
-            refuse,
+            answer,
+        })
+    }
+
+    fn telling(managers: Vec<Manager>) -> Arc<Asked> {
+        Arc::new(Asked {
+            demo: Demo::new("empty"),
+            told: Some(watch::Sender::new(managers)),
+            added: Mutex::default(),
+            answer: Answer::Added,
         })
     }
 
@@ -41,7 +62,10 @@ impl Asked {
 #[async_trait]
 impl Backend for Asked {
     fn managers(&self) -> watch::Receiver<Vec<Manager>> {
-        self.demo.managers()
+        match &self.told {
+            Some(told) => told.subscribe(),
+            None => self.demo.managers(),
+        }
     }
 
     fn list_set_aside(&self) -> bool {
@@ -50,10 +74,11 @@ impl Backend for Asked {
 
     async fn add(&self, invite: Invite) -> mcsm_launcher::Result<()> {
         self.added.lock().unwrap().push(invite.clone());
-        if self.refuse {
-            return Err(Error::TooMany);
+        match self.answer {
+            Answer::Added => self.demo.add(invite).await,
+            Answer::Full => Err(Error::TooMany),
+            Answer::Closing => Err(Error::Closed),
         }
-        self.demo.add(invite).await
     }
 
     async fn remove(&self, host: [u8; 32]) -> mcsm_launcher::Result<()> {
@@ -76,7 +101,7 @@ struct Run {
 }
 
 fn launch(cx: &mut TestAppContext, variant: &str) -> Run {
-    launch_on(cx, Asked::new(variant, false))
+    launch_on(cx, Asked::new(variant, Answer::Added))
 }
 
 fn launch_on(cx: &mut TestAppContext, backend: Arc<Asked>) -> Run {
@@ -222,7 +247,7 @@ fn a_link_that_is_put_in_adds_its_manager(cx: &mut TestAppContext) {
     run.click(cx, "추가");
     assert_eq!(run.backend.added(), [invite(3)]);
     assert!(!run.shows(cx, "초대 링크"), "the window has not closed");
-    assert!(!run.shows(cx, "아직 서버가 없습니다"));
+    assert!(run.shows(cx, "연결하는 중입니다"));
 }
 
 #[gpui_kit::test]
@@ -278,12 +303,12 @@ fn a_link_that_comes_from_outside_is_added(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(run.backend.added(), [invite(5)]);
-    assert!(!run.shows(cx, "아직 서버가 없습니다"));
+    assert!(run.shows(cx, "연결하는 중입니다"));
 }
 
 #[gpui_kit::test]
 fn a_link_that_cannot_be_added_is_told(cx: &mut TestAppContext) {
-    let run = launch_on(cx, Asked::new("empty", true));
+    let run = launch_on(cx, Asked::new("empty", Answer::Full));
     cx.update(|cx| {
         run.launcher
             .update(cx, |launcher, cx| launcher.add(invite(5), cx));
@@ -309,4 +334,98 @@ fn a_list_that_was_put_aside_is_told(cx: &mut TestAppContext) {
     let run = launch(cx, "set-aside");
     assert!(run.shows(cx, "따로 두었습니다"));
     assert!(run.shows(cx, "아직 서버가 없습니다"));
+}
+
+/// Managers of which no server is known.
+fn bare(reaches: &[Reach]) -> Vec<Manager> {
+    let manager = |(at, reach): (usize, &Reach)| Manager {
+        host: [at as u8; 32],
+        reach: *reach,
+        servers: Vec::new(),
+    };
+    reaches.iter().enumerate().map(manager).collect()
+}
+
+const EMPTY: &str = "아직 서버가 없습니다";
+const CONNECTING: &str = "연결하는 중입니다";
+const AWAY: &str = "서버 주인의 구동기가 꺼져 있거나 인터넷이 안 됩니다";
+const REFUSED: &str = "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요";
+
+/// What home says of managers that are so, and nothing else of the kind.
+fn home_says(cx: &mut TestAppContext, reaches: &[Reach], said: &str) -> Run {
+    let run = launch_on(cx, Asked::telling(bare(reaches)));
+    for text in [EMPTY, CONNECTING, AWAY, REFUSED] {
+        assert_eq!(run.shows(cx, text), text == said, "{reaches:?}: {text}");
+    }
+    run
+}
+
+#[gpui_kit::test]
+fn a_manager_that_has_not_answered_yet_is_said_to_be_connecting(cx: &mut TestAppContext) {
+    home_says(cx, &[Reach::Connecting], CONNECTING);
+}
+
+#[gpui_kit::test]
+fn a_manager_that_is_not_reached_is_said_to_be_off_or_without_internet(cx: &mut TestAppContext) {
+    home_says(cx, &[Reach::Away], AWAY);
+}
+
+#[gpui_kit::test]
+fn a_manager_whose_list_is_empty_leaves_home_with_the_button(cx: &mut TestAppContext) {
+    let run = home_says(cx, &[Reach::There { relayed: false }], EMPTY);
+    run.click_id(cx, "home-add");
+    assert!(run.shows(cx, "초대 링크"));
+}
+
+#[gpui_kit::test]
+fn a_link_that_is_no_longer_good_is_said_with_the_button_for_a_new_one(cx: &mut TestAppContext) {
+    let run = home_says(cx, &[Reach::Refused], REFUSED);
+    run.click_id(cx, "home-add");
+    assert!(run.shows(cx, "초대 링크"));
+}
+
+#[gpui_kit::test]
+fn what_is_to_be_updated_first_is_named(cx: &mut TestAppContext) {
+    let run = home_says(cx, &[Reach::Outdated(Who::Launcher)], "");
+    assert!(run.shows(cx, "런처를 업데이트해 주세요"));
+}
+
+#[gpui_kit::test]
+fn one_that_is_still_looked_for_is_waited_for(cx: &mut TestAppContext) {
+    home_says(cx, &[Reach::Away, Reach::Connecting], CONNECTING);
+}
+
+#[gpui_kit::test]
+fn home_follows_what_comes_of_a_manager(cx: &mut TestAppContext) {
+    let run = home_says(cx, &[Reach::Connecting], CONNECTING);
+    let told = run.backend.told.as_ref().unwrap();
+    told.send_replace(bare(&[Reach::Away]));
+    cx.run_until_parked();
+    assert!(run.shows(cx, AWAY) && !run.shows(cx, CONNECTING));
+}
+
+#[gpui_kit::test]
+fn a_link_of_a_second_start_is_answered_once_it_is_added(cx: &mut TestAppContext) {
+    let run = launch(cx, "empty");
+    let (taken, mut answered) = Taken::pair();
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.take(invite(5), taken, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(run.backend.added(), [invite(5)]);
+    assert_eq!(answered.try_recv(), Ok(()));
+}
+
+/// The second start then tries again, as the first.
+#[gpui_kit::test]
+fn a_link_that_comes_while_closing_is_not_answered(cx: &mut TestAppContext) {
+    let run = launch_on(cx, Asked::new("empty", Answer::Closing));
+    let (taken, mut answered) = Taken::pair();
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.take(invite(5), taken, cx));
+    });
+    cx.run_until_parked();
+    assert!(answered.try_recv().is_err());
 }

@@ -4,12 +4,14 @@
 //! The link goes through a pipe that only this user can open. It is read by the
 //! first as anything from outside: nothing but a link, and no longer than one.
 //! The second one writes to it only after it has seen that the user made it, as
-//! another account could have made one of that name.
+//! another account could have made one of that name. It says that the link was
+//! handed over only once the first has answered that it has taken it in; without
+//! that answer it tries to be the first itself.
 
 use std::{
     ffi::OsString,
     fs::OpenOptions,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     os::windows::fs::OpenOptionsExt as _,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -21,9 +23,10 @@ use mcsm_core::{
 };
 use mcsm_link::{Invite, Secret};
 use tokio::{
-    io::AsyncReadExt as _,
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
     runtime::Handle,
+    sync::oneshot,
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -34,8 +37,14 @@ use windows_sys::Win32::{
 /// How long the first waits for what a client says.
 const SILENT: Duration = Duration::from_secs(2);
 /// How long a second start tries to hand its link over, which is longer than
-/// one that says nothing can hold the pipe.
+/// one that says nothing can hold the pipe. The first waits as long to take it in.
 const HAND_OVER: Duration = Duration::from_secs(10);
+/// Between two tries of a second start that was not answered.
+const AGAIN: Duration = Duration::from_millis(200);
+/// What closes the link that is said to the first.
+const END: u8 = 0;
+/// What the first answers once it has taken a link in.
+const TAKEN: u8 = 1;
 
 /// How the launcher was started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,12 +68,29 @@ pub fn read_args(args: impl IntoIterator<Item = OsString>) -> Start {
     }
 }
 
+/// Answers the second start that it can go. Dropped without that, the second
+/// start takes it that the link was lost.
+#[derive(Debug)]
+pub struct Taken(oneshot::Sender<()>);
+
+impl Taken {
+    /// With the end that hears the answer.
+    pub fn pair() -> (Taken, oneshot::Receiver<()>) {
+        let (taken, answered) = oneshot::channel();
+        (Taken(taken), answered)
+    }
+
+    pub fn answer(self) {
+        let _ = self.0.send(());
+    }
+}
+
 /// What a second start says to the first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Heard {
     /// The window is asked to the front.
     Wake,
-    Link(Invite),
+    Link(Invite, Taken),
 }
 
 pub enum Instance {
@@ -72,6 +98,8 @@ pub enum Instance {
     First(First),
     /// Another one runs, and has been told.
     Second,
+    /// Another one runs, and did not take the link in.
+    Unheard,
 }
 
 pub struct First {
@@ -91,7 +119,10 @@ impl Drop for First {
 
 /// The first of the session keeps what it returns, and hears on `heard` of the
 /// starts that follow. One that follows wakes the first, hands it `link` and
-/// is `Second`.
+/// is `Second` once the first has taken it. Where the first does not, as when it
+/// is closing, this tries for up to `HAND_OVER` to be the first in its place,
+/// and is `Unheard` if that does not come either. Waits, so not for a thread
+/// that draws.
 pub fn acquire(
     app: &str,
     link: Option<&Invite>,
@@ -99,25 +130,35 @@ pub fn acquire(
     heard: impl Fn(Heard) + Send + Sync + 'static,
 ) -> io::Result<Instance> {
     let heard = Arc::new(heard);
-    let wake = heard.clone();
-    match single::acquire(app, true, move || wake(Heard::Wake))? {
-        single::Instance::Second => {
-            if let Some(link) = link {
-                // Where it fails the first has been woken, and the link can be
-                // put in there.
-                let _ = hand_over(app, link);
-            }
-            Ok(Instance::Second)
+    let mut until = None;
+    let guard = loop {
+        let wake = heard.clone();
+        // The window of the first is asked forward once.
+        let ask = until.is_none();
+        match single::acquire(app, ask, move || wake(Heard::Wake))? {
+            single::Instance::First(guard) => break guard,
+            single::Instance::Second => {}
         }
-        single::Instance::First(guard) => {
-            let (stop, closed) = listen(app, runtime, move |link| heard(Heard::Link(link)));
-            Ok(Instance::First(First {
-                stop,
-                closed,
-                _guard: guard,
-            }))
+        let Some(link) = link else {
+            return Ok(Instance::Second);
+        };
+        let until = *until.get_or_insert_with(|| Instant::now() + HAND_OVER);
+        if Instant::now() >= until {
+            return Ok(Instance::Unheard);
         }
-    }
+        if hand_over(app, link, until).is_ok() {
+            return Ok(Instance::Second);
+        }
+        std::thread::sleep(AGAIN);
+    };
+    let (stop, closed) = listen(app, runtime, move |link, taken| {
+        heard(Heard::Link(link, taken))
+    });
+    Ok(Instance::First(First {
+        stop,
+        closed,
+        _guard: guard,
+    }))
 }
 
 /// Where the pipe cannot be made, as when someone else holds its name, the
@@ -125,7 +166,7 @@ pub fn acquire(
 fn listen(
     app: &str,
     runtime: &Handle,
-    heard: impl Fn(Invite) + Send + 'static,
+    heard: impl Fn(Invite, Taken) + Send + 'static,
 ) -> (CancellationToken, mpsc::Receiver<()>) {
     let stop = CancellationToken::new();
     let (done, closed) = mpsc::channel();
@@ -163,7 +204,6 @@ fn server(name: &str) -> io::Result<NamedPipeServer> {
     };
     let mut options = ServerOptions::new();
     options
-        .access_outbound(false)
         .first_pipe_instance(true)
         .reject_remote_clients(true)
         .max_instances(1);
@@ -171,12 +211,20 @@ fn server(name: &str) -> io::Result<NamedPipeServer> {
     unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
 
-/// Reads one client after another.
-async fn serve(mut server: NamedPipeServer, heard: impl Fn(Invite)) {
+/// Reads one client after another, and answers each whose link was taken in.
+async fn serve(mut server: NamedPipeServer, heard: impl Fn(Invite, Taken)) {
     loop {
         if server.connect().await.is_ok() {
             if let Ok(Some(link)) = timeout(SILENT, read_link(&mut server)).await {
-                heard(link);
+                let (taken, answered) = Taken::pair();
+                heard(link, taken);
+                if let Ok(Ok(())) = timeout(HAND_OVER, answered).await
+                    && server.write_all(&[TAKEN]).await.is_ok()
+                {
+                    // Until it has gone: cutting the pipe would lose what it
+                    // has not read yet.
+                    let _ = timeout(SILENT, server.read(&mut [0])).await;
+                }
             }
         } else {
             sleep(Duration::from_millis(50)).await;
@@ -194,24 +242,24 @@ async fn read_link(server: &mut NamedPipeServer) -> Option<Invite> {
     let longest = longest.link().len();
     let mut said = Vec::new();
     let mut piece = [0; 256];
-    loop {
+    while said.last() != Some(&END) {
         match server.read(&mut piece).await {
-            Ok(0) => break,
+            // Gone before the end of what it had to say.
+            Ok(0) | Err(_) => return None,
             Ok(read) => said.extend_from_slice(&piece[..read]),
-            // The client has closed its end.
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
-            Err(_) => return None,
         }
-        if said.len() > longest {
+        // The link and what closes it.
+        if said.len() > longest + 1 {
             return None;
         }
     }
+    said.pop();
     Invite::read(std::str::from_utf8(&said).ok()?)
 }
 
-/// Writes the link to the first, on a thread of its own so that one that does not
-/// read holds this one no longer than `HAND_OVER`.
-fn hand_over(app: &str, link: &Invite) -> io::Result<()> {
+/// Writes the link to the first and hears its answer, on a thread of its own so
+/// that one that does not read or answer holds this one no longer than `until`.
+fn hand_over(app: &str, link: &Invite, until: Instant) -> io::Result<()> {
     let name = pipe_name(app)?;
     let text = link.link();
     let (done, ended) = mpsc::channel();
@@ -219,31 +267,29 @@ fn hand_over(app: &str, link: &Invite) -> io::Result<()> {
         let _ = done.send(write_to(&name, &text));
     });
     ended
-        .recv_timeout(HAND_OVER)
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
+/// One try: where the pipe is not made yet, or busy with another, the caller tries
+/// again, after it has looked whether the first is still there.
 fn write_to(name: &str, text: &str) -> io::Result<()> {
-    let until = Instant::now() + HAND_OVER;
-    let mut pipe = loop {
-        let opened = OpenOptions::new()
-            .write(true)
-            // Whoever made the pipe learns who this is, and can do nothing as it.
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(name);
-        match opened {
-            Ok(pipe) => break pipe,
-            // Not made yet, or busy with another.
-            Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => return Err(error),
-        }
-    };
+    let mut pipe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        // Whoever made the pipe learns who this is, and can do nothing as it.
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)?;
     if !made_by_user(&pipe)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    pipe.write_all(text.as_bytes())?;
-    // Until the first has read it: closing sooner could lose it.
-    pipe.sync_all()
+    pipe.write_all(&[text.as_bytes(), &[END]].concat())?;
+    let mut answer = [0];
+    pipe.read_exact(&mut answer)?;
+    match answer {
+        [TAKEN] => Ok(()),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 #[cfg(test)]
@@ -360,9 +406,16 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// What was heard, without the answering.
+    #[derive(Debug, PartialEq)]
+    enum Said {
+        Wake,
+        Link(Invite),
+    }
+
     struct Running {
         _first: First,
-        heard: mpsc::Receiver<Heard>,
+        heard: mpsc::Receiver<Said>,
         app: String,
     }
 
@@ -370,6 +423,13 @@ pub(crate) mod tests {
         let app = app(name);
         let (tell, heard) = mpsc::channel();
         let started = acquire(&app, None, runtime, move |said| {
+            let said = match said {
+                Heard::Wake => Said::Wake,
+                Heard::Link(link, taken) => {
+                    taken.answer();
+                    Said::Link(link)
+                }
+            };
             let _ = tell.send(said);
         });
         let Instance::First(first) = started.unwrap() else {
@@ -391,7 +451,7 @@ pub(crate) mod tests {
         }
 
         /// What is heard until nothing more comes.
-        fn all_heard(&self) -> Vec<Heard> {
+        fn all_heard(&self) -> Vec<Said> {
             let mut all = vec![self.heard.recv_timeout(LONG).expect("nothing was heard")];
             while let Ok(next) = self.heard.recv_timeout(SHORT) {
                 all.push(next);
@@ -457,11 +517,11 @@ pub(crate) mod tests {
         let running = first(runtime.handle(), "link");
         running.second(runtime.handle(), Some(&invite(1, 2)));
         let mut heard = running.all_heard();
-        heard.sort_by_key(|said| matches!(said, Heard::Link(_)));
-        assert_eq!(heard, [Heard::Wake, Heard::Link(invite(1, 2))]);
+        heard.sort_by_key(|said| matches!(said, Said::Link(_)));
+        assert_eq!(heard, [Said::Wake, Said::Link(invite(1, 2))]);
         // And again, with the next one.
         running.second(runtime.handle(), Some(&invite(3, 4)));
-        assert!(running.all_heard().contains(&Heard::Link(invite(3, 4))));
+        assert!(running.all_heard().contains(&Said::Link(invite(3, 4))));
     }
 
     #[test]
@@ -469,7 +529,7 @@ pub(crate) mod tests {
         let runtime = runtime();
         let running = first(runtime.handle(), "wake");
         running.second(runtime.handle(), None);
-        assert_eq!(running.all_heard(), [Heard::Wake]);
+        assert_eq!(running.all_heard(), [Said::Wake]);
     }
 
     #[test]
@@ -478,7 +538,7 @@ pub(crate) mod tests {
         drop(first(runtime.handle(), "gone"));
         let next = first(runtime.handle(), "gone");
         next.second(runtime.handle(), Some(&invite(5, 6)));
-        assert!(next.all_heard().contains(&Heard::Link(invite(5, 6))));
+        assert!(next.all_heard().contains(&Said::Link(invite(5, 6))));
     }
 
     #[test]
@@ -495,13 +555,13 @@ pub(crate) mod tests {
         ] {
             let mut pipe = running.client();
             // One that is too long can be cut off while it is written.
-            let _ = pipe.write_all(said.as_bytes());
+            let _ = pipe.write_all(format!("{said}\0").as_bytes());
         }
         // A real one still gets through, and it alone.
         running.second(runtime.handle(), Some(&invite(7, 8)));
         let mut heard = running.all_heard();
-        heard.retain(|said| *said != Heard::Wake);
-        assert_eq!(heard, [Heard::Link(invite(7, 8))]);
+        heard.retain(|said| *said != Said::Wake);
+        assert_eq!(heard, [Said::Link(invite(7, 8))]);
     }
 
     #[test]
@@ -510,7 +570,7 @@ pub(crate) mod tests {
         let running = first(runtime.handle(), "silent");
         let silent = running.client();
         running.second(runtime.handle(), Some(&invite(1, 2)));
-        assert!(running.all_heard().contains(&Heard::Link(invite(1, 2))));
+        assert!(running.all_heard().contains(&Said::Link(invite(1, 2))));
         drop(silent);
     }
 
@@ -565,11 +625,74 @@ pub(crate) mod tests {
         let runtime = runtime();
         let running = first(runtime.handle(), "soon");
         let mut client = running.client();
-        client.write_all(invite(9, 9).link().as_bytes()).unwrap();
+        let said = format!("{}\0", invite(9, 9).link());
+        client.write_all(said.as_bytes()).unwrap();
         drop(client);
         assert_eq!(
             running.heard.recv_timeout(LONG).unwrap(),
-            Heard::Link(invite(9, 9))
+            Said::Link(invite(9, 9))
         );
+    }
+
+    /// A first that leaves the answer to the test.
+    fn unanswering(runtime: &Handle, name: &str) -> (First, mpsc::Receiver<Heard>, String) {
+        let app = app(name);
+        let (tell, heard) = mpsc::channel();
+        let started = acquire(&app, None, runtime, move |said| {
+            let _ = tell.send(said);
+        });
+        let Instance::First(first) = started.unwrap() else {
+            panic!("another one runs");
+        };
+        (first, heard, app)
+    }
+
+    /// A second start with a link, on a thread of its own.
+    fn starting(runtime: &Handle, app: &str, link: Invite) -> std::thread::JoinHandle<Instance> {
+        let (runtime, app) = (runtime.clone(), app.to_string());
+        std::thread::spawn(move || acquire(&app, Some(&link), &runtime, |_| {}).unwrap())
+    }
+
+    fn the_link(heard: &mpsc::Receiver<Heard>) -> (Invite, Taken) {
+        loop {
+            match heard.recv_timeout(LONG).expect("no link was heard") {
+                Heard::Link(link, taken) => return (link, taken),
+                Heard::Wake => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_start_says_it_handed_over_only_once_the_link_is_taken_in() {
+        let runtime = runtime();
+        let (_first, heard, app) = unanswering(runtime.handle(), "taken");
+        let second = starting(runtime.handle(), &app, invite(1, 2));
+        let (link, taken) = the_link(&heard);
+        assert_eq!(link, invite(1, 2));
+        std::thread::sleep(SHORT);
+        assert!(!second.is_finished(), "it did not wait to be answered");
+        taken.answer();
+        assert!(matches!(second.join().unwrap(), Instance::Second));
+    }
+
+    /// As when the first is stuck, or cannot take a link any more.
+    #[test]
+    fn a_link_that_the_first_does_not_take_is_not_said_to_be_handed_over() {
+        let runtime = runtime();
+        let (_first, heard, app) = unanswering(runtime.handle(), "stuck");
+        let second = starting(runtime.handle(), &app, invite(1, 2));
+        drop(the_link(&heard));
+        assert!(matches!(second.join().unwrap(), Instance::Unheard));
+    }
+
+    #[test]
+    fn a_second_start_becomes_the_first_once_one_that_is_closing_is_gone() {
+        let runtime = runtime();
+        let (first, heard, app) = unanswering(runtime.handle(), "closing");
+        let second = starting(runtime.handle(), &app, invite(1, 2));
+        drop(the_link(&heard));
+        std::thread::sleep(SHORT);
+        drop(first);
+        assert!(matches!(second.join().unwrap(), Instance::First(_)));
     }
 }

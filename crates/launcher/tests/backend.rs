@@ -150,6 +150,14 @@ fn names(list: &[Manager]) -> Vec<String> {
     all.map(|server| server.name.clone()).collect()
 }
 
+/// Waits until so many friends are in the house of this manager.
+async fn in_house(host: &Host, friends: usize) -> watch::Receiver<usize> {
+    let mut in_house = host.friends();
+    let found = timeout(LONG, in_house.wait_for(|now| *now == friends)).await;
+    found.expect("it does not come").unwrap();
+    in_house
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_is_added_shows_the_servers_of_its_manager() {
     let world = world().await;
@@ -230,8 +238,7 @@ async fn the_same_link_again_leaves_the_connection_as_it_is() {
     let real = world.launcher().await;
     real.add(world.invite()).await.unwrap();
     until(&real, there).await;
-    let mut friends = world.host.friends();
-    friends.wait_for(|in_house| *in_house == 1).await.unwrap();
+    let friends = in_house(&world.host, 1).await;
     let mut list = real.managers();
     list.mark_unchanged();
     real.add(world.invite()).await.unwrap();
@@ -247,12 +254,10 @@ async fn a_manager_that_is_removed_is_left_at_once() {
     let real = world.launcher().await;
     real.add(world.invite()).await.unwrap();
     until(&real, there).await;
-    let mut friends = world.host.friends();
-    friends.wait_for(|in_house| *in_house == 1).await.unwrap();
+    in_house(&world.host, 1).await;
     real.remove(world.key.id()).await.unwrap();
     assert!(real.managers().borrow().is_empty());
-    let left = timeout(LONG, friends.wait_for(|in_house| *in_house == 0)).await;
-    left.expect("still connected").unwrap();
+    in_house(&world.host, 0).await;
     real.close().await;
     assert!(world.launcher().await.managers().borrow().is_empty());
 }
@@ -266,8 +271,7 @@ async fn the_manager_knows_this_friend_again_the_next_time() {
         until(&real, there).await;
         real.close().await;
         // Its seat is free before the next comes.
-        let mut friends = world.host.friends();
-        friends.wait_for(|in_house| *in_house == 0).await.unwrap();
+        in_house(&world.host, 0).await;
     }
     assert_eq!(world.door.friends.lock().unwrap().len(), 1);
 }
@@ -291,4 +295,33 @@ async fn a_list_that_was_put_aside_is_told() {
     assert!(real.list_set_aside());
     assert!(real.managers().borrow().is_empty());
     real.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_managers_is_taken_out_while_the_other_goes_on() {
+    let (one, two) = (world().await, world().await);
+    let new = told(vec![card("two", "둘째 마을", State::On)]);
+    two.door.told.send_replace(new);
+    let ports = [
+        (one.key.id(), one.host.port()),
+        (two.key.id(), two.host.port()),
+    ];
+    let net = Net::Among(ports.into());
+    let real = Real::open(&one.paths(), net).await.unwrap();
+    real.add(one.invite()).await.unwrap();
+    real.add(two.invite()).await.unwrap();
+    let both = |list: &[Manager]| {
+        let mut all = list.iter();
+        list.len() == 2 && all.all(|one| matches!(one.reach, Reach::There { .. }))
+    };
+    until(&real, both).await;
+    real.remove(one.key.id()).await.unwrap();
+    in_house(&one.host, 0).await;
+    let newer = told(vec![card("two", "새 마을", State::Off)]);
+    two.door.told.send_replace(newer);
+    let shown = until(&real, |list| names(list) == ["새 마을"]).await;
+    assert!(there(&shown), "{shown:?}");
+    assert_eq!(*two.host.friends().borrow(), 1);
+    real.close().await;
+    in_house(&two.host, 0).await;
 }
