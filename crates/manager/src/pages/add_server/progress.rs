@@ -95,7 +95,6 @@ fn failed_card(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Option<
     Some(
         card()
             .flex_none()
-            .max_w(size::FORM_CARD)
             .flex()
             .items_center()
             .justify_between()
@@ -186,9 +185,12 @@ pub(super) fn view(
         JobState::Failed(_) => "서버를 만들지 못했습니다".to_string(),
         JobState::Cancelled => explain(&Error::Cancelled).what,
     };
+    // The whole of the page, as the form it takes the place of.
     let mut body = card()
-        .flex_none()
-        .max_w(size::FORM_CARD)
+        .id("job-card")
+        .test_support()
+        .flex_grow(1.)
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(size::DIALOG_GAP)
@@ -198,7 +200,8 @@ pub(super) fn view(
                 .text(text::HEADING)
                 .child(line("job-heading", heading)),
         );
-    let mut actions = div().flex().justify_end().gap(size::CONTROL_GAP);
+    // At the foot of the card.
+    let mut actions = div().flex().justify_end().gap(size::CONTROL_GAP).mt_auto();
 
     match &job.state {
         JobState::Active => {

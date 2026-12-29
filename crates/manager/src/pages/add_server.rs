@@ -10,16 +10,16 @@ use self::form::NewServerView;
 use std::{
     cell::RefCell,
     path::PathBuf,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    prelude::FluentBuilder as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Pixels, Render, RenderOnce, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window, div, prelude::FluentBuilder as _,
 };
+use gpui_kit::{base::ElementExt as _, component::WindowExt as _};
 use mcsm_core::{
     install::{InstallWarning, may_have_log4j_hole},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, ServerConfig, ServerKind},
@@ -27,10 +27,11 @@ use mcsm_core::{
 };
 use mcsm_ui::{
     BtnStyle, Chip, InputState, Reveal, Rise as _, Surface, arriving, button, card, choice_chips,
+    coming_or_going,
     controls::Chips,
     fields::InputEvent,
     keyboard_scroll, link, reveal, segmented, select, switch, text_input,
-    tokens::{StyledText as _, color, motion, radius, size, text},
+    tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
 
@@ -87,6 +88,15 @@ fn said_too_old((has, needs): (u32, u32)) -> String {
         "Java {has}입니다. 이 버전에는 Java {needs}{} 필요합니다",
         subject(needs)
     )
+}
+
+/// How many kinds stand in a line of `room`: all of them if their cells are
+/// wide enough, or else on two lines of one length.
+fn kind_columns(kinds: usize, room: Pixels) -> u16 {
+    let gaps = size::FORM_GAP * kinds.saturating_sub(1) as f32;
+    let fit = size::KIND_CELL_MIN * kinds as f32 + gaps <= room;
+    let columns = if fit { kinds } else { kinds.div_ceil(2) };
+    columns.max(1) as u16
 }
 
 /// A list that is older says when it was read.
@@ -156,12 +166,6 @@ fn supports_forge(id: &'static str, kind: Option<ServerKind>) -> Reveal<()> {
         move |(), _, _| forge_support(id),
     )
     .gap(size::FORM_GAP)
-}
-
-/// The control of a line of chips, which stand from the left and level with
-/// their name.
-fn of_chips() -> Div {
-    wide().pt((size::CONTROL - size::CHOICE_CHIP) / 2.)
 }
 
 /// Which loader Arclight runs, `None` if that is not known.
@@ -254,14 +258,6 @@ fn dialog_gone(model: &Entity<AppModel>, cx: &mut App) {
     model.update(cx, |_, cx| cx.notify());
 }
 
-/// How the form follows the rows of "더 보기".
-struct Follow {
-    /// Where the form was at the press.
-    from: Pixels,
-    /// When the first frame was drawn after it.
-    since: Option<Instant>,
-}
-
 pub struct AddServerPage {
     model: Entity<AppModel>,
     form: Entity<AddForm>,
@@ -271,9 +267,6 @@ pub struct AddServerPage {
     /// form a moment after it is in the field.
     shown_name: String,
     memory: Option<MemoryField>,
-    more: bool,
-    /// While "더 보기" opens: the form stays at its end.
-    follows_more: Option<Follow>,
     /// How much of what is below the ways of adding a server has arrived.
     arrived: f32,
     builds_open: bool,
@@ -289,8 +282,13 @@ pub struct AddServerPage {
     card_focus: FocusHandle,
     /// The record of an installer, likewise.
     output_focus: FocusHandle,
-    /// One for each row of the form, to bring the focused one into view.
+    /// One for each line of the form, to bring the focused one into view.
     rows: [FocusHandle; ROWS],
+    /// The width inside the card, as the window is now.
+    room: Pixels,
+    /// Whether the form is longer than its card, as it was last laid out: what
+    /// is said of a line that can be out of sight is then said below the card.
+    scrolls: bool,
     focused_row: Option<usize>,
     /// "모드팩", once it was in front.
     packs: Option<packs::PackView>,
@@ -327,8 +325,7 @@ impl AddServerPage {
             name,
             shown_name: String::new(),
             memory: None,
-            more: false,
-            follows_more: None,
+            scrolls: false,
             arrived: 1.,
             builds_open: false,
             output_open: false,
@@ -340,6 +337,7 @@ impl AddServerPage {
             output_focus: cx.focus_handle(),
             rows: std::array::from_fn(|_| cx.focus_handle()),
             focused_row: None,
+            room: Pixels::ZERO,
             packs: None,
             _subscriptions: subscriptions,
         }
@@ -370,38 +368,6 @@ impl AddServerPage {
         );
     }
 
-    /// Keeps the form at its end while "더 보기" opens, until the user scrolls.
-    fn follow_more(&mut self, cx: &mut Context<Self>) {
-        let Some(follow) = self.follows_more.take() else {
-            return;
-        };
-        let now = cx.background_executor().now();
-        // The rows begin to open in the first frame, which can be late.
-        let since = follow.since.unwrap_or(now);
-        // A frame longer than they open, so that the last of it is followed.
-        if now - since > motion::ENTER + motion::QUICK {
-            return;
-        }
-        // Where the last frame left it: at its end, or before the first one
-        // where it was at the press.
-        let at = self.scroll.offset().y;
-        let left_at = match follow.since {
-            Some(_) => -self.scroll.max_offset().y,
-            None => follow.from,
-        };
-        if (at - left_at).abs() > Pixels::from(1.) {
-            return;
-        }
-        self.scroll.scroll_to_bottom();
-        // Without animations all of it is there.
-        if !cx.reduce_motion() {
-            self.follows_more = Some(Follow {
-                since: Some(since),
-                ..follow
-            });
-        }
-    }
-
     /// Scrolls the form, whose scroll is `scroll`, to the row the keyboard moved
     /// to.
     fn follow_focus(&mut self, scroll: ScrollHandle, window: &mut Window, cx: &mut Context<Self>) {
@@ -411,14 +377,11 @@ impl AddServerPage {
             .position(|row| row.contains_focused(window, cx));
         if focused != self.focused_row {
             self.focused_row = focused;
-            // The form is where the user goes now, not at its end.
-            if focused.is_some() {
-                self.follows_more = None;
-            }
             if let Some(row) = focused
                 && window.last_input_was_keyboard()
             {
-                scroll.scroll_to_item(row);
+                // Before each line stands the room between it and the one above.
+                scroll.scroll_to_item(row * 2 + 1);
                 cx.notify();
             }
         }
@@ -437,9 +400,9 @@ impl AddServerPage {
         let selected = kind.and_then(|kind| KINDS.iter().position(|k| *k == kind));
         let to = self.form.clone();
         let kinds = choice_chips("kinds", chips, selected)
-            .at_start()
+            .cells(kind_columns(KINDS.len(), self.room))
             .name("종류");
-        let control = of_chips().child(kinds.on_select(move |ix, _, cx| {
+        let control = column().child(kinds.on_select(move |ix, _, cx| {
             to.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
         }));
         let slow = kind == Some(ServerKind::Spigot) && existing.is_none();
@@ -452,7 +415,7 @@ impl AddServerPage {
             .child(warns("spigot", slow.then_some(SPIGOT_TAKES_LONG)))
             .child(warns("kind-mark", mark))
             .child(supports_forge("forge", kind));
-        row_of(wide_label("종류"), control)
+        cell("종류", None, control)
     }
 
     /// The loader, if the kind has one.
@@ -470,10 +433,8 @@ impl AddServerPage {
             to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
         });
         let missing = selected.is_none().then_some(LOADER_MISSING);
-        let control = of_chips()
-            .child(loaders)
-            .child(warns("loader-mark", missing));
-        row_of(wide_label("모드 로더"), control)
+        let control = column().child(loaders).child(warns("loader-mark", missing));
+        cell("모드 로더", None, control)
     }
 
     fn game_row(&self, cx: &mut Context<Self>) -> Div {
@@ -503,7 +464,20 @@ impl AddServerPage {
         let options: Vec<SharedString> = versions.iter().cloned().map(Into::into).collect();
         let to = self.form.clone();
         let toggle = self.form.clone();
-        let control = narrow()
+        // On the line of the name, at its right.
+        let tests = div()
+            .flex()
+            .items_center()
+            .gap(size::FORM_GAP)
+            .text(text::CAPTION)
+            .text_color(color::DIM)
+            .child("시험 버전도 보기")
+            .child(switch("test-versions", "시험 버전도 보기", test).on_change(
+                move |on, _, cx| {
+                    toggle.update(cx, |form, cx| form.set_test_versions(on, cx));
+                },
+            ));
+        let control = column()
             .child(
                 select("game", "버전", &options, selected, Surface::Card).on_select(
                     move |ix, _, cx| {
@@ -512,25 +486,11 @@ impl AddServerPage {
                     },
                 ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(size::FORM_GAP)
-                    .text(text::CAPTION)
-                    .text_color(color::DIM)
-                    .child("시험 버전도 보기")
-                    .child(switch("test-versions", "시험 버전도 보기", test).on_change(
-                        move |on, _, cx| {
-                            toggle.update(cx, |form, cx| form.set_test_versions(on, cx));
-                        },
-                    )),
-            )
+            .children(read.map(|read| caption("list-read", read)))
             .child(warns("version-gone", gone))
             .child(warns("game-mark", missing.then_some(GAME_MISSING)))
             .child(warns("no-versions", empty));
-        row_of(label("버전", read.map(|read| ("list-read", read))), control)
+        cell("버전", Some(tests.into_any_element()), control)
     }
 
     fn build_row(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Div {
@@ -567,14 +527,19 @@ impl AddServerPage {
         let to = self.form.clone();
         let page = cx.entity();
 
-        let control = narrow()
+        let control = column()
             .child(
+                // As a field, with the way to the others inside it.
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .min_h(size::CONTROL)
                     .gap(size::FORM_GAP)
+                    .pl(size::FIELD_PAD)
+                    .pr((size::CONTROL - size::FIELD_BUTTON) / 2.)
+                    .rounded(radius::CONTROL)
+                    .bg(color::MAIN)
                     .child(summary.flex_1().min_w_0())
                     .when(has_builds, |this| {
                         this.child(
@@ -619,7 +584,7 @@ impl AddServerPage {
                 .gap(size::FORM_GAP),
             )
             .child(warns("dropped", dropped));
-        row_of(label("빌드", None), control)
+        cell("빌드", None, control)
     }
 
     fn launch_row(&self, existing: &Existing, outside: bool) -> Div {
@@ -633,7 +598,7 @@ impl AddServerPage {
             Some(_) => existing.launch_unsure().then_some(LAUNCH_UNSURE),
         };
         let (to, picked) = (self.form.clone(), self.form.clone());
-        let control = narrow()
+        let control = column()
             .child(
                 select(
                     "launch",
@@ -662,7 +627,7 @@ impl AddServerPage {
                 "jar-outside",
                 outside.then_some("서버 폴더 안의 jar 파일을 골라 주세요"),
             ));
-        row_of(label("실행 파일", None), control)
+        cell("실행 파일", None, control)
     }
 
     fn name_row(&self, cx: &mut Context<Self>) -> Div {
@@ -676,15 +641,19 @@ impl AddServerPage {
             Some(error) => field.invalid(error),
             None => field,
         };
-        row_of(label("이름", None), narrow().child(field))
+        cell("이름", None, column().child(field))
     }
 
     fn memory_row(&self, cx: &mut Context<Self>) -> Div {
         let form = self.form.read(cx);
         let total = form.memory_total();
-        let note = total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
-        let control = memory_control("메모리", self.memory.as_ref(), form.memory(), total, None);
-        row_of(label("메모리", note), control)
+        let note = total.map(|total| {
+            let said = format!("이 PC는 {}입니다", gigabytes(total));
+            caption("pc-memory", said).into_any_element()
+        });
+        let control =
+            memory_control("메모리", self.memory.as_ref(), form.memory(), total, None).w_full();
+        cell("메모리", note, control)
     }
 
     /// What is wrong with the folder new servers would be made in.
@@ -707,32 +676,6 @@ impl AddServerPage {
         }
     }
 
-    /// "더 보기" and, while it is closed, what is wrong with a folder behind it.
-    /// It is below the form, so that it is never scrolled out of sight.
-    fn more_button(&self, cx: &mut Context<Self>) -> (Div, Option<SharedString>) {
-        let open = self.more;
-        let page = cx.entity();
-        let note = self
-            .parent_note(cx)
-            .filter(|_| !open && self.form.read(cx).mode == Mode::New);
-        let more = div().flex_none().child(
-            button("more", "더 보기", BtnStyle::Secondary)
-                .arrow(open)
-                .on_click(move |_, _, cx| {
-                    page.update(cx, |page, cx| {
-                        page.more = !page.more;
-                        // What it holds is at the end of the form.
-                        page.follows_more = page.more.then(|| Follow {
-                            from: page.scroll.offset().y,
-                            since: None,
-                        });
-                        cx.notify();
-                    });
-                }),
-        );
-        (more, note)
-    }
-
     fn parent_row(
         &self,
         (parent, default): (Option<PathBuf>, Option<PathBuf>),
@@ -740,7 +683,7 @@ impl AddServerPage {
     ) -> Div {
         let shown = parent.map(|path| path.display().to_string());
         let to = self.form.clone();
-        let control = wide()
+        let control = column()
             .child(
                 div()
                     .flex()
@@ -759,7 +702,7 @@ impl AddServerPage {
                     ),
             )
             .child(warns("parent-mark", self.parent_note(cx)));
-        row_of(wide_label("만들 폴더"), control)
+        cell("만들 폴더", None, control)
     }
 
     fn java_row(&self, cx: &mut Context<Self>) -> Div {
@@ -809,7 +752,7 @@ impl AddServerPage {
         let checking = form.java_checking();
 
         let to = self.form.clone();
-        let control = narrow()
+        let control = column()
             .child(
                 select("java", "Java", &options, Some(selected), Surface::Card).on_select(
                     move |ix, _, cx| {
@@ -858,15 +801,16 @@ impl AddServerPage {
                 })
                 .gap(size::FORM_GAP),
             );
-        row_of(label("Java", None), control)
+        cell("Java", None, control)
     }
 
     // The modes
 
     /// A row that stands.
-    fn stands(&self, rows: &mut Vec<AnyElement>, row: Div) {
-        let focus = &self.rows[rows.len()];
-        rows.push(row.track_focus(focus).into_any_element());
+    fn stands(&self, mode: Mode, rows: &mut Vec<AnyElement>, row: Div) {
+        let at = rows.len() / 2;
+        rows.push(spread(room_of(mode, at), at > 0).into_any_element());
+        rows.push(row.track_focus(&self.rows[at]).into_any_element());
     }
 
     /// A row that is there or not. It keeps its number in the form, so that
@@ -880,8 +824,11 @@ impl AddServerPage {
         cx: &mut Context<Self>,
         build: impl FnOnce(&Self, T, &mut Context<Self>) -> Option<Div> + 'static,
     ) {
-        let focus = self.rows[rows.len()].clone();
+        let at = rows.len() / 2;
+        let focus = self.rows[at].clone();
         let page = cx.entity();
+        let there = at > 0 && shown.is_some();
+        rows.push(spread(room_of(self.form.read(cx).mode, at), there).into_any_element());
         // The forms are not each other's: nothing opens when one takes the
         // place of the other.
         let id = (id, self.form.read(cx).mode as usize);
@@ -894,24 +841,20 @@ impl AddServerPage {
 
     fn new_rows(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        self.stands(&mut rows, self.kind_row(cx));
+        self.stands(Mode::New, &mut rows, self.kind_row(cx));
         let loader = self.loader(cx);
         self.comes(&mut rows, "loader-row", loader, cx, |page, loader, _| {
             Some(page.loader_row(loader))
         });
-        self.stands(&mut rows, self.game_row(cx));
-        self.stands(&mut rows, self.build_row(drawn, cx));
-        self.stands(&mut rows, self.name_row(cx));
-        self.stands(&mut rows, self.memory_row(cx));
+        let line = pair(self.game_row(cx), self.name_row(cx));
+        self.stands(Mode::New, &mut rows, line);
+        let line = pair(self.build_row(drawn, cx), self.memory_row(cx));
+        self.stands(Mode::New, &mut rows, line);
+        let line = pair(self.java_row(cx), div());
+        self.stands(Mode::New, &mut rows, line);
         let parent = (drawn.parent.clone(), drawn.default_parent.clone());
-        let parent = self.more.then_some(parent);
-        self.comes(&mut rows, "parent-row", parent, cx, |page, parent, cx| {
-            Some(page.parent_row(parent, cx))
-        });
-        let more = self.more.then_some(());
-        self.comes(&mut rows, "java-row", more, cx, |page, (), cx| {
-            Some(page.java_row(cx))
-        });
+        let line = self.parent_row(parent, cx);
+        self.stands(Mode::New, &mut rows, line);
         rows
     }
 
@@ -923,7 +866,7 @@ impl AddServerPage {
             .as_ref()
             .map(|chosen| chosen.dir.display().to_string());
         let to = self.form.clone();
-        let control = wide().child(
+        let control = column().child(
             div()
                 .flex()
                 .items_center()
@@ -939,7 +882,7 @@ impl AddServerPage {
                     ),
                 ),
         );
-        row_of(wide_label("서버 폴더"), control)
+        cell("서버 폴더", None, control)
     }
 
     fn saved_rows(
@@ -948,18 +891,16 @@ impl AddServerPage {
         config: Option<&ServerConfig>,
         cx: &mut Context<Self>,
     ) {
-        let read_only = |name: &'static str, id: &'static str| {
-            move |_: &Self, text_: String, _: &mut Context<Self>| {
-                let shown = wide().child(first_line().child(value(id, text_)));
-                Some(row_of(wide_label(name), shown))
-            }
+        let read_only = |name: &'static str, id: &'static str, text_: String| {
+            let shown = column().child(first_line().child(value(id, text_)));
+            cell(name, None, shown)
         };
         // What is run is shown as it is, however long.
         let as_is = |name: &'static str, id: &'static str| {
             move |_: &Self, text_: String, _: &mut Context<Self>| {
                 let shown = mono(id, text_).max_w_full();
-                let shown = wide().child(first_line().child(shown));
-                Some(row_of(wide_label(name), shown))
+                let shown = column().child(first_line().child(shown));
+                Some(cell(name, None, shown))
             }
         };
         // The folder can come from someone else, and these are run. They come
@@ -987,29 +928,31 @@ impl AddServerPage {
             _ => None,
         });
         self.comes(rows, "path-is", path, cx, as_is("Java 파일", "saved-path"));
-        let name = config.map(|config| config.name.clone());
-        self.comes(rows, "name-is", name, cx, read_only("이름", "saved-name"));
-        let kind = config.map(|config| format!("{} {}", kind_name(config.kind), config.game));
-        self.comes(rows, "kind-is", kind, cx, read_only("종류", "saved-kind"));
-        let memory = config.map(|config| gigabytes(config.memory_mb));
-        self.comes(
-            rows,
-            "memory-is",
-            memory,
-            cx,
-            read_only("메모리", "saved-memory"),
-        );
-        let java = config.map(|config| match &config.java {
-            JavaChoice::Auto => "자동".to_string(),
-            JavaChoice::Vendor(vendor) => vendor_name(*vendor).to_string(),
-            JavaChoice::Custom { .. } => "이 PC의 Java".to_string(),
+        let who = config.map(|config| {
+            let kind = format!("{} {}", kind_name(config.kind), config.game);
+            (config.name.clone(), kind)
         });
-        self.comes(rows, "java-is", java, cx, read_only("Java", "saved-java"));
+        self.comes(rows, "who-is", who, cx, move |_, (name, kind), _| {
+            let name = read_only("이름", "saved-name", name);
+            Some(pair(name, read_only("종류", "saved-kind", kind)))
+        });
+        let with = config.map(|config| {
+            let java = match &config.java {
+                JavaChoice::Auto => "자동".to_string(),
+                JavaChoice::Vendor(vendor) => vendor_name(*vendor).to_string(),
+                JavaChoice::Custom { .. } => "이 PC의 Java".to_string(),
+            };
+            (gigabytes(config.memory_mb), java)
+        });
+        self.comes(rows, "with-what", with, cx, move |_, (memory, java), _| {
+            let memory = read_only("메모리", "saved-memory", memory);
+            Some(pair(memory, read_only("Java", "saved-java", java)))
+        });
     }
 
     fn existing_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        self.stands(&mut rows, self.folder_row(cx));
+        self.stands(Mode::Existing, &mut rows, self.folder_row(cx));
         let form = self.form.read(cx);
         let look = form.folder.as_ref().map(|chosen| &chosen.look);
         let looking = matches!(look, Some(Look::Looking)).then_some(());
@@ -1028,7 +971,7 @@ impl AddServerPage {
         self.comes(&mut rows, "failed-row", failed, cx, |_, why, _| {
             Some(
                 row().child(
-                    wide()
+                    column()
                         .child(value("folder-what", why.what).text_color(color::FAIL))
                         .child(value("folder-fix", why.fix).text_color(color::DIM)),
                 ),
@@ -1050,34 +993,25 @@ impl AddServerPage {
         self.comes(&mut rows, "loader-row", loader, cx, |page, loader, _| {
             Some(page.loader_row(loader))
         });
-        self.comes(&mut rows, "game-row", there, cx, of_server(Self::game_row));
+        self.comes(&mut rows, "game-row", there, cx, |page, (), cx| {
+            page.form.read(cx).existing()?;
+            Some(pair(page.game_row(cx), page.name_row(cx)))
+        });
         self.comes(&mut rows, "launch-row", there, cx, |page, (), cx| {
             let form = page.form.read(cx);
-            Some(page.launch_row(form.existing()?, form.jar_outside))
+            let launch = page.launch_row(form.existing()?, form.jar_outside);
+            Some(pair(launch, page.memory_row(cx)))
         });
-        self.comes(&mut rows, "name-row", there, cx, of_server(Self::name_row));
-        self.comes(
-            &mut rows,
-            "memory-row",
-            there,
-            cx,
-            of_server(Self::memory_row),
-        );
-        let more = there.filter(|()| self.more);
-        self.comes(&mut rows, "java-row", more, cx, of_server(Self::java_row));
+        self.comes(&mut rows, "java-row", there, cx, |page, (), cx| {
+            page.form.read(cx).existing()?;
+            Some(pair(page.java_row(cx), div()))
+        });
         rows
     }
 
     /// Below the form: what the page does, and what has to be read before
     /// doing it. It is never scrolled away.
     fn actions(&self, drawn: Option<NewServerView>, cx: &mut Context<Self>) -> Option<Div> {
-        let form = self.form.read(cx);
-        let with_more = match form.mode {
-            Mode::New => true,
-            Mode::Existing => form.existing().is_some(),
-        };
-        let more = with_more.then(|| self.more_button(cx));
-        let (more, parent_note) = more.unzip();
         let form = self.form.read(cx);
         let mode = form.mode as usize;
         let warns = |id: &'static str, said: Option<SharedString>| {
@@ -1092,10 +1026,10 @@ impl AddServerPage {
         };
         let no_picker = form.picker_error().then(|| NO_PICKER.into());
         let changed = form.folder_changed && form.mode == Mode::Existing;
-        // Said here while the row of the Java is away. For a new server it is
-        // also what keeps the button off.
-        let away = form.java_too_old().filter(|_| !self.more && with_more);
-        let too_old = away.map(|too_old| said_too_old(too_old).into());
+        // Said here too while the line of the Java can be out of sight. For a
+        // new server it is also what keeps the button off.
+        let out_of_sight = form.java_too_old().filter(|_| self.scrolls);
+        let too_old = out_of_sight.map(|too_old| said_too_old(too_old).into());
         // What kept the last press from doing anything, unless it is said of
         // the chosen folder already.
         let noted = (form.mode == Mode::New)
@@ -1109,7 +1043,7 @@ impl AddServerPage {
             Mode::New => (refused, None),
             Mode::Existing => (None, refused),
         };
-        let of_folder = (parent_note.flatten(), of_new);
+        let of_folder = (noted.clone().filter(|_| self.scrolls), of_new);
         let said = of_folder.0.is_some() || of_folder.1.is_some();
         let default = drawn
             .as_ref()
@@ -1166,7 +1100,6 @@ impl AddServerPage {
                 .items_center()
                 .gap(size::FORM_BAR_ABOVE)
                 .mt(size::FORM_BAR_ABOVE)
-                .children(more)
                 .child(div().flex_1().min_w_0().children(notes))
                 .children(button_.map(|button_| div().flex_none().child(button_))),
         )
@@ -1298,6 +1231,28 @@ impl AddServerPage {
             .into_any_element()
     }
 
+    /// Nothing that is seen: once the card is laid out it is known whether the
+    /// form is longer than it.
+    fn tells_whether_it_scrolls(&self, cx: &Context<Self>) -> Div {
+        let (page, scroll) = (cx.entity(), self.scroll.clone());
+        div()
+            .w_full()
+            .flex_none()
+            .on_prepaint(move |_, window, cx| {
+                let scrolls = scroll.max_offset().y > Pixels::ZERO;
+                if page.read(cx).scrolls == scrolls {
+                    return;
+                }
+                let page = page.clone();
+                window.defer(cx, move |_, cx| {
+                    page.update(cx, |page, cx| {
+                        page.scrolls = scrolls;
+                        cx.notify();
+                    });
+                });
+            })
+    }
+
     fn form_view(
         &mut self,
         drawn: Option<NewServerView>,
@@ -1305,7 +1260,6 @@ impl AddServerPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.follow_focus(self.scroll.clone(), window, cx);
-        self.follow_more(cx);
         let arrived = self.arrived;
         let form = self.form.read(cx);
         let mode = form.mode;
@@ -1316,6 +1270,7 @@ impl AddServerPage {
         let card = card()
             .id("add-form")
             .test_support()
+            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
@@ -1323,7 +1278,8 @@ impl AddServerPage {
             .flex_col()
             .px(size::FORM_PAD_X)
             .py(size::FORM_PAD_Y)
-            .children(rows);
+            .children(rows)
+            .child(self.tells_whether_it_scrolls(cx));
         let saved = mode == Mode::Existing
             && self
                 .form
@@ -1343,10 +1299,10 @@ impl AddServerPage {
         } else {
             card.into_any_element()
         };
-        let card = with_scrollbar(card, "add-form-bar", &self.scroll, Pixels::ZERO);
+        let card = with_scrollbar(filled(card), "add-form-bar", &self.scroll, Pixels::ZERO);
+        let card = card.flex_1();
         div()
             .size_full()
-            .max_w(size::FORM_CARD)
             .min_h_0()
             .flex()
             .flex_col()
@@ -1403,40 +1359,83 @@ pub(crate) fn forge_support(id: &'static str) -> Div {
         .child(link(id, "Forge 후원하기").on_click(|_, _, cx| cx.open_url(FORGE_SUPPORT)))
 }
 
-/// A line of the form.
+/// What the room above the line `at` of the form is known by. The forms are not
+/// each other's.
+fn room_of(mode: Mode, at: usize) -> (&'static str, usize) {
+    match mode {
+        Mode::New => ("new-room", at),
+        Mode::Existing => ("folder-room", at),
+    }
+}
+
+/// The room above a line of the form, where there is some to spare: the lines
+/// move apart evenly, up to a limit. `there`: whether a line follows that has
+/// one above it. It comes and goes as that line does.
+#[derive(IntoElement)]
+pub(crate) struct Spread {
+    id: (&'static str, usize),
+    there: bool,
+}
+
+pub(crate) fn spread(id: (&'static str, usize), there: bool) -> Spread {
+    Spread { id, there }
+}
+
+impl RenderOnce for Spread {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let part = coming_or_going(self.id, self.there, window, cx);
+        div()
+            .flex_grow(1.)
+            .flex_basis(Pixels::ZERO)
+            .min_h_0()
+            .max_h(size::FORM_SPREAD * part)
+    }
+}
+
+/// What takes all the height there is left, and gives it to what is in it.
+pub(crate) fn filled(inside: impl IntoElement) -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .grid()
+        .grid_cols(1)
+        .grid_rows(1)
+        .child(inside)
+}
+
+/// A line of the form over both of its columns.
 fn row() -> Div {
+    div().flex_none().flex().flex_col().py(size::FORM_LINE_PAD)
+}
+
+/// A name above what it names, with `note` at the right of the line of the name.
+fn cell(name: &'static str, note: Option<AnyElement>, control: Div) -> Div {
+    let name = div()
+        .id(SharedString::from(format!("label-{name}")))
+        .test_support()
+        .text(text::LABEL)
+        .child(name);
+    let line = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(size::FORM_GAP)
+        .min_h(size::FORM_NAME)
+        .child(name)
+        .children(note);
+    row().gap(size::FORM_GAP).child(line).child(control)
+}
+
+/// A line of the two columns, which are of one width.
+fn pair(left: Div, right: Div) -> Div {
+    let half = |cell: Div| div().flex_1().min_w_0().child(cell);
     div()
         .flex_none()
         .flex()
-        .flex_col()
-        .justify_center()
-        .min_h(size::FORM_ROW)
-        .py(size::FORM_ROW_PAD)
-}
-
-/// A line of a name and what is beside it, the name level with the first line
-/// of that.
-fn row_of(label: Div, control: Div) -> Div {
-    row().child(
-        div()
-            .flex()
-            .items_start()
-            .gap(size::FORM_ROW_GAP)
-            .child(label)
-            .child(control),
-    )
-}
-
-/// The name of a line, as high as a field.
-fn name_box(name: &'static str) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!("label-{name}")))
-        .test_support()
-        .h(size::CONTROL)
-        .flex()
-        .items_center()
-        .text(text::LABEL)
-        .child(name)
+        .items_start()
+        .gap(size::FORM_ROW_GAP)
+        .child(half(left))
+        .child(half(right))
 }
 
 /// A control whose first line is as high as a field, also if what is in it is
@@ -1449,40 +1448,15 @@ fn first_line() -> Div {
         .justify_center()
 }
 
-/// The name of a line and what is said about it.
-fn label(name: &'static str, note: Option<(&'static str, String)>) -> Div {
-    div()
-        .w(size::FORM_LABEL)
-        .flex_none()
-        .child(name_box(name))
-        .children(note.map(|(id, note)| caption(id, note)))
-}
-
-/// The name of a line whose control takes the rest of it.
-fn wide_label(name: &'static str) -> Div {
-    div().w(size::FORM_LABEL).flex_none().child(name_box(name))
-}
-
-fn narrow() -> Div {
-    div()
-        .w(size::FORM_CONTROL)
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(size::FORM_GAP)
-}
-
-fn wide() -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(size::FORM_GAP)
+/// What stands below a name.
+fn column() -> Div {
+    div().min_w_0().flex().flex_col().gap(size::FORM_GAP)
 }
 
 impl Render for AddServerPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let around = size::RAIL + (size::PAGE_PAD_X + size::FORM_PAD_X) * 2.;
+        self.room = window.viewport_size().width - around;
         let default = self
             .model
             .read(cx)

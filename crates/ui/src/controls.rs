@@ -1948,6 +1948,8 @@ pub struct Chips {
     selected: Option<usize>,
     name: Option<SharedString>,
     at_start: bool,
+    /// How many cells of one width stand in a line, where they are cells.
+    cells: Option<u16>,
     on_select: Option<SelectHandler>,
 }
 
@@ -1960,11 +1962,19 @@ pub fn choice_chips(id: impl Into<ElementId>, chips: Vec<Chip>, selected: Option
         selected,
         name: None,
         at_start: false,
+        cells: None,
         on_select: None,
     }
 }
 
 impl Chips {
+    /// Higher chips in cells of one width, `columns` to a line, which take the
+    /// whole width there is.
+    pub fn cells(mut self, columns: u16) -> Self {
+        self.cells = Some(columns);
+        self
+    }
+
     /// Lines the chips up from the left, not from the right.
     pub fn at_start(mut self) -> Self {
         self.at_start = true;
@@ -1986,6 +1996,11 @@ impl Chips {
 impl RenderOnce for Chips {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let count = self.chips.len();
+        let cells = self.cells;
+        let height = match cells {
+            Some(_) => size::KIND_CELL,
+            None => size::CHOICE_CHIP,
+        };
         let selected = self.selected.filter(|ix| *ix < count);
         let mut place = Place::new(
             &self.id,
@@ -2008,7 +2023,10 @@ impl RenderOnce for Chips {
                 let selected = place.current == Some(ix);
                 let name = chip.name.unwrap_or_else(|| chip.label.clone());
                 if chip.blocked {
-                    return blocked_chip(id, name, chip.label, chip.description).into_any_element();
+                    return blocked_chip(id, name, chip.label, chip.description)
+                        .h(height)
+                        .when(cells.is_some(), |this| this.justify_center())
+                        .into_any_element();
                 }
                 let lit = turn(id.clone(), selected, window, cx);
                 place
@@ -2021,7 +2039,8 @@ impl RenderOnce for Chips {
                     .relative()
                     .flex()
                     .items_center()
-                    .h(size::CHOICE_CHIP)
+                    .h(height)
+                    .when(cells.is_some(), |this| this.justify_center())
                     .px(size::CHOICE_CHIP_PAD)
                     .rounded(radius::CHIP)
                     .cursor_pointer()
@@ -2042,10 +2061,14 @@ impl RenderOnce for Chips {
             .row(self.id, Role::RadioGroup)
             .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Horizontal)
-            .flex()
-            .flex_wrap()
-            .when(!self.at_start, |this| this.justify_end())
-            .gap(size::CHOICE_CHIP_GAP)
+            .map(|this| match cells {
+                Some(columns) => this.grid().grid_cols(columns).w_full().gap(size::FORM_GAP),
+                None => this
+                    .flex()
+                    .flex_wrap()
+                    .when(!self.at_start, |this| this.justify_end())
+                    .gap(size::CHOICE_CHIP_GAP),
+            })
             .children(chips)
     }
 }

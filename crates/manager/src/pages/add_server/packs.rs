@@ -25,8 +25,8 @@ use mcsm_ui::{
 };
 
 use super::{
-    AddServerPage, LOADERS, NO_PICKER, caption, description, first_line, label, loader_choice,
-    mode_row, narrow, of_chips, progress, row_of, supports_forge, value, warning, wide_label,
+    AddServerPage, LOADERS, NO_PICKER, caption, cell, column, description, filled, first_line,
+    kind_columns, loader_choice, mode_row, pair, progress, spread, supports_forge, value, warning,
 };
 use crate::{
     app::{Look, Narrow, PackForm, Page, WAITS, Wanted, kinds_for, numbers},
@@ -720,6 +720,7 @@ impl AddServerPage {
             let list = card()
                 .id("pack-form")
                 .test_support()
+                .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&view.scroll)
@@ -728,7 +729,8 @@ impl AddServerPage {
                 .px(size::FORM_PAD_X)
                 .py(size::FORM_PAD_Y)
                 .children(rows);
-            with_scrollbar(list, "pack-form-bar", &view.scroll, Pixels::ZERO)
+            with_scrollbar(filled(list), "pack-form-bar", &view.scroll, Pixels::ZERO)
+                .flex_1()
                 .risen(came, size::ARRIVE)
         });
         // Nothing can be made before the pack is read.
@@ -796,7 +798,6 @@ impl AddServerPage {
             .child(back);
         div()
             .size_full()
-            .max_w(size::FORM_CARD)
             .min_h_0()
             .flex()
             .flex_col()
@@ -826,7 +827,7 @@ impl AddServerPage {
         let version = (!chosen.versions.is_empty()).then(|| {
             let options = labels(&chosen.versions);
             let to = form.clone();
-            let control = narrow().child(
+            let control = column().child(
                 select(
                     "pack-version",
                     "모드팩 버전",
@@ -836,7 +837,7 @@ impl AddServerPage {
                 )
                 .on_select(move |ix, _, cx| to.update(cx, |form, cx| form.choose_version(ix, cx))),
             );
-            row_of(label("모드팩 버전", None), control)
+            cell("모드팩 버전", None, control)
         });
         if version.is_none() && pack.is_none() {
             return None;
@@ -846,10 +847,11 @@ impl AddServerPage {
             .and_then(|(pack, _)| pack.version.clone());
         let own = own.map(|version| {
             let shown = first_line().child(value("pack-version-of", version));
-            let control = narrow().child(shown);
-            row_of(label("모드팩 버전", None), control)
+            let control = column().child(shown);
+            cell("모드팩 버전", None, control)
         });
         let asked = pack.filter(|(_, asked)| *asked);
+        let has_kind = asked.is_some();
         let kind = asked.map(|(pack, _)| self.pack_kind_row(form, pack, cx));
         let has_loader = asked.is_some() && read.kind() == Some(ServerKind::Arclight);
         let loader = has_loader.then(|| {
@@ -861,7 +863,7 @@ impl AddServerPage {
             let loaders = loader_choice("pack-loader", selected, move |ix, cx| {
                 to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
             });
-            row_of(wide_label("모드 로더"), of_chips().child(loaders))
+            cell("모드 로더", None, column().child(loaders))
         });
         let game = asked.map(|_| {
             let games = read.games();
@@ -870,7 +872,7 @@ impl AddServerPage {
                 .and_then(|game| games.iter().position(|g| *g == game));
             let options: Vec<SharedString> = games.iter().cloned().map(Into::into).collect();
             let to = form.clone();
-            let control = narrow().child(
+            let control = column().child(
                 select("pack-kind-game", "버전", &options, selected, Surface::Card).on_select(
                     move |ix, _, cx| {
                         let game = games[ix].clone();
@@ -878,7 +880,7 @@ impl AddServerPage {
                     },
                 ),
             );
-            row_of(label("버전", None), control)
+            cell("버전", None, control)
         });
         let name = pack.map(|_| {
             let field = text_input(&view.name, "이름", Surface::Card);
@@ -886,15 +888,17 @@ impl AddServerPage {
                 Some(error) => field.invalid(error),
                 None => field,
             };
-            row_of(label("이름", None), narrow().child(field))
+            cell("이름", None, column().child(field))
         });
         let memory = pack.map(|_| {
             let total = read.memory_total();
-            let note =
-                total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
+            let note = total.map(|total| {
+                let said = format!("이 PC는 {}입니다", gigabytes(total));
+                caption("pc-memory", said).into_any_element()
+            });
             let control =
                 memory_control("메모리", view.memory.as_ref(), read.memory(), total, None);
-            row_of(label("메모리", note), control)
+            cell("메모리", note, control.w_full())
         });
         let row = |id, row| reveal_drawn(id, row).into_any_element();
         let (kind, game) = (row("pack-kind-row", kind), row("pack-game-row", game));
@@ -904,22 +908,37 @@ impl AddServerPage {
         let kind = of_pack("pack-kind", kind);
         let loader = of_pack("pack-loader-of", loader.into_any_element());
         let game = of_pack("pack-game", game);
-        let rows = [
-            row("pack-version-row", version),
-            row("pack-own-row", own),
-            kind,
-            loader,
-            game,
-            row("pack-name-row", name),
-            row("pack-memory-row", memory),
+        // What the pack is for stands over both columns. Below it, at the left
+        // its version and the game's, at the right the name and the memory.
+        let version = div()
+            .child(row("pack-version-row", version))
+            .child(row("pack-own-row", own));
+        let lines = [
+            (has_kind, kind),
+            (has_loader, loader),
+            (
+                true,
+                pair(version, div().child(row("pack-name-row", name))).into_any_element(),
+            ),
+            (
+                true,
+                pair(
+                    div().child(game),
+                    div().child(row("pack-memory-row", memory)),
+                )
+                .into_any_element(),
+            ),
         ];
-        // Each in a place that knows when the keyboard is in it, as the rows of
-        // the other form are.
-        let rows = rows.into_iter().zip(&self.rows);
-        Some(
-            rows.map(|(row, focus)| div().track_focus(focus).child(row).into_any_element())
-                .collect(),
-        )
+        // Each in a place that knows when the keyboard is in it, with the room
+        // above it, as the lines of the other form are.
+        let mut rows = Vec::new();
+        let mut above = false;
+        for (at, ((there, line), focus)) in lines.into_iter().zip(&self.rows).enumerate() {
+            rows.push(spread(("pack-room", at), there && above).into_any_element());
+            rows.push(div().track_focus(focus).child(line).into_any_element());
+            above |= there;
+        }
+        Some(rows)
     }
 
     fn pack_kind_row(
@@ -937,14 +956,14 @@ impl AddServerPage {
         let selected = kind.and_then(|kind| kinds.iter().position(|k| *k == kind));
         let to = form.clone();
         let chips = choice_chips("pack-kinds", chips, selected)
-            .at_start()
+            .cells(kind_columns(kinds.len(), self.room))
             .name("종류");
-        let control = of_chips()
+        let control = column()
             .child(chips.on_select(move |ix, _, cx| {
                 to.update(cx, |form, cx| form.set_kind(kinds[ix], cx));
             }))
             .child(supports_forge("pack-forge", kind));
-        row_of(wide_label("종류"), control)
+        cell("종류", None, control)
     }
 
     /// The ways of adding a server, with `end` at the right of them.
