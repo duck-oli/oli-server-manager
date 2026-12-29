@@ -56,6 +56,8 @@ struct Known {
     wall: Wall,
     /// The ports that rules of the app let in.
     ours: Vec<PortKey>,
+    /// Those that the server listens at now.
+    listens: Vec<PortKey>,
 }
 
 fn port(what: What, name: &str, number: u16, proto: Proto, open: bool) -> Port {
@@ -98,6 +100,7 @@ impl Default for Known {
             java: true,
             wall: Wall::Blocked { by_rule: false },
             ours: Vec::new(),
+            listens: Vec::new(),
         }
     }
 }
@@ -142,6 +145,12 @@ impl Known {
         left
     }
 
+    fn left_in_use(&self) -> Vec<PortKey> {
+        let mut left = self.left_open();
+        left.retain(|key| self.listens.contains(key));
+        left
+    }
+
     fn server_port(&self) -> u16 {
         self.ports.first().map_or(25565, |port| port.number)
     }
@@ -169,6 +178,7 @@ impl Known {
             gateway: self.gateway,
             asked: self.asked(),
             left_open: self.left_open(),
+            left_in_use: self.left_in_use(),
             wall: (self.java && !open).then_some(self.wall),
         }
     }
@@ -256,7 +266,7 @@ pub(super) enum Wish {
 pub(super) fn rules(demo: &DemoBackend, id: &str, asked: &Asked, wish: Wish) -> Fut<Result<()>> {
     let same = known(&mut demo.lock(), id).is_ok_and(|known| match wish {
         Wish::Allow { .. } => known.asked().as_ref() == Some(asked),
-        Wish::Close(port) => known.left_open().contains(&port),
+        Wish::Close(port) => known.left_open().contains(&port) && !known.listens.contains(&port),
     });
     // Windows is not asked then.
     if !same {
@@ -379,6 +389,11 @@ impl DemoBackend {
     /// The ports that rules of the app let in, from when they were allowed.
     pub fn set_ours(&self, id: &str, ours: Vec<PortKey>) {
         self.change_known(id, |known| known.ours = ours);
+    }
+
+    /// The ports the server listens at, beside that of the game.
+    pub fn set_listens(&self, id: &str, listens: Vec<PortKey>) {
+        self.change_known(id, |known| known.listens = listens);
     }
 
     pub fn set_java(&self, id: &str, there: bool) {

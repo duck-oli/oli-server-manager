@@ -439,6 +439,21 @@ mod tests {
         ask("write", &program).unwrap();
     }
 
+    /// The folder of before goes into what `check` and `write` are told only after
+    /// every way out for a registration that is not whole.
+    #[test]
+    fn setup_takes_the_folder_of_before_only_from_a_whole_registration() {
+        let setup = include_str!("../../../tools/installer.iss");
+        let (_, read) = setup.split_once("procedure ReadRegistration();").unwrap();
+        let (read, _) = read.split_once("\nend;").unwrap();
+        let (before, _) = read.split_once("ProgramBefore := Before;").unwrap();
+        // Only that there is none is said before.
+        assert_eq!(before.matches("ProgramBefore").count(), 2, "{before}");
+        assert!(before.contains("ProgramBefore := '';"));
+        assert!(before.contains("ProgramBeforeId := '';"));
+        assert_eq!(before.matches("exit;").count(), 3);
+    }
+
     #[test]
     fn setup_hands_over_what_is_installed_also_where_it_only_writes() {
         let setup = include_str!("../../../tools/installer.iss");

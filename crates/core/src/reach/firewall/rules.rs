@@ -42,13 +42,14 @@ const COMPANY_RULES: &[&str] = &[
 ];
 
 /// The `java.exe` that is asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Java {
     pub(super) path: PathBuf,
     pub(super) id: Identity,
 }
 
 impl Java {
-    fn is_at(&self, path: &str) -> bool {
+    pub(super) fn is_at(&self, path: &str) -> bool {
         self.path.to_str().is_some_and(|java| same_name(path, java))
     }
 }

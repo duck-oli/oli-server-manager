@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{
     SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
 };
 use windows::core::{BSTR, Interface};
-use windows_sys::Win32::Foundation::{LocalFree, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE, LocalFree, WAIT_ABANDONED_0, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -32,8 +32,9 @@ use windows_sys::Win32::Security::{
     TokenElevationType, TokenElevationTypeFull,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, MUTEX_MODIFY_STATE,
+    OpenEventW, OpenMutexW, OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+    WaitForMultipleObjects,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL,
@@ -45,15 +46,18 @@ use crate::APP_ID;
 /// What the app started this way has last among its arguments, and then the id of
 /// the process that started it. It never tries again itself, whatever its rights.
 const GAVE_UP: &str = "--gave-up-rights";
-/// How long the other one may take to say that it is there. A virus scanner can
-/// look at it first.
+/// How long the other one may take until it is up. A virus scanner can look at it
+/// first.
 const WAIT: Duration = Duration::from_secs(20);
-/// Who may say so: whoever is logged on here, also without administrator rights,
-/// which is what the label is for. It says no more than that this process may end.
-const WHO: &str = "D:(A;;0x100002;;;IU)S:(ML;;NW;;;ME)";
+/// How long one that has ended may take to let go of what it had.
+const LET_GO: Duration = Duration::from_secs(5);
+/// Who may say how it goes: whoever is logged on here, also without administrator
+/// rights, which is what the label is for. It says no more than that this process
+/// may end or go on.
+const WHO: &str = "D:(A;;0x100003;;;IU)S:(ML;;NW;;;ME)";
 
 /// How a start of the app begins.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Begun {
     /// The app runs as the user of the desktop now, and this process is to end.
     Elsewhere,
@@ -62,18 +66,23 @@ pub enum Begun {
         args: Vec<OsString>,
         /// It has administrator rights that it was to give up: for the log.
         with_rights: bool,
+        /// The one that started this one and waits to hear that it is up. To be
+        /// kept until this process ends.
+        before: Option<Before>,
     },
 }
 
 /// To be asked with the arguments of the app, after [`answer`](super::answer) and
 /// before it opens anything. With `stays` it goes on with the rights it has: for one
-/// that another process watches.
+/// that another process watches. `busy` says whether an app has the guard of the
+/// only one: this one goes on only once the other has let go of it.
 ///
 /// Only rights that Windows gave after its question count. Where the user has no
 /// others, as with UAC off or as the built-in administrator, there is nobody else to
 /// be, and the app goes on.
-pub fn begin(args: Vec<OsString>, stays: bool) -> Begun {
-    begin_with(args, stays, has_full_token(), start_again, say_there)
+pub fn begin(args: Vec<OsString>, stays: bool, busy: impl Fn() -> bool) -> Begun {
+    let again = |args: &[OsString]| start_again(args, busy);
+    begin_with(args, stays, has_full_token(), again, Before::meet)
 }
 
 fn begin_with(
@@ -81,16 +90,16 @@ fn begin_with(
     stays: bool,
     full: bool,
     again: impl FnOnce(&[OsString]) -> bool,
-    there: impl FnOnce(u32),
+    meet: impl FnOnce(u32) -> Before,
 ) -> Begun {
-    if let Some(before) = take_mark(&mut args) {
-        there(before);
-    } else if full && !stays && again(&args) {
+    let before = take_mark(&mut args).map(meet);
+    if before.is_none() && full && !stays && again(&args) {
         return Begun::Elsewhere;
     }
     Begun::Here {
         args,
         with_rights: full,
+        before,
     }
 }
 
@@ -130,10 +139,11 @@ fn has_full_token() -> bool {
     told != 0 && kind == TokenElevationTypeFull
 }
 
-/// Has the desktop start the app with `args`, and waits until it says that it is
-/// there: whether it did.
-fn start_again(args: &[OsString]) -> bool {
-    let Some((app, there)) = std::env::current_exe().ok().zip(There::new()) else {
+/// Has the desktop start the app with `args`, and waits until that one says that it
+/// is up: whether it did. If it ends before, this is known at once.
+fn start_again(args: &[OsString], busy: impl Fn() -> bool) -> bool {
+    let after = After::expect(std::process::id());
+    let Some((app, after)) = std::env::current_exe().ok().zip(after) else {
         return false;
     };
     let mark = [GAVE_UP.into(), std::process::id().to_string().into()];
@@ -146,15 +156,24 @@ fn start_again(args: &[OsString]) -> bool {
     });
     asking.is_ok()
         && told.recv_timeout(WAIT) == Ok(true)
-        && there.said_within(WAIT.saturating_sub(since.elapsed()))
+        && after.is_up_within(WAIT.saturating_sub(since.elapsed()), busy)
 }
 
-/// An event by which the other one says that it is there.
-struct There(OwnedHandle);
+/// What the one that was started tells of itself, on the side of the one before.
+struct After {
+    /// Set once it runs and has `alive`.
+    begun: OwnedHandle,
+    /// Set once it is up.
+    up: OwnedHandle,
+    /// A mutex that is its own from then on, and that Windows gives free when it
+    /// ends, however it does.
+    alive: OwnedHandle,
+}
 
-impl There {
-    fn new() -> Option<There> {
-        let (name, who) = (event_name(std::process::id()), wide(OsStr::new(WHO)));
+impl After {
+    /// For one that is started by the process `before`.
+    fn expect(before: u32) -> Option<After> {
+        let who = wide(OsStr::new(WHO));
         let mut descriptor = std::ptr::null_mut();
         // SAFETY: the text ends in a zero, and `descriptor` takes what is made.
         let made = unsafe {
@@ -173,40 +192,144 @@ impl There {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        // SAFETY: all of it outlives the call, and the descriptor is freed once after
-        // it. The event stays set once it is.
-        let event = unsafe {
-            let event = CreateEventW(&security, 1, 0, name.as_ptr());
+        let [begun, up, alive] = [BEGUN, UP, ALIVE].map(|what| name(before, what));
+        // SAFETY: all of it outlives the calls, and the descriptor is freed once after
+        // them. The events stay set once they are, and the mutex is nobody's yet.
+        let made = unsafe {
+            let made = [
+                CreateEventW(&security, 1, 0, begun.as_ptr()),
+                CreateEventW(&security, 1, 0, up.as_ptr()),
+                CreateMutexW(&security, 0, alive.as_ptr()),
+            ];
             LocalFree(descriptor);
-            event
+            made
         };
-        // SAFETY: the handle is new and belongs to no one else.
-        (!event.is_null()).then(|| There(unsafe { OwnedHandle::from_raw_handle(event) }))
+        let [begun, up, alive] = made.map(owned);
+        Some(After {
+            begun: begun?,
+            up: up?,
+            alive: alive?,
+        })
     }
 
-    fn said_within(&self, wait: Duration) -> bool {
-        let wait = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
-        // SAFETY: the handle is open.
-        unsafe { WaitForSingleObject(self.0.as_raw_handle(), wait) == WAIT_OBJECT_0 }
-    }
-}
-
-fn event_name(process: u32) -> Vec<u16> {
-    wide(OsStr::new(&format!(r"Local\{APP_ID}-{process}-gave-up")))
-}
-
-/// Tells `process`, which started this one, that it is there. Does nothing if nobody
-/// waits any more.
-fn say_there(process: u32) {
-    let name = event_name(process);
-    // SAFETY: the name ends in a zero, and the handle is used and closed only here.
-    unsafe {
-        let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
-        if !event.is_null() {
-            let event = OwnedHandle::from_raw_handle(event);
-            SetEvent(event.as_raw_handle());
+    /// Whether it is up before `limit` is over. `false` at once if it ends before, and
+    /// then nobody is `busy` any more.
+    fn is_up_within(&self, limit: Duration, busy: impl Fn() -> bool) -> bool {
+        let since = Instant::now();
+        if wait(&[&self.begun], limit) != Some(0) {
+            return false;
+        }
+        // Being up counts first: one that has handed over has ended too.
+        match wait(
+            &[&self.up, &self.alive],
+            limit.saturating_sub(since.elapsed()),
+        ) {
+            Some(0) => true,
+            None => false,
+            Some(_) => {
+                // Its thread is over, and Windows closes the rest a moment later.
+                let since = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if !busy() || since.elapsed() > LET_GO {
+                        return false;
+                    }
+                }
+            }
         }
     }
+}
+
+/// The process that started this one, on the side of this one.
+#[derive(Debug)]
+pub struct Before {
+    process: u32,
+    /// This thread has it as long as it runs.
+    _alive: Option<OwnedHandle>,
+}
+
+impl PartialEq for Before {
+    fn eq(&self, other: &Before) -> bool {
+        self.process == other.process
+    }
+}
+
+impl Before {
+    /// Tells `process` that this one runs, and lets it see when this thread, which is
+    /// to be the first one, ends.
+    fn meet(process: u32) -> Before {
+        let name = name(process, ALIVE);
+        // SAFETY: the name ends in a zero and outlives the call.
+        let alive = owned(unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+                0,
+                name.as_ptr(),
+            )
+        });
+        let alive = alive.filter(|alive| wait(&[alive], Duration::ZERO).is_some());
+        if alive.is_some() {
+            set(process, BEGUN);
+        }
+        Before {
+            process,
+            _alive: alive,
+        }
+    }
+
+    /// Tells it that this one is up, or that another is that does what was asked. It
+    /// ends then.
+    pub fn say_up(&self) {
+        set(self.process, UP);
+    }
+
+    /// Whether it still waits: if this one ends, that one goes on.
+    pub fn waits(&self) -> bool {
+        open(self.process, UP).is_some()
+    }
+}
+
+const BEGUN: &str = "begun";
+const UP: &str = "up";
+const ALIVE: &str = "alive";
+
+/// What the two know `what` by, where `before` started the other.
+fn name(before: u32, what: &str) -> Vec<u16> {
+    wide(OsStr::new(&format!(
+        r"Local\{APP_ID}-{before}-gave-up-{what}"
+    )))
+}
+
+/// Takes a handle that is new and belongs to no one else, or is null.
+fn owned(handle: HANDLE) -> Option<OwnedHandle> {
+    // SAFETY: as above.
+    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// The event `what` of `before`, if there is one.
+fn open(before: u32, what: &str) -> Option<OwnedHandle> {
+    let name = name(before, what);
+    // SAFETY: the name ends in a zero and outlives the call.
+    owned(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) })
+}
+
+/// Sets the event `what` of `before`. Does nothing if nobody waits any more.
+fn set(before: u32, what: &str) {
+    if let Some(event) = open(before, what) {
+        // SAFETY: the handle is open.
+        unsafe { SetEvent(event.as_raw_handle()) };
+    }
+}
+
+/// Which of these came first within `limit`.
+fn wait(of: &[&OwnedHandle], limit: Duration) -> Option<usize> {
+    let handles: Vec<HANDLE> = of.iter().map(|one| one.as_raw_handle()).collect();
+    let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: the handles are open as long as what they are borrowed from.
+    let came = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, limit) };
+    let at = |first: u32| Some(came.checked_sub(first)? as usize).filter(|at| *at < of.len());
+    // A mutex whose owner has ended is told of in another way.
+    at(WAIT_OBJECT_0).or_else(|| at(WAIT_ABANDONED_0))
 }
 
 /// Whether the shell of the desktop took it to start `app`.
@@ -295,14 +418,23 @@ mod tests {
             did.borrow_mut().push(format!("again {args:?}"));
             works
         };
-        let there = |process| did.borrow_mut().push(format!("there {process}"));
-        let begun = begin_with(args(given), stays, full, again, there);
+        let begun = begin_with(args(given), stays, full, again, before);
         (begun, did.into_inner())
     }
 
+    fn before(process: u32) -> Before {
+        Before {
+            process,
+            _alive: None,
+        }
+    }
+
     fn here(of: &[&str], with_rights: bool) -> Begun {
-        let args = args(of);
-        Begun::Here { args, with_rights }
+        Begun::Here {
+            args: args(of),
+            with_rights,
+            before: None,
+        }
     }
 
     #[test]
@@ -329,8 +461,12 @@ mod tests {
     fn the_second_one_never_tries_again_and_loses_the_mark() {
         for full in [false, true] {
             let told = begun(&["--tray", GAVE_UP, "42"], false, full, true);
-            let there = vec!["there 42".to_string()];
-            assert_eq!(told, (here(&["--tray"], full), there));
+            let here = Begun::Here {
+                args: args(&["--tray"]),
+                with_rights: full,
+                before: Some(before(42)),
+            };
+            assert_eq!(told, (here, vec![]));
         }
         // Only at the end, and only with a process.
         for given in [&[GAVE_UP][..], &[GAVE_UP, "x"], &[GAVE_UP, "42", "--tray"]] {
@@ -379,14 +515,61 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
     }
 
+    /// A process that is none, for the names: the tests run side by side.
+    fn nobody(number: u32) -> u32 {
+        std::process::id() ^ (number << 28)
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
     #[test]
-    fn the_first_one_hears_that_the_second_is_there() {
-        let there = There::new().unwrap();
-        assert!(!there.said_within(Duration::ZERO));
-        say_there(std::process::id());
-        assert!(there.said_within(Duration::ZERO));
-        drop(there);
-        // Nobody waits any more.
-        say_there(std::process::id());
+    fn the_first_one_ends_only_once_the_second_is_up() {
+        let process = nobody(1);
+        let after = After::expect(process).unwrap();
+        // Nobody came.
+        assert!(!after.is_up_within(Duration::ZERO, || false));
+        let (go, wait) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let before = Before::meet(process);
+            assert!(before.waits());
+            wait.recv().unwrap();
+            before.say_up();
+        });
+        // It runs, which is not enough.
+        assert!(!after.is_up_within(Duration::from_millis(500), || false));
+        go.send(()).unwrap();
+        assert!(after.is_up_within(LONG, || panic!("it is up")));
+        second.join().unwrap();
+        // Also where it has ended since, such as one that has handed over.
+        assert!(after.is_up_within(LONG, || panic!("it was up")));
+    }
+
+    #[test]
+    fn the_first_one_goes_on_at_once_if_the_second_ends_before_it_is_up() {
+        let process = nobody(2);
+        let after = After::expect(process).unwrap();
+        let second = std::thread::spawn(move || {
+            let _before = Before::meet(process);
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        // Not before the guard of the only one is free again.
+        let looks = std::cell::Cell::new(0);
+        let busy = || looks.replace(looks.get() + 1) < 2;
+        let since = Instant::now();
+        assert!(!after.is_up_within(LONG, busy));
+        assert!(since.elapsed() < LONG / 2 && looks.get() == 3);
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn the_second_one_knows_when_nobody_waits_any_more() {
+        let process = nobody(3);
+        assert!(!Before::meet(process).waits());
+        let after = After::expect(process).unwrap();
+        let before = Before::meet(process);
+        assert!(before.waits());
+        drop(after);
+        assert!(!before.waits());
+        before.say_up();
     }
 }

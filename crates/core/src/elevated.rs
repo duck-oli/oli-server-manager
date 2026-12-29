@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-pub use self::desktop::{Begun, begin};
+pub use self::desktop::{Before, Begun, begin};
 use self::place::{Held, hold, resolved};
 use crate::files::handles::{Identity, identity};
 use crate::reach::firewall;

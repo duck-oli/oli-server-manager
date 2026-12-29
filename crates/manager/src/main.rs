@@ -102,7 +102,7 @@ use mcsm_core::{
     APP_ID, APP_NAME, Error,
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
-    elevated::{self, Begun},
+    elevated::{self, Before, Begun},
     jobs::JobState,
     model::ServerKind,
     packs::PackChanged,
@@ -215,12 +215,18 @@ fn main() {
     // Started as an administrator, it starts again as the user, so that no server
     // has those rights. Nothing was opened by now. A new version is watched by the
     // one before, which would take its end for a failure: it goes on, and the next
-    // start is as the user.
+    // start is as the user. The one before waits until this one is up, and goes on
+    // itself if this one ends without having said so.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let watched = matches!(Origin::of(texts(&args)), Origin::Updated(_));
-    let (args, with_rights) = match elevated::begin(args, watched) {
+    let busy = || single::runs(APP_ID);
+    let (args, with_rights, before) = match elevated::begin(args, watched, busy) {
         Begun::Elsewhere => return,
-        Begun::Here { args, with_rights } => (args, with_rights),
+        Begun::Here {
+            args,
+            with_rights,
+            before,
+        } => (args, with_rights, before.map(Rc::new)),
     };
     let mut first = texts(&args);
     let demo =
@@ -240,9 +246,14 @@ fn main() {
             Ok(Instance::Second) => {
                 // One is up, which is all the version before wants to know.
                 origin.say_up();
+                if let Some(before) = &before {
+                    before.say_up();
+                }
                 return;
             }
             Ok(Instance::First(guard)) => Some(guard),
+            // The one before goes on, and says what is wrong if it cannot either.
+            Err(_) if waited_for(&before) => return,
             Err(_) => {
                 win::message_box(
                     APP_NAME,
@@ -256,14 +267,24 @@ fn main() {
     };
 
     match demo.as_deref() {
-        Some(variant) => try_out(variant, events, heard),
+        Some(variant) => {
+            if let Some(before) = &before {
+                before.say_up();
+            }
+            try_out(variant, events, heard);
+        }
         None => {
-            let after = real(origin, in_tray, with_rights, events, heard);
+            let after = real(origin, in_tray, with_rights, before.clone(), events, heard);
             if let (Some(after), Some(guard)) = (after, instance) {
                 after.go(guard);
             }
         }
     }
+}
+
+/// Whether the one that started this one goes on if this one ends.
+fn waited_for(before: &Option<Rc<Before>>) -> bool {
+    before.as_ref().is_some_and(|before| before.waits())
 }
 
 /// The arguments as text: those of the app are nothing else.
@@ -512,7 +533,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let performance = pace.is_some() || pointed || variant == "started";
     let read = backend.clone();
     let spoken = backend.clone();
-    let first = move |model: &Entity<AppModel>, cx: &mut App| {
+    let first = move |model: &Entity<AppModel>, _: bool, cx: &mut App| {
         if performance {
             model.update(cx, |model, cx| model.open(Page::Performance, cx));
         }
@@ -982,6 +1003,8 @@ fn real(
     in_tray: bool,
     // As an administrator, which could not be given up.
     with_rights: bool,
+    // The one that started this one, without those rights.
+    before: Option<Rc<Before>>,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
 ) -> Option<After> {
@@ -991,6 +1014,10 @@ fn real(
             tracing::error!(kind = kind_of(error), "this new version cannot start");
             return;
         }
+        if waited_for(&before) {
+            tracing::error!(kind = kind_of(error), "the app cannot start as the user");
+            return;
+        }
         let notice = explain(error);
         win::message_box(APP_NAME, &format!("{}\n\n{}", notice.what, notice.fix));
     };
@@ -998,6 +1025,9 @@ fn real(
         .enable_all()
         .build()
     else {
+        if waited_for(&before) {
+            return None;
+        }
         win::message_box(
             APP_NAME,
             "구동기를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
@@ -1029,7 +1059,20 @@ fn real(
     match backend {
         Ok(backend) => {
             let told = backend.armed();
-            let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
+            let before = before.clone();
+            let first = move |model: &Entity<AppModel>, stands: bool, cx: &mut App| {
+                match &before {
+                    Some(before) if stands => before.say_up(),
+                    // Of no use to anyone: the other one goes on.
+                    Some(before) if before.waits() => {
+                        tracing::error!("the app has no window as the user");
+                        cx.quit();
+                        return;
+                    }
+                    _ => {}
+                }
+                came_up(origin, model, cx);
+            };
             let backend = Rc::new(backend);
             run(backend, in_tray, events, heard, written.clone(), first);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1101,8 +1144,8 @@ fn run(
     mut heard: UnboundedReceiver<TrayEvent>,
     // Writes the rest of the log, before the process may be gone.
     written: impl Fn() + Clone + 'static,
-    // What to do once the window is there.
-    first: impl FnOnce(&Entity<AppModel>, &mut App) + 'static,
+    // What to do then, with whether there is a window or an icon to open one with.
+    first: impl FnOnce(&Entity<AppModel>, bool, &mut App) + 'static,
 ) {
     let app = gpui_kit::application()
         .with_assets(mcsm_ui::assets())
@@ -1130,7 +1173,8 @@ fn run(
         } else {
             open_main_window(&model, cx);
         }
-        first(&model, cx);
+        let stands = hidden || model.read(cx).window().is_some();
+        first(&model, stands, cx);
 
         let of = model.clone();
         cx.spawn(async move |cx| {

@@ -19,7 +19,8 @@ use self::policy::{plan, reckon};
 use self::rules::{Java, read, with_com};
 use crate::elevated::place::{Held, resolved};
 use crate::files::handles::{Identity, identity};
-use crate::reach::{Port, PortKey};
+use crate::reach::{Port, PortKey, Proto};
+use crate::run::{listeners, program_path, udp_sockets};
 use crate::{Error, Result};
 
 pub(crate) use self::admin::answer;
@@ -132,13 +133,38 @@ impl Asked {
     /// The `java.exe`, held so that it stays this one.
     fn hold(&self) -> Result<(Java, Held)> {
         let java = self.java().ok_or(Error::Firewall(NotAllowed::JavaPlace))?;
-        let held = hold_java(&java.path).ok_or(Error::Firewall(NotAllowed::JavaPlace))?;
-        if held.id == java.id {
-            Ok((java, held))
-        } else {
-            Err(Error::Firewall(NotAllowed::Changed))
-        }
+        let held = hold_same(&java).map_err(Error::Firewall)?;
+        Ok((java, held))
     }
+
+    /// Whether a program of this very `java.exe` listens at `port` now, or one of
+    /// which Windows does not tell the file. Only what Windows says counts: what the
+    /// files of a server say can be for its next start. Not for the thread that draws.
+    pub fn listens_at(&self, port: PortKey) -> bool {
+        let bound = match port.proto {
+            Proto::Tcp => listeners(),
+            Proto::Udp => udp_sockets(),
+        };
+        let is_this = |file: PathBuf| match self.java() {
+            Some(java) => {
+                file.to_str().is_none_or(|file| java.is_at(file))
+                    || identity(&file).is_ok_and(|id| id == java.id)
+            }
+            None => true,
+        };
+        bound
+            .into_iter()
+            .filter(|(at, _)| at.port() == port.number)
+            .any(|(_, pid)| program_path(pid).is_none_or(is_this))
+    }
+}
+
+/// Holds the file of `java`, if it is still that one.
+fn hold_same(java: &Java) -> Result<Held, NotAllowed> {
+    let held = hold_java(&java.path).ok_or(NotAllowed::JavaPlace)?;
+    (held.id == java.id)
+        .then_some(held)
+        .ok_or(NotAllowed::Changed)
 }
 
 /// What the rules come to for a `java.exe`.
@@ -226,7 +252,7 @@ pub fn allow(
         over_block,
         close,
     };
-    admin::run(&java.path, &what, owner)
+    admin::run(&java, &what, owner)
 }
 
 /// Takes away the app's own rules that let the `java.exe` of `asked` be reached at
@@ -240,7 +266,7 @@ pub fn close(asked: &Asked, port: PortKey, owner: Option<isize>) -> Result<()> {
     if !ours.map_err(Error::Firewall)?.contains(&port) {
         return Ok(());
     }
-    admin::run(&java.path, &Wish::Close(port), owner)
+    admin::run(&java, &Wish::Close(port), owner)
 }
 
 /// The ports that are to be open, each once.
@@ -262,7 +288,7 @@ fn keys(ports: &[Port]) -> Vec<PortKey> {
 mod tests {
     use super::place::tests::java_in;
     use super::*;
-    use crate::reach::{Proto, What};
+    use crate::reach::What;
 
     #[test]
     fn only_ports_that_are_to_be_open_count_and_each_once() {
@@ -290,13 +316,15 @@ mod tests {
         assert_eq!(asked, Asked::of(&java, &[]));
         {
             // The run with rights holds it too, meanwhile.
-            let _held = asked.hold().unwrap();
-            assert!(hold_java(&java).is_some());
+            let (this, _held) = asked.hold().unwrap();
+            assert!(hold_same(&this).is_ok());
         }
+        let this = asked.java().unwrap();
         // Another file in its place.
         std::fs::rename(&java, java.with_file_name("before.exe")).unwrap();
         std::fs::write(&java, "").unwrap();
         assert!(!asked.is_same_java(&Asked::of(&java, &[])));
+        assert_eq!(hold_same(&this).err(), Some(NotAllowed::Changed));
         let changed = asked.hold().map(|_| ());
         assert!(
             matches!(changed, Err(Error::Firewall(NotAllowed::Changed))),

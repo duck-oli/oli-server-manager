@@ -182,31 +182,32 @@ end;
 
 procedure ReadRegistration();
 var
-  RecordedId, Uninstaller: String;
+  Before, BeforeId, RecordedId, Uninstaller: String;
 begin
   ProgramBefore := '';
   ProgramBeforeId := '';
   OneFolder := '';
-  if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', ProgramBefore)
+  { What is read counts only once all of it was found good: a folder that only stands
+    there would pass for one that is installed, and not be checked. }
+  if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Before)
     or not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Uninstaller)
     or not RegQueryStringValue(HKCU, UninstallKey, ProgramIdValue, RecordedId)
   then
     exit;
-  ProgramBefore := RemoveBackslashUnlessRoot(ProgramBefore);
+  Before := RemoveBackslashUnlessRoot(Before);
   Uninstaller := RemoveQuotes(Uninstaller);
   { The exe can be gone, such as taken by a virus scanner: the installation is still
     there, and this puts it back. }
-  if FileExists(Uninstaller) and FileExists(ChangeFileExt(Uninstaller, '.dat')) then
-  begin
-    ProgramBeforeId := ProgramId(ProgramBefore);
-    if (ProgramBeforeId <> RecordedId)
-      or (ProgramBeforeId <> ProgramId(ExtractFileDir(Uninstaller)))
-    then
-      ProgramBeforeId := '';
-  end;
-  if ProgramBeforeId = '' then
-    ProgramBefore := ''
-  else if not RegQueryStringValue(HKCU, UninstallKey, OneFolderValue, OneFolder) then
+  if not FileExists(Uninstaller) or not FileExists(ChangeFileExt(Uninstaller, '.dat')) then
+    exit;
+  BeforeId := ProgramId(Before);
+  if (BeforeId = '') or (BeforeId <> RecordedId)
+    or (BeforeId <> ProgramId(ExtractFileDir(Uninstaller)))
+  then
+    exit;
+  ProgramBefore := Before;
+  ProgramBeforeId := BeforeId;
+  if not RegQueryStringValue(HKCU, UninstallKey, OneFolderValue, OneFolder) then
     OneFolder := '';
 end;
 

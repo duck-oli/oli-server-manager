@@ -10,29 +10,30 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
-use super::place::{hold_java, is_java_path};
+use super::place::is_java_path;
 use super::policy::{Policy, plan, reckon};
 use super::rules::{Java, OfThisPc, with_com};
-use super::{NotAllowed, Wall};
+use super::{NotAllowed, Wall, hold_same};
 use crate::elevated::{self, Ended, wide};
+use crate::files::handles::Identity;
 use crate::reach::{PortKey, Proto};
 use crate::{Error, Result};
 
 /// What the app is started with to put rules in: this, the path of the
-/// `java.exe`, and the ports as `tcp:25565`. Then the ports that the app's own rules
+/// `java.exe`, which file it is as `file:1:2:3`, and the ports as `tcp:25565`. Then the ports that the app's own rules
 /// are to let in no more, as `close:tcp:25565`. Nothing else is taken.
 const ALLOW: &str = "--allow-in-firewall";
 /// The same, and the user agreed to rules being switched off that block this
 /// `java.exe`.
 const ALLOW_OVER_BLOCK: &str = "--allow-in-firewall-over-block";
 /// What the app is started with to take its own rules for one port away: this, the
-/// path of the `java.exe`, and the port.
+/// path of the `java.exe`, which file it is, and the port.
 const CLOSE: &str = "--close-in-firewall";
 /// What stands before a port that is to be closed beside others that are opened.
 const TO_CLOSE: &str = "close:";
@@ -67,7 +68,7 @@ pub(crate) fn answer(args: &[OsString]) -> Option<i32> {
 
 fn answer_with(
     args: &[OsString],
-    work: impl FnOnce(&Path, &Wish) -> Result<(), NotAllowed>,
+    work: impl FnOnce(&Java, &Wish) -> Result<(), NotAllowed>,
 ) -> Option<i32> {
     let (first, rest) = args.split_first()?;
     let word = first.to_str()?;
@@ -82,10 +83,15 @@ fn answer_with(
 }
 
 /// What is asked for, if every part of it is as it should be.
-fn asked(word: &str, args: &[OsString]) -> Option<(PathBuf, Wish)> {
-    let (java, rest) = args.split_first()?;
-    let java = PathBuf::from(java);
-    if !is_java_path(&java) {
+fn asked(word: &str, args: &[OsString]) -> Option<(Java, Wish)> {
+    let [java, file, rest @ ..] = args else {
+        return None;
+    };
+    let java = Java {
+        path: PathBuf::from(java),
+        id: file_of(file.to_str()?)?,
+    };
+    if !is_java_path(&java.path) {
         return None;
     }
     if word == CLOSE {
@@ -121,6 +127,21 @@ fn asked(word: &str, args: &[OsString]) -> Option<(PathBuf, Wish)> {
     ))
 }
 
+/// Which file it is, as [`file_text`] writes it, and in no other spelling.
+fn file_of(text: &str) -> Option<Identity> {
+    let mut parts = text.strip_prefix("file:")?.split(':');
+    let id = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    (file_text(id) == text).then_some(id)
+}
+
+fn file_text((volume, file, created): Identity) -> String {
+    format!("file:{volume}:{file}:{created}")
+}
+
 /// A port as [`port_text`] writes it, and in no other spelling.
 fn port_of(text: &str) -> Option<PortKey> {
     let (proto, number) = text.split_once(':')?;
@@ -146,7 +167,7 @@ fn port_text(key: PortKey) -> String {
 /// What follows the name of the program. Between quotes only a quote and the
 /// backslashes before one mean something else than themselves, and the path has
 /// passed [`is_java_path`]: it holds no quote and ends in `java.exe`.
-fn command_line(java: &str, wish: &Wish) -> String {
+fn command_line(java: &str, file: Identity, wish: &Wish) -> String {
     let (word, open, close) = match wish {
         Wish::Close(port) => (CLOSE, std::slice::from_ref(port), &[][..]),
         Wish::Open {
@@ -158,7 +179,7 @@ fn command_line(java: &str, wish: &Wish) -> String {
             (word, &ports[..], &close[..])
         }
     };
-    let mut line = format!("{word} \"{java}\"");
+    let mut line = format!("{word} \"{java}\" {}", file_text(file));
     for port in open {
         line.push(' ');
         line.push_str(&port_text(*port));
@@ -383,16 +404,13 @@ fn take_back<S: Site>(site: &S, done: &Done<S::Rule>) -> bool {
 }
 
 /// What the run with administrator rights does.
-fn work(java: &Path, wish: &Wish) -> Result<(), NotAllowed> {
+fn work(java: &Java, wish: &Wish) -> Result<(), NotAllowed> {
     let start = Instant::now();
     let _alone = Alone::now(ALONE).ok_or(NotAllowed::Failed)?;
-    let held = hold_java(java).ok_or(NotAllowed::JavaPlace)?;
-    let java = Java {
-        path: java.to_path_buf(),
-        id: held.id,
-    };
+    // The one the user agreed to: another can have come to its place since.
+    let _held = hold_same(java)?;
     let late = || start.elapsed() > DEADLINE;
-    with_com(|| grant(&OfThisPc { java: &java }, wish, &late))
+    with_com(|| grant(&OfThisPc { java }, wish, &late))
 }
 
 /// Being the only one, for as long as it is kept.
@@ -423,10 +441,11 @@ impl Drop for Alone {
 
 /// Has the app do it with administrator rights, and waits for its end. The question
 /// of Windows comes in front of the window `owner`.
-pub(super) fn run(java: &Path, wish: &Wish, owner: Option<isize>) -> Result<()> {
-    let java = java.to_str().filter(|_| is_java_path(java));
-    let java = java.ok_or(Error::Firewall(NotAllowed::JavaPlace))?;
-    came_to(elevated::run(&command_line(java, wish), WAIT, owner))
+pub(super) fn run(java: &Java, wish: &Wish, owner: Option<isize>) -> Result<()> {
+    let path = java.path.to_str().filter(|_| is_java_path(&java.path));
+    let path = path.ok_or(Error::Firewall(NotAllowed::JavaPlace))?;
+    let line = command_line(path, java.id, wish);
+    came_to(elevated::run(&line, WAIT, owner))
 }
 
 fn came_to(ended: Ended) -> Result<()> {
@@ -446,6 +465,9 @@ mod tests {
     use super::super::policy::{App, Rule};
     use super::*;
     use crate::elevated::tests::taken_apart;
+
+    const THIS: Identity = (1, 2, u64::MAX);
+    const FILE: &str = "file:1:2:18446744073709551615";
 
     /// Two ports that nobody needs any more.
     const MAP: PortKey = PortKey {
@@ -478,14 +500,18 @@ mod tests {
                 open(true, &[MAP, OLD]),
                 Wish::Close(VOICE),
             ] {
-                let args = taken_apart(&command_line(java, &wish));
+                let args = taken_apart(&command_line(java, THIS, &wish));
                 let mut got = None;
                 let code = answer_with(&args, |java, wish| {
-                    got = Some((java.to_path_buf(), wish.clone()));
+                    got = Some((java.clone(), wish.clone()));
                     Ok(())
                 });
                 assert_eq!(code, Some(0));
-                assert_eq!(got, Some((java.into(), wish)));
+                let java = Java {
+                    path: java.into(),
+                    id: THIS,
+                };
+                assert_eq!(got, Some((java, wish)));
             }
         }
     }
@@ -493,8 +519,34 @@ mod tests {
     #[test]
     fn nothing_is_done_if_one_part_is_not_as_it_should_be() {
         const JAVA: &str = r"C:\Java\bin\java.exe";
+        let refused_as = |given: &[&str]| {
+            let args: Vec<_> = given.iter().map(OsString::from).collect();
+            let code = answer_with(&args, |_, _| panic!("{given:?} was taken"));
+            assert_eq!(code, Some(NotAllowed::Failed.code()));
+        };
+        // Which file it is comes after the path, and has to be there.
+        for word in [ALLOW, CLOSE] {
+            refused_as(&[word, JAVA, "tcp:80"]);
+            refused_as(&[word, FILE, JAVA, "tcp:80"]);
+            for file in [
+                "",
+                "file:",
+                "file:1:2",
+                "file:1:2:3:4",
+                "file:1:2:03",
+                "file:1:2:+3",
+                "file:1:2:",
+                "file:4294967296:2:3",
+                "FILE:1:2:3",
+                "1:2:3",
+            ] {
+                refused_as(&[word, JAVA, file, "tcp:80"]);
+            }
+        }
         let refused_to = |word: &str, args: &[&str]| {
-            let given: Vec<_> = [word].iter().chain(args).map(OsString::from).collect();
+            let mut args = args.to_vec();
+            args.insert(args.len().min(1), FILE);
+            let given: Vec<_> = [word].iter().chain(&args).map(OsString::from).collect();
             let code = answer_with(&given, |_, _| panic!("{word} {args:?} was taken"));
             assert_eq!(code, Some(NotAllowed::Failed.code()));
         };
@@ -590,7 +642,7 @@ mod tests {
     #[test]
     fn why_it_failed_comes_back_through_the_exit_code() {
         for why in NotAllowed::ALL {
-            let args = [ALLOW, r"C:\java.exe", "tcp:1"].map(OsString::from);
+            let args = [ALLOW, r"C:\java.exe", FILE, "tcp:1"].map(OsString::from);
             let code = answer_with(&args, |_, _| Err(why)).unwrap();
             assert_eq!(NotAllowed::of_code(code), why);
         }

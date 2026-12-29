@@ -119,8 +119,8 @@ impl ConnectionPage {
             .into_any_element()
     }
 
-    /// Has the app's own rule for a port taken away. `name` is what the port is
-    /// called.
+    /// Has the app's own rule for a port taken away: none while a server listens
+    /// there. `name` is what the port is called.
     fn close_button(
         &self,
         now: &Now<'_>,
@@ -130,6 +130,10 @@ impl ConnectionPage {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let asked = now.connection.asked.clone()?;
+        // It would cut off who is there now.
+        if now.connection.left_in_use.contains(&key) {
+            return None;
+        }
         let model = self.model.read(cx);
         let (closing, any) = (model.reach_closing(server, key), model.reach_any_allowing());
         let id = format!("reach-close-{}-{}", key.number, proto_name(key.proto));

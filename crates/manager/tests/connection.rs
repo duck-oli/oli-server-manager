@@ -1266,6 +1266,22 @@ fn a_port_taken_out_of_the_list_is_offered_to_be_closed_at_once(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_port_that_is_listened_at_is_told_of_and_not_offered_to_be_closed(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_ours(OAK, vec![tcp(8100)]);
+    backend.set_listens(OAK, vec![tcp(8100)]);
+    let run = page_of(cx, backend);
+    let left = format!("8100, TCP, 열지 않음, {LEFT_OPEN}");
+    assert_eq!(run.description(cx, "BlueMap"), left);
+    assert!(!run.has(cx, "BlueMap 닫기"));
+    // Once it is let go.
+    run.backend.set_listens(OAK, Vec::new());
+    run.click(cx, "현황");
+    run.click(cx, "연결");
+    assert!(run.has(cx, "BlueMap 닫기"));
+}
+
+#[gpui_kit::test]
 fn a_rule_that_cannot_be_taken_away_is_said(cx: &mut TestAppContext) {
     let backend = agreed();
     backend.set_ours(OAK, vec![tcp(8100)]);
