@@ -1035,7 +1035,7 @@ fn one_file_failing_keeps_the_others(cx: &mut TestAppContext) {
 
     assert!(run.text_of(OAK, PROPERTIES).contains("max-players=30"));
     assert!(
-        run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"),
+        run.shows(cx, "'Paper 전체' 설정을 저장하지 못했습니다"),
         "{:?}",
         run.names(cx)
     );
@@ -1441,7 +1441,7 @@ fn a_file_that_cannot_be_read_again_keeps_the_changes(cx: &mut TestAppContext) {
     run.set_state(cx, OAK, running());
 
     assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
-    assert!(run.shows(cx, "'Paper 전체' 탭의 파일을 다시 읽지 못했습니다"));
+    assert!(run.shows(cx, "'Paper 전체' 파일을 다시 읽지 못했습니다"));
 }
 
 #[gpui_kit::test]
@@ -1455,11 +1455,32 @@ fn saving_on_the_way_out_says_why_it_did_not(cx: &mut TestAppContext) {
 
     assert_eq!(run.page(cx), Page::Settings);
     assert!(
-        run.shows(cx, "'게임' 탭에 잘못 적은 항목이 있어 저장하지 않았습니다"),
+        run.shows(
+            cx,
+            "잘못 적은 항목이 있어 저장하지 않았습니다. 왼쪽의 빨간 점을 확인하세요."
+        ),
         "{:?}",
         run.names(cx)
     );
+    // The dot it speaks of.
+    assert!(run.has(cx, "접속과 보안, 확인 필요"), "{:?}", run.names(cx));
     assert_eq!(run.saves(OAK), []);
+}
+
+#[gpui_kit::test]
+fn a_start_of_the_server_that_cannot_be_saved_is_told(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "서버 실행");
+    run.fill(cx, "서버 이름", "떡갈나무 마을");
+    // Gone behind the back of the page, which does not know it yet.
+    drop(run.backend.forget(OAK));
+    run.click(cx, "저장");
+
+    assert!(
+        run.shows(cx, "'서버 실행' 설정을 저장하지 못했습니다"),
+        "{:?}",
+        run.names(cx)
+    );
 }
 
 // A save is a thing of its own
@@ -1616,7 +1637,7 @@ fn a_leave_that_waits_stays_if_something_is_not_saved(cx: &mut TestAppContext) {
     run.backend.release_config_saves();
     cx.run_until_parked();
     assert_eq!(run.page(cx), Page::Settings);
-    assert!(run.shows(cx, "'게임' 탭을 저장하지 못했습니다"));
+    assert!(run.shows(cx, "'게임' 설정을 저장하지 못했습니다"));
 }
 
 #[gpui_kit::test]
@@ -1663,7 +1684,7 @@ fn a_typed_value_that_no_longer_fits_is_not_sent(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx, "custom"), "def");
     assert!(run.shows(cx, "정수를 적으세요"), "{:?}", run.names(cx));
     assert!(
-        run.shows(cx, "'게임' 탭을 저장하지 못했습니다"),
+        run.shows(cx, "'게임' 설정을 저장하지 못했습니다"),
         "{:?}",
         run.names(cx)
     );
@@ -1686,7 +1707,7 @@ fn a_word_never_turns_into_a_yes_or_no(cx: &mut TestAppContext) {
     assert_eq!(run.text_of(OAK, GLOBAL), "flag: true\nother: 1\n");
     assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
     assert!(
-        run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"),
+        run.shows(cx, "'Paper 전체' 설정을 저장하지 못했습니다"),
         "{:?}",
         run.names(cx)
     );
@@ -1750,7 +1771,7 @@ fn the_text_of_a_file_that_is_gone_stays(cx: &mut TestAppContext) {
     // It cannot be saved there, and says so.
     run.click(cx, "원문");
     run.press(cx, "ctrl-s");
-    assert!(run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"));
+    assert!(run.shows(cx, "'Paper 전체' 설정을 저장하지 못했습니다"));
     assert!(run.has(cx, "원문"));
     run.click(cx, "버리기");
     assert!(!run.has(cx, "원문"));
@@ -2448,7 +2469,7 @@ fn a_draft_is_what_the_file_holds_only_if_the_kind_is_too(cx: &mut TestAppContex
         "{:?}",
         run.names(cx)
     );
-    assert!(run.shows(cx, "'FML' 탭을 저장하지 못했습니다"));
+    assert!(run.shows(cx, "'FML' 설정을 저장하지 못했습니다"));
 }
 
 #[gpui_kit::test]
@@ -2467,7 +2488,7 @@ fn a_numeric_draft_is_not_sent_as_a_list(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx, "feature"), "5");
     assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
     assert!(run.shows(cx, "값의 종류가 달라졌습니다"));
-    assert!(run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"));
+    assert!(run.shows(cx, "'Paper 전체' 설정을 저장하지 못했습니다"));
 }
 
 #[gpui_kit::test]
@@ -2980,7 +3001,7 @@ fn a_save_that_failed_voids_a_text_that_was_asked_for(cx: &mut TestAppContext) {
     };
     run.backend.fail_next_save(OAK, PROPERTIES, error);
     run.click(cx, "저장");
-    assert!(run.shows(cx, "'게임' 탭을 저장하지 못했습니다"));
+    assert!(run.shows(cx, "'게임' 설정을 저장하지 못했습니다"));
     release_read(&run, cx);
 
     assert!(!run.has(cx, "원문"));
@@ -3498,7 +3519,7 @@ fn a_rewrite_between_the_read_and_the_write_is_refused_not_rounded(cx: &mut Test
     assert_eq!(run.value(cx, "rate"), TOO_EXACT);
     assert!(run.shows(cx, TOO_LARGE), "{:?}", run.names(cx));
     assert!(
-        run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"),
+        run.shows(cx, "'Paper 전체' 설정을 저장하지 못했습니다"),
         "{:?}",
         run.names(cx)
     );

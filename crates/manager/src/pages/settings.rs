@@ -395,7 +395,7 @@ impl SettingsPage {
                         tab.rows.clear();
                     } else {
                         self.notes.push(format!(
-                            "'{}' 탭의 파일을 다시 읽지 못했습니다. {}",
+                            "'{}' 파일을 다시 읽지 못했습니다. {}",
                             tab.label, why.what
                         ));
                     }
