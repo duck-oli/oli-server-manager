@@ -44,6 +44,7 @@ pub struct Servers {
     file: PathBuf,
     managers: Vec<Kept>,
     set_aside: bool,
+    closed: bool,
 }
 
 /// The file, as it is written.
@@ -75,6 +76,8 @@ impl Servers {
     /// and the list begins anew: [`Servers::set_aside`] then tells.
     pub fn open(paths: &Paths) -> Result<Servers> {
         let file = paths.state.join(FILE);
+        // It holds the secrets of the links.
+        mcsm_core::rights::keep_closed(&file)?;
         let read = match read_up_to(&file, MAX_FILE) {
             Ok(bytes) => Some(parse(&bytes)),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -89,6 +92,7 @@ impl Servers {
             file,
             managers: read.flatten().unwrap_or_default(),
             set_aside,
+            closed: false,
         })
     }
 
@@ -128,6 +132,12 @@ impl Servers {
         self.change(next)
     }
 
+    /// Takes no change any more. Whoever holds the list to call this has waited
+    /// for the write that was being made.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
     /// Whether the list that was there could not be read.
     pub fn set_aside(&self) -> bool {
         self.set_aside
@@ -135,6 +145,9 @@ impl Servers {
 
     /// Writes the new list, which is taken only if that worked.
     fn change(&mut self, next: Vec<Kept>) -> Result<()> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
         if next == self.managers {
             return Ok(());
         }
@@ -477,5 +490,50 @@ pub(crate) mod tests {
         assert!(text.contains("Secret(..)"), "{text}");
         assert!(!text.contains("213, 213"), "{text}");
         assert!(!text.contains(&invite(1, 213).link()), "{text}");
+    }
+
+    #[test]
+    fn a_list_that_others_were_let_into_is_closed_before_it_is_read() {
+        let (_temp, paths) = folder();
+        let mut servers = Servers::open(&paths).unwrap();
+        servers.add(invite(1, 2)).unwrap();
+        let file = paths.state.join("servers.json");
+        let done = std::process::Command::new("icacls")
+            .arg(&file)
+            .args(["/grant", "*S-1-1-0:F", "/Q"])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+        let servers = Servers::open(&paths).unwrap();
+        assert_eq!(hosts(&servers), [1]);
+        let (_, access, _) = crate::one::tests::owner_and_access(&file);
+        assert!(!access.contains(";;;WD)"), "{access}");
+    }
+
+    #[test]
+    fn once_closed_nothing_more_is_written() {
+        let (_temp, paths) = folder();
+        let mut servers = Servers::open(&paths).unwrap();
+        servers.add(invite(1, 2)).unwrap();
+        servers.close();
+        assert!(matches!(servers.add(invite(3, 4)), Err(Error::Closed)));
+        assert!(matches!(servers.remove([1; 32]), Err(Error::Closed)));
+        assert_eq!(hosts(&Servers::open(&paths).unwrap()), [1]);
+    }
+
+    #[test]
+    fn a_list_with_a_second_name_is_not_taken() {
+        let (temp, paths) = folder();
+        let mut servers = Servers::open(&paths).unwrap();
+        servers.add(invite(1, 2)).unwrap();
+        let file = paths.state.join("servers.json");
+        fs::hard_link(&file, temp.path().join("elsewhere")).unwrap();
+        let kept = fs::read(&file).unwrap();
+        let opened = Servers::open(&paths);
+        assert!(matches!(
+            opened,
+            Err(Error::Core(mcsm_core::Error::UnsafeFolder(_)))
+        ));
+        assert_eq!(fs::read(&file).unwrap(), kept);
     }
 }

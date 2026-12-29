@@ -1,0 +1,99 @@
+//! A manager of a test's own, for `tests/backend.rs` and the tests within
+//! `src/backend.rs`.
+
+use std::{
+    collections::HashMap,
+    fs,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use mcsm_link::{
+    Door, Host, Key, Kind, Net, Pack, Reachable, Secret, ServerCard, State, Told, VERSION,
+};
+use tokio::{sync::watch, time::timeout};
+
+pub const LONG: Duration = Duration::from_secs(20);
+
+pub struct Manage {
+    pub secret: Mutex<Secret>,
+    pub told: watch::Sender<Told>,
+    /// The friends that came, by their number.
+    pub friends: Mutex<Vec<[u8; 32]>>,
+}
+
+#[async_trait]
+impl Door for Manage {
+    fn secret(&self) -> Secret {
+        *self.secret.lock().unwrap()
+    }
+
+    fn servers(&self) -> watch::Receiver<Told> {
+        self.told.subscribe()
+    }
+
+    async fn pack(&self, _: &str) -> Option<Pack> {
+        None
+    }
+
+    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
+        None
+    }
+
+    fn ports(&self, _: &str) -> Option<Reachable> {
+        None
+    }
+
+    fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {
+        HashMap::new()
+    }
+
+    fn keep_address(&self, friend: [u8; 32], _: Ipv4Addr) {
+        self.friends.lock().unwrap().push(friend);
+    }
+}
+
+pub fn card(id: &str, name: &str, state: State) -> ServerCard {
+    ServerCard {
+        id: id.into(),
+        name: name.into(),
+        kind: Kind::Fabric,
+        game: "26.4.1".into(),
+        loader: None,
+        state,
+        online: 3,
+        address: None,
+        ports: Vec::new(),
+        list: 1,
+    }
+}
+
+pub fn told(servers: Vec<ServerCard>) -> Told {
+    Told {
+        version: VERSION,
+        servers,
+        left_out: 0,
+    }
+}
+
+/// A manager of these servers, within this PC.
+pub async fn manager(servers: Vec<ServerCard>) -> (Arc<Manage>, Host, Key) {
+    let door = Arc::new(Manage {
+        secret: Mutex::new(Secret::new([7; 32])),
+        told: watch::Sender::new(told(servers)),
+        friends: Mutex::default(),
+    });
+    let key = Key::generate();
+    let host = Host::open(key.clone(), door.clone(), Net::Here { host: 0 });
+    (door, host.await.unwrap(), key)
+}
+
+/// Waits until so many friends are in the house of this manager.
+pub async fn in_house(host: &Host, friends: usize) -> watch::Receiver<usize> {
+    let mut in_house = host.friends();
+    let found = timeout(LONG, in_house.wait_for(|now| *now == friends)).await;
+    found.expect("it does not come").unwrap();
+    in_house
+}
