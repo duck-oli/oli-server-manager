@@ -4,7 +4,7 @@
 
 use std::{collections::VecDeque, mem::discriminant, time::Duration};
 
-use gpui_kit::{ClipboardItem, Context};
+use gpui_kit::{ClipboardItem, Context, Task};
 use mcsm_core::friends::{Asked, Defaults};
 use mcsm_link::Place;
 
@@ -61,6 +61,8 @@ impl Press {
 
 #[derive(Default)]
 pub(super) struct FriendsState {
+    /// Reads who came again and again, while a window is seen.
+    ticking: Option<Task<()>>,
     demo: Option<FriendsDemo>,
     /// Who came to the server `of`.
     asked: Vec<Asked>,
@@ -252,21 +254,35 @@ impl AppModel {
         .detach();
     }
 
-    /// Reads that list again and again, and when a friend comes or goes.
+    /// Reads that list again and again as long as somebody can see it, and at once when
+    /// that is so again.
+    pub(super) fn tick_asked(&mut self, cx: &mut Context<Self>) {
+        if self.window.is_none() || !self.window_seen() || !self.launcher_shown() {
+            self.friends.ticking = None;
+        } else if self.friends.ticking.is_none() {
+            self.refresh_asked(cx);
+            self.friends.ticking = Some(cx.spawn(async move |model, cx| {
+                loop {
+                    cx.background_executor().timer(EVERY).await;
+                    if model
+                        .update(cx, |model, cx| model.refresh_asked(cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Reads that list when a friend comes or goes.
     pub(super) fn watch_asked(&mut self, cx: &mut Context<Self>) {
         if !self.launcher_shown() {
             return;
         }
         let mut friends = self.backend.friends();
         cx.spawn(async move |model, cx| {
-            loop {
-                let due = cx.background_executor().timer(EVERY);
-                tokio::select! {
-                    changed = friends.changed() => if changed.is_err() {
-                        return;
-                    },
-                    () = due => {}
-                }
+            while friends.changed().await.is_ok() {
                 let read = model.update(cx, |model, cx| {
                     // Nothing shows it while there is no window.
                     if model.window.is_some() {

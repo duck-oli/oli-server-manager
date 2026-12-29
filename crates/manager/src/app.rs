@@ -1688,6 +1688,7 @@ impl AppModel {
                     self.minimized = false;
                     self.tell_what_is_seen();
                     self.watch_console(cx);
+                    self.tick_asked(cx);
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
@@ -2466,6 +2467,7 @@ impl AppModel {
 
     fn watch_overview(&mut self, cx: &mut Context<Self>) {
         self.tell_what_is_seen();
+        self.tick_asked(cx);
         self.watch_console(cx);
         if self.hidden {
             self.overview = None;

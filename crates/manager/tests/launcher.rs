@@ -2,6 +2,8 @@
 //! are not on a whitelist, on the page of players. The model hides all of it
 //! until the launcher is released.
 
+mod common;
+
 use std::{
     cell::Cell,
     path::PathBuf,
@@ -1594,4 +1596,26 @@ fn the_line_of_the_keyboard_around_a_name_keeps_off_the_words_below(cx: &mut Tes
         assert!(line.top() <= link.top() && line.bottom() >= link.bottom());
         assert!(line.left() < link.left() && line.right() > link.right());
     });
+}
+
+/// A window that is minimized reads nothing of its own accord, and has all that came as
+/// soon as it is back.
+#[gpui_kit::test]
+fn who_came_while_the_window_was_minimized_is_there_when_it_is_back(cx: &mut TestAppContext) {
+    let run = launch(cx, lab());
+    let window = run.window(cx);
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    run.backend.set_asked(LAB, vec![came("oli_friend", 1)]);
+    let wakes = common::timers_in_a_minute(cx);
+    assert!(wakes <= 10, "{wakes} wakes");
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(run.description(cx, "유저"), "새 항목 1개");
+    // And again and again from then on.
+    run.backend
+        .set_asked(LAB, vec![came("oli_friend", 1), came("dal_dal", 2)]);
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(run.description(cx, "유저"), "새 항목 2개");
 }

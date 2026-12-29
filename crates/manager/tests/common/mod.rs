@@ -94,3 +94,15 @@ pub fn card_gaps(window: &mut Window) -> Vec<Pixels> {
         .map(|pair| pair[1].top() - pair[0].bottom())
         .collect()
 }
+
+/// How often a timer wakes the app in a minute in which nothing else happens.
+pub fn timers_in_a_minute(cx: &mut gpui_kit::TestAppContext) -> usize {
+    cx.run_until_parked();
+    let end = cx.executor().now() + std::time::Duration::from_secs(60);
+    let mut wakes = 0;
+    while cx.dispatcher.advance_clock_to_next_timer() && cx.executor().now() <= end {
+        cx.run_until_parked();
+        wakes += 1;
+    }
+    wakes
+}

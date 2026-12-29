@@ -115,6 +115,9 @@ impl ConnectionPage {
         let told = self.model.update(cx, |model, _| model.take_told_of_reach());
         let model = self.model.read(cx);
         let front = model.page() == Page::Connection;
+        // Nothing is read for a window that is minimized: it is read anew at once
+        // when it is back.
+        let read = front && model.window_seen();
         let selected = model.selected().filter(|item| item.view().is_some());
         let server = selected.map(|item| item.id.clone());
         let state = selected.and_then(|item| {
@@ -134,15 +137,15 @@ impl ConnectionPage {
             self.copied = None;
             self.scroll = ScrollHandle::new();
         }
-        let opened = front && (other || self.ticking.is_none());
+        let opened = read && (other || self.ticking.is_none());
         let is_new = seen != self.seen;
         self.seen = seen;
-        if !front {
+        if !read {
             self.ticking = None;
         } else if opened {
             self.ticking = Some(Self::tick(window, cx));
         }
-        if front && (opened || is_new) {
+        if read && (opened || is_new) {
             self.load(window, cx);
         }
 

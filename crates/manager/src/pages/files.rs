@@ -149,7 +149,8 @@ pub struct FilesPage {
     /// the number of the latest one that was asked for.
     mine: Option<kept::Mine>,
     asked_kept: u64,
-    _tick: Task<()>,
+    /// Reads the list again and again, while the page is seen.
+    ticking: Option<Task<()>>,
 }
 
 impl FilesPage {
@@ -158,17 +159,6 @@ impl FilesPage {
             .detach();
         cx.observe_window_visibility(window, |page, _, window, cx| page.sync(window, cx))
             .detach();
-        let tick = cx.spawn_in(window, async move |page, cx| {
-            loop {
-                cx.background_executor().timer(READ_EVERY).await;
-                let read = page.update_in(cx, |page, window, cx| {
-                    page.poll(window, cx);
-                });
-                if read.is_err() {
-                    break;
-                }
-            }
-        });
         let mut page = FilesPage {
             server: None,
             running: false,
@@ -196,7 +186,7 @@ impl FilesPage {
             asked_for: 0,
             mine: None,
             asked_kept: 0,
-            _tick: tick,
+            ticking: None,
             model,
         };
         page.sync(window, cx);
@@ -271,6 +261,11 @@ impl FilesPage {
         }
         let appeared = front && !self.seen;
         self.seen = front;
+        if !front {
+            self.ticking = None;
+        } else if appeared {
+            self.ticking = Some(Self::tick(window, cx));
+        }
         if appeared || other || changed {
             self.refresh(window, cx);
         }
@@ -354,6 +349,20 @@ impl FilesPage {
 
     fn out_for(&mut self, spot: &Spot) -> Option<&mut (Spot, bool)> {
         self.reading.iter_mut().find(|(of, _)| of == spot)
+    }
+
+    fn tick(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |page, cx| {
+            loop {
+                cx.background_executor().timer(READ_EVERY).await;
+                let read = page.update_in(cx, |page, window, cx| {
+                    page.poll(window, cx);
+                });
+                if read.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     /// The look that is taken every so often.
