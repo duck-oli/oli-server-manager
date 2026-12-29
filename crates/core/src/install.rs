@@ -35,7 +35,7 @@ use crate::plans::{PlanStore, Plans};
 use crate::provider::{
     InstallPlan, LaunchDetect, Method, Provider, bad_answer, default_build, provider,
 };
-use crate::run::listed_port;
+use crate::run::named_port;
 use crate::store::{Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
@@ -1006,7 +1006,7 @@ fn published(plan: &InstallPlan) -> Option<String> {
 /// already: the usual one is what a server takes without being told. Without it
 /// there is no server: it would keep a port that another one has.
 fn write_port(dir: &Path, port: u16) -> Result<()> {
-    if listed_port(dir) != port {
+    if named_port(dir)? != port {
         let change = BTreeMap::from([("server-port".to_string(), port.to_string())]);
         save_changes(dir, &change)?;
     }
@@ -1295,7 +1295,7 @@ mod tests {
     use crate::cores::is_core;
     use crate::http::{Artifact, Fetch};
     use crate::provider::{Build, GameVersion};
-    use crate::run::DEFAULT_PORT;
+    use crate::run::{DEFAULT_PORT, listed_port};
 
     #[test]
     fn the_port_is_written_unless_the_settings_name_it_already() {
@@ -1313,6 +1313,25 @@ mod tests {
         // was chosen.
         write_port(dir.path(), DEFAULT_PORT).unwrap();
         assert_eq!(listed_port(dir.path()), DEFAULT_PORT);
+    }
+
+    /// Read, they could name another port than the one that was taken for it.
+    #[test]
+    fn settings_that_cannot_be_read_do_not_pass_for_the_usual_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.properties");
+        std::fs::write(&file, "server-port=25570\n").unwrap();
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().read(true),
+            0,
+        )
+        .open(&file)
+        .unwrap();
+
+        let written = write_port(dir.path(), DEFAULT_PORT);
+
+        assert!(written.is_err(), "{written:?}");
+        drop(held);
     }
 
     /// Offers this one plan.

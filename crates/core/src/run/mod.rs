@@ -39,7 +39,7 @@ use crate::{CoreCtx, Error, Result};
 
 use ends::Ends;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
-pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port};
+pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port, named_port};
 use process::{Record, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
