@@ -3,6 +3,7 @@
 //! until the launcher is released.
 
 use std::{
+    cell::Cell,
     path::PathBuf,
     rc::Rc,
     time::{Duration, SystemTime},
@@ -37,10 +38,15 @@ use uuid::Uuid;
 
 const LAB: &str = "lab";
 
-struct FakeDesktop;
+#[derive(Default)]
+struct FakeDesktop {
+    quits: Cell<usize>,
+}
 
 impl Desktop for FakeDesktop {
-    fn quit(&self, _: &mut App) {}
+    fn quit(&self, _: &mut App) {
+        self.quits.set(self.quits.get() + 1);
+    }
     fn notify(&self, _: Notification) {}
     fn set_live(&self, _: usize) {}
     fn has_tray(&self) -> bool {
@@ -51,6 +57,7 @@ impl Desktop for FakeDesktop {
 
 struct Run {
     backend: Rc<DemoBackend>,
+    desktop: Rc<FakeDesktop>,
     model: Entity<AppModel>,
 }
 
@@ -63,13 +70,18 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     cx.update(mcsm_ui::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let backend = Rc::new(backend);
+    let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
-        let model = AppModel::launch(backend.clone(), Rc::new(FakeDesktop), cx);
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
         open_main_window(&model, cx);
         model
     });
     cx.run_until_parked();
-    Run { backend, model }
+    Run {
+        backend,
+        desktop,
+        model,
+    }
 }
 
 impl Run {
@@ -712,6 +724,86 @@ fn the_recommended_settings_are_saved_as_they_are_changed(cx: &mut TestAppContex
     run.press(cx, "right");
     assert_eq!(run.backend.friends_defaults(LAB).memory_mb, Some(8192));
     assert!(run.has(cx, "8 GB"));
+}
+
+/// A recommendation was changed once more while the first change is written.
+fn with_one_that_waits(cx: &mut TestAppContext) -> Run {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    run.backend.hold_friends_writes();
+    run.type_in(cx, "추천 JVM 옵션", "-Xss1M");
+    run.type_in(cx, "추천 JVM 옵션", "-Xss2M");
+    run
+}
+
+/// The close button of the window.
+fn close(run: &Run, cx: &mut TestAppContext) {
+    let window = run.window(cx);
+    let model = run.model.clone();
+    cx.update_window(window, |_, window, cx| {
+        model.update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn let_through_without_a_window(run: &Run, cx: &mut TestAppContext) {
+    while run.backend.release_latest_friends_write() {
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn a_recommendation_that_waits_is_written_after_the_window_is_gone(cx: &mut TestAppContext) {
+    let run = with_one_that_waits(cx);
+    let since = SystemTime::now();
+    run.backend.set_state(LAB, RunState::Running { since });
+    cx.run_until_parked();
+    close(&run, cx);
+    assert!(cx.read(|cx| run.model.read(cx).window()).is_none());
+
+    let_through_without_a_window(&run, cx);
+
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-Xss2M");
+}
+
+#[gpui_kit::test]
+fn the_end_waits_for_a_recommendation_that_is_not_written(cx: &mut TestAppContext) {
+    let run = with_one_that_waits(cx);
+
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+
+    assert_eq!(run.desktop.quits.get(), 0);
+    let_through_without_a_window(&run, cx);
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-Xss2M");
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn an_update_waits_for_a_recommendation_that_is_not_written(cx: &mut TestAppContext) {
+    let run = with_one_that_waits(cx);
+    // The page itself holds an update up as long as it is open.
+    run.click(cx, "현황");
+    let held = |cx: &mut TestAppContext| cx.read(|cx| run.model.read(cx).holds_update(cx));
+
+    assert_eq!(held(cx), Some("잠시 뒤 바꿉니다"));
+    run.let_writes_through(cx);
+
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-Xss2M");
+    assert_eq!(held(cx), None);
+}
+
+#[gpui_kit::test]
+fn a_recommendation_that_cannot_be_saved_is_told_and_not_shown(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    run.backend
+        .fail_next_choice(mcsm_core::Error::UnknownServer(LAB.to_string()));
+
+    run.click(cx, "추천 메모리");
+
+    assert!(run.has(cx, "저장하지 못했습니다"));
+    assert!(run.has(cx, "6 GB"), "what is kept");
 }
 
 #[gpui_kit::test]

@@ -239,8 +239,8 @@ impl FriendsPage {
                 page.reading = false;
                 if !page.overtaken(changes, cx) {
                     page.sent = Some(sent);
+                    page.fill_defaults(window, cx);
                 }
-                page.fill_defaults(window, cx);
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
                 }
@@ -254,7 +254,9 @@ impl FriendsPage {
     /// it is not shown, and is read anew once that is saved.
     fn overtaken(&self, changes: u64, cx: &Context<Self>) -> bool {
         let model = self.model.read(cx);
-        model.friends_saving() || model.friends_changes() != changes
+        let server = self.server.as_deref();
+        server.is_some_and(|server| model.friends_saving(server))
+            || model.friends_changes() != changes
     }
 
     fn tab(&self) -> Tab {

@@ -1,8 +1,6 @@
 //! The tab of what a friend's game starts with: the mod loader, and the memory
 //! and the options of Java that the host recommends. Each is saved as it is
-//! changed, one writing at a time.
-
-use std::collections::HashMap;
+//! changed, by the model: it is written also where the page is gone by then.
 
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -23,7 +21,8 @@ use mcsm_ui::{
 
 use super::FriendsPage;
 use crate::{
-    messages::{explain, kind_of},
+    app::friends::Press,
+    messages::kind_of,
     pages::{memory::gigabytes, nothing_yet},
     shell::line,
 };
@@ -40,10 +39,6 @@ pub(super) struct Card {
     set: (u32, u32),
     /// What is chosen now, ahead of what was last read while it is written.
     chosen: Option<Defaults>,
-    /// What waits to be written, by server, and what is being written, of
-    /// which server. Both stay when another server is shown.
-    waiting: HashMap<String, Defaults>,
-    writing: Option<(String, Defaults)>,
     /// The builds that were asked for, and the reading of them.
     asked: Option<(LoaderKind, String)>,
     reading: Option<Task<()>>,
@@ -76,8 +71,6 @@ impl Card {
             memory,
             set: (0, MOST),
             chosen: None,
-            waiting: HashMap::new(),
-            writing: None,
             asked: None,
             reading: None,
             _heard: [typed, moved],
@@ -113,20 +106,13 @@ fn loader_name(loader: LoaderKind) -> &'static str {
 }
 
 impl FriendsPage {
-    /// Puts what was read into the fields, or what is on its way to the disk for
-    /// this server, which is newer.
+    /// Puts what was read into the fields. Nothing is on its way to the disk for
+    /// this server then, see [`Self::overtaken`].
     pub(super) fn fill_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(choices) = self.choices() else {
             return;
         };
-        let (read, loader) = (choices.defaults.clone(), choices.loader.clone());
-        let Some(server) = &self.server else {
-            return;
-        };
-        let writing = self.defaults.writing.as_ref();
-        let writing = writing.filter(|(of, _)| of == server).map(|(_, one)| one);
-        let ahead = self.defaults.waiting.get(server).or(writing);
-        let defaults = ahead.cloned().unwrap_or(read);
+        let (defaults, loader) = (choices.defaults.clone(), choices.loader.clone());
         let memory = defaults
             .memory_mb
             .or_else(|| self.sent().map(|sent| sent.pack.memory_mb));
@@ -203,45 +189,11 @@ impl FriendsPage {
         }
         self.defaults.chosen = Some(defaults.clone());
         if let Some(server) = self.server.clone() {
-            self.defaults.waiting.insert(server, defaults);
-        }
-        self.write_defaults(cx);
-        cx.notify();
-    }
-
-    /// Writes what waits, unless something is being written: that is followed by
-    /// it.
-    fn write_defaults(&mut self, cx: &mut Context<Self>) {
-        if self.defaults.writing.is_some() {
-            return;
-        }
-        let Some(server) = self.defaults.waiting.keys().next().cloned() else {
-            return;
-        };
-        let Some(defaults) = self.defaults.waiting.remove(&server) else {
-            return;
-        };
-        self.defaults.writing = Some((server.clone(), defaults.clone()));
-        let made = self
-            .model
-            .read(cx)
-            .backend()
-            .set_friends_defaults(&server, defaults);
-        cx.spawn(async move |page, cx| {
-            let made = made.await;
-            let _ = page.update(cx, |page, cx| {
-                page.defaults.writing = None;
-                if let Err(error) = made {
-                    tracing::warn!(kind = kind_of(&error), "cannot save the defaults");
-                    let notice = explain(&error);
-                    page.model.update(cx, |model, cx| {
-                        model.fail("저장하지 못했습니다", vec![notice], cx);
-                    });
-                }
-                page.write_defaults(cx);
+            self.model.update(cx, |model, cx| {
+                model.press_switch(&server, Press::Defaults(defaults), cx);
             });
-        })
-        .detach();
+        }
+        cx.notify();
     }
 
     pub(super) fn defaults_card(&self, cx: &mut Context<Self>) -> AnyElement {
