@@ -544,6 +544,10 @@ impl Shell {
         let list = &mut self.server.contents;
         let now = list.scroll.bounds().size.height;
         let was = std::mem::replace(&mut list.tall, now);
+        // Only as many lines were drawn as were seen before.
+        if now > was {
+            cx.notify();
+        }
         if now >= was || !list.focus.contains_focused(window, cx) {
             return;
         }
