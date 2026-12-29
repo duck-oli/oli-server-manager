@@ -29,8 +29,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::http::{Artifact, Hash, Http, handle, part_name};
 use crate::{APP_ID, Error, Result};
 
-/// The page of all releases, which people read too.
+/// The page of all releases of the server manager, which people read too.
 pub const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
+/// That of the launcher, which has a repository of its own.
+pub const LAUNCHER_RELEASES: &str = "https://github.com/duck-oli/oli-launcher/releases";
 /// Belongs to the key `tools/release.py` signs with.
 const KEY: [u8; 32] = *include_bytes!("../assets/update-key.pub");
 /// The files of a release of the server manager.
@@ -74,7 +76,8 @@ const MAX_EXE: u64 = 1024 * 1024 * 1024;
 pub struct Version(u32, u32, u32);
 
 impl Version {
-    /// Of the app that runs.
+    /// Of the server manager: that of the workspace. The launcher has one of its
+    /// own, which this is not.
     pub fn own() -> Version {
         env!("CARGO_PKG_VERSION")
             .parse()
@@ -225,6 +228,11 @@ impl Feed {
     /// Of the server manager.
     pub fn official() -> Feed {
         Feed::new(RELEASES, KEY)
+    }
+
+    /// Of the launcher, by the same signer.
+    pub fn launcher() -> Feed {
+        Feed::new(LAUNCHER_RELEASES, KEY).for_app(LAUNCHER)
     }
 
     /// Another place and signer, for tests.

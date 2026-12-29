@@ -6,7 +6,7 @@ use std::hint::black_box;
 /// The page that opens the launcher: its server, whose name is read in any case,
 /// and its path, which is not.
 const ORIGIN: &str = "https://duck-oli.github.io";
-const PATH: &str = "/oli-server-manager/join#";
+const PATH: &str = "/oli-launcher/join#";
 /// What the launcher is registered for, which the page opens.
 const SCHEME: &str = "oli-launcher:";
 /// The number of the shape of what follows, its first byte.
@@ -130,7 +130,7 @@ fn from_base32(text: &str) -> Option<[u8; BYTES]> {
 mod tests {
     use super::*;
 
-    const PAGE: &str = "https://duck-oli.github.io/oli-server-manager/join#";
+    const PAGE: &str = "https://duck-oli.github.io/oli-launcher/join#";
 
     fn invite() -> Invite {
         Invite {
@@ -202,8 +202,8 @@ mod tests {
             format!("{PAGE}{another_shape}"),
             format!("{PAGE}{not_base32}"),
             format!("{PAGE}{}한", &content[..101]),
-            format!("https://example.com/oli-server-manager/join#{content}"),
-            format!("http://duck-oli.github.io/oli-server-manager/join#{content}"),
+            format!("https://example.com/oli-launcher/join#{content}"),
+            format!("http://duck-oli.github.io/oli-launcher/join#{content}"),
             format!("https://duck-oli.github.io/other/join#{content}"),
             format!("oli-launcher://{content}"),
             "한".repeat(1000),
@@ -234,12 +234,12 @@ mod tests {
     #[test]
     fn only_the_scheme_the_host_and_the_letters_are_read_in_any_case() {
         let content = content(&invite());
-        let page = "HTTPS://Duck-Oli.GitHub.IO/oli-server-manager/join#";
+        let page = "HTTPS://Duck-Oli.GitHub.IO/oli-launcher/join#";
         assert_eq!(Invite::read(&format!("{page}{content}")), Some(invite()));
         for path in [
-            "/OLI-server-manager/join#",
-            "/oli-server-manager/JOIN#",
-            "/Oli-Server-Manager/Join#",
+            "/OLI-launcher/join#",
+            "/oli-launcher/JOIN#",
+            "/Oli-Launcher/Join#",
         ] {
             let link = format!("https://duck-oli.github.io{path}{content}");
             assert_eq!(Invite::read(&link), None, "{link}");

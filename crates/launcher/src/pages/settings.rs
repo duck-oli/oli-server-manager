@@ -4,7 +4,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::update::RELEASES;
+use mcsm_core::update::LAUNCHER_RELEASES;
 use mcsm_link::Who;
 use mcsm_ui::{
     BtnStyle, Rise as _, button, card, progress_bar, reveal, spinner,
@@ -169,7 +169,7 @@ impl Shell {
                 let is_old = |one: Reach| one == Reach::Outdated(Who::Launcher);
                 let is_old = managers.iter().any(|one| is_old(one.reach));
                 let get = button("get-setup", Act::GetSetup.word(), style)
-                    .on_click(|_, _, cx| cx.open_url(RELEASES));
+                    .on_click(|_, _, cx| cx.open_url(LAUNCHER_RELEASES));
                 // Only then it has to be.
                 let under = is_old.then(|| under(SET_UP_ANEW)).flatten();
                 (under, Some(get.into_any_element()))

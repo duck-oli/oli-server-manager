@@ -13,7 +13,7 @@ import vm from 'node:vm';
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const HTML = read('../docs/pages/join/index.html');
 const EXAMPLES = JSON.parse(read('../crates/link/tests/fixtures/links.json'));
-const SETUP = 'https://github.com/duck-oli/oli-server-manager/releases/latest/download/oli-launcher-setup.exe';
+const SETUP = 'https://github.com/duck-oli/oli-launcher/releases/latest/download/oli-launcher-setup.exe';
 const PC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36';
 const PHONES = [
   ['Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148', 5],
