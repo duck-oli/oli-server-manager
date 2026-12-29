@@ -928,6 +928,40 @@ async fn a_file_that_came_is_not_lost_by_what_is_picked() {
     }
 }
 
+/// The download can have come anew under the name of the one that was picked.
+#[tokio::test(start_paused = true)]
+async fn what_was_picked_before_the_page_was_opened_anew_takes_nothing_away() {
+    for fails in [true, false] {
+        let world = by_hand().await;
+        let right = world.fake.downloads.join("right.jar");
+        let path = right.clone();
+        let gone = move || {
+            let source = std::io::ErrorKind::NotFound.into();
+            let path = path.clone();
+            mcsm_core::Error::Io { path, source }.into()
+        };
+        world.work.act(&id("lab"), &Act::OpenPage);
+        sleep(Duration::from_secs(5)).await;
+        world.fake.hold("take");
+        world.work.put_in(&id("lab"), Some(right.clone()));
+        sleep(Duration::from_secs(1)).await;
+        world.work.act(&id("lab"), &Act::OpenPage);
+        sleep(Duration::from_secs(5)).await;
+        came(&world, "right.jar");
+        world.fake.told(|told| {
+            if fails {
+                told.refusals.insert("take", Box::new(gone));
+            }
+        });
+        sleep(Duration::from_secs(3)).await;
+        let there = Some(Stage::Came(right));
+        assert_eq!(stage(&world), there);
+        world.fake.let_on();
+        world.rest().await;
+        assert_eq!(stage(&world), there, "fails: {fails}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_right_file_that_cannot_be_stored_is_not_said_to_be_missing() {
     let world = by_hand().await;

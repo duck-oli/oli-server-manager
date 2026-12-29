@@ -307,9 +307,11 @@ fn an_old_launcher_is_to_be_updated() {
     let waits = fetched().doing("oak", Step::Checking);
     waits.says(Big::Dead, "받은 뒤 업데이트합니다", "", &["취소"]);
     // Whatever else holds it.
-    let waits = fetched().login(Login::Asking);
-    let text = "로그인이 끝나면 업데이트합니다";
-    waits.says(Big::Dead, text, "", &["취소"]);
+    for login in [Login::Asking, Login::Checking] {
+        let text = "로그인이 끝나면 업데이트합니다";
+        let waits = fetched().login(login);
+        waits.says(Big::Dead, text, "", &["취소"]);
+    }
     let mut waits = fetched();
     waits.0.writes = 1;
     waits.says(Big::Dead, "저장이 끝나면 업데이트합니다", "", &["취소"]);
