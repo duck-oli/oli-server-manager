@@ -2228,6 +2228,43 @@ fn the_mark_is_on_the_folder_that_hides_the_chosen_server(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_folder_opens_what_is_below_glides_and_its_servers_can_be_pressed(cx: &mut TestAppContext) {
+    let backend = rowed(&[("g", "지난 시즌", false, &["b", "c"]), alone("a")]);
+    let run = launch(cx, backend);
+    let closed = run.bounds(cx, "server-a");
+    run.click_id(cx, "folder-g");
+    let (open, inside) = (run.bounds(cx, "server-a"), run.bounds(cx, "server-c"));
+    run.click_id(cx, "folder-g");
+    assert_eq!(run.bounds(cx, "server-a"), closed);
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let wait = |cx: &mut TestAppContext, ms| {
+        let passed = std::time::Duration::from_millis(ms);
+        cx.executor().advance_clock(passed);
+        cx.run_until_parked();
+    };
+    run.click_id(cx, "folder-g");
+    wait(cx, 60);
+    let between = run.bounds(cx, "server-a").top();
+    assert!(
+        between > closed.top() && between < open.top(),
+        "{between:?}"
+    );
+    run.click_id(cx, "server-b");
+    assert!(run.has_id(cx, "server-b-mark"), "chosen on its way");
+    wait(cx, 200);
+    assert_eq!(run.bounds(cx, "server-a"), open);
+    assert_eq!(run.bounds(cx, "server-c"), inside);
+
+    run.click_id(cx, "folder-g");
+    wait(cx, 60);
+    assert!(run.has_id(cx, "server-c"), "seen going");
+    wait(cx, 120);
+    assert!(!run.has_id(cx, "server-c"));
+    assert_eq!(run.bounds(cx, "server-a"), closed);
+}
+
+#[gpui_kit::test]
 fn home_and_the_buttons_below_never_scroll_away(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::many());
     let window = run.open(cx);

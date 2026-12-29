@@ -1016,6 +1016,17 @@ async fn the_backups_of_a_server_in_the_folder_of_a_java_are_never_removed() {
 async fn publishing_waits_for_a_scanner_to_let_go() {
     let world = World::new().await;
     world.mojang_files("java-runtime-epsilon", None).await;
+    // One comes late, so that others have their names while it is downloaded:
+    // a file gets its name only once it is on the disk.
+    let late = ResponseTemplate::new(200)
+        .set_body_bytes(b"the file lib/jvm.cfg")
+        .set_delay(Duration::from_secs(2));
+    Mock::given(method("GET"))
+        .and(path("/files/lib/jvm.cfg"))
+        .respond_with(late)
+        .with_priority(1)
+        .mount(&world.server)
+        .await;
     let first = world.paths.java.join("mojang-25-jre.tmp/home");
     let held = Mutex::new(false);
     // Holds one of the new files open, as a virus scanner does, for a moment.

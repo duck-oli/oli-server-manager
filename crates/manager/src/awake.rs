@@ -264,6 +264,12 @@ mod tests {
 
     #[test]
     fn a_refusal_of_windows_is_one_line_of_the_log_and_nothing_more() {
+        // Without a subscriber for the other tests' threads, one of them that
+        // reaches the line first can switch it off for this one too.
+        let nowhere = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(nowhere);
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()

@@ -13,6 +13,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
+use crate::elevated::place::on_local_drive;
 use crate::places::Chosen;
 #[cfg(test)]
 use crate::rights::Elevation;
@@ -167,6 +168,19 @@ impl Paths {
             of_another: None,
         }
     }
+}
+
+/// Whether `path`, which a folder of somebody else's may name, may be looked at
+/// for the server in `server_dir`: it is on a drive of this PC, or in that folder
+/// wherever that is. To look at a path of the network tells the computer it names
+/// who asks. Opens nothing.
+pub fn may_look_at(path: &Path, server_dir: &Path) -> bool {
+    let names = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    on_local_drive(path) || names(path).starts_with(&names(server_dir))
 }
 
 /// Where Windows has one of its known folders. `None` if this PC has none.

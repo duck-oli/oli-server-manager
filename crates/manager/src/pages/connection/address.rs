@@ -9,7 +9,8 @@ use gpui_kit::{
 };
 use mcsm_core::reach::Wall;
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, icon, icon_button, keyed_focus, menu_entry, status_dot,
+    BtnStyle, IconName, button, card, icon, icon_button, keyed_focus, menu_entry, reveal,
+    reveal_drawn, status_dot,
     tokens::{StyledText as _, color, radius, size, text},
     turning,
 };
@@ -205,43 +206,55 @@ impl ConnectionPage {
         // Below the headline, unless it is what the headline says.
         let moved = now.connection.kept.moved.is_some() && headline != Headline::Moved;
         let home = now.moved_at_home() && headline != Headline::HomeMoved;
-        let notes = now
-            .astray()
-            .into_iter()
-            .chain(moved.then_some(Headline::Moved.words()))
-            .chain(home.then_some(HOME_MOVED))
-            .enumerate()
-            .map(|(ix, note)| {
+        let notes = [
+            now.astray(),
+            moved.then_some(Headline::Moved.words()),
+            home.then_some(HOME_MOVED),
+        ];
+        // They are counted as they are seen.
+        let mut count = 0..;
+        let notes = notes.into_iter().enumerate().map(|(ix, note)| {
+            let note = note.and_then(|note| Some((count.next()?, note)));
+            reveal(
+                format!("reach-noted-{ix}-{server}"),
+                note,
+                |(ix, note): (usize, &'static str), _, _| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(size::CHIP_GAP)
+                        .min_h(size::REACH_SAID)
+                        .child(status_dot(mcsm_ui::Dot::Wait))
+                        .child(div().min_w_0().child(line(("reach-note", ix), note)))
+                },
+            )
+        });
+
+        let model = self.model.clone();
+        let anyone = reveal(
+            format!("reach-anyone-{server}"),
+            now.anyone(game),
+            move |words, _, _| {
                 div()
                     .flex()
                     .items_center()
                     .gap(size::CHIP_GAP)
-                    .min_h(size::REACH_SAID)
-                    .child(status_dot(mcsm_ui::Dot::Wait))
-                    .child(div().min_w_0().child(line(("reach-note", ix), note)))
-            });
-
-        let anyone = now.anyone(game).map(|words| {
-            let model = self.model.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap(size::CHIP_GAP)
-                .mt(size::WHY_ABOVE)
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_color(color::WAIT)
-                        .child(line("reach-anyone", words)),
-                )
-                .child(
-                    button("reach-whitelist", "화이트리스트", BtnStyle::Secondary)
-                        .compact()
-                        .on_click(move |_, _, cx| {
-                            model.update(cx, |model, cx| model.open_whitelist(cx));
-                        }),
-                )
-        });
+                    .mt(size::WHY_ABOVE)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(color::WAIT)
+                            .child(line("reach-anyone", words)),
+                    )
+                    .child(
+                        button("reach-whitelist", "화이트리스트", BtnStyle::Secondary)
+                            .compact()
+                            .on_click(move |_, _, cx| {
+                                model.update(cx, |model, cx| model.open_whitelist(cx));
+                            }),
+                    )
+            },
+        );
 
         let rows = now.shows_why().then(|| self.why_rows(now, &server, cx));
 
@@ -268,8 +281,8 @@ impl ConnectionPage {
             )
             .child(said)
             .children(notes)
-            .children(anyone)
-            .children(rows)
+            .child(anyone)
+            .child(reveal_drawn(format!("reach-why-{server}"), rows))
             .into_any_element()
     }
 

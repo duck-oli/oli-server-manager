@@ -3,6 +3,7 @@
 pub(crate) mod handle;
 mod public;
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ use sha1::Sha1;
 use sha2::digest::DynDigest;
 use sha2::{Sha256, Sha512};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+};
 
 pub(crate) use handle::{full_name, long_path};
 pub(crate) use public::may_ask;
@@ -45,6 +49,37 @@ const MAX_REDIRECTS: usize = 10;
 pub(crate) const MAX_ANSWER: u64 = 64 << 20;
 /// The largest file that is downloaded if its publisher does not say its size.
 const MAX_FILE: u64 = 2 << 30;
+
+/// Puts what was written to a file on the disk.
+pub(crate) type Settle = dyn Fn(&File) -> io::Result<()> + Send + Sync;
+
+/// How a downloaded file is put on the disk. Tests replace it.
+#[derive(Clone)]
+pub(crate) struct Settling(pub(crate) Arc<Settle>);
+
+impl fmt::Debug for Settling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Settling")
+    }
+}
+
+/// Has `settle` put `file` on the disk. A drive that does not know the call, as
+/// some of the network, is gone on with as before there was one: what was written
+/// is as safe there as it ever was.
+pub(crate) fn put_on_disk(settle: &dyn Fn(&File) -> io::Result<()>, file: &File) -> io::Result<()> {
+    let Err(error) = settle(file) else {
+        return Ok(());
+    };
+    let unknown = [
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+        ERROR_INVALID_PARAMETER,
+    ];
+    match error.raw_os_error() {
+        Some(code) if unknown.contains(&(code as u32)) => Ok(()),
+        _ => Err(error),
+    }
+}
 
 /// What the rest of the core needs for small requests, so tests can fake it.
 #[async_trait]
@@ -103,6 +138,7 @@ pub struct Http {
     max_file: u64,
     /// Set when a name was not looked up for where it leads. Only of `for_public`.
     refused: Option<Arc<AtomicBool>>,
+    pub(crate) settle: Settling,
 }
 
 impl Http {
@@ -123,6 +159,7 @@ impl Http {
             max_answer: MAX_ANSWER,
             max_file: MAX_FILE,
             refused: None,
+            settle: Settling(Arc::new(File::sync_all)),
         })
     }
 
@@ -173,6 +210,17 @@ impl Http {
             .run_until_cancelled(attempts)
             .await
             .unwrap_or(Err(Error::Cancelled))?;
+        // The name is in the journal of the file system at once, the bytes may
+        // be only in memory: they go to the disk before it is given. Off the
+        // threads of the network, which go on with other files meanwhile. A
+        // call that is dropped here drops the part there, which removes it.
+        let settle = self.settle.clone();
+        let settling =
+            tokio::task::spawn_blocking(move || (put_on_disk(&*settle.0, &part.file), part));
+        let (settled, part) = settling
+            .await
+            .map_err(|error| write_error(dest, a.size, io::Error::other(error)))?;
+        settled.map_err(|source| write_error(dest, a.size, source))?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -317,18 +365,23 @@ impl Fetch for Http {
 fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(format!("{APP_ID}/{}", env!("CARGO_PKG_VERSION")))
+        // An address is not told to where it sends on: its path or what it asks
+        // with may be for its host alone.
+        .referer(false)
         .connect_timeout(TIMEOUT)
         .read_timeout(TIMEOUT)
 }
 
 /// Whether a request that came by `previous`, the first of all being what was asked
 /// for, may go on to `next`. What began with https stays with it: otherwise anyone
-/// on the way could answer in the place of the publisher.
+/// on the way could answer in the place of the publisher. Nor does it go on with a
+/// name or a password, which whoever sends it on would have it tell that host.
 pub(crate) fn may_follow(previous: &[Url], next: &Url) -> bool {
     let secure = previous
         .first()
         .is_some_and(|first| first.scheme() == "https");
-    previous.len() <= MAX_REDIRECTS && (!secure || next.scheme() == "https")
+    let unnamed = next.username().is_empty() && next.password().is_none();
+    unnamed && previous.len() <= MAX_REDIRECTS && (!secure || next.scheme() == "https")
 }
 
 fn too_long(url: &str) -> Error {
@@ -371,7 +424,8 @@ fn write_error(path: &Path, need: Option<u64>, source: io::Error) -> Error {
 
 fn request_error(error: reqwest::Error) -> Error {
     if error.is_builder() || error.is_redirect() {
-        Error::Request(error.to_string())
+        // Without the address, which can hold what only its host is to know.
+        Error::Request(error.without_url().to_string())
     } else {
         Error::Offline
     }
@@ -440,6 +494,15 @@ impl Drop for Part {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        ERROR_WRITE_FAULT,
+    };
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
 
     #[test]
@@ -455,6 +518,112 @@ mod tests {
         let http = Http::new(&paths).unwrap();
         assert_eq!(http.max_answer, 64 * 1024 * 1024);
         assert_eq!(http.max_file, 2 * 1024 * 1024 * 1024);
+    }
+
+    /// The name is in the journal of the file system at once, the bytes may be
+    /// only in memory: a PC that loses its power would be left with a file of
+    /// the right length that holds nothing.
+    #[tokio::test]
+    async fn a_download_is_on_the_disk_before_it_gets_its_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"the jar"))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("a.jar");
+        let artifact = Artifact {
+            url: server.uri(),
+            file_name: "a.jar".to_string(),
+            hash: None,
+            size: None,
+        };
+        let mut http = Http::new(&Paths::with_roots(temp.path(), temp.path())).unwrap();
+        let cancel = CancellationToken::new();
+        // Whether it had its name already, and how much of it there was.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (told, named) = (seen.clone(), dest.clone());
+        http.settle = Settling(Arc::new(move |file: &File| {
+            let length = file.metadata()?.len();
+            told.lock().unwrap().push((named.exists(), length));
+            Ok(())
+        }));
+        let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+        download.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(false, 7)]);
+
+        // What cannot be put there gets no name.
+        std::fs::remove_file(&dest).unwrap();
+        let refused = |_: &File| Err(io::ErrorKind::PermissionDenied.into());
+        http.settle = Settling(Arc::new(refused));
+        let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+        let result = download.await;
+        assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+        assert!(!dest.exists() && !part_name(&dest).exists());
+    }
+
+    /// Such as some drives of the network. What was written is as safe there as
+    /// it was before there was such a call, and the file is taken.
+    #[tokio::test]
+    async fn a_drive_that_cannot_write_through_does_not_end_a_download() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"the jar"))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("a.jar");
+        let artifact = Artifact {
+            url: server.uri(),
+            file_name: "a.jar".to_string(),
+            hash: None,
+            size: None,
+        };
+        let mut http = Http::new(&Paths::with_roots(temp.path(), temp.path())).unwrap();
+        let cancel = CancellationToken::new();
+        let fails_with = |code: u32| {
+            let failed = move |_: &File| Err(io::Error::from_raw_os_error(code as i32));
+            Settling(Arc::new(failed))
+        };
+
+        for code in [
+            ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_PARAMETER,
+        ] {
+            http.settle = fails_with(code);
+            let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+            download
+                .await
+                .unwrap_or_else(|error| panic!("{code}: {error}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"the jar", "{code}");
+            std::fs::remove_file(&dest).unwrap();
+        }
+        // A drive that knows the call and could not do it.
+        for code in [ERROR_WRITE_FAULT, ERROR_ACCESS_DENIED] {
+            http.settle = fails_with(code);
+            let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+            let result = download.await;
+            assert!(
+                matches!(result, Err(Error::Io { .. })),
+                "{code}: {result:?}"
+            );
+            assert!(!dest.exists() && !part_name(&dest).exists());
+        }
+    }
+
+    #[test]
+    fn a_name_or_a_password_is_not_followed() {
+        let asked = ["https://a.net".parse().unwrap()];
+        let follows = |next: &str| may_follow(&asked, &next.parse().unwrap());
+        assert!(follows("https://b.net/a@b"));
+        for next in [
+            "https://name@b.net",
+            "https://name:word@b.net",
+            "https://:word@b.net",
+        ] {
+            assert!(!follows(next), "{next}");
+        }
     }
 
     #[test]

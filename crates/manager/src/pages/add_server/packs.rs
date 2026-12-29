@@ -17,16 +17,16 @@ use mcsm_core::{
     packs::Pack,
 };
 use mcsm_ui::{
-    BtnStyle, Chip, IconName, InputState, Surface, button, card, choice_chips,
+    BtnStyle, Chip, IconName, InputState, Rise as _, Surface, arriving, button, card, choice_chips,
     fields::InputEvent,
-    focus_mark, icon, segmented, select, text_input,
+    focus_mark, icon, reveal, reveal_drawn, segmented, select, text_input,
     tokens::{StyledText as _, color, radius, size, text},
-    with_scrollbar,
+    usable, with_scrollbar,
 };
 
 use super::{
-    AddServerPage, LOADERS, NO_PICKER, caption, description, forge_support, label, loader_name,
-    mode_row, narrow, progress, row_of, value, warning, wide, wide_label,
+    AddServerPage, LOADERS, NO_PICKER, caption, description, label, loader_choice, mode_row,
+    narrow, progress, row_of, supports_forge, value, warning, wide, wide_label,
 };
 use crate::{
     app::{Look, Narrow, PackForm, Page, WAITS, Wanted, kinds_for, numbers},
@@ -428,6 +428,7 @@ impl AddServerPage {
 
     fn finding_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let failed = progress::failed_note(self, cx);
+        let arrived = self.arrived;
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
@@ -450,7 +451,9 @@ impl AddServerPage {
         let pick = button("pack-file", "파일로 만들기", BtnStyle::Secondary)
             .icon(IconName::Upload)
             .on_click(cx.listener(|page, _, window, cx| page.pick_pack_file(window, cx)));
-        let note = view.no_picker.then(|| warning("no-picker", NO_PICKER));
+        let note = reveal("no-picker", view.no_picker.then_some(()), |(), _, _| {
+            warning("no-picker", NO_PICKER)
+        });
         let top = self.mode_line(Some(pick.into_any_element()), window, cx);
         div()
             .size_full()
@@ -458,9 +461,9 @@ impl AddServerPage {
             .flex()
             .flex_col()
             .child(top)
-            .children(failed)
-            .children(note)
-            .child(body)
+            .child(failed)
+            .child(note)
+            .child(body.risen(arrived, size::ARRIVE))
             .into_any_element()
     }
 
@@ -578,6 +581,7 @@ impl AddServerPage {
     ) -> AnyElement {
         self.fill_pack(form, window, cx);
         let failed = progress::failed_note(self, cx);
+        let arrived = self.arrived;
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
@@ -681,10 +685,15 @@ impl AddServerPage {
                     .child(said),
             );
 
-        let rows = self.pack_rows(form, cx);
         let can = read.request().is_some();
-        let has_rows = !rows.is_empty();
-        let rows = has_rows.then(|| {
+        let rows = self.pack_rows(form, window, cx);
+        let has_rows = rows.is_some();
+        let came = arriving("pack-rows", has_rows, window, cx).min(arrived);
+        let read = form.read(cx);
+        let Some(chosen) = read.chosen() else {
+            return div().into_any_element();
+        };
+        let rows = rows.map(|rows| {
             let view = self.packs.as_ref().expect("made above");
             let list = card()
                 .id("pack-form")
@@ -698,13 +707,14 @@ impl AddServerPage {
                 .py(size::FORM_PAD_Y)
                 .children(rows);
             with_scrollbar(list, "pack-form-bar", &view.scroll, Pixels::ZERO)
+                .risen(came, size::ARRIVE)
         });
         // Nothing can be made before the pack is read.
         let refused = read
             .refused()
             .map(|why| format!("{} {}", why.what, why.fix));
         let waits = self.model.read(cx).asks_rights(&Wanted::PackServer);
-        let make = matches!(chosen.look, Look::Read(..)).then(|| {
+        let make = chosen.pack().is_some().then(|| {
             let form = form.clone();
             let model = self.model.clone();
             div()
@@ -768,25 +778,29 @@ impl AddServerPage {
             .flex()
             .flex_col()
             .child(header)
-            .children(failed)
-            .child(head)
+            .child(failed)
+            .child(head.risen(arrived, size::ARRIVE))
             .children(rows)
             .children(make)
             .into_any_element()
     }
 
-    /// The rows of the card: empty until the pack is read.
-    fn pack_rows(&self, form: &Entity<PackForm>, cx: &Context<Self>) -> Vec<gpui_kit::Div> {
-        let Some(view) = &self.packs else {
-            return Vec::new();
-        };
+    /// The rows of the card: none until the pack is read.
+    fn pack_rows(
+        &self,
+        form: &Entity<PackForm>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<AnyElement>> {
+        let view = self.packs.as_ref()?;
         let read = form.read(cx);
-        let Some(chosen) = read.chosen() else {
-            return Vec::new();
-        };
-        let mut rows = Vec::new();
+        let chosen = read.chosen()?;
+        let pack = chosen.pack();
+        // What it is for is read anew with another version, so nothing of it is
+        // chosen meanwhile.
+        let known = matches!(chosen.look, Look::Read(..));
         // The version can be chosen also while another is read.
-        if !chosen.versions.is_empty() {
+        let version = (!chosen.versions.is_empty()).then(|| {
             let options = labels(&chosen.versions);
             let to = form.clone();
             let control = narrow().child(
@@ -799,39 +813,35 @@ impl AddServerPage {
                 )
                 .on_select(move |ix, _, cx| to.update(cx, |form, cx| form.choose_version(ix, cx))),
             );
-            rows.push(row_of(label("모드팩 버전", None), control));
+            row_of(label("모드팩 버전", None), control)
+        });
+        if version.is_none() && pack.is_none() {
+            return None;
         }
-        let Look::Read(pack, asked) = &chosen.look else {
-            return rows;
-        };
-        if chosen.project().is_none()
-            && let Some(version) = &pack.version
-        {
+        let own = pack
+            .filter(|_| chosen.project().is_none())
+            .and_then(|(pack, _)| pack.version.clone());
+        let own = own.map(|version| {
             let control = narrow()
                 .items_end()
-                .child(value("pack-version-of", version.clone()));
-            rows.push(row_of(label("모드팩 버전", None), control));
-        }
-        if *asked {
-            rows.push(self.pack_kind_row(form, pack, cx));
-            if read.kind() == Some(ServerKind::Arclight) {
-                let selected = read
-                    .loader()
-                    .and_then(|loader| LOADERS.iter().position(|l| *l == loader));
-                let chips = LOADERS
-                    .iter()
-                    .map(|loader| {
-                        let name = format!("{} 로더", loader_name(*loader));
-                        Chip::new(loader_name(*loader)).name(name)
-                    })
-                    .collect();
-                let to = form.clone();
-                let loaders = choice_chips("pack-loader", chips, selected).name("모드 로더");
-                let control = wide().child(loaders.on_select(move |ix, _, cx| {
-                    to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
-                }));
-                rows.push(row_of(wide_label("모드 로더"), control));
-            }
+                .child(value("pack-version-of", version));
+            row_of(label("모드팩 버전", None), control)
+        });
+        let asked = pack.filter(|(_, asked)| *asked);
+        let kind = asked.map(|(pack, _)| self.pack_kind_row(form, pack, cx));
+        let has_loader = asked.is_some() && read.kind() == Some(ServerKind::Arclight);
+        let loader = has_loader.then(|| {
+            let loader = read.loader()?;
+            LOADERS.iter().position(|l| *l == loader)
+        });
+        let to = form.clone();
+        let loader = reveal("pack-loader-row", loader, move |selected, _, _| {
+            let loaders = loader_choice("pack-loader", selected, move |ix, cx| {
+                to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
+            });
+            row_of(wide_label("모드 로더"), wide().child(loaders))
+        });
+        let game = asked.map(|_| {
             let games = read.games();
             let selected = read
                 .game()
@@ -846,20 +856,41 @@ impl AddServerPage {
                     },
                 ),
             );
-            rows.push(row_of(label("버전", None), control));
-        }
-        let error = read.name_error();
-        let field = text_input(&view.name, "이름", Surface::Card);
-        let field = match error {
-            Some(error) => field.invalid(error),
-            None => field,
+            row_of(label("버전", None), control)
+        });
+        let name = pack.map(|_| {
+            let field = text_input(&view.name, "이름", Surface::Card);
+            let field = match read.name_error() {
+                Some(error) => field.invalid(error),
+                None => field,
+            };
+            row_of(label("이름", None), narrow().child(field))
+        });
+        let memory = pack.map(|_| {
+            let total = read.memory_total();
+            let note =
+                total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
+            let control =
+                memory_control("메모리", view.memory.as_ref(), read.memory(), total, None);
+            row_of(label("메모리", note), control)
+        });
+        let row = |id, row| reveal_drawn(id, row).into_any_element();
+        let (kind, game) = (row("pack-kind-row", kind), row("pack-game-row", game));
+        let mut of_pack = |id: &'static str, row: AnyElement| {
+            usable(id, known, row, window, cx).into_any_element()
         };
-        rows.push(row_of(label("이름", None), narrow().child(field)));
-        let total = read.memory_total();
-        let note = total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
-        let control = memory_control("메모리", view.memory.as_ref(), read.memory(), total, None);
-        rows.push(row_of(label("메모리", note), control));
-        rows
+        let kind = of_pack("pack-kind", kind);
+        let loader = of_pack("pack-loader-of", loader.into_any_element());
+        let game = of_pack("pack-game", game);
+        Some(vec![
+            row("pack-version-row", version),
+            row("pack-own-row", own),
+            kind,
+            loader,
+            game,
+            row("pack-name-row", name),
+            row("pack-memory-row", memory),
+        ])
     }
 
     fn pack_kind_row(
@@ -877,12 +908,11 @@ impl AddServerPage {
         let selected = kind.and_then(|kind| kinds.iter().position(|k| *k == kind));
         let to = form.clone();
         let chips = choice_chips("pack-kinds", chips, selected).name("종류");
-        let mut control = wide().child(chips.on_select(move |ix, _, cx| {
-            to.update(cx, |form, cx| form.set_kind(kinds[ix], cx));
-        }));
-        if kind == Some(ServerKind::Forge) {
-            control = control.child(forge_support("pack-forge"));
-        }
+        let control = wide()
+            .child(chips.on_select(move |ix, _, cx| {
+                to.update(cx, |form, cx| form.set_kind(kinds[ix], cx));
+            }))
+            .child(supports_forge("pack-forge", kind));
         row_of(wide_label("종류"), control)
     }
 

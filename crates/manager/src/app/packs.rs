@@ -527,10 +527,12 @@ impl AppModel {
             return;
         }
         self.set_pack_busy(id, true, cx);
+        let dropped = self.backend.drop_content_asked(id, asked);
+        let dropped = self.holding_for_contents(dropped, cx);
         let backend = self.backend.clone();
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            let dropped = backend.drop_content_asked(&id, asked).await;
+            let dropped = dropped.await;
             // Others by now: asked anew.
             if let Ok(false) = dropped {
                 let waits = backend.content_waits(&id).await;
@@ -580,10 +582,14 @@ impl AppModel {
         };
         self.set_pack_busy(id, true, cx);
         let backend = self.backend.clone();
+        let dropped = drop_first.map(|asked| {
+            let dropped = backend.drop_content_asked(id, asked);
+            self.holding_for_contents(dropped, cx)
+        });
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            if let Some(asked) = drop_first {
-                match backend.drop_content_asked(&id, asked).await {
+            if let Some(dropped) = dropped {
+                match dropped.await {
                     Ok(true) => {}
                     // Others by now: asked anew.
                     Ok(false) => {

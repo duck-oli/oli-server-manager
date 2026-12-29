@@ -10,8 +10,8 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, MouseButton, MouseDownEvent,
-    MouseUpEvent, PathPromptOptions, Pixels, PlatformInput, Role, TestAppContext,
-    VisualTestContext, Window, px, size,
+    MouseUpEvent, PathPromptOptions, Pixels, PlatformInput, Role, ScrollDelta, TestAppContext,
+    VisualTestContext, Window, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -2465,6 +2465,123 @@ fn a_job_taller_than_its_page_has_a_scroll_bar(cx: &mut TestAppContext) {
     VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(420.)));
     cx.run_until_parked();
     assert!(thumb(&run, cx, "job-view"));
+}
+
+#[gpui_kit::test]
+fn the_row_of_the_loader_opens_and_closes_and_the_form_works_meanwhile(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    let at = |cx: &mut TestAppContext, name: &'static str| {
+        run.step(cx, |window, _| window.find_by_label(name).bounds())
+    };
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    let closed = at(cx, "버전").top();
+    run.click(cx, "Arclight");
+    let open = at(cx, "버전").top();
+    let loader = at(cx, "NeoForge 로더");
+    assert!(open > closed);
+    run.click(cx, "Paper");
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    run.click(cx, "Arclight");
+    wait(cx, 40);
+    let between = at(cx, "버전").top();
+    assert!(between > closed && between < open, "{between:?}");
+    // On its way it can be chosen from, as far as it is seen.
+    wait(cx, 60);
+    run.click(cx, "NeoForge 로더");
+    let form = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let form = run.model.read(cx).add_form().read(cx);
+            (form.kind(), form.loader())
+        })
+    };
+    let neo = Some(ArclightLoader::NeoForge);
+    assert_eq!(form(cx), (Some(ServerKind::Arclight), neo));
+    wait(cx, 200);
+    assert_eq!(at(cx, "버전").top(), open, "as without animations");
+    assert_eq!(at(cx, "NeoForge 로더"), loader);
+
+    run.click(cx, "Paper");
+    wait(cx, 40);
+    assert!(run.has(cx, "NeoForge 로더"), "it is seen going");
+    wait(cx, 120);
+    assert!(!run.has(cx, "NeoForge 로더"));
+    assert_eq!(at(cx, "버전").top(), closed);
+}
+
+#[gpui_kit::test]
+fn what_more_shows_is_followed_until_the_user_goes_elsewhere(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::mockup(), px(940.), px(480.));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.add_page(cx);
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        run.step(cx, |window, _| window.refresh());
+    };
+    wait(cx, 300);
+    let kind = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("종류").bounds().top())
+    };
+    let up = |cx: &mut TestAppContext| {
+        run.step(cx, |window, cx| {
+            let delta = ScrollDelta::Pixels(point(px(0.), px(2000.)));
+            window.scroll("add-form", delta, cx);
+        });
+    };
+    up(cx);
+    let top = kind(cx);
+
+    // Left alone it goes to the end, and stays where it is put after that.
+    run.click(cx, "더 보기");
+    for _ in 0..5 {
+        wait(cx, 50);
+    }
+    let end = kind(cx);
+    assert!(end < top);
+    run.step(cx, |window, _| {
+        let form = window.find("add-form").bounds();
+        let java = window.find_by_label("Java").bounds();
+        assert!(java.bottom() <= form.bottom(), "{java:?} in {form:?}");
+    });
+    up(cx);
+    wait(cx, 50);
+    assert_eq!(kind(cx), top);
+
+    // Neither the wheel nor the keyboard is undone on the way.
+    run.click(cx, "더 보기");
+    wait(cx, 300);
+    run.click(cx, "더 보기");
+    wait(cx, 60);
+    up(cx);
+    for _ in 0..5 {
+        wait(cx, 50);
+        assert_eq!(kind(cx), top);
+    }
+    run.click(cx, "더 보기");
+    wait(cx, 300);
+    run.click(cx, "더 보기");
+    wait(cx, 60);
+    // From the button back to the last field of the form, and on to the first.
+    for _ in 0..40 {
+        run.press(cx, "shift-tab");
+        let first = run.step(cx, |window, _| {
+            window.find_by_label("Paper").focused() == Some(true)
+        });
+        if first {
+            break;
+        }
+    }
+    let there = kind(cx);
+    assert!(there > end, "{there:?}");
+    for _ in 0..5 {
+        wait(cx, 50);
+        assert_eq!(kind(cx), there);
+    }
 }
 
 /// The way of adding a server that is shown as chosen.

@@ -233,7 +233,8 @@ impl Backups {
         };
         let (config, wish) = (&looked.config, &opened.wish);
         let build = opened.pack.build.as_ref();
-        let concerns = concerns_of(self, config, wish, build, opened.names_other).await;
+        let dir = &looked.dir;
+        let concerns = concerns_of(self, config, dir, wish, build, opened.names_other).await;
         // What cannot be told is not warned of.
         let may_exceed = self.manual_would_exceed(id).await.unwrap_or(false);
         CanUpdate::Yes {
@@ -650,6 +651,7 @@ async fn opened(
 async fn concerns_of(
     this: &Arc<Backups>,
     config: &ServerConfig,
+    dir: &Path,
     wish: &Wish,
     build: Option<&String>,
     names_other: bool,
@@ -673,7 +675,7 @@ async fn concerns_of(
         build: build.cloned(),
     };
     if let JavaChoice::Custom { path } = &config.java
-        && !this.java_fits(path, &core).await
+        && !this.java_fits(path, dir, &core).await
     {
         concerns.push(Concern::JavaDoesNotFit);
     }
@@ -705,7 +707,8 @@ async fn fetch(
     let config = &looked.config;
     // What is to be said of it first was said, or nothing is done: before
     // anything is downloaded, and long before the server is stopped.
-    let concerns = concerns_of(&this, config, &wish, pack.build.as_ref(), names_other).await;
+    let build = pack.build.as_ref();
+    let concerns = concerns_of(&this, config, &looked.dir, &wish, build, names_other).await;
     let is_agreed = |concern: &Concern| agreed.contains(concern);
     if concerns.contains(&Concern::ContentStops) && !is_agreed(&Concern::ContentStops) {
         return Err(Error::PackOfAnother);

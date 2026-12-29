@@ -17,7 +17,7 @@ use mcsm_core::{
     model::ServerConfig,
     run::RunState,
 };
-use mcsm_ui::{IconName, InputState, Surface, text_input, tokens::size};
+use mcsm_ui::{IconName, InputState, Rise as _, Surface, arriving_in, text_input, tokens::size};
 
 use crate::{
     app::{AppModel, Page},
@@ -644,6 +644,8 @@ impl Render for SettingsPage {
             return div().into_any_element();
         }
         let query = self.query(cx);
+        let shown = (self.open.clone(), query.is_empty());
+        let arrived = arriving_in("settings-tab", self.server.clone(), shown, window, cx);
         let body = if !query.is_empty() {
             let items = search::items(&self.tabs, &self.raws, &query, cx);
             self.list_view(format!("?{query}"), items, cx)
@@ -687,7 +689,15 @@ impl Render for SettingsPage {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .child(body),
+            )
             .when(self.linked, |this| {
                 this.child(
                     div()
