@@ -5,7 +5,7 @@ use std::io;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    DSREG_DEVICE_JOIN, DSREG_UNKNOWN_JOIN, DSREG_WORKPLACE_JOIN, FILTER_NORMAL_ACCOUNT,
+    DSREG_DEVICE_JOIN, DSREG_JOIN_TYPE, DSREG_WORKPLACE_JOIN, FILTER_NORMAL_ACCOUNT,
     LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH, NERR_Success, NetApiBufferFree,
     NetFreeAadJoinInformation, NetGetAadJoinInformation, NetGetJoinInformation,
     NetLocalGroupGetMembers, NetSetupUnjoined, NetSetupWorkgroupName, NetUserEnum,
@@ -79,10 +79,16 @@ fn is_of_a_company() -> Option<bool> {
         NetFreeAadJoinInformation(joined);
         kind
     };
+    by_join(kind)
+}
+
+/// Whether a PC joined to a directory in this way is one of a company.
+fn by_join(kind: DSREG_JOIN_TYPE) -> Option<bool> {
     match kind {
         DSREG_DEVICE_JOIN => Some(true),
         // Only an account of a company was added to the user's own.
-        DSREG_UNKNOWN_JOIN | DSREG_WORKPLACE_JOIN => Some(false),
+        DSREG_WORKPLACE_JOIN => Some(false),
+        // Of an unknown kind.
         _ => None,
     }
 }
@@ -186,6 +192,15 @@ mod tests {
         // As Windows has the guest and the administrator it brings along.
         assert!(!is_another(501, NORMAL | UF_ACCOUNTDISABLE, 1001));
         assert!(is_another(500, NORMAL, 1001));
+    }
+
+    #[test]
+    fn how_a_pc_is_joined_that_is_not_known_cannot_be_told() {
+        use windows_sys::Win32::NetworkManagement::NetManagement::DSREG_UNKNOWN_JOIN;
+
+        assert_eq!(by_join(DSREG_DEVICE_JOIN), Some(true));
+        assert_eq!(by_join(DSREG_WORKPLACE_JOIN), Some(false));
+        assert_eq!(by_join(DSREG_UNKNOWN_JOIN), None);
     }
 
     #[test]
