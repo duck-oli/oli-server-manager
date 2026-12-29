@@ -160,6 +160,12 @@ fn set_up(pc: &Pc, how: &str, args: &[OsString], rights: &Rights) -> Said {
                     crate::Error::Core(error) => Why::of(&error),
                     _ => Why::Closed,
                 })?;
+                // By this the folder is known as one the setup took: only beside it
+                // the removal takes anything.
+                let mark = one.join(place::MARK);
+                if !mark.is_file() {
+                    std::fs::write(&mark, "").map_err(|_| Why::Closed)?;
+                }
             }
             Ok(one.display().to_string())
         }
@@ -316,8 +322,11 @@ mod tests {
         let (owner, access, user) = crate::one::tests::owner_and_access(&one);
         assert_eq!(owner, user);
         assert!(access.starts_with("D:P"), "{access}");
-        // Only the folder: the launcher makes the rest, and nothing of the friend's.
-        assert_eq!(std::fs::read_dir(&one).unwrap().count(), 0);
+        // Only the folder and the mark that the setup took it: the launcher makes the
+        // rest, and nothing of the friend's.
+        let made: Vec<_> = std::fs::read_dir(&one).unwrap().flatten().collect();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].file_name(), place::MARK);
         assert!(!pc.local.exists());
         // Again, as over what a setup that was given up has left.
         let (code, _) = ask(&pc, &["write", "", &wanted], &fine, &never);
