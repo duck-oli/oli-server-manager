@@ -1,0 +1,272 @@
+//! The window of the launcher, as `docs/design/launcher.html` frames it: the rail with
+//! home, the servers, the button for a link, the downloads and the settings, and the
+//! page in front. What only the window holds is here: fields, places of lists, focus.
+
+use std::{cell::Cell, rc::Rc, time::Instant};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
+    Subscription, Window, component::WindowExt as _, div, prelude::FluentBuilder as _,
+};
+use mcsm_link::Invite;
+use mcsm_ui::{
+    BtnStyle, InputState, Surface, WindowButtons, card, dialog,
+    fields::InputEvent,
+    text_input,
+    title_bar::TitleActions,
+    title_bar_with_actions, toast,
+    tokens::{StyledText as _, color, radius, size, text},
+};
+
+use crate::{
+    app::{Launcher, Page},
+    downloads::Downloads,
+    line::NOT_KEPT,
+    pages::{home::Home, server::Server},
+    parts::said,
+    paths::APP_NAME,
+    rail::Rail,
+    shown::Shown,
+    win,
+};
+
+const NOT_A_LINK: &str = "초대 링크가 아닙니다";
+
+pub struct Shell {
+    pub(crate) launcher: Entity<Launcher>,
+    pub(crate) rail: Rail,
+    pub(crate) downloads: Downloads,
+    pub(crate) home: Home,
+    pub(crate) server: Server,
+    /// When the press began that is under way.
+    pub(crate) press: Rc<Cell<Option<Instant>>>,
+    _watching: Vec<Subscription>,
+}
+
+impl Shell {
+    pub(crate) fn new(
+        launcher: Entity<Launcher>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Shell {
+        let downloads = Downloads::new(cx);
+        let watching = vec![
+            cx.observe_in(&launcher, window, |shell, _, window, cx| {
+                shell.follow(window, cx);
+                cx.notify();
+            }),
+            cx.on_focus_out(&downloads.panel, window, |shell, _, window, cx| {
+                shell.focus_left_downloads(window, cx);
+            }),
+        ];
+        cx.defer_in(window, |shell, window, cx| shell.follow(window, cx));
+        Shell {
+            launcher,
+            rail: Rail::default(),
+            downloads,
+            home: Home::new(window, cx),
+            server: Server::new(cx),
+            press: Rc::default(),
+            _watching: watching,
+        }
+    }
+
+    pub(crate) fn shown<'a>(&self, cx: &'a App) -> &'a Shown {
+        self.launcher.read(cx).shown()
+    }
+
+    /// Takes in what is new: what has to be told, and what the fields hold.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (notice, asks) = self.launcher.update(cx, |launcher, _| {
+            (launcher.new_notice(), launcher.take_quit_question())
+        });
+        if let Some(text) = notice {
+            toast(text).show(window, cx);
+        }
+        if asks {
+            self.ask_to_quit(window, cx);
+        }
+        self.follow_downloads(window, cx);
+        self.fill_settings(window, cx);
+    }
+
+    fn ask_to_quit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_all_dialogs(cx);
+        }
+        let launcher = self.launcher.clone();
+        dialog("서버 접속이 끊깁니다. 끝낼까요?")
+            .careful_action("끝내기", BtnStyle::Primary, move |_, cx| {
+                launcher.update(cx, |launcher, cx| launcher.quit(cx));
+                true
+            })
+            .open(window, cx);
+    }
+
+    pub(crate) fn open(&self, page: Page, cx: &mut App) {
+        self.launcher
+            .update(cx, |launcher, cx| launcher.open(page, cx));
+    }
+
+    /// The window of [+]: a field for a link.
+    pub(crate) fn ask_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("초대 링크"));
+        let form = cx.new(|cx| AddLink {
+            _typed: cx.subscribe(&input, AddLink::typed),
+            input: input.clone(),
+            wrong: false,
+        });
+        let (body, state, answered) = (form.clone(), input.clone(), form);
+        let launcher = self.launcher.clone();
+        dialog("링크로 추가")
+            .body(move |_, _| body.clone())
+            .checked_action(
+                move |cx| ("추가".into(), !state.read(cx).value().trim().is_empty()),
+                BtnStyle::Primary,
+                move |window, cx| {
+                    let typed = answered.read(cx).input.read(cx).value();
+                    let Some(invite) = Invite::read(&typed) else {
+                        answered.update(cx, |form, cx| {
+                            form.wrong = true;
+                            cx.notify();
+                            // Back to the field, to be typed anew.
+                            form.input.update(cx, |input, cx| input.focus(window, cx));
+                        });
+                        return false;
+                    };
+                    launcher.update(cx, |launcher, cx| launcher.add(invite, cx));
+                    true
+                },
+            )
+            .open(window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Notes when a press on `control` begins, for [`Shell::began`].
+    pub(crate) fn watch_press(&self, control: impl IntoElement) -> impl IntoElement {
+        let (key, mouse) = (self.press.clone(), self.press.clone());
+        div()
+            .flex()
+            .flex_none()
+            .on_key_down(move |event, _, cx| {
+                // A repeat is of a press that began before.
+                if !event.is_held {
+                    key.set(Some(cx.background_executor().now()));
+                }
+            })
+            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                mouse.set(Some(cx.background_executor().now()));
+            })
+            .child(control)
+    }
+
+    /// When the press began that `event` ends. One that has no beginning, as of assistive
+    /// technology, begins now.
+    pub(crate) fn began(&self, event: &ClickEvent, cx: &App) -> Instant {
+        let now = cx.background_executor().now();
+        match (event, self.press.take()) {
+            (ClickEvent::Mouse(_) | ClickEvent::Keyboard(_), Some(began)) => began,
+            _ => now,
+        }
+    }
+
+    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let unsaved = self.shown(cx).managers.iter().any(|one| one.unsaved);
+        let page = self.launcher.read(cx).page().clone();
+        let page = match page {
+            Page::Home => self.home_page(window, cx),
+            Page::Server(id) => self.server_page(&id, window, cx),
+            Page::Settings => self.settings_page(cx),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(color::MAIN)
+            .rounded_tl(radius::NAV)
+            .pt(size::PAGE_PAD_TOP)
+            .px(size::PAGE_PAD_X)
+            .pb(size::PAGE_PAD_BOTTOM)
+            .when(unsaved, |this| {
+                this.child(
+                    card()
+                        .flex_none()
+                        .p(size::CARD_GAP)
+                        .mb(size::CARD_GAP)
+                        .text_color(color::WAIT)
+                        .child(said("unsaved", NOT_KEPT)),
+                )
+            })
+            .child(page)
+            .into_any_element()
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let launcher = self.launcher.clone();
+        let actions = TitleActions {
+            close: Rc::new(move |window, cx| {
+                launcher.update(cx, |launcher, cx| launcher.close_requested(window, cx));
+            }),
+            restore: Some(Rc::new(|_, _| win::restore_window())),
+        };
+        let bar = title_bar_with_actions(APP_NAME.into(), WindowButtons::All, window, actions);
+        let rail = self.rail(window, cx).into_any_element();
+        let page = self.page(window, cx);
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color::RAIL)
+            .text(text::BODY)
+            .text_color(color::TEXT)
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                if shell.downloads.open && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    shell.close_downloads(window, cx);
+                }
+            }))
+            .child(bar)
+            .child(div().flex_1().min_h_0().flex().child(rail).child(page))
+            .children(self.downloads_list(cx))
+    }
+}
+
+/// Gives the focus to `to` after a press with the keyboard: what was pressed is gone
+/// by then.
+pub(crate) fn go_on_at(to: &FocusHandle, event: &ClickEvent, window: &mut Window, cx: &mut App) {
+    if matches!(event, ClickEvent::Keyboard(_)) {
+        to.focus(window, cx);
+    }
+}
+
+/// The field of the window for a link, and what is wrong with what was given.
+struct AddLink {
+    input: Entity<InputState>,
+    wrong: bool,
+    _typed: Subscription,
+}
+
+impl AddLink {
+    fn typed(&mut self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Change) {
+            self.wrong = false;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for AddLink {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let input = text_input(&self.input, "초대 링크", Surface::Card).mono();
+        match self.wrong {
+            true => input.invalid(NOT_A_LINK),
+            false => input,
+        }
+    }
+}

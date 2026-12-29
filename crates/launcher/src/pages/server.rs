@@ -1,0 +1,385 @@
+//! The page of a server: its name and state with the big button, the one line that says
+//! what stands in the way, and below them its contents and what the friend sets for it.
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyElement, App, ClickEvent, ClipboardItem, Context, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Pixels, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    prelude::FluentBuilder as _,
+};
+use mcsm_link::Place;
+use mcsm_ui::{
+    BtnStyle, Dot, IconName, TabItem, button, card, dialog, focus_mark, icon, keyboard_scroll,
+    progress_bar, spinner, status_dot, tabs, toast,
+    tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
+};
+
+use crate::{
+    app::{Page, Tab},
+    line::{Act, Big, Line, Mark, line, so_far},
+    pages::{contents::Contents, own::Settings},
+    parts::{chip, cut, header, state_of},
+    rail::key,
+    shell::{Shell, go_on_at},
+    shown::Id,
+};
+
+pub(crate) struct Server {
+    /// Of the big button.
+    pub(crate) go: FocusHandle,
+    title: FocusHandle,
+    /// There is no room for the whole name.
+    title_cut: bool,
+    pub(crate) contents: Contents,
+    pub(crate) settings: Settings,
+}
+
+impl Server {
+    pub(crate) fn new(cx: &mut Context<Shell>) -> Server {
+        Server {
+            go: cx.focus_handle(),
+            title: cx.focus_handle(),
+            title_cut: false,
+            contents: Contents::new(cx),
+            settings: Settings::default(),
+        }
+    }
+}
+
+pub(crate) fn name_of(place: Place) -> &'static str {
+    match place {
+        Place::Mod => "모드",
+        Place::ResourcePack => "리소스팩",
+        Place::Shader => "셰이더",
+    }
+}
+
+/// Whether nothing is pressed anew by it: what is copied, shown or picked leaves the line
+/// as it is.
+fn stays(act: &Act) -> bool {
+    matches!(
+        act,
+        Act::CopyName
+            | Act::CopyLog
+            | Act::ShowLog
+            | Act::PickFile
+            | Act::OpenFolder
+            | Act::AddLink
+    )
+}
+
+impl Shell {
+    pub(crate) fn server_page(
+        &mut self,
+        id: &Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = line(self.shown(cx), id);
+        let head = self.server_head(id, now.big, window, cx);
+        let line = self.server_line(id, now, cx);
+        let tab = self.launcher.read(cx).tab();
+        let below = match tab {
+            Tab::Content(place) => self.contents_list(id, place, window, cx),
+            Tab::Settings => self.own_settings(id, window, cx),
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(line)
+            .child(self.server_tabs(id, tab, cx))
+            .child(below)
+            .into_any_element()
+    }
+
+    fn server_head(
+        &self,
+        id: &Id,
+        big: Big,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let shown = self.shown(cx);
+        let (name, state) = match shown.find(id) {
+            Some((manager, server)) => (server.name.clone(), state_of(manager, server)),
+            None => (String::new(), (None, "")),
+        };
+        let focus = &self.server.title;
+        let shell = cx.entity().downgrade();
+        let shown_whole = focus.is_focused(window) && window.last_input_was_keyboard();
+        let title = cut("server-name", name, text::TITLE, shown_whole).on_cut(move |is_cut, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.server.title_cut = is_cut;
+                cx.notify();
+            });
+        });
+        // Only a name that is not shown whole is a stop of the keyboard, to be shown so.
+        let title = div()
+            .id("server-title")
+            .relative()
+            .min_w_0()
+            .rounded(radius::BADGE)
+            .when(self.server.title_cut, |this| {
+                this.track_focus(&focus.clone().tab_index(0).tab_stop(true))
+            })
+            .child(title)
+            .children(focus_mark(focus, radius::BADGE, window));
+        let style = match big.can_be_pressed() {
+            true => BtnStyle::Primary,
+            false => BtnStyle::Secondary,
+        };
+        // What it does is part of its id: a press that began on [확인하는 중] does nothing
+        // once [받고 플레이] is there.
+        let go = button(
+            SharedString::from(format!("go-{}-{}", key(id), big.word())),
+            big.word(),
+            style,
+        )
+        .large()
+        .says(matches!(big, Big::Busy(_)))
+        .disabled(big == Big::Dead)
+        .track_focus(&self.server.go)
+        .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
+            let (began, again) = (shell.began(event, cx), event.click_count() > 1);
+            shell
+                .launcher
+                .update(cx, |launcher, _| launcher.press(big, began, again));
+        }));
+        header(
+            title,
+            Some(chip("server-state", state.0, state.1)),
+            Some(self.watch_press(go)),
+        )
+    }
+
+    fn server_line(&self, id: &Id, now: Line, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let first_is_main = now.first_is_main();
+        let whole = match now.aside.is_empty() {
+            true => now.text.clone(),
+            false => format!("{}, {}", now.text, now.aside),
+        };
+        let mark = match now.mark {
+            Mark::None => None,
+            Mark::Fail => Some(status_dot(Dot::Fail).into_any_element()),
+            Mark::Turns => Some(spinner().into_any_element()),
+            Mark::Players => {
+                Some(icon(IconName::Users, size::NAV_ICON, color::TEXT).into_any_element())
+            }
+            Mark::Bar(bytes) => {
+                let part = bytes.done as f32 / bytes.total.max(1) as f32;
+                let name = format!("받는 중 {}", so_far(bytes));
+                let bar = progress_bar(part, name.into()).id("line-bar");
+                Some(div().flex_1().child(bar).into_any_element())
+            }
+        };
+        let text = div()
+            .id("line")
+            .test_support()
+            .role(Role::Label)
+            .aria_label(SharedString::from(whole))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(size::FILE_NAME_GAP)
+            // Words are told stronger than numbers.
+            .text(match now.mark {
+                Mark::Players | Mark::Bar(_) => text::BODY,
+                _ => text::HEADING,
+            })
+            .tabular()
+            .children(mark)
+            .child(div().min_w_0().truncate().child(now.text));
+        let acts = now.acts.into_iter().enumerate().map(|(at, act)| {
+            let is_main = at == 0 && first_is_main;
+            self.line_button(id, act, is_main, cx)
+        });
+        let acts: Vec<AnyElement> = acts.collect();
+        card()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(size::CONTENT_GAP)
+            .h(size::LAUNCHER_LINE)
+            .pl(size::CONTENT_CARD_PAD_LEFT)
+            .pr(size::CONTENT_CARD_PAD)
+            .mb(size::CONTENT_GAP)
+            .child(text)
+            .when(!now.aside.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .pr(size::CONTROL_GAP)
+                        .text_color(color::DIM)
+                        .tabular()
+                        .child(now.aside),
+                )
+            })
+            .when(!acts.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(size::CONTROL_GAP)
+                        .children(acts),
+                )
+            })
+    }
+
+    fn line_button(&self, id: &Id, act: Act, is_main: bool, cx: &mut Context<Self>) -> AnyElement {
+        let style = match is_main {
+            true => BtnStyle::Primary,
+            false => BtnStyle::Secondary,
+        };
+        let sign = match act {
+            Act::OpenPage => Some(IconName::Globe),
+            Act::PutIn => Some(IconName::Plus),
+            _ => None,
+        };
+        // What it does and for whom is part of its id, so a press that began on another
+        // does nothing.
+        let part = SharedString::from(format!("act-{}-{}", key(id), act.word()));
+        let shown = button(part, act.word(), style)
+            .compact()
+            .disabled(act == Act::CannotUpdate);
+        let shown = match sign {
+            Some(sign) => shown.icon(sign),
+            None => shown,
+        };
+        let id = id.clone();
+        shown
+            .on_click(cx.listener(move |shell, event, window, cx| {
+                if !stays(&act) {
+                    go_on_at(&shell.server.go, event, window, cx);
+                }
+                shell.act(&id, &act, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn act(&mut self, id: &Id, act: &Act, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            Act::AddLink => self.ask_link(window, cx),
+            Act::OpenServer(other) => self.open(Page::Server(other.clone()), cx),
+            Act::CopyName => {
+                let player = self.shown(cx).player.as_ref();
+                let name = player.map(|player| player.name.clone()).unwrap_or_default();
+                cx.write_to_clipboard(ClipboardItem::new_string(name));
+                toast("닉네임을 복사했습니다").show(window, cx);
+            }
+            Act::PickFile => self.pick_file(id, cx),
+            Act::CopyLog => self.read_log(id, window, cx, |log, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(log));
+                toast("기록을 복사했습니다").show(window, cx);
+            }),
+            Act::ShowLog => self.read_log(id, window, cx, show_log),
+            Act::CannotUpdate => {}
+            other => self.launcher.read(cx).desk().act(id, other),
+        }
+    }
+
+    fn pick_file(&self, id: &Id, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("고르기".into()),
+        });
+        let (desk, id) = (self.launcher.read(cx).desk().clone(), id.clone());
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(files))) = picked.await
+                && let Some(file) = files.into_iter().next()
+            {
+                desk.put_in(&id, Some(file));
+            }
+        })
+        .detach();
+    }
+
+    fn read_log(
+        &self,
+        id: &Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(String, &mut Window, &mut App) + 'static,
+    ) {
+        let (desk, id) = (self.launcher.read(cx).desk().clone(), id.clone());
+        cx.spawn_in(window, async move |_, cx| {
+            let log = desk.log(&id).await;
+            let _ = cx.update(|window, cx| then(log, window, cx));
+        })
+        .detach();
+    }
+
+    fn server_tabs(&self, id: &Id, now: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pack = self.shown(cx).of.get(id).and_then(|of| of.pack.as_ref());
+        let items = Tab::ALL.map(|tab| match tab {
+            Tab::Content(place) => {
+                let count = pack.map(|pack| {
+                    let of_it = pack.files.iter().filter(|file| file.place == place);
+                    of_it.count() as u32
+                });
+                TabItem::new(name_of(place)).count(count)
+            }
+            Tab::Settings => TabItem::new("설정"),
+        });
+        let at = Tab::ALL.iter().position(|tab| *tab == now).unwrap_or(0);
+        let launcher = self.launcher.clone();
+        div()
+            .flex_none()
+            .h(size::CONTROL)
+            .mb(size::CONTENT_TABS_BELOW)
+            .child(
+                tabs("server-tabs", &items, at)
+                    .name("콘텐츠와 설정")
+                    .on_select(move |at, _, cx| {
+                        launcher.update(cx, |launcher, cx| launcher.choose(Tab::ALL[at], cx));
+                    }),
+            )
+    }
+}
+
+/// What the last game said, to be read.
+fn show_log(log: String, window: &mut Window, cx: &mut App) {
+    let lines: Rc<[SharedString]> = log.lines().map(|line| line.to_string().into()).collect();
+    let (scroll, focus) = (ScrollHandle::new(), cx.focus_handle());
+    dialog("게임 기록")
+        .wide()
+        .cancel_label("닫기")
+        .body(move |window, _| {
+            let lines = lines.iter().cloned();
+            let region = div()
+                .id("game-log")
+                .test_support()
+                .max_h(size::LAUNCHER_LOG)
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .text(text::CONSOLE)
+                .children(lines.map(|line| div().w_full().child(line)));
+            let region = keyboard_scroll(
+                region,
+                "게임 기록",
+                radius::CONTROL,
+                &scroll,
+                &focus,
+                window,
+            );
+            div()
+                .p(size::CONTENT_CARD_PAD)
+                .rounded(radius::CONTROL)
+                .bg(color::MAIN)
+                .child(with_scrollbar(
+                    region,
+                    "game-log-bar",
+                    &scroll,
+                    Pixels::ZERO,
+                ))
+        })
+        .open(window, cx);
+}

@@ -1,85 +1,288 @@
-//! The window of the launcher, as `docs/design/launcher.html` frames it: the rail
-//! with home, the servers of the managers and the button for a link, and the
-//! downloads and settings at its foot. Home is empty so far. The pages of a
-//! server, of the downloads and of the settings come in Task 10, which gives the
-//! tiles and the two buttons at the foot something to do.
+//! What the launcher shows and does as an app: which page is in front, what the friend
+//! asks of [`Desk`], and whether it stays without a window. The window is
+//! [`crate::shell::Shell`].
 
-use std::{rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc, time::Instant};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, base::Selectable as _, div, prelude::FluentBuilder as _, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Task, Window, size,
 };
-use mcsm_link::{Invite, State, Who};
+use mcsm_link::{Invite, Place};
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, WindowButtons, button, card, dialog,
-    fields::InputEvent,
-    icon_button, server_tile, text_input,
-    title_bar::TitleActions,
-    title_bar_with_actions, toast,
-    tokens::{StyledText as _, color, radius, size as sizes, text},
+    toast,
+    tokens::{motion, size as sizes},
     window_options,
 };
 
 use crate::{
     Error,
-    backend::{Backend, Manager, Reach, Server},
+    desk::Desk,
+    line::{Big, NOT_KEPT, line},
     one::Taken,
     paths::APP_NAME,
+    shell::Shell,
+    shown::{Goto, Id, Login, Shown},
 };
 
-const NO_SERVER: &str = "아직 서버가 없습니다";
-const CONNECTING: &str = "연결하는 중입니다";
-const AWAY: &str = "서버 주인의 구동기가 꺼져 있거나 인터넷이 안 됩니다";
-const REFUSED: &str = "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요";
-const OLD_LAUNCHER: &str = "런처를 업데이트해 주세요";
-const OLD_MANAGER: &str = "서버 주인이 구동기를 업데이트해야 합니다";
-const NOT_A_LINK: &str = "초대 링크가 아닙니다";
-const SET_ASIDE: &str =
-    "저장해 둔 서버 목록을 읽지 못해 따로 두었습니다. 초대 링크를 다시 넣어 주세요.";
 const TOO_MANY: &str = "서버를 더 추가할 수 없습니다";
-const NOT_ADDED: &str = "저장하지 못했습니다. 디스크의 남은 공간을 확인해 주세요.";
+const STAYS: &str = "게임하는 동안 런처가 알림 영역에 남습니다";
 
-/// What the window shows, and what it asks of the managers.
+/// What the launcher asks of the notification area.
+pub trait Desktop {
+    /// Puts an icon there, to come back by. `false` if there can be none.
+    fn stay(&self) -> bool;
+    fn leave(&self);
+    /// A notice beside the icon.
+    fn notify(&self, text: &str);
+}
+
+/// For `--demo`, which leaves nothing there.
+pub struct NoDesktop;
+
+impl Desktop for NoDesktop {
+    fn stay(&self) -> bool {
+        false
+    }
+
+    fn leave(&self) {}
+
+    fn notify(&self, _: &str) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Server(Id),
+    Settings,
+}
+
+/// The tabs of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Content(Place),
+    Settings,
+}
+
+impl Tab {
+    pub(crate) const ALL: [Tab; 4] = [
+        Tab::Content(Place::Mod),
+        Tab::Content(Place::ResourcePack),
+        Tab::Content(Place::Shader),
+        Tab::Settings,
+    ];
+}
+
 pub struct Launcher {
-    backend: Arc<dyn Backend>,
-    /// As the backend showed it last.
-    managers: Vec<Manager>,
+    desk: Arc<dyn Desk>,
+    desktop: Rc<dyn Desktop>,
+    /// As the desk showed it last.
+    shown: Shown,
+    page: Page,
+    tab: Tab,
     window: Option<AnyWindowHandle>,
-    scroll: ScrollHandle,
+    /// The last notice that was followed, and the last that was shown.
+    followed: u64,
+    told: u64,
+    /// What the big button of the page is, and since when.
+    big: Option<Big>,
+    since: Instant,
+    /// The window is to ask whether the launcher may end.
+    asks_to_quit: bool,
+    quits: bool,
     _watching: Task<()>,
 }
 
 impl Launcher {
-    pub fn new(backend: Arc<dyn Backend>, cx: &mut Context<Self>) -> Launcher {
-        let mut list = backend.managers();
-        let managers = list.borrow_and_update().clone();
+    pub fn new(desk: Arc<dyn Desk>, desktop: Rc<dyn Desktop>, cx: &mut Context<Self>) -> Launcher {
+        let mut watch = desk.shown();
+        let shown = watch.borrow_and_update().clone();
         let watching = cx.spawn(async move |this, cx| {
-            while list.changed().await.is_ok() {
-                // Copied and let go: the backend writes to it from its own threads.
-                let now = list.borrow_and_update().clone();
-                let shown = this.update(cx, |this, cx| {
-                    this.managers = now;
-                    cx.notify();
-                });
-                if shown.is_err() {
+            while watch.changed().await.is_ok() {
+                // Copied and let go: it is written to from other threads.
+                let now = watch.borrow_and_update().clone();
+                if this.update(cx, |this, cx| this.follow(now, cx)).is_err() {
                     break;
                 }
             }
         });
-        Launcher {
-            backend,
-            managers,
+        let last = shown.last.clone();
+        let mut launcher = Launcher {
+            desk,
+            desktop,
+            shown,
+            page: Page::Home,
+            tab: Tab::ALL[0],
             window: None,
-            scroll: ScrollHandle::new(),
+            followed: 0,
+            told: 0,
+            big: None,
+            since: cx.background_executor().now(),
+            asks_to_quit: false,
+            quits: false,
             _watching: watching,
+        };
+        if let Some(last) = last.filter(|last| launcher.shown.find(last).is_some()) {
+            launcher.open(Page::Server(last), cx);
         }
+        launcher
     }
 
     pub fn window(&self) -> Option<AnyWindowHandle> {
         self.window
+    }
+
+    pub fn page(&self) -> &Page {
+        &self.page
+    }
+
+    /// Whether the launcher is at its end.
+    pub fn quits(&self) -> bool {
+        self.quits
+    }
+
+    pub(crate) fn desk(&self) -> &Arc<dyn Desk> {
+        &self.desk
+    }
+
+    pub(crate) fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
+    pub(crate) fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Takes in how it stands now.
+    fn follow(&mut self, now: Shown, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.shown, now);
+        let notices = self.shown.notices.clone();
+        let followed = self.followed;
+        for notice in notices.iter().filter(|one| one.number > followed) {
+            match &notice.open {
+                Some(Goto::Home) => self.open(Page::Home, cx),
+                Some(Goto::Server(id)) => self.open(Page::Server(id.clone()), cx),
+                None => {}
+            }
+            if notice.front {
+                self.show(cx);
+            }
+        }
+        if let Some(last) = notices.last() {
+            self.followed = last.number;
+        }
+        if let Page::Server(id) = &self.page
+            && self.shown.find(id).is_none()
+        {
+            self.open(Page::Home, cx);
+        }
+        self.mark_big(cx);
+        if self.window.is_none() {
+            self.go_on_hidden(&before, cx);
+        }
+        cx.notify();
+    }
+
+    /// Without a window: tells once that the launcher stays, and ends it with the game,
+    /// unless there is something to tell the friend.
+    fn go_on_hidden(&mut self, before: &Shown, cx: &mut Context<Self>) {
+        let goes_on = |shown: &Shown| shown.playing.is_some() || shown.doing.is_some();
+        if goes_on(&self.shown) {
+            return self.tell_that_it_stays();
+        }
+        if !goes_on(before) {
+            return;
+        }
+        let game = before
+            .playing
+            .as_ref()
+            .and_then(|playing| playing.id.clone());
+        let id = before.doing.as_ref().map(|doing| doing.id.clone()).or(game);
+        let has_to_say = id.is_some_and(|id| {
+            let failed = self.shown.of.get(&id).is_some_and(|of| of.failed.is_some());
+            let line = line(&self.shown, &id);
+            failed
+                || self.shown.login != Login::In
+                || !line.acts.is_empty()
+                || matches!(line.big, Big::Get { .. })
+        });
+        match has_to_say {
+            true => self.show(cx),
+            false => self.quit(cx),
+        }
+    }
+
+    fn tell_that_it_stays(&mut self) {
+        if self.shown.playing.is_some() && !self.shown.told_tray {
+            self.desktop.notify(STAYS);
+            // Before the desk says so.
+            self.shown.told_tray = true;
+            self.desk.told_tray();
+        }
+    }
+
+    pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
+        if let Page::Server(id) = &page
+            && self.page != page
+        {
+            self.desk.look(id);
+            self.tab = self.first_tab(id);
+        }
+        if self.page != page {
+            self.page = page;
+            self.big = None;
+        }
+        self.mark_big(cx);
+        cx.notify();
+    }
+
+    /// The tab that was in front, or another where that has nothing of the server.
+    fn first_tab(&self, id: &Id) -> Tab {
+        let pack = self.shown.of.get(id).and_then(|of| of.pack.as_ref());
+        let has = |tab: Tab| match tab {
+            Tab::Content(place) => {
+                pack.is_some_and(|pack| pack.files.iter().any(|file| file.place == place))
+            }
+            Tab::Settings => false,
+        };
+        let mut all = [self.tab].into_iter().chain(Tab::ALL);
+        all.find(|tab| has(*tab)).unwrap_or(Tab::ALL[0])
+    }
+
+    pub fn choose(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        cx.notify();
+    }
+
+    /// Notes since when the big button of the page is what it is.
+    fn mark_big(&mut self, cx: &mut Context<Self>) {
+        let big = match &self.page {
+            Page::Server(id) => Some(line(&self.shown, id).big),
+            _ => None,
+        };
+        if self.big != big {
+            self.big = big;
+            self.since = cx.background_executor().now();
+        }
+    }
+
+    /// The big button of the page was pressed while it was `big`. The second of a double
+    /// click, which is said by `again`, never counts. [받고 플레이] is a yes to what is
+    /// fetched: a press of it counts only if it `began` once the button could be read.
+    pub(crate) fn press(&mut self, big: Big, began: Instant, again: bool) {
+        let Page::Server(id) = &self.page else {
+            return;
+        };
+        let consents = matches!(big, Big::Get { .. });
+        if again || (consents && began < self.since + motion::ARM) {
+            return;
+        }
+        self.desk.press(id, big);
+    }
+
+    /// Opens a server and plays on it, from home.
+    pub(crate) fn play_at(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.open(Page::Server(id.clone()), cx);
+        self.desk.press(&id, Big::Play);
     }
 
     /// Adds the manager of a link, however it came.
@@ -93,14 +296,14 @@ impl Launcher {
     }
 
     fn add_for(&mut self, invite: Invite, taken: Option<Taken>, cx: &mut Context<Self>) {
-        let backend = self.backend.clone();
+        let desk = self.desk.clone();
         cx.spawn(async move |this, cx| {
-            let added = backend.add(invite).await;
+            let added = desk.add(invite).await;
             if let Some(taken) = taken {
                 match &added {
-                    Ok(_) => taken.answer(),
-                    // One that came while closing is not answered: the second
-                    // start then tries again.
+                    Ok(()) => taken.answer(),
+                    // One that came while closing is not answered: the second start then
+                    // tries again.
                     Err(Error::Closed) => {}
                     // The user reads why in this window.
                     Err(_) => taken.refuse(),
@@ -112,327 +315,111 @@ impl Launcher {
             let said = match error {
                 Error::Closed => return,
                 Error::TooMany => TOO_MANY,
-                _ => NOT_ADDED,
+                _ => NOT_KEPT,
             };
             tracing::warn!("a manager was not added");
-            let _ = this.update(cx, |this, cx| {
-                if let Some(window) = this.window {
-                    let _ = window.update(cx, |_, window, cx| toast(said).show(window, cx));
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.say(said, cx));
         })
         .detach();
     }
 
-    /// Brings the window to the front.
-    pub fn show(&mut self, cx: &mut Context<Self>) {
+    /// A notice in the window, if there is one.
+    pub(crate) fn say(&self, text: &'static str, cx: &mut Context<Self>) {
         if let Some(window) = self.window {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
-            cx.activate(true);
+            let _ = window.update(cx, |_, window, cx| toast(text).show(window, cx));
         }
     }
 
-    /// The window of [+]: a field for a link.
-    fn ask_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("초대 링크"));
-        let form = cx.new(|cx| AddLink {
-            _typed: cx.subscribe(&input, AddLink::typed),
-            input: input.clone(),
-            wrong: false,
-        });
-        let (body, state, answered) = (form.clone(), input.clone(), form);
-        let launcher = cx.entity();
-        dialog("링크로 추가")
-            .body(move |_, _| body.clone())
-            .checked_action(
-                move |cx| ("추가".into(), !state.read(cx).value().trim().is_empty()),
-                BtnStyle::Primary,
-                move |window, cx| {
-                    let typed = answered.read(cx).input.read(cx).value();
-                    let Some(invite) = Invite::read(&typed) else {
-                        answered.update(cx, |form, cx| {
-                            form.wrong = true;
-                            cx.notify();
-                            // Back to the field, to be typed anew.
-                            form.input.update(cx, |input, cx| input.focus(window, cx));
-                        });
-                        return false;
-                    };
-                    launcher.update(cx, |launcher, cx| launcher.add(invite, cx));
-                    true
-                },
-            )
-            .open(window, cx);
-        input.update(cx, |input, cx| input.focus(window, cx));
+    /// The notice that was not shown yet. Of more than one the last is.
+    pub(crate) fn new_notice(&mut self) -> Option<String> {
+        let last = self.shown.notices.last()?;
+        (std::mem::replace(&mut self.told, last.number) < last.number).then(|| last.text.clone())
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let servers: Vec<(usize, &Server)> = self
-            .managers
-            .iter()
-            .enumerate()
-            .flat_map(|(at, manager)| manager.servers.iter().map(move |server| (at, server)))
-            .collect();
-        let tiles = servers
-            .iter()
-            .enumerate()
-            .map(|(number, (manager, server))| {
-                let (dot, word) = state_of(server);
-                let letter = server.name.chars().next().unwrap_or(' ').to_string();
-                server_tile(
-                    SharedString::from(format!("server-{manager}-{}", server.id)),
-                    letter,
-                    tile_colour(number, server),
-                    dot,
-                    false,
-                    SharedString::from(format!("{}, {word}", server.name)),
-                )
-            });
-        // The dot past the lower corner of a tile is not to be cut off.
-        let spill = sizes::SERVER_DOT_PAST + sizes::SERVER_DOT_RING;
-        div()
-            .w(sizes::RAIL)
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .pt(sizes::RAIL_PAD_TOP)
-            .pb(sizes::RAIL_PAD_BOTTOM)
-            .child(
-                div().flex_none().mb(sizes::RAIL_HOME_BELOW - spill).child(
-                    icon_button("home", IconName::House, "홈")
-                        .large()
-                        // The one page there is so far.
-                        .selected(true),
-                ),
-            )
-            .child(
-                div()
-                    .id("servers")
-                    .w(sizes::RAIL)
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(sizes::RAIL_GAP)
-                    .py(spill)
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(tiles),
-            )
-            .child(
-                div().flex_none().mt(sizes::RAIL_ADD_ABOVE - spill).child(
-                    icon_button("add-server", IconName::Plus, "링크로 추가")
-                        .large()
-                        .on_click(cx.listener(|this, _, window, cx| this.ask_link(window, cx))),
-                ),
-            )
-            .child(div().flex_1().min_h(sizes::RAIL_FOOT_GAP))
-            .child(icon_button("downloads", IconName::Download, "다운로드").large())
-            .child(
-                div()
-                    .flex_none()
-                    .mt(sizes::RAIL_FOOT_GAP)
-                    .child(icon_button("settings", IconName::Settings, "설정").large()),
-            )
-    }
-
-    fn home(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // What stands in the middle while there is no server to show.
-        let empty = self.managers.iter().all(|one| one.servers.is_empty());
-        let (said, offers) = no_server(&self.managers);
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(sizes::CARD_GAP)
-            .bg(color::MAIN)
-            .rounded_tl(radius::NAV)
-            .pt(sizes::PAGE_PAD_TOP)
-            .px(sizes::PAGE_PAD_X)
-            .pb(sizes::PAGE_PAD_BOTTOM)
-            .when(self.backend.list_set_aside(), |this| {
-                this.child(warning("set-aside", SET_ASIDE))
-            })
-            .when(self.managers.iter().any(|one| one.unsaved), |this| {
-                this.child(warning("unsaved", NOT_ADDED))
-            })
-            .when(!empty, |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text(text::TITLE)
-                        .child(line("home-title", "서버")),
-                )
-            })
-            .when(empty, |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(sizes::DIALOG_PAD)
-                        .child(div().text(text::SERVER_NAME).child(line("empty", said)))
-                        .when(offers, |this| {
-                            this.child(
-                                button("home-add", "링크로 추가", BtnStyle::Primary)
-                                    .icon(IconName::Plus)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.ask_link(window, cx)
-                                        }),
-                                    ),
-                            )
-                        }),
-                )
-            })
-    }
-}
-
-impl Render for Launcher {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = TitleActions {
-            close: Rc::new(|window, _| window.remove_window()),
-            restore: None,
-        };
-        let bar =
-            title_bar_with_actions(APP_NAME.into(), WindowButtons::NoMaximize, window, actions);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(color::RAIL)
-            .text(text::BODY)
-            .text_color(color::TEXT)
-            .child(bar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.rail(cx))
-                    .child(self.home(cx)),
-            )
-    }
-}
-
-/// The field of the window for a link, and what is wrong with what was given.
-struct AddLink {
-    input: Entity<InputState>,
-    wrong: bool,
-    _typed: Subscription,
-}
-
-impl AddLink {
-    fn typed(&mut self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>) {
-        if matches!(event, InputEvent::Change) {
-            self.wrong = false;
-            cx.notify();
+    /// Brings the window to the front, or opens it.
+    pub fn show(&mut self, cx: &mut Context<Self>) {
+        match self.window {
+            Some(window) => {
+                // Not now: it may be the one that asks.
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                    cx.activate(true);
+                });
+            }
+            None => {
+                let launcher = cx.entity();
+                cx.defer(move |cx| open_window(&launcher, cx));
+            }
         }
     }
-}
 
-impl Render for AddLink {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let input = text_input(&self.input, "초대 링크", Surface::Card).mono();
-        match self.wrong {
-            true => input.invalid(NOT_A_LINK),
-            false => input,
+    /// The window is to be closed. While something goes on the launcher stays.
+    pub fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let goes_on = self.shown.playing.is_some() || self.shown.doing.is_some();
+        if !goes_on || !self.desktop.stay() {
+            return self.quit_requested(cx);
         }
+        self.window = None;
+        window.remove_window();
+        self.tell_that_it_stays();
+    }
+
+    /// The launcher is to end. A game that goes through it to the server would lose that:
+    /// this is asked first.
+    pub fn quit_requested(&mut self, cx: &mut Context<Self>) {
+        let playing = self.shown.playing.as_ref();
+        if !playing.is_some_and(|playing| playing.by_door) {
+            return self.quit(cx);
+        }
+        self.asks_to_quit = true;
+        self.show(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn take_quit_question(&mut self) -> bool {
+        std::mem::take(&mut self.asks_to_quit)
+    }
+
+    pub(crate) fn quit(&mut self, cx: &mut Context<Self>) {
+        self.quits = true;
+        self.desktop.leave();
+        cx.quit();
     }
 }
 
-/// What home says while no server is known, and whether it offers to add a link.
-fn no_server(managers: &[Manager]) -> (&'static str, bool) {
-    let any = |reach: fn(Reach) -> bool| managers.iter().any(|one| reach(one.reach));
-    if any(|reach| reach == Reach::Connecting) {
-        (CONNECTING, false)
-    } else if any(|reach| reach == Reach::Away) {
-        (AWAY, false)
-    } else if managers.is_empty() || any(|reach| matches!(reach, Reach::There { .. })) {
-        // There is none to show.
-        (NO_SERVER, true)
-    } else if any(|reach| reach == Reach::Refused) {
-        (REFUSED, true)
-    } else if any(|reach| reach == Reach::Outdated(Who::Launcher)) {
-        (OLD_LAUNCHER, false)
-    } else {
-        (OLD_MANAGER, false)
-    }
-}
-
-/// The ground of the tile of the server that is so far down the rail.
-fn tile_colour(number: usize, server: &Server) -> Rgba {
-    let place = server.color.map_or(number, usize::from);
-    color::SERVER_TILES[place % color::SERVER_TILES.len()]
-}
-
-/// The dot of a server, and its state in words.
-fn state_of(server: &Server) -> (Dot, &'static str) {
-    match server.card.as_ref().map(|card| card.state) {
-        Some(State::On) => (Dot::Run, "켜짐"),
-        Some(State::Starting) => (Dot::Wait, "켜는 중"),
-        Some(State::Off) | None => (Dot::Off, "꺼짐"),
-    }
-}
-
-/// What went wrong with what is kept, above all else at home.
-fn warning(id: &'static str, text: &'static str) -> impl IntoElement {
-    card()
-        .flex_none()
-        .p(sizes::CARD_GAP)
-        .text_color(color::WAIT)
-        .child(line(id, text))
-}
-
-/// A text that is read aloud as it is written.
-fn line(id: impl Into<ElementId>, text: &'static str) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .test_support()
-        .role(Role::Label)
-        .aria_label(text)
-        .child(text)
-}
-
-/// Opens the one window of the launcher. Closing it ends the launcher.
+/// Opens the one window of the launcher.
 pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
+    if launcher.read(cx).window.is_some() {
+        return;
+    }
     let at = size(sizes::WINDOW.0, sizes::WINDOW.1);
     let min = size(sizes::WINDOW_MIN.0, sizes::WINDOW_MIN.1);
     let mut options = window_options(Bounds::centered(None, at, cx), Some(min));
     if let Some(titlebar) = &mut options.titlebar {
         titlebar.title = Some(APP_NAME.into());
     }
-    let launcher = launcher.clone();
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let of = launcher.clone();
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let handle = window.window_handle();
-        launcher.update(cx, |launcher, _| launcher.window = Some(handle));
-        launcher
+        of.update(cx, |launcher, _| {
+            launcher.window = Some(handle);
+            launcher.desktop.leave();
+        });
+        let closing = of.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing.update(cx, |launcher, cx| launcher.close_requested(window, cx));
+            // What closing means is done.
+            false
+        });
+        cx.new(|cx| Shell::new(of.clone(), window, cx))
+    });
+    let launcher = launcher.clone();
+    cx.spawn(async move |cx| {
+        if opening.await.is_err() {
+            tracing::error!("the window cannot be opened");
+            cx.update(|cx| launcher.update(cx, |launcher, cx| launcher.quit(cx)));
+        }
     })
     .detach();
     cx.activate(true);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::demo::Demo;
-
-    #[test]
-    fn the_tiles_of_the_demo_have_the_colours_of_the_draft() {
-        let managers = Demo::new("").managers().borrow().clone();
-        let tiles: Vec<Rgba> = managers[0]
-            .servers
-            .iter()
-            .enumerate()
-            .map(|(number, server)| tile_colour(number, server))
-            .collect();
-        // The first is blue, the second yellow.
-        assert_eq!(tiles, [color::SERVER_TILES[1], color::SERVER_TILES[0]]);
-    }
 }

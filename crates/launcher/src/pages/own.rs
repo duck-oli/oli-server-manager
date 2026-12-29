@@ -1,0 +1,410 @@
+//! What the friend sets for a server in place of what its manager recommends, where its
+//! game is, and taking it out of the list.
+
+use std::path::Path;
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div,
+};
+use mcsm_core::run::split_args;
+use mcsm_ui::{
+    BtnStyle, InputState, SliderState, Surface, button, card, checkbox,
+    controls::SliderEvent,
+    dialog,
+    fields::InputEvent,
+    slider, text_input, toast,
+    tokens::{FONT_MONO, StyledText as _, TextStyle, color, size, text},
+    with_scrollbar,
+};
+
+use crate::{
+    app::{Page, Tab},
+    desk::Moved,
+    line::with,
+    parts::{caption, cut, said, setting},
+    shell::Shell,
+    shown::{Id, Of, Shown},
+};
+
+const PATH: TextStyle = TextStyle {
+    family: FONT_MONO,
+    ..text::CAPTION
+};
+
+/// The steps the memory goes in, the least a game gets, and what is left to Windows at
+/// the most.
+const STEP: u32 = 512;
+const LEAST: u32 = 1024;
+const FOR_WINDOWS: u32 = 2048;
+/// Taken where Windows does not say how much memory there is.
+const ASSUMED: u32 = 8192;
+
+#[derive(Default)]
+pub(crate) struct Settings {
+    fields: Option<Fields>,
+    scroll: ScrollHandle,
+    /// What came of the last folder that was picked.
+    moved: Option<(Id, Moved)>,
+}
+
+/// The fields of a server, made when its settings are opened.
+struct Fields {
+    of: Id,
+    memory: Entity<SliderState>,
+    jvm: Entity<InputState>,
+    unclosed: bool,
+    _heard: [Subscription; 2],
+}
+
+fn most(total_mb: u32) -> u32 {
+    let total = if total_mb == 0 { ASSUMED } else { total_mb };
+    (total.saturating_sub(FOR_WINDOWS) / STEP * STEP).max(LEAST)
+}
+
+/// "4 GB", "1.5 GB".
+fn gigabytes(mb: u32) -> String {
+    match mb.is_multiple_of(1024) {
+        true => format!("{} GB", mb / 1024),
+        false => format!("{:.1} GB", f64::from(mb) / 1024.),
+    }
+}
+
+/// What the manager recommends, as one would type it.
+fn as_typed(options: &[String]) -> String {
+    let quoted = options
+        .iter()
+        .map(|option| match option.contains(char::is_whitespace) {
+            true => format!("\"{option}\""),
+            false => option.clone(),
+        });
+    quoted.collect::<Vec<_>>().join(" ")
+}
+
+/// Where the game is. One of the launcher's own is told without the name of the user.
+fn shown_folder(of: &Of) -> String {
+    match &of.own.folder {
+        Some(folder) => folder.display().to_string(),
+        None => {
+            let name = of.folder.file_name().unwrap_or_default();
+            let name = Path::new(r"%LOCALAPPDATA%\oli-launcher\games").join(name);
+            name.display().to_string()
+        }
+    }
+}
+
+/// Why the folder and the server itself are to be left alone now.
+fn busy(shown: &Shown, id: &Id) -> Option<&'static str> {
+    if shown.plays(id) {
+        Some("게임이 끝난 뒤 할 수 있습니다")
+    } else if shown.does(id) {
+        Some("받은 뒤 할 수 있습니다")
+    } else {
+        None
+    }
+}
+
+impl Shell {
+    /// Makes the fields of the server whose settings are open.
+    pub(crate) fn fill_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let launcher = self.launcher.read(cx);
+        let (Page::Server(id), Tab::Settings) = (launcher.page().clone(), launcher.tab()) else {
+            self.server.settings.fields = None;
+            self.server.settings.moved = None;
+            return;
+        };
+        let has = self.server.settings.fields.as_ref();
+        if has.is_some_and(|fields| fields.of == id) {
+            return;
+        }
+        self.server.settings.moved = None;
+        let shown = launcher.shown();
+        let Some((own, pack)) = shown
+            .of
+            .get(&id)
+            .and_then(|of| Some((of.own.clone(), of.pack.clone()?)))
+        else {
+            // What is recommended is not known yet.
+            self.server.settings.fields = None;
+            return;
+        };
+        let memory = own.memory_mb.unwrap_or(pack.memory_mb);
+        let max = most(shown.memory_mb).max(memory);
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(LEAST.min(memory) as f32)
+                .max(max as f32)
+                .step(STEP as f32)
+                .default_value(memory as f32)
+        });
+        let typed = own.jvm.unwrap_or_else(|| as_typed(&pack.jvm));
+        let jvm = cx.new(|cx| InputState::new(window, cx).default_value(typed));
+        let of = id.clone();
+        let slid = cx.subscribe(&slider, move |shell, _, event: &SliderEvent, cx| {
+            // While it is dragged only the number beside it follows.
+            if let SliderEvent::Release(value) = event {
+                let mb = value.end().round() as u32;
+                let own = (mb != pack.memory_mb).then_some(mb);
+                shell.launcher.read(cx).desk().set_memory(&of, own);
+            }
+            cx.notify();
+        });
+        let of = id.clone();
+        let written = cx.subscribe(&jvm, move |shell, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let typed = input.read(cx).value().trim().to_string();
+            let unclosed = split_args(&typed).is_err();
+            if let Some(fields) = &mut shell.server.settings.fields {
+                fields.unclosed = unclosed;
+            }
+            if !unclosed {
+                let desk = shell.launcher.read(cx).desk().clone();
+                let recommended = shell.recommended_jvm(&of, cx);
+                desk.set_jvm(&of, (typed != recommended).then_some(typed));
+            }
+            cx.notify();
+        });
+        self.server.settings.fields = Some(Fields {
+            of: id,
+            memory: slider,
+            jvm,
+            unclosed: false,
+            _heard: [slid, written],
+        });
+    }
+
+    fn recommended_jvm(&self, id: &Id, cx: &App) -> String {
+        let pack = self.shown(cx).of.get(id).and_then(|of| of.pack.as_ref());
+        pack.map(|pack| as_typed(&pack.jvm)).unwrap_or_default()
+    }
+
+    pub(crate) fn own_settings(
+        &self,
+        id: &Id,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = self.shown(cx);
+        let Some(of) = shown.of.get(id) else {
+            return div().into_any_element();
+        };
+        let recommended = of.pack.as_ref().map(|pack| pack.memory_mb);
+        let folder = shown_folder(of);
+        let busy = busy(shown, id);
+        let fields = self.server.settings.fields.as_ref();
+        let fields = fields.filter(|fields| fields.of == *id);
+        let memory = fields.map(|fields| {
+            let now = fields.memory.read(cx).value().end().round() as u32;
+            let control = div()
+                .w(size::FORM_CONTROL)
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(size::FORM_GAP)
+                .child(div().flex_1().child(slider(&fields.memory, "메모리")))
+                .child(
+                    div()
+                        .w(size::SLIDER_VALUE)
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .tabular()
+                        .child(said("memory-now", gigabytes(now))),
+                );
+            let recommended = recommended.map(|mb| {
+                caption(said(
+                    "memory-recommended",
+                    format!("추천 {}", gigabytes(mb)),
+                ))
+            });
+            setting("메모리", recommended, Some(control))
+        });
+        let jvm = fields.map(|fields| {
+            let field = text_input(&fields.jvm, "JVM 옵션", Surface::Card).mono();
+            let field = match fields.unclosed {
+                true => field.invalid("따옴표를 닫아 주세요"),
+                false => field,
+            };
+            let control = div().w(size::FORM_CONTROL).flex_none().child(field);
+            setting("JVM 옵션", None, Some(control))
+        });
+        let reasoned = |button: mcsm_ui::controls::Btn| match busy {
+            Some(why) => button.disabled(true).reason(why),
+            None => button,
+        };
+        let (opened, picked, out) = (id.clone(), id.clone(), id.clone());
+        let folder_buttons = div()
+            .flex()
+            .flex_none()
+            .gap(size::CONTROL_GAP)
+            .child(
+                button("open-folder", "열기", BtnStyle::Secondary)
+                    .name("게임 폴더 열기")
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.launcher.read(cx).desk().open_folder(&opened);
+                    })),
+            )
+            .child(reasoned(
+                button("change-folder", "바꾸기", BtnStyle::Secondary)
+                    .name("게임 폴더 바꾸기")
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.pick_folder(&picked, cx))),
+            ));
+        let moved = self.server.settings.moved.as_ref();
+        let moved = moved.filter(|(of, _)| of == id).map(|(_, moved)| *moved);
+        let said_of_it = match moved {
+            Some(Moved::No) => Some(("빈 폴더를 고르세요", color::FAIL)),
+            Some(Moved::LeftSome) => Some(("전에 쓰던 폴더의 파일은 그대로 남습니다", color::DIM)),
+            Some(Moved::Done) | None => None,
+        };
+        let path = div()
+            .text_color(color::DIM)
+            .child(cut("game-folder", folder, PATH, false));
+        let below = [path].into_iter().chain(
+            said_of_it.map(|(said_, ink)| caption(said("folder-said", said_)).text_color(ink)),
+        );
+        let folder = setting(said("folder", "게임 폴더"), below, Some(folder_buttons));
+        let take_out = reasoned(
+            button("take-out", "서버 빼기", BtnStyle::Secondary).on_click(cx.listener(
+                move |shell, _, window, cx| {
+                    shell.ask_to_take_out(&out, window, cx);
+                },
+            )),
+        );
+        let take_out = setting("서버 빼기", None, Some(take_out));
+        let rows = div()
+            .id("own-settings")
+            .overflow_y_scroll()
+            .track_scroll(&self.server.settings.scroll)
+            .child(
+                card()
+                    .px(size::FORM_PAD_X)
+                    .py(size::FORM_PAD_Y)
+                    .children(memory)
+                    .children(jvm)
+                    .child(folder)
+                    .child(take_out),
+            );
+        with_scrollbar(
+            rows,
+            "own-settings-bar",
+            &self.server.settings.scroll,
+            gpui_kit::Pixels::ZERO,
+        )
+        .flex_shrink(1.)
+        .into_any_element()
+    }
+
+    fn pick_folder(&mut self, id: &Id, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("고르기".into()),
+        });
+        let (desk, id) = (self.launcher.read(cx).desk().clone(), id.clone());
+        cx.spawn(async move |shell, cx| {
+            let Ok(Ok(Some(folders))) = picked.await else {
+                return;
+            };
+            let Some(folder) = folders.into_iter().next() else {
+                return;
+            };
+            let moved = desk.set_folder(&id, folder).await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.server.settings.moved = Some((id, moved));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ask_to_take_out(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.shown(cx).name(id).to_string();
+        let bin = cx.new(|_| false);
+        let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
+        let (launcher, id) = (self.launcher.clone(), id.clone());
+        dialog(format!("‘{name}’ 서버를 뺄까요?"))
+            .body(move |_, cx| {
+                let ticked = ticked.clone();
+                checkbox(
+                    "folder-to-bin",
+                    "게임 폴더도 휴지통으로 보내기",
+                    *ticked.read(cx),
+                )
+                .on_change(move |on, window, cx| {
+                    ticked.update(cx, |bin, _| *bin = on);
+                    window.refresh();
+                })
+            })
+            .live_action(
+                move |cx| {
+                    let word = match *word.read(cx) {
+                        true => "서버 빼고 폴더 보내기",
+                        false => "빼기",
+                    };
+                    (word.into(), true)
+                },
+                BtnStyle::Primary,
+                move |window, cx| {
+                    let bin = *answer.read(cx);
+                    let desk = launcher.read(cx).desk().clone();
+                    // A game may have come up since it was asked.
+                    if busy(launcher.read(cx).shown(), &id).is_some() {
+                        return true;
+                    }
+                    desk.take_out(&id, bin);
+                    // Of the folder the desk tells itself, once it is gone. It does not
+                    // come back with the server, so neither is offered.
+                    if !bin {
+                        let id = id.clone();
+                        toast(format!("{} 뺐습니다", with(&name, "을", "를")))
+                            .action("되돌리기", move |_, _| desk.put_back(&id))
+                            .show(window, cx);
+                    }
+                    true
+                },
+            )
+            .open(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_range_leaves_windows_its_memory() {
+        assert_eq!(most(16384), 14336);
+        assert_eq!(most(2048), LEAST);
+        assert_eq!(most(0), 6144);
+        assert_eq!(
+            (gigabytes(8192), gigabytes(1536)),
+            ("8 GB".into(), "1.5 GB".into())
+        );
+    }
+
+    #[test]
+    fn an_option_with_a_space_is_shown_as_it_is_typed() {
+        let options = ["-Xshare:auto".to_string(), "-Dname=a b".to_string()];
+        let typed = as_typed(&options);
+        assert_eq!(typed, "-Xshare:auto \"-Dname=a b\"");
+        assert_eq!(split_args(&typed).unwrap(), options);
+    }
+
+    #[test]
+    fn a_folder_of_the_launcher_is_told_without_the_name_of_the_user() {
+        let mut of = Of {
+            folder: r"C:\Users\hong\AppData\Local\oli-launcher\games\0101-lab".into(),
+            ..Of::default()
+        };
+        assert_eq!(
+            shown_folder(&of),
+            r"%LOCALAPPDATA%\oli-launcher\games\0101-lab"
+        );
+        of.own.folder = Some(r"D:\games\lab".into());
+        assert_eq!(shown_folder(&of), r"D:\games\lab");
+    }
+}

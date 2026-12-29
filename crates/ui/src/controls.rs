@@ -144,6 +144,9 @@ pub struct Btn {
     icon: Option<IconName>,
     small: bool,
     compact: bool,
+    large: bool,
+    width: Option<Pixels>,
+    says: bool,
     on_raised: bool,
     disabled: bool,
     selected: bool,
@@ -165,6 +168,9 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         icon: None,
         small: false,
         compact: false,
+        large: false,
+        width: None,
+        says: false,
         on_raised: false,
         disabled: false,
         selected: false,
@@ -199,6 +205,25 @@ impl Btn {
     /// For a button in a line of a list or in a card of one line.
     pub fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// For the big button of the launcher.
+    pub fn large(mut self) -> Self {
+        self.large = true;
+        self
+    }
+
+    /// So wide whatever it says, for buttons one below another.
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// While `says`, it only tells what goes on: it takes no press, and is not
+    /// dimmed, as it is to be read.
+    pub fn says(mut self, says: bool) -> Self {
+        self.says = says;
         self
     }
 
@@ -283,7 +308,9 @@ impl RenderOnce for Btn {
             BtnStyle::Secondary => (color::RAISED, color::OVER, color::TEXT, text::LABEL),
             BtnStyle::Danger => (color::FAIL_BG, color::FAIL_BG, color::FAIL, text::LABEL),
         };
-        let (height, padding, corner) = if self.small {
+        let (height, padding, corner) = if self.large {
+            (size::LAUNCHER_BUTTON, size::CONTROL_PAD, radius::CONTROL)
+        } else if self.small {
             (size::CONTROL_SMALL, size::CONTROL_SMALL_PAD, radius::BADGE)
         } else if self.compact {
             (
@@ -295,7 +322,8 @@ impl RenderOnce for Btn {
             (size::CONTROL, size::CONTROL_PAD, radius::CONTROL)
         };
 
-        let disabled = self.disabled || self.turns.is_some();
+        let disabled = self.disabled || self.says || self.turns.is_some();
+        let dimmed = self.disabled || self.turns.is_some();
 
         Button::new(self.id)
             .track_focus(&focus)
@@ -313,7 +341,11 @@ impl RenderOnce for Btn {
             .relative()
             .flex_none()
             .h(height)
-            .px(padding)
+            .map(|this| match self.width {
+                Some(width) => this.w(width),
+                None => this.px(padding),
+            })
+            .when(self.large, |this| this.min_w(size::LAUNCHER_BUTTON_WIDTH))
             .gap(size::CONTROL_GAP)
             .rounded(corner)
             .bg(if self.selected { hover } else { background })
@@ -321,13 +353,8 @@ impl RenderOnce for Btn {
             .text_color(front)
             .whitespace_nowrap()
             .hover(move |style| style.bg(hover))
-            .map(|this| {
-                if disabled {
-                    this.opacity(tokens::DISABLED_OPACITY)
-                } else {
-                    this.cursor_pointer()
-                }
-            })
+            .when(dimmed, |this| this.opacity(tokens::DISABLED_OPACITY))
+            .when(!disabled, |this| this.cursor_pointer())
             .when_some(self.reason, |this, reason| {
                 let shown = reason.clone();
                 this.aria_description(reason)

@@ -43,7 +43,7 @@ tracing-subscriber.workspace = true
 # Also where the files of the game may come from.
 url.workspace = true
 uuid.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 zeroize.workspace = true
 # What an installer says of itself, and the code in old libraries.
 zip.workspace = true
