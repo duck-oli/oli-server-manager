@@ -3661,6 +3661,11 @@ fn a_new_name_of_the_world_says_what_a_restart_does(cx: &mut TestAppContext) {
         "{:?}",
         run.names(cx)
     );
+    // Of a name that goes into a folder it is not known whether there is one.
+    for inside in ["worlds/season-2", "worlds\\season-2"] {
+        run.fill(cx, "월드 폴더 이름", inside);
+        assert!(!run.shows(cx, SAID), "{inside}: {:?}", run.names(cx));
+    }
     for same in ["world", ""] {
         run.fill(cx, "월드 폴더 이름", same);
         assert!(!run.shows(cx, SAID), "{same}: {:?}", run.names(cx));

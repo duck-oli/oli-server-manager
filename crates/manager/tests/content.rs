@@ -3711,6 +3711,27 @@ fn the_notice_of_what_was_done_lies_over_no_line(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_notice_of_several_lines_lies_over_no_line_either(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.resize(cx, 940., 600.);
+    let low = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find("content-card").bounds().bottom()
+        })
+    };
+    let before = low(cx);
+    let long = "함께 넣은 라이브러리 이름이 아주 긴 모드, ".repeat(6);
+    run.step(cx, |window, cx| mcsm_ui::toast(long).show(window, cx));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    assert!(notice.size.height > px(60.), "{notice:?}");
+    let card = low(cx);
+    assert!(card <= notice.top(), "{card:?} {notice:?}");
+
+    run.wait(cx, motion::TOAST + Duration::from_millis(500));
+    assert_eq!(low(cx), before);
+}
+
+#[gpui_kit::test]
 fn the_notice_lies_over_no_result_that_was_found(cx: &mut TestAppContext) {
     let run = finding(cx);
     run.resize(cx, 940., 600.);

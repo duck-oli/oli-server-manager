@@ -1174,9 +1174,54 @@ fn a_question_is_not_asked_on_another_page(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
     assert_eq!(limit_of(&run), Some(100));
+    // What was entered is kept, and asked about once the user is back at it.
     run.click(cx, "구동기 설정");
+    assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
     run.part(cx, "백업");
+    assert_eq!(run.value(cx, LIMIT_GB), "10");
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert!(run.shows(cx, &goes(3)), "{:?}", run.names(cx));
+    run.answer(cx, "취소");
     assert_eq!(run.value(cx, LIMIT_GB), "100");
+    assert_eq!(limit_of(&run), Some(100));
+}
+
+#[gpui_kit::test]
+fn a_limit_is_not_lost_by_choosing_another_section(cx: &mut TestAppContext) {
+    let backend = limited(100);
+    backend.hold_total_backup_deletes();
+    backend.set_total_backup_doomed(vec![doomed("oak", 5)]);
+    let run = app_settings_at(cx, backend, "백업");
+    let away_and_back = |cx: &mut TestAppContext| {
+        run.part(cx, "일반");
+        run.backend.release_total_backup_deletes();
+        cx.run_until_parked();
+        assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
+        assert_eq!(limit_of(&run), Some(100));
+        run.part(cx, "백업");
+        assert_eq!(run.value(cx, LIMIT_GB), "10");
+        run.backend.release_total_backup_deletes();
+        cx.run_until_parked();
+    };
+    type_limit(&run, cx, "10");
+    away_and_back(cx);
+    assert!(run.shows(cx, &goes(1)), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, CHANGED));
+
+    // Also after a yes, where something else would go by now.
+    run.backend
+        .set_total_backup_doomed(vec![doomed("oak", 5), doomed("oak", 6)]);
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    away_and_back(cx);
+    assert!(run.shows(cx, CHANGED), "{:?}", run.names(cx));
+    assert!(run.shows(cx, &goes(2)));
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert_eq!(limit_of(&run), Some(10));
 }
 
 #[gpui_kit::test]
@@ -1391,22 +1436,6 @@ fn the_switch_of_staying_awake_is_written_at_once_and_goes_back(cx: &mut TestApp
     run.answer(cx, "닫기");
     assert!(!run.checked(cx, KEEP_AWAKE));
     assert!(!run.backend.settings_now().keep_awake);
-}
-
-#[gpui_kit::test]
-fn a_limit_is_not_asked_about_in_another_part(cx: &mut TestAppContext) {
-    let backend = limited(100);
-    backend.hold_total_backup_deletes();
-    backend.set_total_backup_deletes(3);
-    let run = app_settings_at(cx, backend, "백업");
-    type_limit(&run, cx, "10");
-    run.part(cx, "일반");
-    run.backend.release_total_backup_deletes();
-    cx.run_until_parked();
-    assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
-    assert_eq!(limit_of(&run), Some(100));
-    run.part(cx, "백업");
-    assert_eq!(run.value(cx, LIMIT_GB), "100");
 }
 
 #[gpui_kit::test]

@@ -38,7 +38,7 @@ use mcsm_ui::{
     close_toast, context_menu,
     controls::Btn,
     dialog, focus_mark, icon_button, keyed_focus, layer_open, menu_entry, reveal, switch,
-    tabs as tab_row, toast, toast_up,
+    tabs as tab_row, toast, toast_room,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
     turning, with_scrollbar,
@@ -1785,9 +1785,9 @@ impl Render for ContentPage {
             None => self.lists_view(tab, window, cx),
         };
         // What a notice would lie over ends above it.
-        let under_notice = toast_up(window, cx).then_some(());
-        let room = reveal("content-notice-room", under_notice, |(), _, _| {
-            div().flex_none().h(size::TOAST_ROOM)
+        let under_notice = toast_room(window, cx);
+        let room = reveal("content-notice-room", under_notice, |room, _, _| {
+            div().flex_none().h(room)
         });
         div()
             .track_focus(&self.root)

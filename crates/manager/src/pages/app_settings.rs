@@ -562,10 +562,11 @@ impl AppSettingsPage {
         let page = cx.entity().downgrade();
         side_list("app-parts", &rows, chosen)
             .name(LIST)
-            .on_select(move |ix, _, cx| {
+            .on_select(move |ix, window, cx| {
                 let _ = page.update(cx, |page, cx| {
                     if let Some((part, _)) = PARTS.get(ix) {
                         page.show_part(*part, cx);
+                        page.resume_limit(window, cx);
                     }
                 });
             })

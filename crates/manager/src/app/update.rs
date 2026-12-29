@@ -263,6 +263,10 @@ impl AppModel {
         if self.edited || at_work {
             return Some("파일, 설정, 서버 추가 화면에서 나오면 바꿉니다");
         }
+        // Whatever is typed or chosen in a window would go with it.
+        if mcsm_ui::dialog_is_open(cx) {
+            return Some("열린 창을 닫으면 바꿉니다");
+        }
         if !self.loaded || !self.written() {
             return Some("잠시 뒤 바꿉니다");
         }

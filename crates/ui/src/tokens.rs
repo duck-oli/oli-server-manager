@@ -480,8 +480,10 @@ pub mod size {
     pub const TOAST_PAD_Y: Pixels = px(8.);
     pub const TOAST_PAD_X: Pixels = px(16.);
     pub const TOAST_GAP: Pixels = px(14.);
-    /// What a page leaves free at its bottom while a notice is up: the notice
-    /// is 44 high and stands `TOAST_BOTTOM` above the window's edge, the page
+    /// A notice of one line.
+    pub const TOAST_LINE: Pixels = px(44.);
+    /// What a page leaves free at its bottom while a notice of one line is up:
+    /// it is 44 high and stands `TOAST_BOTTOM` above the window's edge, the page
     /// ends `PAGE_PAD_BOTTOM` above it, and 8 stay between them.
     pub const TOAST_ROOM: Pixels = px(26. + 44. + 8. - 24.);
     pub const TOOLTIP_PAD_X: Pixels = px(8.);

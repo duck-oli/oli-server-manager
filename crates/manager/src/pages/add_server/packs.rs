@@ -599,6 +599,9 @@ impl AddServerPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.fill_pack(form, window, cx);
+        if let Some(scroll) = self.packs.as_ref().map(|view| view.scroll.clone()) {
+            self.follow_focus(scroll, window, cx);
+        }
         let failed = progress::failed_note(self, cx);
         let arrived = self.arrived;
         let Some(view) = &self.packs else {
@@ -901,7 +904,7 @@ impl AddServerPage {
         let kind = of_pack("pack-kind", kind);
         let loader = of_pack("pack-loader-of", loader.into_any_element());
         let game = of_pack("pack-game", game);
-        Some(vec![
+        let rows = [
             row("pack-version-row", version),
             row("pack-own-row", own),
             kind,
@@ -909,7 +912,14 @@ impl AddServerPage {
             game,
             row("pack-name-row", name),
             row("pack-memory-row", memory),
-        ])
+        ];
+        // Each in a place that knows when the keyboard is in it, as the rows of
+        // the other form are.
+        let rows = rows.into_iter().zip(&self.rows);
+        Some(
+            rows.map(|(row, focus)| div().track_focus(focus).child(row).into_any_element())
+                .collect(),
+        )
     }
 
     fn pack_kind_row(
