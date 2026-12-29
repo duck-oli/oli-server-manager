@@ -2874,7 +2874,12 @@ async fn a_download_of_a_game_that_broke_is_sized_for_the_game_there_is_now() {
         world.rest().await;
         let line = world.line("lab");
         let sizing = Big::Sizing { early: false };
-        assert_eq!((line.big, &*line.aside), (sizing, ""), "{at}");
+        // The grey button is told why, and no size of the game before.
+        assert_eq!(
+            (line.big, &*line.aside),
+            (sizing, "파일 크기 확인 중"),
+            "{at}"
+        );
         assert!(!line.text.contains("5 B"), "{}", line.text);
         world.fake.let_on();
         world.rest().await;
