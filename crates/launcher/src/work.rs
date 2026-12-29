@@ -152,6 +152,9 @@ struct Inner {
     /// Where the games of servers are that are gone, of which nothing else is kept: no
     /// other server gets one of them.
     gone: Mutex<HashMap<Id, PathBuf>>,
+    /// Held while the account is asked for by itself, so that only one that was given up
+    /// can be ahead of the next.
+    asking: tokio::sync::Mutex<()>,
     /// The folder of downloads as it was walked through last, and when.
     walked: tokio::sync::Mutex<Option<(Instant, Arc<web_files::Listed>)>>,
     /// Ends all that goes on by itself.
@@ -323,6 +326,7 @@ impl Work {
             seen: watch::Sender::default(),
             front: watch::Sender::default(),
             gone: Mutex::default(),
+            asking: tokio::sync::Mutex::default(),
             walked: tokio::sync::Mutex::default(),
             stop: CancellationToken::new(),
         });
@@ -1925,12 +1929,13 @@ impl Inner {
     /// Asks once more whether the account is let in, where it could not be told. What was
     /// to be done goes on only if it is of the server `of`, where the friend asks.
     fn ask_the_account(self: &Arc<Self>, of: Option<&Id>) {
+        let cancel = self.stop.child_token();
         let number = {
             let mut state = lock(&self.state);
             state.then.take_if(|then| Some(&then.id) != of);
             state.number += 1;
             let number = state.number;
-            let asked = (number, self.stop.child_token());
+            let asked = (number, cancel.clone());
             if let Some((_, before)) = state.signing.replace(asked) {
                 before.cancel();
             }
@@ -1938,7 +1943,13 @@ impl Inner {
             number
         };
         self.goes_on(|inner| async move {
+            // One that is given up while it waits is never asked. One that has begun goes
+            // to its end: what it brings of the account is kept.
+            let Some(asking) = cancel.run_until_cancelled(inner.asking.lock()).await else {
+                return;
+            };
             let session = inner.hands.session().await;
+            drop(asking);
             let mut state = lock(&inner.state);
             // The friend may have signed out or in anew by now.
             if state.signing.take_if(|(one, _)| *one == number).is_none() {
@@ -2439,9 +2450,13 @@ impl Desk for Work {
         let mut state = lock(&self.0.state);
         if closed {
             // What is waited for is given up with the window, also what a wait does
-            // just now.
-            state.waits.clear();
+            // just now. A file that is there goes in all the same, and what comes of it
+            // has to be told: until then its line has no button.
             self.0.change(|shown| {
+                state.waits.retain(|id, _| {
+                    let hand = shown.of.get(id).and_then(|of| of.hand.as_ref());
+                    hand.is_some_and(|hand| matches!(hand.stage, HandStage::Came(_)))
+                });
                 for of in shown.of.values_mut() {
                     of.hand.take_if(|hand| hand.stage == HandStage::Waiting);
                 }
