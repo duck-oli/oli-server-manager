@@ -835,7 +835,11 @@ impl Hands for Real {
     }
 
     async fn free(&self) -> Option<u64> {
-        let folder = self.paths.root.clone();
+        // Where the game files, Java and the cache go, which need not be the drive of
+        // what the launcher keeps. One that is not made yet is asked by what it is in.
+        let place = self.paths.place.clone();
+        let there = place.ancestors().find(|folder| folder.exists());
+        let folder = there.unwrap_or(&place).to_path_buf();
         blocking(move || mcsm_core::metrics::drive_free(&folder))
             .await
             .flatten()
