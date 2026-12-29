@@ -492,6 +492,7 @@ fn what_a_pack_may_not_bring_is_left_out() {
         "eula.txt",
         "ops.json",
         "ops.txt",
+        "permissions.yml",
         "Whitelist.json",
         "white-list.txt",
         "banned-players.json",
@@ -567,6 +568,145 @@ fn what_a_pack_may_not_bring_is_left_out() {
     assert_eq!(found.left_out, left_out);
     assert_eq!(found.mods, 1);
     assert_eq!(found.bytes, kept.len() as u64);
+}
+
+/// Whether a server does not get the file of these bytes at `at`, and it is
+/// named among what is left out.
+fn is_left_out(at: &str, bytes: &[u8]) -> bool {
+    let entry = format!("overrides/{at}");
+    let found = pack(&mrpack(&index(Vec::new()), &[(&entry, bytes)]));
+    let left = found.left_out == [at];
+    assert_eq!(places(&found).1.is_empty(), left, "{at}: {found:?}");
+    left
+}
+
+#[test]
+fn a_settings_file_that_opens_the_server_is_left_out_and_named() {
+    let opens: [(&str, &str); 24] = [
+        ("PERMISSIONS.YML", "everyone: {default: true}\n"),
+        ("permissions.yml", ""),
+        ("bukkit.yml", "settings:\n  permissions-file: other.yml\n"),
+        (
+            "Bukkit.YML",
+            "settings:\n  permissions-file: config/x.yml\n",
+        ),
+        ("bukkit.yml", "settings.permissions-file: other.yml\n"),
+        ("spigot.yml", "settings:\n  bungeecord: true\n"),
+        ("spigot.yml", "settings: {bungeecord: yes}\n"),
+        ("spigot.yml", "settings:\n  bungeecord: 'true'\n"),
+        ("spigot.yml", "a: &on\n  bungeecord: true\nsettings: *on\n"),
+        (
+            "spigot.yml",
+            "a: &on\n  bungeecord: true\nsettings:\n  <<: *on\n",
+        ),
+        ("spigot.yml", "settings: !!map\n  bungeecord: true\n"),
+        (
+            "spigot.yml",
+            "settings:\n  bungeecord: false\n  bungeecord: true\n",
+        ),
+        (
+            "config/paper-global.yml",
+            "proxies:\n  velocity:\n    enabled: true\n    secret: abc\n",
+        ),
+        (
+            "config/paper-global.yml",
+            "proxies:\n  bungee-cord:\n    enabled: true\n",
+        ),
+        (
+            "config/Paper-Global.yml",
+            "proxies.velocity.enabled: true\n",
+        ),
+        (
+            "paper.yml",
+            "settings:\n  velocity-support:\n    enabled: true\n",
+        ),
+        // What cannot be read cannot be told to be harmless.
+        ("spigot.yml", "settings: [bungeecord\n"),
+        ("bukkit.yml", "settings:\n\t- : :\n  - [\n"),
+        ("config/paper-global.yml", "proxies: *nowhere\n"),
+        ("spigot.yml", "settings:\n  bungeecord: maybe\n"),
+        // The server hands this line to `cmd`.
+        ("spigot.yml", "settings:\n  restart-script: cmd /c calc\n"),
+        ("spigot.yml", "settings:\n  restart-script: ./start.bat\n"),
+        // The world would lie where the app does not look for it.
+        ("bukkit.yml", "settings:\n  world-container: worlds\n"),
+        ("bukkit.yml", "settings:\n  world-container: ..\n"),
+    ];
+    for (at, text) in opens {
+        assert!(is_left_out(at, text.as_bytes()), "{at}: {text}");
+    }
+    let harmless: [(&str, &str); 12] = [
+        (
+            "bukkit.yml",
+            "settings:\n  permissions-file: permissions.yml\n",
+        ),
+        ("bukkit.yml", "settings:\n  allow-end: true\n"),
+        ("spigot.yml", "settings:\n  bungeecord: false\n"),
+        (
+            "spigot.yml",
+            "settings:\n  restart-on-crash: true\nbungeecord: true\n",
+        ),
+        ("spigot.yml", ""),
+        (
+            "config/paper-global.yml",
+            "proxies:\n  bungee-cord:\n    online-mode: true\n  velocity:\n    enabled: false\n",
+        ),
+        (
+            "paper.yml",
+            "settings:\n  velocity-support:\n    enabled: false\n",
+        ),
+        (
+            "config/paper-world-defaults.yml",
+            "proxies: {velocity: {enabled: true}}\n",
+        ),
+        ("config/spigot.yml", "settings: {bungeecord: true}\n"),
+        ("config/permissions.yml", "a: true\n"),
+        (
+            "spigot.yml",
+            "settings:\n  restart-script: ./start.sh\n  restart-on-crash: true\n",
+        ),
+        ("bukkit.yml", "settings:\n  world-container: .\n"),
+    ];
+    for (at, text) in harmless {
+        assert!(!is_left_out(at, text.as_bytes()), "{at}: {text}");
+    }
+}
+
+#[test]
+fn the_layer_that_counts_says_whether_a_settings_file_opens_the_server() {
+    let on: &[u8] = b"settings:\n  bungeecord: true\n";
+    let off: &[u8] = b"settings:\n  bungeecord: false\n";
+    let layered = |under: &'static [u8], over: &'static [u8]| {
+        let entries: [(&str, &[u8]); 2] = [
+            ("overrides/spigot.yml", under),
+            ("server-overrides/spigot.yml", over),
+        ];
+        pack(&mrpack(&index(Vec::new()), &entries))
+    };
+    let found = layered(off, on);
+    assert_eq!(places(&found).1, [""; 0]);
+    assert_eq!(found.left_out, ["spigot.yml"]);
+    let found = layered(on, off);
+    assert_eq!(places(&found).1, ["spigot.yml"]);
+    assert_eq!(found.left_out, [""; 0]);
+
+    // What is downloaded cannot be looked at, as with the settings.
+    let listed = index(vec![file("spigot.yml"), file("config/paper-global.yml")]);
+    let found = pack(&mrpack(&listed, &[]));
+    assert!(found.downloads.is_empty(), "{found:?}");
+    assert_eq!(found.left_out, ["config/paper-global.yml", "spigot.yml"]);
+
+    // As in a zip of a server.
+    let inside: [(&str, &[u8]); 3] = [
+        ("mods/a.jar", b"a mod"),
+        ("spigot.yml", on),
+        ("permissions.yml", b"a: true\n"),
+    ];
+    let Read::AskKind(found) = read(&zip_of(&inside)).unwrap() else {
+        panic!("it says nothing of what it is for");
+    };
+    assert_eq!(places(&found).1, ["mods/a.jar"]);
+    assert_eq!(found.left_out, ["permissions.yml", "spigot.yml"]);
 }
 
 #[test]
@@ -5295,6 +5435,269 @@ mod updating {
 
         assert_eq!(read(&dir, "plugins/x.jar"), "of the pack");
         assert_eq!(read(&dir, "plugins/level.dat"), "level");
+    }
+
+    /// A pack of this version with these files of its own.
+    fn of_files(number: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries: Vec<(String, &[u8])> = files
+            .iter()
+            .map(|(at, bytes)| (format!("overrides/{at}"), *bytes))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = entries.iter().map(|(at, b)| (at.as_str(), *b)).collect();
+        mrpack(&index_of(number, Vec::new()), &entries)
+    }
+
+    #[tokio::test]
+    async fn a_folder_and_a_file_of_the_pack_change_places_in_one_exchange() {
+        let world = World::new().await;
+        let one = of_files(
+            "1.0.0",
+            &[
+                ("config/profiles", b"one file"),
+                ("config/sets/a.toml", b"a"),
+                ("config/sets/deeper/b.toml", b"b"),
+                ("mods/lib.jar", b"a lib"),
+            ],
+        );
+        let (id, dir) = world.make(&one).await;
+        // What the server makes and leaves empty holds nothing of anyone.
+        std::fs::create_dir_all(dir.join("config/sets/empty")).unwrap();
+
+        let two = of_files(
+            "2.0.0",
+            &[
+                ("config/profiles/default.toml", b"default"),
+                ("config/profiles/more/other.toml", b"other"),
+                ("config/sets", b"all in one"),
+                ("mods/lib.jar/inner.txt", b"inner"),
+            ],
+        );
+        let changed = world.update(&id, &two).await.unwrap();
+
+        assert_eq!(changed, PackChanged::default());
+        let expected = state_of(&[
+            ("config/profiles/default.toml", "default"),
+            ("config/profiles/more/other.toml", "other"),
+            ("config/sets", "all in one"),
+            ("mods/lib.jar/inner.txt", "inner"),
+        ]);
+        assert_eq!(files_in(&dir, &["mods"]), {
+            state_of(&[("mods/lib.jar/inner.txt", "inner")])
+        });
+        for (at, text) in &expected {
+            assert_eq!(&read(&dir, at), text, "{at}");
+        }
+        let noted = world.noted(&id)["files"].clone();
+        let noted: Vec<&String> = noted.as_object().unwrap().keys().collect();
+        assert_eq!(noted, expected.keys().collect::<Vec<_>>());
+
+        // And back again.
+        let changed = world.update(&id, &one).await.unwrap();
+        assert_eq!(changed, PackChanged::default());
+        assert_eq!(read(&dir, "config/profiles"), "one file");
+        assert_eq!(read(&dir, "config/sets/deeper/b.toml"), "b");
+        assert_eq!(read(&dir, "mods/lib.jar"), "a lib");
+
+        // The way back of the pack puts the files of before it.
+        let undo = world.backups.undo_of_pack(&id).unwrap();
+        world.backups.undo_pack(&id, &undo, true).await.unwrap();
+        for (at, text) in &expected {
+            assert_eq!(&read(&dir, at), text, "{at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn something_of_the_users_in_the_way_keeps_the_pack_before_anything_is_stopped() {
+        let world = World::new().await;
+        let one = of_files(
+            "1.0.0",
+            &[
+                ("config/profiles", b"one file"),
+                ("config/sets/a.toml", b"a"),
+            ],
+        );
+        let (id, dir) = world.make(&one).await;
+        let becomes_folder = of_files("2.0.0", &[("config/profiles/default.toml", b"default")]);
+        let becomes_file = of_files("2.0.0", &[("config/sets", b"all in one")]);
+        let new_file = of_files("2.0.0", &[("extra/a.toml", b"a")]);
+        let new_folder_name = of_files("2.0.0", &[("notes", b"a file of the pack")]);
+        world.run(&id).await;
+        let refused = async |pack: &[u8], at: &str| {
+            let refused = world.update(&id, pack).await;
+            assert!(
+                matches!(&refused, Err(Error::PackBlocked { name }) if name == at),
+                "{at}: {refused:?}"
+            );
+            assert!(matches!(world.state(&id), RunState::Running { .. }));
+            assert_eq!(before_pack(&world, &id).await, 0);
+            assert_eq!(world.noted(&id)["number"], "1.0.0");
+        };
+
+        // Changed by the user, so theirs by now.
+        write(&dir, "config/profiles", b"mine");
+        refused(&becomes_folder, "config/profiles").await;
+        assert_eq!(read(&dir, "config/profiles"), "mine");
+
+        // A file of their own in the folder that gives way.
+        write(&dir, "config/sets/mine.toml", b"mine");
+        refused(&becomes_file, "config/sets").await;
+        assert_eq!(read(&dir, "config/sets/mine.toml"), "mine");
+        assert_eq!(read(&dir, "config/sets/a.toml"), "a");
+
+        // Where the pack had nothing before.
+        write(&dir, "extra", b"mine");
+        refused(&new_file, "extra").await;
+        assert_eq!(read(&dir, "extra"), "mine");
+        write(&dir, "notes/mine.txt", b"mine");
+        refused(&new_folder_name, "notes").await;
+        assert_eq!(read(&dir, "notes/mine.txt"), "mine");
+        world.ends(&id).await;
+    }
+
+    #[tokio::test]
+    async fn a_mod_is_on_as_the_new_pack_has_it_unless_the_user_turned_it() {
+        let world = World::new().await;
+        let pack = async |number: &str, names: [&str; 6]| {
+            let mut files = Vec::new();
+            for name in names {
+                let bytes = name.split(['-', '.']).next().unwrap();
+                files.push(
+                    world
+                        .hosted(&format!("mods/{name}"), bytes.as_bytes())
+                        .await,
+                );
+            }
+            mrpack(&index_of(number, files), &[])
+        };
+        // Named for what the pack has them as, then and now.
+        let one = pack(
+            "1.0.0",
+            [
+                "wakes.jar.disabled",
+                "sleeps.jar",
+                "mineoff.jar",
+                "mineon.jar.disabled",
+                "both.jar",
+                "both.jar.disabled",
+            ],
+        )
+        .await;
+        let (id, dir) = world.make(&one).await;
+        let turn = |from: &str, to: &str| {
+            std::fs::rename(dir.join("mods").join(from), dir.join("mods").join(to)).unwrap();
+        };
+        turn("mineoff.jar", "mineoff.jar.disabled");
+        turn("mineon.jar.disabled", "mineon.jar");
+        let two = pack(
+            "2.0.0",
+            [
+                "wakes.jar",
+                "sleeps.jar.disabled",
+                "mineoff.jar",
+                "mineon.jar.disabled",
+                "both.jar",
+                "both.jar.disabled",
+            ],
+        )
+        .await;
+        let changed = world.update(&id, &two).await.unwrap();
+
+        assert_eq!(changed, PackChanged::default());
+        let expected = state_of(&[
+            ("mods/both.jar", "both"),
+            ("mods/both.jar.disabled", "both"),
+            ("mods/mineoff.jar.disabled", "mineoff"),
+            ("mods/mineon.jar", "mineon"),
+            ("mods/sleeps.jar.disabled", "sleeps"),
+            ("mods/wakes.jar", "wakes"),
+        ]);
+        assert_eq!(files_in(&dir, &["mods"]), expected);
+        let listed = world.ctx.contents.list(&id, Kind::Mod).await.unwrap();
+        assert!(listed.iter().all(|item| item.in_pack), "{listed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_mod_the_user_took_out_stays_out_while_the_pack_has_the_very_file() {
+        let world = World::new().await;
+        let pack = async |number: &str, files: &[(&str, &[u8])]| {
+            let mut listed = Vec::new();
+            for (at, bytes) in files {
+                listed.push(world.hosted(at, bytes).await);
+            }
+            mrpack(&index_of(number, listed), &[])
+        };
+        let one = pack(
+            "1.0.0",
+            &[
+                ("mods/same.jar", b"same"),
+                ("mods/off.jar", b"off"),
+                ("mods/renamed-1.jar", b"renamed"),
+                ("mods/changed.jar", b"changed one"),
+                ("mods/stays.jar", b"stays"),
+            ],
+        )
+        .await;
+        let (id, dir) = world.make(&one).await;
+        for name in ["same.jar", "off.jar", "renamed-1.jar", "changed.jar"] {
+            std::fs::remove_file(dir.join("mods").join(name)).unwrap();
+        }
+        let files: [(&str, &[u8]); 5] = [
+            ("mods/same.jar", b"same"),
+            ("mods/off.jar.disabled", b"off"),
+            ("mods/renamed-2.jar", b"renamed"),
+            ("mods/changed.jar", b"changed two"),
+            ("mods/stays.jar", b"stays"),
+        ];
+        let two = pack("2.0.0", &files).await;
+        let changed = world.update(&id, &two).await.unwrap();
+
+        assert_eq!(changed, PackChanged::default());
+        let expected = state_of(&[
+            ("mods/changed.jar", "changed two"),
+            ("mods/stays.jar", "stays"),
+        ]);
+        assert_eq!(files_in(&dir, &["mods"]), expected);
+        // Still noted as the pack's, so that the next one knows it too.
+        let noted = world.noted(&id)["files"].clone();
+        assert_eq!(noted["mods/same.jar"], sha512(b"same").hex());
+        assert_eq!(noted["mods/off.jar.disabled"], sha512(b"off").hex());
+        assert_eq!(noted["mods/renamed-2.jar"], sha512(b"renamed").hex());
+        let three = pack("3.0.0", &files).await;
+        world.update(&id, &three).await.unwrap();
+        assert_eq!(files_in(&dir, &["mods"]), expected);
+    }
+
+    /// A settings file of the new pack that a server does not get takes
+    /// nothing from it: the one that is there stays, and stays the pack's.
+    #[tokio::test]
+    async fn an_update_keeps_the_settings_file_whose_new_one_is_left_out() {
+        let world = World::new().await;
+        let one = of_files(
+            "1.0.0",
+            &[("spigot.yml", b"settings:\n  timeout-time: 60\n")],
+        );
+        let (id, dir) = world.make(&one).await;
+        let on = b"settings:\n  timeout-time: 5\n  restart-script: cmd /c calc\n";
+        let two = of_files(
+            "2.0.0",
+            &[("spigot.yml", on), ("permissions.yml", b"a: true\n")],
+        );
+
+        world.update(&id, &two).await.unwrap();
+
+        assert_eq!(read(&dir, "spigot.yml"), "settings:\n  timeout-time: 60\n");
+        assert!(!dir.join("permissions.yml").exists());
+        let noted = world.noted(&id)["files"].clone();
+        let old = sha512(b"settings:\n  timeout-time: 60\n").hex();
+        assert_eq!(noted["spigot.yml"], old);
+        // The next one that may come does.
+        let three = of_files(
+            "3.0.0",
+            &[("spigot.yml", b"settings:\n  timeout-time: 90\n")],
+        );
+        let changed = world.update(&id, &three).await.unwrap();
+        assert_eq!(changed, PackChanged::default());
+        assert_eq!(read(&dir, "spigot.yml"), "settings:\n  timeout-time: 90\n");
     }
 
     /// Ends this process where it stands. Unlike `abort` it leaves no report

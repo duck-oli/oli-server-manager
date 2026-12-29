@@ -299,6 +299,11 @@ pub fn explain(e: &Error) -> Notice {
             format!("{}이(가) 이미 있습니다.", file_name(name)),
             "다른 이름을 적으세요.",
         ),
+        // With the whole place: it can be deep below the server folder.
+        Error::PackBlocked { name } => Notice::new(
+            format!("{name}이(가) 이미 있습니다."),
+            "이름을 바꾸거나 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+        ),
         Error::Locked { name, reason } => {
             let name = file_name(name);
             match reason {

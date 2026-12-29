@@ -2427,6 +2427,7 @@ fn again(error: &Error) -> Error {
         Error::WorldLoadsPrograms(name) => Error::WorldLoadsPrograms(name.clone()),
         Error::InUse { name } => Error::InUse { name: name.clone() },
         Error::Exists { name } => Error::Exists { name: name.clone() },
+        Error::PackBlocked { name } => Error::PackBlocked { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },
         Error::Changed { name } => Error::Changed { name: name.clone() },
         Error::CoreChangeRefused(why) => Error::CoreChangeRefused(why.clone()),

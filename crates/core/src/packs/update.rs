@@ -459,6 +459,8 @@ struct Fetched {
     projects: HashMap<String, String>,
     /// What the pack says of `server.properties`, as far as a pack may.
     said: BTreeMap<String, String>,
+    /// What the pack holds that a server does not get: what is there stays.
+    left_out: Vec<String>,
     /// How much the pack takes in the folder of the server.
     bytes: u64,
 }
@@ -898,6 +900,7 @@ async fn fetch(
         files,
         projects,
         said,
+        left_out: pack.left_out.clone(),
         bytes: pack.bytes,
     })
 }
@@ -996,6 +999,11 @@ fn updated(
             refuse_folders(&resolved(&server.dir)?, &ready.list)?;
             can_start(server, &ready.launch)?;
         }
+        // Nothing of the user's may be where a file of the new pack goes.
+        let root = resolved(&server.dir)?;
+        let worlds = worlds_of(&root, server, &had)?;
+        let is_left = |at: &str| is_in(&worlds, at) || is_settings(at) || is_refused(at);
+        turns(&root, &had, is_left, job)?;
         check_rooms(this, server, &had, kept_room(server, &had))
     })?;
     drop(contents.refuse_waiting(id)?);
@@ -1035,6 +1043,154 @@ fn updated(
     }
     tracing::info!(server = %id, "the modpack is updated");
     Ok(changed)
+}
+
+/// Whether the place `at` is below one of these folders, which are named in
+/// small letters.
+fn is_in(folders: &[String], at: &str) -> bool {
+    let at = at.to_lowercase();
+    let below = |folder: &String| {
+        at.strip_prefix(folder.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    folders.iter().any(below)
+}
+
+/// The folders of the worlds of the server, in small letters: nothing in them
+/// is touched. The one the settings name, with the Nether and the End beside
+/// it, every folder right in the server folder that holds a world, and what
+/// either pack names as its world.
+fn worlds_of(root: &Path, server: &Server, had: &Fetched) -> Result<Vec<String>> {
+    let settings = config::load(&server.dir)?;
+    let said = |pack: Option<&BTreeMap<String, String>>| pack?.get(LEVEL_NAME).cloned();
+    let named = [
+        Some(level_name(&settings).to_string()),
+        said(had.looked.note.settings.as_ref()),
+        said(Some(&had.said)),
+    ];
+    let mut worlds = Vec::new();
+    for world in named
+        .into_iter()
+        .flatten()
+        .filter_map(|name| world_path(&name))
+    {
+        let world = world.to_lowercase();
+        worlds.extend([format!("{world}_nether"), format!("{world}_the_end")]);
+        worlds.push(world);
+    }
+    let unread = |error| failed(root, error);
+    for entry in std::fs::read_dir(root).map_err(unread)? {
+        let entry = entry.map_err(unread)?;
+        let marker = entry.path().join("level.dat");
+        let holds_world = match std::fs::symlink_metadata(&marker) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            // Nobody knows whether it is one: nothing is done over that.
+            Err(error) if error.kind() == ErrorKind::NotADirectory => false,
+            Err(error) => return Err(failed(&marker, error)),
+        };
+        if let Ok(name) = entry.file_name().into_string()
+            && holds_world
+        {
+            worlds.push(name.to_lowercase());
+        }
+    }
+    Ok(worlds)
+}
+
+/// Where the new pack has a folder at the place of a file, or a file at that of
+/// a folder, and all that gives way is as the old pack brought it: the two
+/// change places. By that place in small letters: how the disk spells it, and
+/// a file of the new pack that comes there. [`Error::PackBlocked`] where
+/// something of the user's is in the way of a file of the new pack.
+fn turns(
+    root: &Path,
+    had: &Fetched,
+    is_left: impl Fn(&str) -> bool,
+    job: &Job,
+) -> Result<BTreeMap<String, (String, String)>> {
+    let noted: HashMap<String, Sha512> = had
+        .looked
+        .note
+        .files
+        .iter()
+        .map(|(at, sha512)| (at.to_lowercase(), *sha512))
+        .collect();
+    let mut turns = BTreeMap::new();
+    for (at, sha512) in &had.files {
+        if is_left(at) || check_place(at).is_err() {
+            continue;
+        }
+        // A file that the pack has as it had it is not missed where the user
+        // put something else: they took it out. A jar is loaded from its
+        // folder, which is looked at all the same.
+        if noted.get(&at.to_lowercase()) == Some(sha512) && jar_slot(at).is_none() {
+            continue;
+        }
+        job.check()?;
+        if let Some(place) = in_the_way(root, at, &noted)? {
+            let turn = turns.entry(place.to_lowercase());
+            turn.or_insert((place, at.clone()));
+        }
+    }
+    Ok(turns)
+}
+
+/// What is there of another kind than the way to `at` needs: a file where a
+/// folder goes, or a folder where the file goes. It is given by its place if
+/// all of it is as the old pack brought it, which `noted` says by places in
+/// small letters; else it is [`Error::PackBlocked`], as a link is.
+fn in_the_way(root: &Path, at: &str, noted: &HashMap<String, Sha512>) -> Result<Option<String>> {
+    let names: Vec<&str> = at.split('/').collect();
+    for depth in 1..=names.len() {
+        let found = spot(root, &names[..depth].join("/"))?;
+        if !found.is_there {
+            break;
+        }
+        let path = path_of(root, &found.at);
+        let thing = std::fs::symlink_metadata(&path).map_err(|error| failed(&path, error))?;
+        let is_last = depth == names.len();
+        let fits = !is_link(&thing) && thing.is_dir() != is_last;
+        if fits {
+            continue;
+        }
+        return match !is_link(&thing) && is_as_noted(root, &found.at, noted)? {
+            true => Ok(Some(found.at)),
+            false => Err(Error::PackBlocked { name: found.at }),
+        };
+    }
+    Ok(None)
+}
+
+/// Whether all that is at `at` is as the old pack brought it: a file that is
+/// noted with what it holds, or a folder with only such files. A folder that
+/// is empty holds nothing of anyone.
+fn is_as_noted(root: &Path, at: &str, noted: &HashMap<String, Sha512>) -> Result<bool> {
+    let mut left = vec![at.to_string()];
+    while let Some(at) = left.pop() {
+        let path = path_of(root, &at);
+        let unread = |error| failed(&path, error);
+        let thing = std::fs::symlink_metadata(&path).map_err(unread)?;
+        if is_link(&thing) {
+            return Ok(false);
+        }
+        if thing.is_dir() {
+            for entry in std::fs::read_dir(&path).map_err(unread)? {
+                let Ok(name) = entry.map_err(unread)?.file_name().into_string() else {
+                    return Ok(false);
+                };
+                left.push(format!("{at}/{name}"));
+            }
+            continue;
+        }
+        let Some(was) = noted.get(&at.to_lowercase()) else {
+            return Ok(false);
+        };
+        if sha512_of(&path).map_err(unread)? != *was {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// How much the files of the user's own take at most that the new pack may
@@ -1267,6 +1423,17 @@ impl Places {
         unit.or_insert((at.to_string(), false, None)).1 = true;
     }
 
+    /// The folder or file at `at` goes, with all that is in it, and the file or
+    /// folder of the way to `comes` takes its place.
+    fn turns(&mut self, at: &str, comes: &str) {
+        let place = at.to_lowercase();
+        let below = format!("{place}/");
+        self.units
+            .retain(|unit, _| *unit != place && !unit.starts_with(&below));
+        self.goes(at);
+        self.comes(at, comes);
+    }
+
     /// The file at `comes` in the folder of what comes goes to `at`, which
     /// ends where the disk has nothing more: with the first folder that is
     /// missing, all that comes in it comes as one.
@@ -1301,13 +1468,7 @@ impl Laying<'_> {
         let before = self.this.ctx.contents.record_now(id);
         let mut after = before.clone();
         let old = &had.looked.note;
-        let worlds = self.worlds()?;
-        let in_world = |at: &str| {
-            let at = at.to_lowercase();
-            worlds
-                .iter()
-                .any(|world| at.starts_with(&format!("{world}/")))
-        };
+        let worlds = worlds_of(root, self.server, had)?;
         // A place of the core that comes, or in one, is the core's.
         let cores: Vec<String> = self
             .core
@@ -1320,7 +1481,24 @@ impl Laying<'_> {
                 .iter()
                 .any(|core| at == *core || at.starts_with(&format!("{core}/")))
         };
-        let is_left = |at: &str| in_world(at) || in_core(at) || is_settings(at) || is_refused(at);
+        let left_out: HashSet<String> = had.left_out.iter().map(|at| at.to_lowercase()).collect();
+        let is_left_out = |at: &str| left_out.contains(&at.to_lowercase());
+        let is_left = |at: &str| {
+            is_in(&worlds, at)
+                || in_core(at)
+                || is_settings(at)
+                || is_refused(at)
+                || is_left_out(at)
+        };
+        let turns = turns(root, had, &is_left, self.job)?;
+        let is_turned = |at: &str| {
+            let at = at.to_lowercase();
+            let is_it = |turn: &String| {
+                let rest = at.strip_prefix(turn.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            turns.keys().any(is_it)
+        };
 
         let mut places = Places::default();
         let mut changed = PackChanged::default();
@@ -1383,11 +1561,17 @@ impl Laying<'_> {
             };
             new_jars.push((at.clone(), jar));
         }
-        // Those of the old pack that are as the new one has them stay as they
-        // are, on or off.
+        // Those of the old pack that are as the new one has them stay where
+        // they are: the same bytes, and on or off as the user turned them, or
+        // else as the new pack has it.
         let stays = |jar: &Jar| {
-            let mut same = new_jars.iter().filter(|(_, new)| new.key() == jar.key());
-            is_packs(jar) && same.any(|(_, new)| new.sha512 == jar.sha512)
+            let Some(was_on) = noted_as(jar) else {
+                return false;
+            };
+            new_jars.iter().any(|(_, new)| {
+                let is_it = new.key() == jar.key() && new.sha512 == jar.sha512;
+                is_it && (was_on != jar.on || new.on == jar.on)
+            })
         };
         let mut gone: HashSet<usize> = HashSet::new();
         let mut packs_gone: Vec<usize> = Vec::new();
@@ -1402,10 +1586,12 @@ impl Laying<'_> {
         // Each file that is there is the one of one file of the new pack.
         let mut taken: HashSet<usize> = HashSet::new();
         for (from, new) in &new_jars {
-            let there = disk.iter().enumerate().find(|(at, jar)| {
+            let there = disk.iter().enumerate().filter(|(at, jar)| {
                 let is_it = jar.key() == new.key() && jar.sha512 == new.sha512;
                 is_it && !gone.contains(at) && !taken.contains(at)
             });
+            // Of two alike, the one that is on or off as this one is.
+            let there = there.min_by_key(|(_, jar)| jar.on != new.on);
             if let Some((at, jar)) = there {
                 // The very file under its name, on or off as it is. One that
                 // the user put there stays theirs: it is not the pack's
@@ -1414,6 +1600,18 @@ impl Laying<'_> {
                     users.insert(from.clone());
                 }
                 taken.insert(at);
+                continue;
+            }
+            // The very file of the old pack that the user took out: it stays
+            // out, and is still the pack's. A folder that is not looked into,
+            // as a link, tells nothing of that.
+            let was_packs = noted.iter().any(|((key, _), sha512)| {
+                let of_folder = key.split('/').next() == Some(new.folder);
+                of_folder && *sha512 == new.sha512
+            });
+            let is_there = |jar: &Jar| jar.sha512 == new.sha512 || jar.is_same(new);
+            let is_empty = |at: &str| spot(root, at).is_ok_and(|found| !found.is_there);
+            if was_packs && !disk.iter().any(is_there) && is_empty(&new.place(new.on)) {
                 continue;
             }
             // Those of the old pack it comes for. Where the pack had a name
@@ -1455,18 +1653,27 @@ impl Laying<'_> {
                 on = new.on;
             }
             let to = new.place(on);
-            let found = spot(root, &to)?;
-            let is_free = !found.is_there
-                || places
-                    .units
-                    .get(&found.at.to_lowercase())
-                    .is_some_and(|(_, goes, comes)| *goes && comes.is_none());
-            if !is_free {
-                // Something that is no jar of anyone's is in its place.
-                return Err(Error::Exists { name: found.at });
+            // Where a folder or a file changes places, it comes with that.
+            let found = match is_turned(&to) {
+                true => None,
+                false => Some(spot(root, &to)?),
+            };
+            if let Some(found) = &found {
+                let is_free = !found.is_there
+                    || places
+                        .units
+                        .get(&found.at.to_lowercase())
+                        .is_some_and(|(_, goes, comes)| *goes && comes.is_none());
+                if !is_free {
+                    // Something that is no jar of anyone's is in its place.
+                    let name = found.at.clone();
+                    return Err(Error::PackBlocked { name });
+                }
             }
             self.bring(&mut came, from, &to, &new.sha512)?;
-            places.comes(&found.at, &to);
+            if let Some(found) = found {
+                places.comes(&found.at, &to);
+            }
             // Noted as the list names it: by its place while it is on, or by
             // its own where the pack has one of that name on as well.
             let has_twin = new_jars
@@ -1532,9 +1739,20 @@ impl Laying<'_> {
                 continue;
             }
             self.job.check()?;
-            // What is in the way of looking at it is the user's, and stays.
-            let Ok(found) = spot(root, at) else {
+            // What changes places with a folder or a file comes with that.
+            if is_turned(at) {
+                if let Some((_, sha512)) = new {
+                    self.bring(&mut came, at, at, sha512)?;
+                }
                 continue;
+            }
+            // What the user put in the way of a file that the pack did not
+            // change, or has no more, is theirs and stays.
+            let is_new = new.is_some_and(|(_, new)| was.is_none_or(|(_, was)| was != new));
+            let found = match spot(root, at) {
+                Ok(found) => found,
+                Err(Error::Exists { .. } | Error::Link { .. }) if !is_new => continue,
+                Err(error) => return Err(error),
             };
             let has = match found.is_there {
                 false => None,
@@ -1542,6 +1760,10 @@ impl Laying<'_> {
                     let file = path_of(root, &found.at);
                     let plain = std::fs::symlink_metadata(&file)
                         .is_ok_and(|found| found.is_file() && !is_link(&found));
+                    if !plain && is_new {
+                        let name = found.at;
+                        return Err(Error::PackBlocked { name });
+                    }
                     if !plain {
                         continue;
                     }
@@ -1586,6 +1808,12 @@ impl Laying<'_> {
             .filter(|(at, _)| !in_core(at) && !users.contains(*at))
             .map(|(at, sha512)| (at.clone(), *sha512))
             .collect();
+        // Where a file of the new pack is left out for what it says, the one of
+        // the old pack stays, and stays the pack's.
+        let stay = old.files.iter();
+        let stay = stay.filter(|(at, _)| is_left_out(at) && !is_refused(at) && !is_settings(at));
+        note.files
+            .extend(stay.map(|(at, sha512)| (at.clone(), *sha512)));
         let in_cores = had.files.keys().filter(|at| in_core(at)).cloned();
         note.of_core.extend(in_cores);
         note.settings = Some(had.said.clone());
@@ -1598,6 +1826,9 @@ impl Laying<'_> {
         after.pack = serde_json::to_value(&note).ok();
         // The way back of the server is the one of the pack from now on.
         after.last_change = None;
+        for (place, comes) in turns.values() {
+            places.turns(place, comes);
+        }
         let units = places.units.into_values();
         let units = units.map(|(at, was_there, comes)| Unit::new(at, was_there, comes.as_deref()));
         Ok(Laid {
@@ -1655,48 +1886,6 @@ impl Laying<'_> {
     /// The place `at` as the disk spells it.
     fn spelled(&self, at: &str) -> Result<String> {
         Ok(spot(self.root, at)?.at)
-    }
-
-    /// The folders of the worlds of the server, in small letters: nothing in
-    /// them is touched. The one the settings name, with the Nether and the End
-    /// beside it, every folder right in the server folder that holds a world,
-    /// and what either pack names as its world.
-    fn worlds(&self) -> Result<Vec<String>> {
-        let settings = config::load(&self.server.dir)?;
-        let said = |pack: Option<&BTreeMap<String, String>>| pack?.get(LEVEL_NAME).cloned();
-        let named = [
-            Some(level_name(&settings).to_string()),
-            said(self.had.looked.note.settings.as_ref()),
-            said(Some(&self.had.said)),
-        ];
-        let mut worlds = Vec::new();
-        for world in named
-            .into_iter()
-            .flatten()
-            .filter_map(|name| world_path(&name))
-        {
-            let world = world.to_lowercase();
-            worlds.extend([format!("{world}_nether"), format!("{world}_the_end")]);
-            worlds.push(world);
-        }
-        let unread = |error| failed(self.root, error);
-        for entry in std::fs::read_dir(self.root).map_err(unread)? {
-            let entry = entry.map_err(unread)?;
-            let marker = entry.path().join("level.dat");
-            let holds_world = match std::fs::symlink_metadata(&marker) {
-                Ok(_) => true,
-                Err(error) if error.kind() == ErrorKind::NotFound => false,
-                // Nobody knows whether it is one: nothing is done over that.
-                Err(error) if error.kind() == ErrorKind::NotADirectory => false,
-                Err(error) => return Err(failed(&marker, error)),
-            };
-            if let Ok(name) = entry.file_name().into_string()
-                && holds_world
-            {
-                worlds.push(name.to_lowercase());
-            }
-        }
-        Ok(worlds)
     }
 
     /// The settings of the server with what the new pack says of them, as far

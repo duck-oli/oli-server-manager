@@ -2,6 +2,7 @@
 
 mod about;
 mod archive;
+mod controls;
 mod make;
 pub mod read;
 mod tell;
