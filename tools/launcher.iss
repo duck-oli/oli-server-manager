@@ -89,6 +89,9 @@ Name: "desktop"; Description: "바탕 화면에 바로가기 만들기"; Flags: 
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
+; The licenses of what is in the exe. The launcher writes its own there again, as an
+; update replaces the exe alone.
+Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
@@ -104,6 +107,13 @@ Root: HKCU; Subkey: "Software\Classes\oli-launcher\DefaultIcon"; ValueType: stri
 Root: HKCU; Subkey: "Software\Classes\oli-launcher\shell\open\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
 #endif
 
+[UninstallDelete]
+; What an update of the launcher can leave beside the exe, see `update.rs` of the core.
+Type: files; Name: "{app}\{#ExeName}.update-new"
+Type: files; Name: "{app}\{#ExeName}.update-new.part"
+Type: files; Name: "{app}\{#ExeName}.update-old"
+Type: files; Name: "{app}\{#ExeName}.update-undo"
+
 [Run]
 #ifndef TryOut
 Filename: "{app}\{#ExeName}"; Description: "런처 켜기"; Flags: nowait postinstall skipifsilent
@@ -116,6 +126,9 @@ var
   RemoveDownloads, RemoveRecords, RemoveGames: Boolean;
   { Something that was chosen is still there. }
   Left: Boolean;
+  { The folders the friend set for games, but those under `games`, which go by their
+    own question. }
+  Saved: TArrayOfString;
 
 { Removing }
 
@@ -206,15 +219,72 @@ begin
   end;
 end;
 
-{ Removes a folder with all in it, but nothing that a link leads to: the link stays, and
-  so do the folders around it. `saves` in a game folder can be a link to the worlds of
-  the friend's own Minecraft. }
+function Data(): String;
+begin
+  Result := ExpandConstant('{localappdata}\oli-launcher');
+end;
+
+{ Whether `Path` is `Folder` or in it, however the letters are written. }
+function IsIn(Path, Folder: String): Boolean;
+begin
+  Result := Pos(AnsiLowercase(Folder) + '\', AnsiLowercase(Path) + '\') = 1;
+end;
+
+{ Reads what the launcher lists, see `choices.rs`. False where folders may be set that
+  cannot be told: there are choices, and no list that can be read. }
+function ReadSaved(): Boolean;
+var
+  Lines: TArrayOfString;
+  I, Count: Integer;
+begin
+  SetArrayLength(Saved, 0);
+  Result := LoadStringsFromFile(Data() + '\state\game-folders.txt', Lines);
+  if not Result then
+  begin
+    Result := not FileExists(Data() + '\state\choices.json');
+    exit;
+  end;
+  Count := 0;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if (Lines[I] <> '') and not IsIn(Lines[I], Data() + '\games') then
+    begin
+      SetArrayLength(Saved, Count + 1);
+      Saved[Count] := Lines[I];
+      Count := Count + 1;
+    end;
+end;
+
+{ Whether `Path` is a saved game folder or in one. }
+function IsSaved(Path: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to GetArrayLength(Saved) - 1 do
+    if IsIn(Path, Saved[I]) then
+      Result := True;
+end;
+
+{ Whether `Path` is kept for a saved game folder that it is or has in it. }
+function HoldsSaved(Path: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := IsSaved(Path);
+  for I := 0 to GetArrayLength(Saved) - 1 do
+    if IsIn(Saved[I], Path) then
+      Result := True;
+end;
+
+{ Removes a folder with all in it, but no saved game folder, and nothing that a link
+  leads to: the link stays, and so do the folders around it. `saves` in a game folder
+  can be a link to the worlds of the friend's own Minecraft. }
 procedure Clear(Path: String);
 var
   Found: TFindRec;
   Below: String;
 begin
-  if IsLink(Path) then
+  if IsLink(Path) or IsSaved(Path) then
     exit;
   if FindFirst(Path + '\*', Found) then
   try
@@ -235,12 +305,7 @@ begin
   RemoveDir(Path);
 end;
 
-function Data(): String;
-begin
-  Result := ExpandConstant('{localappdata}\oli-launcher');
-end;
-
-{ Removes one folder of the launcher's. What is held or linked stays. }
+{ Removes one folder of the launcher's. What is held, linked or saved stays. }
 procedure Gone(Name: String);
 var
   Path: String;
@@ -248,7 +313,7 @@ begin
   Path := Data() + '\' + Name;
   if not IsLink(Data()) then
     Clear(Path);
-  if FileExists(Path) or DirExists(Path) then
+  if (FileExists(Path) or DirExists(Path)) and not HoldsSaved(Path) then
     Left := True;
 end;
 
@@ -260,6 +325,13 @@ begin
   if not (RemoveDownloads or RemoveRecords or RemoveGames) then
     exit;
   Left := False;
+  { Before the records go, among which the list is. Where it cannot be read, a game
+    folder could be in any of the downloads. }
+  if not ReadSaved() and RemoveDownloads then
+  begin
+    RemoveDownloads := False;
+    Left := True;
+  end;
   if RemoveDownloads then Gone('minecraft');
   if RemoveDownloads then Gone('java');
   if RemoveDownloads then Gone('cache');

@@ -265,7 +265,7 @@ fn main() {
         }) {
             Ok(Instance::Second) => {
                 // One is up, which is all the version before wants to know.
-                origin.say_up();
+                origin.say_up(APP_ID);
                 if let Some(before) = &before {
                     before.say_up();
                 }
@@ -1251,7 +1251,7 @@ fn came_up(origin: Origin, model: &Entity<AppModel>, cx: &mut App) {
     let heard = said.clone();
     let up = move |model: &AppModel| {
         if update::has_come_up(model) && !said.replace(true) {
-            origin.say_up();
+            origin.say_up(APP_ID);
             // Also where the process that made the exchange is gone by now.
             if let Ok(exe) = std::env::current_exe() {
                 std::thread::spawn(move || update::came_up_well(&Places::of(&exe)));

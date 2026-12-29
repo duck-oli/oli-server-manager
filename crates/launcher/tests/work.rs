@@ -2010,3 +2010,66 @@ async fn a_press_on_an_old_button_elsewhere_gives_up_what_waits_for_the_sign_in(
     world.rest().await;
     assert_eq!(world.now().doing, None);
 }
+
+/// Whether the end of the launcher waits for what is held, and comes once it is let on.
+async fn ends_only_after_what_is_written(world: &World, of: &str) {
+    let closing = world.work.close();
+    tokio::pin!(closing);
+    let early = tokio::time::timeout(Duration::from_secs(10), &mut closing).await;
+    assert!(early.is_err(), "it ends under {of}");
+    world.fake.let_on();
+    closing.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_launcher_does_not_end_under_a_file_that_is_taken_in() {
+    let world = by_hand().await;
+    world.fake.hold("take");
+    world.work.put_in(&id("lab"), Some("X:/right.jar".into()));
+    world.called("take lab").await;
+    assert_eq!(world.now().writes, 1);
+    ends_only_after_what_is_written(&world, "the file").await;
+    assert_eq!(world.now().writes, 0);
+    let left = world.fake.told(|told| told.plans["lab"].by_hand.len());
+    assert_eq!(left, 0, "it is taken in to its end");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_launcher_does_not_end_under_a_cancelled_job_that_still_writes() {
+    // The look for what to fetch goes to its end by itself, and so may the fetching.
+    for point in ["plan", "fit"] {
+        let world = world().await;
+        world.fake.told(|told| told.deaf = true);
+        world.fake.hold(point);
+        world.press("lab");
+        world.called(&format!("{point} lab")).await;
+        world.rest().await;
+        world.work.act(&id("lab"), &Act::Cancel);
+        world.rest().await;
+        assert_eq!(world.now().doing, None, "{point}");
+        assert!(world.now().writes > 0, "{point}");
+        ends_only_after_what_is_written(&world, point).await;
+        assert_eq!(world.now().writes, 0, "{point}");
+    }
+}
+
+/// It would set records right and move files, long after the friend said no.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_is_cancelled_before_its_turn_does_not_begin() {
+    let world = world().await;
+    world.fake.hold("plan");
+    world.press("lab");
+    world.called("plan lab").await;
+    world.work.act(&id("lab"), &Act::Cancel);
+    world.rest().await;
+    assert_eq!(world.now().writes, 0, "nothing waits for the turn any more");
+}
+
+/// Nothing is left as written once work is over.
+#[tokio::test(start_paused = true)]
+async fn what_was_written_is_over_with_the_work() {
+    let world = world().await;
+    world.plays("lab").await;
+    world.rest().await;
+    assert_eq!(world.now().writes, 0);
+}

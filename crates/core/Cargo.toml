@@ -42,3 +42,8 @@ wiremock.workspace = true
 [[test]]
 name = "probe"
 harness = false
+
+# Its own `main`: the test is started again as the old and the new version.
+[[test]]
+name = "handover"
+harness = false

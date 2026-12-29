@@ -74,6 +74,8 @@ const TOLD: Duration = Duration::from_millis(100);
 const RATE: Duration = Duration::from_secs(3);
 /// How long what is stopped at the end is waited for.
 const END: Duration = Duration::from_secs(2);
+/// The longest the end of the launcher waits for what is still written.
+const WRITTEN: Duration = Duration::from_secs(60);
 const NOTICES: usize = 8;
 
 const PROFILE: &str = "https://www.minecraft.net/msaprofile";
@@ -140,6 +142,16 @@ struct State {
 /// What is worked with: the number of the link, what the manager says of the server, and
 /// its list.
 type Listed = (u64, ServerCard, Arc<Pack>);
+
+/// Held while something is written that must not be cut off: the launcher neither
+/// exchanges itself nor ends under it.
+struct Writing(Arc<Inner>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.change(|shown| shown.writes -= 1);
+    }
+}
 
 struct Job {
     number: u64,
@@ -249,6 +261,8 @@ impl Work {
         if let Some(task) = task {
             let _ = timeout(END, task).await;
         }
+        let mut shown = self.0.shown.subscribe();
+        let _ = timeout(WRITTEN, shown.wait_for(|shown| shown.writes == 0)).await;
         let inner = self.0.clone();
         let _ = tokio::task::spawn_blocking(move || inner.save_now()).await;
     }
@@ -289,6 +303,23 @@ impl Inner {
             id: id.clone(),
             own: lock(&self.choices).of(id),
         }
+    }
+
+    fn writing(self: &Arc<Self>) -> Writing {
+        self.change(|shown| shown.writes += 1);
+        Writing(self.clone())
+    }
+
+    /// Work that goes to its end, whether or not it is still waited for.
+    fn to_its_end<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> JoinHandle<T> {
+        let writing = self.writing();
+        self.handle.spawn(async move {
+            let _writing = writing;
+            work.await
+        })
     }
 
     // What the friend chose.
@@ -556,7 +587,8 @@ impl Inner {
             },
         };
         let site = self.site(id);
-        let plan = self.hands.plan(&site, &pack).await;
+        // It is dropped with the launcher, also while it waits.
+        let plan = self.hands.plan(&site, &pack, &self.stop).await;
         let is_planned = plan.is_ok();
         let mut asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
         let of_which = base(&card);
@@ -673,12 +705,16 @@ impl Inner {
         });
         let before = state.task.take();
         let inner = self.clone();
+        // One that is stopped may write on for a while.
+        let writing = self.writing();
         state.task = Some(self.handle.spawn(async move {
             // What was stopped may still be on its way to its end.
             if let Some(before) = before {
                 let _ = before.await;
             }
             let ended = inner.work(&then, number, &cancel).await;
+            // Before what it came to is shown, which says what goes on then.
+            drop(writing);
             inner.end(then, number, ended);
         }));
     }
@@ -796,7 +832,14 @@ impl Inner {
     ) -> Result<Option<Done>, Stop> {
         let Then { id, plays, agreed } = then;
         let (link, card, pack) = listed;
-        let plan = or_stop(cancel, self.hands.plan(site, pack)).await?;
+        // It may set records right, which goes on though nobody waits for it any more.
+        let plan = {
+            let (hands, site, pack) = (self.hands.clone(), site.clone(), pack.clone());
+            let cancel = cancel.clone();
+            self.to_its_end(async move { hands.plan(&site, &pack, &cancel).await })
+        };
+        let plan = or_stop(cancel, plan).await?;
+        let plan = plan.map_err(|_| Stop::Failed(Failed::Files))?;
         let plan = plan.map_err(|error| why(&error, Bytes::default()))?;
         let now = Consent {
             id: id.clone(),
@@ -1380,7 +1423,8 @@ impl Inner {
             number
         };
         let id = id.clone();
-        self.goes_on(|inner| async move {
+        let inner = self.clone();
+        self.to_its_end(async move {
             let site = inner.site(&id);
             match inner.hands.take(&site, &pack, &file).await {
                 Ok(true) => {

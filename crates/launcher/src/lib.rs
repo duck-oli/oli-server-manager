@@ -25,6 +25,7 @@ mod shell;
 pub mod shown;
 pub mod start;
 pub mod tray;
+pub mod updates;
 pub mod win;
 pub mod work;
 

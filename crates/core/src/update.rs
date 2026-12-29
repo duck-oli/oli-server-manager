@@ -15,7 +15,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{
@@ -32,10 +32,36 @@ use crate::{APP_ID, Error, Result};
 const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
 /// Belongs to the key `tools/release.py` signs with.
 const KEY: [u8; 32] = *include_bytes!("../assets/update-key.pub");
-/// The files of a release.
+/// The files of a release of the server manager.
 pub const EXE: &str = "oli-server-manager.exe";
 pub const MANIFEST: &str = "update.json";
 pub const SIGNATURE: &str = "update.json.sig";
+
+/// Which app a release is of: what its manifest says it is, which is signed, and
+/// the names of its files among those of a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct App {
+    pub id: &'static str,
+    pub exe: &'static str,
+    pub manifest: &'static str,
+    pub signature: &'static str,
+}
+
+/// The server manager. The versions that are out ask for these very names.
+pub const MANAGER: App = App {
+    id: APP_ID,
+    exe: EXE,
+    manifest: MANIFEST,
+    signature: SIGNATURE,
+};
+
+/// The launcher of the friends.
+pub const LAUNCHER: App = App {
+    id: "oli-launcher",
+    exe: "oli-launcher.exe",
+    manifest: "launcher-update.json",
+    signature: "launcher-update.json.sig",
+};
 
 const MAX_MANIFEST: usize = 16 * 1024;
 const MAX_SIGNATURE: usize = 64;
@@ -90,17 +116,50 @@ struct Manifest {
     sha256: String,
 }
 
-/// The `update.json` of an exe, for who makes a release.
+/// The `update.json` of an exe of the server manager, for who makes a release.
 pub fn manifest(version: Version, exe: &[u8]) -> Vec<u8> {
+    manifest_of(MANAGER, version, exe)
+}
+
+/// The manifest of an exe of `app`.
+pub fn manifest_of(app: App, version: Version, exe: &[u8]) -> Vec<u8> {
     use sha2::Digest as _;
     let sha256 = sha2::Sha256::digest(exe);
     let manifest = Manifest {
-        app: APP_ID.to_string(),
+        app: app.id.to_string(),
         version: version.to_string(),
         size: exe.len() as u64,
         sha256: sha256.iter().map(|byte| format!("{byte:02x}")).collect(),
     };
     serde_json::to_vec_pretty(&manifest).unwrap_or_default()
+}
+
+/// Why a release cannot be signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CannotSign {
+    #[error("a bad key")]
+    BadKey,
+    #[error("this is not the key the app knows")]
+    AnotherKey,
+}
+
+/// The manifest of an exe of `app` and its signature by `key`, which is looked at
+/// with `public`, the key the apps that are out believe: they would refuse another
+/// one's. For who makes a release.
+pub fn signed(
+    app: App,
+    version: Version,
+    exe: &[u8],
+    key: &[u8],
+    public: &[u8; 32],
+) -> std::result::Result<(Vec<u8>, Vec<u8>), CannotSign> {
+    let pair = Ed25519KeyPair::from_pkcs8(key).map_err(|_| CannotSign::BadKey)?;
+    let manifest = manifest_of(app, version, exe);
+    let signature = pair.sign(&manifest).as_ref().to_vec();
+    UnparsedPublicKey::new(&ED25519, public)
+        .verify(&manifest, &signature)
+        .map_err(|_| CannotSign::AnotherKey)?;
+    Ok((manifest, signature))
 }
 
 /// A newer version, as its signed manifest tells of it.
@@ -114,7 +173,7 @@ pub struct Release {
 impl Release {
     /// One that is not signed by anyone, for the demo and for tests.
     pub fn made_up(version: Version, exe: &[u8]) -> Release {
-        read(&manifest(version, exe), Version(0, 0, 0))
+        read(&manifest(version, exe), Version(0, 0, 0), MANAGER)
             .ok()
             .flatten()
             .unwrap_or(Release {
@@ -130,14 +189,14 @@ impl Release {
 }
 
 /// `None` if it is not newer than `own`.
-fn read(manifest: &[u8], own: Version) -> Result<Option<Release>> {
+fn read(manifest: &[u8], own: Version, app: App) -> Result<Option<Release>> {
     let bad = |reason: &str| Error::BadAnswer {
-        url: MANIFEST.to_string(),
+        url: app.manifest.to_string(),
         reason: reason.to_string(),
     };
     let manifest: Manifest =
         serde_json::from_slice(manifest).map_err(|_| bad("it is not a manifest"))?;
-    if manifest.app != APP_ID {
+    if manifest.app != app.id {
         return Err(bad("it is of another app"));
     }
     let version = Version::from_str(&manifest.version).map_err(|()| bad("no version"))?;
@@ -153,14 +212,16 @@ fn read(manifest: &[u8], own: Version) -> Result<Option<Release>> {
     }))
 }
 
-/// Where the releases are and who signs them.
+/// Where the releases are, who signs them and whose are asked for.
 #[derive(Debug, Clone)]
 pub struct Feed {
     releases: String,
     key: [u8; 32],
+    app: App,
 }
 
 impl Feed {
+    /// Of the server manager.
     pub fn official() -> Feed {
         Feed::new(RELEASES, KEY)
     }
@@ -170,28 +231,35 @@ impl Feed {
         Feed {
             releases: releases.to_string(),
             key,
+            app: MANAGER,
         }
+    }
+
+    /// The releases of `app`, in the same place and by the same signer.
+    pub fn for_app(self, app: App) -> Feed {
+        Feed { app, ..self }
     }
 
     /// Whether there is a version newer than `own`. None was ever released is
     /// a no.
     pub async fn look(&self, http: &Http, own: Version) -> Result<Option<Release>> {
         let latest = format!("{}/latest/download", self.releases);
+        let app = self.app;
         let manifest = match http
-            .small(&format!("{latest}/{MANIFEST}"), MAX_MANIFEST)
+            .small(&format!("{latest}/{}", app.manifest), MAX_MANIFEST)
             .await
         {
             Err(Error::HttpStatus(404)) => return Ok(None),
             manifest => manifest?,
         };
         let signature = http
-            .small(&format!("{latest}/{SIGNATURE}"), MAX_SIGNATURE)
+            .small(&format!("{latest}/{}", app.signature), MAX_SIGNATURE)
             .await?;
         // Before anything in it is read.
         UnparsedPublicKey::new(&ED25519, self.key)
             .verify(&manifest, &signature)
             .map_err(|_| Error::NotSigned)?;
-        read(&manifest, own)
+        read(&manifest, own, app)
     }
 
     /// Where people read what is new.
@@ -210,8 +278,11 @@ impl Feed {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let exe = Artifact {
-            url: format!("{}/download/v{}/{EXE}", self.releases, release.version),
-            file_name: EXE.to_string(),
+            url: format!(
+                "{}/download/v{}/{}",
+                self.releases, release.version, self.app.exe
+            ),
+            file_name: self.app.exe.to_string(),
             hash: Some(release.hash()),
             size: Some(release.size),
         };
@@ -248,6 +319,16 @@ impl Places {
         &self.exe
     }
 
+    /// What an update can leave beside the exe, which setup removes with it.
+    pub fn leftovers(&self) -> [PathBuf; 4] {
+        [
+            self.new.clone(),
+            part_name(&self.new),
+            self.old.clone(),
+            self.undo.clone(),
+        ]
+    }
+
     /// Exchanges the exe for the new one, which is looked at once more: it may
     /// have lain there for hours. Windows lets a program that runs be renamed,
     /// but not written to. If this fails, the exe is where it was.
@@ -259,8 +340,9 @@ impl Places {
                 .matches(&new)
                 .map_err(|source| io_error(&self.new, source))?;
         if !same {
+            let file = self.exe.file_name().unwrap_or_default();
             return Err(Error::HashMismatch {
-                file: EXE.to_string(),
+                file: file.to_string_lossy().into_owned(),
             });
         }
         if !gone(&self.old) {
@@ -440,13 +522,13 @@ mod tests {
     #[test]
     fn a_manifest_says_what_was_put_into_it() {
         let made = manifest(Version(1, 2, 3), b"abc");
-        let release = read(&made, Version(1, 2, 2)).unwrap().unwrap();
+        let release = read(&made, Version(1, 2, 2), MANAGER).unwrap().unwrap();
         assert_eq!(release.version, Version(1, 2, 3));
         assert_eq!(release.size, 3);
         assert!(release.hash().matches(&b"abc"[..]).unwrap());
         // The same and an older one are no news.
-        assert_eq!(read(&made, Version(1, 2, 3)).unwrap(), None);
-        assert_eq!(read(&made, Version(2, 0, 0)).unwrap(), None);
+        assert_eq!(read(&made, Version(1, 2, 3), MANAGER).unwrap(), None);
+        assert_eq!(read(&made, Version(2, 0, 0), MANAGER).unwrap(), None);
     }
 
     #[test]
@@ -465,7 +547,7 @@ mod tests {
         ] {
             let bad = made.replacen(from, to, 1);
             assert_ne!(bad, made, "{from}");
-            let refused = read(bad.as_bytes(), Version(0, 0, 0));
+            let refused = read(bad.as_bytes(), Version(0, 0, 0), MANAGER);
             assert!(
                 matches!(refused, Err(Error::BadAnswer { .. })),
                 "{from} {to}"

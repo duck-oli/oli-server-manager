@@ -45,7 +45,7 @@ use crate::{
     game::Ready,
     loaders::LoaderVersion,
     logs::{self, Listen, Ran},
-    paths::Paths,
+    paths::{APP_ID, Paths},
     play::{Play, Sizes, Wish},
     shown::{Id, Own},
     start::{Ended, Running},
@@ -119,7 +119,8 @@ pub trait Hands: Send + Sync + 'static {
     fn keep_pack(&self, id: &Id, pack: &Pack);
     /// The list as it was kept last.
     async fn kept_pack(&self, id: &Id) -> Option<Pack>;
-    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan>;
+    /// Stopped by `cancel` only while it waits for the turn of the folder.
+    async fn plan(&self, site: &Site, pack: &Pack, cancel: &CancellationToken) -> Result<Plan>;
     async fn fit(
         &self,
         site: &Site,
@@ -206,11 +207,13 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 impl Real {
     pub fn new(account: Arc<Account>, friends: Friends, paths: &Paths) -> Result<Real> {
         let theirs = std::env::var_os("APPDATA").map(|it| PathBuf::from(it).join(".minecraft"));
+        // All that is fetched is asked for by the launcher's own name.
+        let http = Arc::new(Http::named(&paths.core(), APP_ID)?);
         Ok(Real {
             account,
             friends,
-            play: Arc::new(Play::new(paths)?),
-            http: Arc::new(Http::new(&paths.core())?),
+            play: Arc::new(Play::new(paths, http.clone())?),
+            http,
             paths: paths.clone(),
             minecraft: theirs.filter(|folder| folder.is_absolute() && folder.is_dir()),
         })
@@ -258,19 +261,22 @@ fn whose(id: &Id) -> String {
 /// Whether one of two folders is the other or in it, however they are written. Waits for
 /// the disk.
 pub fn overlap(one: &Path, other: &Path) -> bool {
-    let names = |path: &Path| -> Vec<String> {
-        // Of one that is not there yet that counts which it comes into.
-        let whole = path.ancestors().find_map(|there| {
-            let rest = path.strip_prefix(there).ok()?;
-            Some(there.canonicalize().ok()?.join(rest))
-        });
-        let whole = whole.unwrap_or_else(|| path.to_path_buf());
-        let names = whole.components().map(|name| name.as_os_str());
-        let names = names.map(|name| mcsm_link::folded_name(&name.to_string_lossy()));
-        names.collect()
-    };
     let (one, other) = (names(one), names(other));
     one.starts_with(&other) || other.starts_with(&one)
+}
+
+/// The names that lead to a folder, by which it is told however it is written. Waits for
+/// the disk.
+fn names(path: &Path) -> Vec<String> {
+    // Of one that is not there yet that counts which it comes into.
+    let whole = path.ancestors().find_map(|there| {
+        let rest = path.strip_prefix(there).ok()?;
+        Some(there.canonicalize().ok()?.join(rest))
+    });
+    let whole = whole.unwrap_or_else(|| path.to_path_buf());
+    let names = whole.components().map(|name| name.as_os_str());
+    let names = names.map(|name| mcsm_link::folded_name(&name.to_string_lossy()));
+    names.collect()
 }
 
 /// Two folders of this PC, as Windows compares names.
@@ -403,8 +409,8 @@ impl Hands for Real {
         blocking(read).await?
     }
 
-    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan> {
-        fit::plan(&self.game(site)?, pack).await
+    async fn plan(&self, site: &Site, pack: &Pack, cancel: &CancellationToken) -> Result<Plan> {
+        fit::plan(&self.game(site)?, pack, cancel).await
     }
 
     async fn fit(
@@ -550,12 +556,20 @@ impl Hands for Real {
 
     async fn can_hold(&self, folder: &Path) -> Moved {
         let folder = folder.to_path_buf();
+        let (root, games) = (self.paths.root.clone(), self.paths.games.clone());
         let can = move || {
             // A whole drive is no folder that could be sent to the Recycle Bin.
             let is_one = folder.is_absolute()
                 && folder.parent().is_some()
                 && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
             if !is_one {
+                return Moved::No;
+            }
+            // In the launcher's own folder only what is under `games` is for games:
+            // its removal takes the rest.
+            let (at, games) = (names(&folder), names(&games));
+            if at.starts_with(&names(&root)) && !(at.starts_with(&games) && at.len() > games.len())
+            {
                 return Moved::No;
             }
             match std::fs::read_dir(&folder).map(|mut found| found.next().is_none()) {

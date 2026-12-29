@@ -343,8 +343,15 @@ impl Hands for Fake {
         self.told(|told| told.kept.clone())
     }
 
-    async fn plan(&self, site: &Site, _: &Pack) -> Result<Plan> {
-        self.pass("plan", &site.id.server).await?;
+    async fn plan(&self, site: &Site, _: &Pack, cancel: &CancellationToken) -> Result<Plan> {
+        // Held here as at the turn of the folder, where it can still be stopped.
+        let cancel = match self.told(|told| told.deaf) {
+            true => CancellationToken::new(),
+            false => cancel.clone(),
+        };
+        let passed = self.pass("plan", &site.id.server);
+        let passed = cancel.run_until_cancelled(passed).await;
+        passed.unwrap_or(Err(mcsm_core::Error::Cancelled.into()))?;
         let plan = self.told(|told| told.plans.get(&site.id.server).cloned());
         Ok(plan.unwrap_or_else(|| self::plan(Ask::Nothing, 0, Vec::new())))
     }

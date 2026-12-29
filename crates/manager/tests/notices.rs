@@ -1,4 +1,5 @@
-//! The licenses in the exe are those of the crates that are in it.
+//! The licenses in the exes are those of the crates that are in them: one text for
+//! the server manager and the launcher.
 
 use std::{collections::BTreeSet, process::Command};
 
@@ -18,7 +19,13 @@ fn listed(heading: &str) -> BTreeSet<String> {
 fn every_crate_that_is_linked_is_named() {
     let tree = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["tree", "--package", "mcsm-manager"])
+        .args([
+            "tree",
+            "--package",
+            "mcsm-manager",
+            "--package",
+            "mcsm-launcher",
+        ])
         .args(["--edges", "normal,no-proc-macro"])
         .args(["--target", "x86_64-pc-windows-msvc"])
         .args(["--prefix", "none", "--format", "{p}"])
@@ -37,6 +44,10 @@ fn every_crate_that_is_linked_is_named() {
         })
         .collect();
     assert!(linked.len() > 100, "{linked:?}");
+    assert!(
+        linked.contains("iroh 1.7.0"),
+        "the launcher's are not asked for"
+    );
     assert_eq!(
         listed("Rust crates"),
         linked,
@@ -46,6 +57,9 @@ fn every_crate_that_is_linked_is_named() {
 
 #[test]
 fn what_is_no_crate_is_named_too() {
+    // Both apps are told of.
+    let head: Vec<&str> = NOTICES.lines().take(6).collect();
+    assert!(head.join(" ").contains("oli launcher"), "{head:?}");
     let others = listed("Fonts and icons");
     assert_eq!(
         others.iter().map(String::as_str).collect::<Vec<_>>(),
