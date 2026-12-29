@@ -8,8 +8,8 @@ use gpui_kit::{
 };
 use mcsm_core::plans::{Days, Schedule, TimeOfDay, When};
 use mcsm_ui::{
-    BtnStyle, InputState, Surface, dialog, focus_mark, keyed_focus, number_input, radio_rows,
-    reveal, segmented, text_input,
+    BtnStyle, HoverUnless as _, InputState, Surface, dialog, focus_mark, keyed_focus, number_input,
+    radio_rows, reveal, segmented, text_input,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
@@ -250,15 +250,9 @@ fn render_when_body(state: &Entity<WhenDialog>, cx: &mut App) -> Div {
                         .rounded(radius::CHIP)
                         .cursor_pointer()
                         .text(text::LABEL)
-                        .map(|this| {
-                            if on {
-                                this.bg(color::RAISED).text_color(color::TEXT)
-                            } else {
-                                this.bg(color::MAIN)
-                                    .text_color(color::DIM)
-                                    .hover(|s| s.text_color(color::TEXT))
-                            }
-                        })
+                        .bg(if on { color::RAISED } else { color::MAIN })
+                        .text_color(if on { color::TEXT } else { color::DIM })
+                        .hover_unless(on, |s| s.text_color(color::TEXT))
                         .child(*day)
                         .children(focus_mark(&focus, radius::CHIP, window))
                         .on_click(move |_, window, cx| {
