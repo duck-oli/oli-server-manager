@@ -121,6 +121,12 @@ impl Pages {
         }
     }
 
+    /// Whether the page of contents has the worlds in front, a tab with no blue
+    /// button of its own.
+    pub(crate) fn on_worlds(&self, cx: &App) -> bool {
+        self.content.read(cx).on_worlds(cx)
+    }
+
     pub fn title(page: Page) -> &'static str {
         match page {
             Page::Overview => overview::TITLE,

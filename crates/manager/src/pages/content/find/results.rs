@@ -90,6 +90,8 @@ pub(crate) struct Results {
     /// Another search is under way: what is listed is of the one before, and
     /// cannot be chosen.
     renewing: bool,
+    /// Other words stand in the box than those the list is of.
+    outdated: bool,
     failed: bool,
     marks: Marks,
     /// The result the keyboard stands at.
@@ -140,6 +142,7 @@ impl Results {
             asked: 0,
             asking: false,
             renewing: false,
+            outdated: false,
             failed: false,
             marks: Marks::default(),
             cursor: 0,
@@ -161,6 +164,19 @@ impl Results {
     /// Of the search that is listed: none while another is under way.
     pub(crate) fn total(&self) -> Option<u32> {
         self.total.filter(|_| !self.renewing)
+    }
+
+    /// Nothing found can be chosen: something is under way, or the list is not
+    /// of the words that stand in the box.
+    fn locked(&self) -> bool {
+        self.marks.busy || self.renewing || self.outdated
+    }
+
+    /// Whether the box has other words than those that were searched.
+    pub(crate) fn set_outdated(&mut self, outdated: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.outdated, outdated) != outdated {
+            cx.notify();
+        }
     }
 
     pub(crate) fn mark(&mut self, marks: Marks, cx: &mut Context<Self>) {
@@ -319,8 +335,7 @@ impl Results {
         let Some(hit) = self.hits.get(ix) else {
             return;
         };
-        let locked = self.marks.busy || self.renewing;
-        if !locked && !self.marks.held.contains(&hit.project) {
+        if !self.locked() && !self.marks.held.contains(&hit.project) {
             cx.emit(Pressed(hit.clone()));
         }
     }
@@ -391,7 +406,7 @@ impl Results {
             .name(format!("{title} {}", words.add))
             .when_some(words.icon, |button, icon| button.icon(icon))
             .compact()
-            .disabled(self.marks.busy || self.renewing)
+            .disabled(self.locked())
             .tab_stop(ix == self.cursor)
             .on_click(move |_, _, cx| {
                 let _ = results.update(cx, |results, cx| results.press(ix, cx));

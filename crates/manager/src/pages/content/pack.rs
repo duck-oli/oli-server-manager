@@ -116,12 +116,24 @@ struct Kept {
     /// By the pack that was left: each file by the place it had, with the
     /// name under which it is kept.
     packs: Vec<(String, Vec<(String, String)>)>,
+    /// In the list of everything, each mod that was set aside, on a line of its
+    /// own.
+    mods: Vec<String>,
     others: Vec<(&'static str, String)>,
 }
 
 /// The pack that was left and the place the kept file `name` had.
 fn kept_place(name: &str) -> (&str, &str) {
     name.split_once('/').unwrap_or(("", name))
+}
+
+/// The line of the kept file `name` among those of every update: the pack that
+/// was left, then the place it had, so that no two lines are the same.
+fn kept_line(name: &str) -> String {
+    match kept_place(name) {
+        ("", place) => place.to_string(),
+        (left, place) => format!("{left} · {place}"),
+    }
 }
 
 /// What the last update set aside, or with `all` everything that was kept and
@@ -132,30 +144,40 @@ fn kept_window(pack: &ServerPack, all: bool) -> Kept {
         let place = place.to_ascii_lowercase();
         place.ends_with(".jar") || place.ends_with(".jar.disabled")
     };
-    let (names, others) = match &pack.changed {
-        Some(changed) if !all => {
+    let last = pack.changed.as_ref().filter(|_| !all);
+    let (names, others, mods) = match last {
+        Some(changed) => {
             let mut others = changed_lines(changed);
             others.retain(|(id, _)| *id != "pack-settings");
-            (&pack.kept_last, others)
+            (&pack.kept_last, others, Vec::new())
         }
-        _ => {
+        None => {
             let jars = pack.kept.iter().filter(|name| is_jar(name));
-            let jars: Vec<String> = jars.cloned().collect();
-            let said = format!("모드팩에도 있어 치운 내 파일: {}", file_names(&jars));
-            let others = (!jars.is_empty()).then_some(("pack-mine", said));
-            (&pack.kept, others.into_iter().collect())
+            let mods = jars.map(|name| kept_line(name)).collect();
+            (&pack.kept, Vec::new(), mods)
         }
     };
     let mut packs: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for name in names.iter().filter(|name| !is_jar(name)) {
-        let (left, place) = kept_place(name);
-        let file = (place.to_string(), name.clone());
+        // Among everything each line says for itself which update it is of.
+        let (left, place) = match last {
+            Some(_) => {
+                let (left, place) = kept_place(name);
+                (left, place.to_string())
+            }
+            None => ("", kept_line(name)),
+        };
+        let file = (place, name.clone());
         match packs.last_mut().filter(|(pack, _)| pack == left) {
             Some((_, files)) => files.push(file),
             None => packs.push((left.to_string(), vec![file])),
         }
     }
-    Kept { packs, others }
+    Kept {
+        packs,
+        mods,
+        others,
+    }
 }
 
 impl ContentPage {
@@ -944,6 +966,7 @@ impl ContentPage {
         };
         let packs = Rc::new(kept.packs);
         let others = Rc::new(kept.others);
+        let mods = Rc::new(kept.mods);
         let body_model = self.model.clone();
         let of = server.clone();
         let (scroll, focus) = (ScrollHandle::new(), cx.focus_handle());
@@ -999,6 +1022,23 @@ impl ContentPage {
                         });
                         let rows: Vec<_> = rows.by_ref().take(files.len()).collect();
                         above.into_iter().chain(rows)
+                    }))
+                    .children((!mods.is_empty()).then(|| {
+                        div()
+                            .flex_none()
+                            .pt(size::PACK_PAD_Y)
+                            .text_color(color::DIM)
+                            .child(line("pack-mine", "모드팩에도 있어 치운 내 파일"))
+                    }))
+                    .children(mods.iter().enumerate().map(|(ix, said)| {
+                        // Not cut off: two of them differ at the end.
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .min_h(size::PACK_KEPT_ROW)
+                            .text(style::CONSOLE)
+                            .child(line(("pack-mod", ix), said.clone()))
                     }))
                     .children(others.iter().map(|(id, said)| {
                         div()
@@ -1097,7 +1137,8 @@ impl ContentPage {
                 );
         }
         question
-            .live_action(label, BtnStyle::Danger, move |_, cx| {
+            // To the Recycle Bin: no loss, so not in the colour of one.
+            .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
                     model.forget_kept(&server, asked.clone(), cx)
                 });

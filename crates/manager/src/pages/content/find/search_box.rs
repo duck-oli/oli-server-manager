@@ -32,6 +32,11 @@ pub(crate) struct Searched;
 
 impl EventEmitter<Searched> for SearchBox {}
 
+/// The words in the box changed. Told at once, ahead of the search of them.
+pub(crate) struct Typed;
+
+impl EventEmitter<Typed> for SearchBox {}
+
 impl SearchBox {
     /// `name` stands in the empty box and is what it is read as.
     pub(crate) fn new(
@@ -44,6 +49,7 @@ impl SearchBox {
         let typed = cx.subscribe(&input, |search, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 search.later(cx);
+                cx.emit(Typed);
             }
         });
         SearchBox {
@@ -58,6 +64,11 @@ impl SearchBox {
 
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether other words stand in the box than those that are searched.
+    pub(crate) fn outdated(&self, cx: &App) -> bool {
+        self.input.read(cx).value().trim() != self.text
     }
 
     pub(crate) fn sort(&self) -> Sort {

@@ -3,6 +3,8 @@
 //! the way back, and the keyboard. Against a backend that only remembers what
 //! it was asked.
 
+mod common;
+
 use std::{
     path::PathBuf,
     rc::Rc,
@@ -853,10 +855,10 @@ fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut Test
     let run = contents(cx, backend);
 
     run.open_kept(cx);
-    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    assert!(run.has(cx, "1.8.3 · config/old.toml 내 파일 보기"));
     assert!(run.shows(cx, "mine.jar.disabled"));
     assert!(
-        !run.has(cx, "mods/mine.jar.disabled 내 파일 보기"),
+        !run.has(cx, "1.8.3 · mods/mine.jar.disabled 내 파일 보기"),
         "a mod is not a text to read"
     );
     assert!(!run.shows(cx, "새것으로 바뀐 설정 파일"), "not all are");
@@ -936,19 +938,23 @@ fn the_menu_lists_every_kept_file_and_the_card_those_of_the_update(cx: &mut Test
     assert_eq!(said(&run, cx, "1.8.3"), 0);
     run.press(cx, "escape");
 
+    // Among all of them each line says which update it is of.
     run.open_kept(cx);
-    assert!(run.has(cx, "config/cobblemon/main.json 내 파일 보기"));
-    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
-    assert!(run.has(cx, "config/other.toml 내 파일 보기"));
-    assert_eq!(said(&run, cx, "1.8.4"), 1);
-    assert_eq!(said(&run, cx, "1.8.3"), 1);
-    assert!(!run.shows(cx, "1.8.3/config"), "not before each file");
+    for line in [
+        "1.8.4 · config/cobblemon/main.json",
+        "1.8.3 · config/old.toml",
+        "1.8.3 · config/other.toml",
+    ] {
+        assert_eq!(said(&run, cx, line), 1, "{line}");
+        assert!(run.has(cx, &format!("{line} 내 파일 보기")));
+    }
+    assert_eq!(said(&run, cx, "1.8.3"), 0, "no heading is needed");
     run.answer(cx, "휴지통으로 보내기");
     assert!(run.shows(cx, "보관한 내 파일 3개를 휴지통으로 보낼까요?"));
     run.answer(cx, "취소");
     // The file that is opened is the one of that pack.
     run.open_kept(cx);
-    run.click(cx, "config/old.toml 내 파일 보기");
+    run.click(cx, "1.8.3 · config/old.toml 내 파일 보기");
     let read = run.backend.calls();
     let is_it =
         |call: &Call| matches!(call, Call::ReadKept(_, name) if name == "1.8.3/config/old.toml");
@@ -1478,7 +1484,8 @@ fn curseforge_has_only_the_way_to_its_modpacks(cx: &mut TestAppContext) {
     run.click(cx, "Modrinth");
     assert!(run.has(cx, "모드팩 이름으로 찾기"));
     assert!(!run.has(cx, "CurseForge 열기"));
-    assert_eq!(run.backend.watching(), 0);
+    // What was waited for is waited for still.
+    assert_eq!(run.backend.watching(), 1);
 }
 
 #[gpui_kit::test]
@@ -1718,7 +1725,7 @@ fn a_file_laid_among_the_kept_ones_has_no_empty_heading(cx: &mut TestAppContext)
     run.open_kept(cx);
     // It stands a row below the last, with nothing between.
     let tops = run.step(cx, |window, _| {
-        ["a.toml", "b.toml", "loose.toml"].map(|file| {
+        ["1.8.3 · a.toml", "1.8.3 · b.toml", "loose.toml"].map(|file| {
             let button = window.find_by_label(&format!("{file} 내 파일 보기"));
             button.bounds().top()
         })
@@ -1802,7 +1809,7 @@ fn the_question_from_the_last_update_tells_of_older_files_and_shows_them(cx: &mu
     run.answer(cx, "휴지통으로 보내기");
     assert!(run.has(cx, EARLIER));
     run.answer(cx, "지울 파일 보기");
-    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    assert!(run.has(cx, "1.8.3 · config/old.toml 내 파일 보기"));
     assert!(!forgot(&run.backend));
 
     // From the list of all of them nothing more is to be told.
@@ -1831,4 +1838,84 @@ fn the_name_of_a_pack_that_was_found_opens_its_page_and_chooses_nothing(cx: &mut
     let page = cx.opened_url().unwrap_or_default();
     assert!(page.starts_with("https://modrinth.com/modpack/"), "{page}");
     assert!(!run.has(cx, "목록으로"), "nothing was chosen");
+}
+
+#[gpui_kit::test]
+fn two_updates_that_set_aside_the_same_name_are_told_apart(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(
+        COBBLE,
+        &[
+            "1.8.2/config/main.json",
+            "1.8.2/mods/mine.jar",
+            "1.8.3/config/main.json",
+            "1.8.3/mods/mine.jar",
+        ],
+    );
+    let run = contents(cx, backend);
+    run.open_kept(cx);
+    let names = run.names(cx);
+    for line in [
+        "1.8.2 · config/main.json",
+        "1.8.3 · config/main.json",
+        "1.8.2 · mods/mine.jar",
+        "1.8.3 · mods/mine.jar",
+    ] {
+        let said = names.iter().filter(|name| *name == line).count();
+        assert_eq!(said, 1, "{line}: {names:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_question_to_bin_the_kept_files_has_a_blue_button(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    // It goes to the Recycle Bin, so it is no loss.
+    let blue = run.step(cx, |window, _| common::is_blue(window, "휴지통으로 보내기"));
+    assert!(blue);
+}
+
+#[gpui_kit::test]
+fn what_curseforge_has_going_stays_while_the_packs_of_modrinth_are_looked_at(
+    cx: &mut TestAppContext,
+) {
+    let run = downloaded(cx);
+    let card = "SkyVillage-Server-1.12.zip 고르기";
+    run.click(cx, "Modrinth");
+    assert_eq!(run.backend.watching(), 1);
+    assert!(!run.has(cx, card));
+    // A pack of Modrinth is chosen and given up: the focus is on the search.
+    run.click(cx, "Cobblemon 고르기");
+    run.click(cx, "목록으로");
+    assert!(run.focused(cx, "모드팩 이름으로 찾기"));
+    run.click(cx, "CurseForge");
+    assert!(run.has(cx, card));
+    assert_eq!(run.backend.watches_begun(), 1);
+
+    // Another way of adding ends it, whichever side is in front.
+    run.click(cx, "Modrinth");
+    run.click(cx, "새로 만들기");
+    assert_eq!(run.backend.watching(), 0);
+    run.click(cx, "모드팩");
+    run.click(cx, "CurseForge");
+    assert!(!run.has(cx, card));
+}
+
+#[gpui_kit::test]
+fn no_pack_can_be_chosen_once_other_words_stand_in_the_field(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let choose = "Cobblemon 고르기";
+    assert!(!run.disabled(cx, choose));
+    run.step(cx, |window, cx| {
+        let field = window.find_by_label("모드팩 이름으로 찾기");
+        let id = field.path().last().unwrap().clone();
+        window.click(id, cx);
+        window.input("factory", cx);
+    });
+    assert!(run.disabled(cx, choose));
+    run.click(cx, choose);
+    assert!(run.has(cx, "모드팩 이름으로 찾기"), "no form was opened");
 }

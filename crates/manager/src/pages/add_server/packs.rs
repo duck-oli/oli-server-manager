@@ -33,7 +33,7 @@ use crate::{
     eula::eula_dialog,
     pages::{
         content::{
-            find::{Filters, Narrowed, Pressed, Results, SearchBox, Searched, Words},
+            find::{Filters, Narrowed, Pressed, Results, SearchBox, Searched, Typed, Words},
             web::{self, Chosen, Offer, Web},
         },
         memory::{MemoryField, gigabytes, memory_control},
@@ -78,7 +78,10 @@ pub(super) struct PackView {
     loaders: Entity<Filters>,
     categories: Entity<Filters>,
     results: Entity<Results>,
-    /// While CurseForge is chosen, in place of the search.
+    /// Whether CurseForge is chosen, whose view is in place of the search.
+    curseforge: bool,
+    /// What CurseForge's side has going, from the first time it is chosen: it
+    /// goes on while Modrinth is looked at.
     web: Option<(Entity<Web>, Subscription)>,
     /// The version of the game the search is narrowed to.
     game: Option<String>,
@@ -134,7 +137,11 @@ impl PackView {
         let told = vec![
             typed,
             cx.observe(&form, |_, _, cx| cx.notify()),
-            cx.subscribe(&search, |page, _, _: &Searched, cx| page.search_packs(cx)),
+            cx.subscribe(&search, |page, _, _: &Searched, cx| {
+                page.search_packs(cx);
+                page.mark_outdated(cx);
+            }),
+            cx.subscribe(&search, |page, _, _: &Typed, cx| page.mark_outdated(cx)),
             cx.subscribe(&loaders, |page, _, _: &Narrowed, cx| page.search_packs(cx)),
             cx.subscribe(&categories, |page, _, _: &Narrowed, cx| {
                 page.search_packs(cx)
@@ -148,6 +155,7 @@ impl PackView {
             loaders,
             categories,
             results,
+            curseforge: false,
             web: None,
             game: None,
             narrowing: ScrollHandle::new(),
@@ -271,6 +279,16 @@ impl AddServerPage {
         cx.notify();
     }
 
+    /// The list cannot be chosen from while other words stand in the box.
+    fn mark_outdated(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = &self.packs else {
+            return;
+        };
+        let outdated = view.search.read(cx).outdated(cx);
+        view.results
+            .update(cx, |results, cx| results.set_outdated(outdated, cx));
+    }
+
     fn choose_pack(&mut self, hit: &Found, cx: &mut Context<Self>) {
         let Some((_, narrow)) = self.pack_query(cx) else {
             return;
@@ -290,10 +308,11 @@ impl AddServerPage {
         let Some(view) = &mut self.packs else {
             return;
         };
-        if curseforge == view.web.is_some() {
+        if curseforge == view.curseforge {
             return;
         }
-        view.web = curseforge.then(|| {
+        view.curseforge = curseforge;
+        if curseforge && view.web.is_none() {
             let offer = Offer {
                 take: "고르기",
                 sign: None,
@@ -306,8 +325,11 @@ impl AddServerPage {
                 let form = page.model.read(cx).pack_form().clone();
                 form.update(cx, |form, cx| form.choose_file(chosen.0.path.clone(), cx));
             });
-            (web, chosen)
-        });
+            view.web = Some((web, chosen));
+        } else if let (true, Some((web, _))) = (curseforge, &view.web) {
+            // What is gone meanwhile has no card.
+            web.update(cx, |web, cx| web.look(cx));
+        }
         cx.notify();
     }
 
@@ -315,7 +337,7 @@ impl AddServerPage {
         let Some(view) = &self.packs else {
             return;
         };
-        match &view.web {
+        match view.web.as_ref().filter(|_| view.curseforge) {
             Some((web, _)) => web.update(cx, |web, cx| web.focus(window, cx)),
             None => view
                 .search
@@ -426,8 +448,8 @@ impl AddServerPage {
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
-        let curseforge = view.web.is_some();
-        let body = match &view.web {
+        let curseforge = view.curseforge;
+        let body = match view.web.as_ref().filter(|_| curseforge) {
             Some((web, _)) => div()
                 .flex()
                 .flex_col()

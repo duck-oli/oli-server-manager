@@ -694,6 +694,7 @@ impl Shell {
 
         // One button is blue: on these pages it is the page's own.
         let start = match model.page() {
+            Page::Content if self.pages.on_worlds(cx) => BtnStyle::Primary,
             Page::Users | Page::Content => BtnStyle::Secondary,
             _ => BtnStyle::Primary,
         };
