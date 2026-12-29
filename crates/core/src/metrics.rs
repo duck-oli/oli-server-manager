@@ -11,6 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use crate::config::world_path;
 use crate::net_agent::NetState;
 use crate::ping::Players;
+use crate::run::record::is_record;
 
 /// How far back the curves reach.
 pub const SPAN: Duration = Duration::from_secs(600);
@@ -333,6 +334,12 @@ pub(crate) fn measure(dir: &Path, level_name: &str, stop: &dyn Fn() -> bool) -> 
                     continue;
                 }
             }
+            // Also the record of the performance, which is the app's log of it.
+            if let [folder] = place.as_slice()
+                && is_record(&format!("{folder}/{}", entry.file_name().to_string_lossy()))
+            {
+                part = Some(Part::Logs);
+            }
             let sum = match part {
                 Some(Part::World) => &mut size.world,
                 Some(Part::Server) => &mut size.server,
@@ -637,6 +644,24 @@ mod tests {
             other: 2048 + 4096 + 8192 + 16384,
         };
         assert_eq!(folder_size(dir.path(), "world"), expected);
+    }
+
+    #[test]
+    fn the_record_of_the_performance_counts_as_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            &[
+                ("Performance/2026-12-29.csv", 1),
+                ("Performance/2026-12-28.csv", 2),
+                // Of a plugin, as any other file.
+                ("Performance/config.yml", 4),
+                ("Performance/old/2026-12-27.csv", 8),
+                ("plugins/performance/2026-12-26.csv", 16),
+            ],
+        );
+        let size = folder_size(dir.path(), "world");
+        assert_eq!((size.logs, size.other, size.content), (3, 12, 16));
     }
 
     #[test]

@@ -3151,6 +3151,49 @@ async fn usage_is_measured_while_it_runs() {
     assert!(again.history_run > after.history_run);
 }
 
+// The record of the performance in the folder of a server.
+
+#[tokio::test]
+async fn a_server_that_runs_has_a_record_in_its_folder() {
+    let world = World::with(quick()).await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.seen("a", |now| now.history.len() > 2).await;
+    world.supervisor.stop("a").await.unwrap();
+
+    let folder = dir.join("performance");
+    let lines = || -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+        // Two if it ran over midnight.
+        files.sort();
+        files
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .flat_map(|text| text.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    };
+    let start = Instant::now();
+    // It is written on a thread of its own.
+    while lines().len() < 2 {
+        assert!(start.elapsed() < PATIENCE, "nothing is written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lines = lines();
+    assert!(
+        lines[0].starts_with("\u{FEFF}시각,CPU 평균(%),"),
+        "{lines:?}"
+    );
+    let values: Vec<&str> = lines[1].split(',').collect();
+    assert_eq!(values.len(), 8, "{lines:?}");
+    assert!(values[0].ends_with(":00"), "{lines:?}");
+    assert!(values[3].parse::<u32>().unwrap() > 0, "{lines:?}");
+    // The network of a test is not looked at.
+    assert_eq!((values[5], values[6]), ("", ""), "{lines:?}");
+}
+
 // How often processor, memory and network are read.
 
 /// Half a second is soon, the other paces are not within a test, and neither is

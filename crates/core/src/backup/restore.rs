@@ -41,6 +41,7 @@ use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
 use crate::paths::{is_file_name, is_stored_name};
+use crate::run::record::{self, is_record};
 use crate::run::{RunState, can_start_in};
 use crate::store::{Changing, MAX_CONFIG, SERVER_FILE, config_bytes};
 use crate::{Error, Result};
@@ -795,7 +796,7 @@ fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Res
     let carries = contents.carries();
     let is_wanted = |path: &str| match what {
         What::World => worlds.iter().any(|world| is_below(path, world)),
-        What::Whole => !is_own(path) && !(carries && path == CARRIED),
+        What::Whole => !is_own(path) && !is_record(path) && !(carries && path == CARRIED),
     };
     let size = |entry: &Entry| match entry.kind {
         EntryKind::File { size, .. } => size,
@@ -1069,8 +1070,8 @@ fn plan(
     let in_another = |at: &String| ats.iter().any(|other| other != at && is_below(at, other));
     places.retain(|place| !in_another(&place.at));
 
-    // What no backup holds and none takes away: the links that are there now, and
-    // the files the backup went without.
+    // What no backup holds and none takes away: the links that are there now, the
+    // record of the performance, and the files the backup went without.
     let folders = places.iter().filter(|place| place.is_there);
     let folders = folders.filter(|place| {
         let found = std::fs::symlink_metadata(path_of(root, &place.at));
@@ -1078,6 +1079,8 @@ fn plan(
     });
     let folders: Vec<String> = folders.map(|place| place.at.clone()).collect();
     let mut stays = walk(root, &folders)?.links;
+    // The record of the performance is the app's, and in no backup.
+    stays.extend(record::there(root));
     for place in &places {
         let found = std::fs::symlink_metadata(path_of(root, &place.at));
         if place.is_there && found.is_ok_and(|found| is_link(&found)) {

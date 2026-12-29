@@ -13,6 +13,7 @@ mod meter;
 mod net;
 mod preflight;
 mod process;
+pub(crate) mod record;
 mod slot;
 
 use std::collections::HashMap;

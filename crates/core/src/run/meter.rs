@@ -12,6 +12,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,6 +23,7 @@ use super::counter::count;
 use super::log::LogEvent;
 use super::preflight::AtStart;
 use super::process::{Process, awake, processors};
+use super::record::Record;
 use super::slot::{Shared, Slot};
 use crate::metrics::{FolderSize, History, MarkKind, NetRead, Overview, Space, Usage, cpu_share};
 use crate::net_agent::{Counted, NetAgent, NetState, NoNet, net_since};
@@ -29,6 +31,8 @@ use crate::ping::{self, Players};
 
 /// How many names are kept, whatever the log says.
 const MAX_NAMES: usize = 1000;
+/// How long the end of the app waits for the last lines of the records.
+const LAST_LINES: Duration = Duration::from_secs(1);
 
 pub(super) struct Meter {
     /// Held for a moment only: the server's output is read by someone who needs it.
@@ -41,6 +45,8 @@ pub(super) struct Meter {
 #[derive(Default)]
 struct State {
     history: History,
+    /// What is written of the readings into the folder of the server.
+    record: Record,
     /// How often it is read now.
     pace: Duration,
     usage: Option<Usage>,
@@ -171,6 +177,7 @@ impl Meter {
         let mut state = self.lock();
         state.history = History::since(Instant::now());
         state.usage = None;
+        state.record.start(dir);
         state.counted.get_or_insert_with(Instant::now);
         state.runs += 1;
         let number = state.runs;
@@ -195,6 +202,7 @@ impl Meter {
         }
         state.note_who_left(|run| run.attendance = Attendance::new(0));
         let run = state.run.take();
+        state.record.end();
         state.usage = None;
         if crashed {
             state.history.mark(Instant::now(), MarkKind::Crashed);
@@ -220,13 +228,15 @@ impl Meter {
     }
 
     /// No one is to hear of the network any more, and nothing looks. The process goes
-    /// on.
-    fn close(&self) {
+    /// on. Gives what `Record::close` gives.
+    fn close(&self) -> Option<Receiver<()>> {
         let mut state = self.lock();
+        let written = state.record.close();
         let run = state.run.as_mut();
         let net = run.map(|run| std::mem::replace(&mut run.net, Err(NoNet::Failed)));
         self.wake(state);
         drop(net);
+        written
     }
 
     /// The process printed this.
@@ -262,7 +272,9 @@ impl Meter {
         memory_mb: Option<u32>,
     ) {
         let mut state = self.lock();
-        if state.run_of(process).is_some() {
+        if let Some(run) = state.run_of(process) {
+            let players = run.attendance.players().online;
+            state.record.read(usage, over, net, players);
             state.history.push(Instant::now(), usage, over, net);
             state.usage = state.history.readings().last().map(|last| last.usage);
             state.awake_at_read = awake();
@@ -718,8 +730,11 @@ pub(super) fn reachable(mut address: SocketAddr) -> SocketAddr {
 pub(super) fn close<'a>(shared: &Shared, slots: impl Iterator<Item = &'a Arc<Slot>>) {
     shared.over.store(true, Ordering::SeqCst);
     shared.counter.close();
-    for slot in slots {
-        slot.meter.close();
+    let written: Vec<Receiver<()>> = slots.filter_map(|slot| slot.meter.close()).collect();
+    // The last lines of the records, unless a drive hangs.
+    let until = Instant::now() + LAST_LINES;
+    for written in written {
+        let _ = written.recv_timeout(until.saturating_duration_since(Instant::now()));
     }
 }
 

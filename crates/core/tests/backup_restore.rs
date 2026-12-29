@@ -2293,3 +2293,71 @@ async fn a_backup_puts_no_world_where_the_server_loads_programs_from() {
     );
     assert_same(&all_in(&dir), &before);
 }
+
+#[tokio::test]
+async fn the_record_of_the_performance_is_in_no_backup_and_stays() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "performance/2026-12-28.csv", b"yesterday");
+    write(&dir, "performance/a-plugin.yml", b"then");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let held = |path: &str| world.held("a", Tab::Manual, &backup.id, path);
+    assert_eq!(held("performance/2026-12-28.csv"), None);
+    assert_eq!(
+        held("performance/a-plugin.yml").as_deref(),
+        Some(&b"then"[..])
+    );
+
+    write(&dir, "performance/2026-12-28.csv", b"yesterday, and more");
+    write(&dir, "performance/2026-12-29.csv", b"today");
+    write(&dir, "performance/a-plugin.yml", b"now");
+    write(&dir, "performance/new-of-the-plugin.yml", b"new");
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    let read = |path: &str| fs::read(dir.join(path)).ok();
+    assert_eq!(
+        read("performance/2026-12-28.csv").as_deref(),
+        Some(&b"yesterday, and more"[..])
+    );
+    assert_eq!(
+        read("performance/2026-12-29.csv").as_deref(),
+        Some(&b"today"[..])
+    );
+    assert_eq!(
+        read("performance/a-plugin.yml").as_deref(),
+        Some(&b"then"[..])
+    );
+    assert_eq!(read("performance/new-of-the-plugin.yml"), None);
+}
+
+#[tokio::test]
+async fn a_folder_that_holds_only_the_record_is_in_no_backup_and_stays() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "performance/2026-12-28.csv", b"yesterday");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let contents = world.home("a").full_contents(&backup.id).unwrap();
+    let of_it: Vec<&str> = contents
+        .entries()
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .filter(|path| path.starts_with("performance"))
+        .collect();
+    assert_eq!(of_it, Vec::<&str>::new());
+    drop(contents);
+
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    let read = fs::read(dir.join("performance/2026-12-28.csv")).unwrap();
+    assert_eq!(read, b"yesterday");
+}
