@@ -438,6 +438,8 @@ pub enum Question {
     CancelDownloads,
     /// So many friends are on, whom the end of the app cuts off. Yes ends it.
     Friends(usize),
+    /// A new invite link cuts off who came by the one before. Yes makes it.
+    NewLink,
     /// Servers of an earlier run that still run. Yes ends them.
     Orphans(Vec<Orphan>),
     /// The window was made small instead of closed, because there is no icon
@@ -821,6 +823,10 @@ impl AppModel {
     /// they say the same.
     pub fn question(&self) -> Option<(u64, &Question)> {
         let (number, question) = self.questions.front()?;
+        // The end of the app is not asked about while a new link is made.
+        if matches!(question, Question::Friends(_)) && self.friends.renewing() {
+            return None;
+        }
         Some((*number, question))
     }
 
@@ -1530,6 +1536,11 @@ impl AppModel {
                     self.end_as_asked(cx);
                 }
             }
+            Question::NewLink => {
+                if yes {
+                    self.renew_link(cx);
+                }
+            }
             Question::Minimized | Question::Failed { .. } => {}
             Question::BackupNeedsRights {
                 id, cause, notices, ..
@@ -1860,13 +1871,14 @@ impl AppModel {
         self.leave(cx);
     }
 
-    /// Whether all that the user changed of the settings, the schedules and the
-    /// order of the servers is on the disk.
+    /// Whether all that the user changed of the settings, the schedules, the
+    /// order of the servers and what friends get is on the disk.
     fn written(&self) -> bool {
         self.unsaved.is_empty()
             && self.changes.is_empty()
             && self.layout.pending.is_empty()
             && !self.schedules_unsaved()
+            && self.friends.settled()
     }
 
     /// Ends the app, once that is decided, unless something has come up since

@@ -46,6 +46,22 @@ const OPTIONAL: [&str; 3] = [
 /// What the recommended memory is held to, as the other side holds it.
 const MEMORY: (u32, u32) = (512, 65536);
 
+/// The options a friend's game is recommended: those of `jvm` that the other
+/// side takes, as many as it takes.
+fn options_sent(jvm: &str) -> impl Iterator<Item = &str> {
+    let allowed = jvm.split_whitespace().filter(|option| jvm_allowed(option));
+    allowed.take(MAX_OPTIONS)
+}
+
+/// The options of `jvm` that friends are not sent, in the order they stand.
+pub fn options_not_sent(jvm: &str) -> Vec<&str> {
+    let mut sent = options_sent(jvm).peekable();
+    let options = jvm.split_whitespace();
+    options
+        .filter(|option| sent.next_if(|one| one == option).is_none())
+        .collect()
+}
+
 /// The memory a friend's game is recommended with this many mods, in MiB, where
 /// the host chose none.
 pub fn recommended_memory(mods: usize) -> u32 {
@@ -154,6 +170,25 @@ impl Missing {
     }
 }
 
+/// Why a file that was chosen for friends is not on their list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSent {
+    /// The server has it already, or what it would be twice in the game.
+    OnServer,
+    /// The copy that was kept is not there as it was added.
+    Gone,
+}
+
+/// A file that was chosen for friends and is not on their list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsent {
+    pub place: Place,
+    /// By which it is known among what was chosen.
+    pub name: String,
+    pub sha512: [u8; 64],
+    pub why: NotSent,
+}
+
 /// The files of a list as they are gathered: what the server has first, then
 /// what the host added, then what the modpack has for players. None of a later
 /// part is taken that would be an earlier one twice in the game.
@@ -167,10 +202,10 @@ struct Gathered {
 impl Gathered {
     /// Adds what the other side takes. `demands` says that a file that is there
     /// already must be, if this one must.
-    fn add(&mut self, entry: Entry, demands: bool) {
+    fn add(&mut self, entry: Entry, demands: bool) -> Option<NotSent> {
         if !entry.file.is_sendable() {
             self.missing.one(entry.file.must);
-            return;
+            return Some(NotSent::Gone);
         }
         let file = &entry.file;
         let same = self
@@ -179,7 +214,7 @@ impl Gathered {
             .find(|had| had.file.place == file.place && had.file.sha512 == file.sha512);
         if let Some(had) = same {
             had.file.must |= demands && file.must;
-            return;
+            return Some(NotSent::OnServer);
         }
         let name = folded_name(&file.name);
         let taken = self
@@ -190,11 +225,17 @@ impl Gathered {
         // say that two files are one mod.
         let id = entry.mod_id.as_ref();
         if file.place == Place::Mod && id.is_some_and(|id| self.mod_ids.contains(id)) {
-            return;
+            return Some(NotSent::OnServer);
         }
         match taken {
-            true => self.missing.one(file.must),
-            false => self.entries.push(entry),
+            true => {
+                self.missing.one(file.must);
+                Some(NotSent::OnServer)
+            }
+            false => {
+                self.entries.push(entry);
+                None
+            }
         }
     }
 
@@ -221,6 +262,12 @@ impl Contents {
     /// mods. This PC then sends the files of it that are from [`Source::Host`]
     /// while the server is shown, see [`Self::friends_bytes`].
     pub async fn for_friends(&self, id: &str) -> Result<Pack> {
+        Ok(self.for_friends_told(id).await?.0)
+    }
+
+    /// [`Self::for_friends`], with what was chosen for friends and is not on the
+    /// list.
+    pub async fn for_friends_told(&self, id: &str) -> Result<(Pack, Vec<Unsent>)> {
         let listing = self.listing(id);
         let _turn = listing.turn.lock().await;
         let mods = self.mods_now(id).await?;
@@ -280,7 +327,7 @@ impl Contents {
         }))
     }
 
-    fn put_together(&self, id: &str, listing: &Listing, mods: Mods) -> Result<Pack> {
+    fn put_together(&self, id: &str, listing: &Listing, mods: Mods) -> Result<(Pack, Vec<Unsent>)> {
         let friends = Friends::at(self.state());
         let chosen = friends.chosen(id)?;
         let Mods {
@@ -316,7 +363,7 @@ impl Contents {
             }
         }
         gathered.end_part();
-        self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
+        let unsent = self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
         gathered.end_part();
         let (for_players, only_in_pack) = of_players(&server, players);
         for entry in for_players {
@@ -354,13 +401,10 @@ impl Contents {
             modpack
         });
 
-        let options = chosen.defaults.jvm.split_whitespace();
         let mut pack = Pack {
             list: u64::MAX,
             memory_mb: MEMORY.1,
-            jvm: options
-                .filter(|option| jvm_allowed(option))
-                .take(MAX_OPTIONS)
+            jvm: options_sent(&chosen.defaults.jvm)
                 .map(str::to_string)
                 .collect(),
             modpack,
@@ -396,7 +440,7 @@ impl Contents {
             })
         })?;
         *lock(&listing.given) = given;
-        Ok(pack)
+        Ok((pack, unsent))
     }
 
     /// What was added for friends only. One whose copy is no longer what was
@@ -409,8 +453,17 @@ impl Contents {
         chosen: &Chosen,
         curseforge: &BTreeSet<Sha512>,
         gathered: &mut Gathered,
-    ) {
+    ) -> Vec<Unsent> {
+        let mut unsent = Vec::new();
         for added in &chosen.own {
+            let mut left_out = |why| {
+                unsent.push(Unsent {
+                    place: added.place,
+                    name: added.name.clone(),
+                    sha512: added.sha512.0,
+                    why,
+                });
+            };
             let title = titled(&added.title, &added.name);
             let mut given = None;
             let class = match added.place {
@@ -430,6 +483,7 @@ impl Contents {
                         listing.copy_is(&copy, added.sha512, added.size, *modified)
                     else {
                         gathered.missing.one(added.must);
+                        left_out(NotSent::Gone);
                         continue;
                     };
                     given = Some(Given {
@@ -465,8 +519,11 @@ impl Contents {
                 given,
                 mod_id: added.mod_id.clone(),
             };
-            gathered.add(entry, true);
+            if let Some(why) = gathered.add(entry, true) {
+                left_out(why);
+            }
         }
+        unsent
     }
 
     /// The pack the server was made of, from whose file friends take its

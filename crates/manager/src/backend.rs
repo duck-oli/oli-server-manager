@@ -1508,13 +1508,19 @@ pub struct CoreBackend {
 
 impl CoreBackend {
     pub fn new(ctx: CoreCtx, runtime: Handle) -> CoreBackend {
-        CoreBackend::with(ctx, runtime, backup::service::Options::default())
+        CoreBackend::with(ctx, runtime, backup::service::Options::default(), RELEASED)
     }
 
     /// Before this returns nothing is done with a server. On tokio it first makes
     /// the folders whole in which a backup was being put back, and only then are
-    /// servers listed and started, by the user or by a schedule.
-    fn with(ctx: CoreCtx, runtime: Handle, options: backup::service::Options) -> CoreBackend {
+    /// servers listed and started, by the user or by a schedule. Only with the
+    /// launcher `released` is the door for friends opened.
+    fn with(
+        ctx: CoreCtx,
+        runtime: Handle,
+        options: backup::service::Options,
+        released: bool,
+    ) -> CoreBackend {
         let supervisor = Supervisor::new(ctx.clone());
         let backups = Backups::with_options(ctx.clone(), supervisor.clone(), options);
         let joined = Arc::new_cyclic(|me| Joined {
@@ -1592,10 +1598,14 @@ impl CoreBackend {
         let (on, at) = (supervisor.clone(), runtime.clone());
         let link = Link::new(ctx.clone(), on, states, processes, at);
         let (opening, ready) = (link.clone(), joined.clone());
-        // Once the folders are whole, as for the servers.
+        // Once the folders are whole, as for the servers. Before the release
+        // nobody comes, also by a link that was left.
         let door = runtime.spawn(async move {
             ready.until_ready().await;
-            opening.start().await;
+            match released {
+                true => opening.start().await,
+                false => opening.stay_shut(),
+            }
         });
         let (awaited, looked, looking) = (joined.clone(), schedules.clone(), outlook.clone());
         let look = runtime.spawn(async move {
@@ -1755,6 +1765,13 @@ impl CoreBackend {
     /// neither the network nor a server.
     pub fn open(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
         Ok(CoreBackend::new(ctx_of(paths)?, runtime))
+    }
+
+    /// The same, as it is once the launcher is released.
+    #[cfg(test)]
+    pub(crate) fn open_released(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
+        let options = backup::service::Options::default();
+        Ok(CoreBackend::with(ctx_of(paths)?, runtime, options, true))
     }
 
     /// Runs `work` on the folder of a server. What `writes` is not run on one
@@ -5926,7 +5943,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = ctx_of(&paths_in(temp)).unwrap();
-        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options);
+        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options, true);
         add_with_world(&backend, &temp.path().join("a"), "a", false);
         (backend, is_reached, go_on)
     }
@@ -6677,7 +6694,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = ctx_of(&paths_in(&temp)).unwrap();
-        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options);
+        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options, true);
         add_with_world(&backend, &temp.path().join("a"), "a", true);
         started(&backend);
         // No more than the last one has room.

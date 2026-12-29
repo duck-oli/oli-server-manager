@@ -3933,7 +3933,7 @@ impl Backend for DemoBackend {
     }
 
     fn renew_link(&self) -> Fut<Result<String>> {
-        ready(Ok(self.friends.renew()))
+        self.friends.renew()
     }
 
     fn friends(&self) -> watch::Receiver<usize> {

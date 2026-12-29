@@ -10,6 +10,7 @@ use mcsm_ui::toast;
 
 use super::FriendsPage;
 use crate::{
+    app::friends::Press,
     backend::Fut,
     link::chosen::Put,
     messages::{explain, kind_of},
@@ -85,12 +86,7 @@ impl FriendsPage {
         self.toast = number.map(|id| (server, id));
     }
 
-    pub(super) fn show_to_friends(
-        &mut self,
-        on: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn show_to_friends(&mut self, on: bool, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
@@ -98,8 +94,9 @@ impl FriendsPage {
         if let Some(Ok(choices)) = &mut self.choices {
             choices.shown = on;
         }
-        let made = self.model.read(cx).backend().show_to_friends(&server, on);
-        self.change("바꾸지 못했습니다", made, window, cx, |_, (), _, _| {});
+        self.model.update(cx, |model, cx| {
+            model.press_switch(&server, Press::Shown(on), cx)
+        });
         cx.notify();
     }
 
@@ -108,7 +105,6 @@ impl FriendsPage {
         place: Place,
         name: String,
         must: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(server) = self.server.clone() else {
@@ -123,9 +119,9 @@ impl FriendsPage {
                 one.must = must;
             }
         }
-        let backend = self.model.read(cx).backend().clone();
-        let made = backend.friends_must(&server, place, name, must);
-        self.change("바꾸지 못했습니다", made, window, cx, |_, (), _, _| {});
+        let press = Press::Must { place, name, must };
+        self.model
+            .update(cx, |model, cx| model.press_switch(&server, press, cx));
         cx.notify();
     }
 

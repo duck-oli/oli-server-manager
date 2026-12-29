@@ -38,7 +38,9 @@ use crate::{
     },
     downloads,
     eula::{self, eula_dialog},
-    pages::{Pages, connection::words_of_astray, object, settings, subject},
+    pages::{
+        Pages, connection::words_of_astray, friends::new_link_dialog, object, settings, subject,
+    },
     put_off,
     rail::RailState,
     win,
@@ -458,6 +460,11 @@ impl Shell {
                 }
                 let copy = one_address(servers).map(|_| ("복사", BtnStyle::Primary));
                 (title, lines, "닫기", copy)
+            }
+            // With a dialog of its own, whose number follows who comes and goes.
+            Question::NewLink => {
+                let friends = model.backend().friends();
+                return new_link_dialog(friends, answer, window, cx);
             }
             // With the dialog of its own, whose yes only a press gives.
             Question::Eula { id, .. } => {

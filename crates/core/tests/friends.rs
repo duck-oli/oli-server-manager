@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
 use mcsm_core::content::{Contents, Edit, Kind, Sha512 as Hash, Told};
-use mcsm_core::friends::{Defaults, Friends, InTheWay, Own, in_the_way, recommended_memory};
+use mcsm_core::friends::{
+    Defaults, Friends, InTheWay, NotSent, Own, in_the_way, options_not_sent, recommended_memory,
+};
 use mcsm_core::http::Http;
 use mcsm_core::model::{ArclightLoader, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
@@ -709,6 +711,44 @@ async fn a_shader_that_was_saved_as_required_is_not_required() {
 
     assert!(!world.friends.own(ID).unwrap()[0].must);
     assert!(!world.pack().await.files[0].must);
+}
+
+#[tokio::test]
+async fn why_a_chosen_file_is_not_sent_is_told() {
+    let world = World::new(ServerKind::Fabric).await;
+    let server = fabric("menu", "Server Menu", "*");
+    let shared = fabric("shared", "Shared", "*");
+    world.put("mods/menu.jar", &server);
+    world.put("mods/shared.jar", &shared);
+    // The same mod in another file, the very file, and one whose copy goes.
+    let mine = fabric("menu", "My Menu", "client");
+    let fresh = zipped(&[("pack.mcmeta", "{}")]);
+    world.add(Place::Mod, "menu-mine.jar", &mine);
+    world.add(Place::Mod, "shared.jar", &shared);
+    world.add(Place::ResourcePack, "fresh.zip", &fresh);
+    world.add(
+        Place::Mod,
+        "sodium.jar",
+        &fabric("sodium", "Sodium", "client"),
+    );
+    fs::remove_file(copy_of(&world, &fresh)).unwrap();
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert_eq!(names(&pack), ["menu.jar", "shared.jar", "sodium.jar"]);
+    let unsent: Vec<(Place, [u8; 64], NotSent)> = unsent
+        .into_iter()
+        .map(|one| (one.place, one.sha512, one.why))
+        .collect();
+    assert_eq!(
+        unsent,
+        [
+            (Place::Mod, sha512(&mine), NotSent::OnServer),
+            (Place::Mod, sha512(&shared), NotSent::OnServer),
+            (Place::ResourcePack, sha512(&fresh), NotSent::Gone),
+        ]
+    );
+    assert_eq!(pack, world.pack().await);
 }
 
 #[tokio::test]
@@ -1816,27 +1856,69 @@ async fn what_was_set_aside_can_be_put_back_as_it_was() {
 }
 
 #[tokio::test]
-async fn what_is_set_aside_leaves_one_copy_behind_at_most() {
+async fn what_an_earlier_run_left_is_removed_before_the_first_change() {
     let world = World::new(ServerKind::Fabric).await;
     let one = zipped(&[("pack.mcmeta", "1")]);
-    let two = zipped(&[("pack.mcmeta", "2")]);
+    let left = zipped(&[("pack.mcmeta", "left")]);
     world.add(Place::ResourcePack, "one.zip", &one);
-    world.add(Place::ResourcePack, "two.zip", &two);
-    let friends = &world.friends;
+    fs::write(copy_of(&world, &left), &left).unwrap();
 
+    let friends = &world.friends;
     friends
         .set_aside(ID, Place::ResourcePack, "one.zip")
         .unwrap();
-    friends
-        .set_aside(ID, Place::ResourcePack, "two.zip")
-        .unwrap();
 
-    assert!(!copy_of(&world, &one).exists());
-    assert!(copy_of(&world, &two).exists());
-    // One whose copy is gone is not put back as if it were there.
-    friends
-        .take_out(ID, Place::ResourcePack, "two.zip")
-        .unwrap_err();
+    assert!(!copy_of(&world, &left).exists());
+    assert!(copy_of(&world, &one).exists());
+}
+
+#[tokio::test]
+async fn what_can_still_be_brought_back_outlives_what_is_done_after_it() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = fabric("menu", "Old", "client");
+    let new = fabric("menu", "New", "client");
+    let other = fabric("other", "Other", "client");
+    world.add(Place::Mod, "menu.jar", &old);
+    let friends = &world.friends;
+    let own = Own::File(world.chosen("menu.jar", &new));
+    let (added, replaced) = friends.put_over(ID, Place::Mod, own).unwrap();
+
+    // The next file of the same putting in, and then one that is taken out.
+    let next = Own::File(world.chosen("other.jar", &other));
+    friends.put_over(ID, Place::Mod, next).unwrap();
+    friends.set_aside(ID, Place::Mod, "other.jar").unwrap();
+    friends.unput(ID, &added, &replaced).unwrap();
+
+    assert_eq!(friends.own(ID).unwrap()[0].title, "Old");
+    assert_eq!(names(&world.pack().await), ["menu.jar"]);
+    assert_eq!(world.bytes(&old), Some(old.clone()));
+}
+
+#[tokio::test]
+async fn nothing_is_noted_as_back_where_a_copy_is_gone() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = fabric("menu", "Old", "client");
+    let new = fabric("menu", "New", "client");
+    world.add(Place::Mod, "menu.jar", &old);
+    let friends = &world.friends;
+    let own = Own::File(world.chosen("menu.jar", &new));
+    let (added, replaced) = friends.put_over(ID, Place::Mod, own).unwrap();
+    fs::remove_file(copy_of(&world, &old)).unwrap();
+    let gone = |result: mcsm_core::Result<()>| {
+        let Err(Error::Io { source, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+    };
+
+    gone(friends.unput(ID, &added, &replaced));
+    assert_eq!(friends.own(ID).unwrap(), std::slice::from_ref(&added));
+
+    // Nor what was taken out.
+    let taken = friends.set_aside(ID, Place::Mod, "menu.jar").unwrap();
+    fs::remove_file(copy_of(&world, &new)).unwrap();
+    gone(friends.put_back(ID, taken));
+    assert!(friends.own(ID).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2009,4 +2091,14 @@ async fn what_keeps_friends_out_of_a_server_is_read_from_its_settings() {
         b"voice_host=10.0.0.1:24454\n",
     );
     assert!(looked().voice_host);
+}
+
+#[test]
+fn the_options_that_are_not_sent_are_named() {
+    assert!(options_not_sent("-XX:+UseG1GC  -XX:+UseZGC").is_empty());
+    let one = options_not_sent("-XX:+UseG1GC -javaagent:a.jar -XX:+UseZGC");
+    assert_eq!(one, ["-javaagent:a.jar"]);
+    // No more than the other side takes.
+    let many = vec!["-XX:+UseG1GC"; mcsm_link::MAX_OPTIONS + 1].join(" ");
+    assert_eq!(options_not_sent(&many), ["-XX:+UseG1GC"]);
 }

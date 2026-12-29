@@ -761,6 +761,8 @@ impl PeoplePage {
             return match searched.flatten() {
                 Some(clear) => nothing_found("user-none", "찾는 이름이 없습니다", Some(clear))
                     .into_any_element(),
+                // Somebody stands above, on the card of those who came.
+                None if !self.model.read(cx).asked().is_empty() => div().into_any_element(),
                 None => nothing_yet("user-none", "아무도 없습니다", []).into_any_element(),
             };
         }

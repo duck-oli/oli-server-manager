@@ -12,6 +12,8 @@ mod list;
 mod put;
 mod text;
 
+pub(crate) use link::new_link_dialog;
+
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui_kit::{
@@ -76,8 +78,9 @@ pub struct FriendsPage {
     reading: bool,
     /// Something changed while it was read.
     again: bool,
-    /// What the model last said of changed files and of the server's run.
-    seen: (u64, Option<std::mem::Discriminant<RunState>>),
+    /// What the model last said of changed files, of what was pressed here and
+    /// of the server's run.
+    seen: (u64, u64, Option<std::mem::Discriminant<RunState>>),
     chosen: HashMap<String, Tab>,
     tab_focus: FocusHandle,
     scroll: ScrollHandle,
@@ -110,7 +113,7 @@ impl FriendsPage {
             asked: 0,
             reading: false,
             again: false,
-            seen: (0, None),
+            seen: (0, 0, None),
             chosen: HashMap::new(),
             tab_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -132,7 +135,7 @@ impl FriendsPage {
         let state = selected
             .and_then(|item| item.view())
             .map(|view| std::mem::discriminant(&view.state));
-        let seen = (model.content_changes(), state);
+        let seen = (model.content_changes(), model.friends_changes(), state);
         let other = server != self.server;
         if other || !front {
             self.close_put_window(window, cx);
@@ -173,6 +176,9 @@ impl FriendsPage {
         {
             self.say(text::copied(true, 2), None, window, cx);
         }
+        if self.server.is_some() && self.model.update(cx, |model, _| model.take_renewed()) {
+            self.say("새 초대 링크를 복사했습니다", None, window, cx);
+        }
         cx.notify();
     }
 
@@ -188,6 +194,7 @@ impl FriendsPage {
         self.reading = true;
         self.asked += 1;
         let asked = self.asked;
+        let changes = self.model.read(cx).friends_changes();
         let backend = self.model.read(cx).backend().clone();
         let choices = backend.choices(&server);
         let sent = backend.sent_to_friends(&server);
@@ -197,7 +204,11 @@ impl FriendsPage {
                 explain(&error)
             });
             let _ = page.update_in(cx, |page, window, cx| {
-                if page.asked == asked {
+                // One that a press has overtaken is not shown: it is read anew
+                // once that is saved.
+                let model = page.model.read(cx);
+                let older = model.friends_saving() || model.friends_changes() != changes;
+                if page.asked == asked && !older {
                     page.choices = Some(choices);
                     page.fill_defaults(window, cx);
                     cx.notify();
@@ -254,8 +265,8 @@ impl FriendsPage {
         let page = cx.entity().downgrade();
         let switch = switch("friends-shown", "친구에게 보이기", shown);
         let switch = match choices {
-            Some(_) => switch.on_change(move |on, window, cx| {
-                let _ = page.update(cx, |page, cx| page.show_to_friends(on, window, cx));
+            Some(_) => switch.on_change(move |on, _, cx| {
+                let _ = page.update(cx, |page, cx| page.show_to_friends(on, cx));
             }),
             None => switch.disabled(true),
         };
@@ -274,8 +285,11 @@ impl FriendsPage {
                         "링크가 있으면 누구나 들어올 수 있습니다",
                     ))
             }));
+        // One exchange about the link at a time.
+        let renewing = self.model.read(cx).new_link_pending();
         let copy = button("friends-copy", "초대 링크 복사", BtnStyle::Primary)
             .icon(IconName::Copy)
+            .disabled(renewing)
             .on_click(cx.listener(|page, _, window, cx| page.copy_link(window, cx)));
         let places = self.places.clone();
         let more = div()
@@ -285,6 +299,7 @@ impl FriendsPage {
             })
             .child(
                 icon_button("friends-link-menu", IconName::Ellipsis, "초대 링크 메뉴")
+                    .disabled(renewing)
                     .on_click(cx.listener(|page, _, window, cx| page.link_menu(window, cx))),
             );
         card()
@@ -343,7 +358,7 @@ impl FriendsPage {
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let counted = self.choices().zip(self.sent());
+        let counted = self.sent();
         let items: Vec<TabItem> = Tab::EACH
             .into_iter()
             .map(|tab| {
@@ -353,7 +368,7 @@ impl FriendsPage {
                 });
                 item.count = counted
                     .zip(tab.place())
-                    .map(|((choices, sent), place)| text::count(choices, sent, place) as u32);
+                    .map(|(sent, place)| text::count(sent, place) as u32);
                 item
             })
             .collect();

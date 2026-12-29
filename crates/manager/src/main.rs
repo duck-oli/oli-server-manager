@@ -72,8 +72,8 @@
 //! `--demo launcher` is the page of the launcher, `--demo launcher-hidden`,
 //! `-open`, `-off`, `-curse`, `-wait`, `-proxy`, `-voice`, `-none` and
 //! `-loading` how it looks then, `-copied` what is said of a copied link,
-//! `-friends` with three friends on and `-quit` the question before the app ends
-//! then. `--demo launcher-asked` is the page of players with two who came to be
+//! `-friends` with three friends on, `-quit` the question before the app ends
+//! then and `-unsent` two chosen files and an option that are not sent. `--demo launcher-asked` is the page of players with two who came to be
 //! let in.
 //!
 //! `--demo core` shows the line of the core in a server's settings with a change
@@ -117,7 +117,7 @@ use mcsm_core::{
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
     elevated::{self, Before, Begun},
-    friends::{Asked, InTheWay},
+    friends::{Asked, InTheWay, NotSent},
     jobs::JobState,
     layout::LayoutChange,
     model::ServerKind,
@@ -853,6 +853,13 @@ fn launcher_demo(variant: &str) -> DemoBackend {
             demo.set_own_for_friends("lab", own);
         }
         "launcher-loading" => demo.hold_friends_lists(),
+        "launcher-unsent" => {
+            demo.set_friends_unsent("lab", "sodium.jar", NotSent::Gone);
+            demo.set_friends_unsent("lab", "modmenu.jar", NotSent::OnServer);
+            let mut defaults = demo.friends_defaults("lab");
+            defaults.jvm = "-XX:+UseZGC -javaagent:agent.jar".to_string();
+            drop(demo.set_friends_defaults("lab", defaults));
+        }
         "launcher-friends" | "launcher-quit" => demo.set_friends(3),
         "launcher-asked" => {
             let now = SystemTime::now();

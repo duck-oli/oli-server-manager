@@ -6,7 +6,7 @@ use std::{collections::HashSet, path::PathBuf};
 use mcsm_core::{
     CoreCtx, Error, Result, config,
     content::Kind,
-    friends::{Added, Defaults, Friends, InTheWay, Own, in_the_way},
+    friends::{Added, Defaults, Friends, InTheWay, Own, Unsent, in_the_way},
     run::Supervisor,
 };
 use mcsm_link::{Loader, Pack, Place};
@@ -34,6 +34,8 @@ pub struct Sent {
     /// The names of the server's mods that are not as they are now at its next
     /// start, in lower case.
     pub next_start: HashSet<String>,
+    /// What was chosen for friends and is not on the list.
+    pub unsent: Vec<Unsent>,
 }
 
 /// A file that was put in for friends, with what it took the place of.
@@ -60,7 +62,7 @@ pub(crate) fn choices(ctx: &CoreCtx, id: &str) -> Result<Choices> {
 }
 
 pub(crate) async fn sent(ctx: CoreCtx, id: String) -> Result<Sent> {
-    let pack = ctx.contents.for_friends(&id).await?;
+    let (pack, unsent) = ctx.contents.for_friends_told(&id).await?;
     // A server without mods has no list of them.
     let mods = ctx.contents.list(&id, Kind::Mod).await.unwrap_or_default();
     let next_start = mods
@@ -68,7 +70,11 @@ pub(crate) async fn sent(ctx: CoreCtx, id: String) -> Result<Sent> {
         .filter(|item| item.waiting.is_some())
         .map(|item| item.file.to_lowercase())
         .collect();
-    Ok(Sent { pack, next_start })
+    Ok(Sent {
+        pack,
+        next_start,
+        unsent,
+    })
 }
 
 /// How many of the servers friends see.

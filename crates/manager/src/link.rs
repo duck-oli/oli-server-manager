@@ -300,6 +300,12 @@ impl Link {
         }
     }
 
+    /// The start of the app is through without the door: there is no trouble to
+    /// tell of.
+    pub(crate) fn stay_shut(&self) {
+        self.started.send_replace(true);
+    }
+
     /// Why friends cannot come, as the start of the app found it.
     pub(crate) async fn trouble(&self) -> Option<Error> {
         let mut started = self.started.subscribe();
