@@ -341,8 +341,8 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     let waiting = udp::Count::default();
     loop {
         tokio::select! {
-            Some(_) = tasks.join_next() => {
-                flows.retain(|_, inlet| !inlet.is_closed());
+            Some(ended) = tasks.join_next() => {
+                reap(&mut flows, ended.ok());
                 continue;
             }
             () = datagram_comes(&socket) => {}
@@ -367,15 +367,27 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     }
 }
 
+/// Forgets the flow of the program whose task has ended, and no other: one that
+/// rests after a refusal takes nothing either, and is still not asked for again.
+/// `None` for a task that did not come to its end.
+fn reap(flows: &mut HashMap<SocketAddr, Inlet>, ended: Option<SocketAddr>) {
+    match ended {
+        Some(program) => drop(flows.remove(&program)),
+        None => flows.retain(|_, inlet| !inlet.is_closed()),
+    }
+}
+
+/// Returns whose it was.
 async fn flow(
     way: Arc<Way>,
     socket: Arc<UdpSocket>,
     program: SocketAddr,
     port: u16,
     mut outlet: Outlet,
-) {
+) -> SocketAddr {
     let gone = go(&way, &socket, program, port, &mut outlet).await;
     ended(gone, outlet).await;
+    program
 }
 
 /// What waited for a flow counts no longer as soon as the flow has ended, however it
@@ -464,6 +476,27 @@ mod tests {
         let (datagram, _) = room.take(&socket).unwrap().unwrap();
         assert_eq!(datagram.len(), 65_507);
         assert_eq!(counted::large() - before, 1);
+    }
+
+    #[test]
+    fn the_end_of_one_flow_takes_away_nothing_of_another_that_rests() {
+        let waiting = udp::Count::default();
+        let program = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut flows = HashMap::new();
+        let mut outlets = Vec::new();
+        for port in 1..=3 {
+            let (inlet, outlet) = udp::queue(&waiting);
+            flows.insert(program(port), inlet);
+            outlets.push(outlet);
+        }
+        // The first was refused and rests, the second has ended.
+        outlets.drain(..2);
+        reap(&mut flows, Some(program(2)));
+        let mut left: Vec<u16> = flows.keys().map(SocketAddr::port).collect();
+        left.sort_unstable();
+        assert_eq!(left, [1, 3]);
+        reap(&mut flows, Some(program(1)));
+        assert_eq!(flows.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

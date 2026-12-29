@@ -336,8 +336,8 @@ impl Friend {
 
     /// Looks for a manager that is not reached now, not at the next time, and soon
     /// again from then on: the friend wants to go there, or this PC's net is another.
-    /// An attempt that is being made gives way to a new one. Nothing happens to a
-    /// link there is.
+    /// An attempt that is being made gives way to a new one, which then runs to its
+    /// end whatever is asked. Nothing happens to a link there is.
     pub fn hurry(&self) {
         self.hurry.send_replace(());
     }
@@ -416,14 +416,15 @@ impl Dialer {
         loop {
             let mut began = Instant::now();
             // An attempt that is on gives way to one that is asked for: it was begun
-            // on another net, or is not worth being waited for.
-            let begun = loop {
-                tokio::select! {
-                    begun = timeout(limit(linked), self.begin()) => break begun,
-                    () = asked_for(&mut hurry) => {
-                        tries = Tries::default();
-                        began = Instant::now();
-                    }
+            // on another net, or is not worth being waited for. That one runs to its
+            // end or its limit, whatever is asked meanwhile, which begins the next at
+            // once: so those that are asked for one after the other keep none from it.
+            let begun = tokio::select! {
+                begun = timeout(limit(linked), self.begin()) => begun,
+                () = asked_for(&mut hurry) => {
+                    tries = Tries::default();
+                    began = Instant::now();
+                    timeout(limit(linked), self.begin()).await
                 }
             };
             let (ended, wait) = match begun.unwrap_or(Err(Linked::Away)) {
@@ -736,6 +737,17 @@ mod tests {
         friend.hurry();
         common::wait("no new one", || way.0.asked.load(SeqCst) == 2).await;
         assert!(began.elapsed() < Duration::from_secs(2));
+        // Asked for again and again, that one is still made to its end: ten seconds.
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            friend.hurry();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(way.0.asked.load(SeqCst), 2);
+        // And what was asked meanwhile begins the next at once after it.
+        common::wait("no third", || way.0.asked.load(SeqCst) == 3).await;
+        let after = began.elapsed().as_secs();
+        assert!((9..12).contains(&after), "{after}");
         friend.close().await;
     }
 

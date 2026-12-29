@@ -59,9 +59,14 @@ unsafe extern "system" fn address_changed(
     _: *const MIB_UNICASTIPADDRESS_ROW,
     kind: i32,
 ) {
-    if [MibAddInstance, MibDeleteInstance].contains(&kind) {
+    if is_new_or_gone(kind) {
         CHANGES.send_modify(|times| *times += 1);
     }
+}
+
+/// Whether what Windows tells of an address is that it is new or gone.
+fn is_new_or_gone(kind: i32) -> bool {
+    [MibAddInstance, MibDeleteInstance].contains(&kind)
 }
 
 /// What was asked last where Windows does not tell, and when: one answer for all
@@ -181,17 +186,13 @@ mod tests {
     #[test]
     fn an_address_that_is_new_or_gone_tells_that_the_net_is_another() {
         use windows_sys::Win32::NetworkManagement::IpHelper::MibParameterNotification;
-        let mut changes = changes();
-        for (kind, tells) in [
-            (MibParameterNotification, false),
-            (MibAddInstance, true),
-            (MibDeleteInstance, true),
-        ] {
-            changes.mark_unchanged();
-            // SAFETY: it looks at the kind alone.
-            unsafe { address_changed(null(), null(), kind) };
-            assert_eq!(changes.has_changed().unwrap(), tells, "{kind}");
-        }
+        // Not by what is told to all: others tell there at the same time.
+        assert!(!is_new_or_gone(MibParameterNotification));
+        assert!(is_new_or_gone(MibAddInstance) && is_new_or_gone(MibDeleteInstance));
+        let changes = changes();
+        // SAFETY: it looks at the kind alone.
+        unsafe { address_changed(null(), null(), MibAddInstance) };
+        assert!(changes.has_changed().unwrap());
         let (told, awake) = clocks();
         assert!(!told.is_zero() && !awake.is_zero());
     }
