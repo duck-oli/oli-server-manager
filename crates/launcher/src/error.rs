@@ -37,9 +37,8 @@ pub enum Error {
     #[error("this build of the loader cannot be set up")]
     LoaderTooOld,
     /// A file of a loader is in the folder of the game files and cannot be
-    /// used, and it is not for the app to take away: it differs and nothing shows
-    /// which is right, it is a version file the app did not lay, no name is left to
-    /// put it aside under, or it is no file at all. It names that one alone.
+    /// used, and the launcher cannot put it aside: no name is left to put it under, or
+    /// it is no file at all. It names that one alone.
     #[error("a file of the loader is there and cannot be used")]
     LoaderDiffers(PathBuf),
     /// The launcher knows as many managers as it keeps.

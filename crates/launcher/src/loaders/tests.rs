@@ -776,23 +776,35 @@ async fn a_version_file_of_ours_that_cannot_be_read_is_replaced() {
 }
 
 #[tokio::test]
-async fn a_version_file_of_another_that_cannot_be_read_is_told_and_nothing_is_touched() {
+async fn a_version_file_that_cannot_be_read_is_put_aside_and_the_right_one_laid() {
     let mut pc = Pc::with_java();
     forge(&pc, &profile(), &work());
     pc.put(&version_path(), "theirs");
     pc.put(LIB, "their lib");
 
-    let failed = pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2")).await;
+    forge_ready(&mut pc).await.unwrap();
 
-    assert!(
-        matches!(&failed, Err(Error::LoaderDiffers(name)) if name.ends_with(version_path())),
-        "{failed:?}"
-    );
-    assert_eq!(pc.files(), [LIB.to_owned(), version_path()]);
-    assert_eq!(pc.read(&version_path()), "theirs");
-    assert_eq!(pc.read(LIB), "their lib");
-    // Nothing is even made of it.
-    assert!(pc.fake.majors.lock().unwrap().is_empty());
+    let aside = |file: &str| format!("{file}.oli-aside");
+    assert_eq!(pc.read(&aside(&version_path())), "theirs");
+    assert_eq!(pc.read(&aside(LIB)), "their lib");
+    // It is whole from here on.
+    pc.fake.asked();
+    forge_ready(&mut pc).await.unwrap();
+    assert_eq!(pc.fake.asked(), [""; 0]);
+}
+
+/// A folder is none the launcher makes there.
+#[tokio::test]
+async fn a_folder_where_a_file_goes_is_told_and_stays() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    pc.put(&format!("{CLIENT}/a.txt"), "theirs");
+
+    let failed = forge_ready(&mut pc).await;
+
+    let name = Path::new(CLIENT).file_name().unwrap().to_str().unwrap();
+    assert!(told(&failed, name), "{failed:?}");
+    assert_eq!(pc.read(&format!("{CLIENT}/a.txt")), "theirs");
 }
 
 #[tokio::test]
@@ -881,19 +893,19 @@ fn told(failed: &Result<LoaderVersion, Error>, file: &str) -> bool {
 }
 
 #[tokio::test]
-async fn a_file_that_differs_where_no_hash_counts_is_told_and_nothing_is_moved() {
+async fn a_file_that_differs_where_no_hash_counts_is_put_aside() {
     let mut pc = Pc::with_java();
     forge(&pc, &profile(), &with_srg());
     // Broken for sure, and one that nothing says anything about.
     pc.put(CLIENT, "theirs");
     pc.put(SRG, "theirs");
 
-    let failed = forge_ready(&mut pc).await;
+    forge_ready(&mut pc).await.unwrap();
 
-    assert!(told(&failed, "srg-1.jar"), "{failed:?}");
-    assert_eq!(pc.files(), [SRG, CLIENT]);
-    assert_eq!(pc.read(CLIENT), "theirs");
-    assert_eq!(pc.read(SRG), "theirs");
+    for file in [CLIENT, SRG] {
+        assert_ne!(pc.read(file), "theirs", "{file}");
+        assert_eq!(pc.read(&format!("{file}.oli-aside")), "theirs", "{file}");
+    }
 }
 
 /// The build before, which shares a file that does not come out the same twice.
@@ -931,10 +943,10 @@ async fn a_run_that_was_not_through_lets_no_file_of_another_loader_stay() {
     begun["whole"] = false.into();
     std::fs::write(pc.notes().join(format!("{ID}.json")), begun.to_string()).unwrap();
 
-    let failed = ready_the_build_before(&mut pc).await;
+    ready_the_build_before(&mut pc).await.unwrap();
 
-    assert!(told(&failed, "srg-1.jar"), "{failed:?}");
-    assert_eq!(pc.read(SRG), "mapped");
+    assert_eq!(pc.read(SRG), "packed otherwise");
+    assert_eq!(pc.read(&format!("{SRG}.oli-aside")), "mapped");
 }
 
 /// Holds `file` so that it cannot be read, while it can still be renamed.
