@@ -292,7 +292,8 @@ fn only_a_release_of_the_launcher_by_the_maker_is_found() {
         updater.fetch();
         until("it has looked again", || site.looked() == 3);
         a_while();
-        assert!(matches!(now(&updater), Update::Failed(_)), "{forged}");
+        // Nothing was fetched: it is the look that did not work, and that is said.
+        assert_eq!(now(&updater), Update::NotFound, "{forged}");
         assert!(!site.asked_for_the_exe(), "{forged}");
         assert!(!updater.waits(), "{forged}");
         updater.close();

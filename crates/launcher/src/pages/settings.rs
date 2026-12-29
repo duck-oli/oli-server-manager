@@ -15,8 +15,8 @@ use crate::{
     account::Out,
     backend::Reach,
     line::{
-        Act, Big, FETCHES_UPDATE, Mark, NOT_UPDATED, SET_UP_ANEW, SOON_BACK, of_account, so_far,
-        waits_for, with,
+        Act, Big, FETCHES_UPDATE, Mark, NOT_LOOKED, NOT_UPDATED, SET_UP_ANEW, SOON_BACK,
+        of_account, so_far, waits_for, with,
     },
     parts::{caption, cut, header, said, setting},
     shell::Shell,
@@ -206,7 +206,7 @@ impl Shell {
             }
             Update::NotFound => {
                 let look = look("지금 확인").into_any_element();
-                (fault("새 버전을 확인하지 못했습니다"), Some(look))
+                (fault(NOT_LOOKED), Some(look))
             }
             Update::Newest => {
                 let look = look("지금 확인").into_any_element();

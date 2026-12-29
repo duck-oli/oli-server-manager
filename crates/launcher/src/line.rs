@@ -275,6 +275,11 @@ fn outdated(shown: &Shown) -> Line {
         Update::Failed(_) => Line::new(Big::Dead, NOT_UPDATED)
             .mark(Mark::Fail)
             .acts([Act::UpdateAgain]),
+        // [업데이트] was pressed and could not even look: said, so that the press
+        // is not taken to have done nothing.
+        Update::NotFound => Line::new(Big::Dead, NOT_LOOKED)
+            .mark(Mark::Fail)
+            .acts([Act::UpdateAgain]),
         Update::Never => Line::new(Big::Dead, SET_UP_ANEW).acts([Act::GetSetup]),
         _ => Line::new(Big::Dead, "런처를 업데이트해야 합니다").acts([Act::Update]),
     }
@@ -752,6 +757,7 @@ pub const REFUSED: &str = "이 링크는 더 쓸 수 없습니다. 서버 주인
 pub const SET_UP_ANEW: &str = "런처를 다시 설치해야 합니다";
 pub const FETCHES_UPDATE: &str = "업데이트 받는 중";
 pub const NOT_UPDATED: &str = "업데이트를 받지 못했습니다";
+pub const NOT_LOOKED: &str = "새 버전을 확인하지 못했습니다";
 /// It ends for the new version in a moment, which then opens.
 pub const SOON_BACK: &str = "곧 런처가 다시 켜집니다";
 pub const NOT_KEPT: &str = "저장하지 못했습니다. 디스크의 남은 공간을 확인해 주세요.";

@@ -287,6 +287,11 @@ fn an_old_launcher_is_to_be_updated() {
     let text = "런처를 업데이트해야 합니다";
     let new = old().update(Update::New("0.4.0".into()));
     new.says(Big::Dead, text, "", &["업데이트"]).main(true);
+    // It could not even be looked for one: the press did something, and is told so.
+    let unseen = old().update(Update::NotFound);
+    let text = "새 버전을 확인하지 못했습니다";
+    unseen.says(Big::Dead, text, "", &["다시 시도"]).main(true);
+    assert_eq!(unseen.line().mark, Mark::Fail);
     // One that cannot do that is to be set up anew.
     old()
         .says(
