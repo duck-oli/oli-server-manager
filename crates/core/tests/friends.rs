@@ -1606,6 +1606,8 @@ async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
             true,
         ),
         (vec![("resourcepacks/b.zip", true)], 2, false),
+        // What the copy would leave out anyway.
+        (vec![("datapacks/d.zip", false)], 1, false),
         (Vec::new(), 1, false),
     ];
     for (files, missing, needed) in cases {
@@ -1644,6 +1646,16 @@ async fn an_own_file_that_cannot_be_read_through_is_not_taken() {
         }
         zip
     };
+    // Two entries of one name, of which the reader sees only the last.
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for name in ["a.class", "b.class"] {
+        zip.start_file(name, stored).unwrap();
+        zip.write_all(b"what was written").unwrap();
+    }
+    let mut twice = zip.finish().unwrap().into_inner();
+    while let Some(at) = twice.windows(7).position(|seven| seven == b"b.class") {
+        twice[at] = b'a';
+    }
     let mut changed = good.clone();
     let text = changed.windows(4).position(|four| four == b"what").unwrap();
     changed[text] ^= 1;
@@ -1654,6 +1666,7 @@ async fn an_own_file_that_cannot_be_read_through_is_not_taken() {
         ("encrypted.jar", patched(6, 8, &1u16.to_le_bytes())),
         ("length.jar", patched(22, 24, &15u32.to_le_bytes())),
         ("huge.jar", patched(22, 24, &(3u32 << 30).to_le_bytes())),
+        ("twice.jar", twice),
     ] {
         let own = Own::File(world.chosen(name, &bytes));
         let refused = world.friends.put(ID, Place::Mod, own);

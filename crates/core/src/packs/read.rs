@@ -17,6 +17,7 @@ use super::archive::{
     Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, list, open, put,
     read_entry,
 };
+use super::players::is_for_servers;
 use super::tell::tell;
 use super::{Inside, Pack, PackFile, Players, PlayersFile, Read};
 use crate::backup::world::loads_programs;
@@ -457,6 +458,12 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
                 });
             }
             continue;
+        }
+        // What a player must have too. The list for friends names the mods of
+        // the server, and nothing else of this.
+        let of_both = !not_for_players && !optional && !is_mod(&file.path);
+        if let Some(sha512) = sha512.filter(|_| of_both && !is_for_servers(&file.path)) {
+            players.needed_by_both.push(sha512);
         }
         if !gathered.take(&file.path)? {
             continue;

@@ -2223,6 +2223,51 @@ mod making {
     }
 
     #[tokio::test]
+    async fn what_both_sides_need_is_told_as_needed_where_the_pack_cannot_be_sent() {
+        let world = World::new().await;
+        let need = zip_of(&[("pack.mcmeta", "{}")]);
+        let mut files = Vec::new();
+        for (at, bytes, on_client) in [
+            ("mods/both.jar", &b"a mod"[..], "required"),
+            ("resourcepacks/need.zip", &need, "required"),
+            ("config/need.toml", b"a setting", "required"),
+            ("resourcepacks/maybe.zip", b"may be without", "optional"),
+            ("datapacks/data.zip", b"of the server", "required"),
+        ] {
+            let file = world.hosted(at, bytes).await;
+            files.push(for_sides(file, "required", on_client));
+        }
+        let pack = mrpack(&index_for("0.16.9", files), &[]);
+        let job = world
+            .make(request(world.file("Cobble.mrpack", &pack)))
+            .await;
+        let id = world.server(&job).config.id;
+        let contents = &world.ctx.contents;
+        let told = contents.for_friends(&id).await.unwrap();
+        assert!(told.modpack.is_some());
+        assert_eq!((told.left_out, told.left_out_needed), (0, false));
+
+        // The copy of the pack is gone.
+        let copies = world.paths.state.join("friends").join(&id).join("pack");
+        std::fs::remove_dir_all(copies).unwrap();
+        let told = contents.for_friends(&id).await.unwrap();
+        // It, and the two that both need and only it would bring.
+        assert_eq!(told.modpack, None);
+        assert_eq!((told.left_out, told.left_out_needed), (3, true));
+
+        // One that is sent by itself is not missing.
+        let friends = mcsm_core::friends::Friends::open(&world.paths);
+        let own = world.paths.state.with_file_name("need.zip");
+        std::fs::write(&own, &need).unwrap();
+        let own = mcsm_core::friends::Own::File(own);
+        friends
+            .put(&id, mcsm_link::Place::ResourcePack, own)
+            .unwrap();
+        let told = contents.for_friends(&id).await.unwrap();
+        assert_eq!((told.left_out, told.left_out_needed), (2, true));
+    }
+
+    #[tokio::test]
     async fn a_pack_of_modrinth_is_taken_by_friends_from_there() {
         let world = World::new().await;
         let a_mod = world.hosted("mods/a.jar", b"a mod").await;

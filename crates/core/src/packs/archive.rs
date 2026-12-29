@@ -82,7 +82,8 @@ fn read_through(path: &Path) -> Result<()> {
         source,
     })?;
     let mut zip = open_file(file, path)?;
-    if zip.len() > MAX_ENTRIES {
+    // Of two of one name the reader keeps only the last.
+    if zip.len() > MAX_ENTRIES || zip.has_duplicate_names() {
         return Err(Error::BadPack);
     }
     let mut total = 0u64;

@@ -52,6 +52,9 @@ pub struct Players {
     /// Where Modrinth has the files a server gets, as the list of the pack
     /// says it.
     pub addresses: Vec<(Sha512, String)>,
+    /// The files both sides must have that are not mods: only the pack's own
+    /// file brings them to a player.
+    pub needed_by_both: Vec<Sha512>,
     /// The places the list says no player has anything at.
     #[serde(skip)]
     pub not_for_players_at: Vec<String>,
@@ -288,7 +291,7 @@ fn write_list(
 /// Whether the place `at` of a game folder is one only a server has something
 /// for: its settings and lists of players, what it is started from, plugins,
 /// data packs and worlds.
-fn is_for_servers(at: &str) -> bool {
+pub(crate) fn is_for_servers(at: &str) -> bool {
     let first = at.split('/').next().unwrap_or(at);
     let first = windows_name(Path::new(first));
     is_refused(at) || is_settings(at) || OF_SERVERS.iter().any(|one| first == Path::new(one))

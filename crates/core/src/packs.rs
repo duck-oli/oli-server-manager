@@ -22,7 +22,7 @@ pub(crate) use archive::reads_through;
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use players::{Players, PlayersFile};
-pub(crate) use players::{PlayersNote, players_dir};
+pub(crate) use players::{PlayersNote, is_for_servers, players_dir};
 pub use read::read;
 pub(crate) use update::claiming_what_is_there;
 pub use update::{

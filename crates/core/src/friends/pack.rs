@@ -29,7 +29,7 @@ use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, writ
 use crate::files::handles::is_link;
 use crate::http::hex;
 use crate::model::{ArclightLoader, Server, ServerKind};
-use crate::packs::{PackNote, PlayersFile, PlayersNote, players_dir};
+use crate::packs::{PackNote, PlayersFile, PlayersNote, is_for_servers, players_dir};
 use crate::web_files::{curseforge_page, origin, search_for};
 use crate::{Error, Result};
 
@@ -335,6 +335,14 @@ impl Contents {
         if modpack.is_none() {
             for must in only_in_pack {
                 gathered.missing.one(must);
+            }
+            // Also what both sides need that is not sent by itself.
+            let both = players.into_iter();
+            for sha512 in both.flat_map(|note| &note.players.needed_by_both) {
+                let mut listed = gathered.entries.iter();
+                if !listed.any(|one| one.file.sha512 == sha512.0) {
+                    gathered.missing.one(true);
+                }
             }
         }
         let mut given = HashMap::new();
@@ -642,7 +650,8 @@ fn of_players(server: &Server, players: Option<&PlayersNote>) -> (Vec<Entry>, Ve
     let same = note.game == server.config.game && note.kind == server.config.kind;
     for file in &note.players.files {
         let of_mods = file.at.split_once('/').is_some_and(|(it, _)| it == "mods");
-        if of_mods && !same {
+        // What the players' copy would leave out anyway is not lacking.
+        if (of_mods && !same) || is_for_servers(&file.at) {
             continue;
         }
         match listed_for_players(file) {
