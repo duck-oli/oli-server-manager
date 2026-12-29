@@ -5593,6 +5593,64 @@ mod updating {
     }
 
     #[tokio::test]
+    async fn a_folder_that_is_a_world_or_has_one_in_it_never_gives_way() {
+        let world = World::new().await;
+        // All of it as the pack brought it: a world at the root, the one the
+        // settings name deeper down, and one that only its own files tell of.
+        let one = of_files(
+            "1.0.0",
+            &[
+                ("server.properties", b"level-name=maps/spawn\n"),
+                ("world/level.dat", b"level"),
+                ("maps/spawn/region/r.0.0.mca", b"region"),
+                ("extra/arena/level.dat_old", b"arena"),
+            ],
+        );
+        let (id, dir) = world.make(&one).await;
+        world.run(&id).await;
+        for at in ["world", "maps", "extra"] {
+            let two = of_files("2.0.0", &[(at, b"a file of the pack")]);
+            let refused = world.update(&id, &two).await;
+            assert!(
+                matches!(&refused, Err(Error::PackBlocked { name }) if name == at),
+                "{at}: {refused:?}"
+            );
+            assert!(matches!(world.state(&id), RunState::Running { .. }));
+            assert_eq!(before_pack(&world, &id).await, 0);
+        }
+        assert_eq!(read(&dir, "world/level.dat"), "level");
+        assert_eq!(read(&dir, "maps/spawn/region/r.0.0.mca"), "region");
+        assert_eq!(read(&dir, "extra/arena/level.dat_old"), "arena");
+        world.ends(&id).await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_taken_out_of_a_world_that_the_pack_brought_deeper_down() {
+        let world = World::new().await;
+        let one = of_files(
+            "1.0.0",
+            &[
+                ("extra/arena/level.dat", b"level"),
+                ("extra/arena/region/r.0.0.mca", b"one"),
+                ("extra/arena/region/r.1.0.mca", b"two"),
+                ("extra/later/region/r.0.0.mca", b"three"),
+            ],
+        );
+        let (id, dir) = world.make(&one).await;
+        // The server made a world of this one since.
+        write(&dir, "extra/later/level.dat", b"made since");
+        // The new pack has one region changed and the others no more.
+        let two = of_files("2.0.0", &[("extra/arena/region/r.0.0.mca", b"new")]);
+
+        world.update(&id, &two).await.unwrap();
+
+        assert_eq!(read(&dir, "extra/arena/level.dat"), "level");
+        assert_eq!(read(&dir, "extra/arena/region/r.0.0.mca"), "one");
+        assert_eq!(read(&dir, "extra/arena/region/r.1.0.mca"), "two");
+        assert_eq!(read(&dir, "extra/later/region/r.0.0.mca"), "three");
+    }
+
+    #[tokio::test]
     async fn a_mod_is_on_as_the_new_pack_has_it_unless_the_user_turned_it() {
         let world = World::new().await;
         let pack = async |number: &str, names: [&str; 6]| {

@@ -1019,7 +1019,7 @@ fn updated(
         let root = resolved(&server.dir)?;
         let worlds = worlds_of(&root, server, &had)?;
         let is_left = |at: &str| is_in(&worlds, at) || is_settings(at) || is_refused(at);
-        turns(&root, &had, is_left, job)?;
+        turns(&root, &had, &worlds, is_left, job)?;
         check_rooms(this, server, &had, kept_room(server, &had))
     })?;
     drop(contents.refuse_waiting(id)?);
@@ -1073,9 +1073,10 @@ fn is_in(folders: &[String], at: &str) -> bool {
 }
 
 /// The folders of the worlds of the server, in small letters: nothing in them
-/// is touched. The one the settings name, with the Nether and the End beside
-/// it, every folder right in the server folder that holds a world, and what
-/// either pack names as its world.
+/// is touched, and none gives way. The one the settings name, with the Nether
+/// and the End beside it, what either pack names as its world, and every
+/// folder that holds a world right in the server folder or on the way to a
+/// file of either pack.
 fn worlds_of(root: &Path, server: &Server, had: &Fetched) -> Result<Vec<String>> {
     let settings = config::load(&server.dir)?;
     let said = |pack: Option<&BTreeMap<String, String>>| pack?.get(LEVEL_NAME).cloned();
@@ -1097,21 +1098,45 @@ fn worlds_of(root: &Path, server: &Server, had: &Fetched) -> Result<Vec<String>>
     let unread = |error| failed(root, error);
     for entry in std::fs::read_dir(root).map_err(unread)? {
         let entry = entry.map_err(unread)?;
-        let marker = entry.path().join("level.dat");
-        let holds_world = match std::fs::symlink_metadata(&marker) {
-            Ok(_) => true,
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
-            // Nobody knows whether it is one: nothing is done over that.
-            Err(error) if error.kind() == ErrorKind::NotADirectory => false,
-            Err(error) => return Err(failed(&marker, error)),
-        };
+        let holds = holds_world(&entry.path())?;
         if let Ok(name) = entry.file_name().into_string()
-            && holds_world
+            && holds
         {
             worlds.push(name.to_lowercase());
         }
     }
+    // A world that a pack brought can lie deeper down.
+    let of_packs = had.looked.note.files.keys().chain(had.files.keys());
+    let mut above = BTreeSet::new();
+    for mut at in of_packs.map(String::as_str) {
+        while let Some((folder, _)) = at.rsplit_once('/') {
+            if !above.insert(folder) {
+                break;
+            }
+            at = folder;
+        }
+    }
+    for folder in above {
+        if holds_world(&path_of(root, folder))? {
+            worlds.push(folder.to_lowercase());
+        }
+    }
     Ok(worlds)
+}
+
+/// Whether the folder at `folder` holds a world. Fails where nobody can tell:
+/// nothing is done over that.
+fn holds_world(folder: &Path) -> Result<bool> {
+    for name in ["level.dat", "level.dat_old"] {
+        let marker = folder.join(name);
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => return Ok(true),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(failed(&marker, error)),
+        }
+    }
+    Ok(false)
 }
 
 /// Where the new pack has a folder at the place of a file, or a file at that of
@@ -1122,6 +1147,7 @@ fn worlds_of(root: &Path, server: &Server, had: &Fetched) -> Result<Vec<String>>
 fn turns(
     root: &Path,
     had: &Fetched,
+    worlds: &[String],
     is_left: impl Fn(&str) -> bool,
     job: &Job,
 ) -> Result<BTreeMap<String, (String, String)>> {
@@ -1144,7 +1170,7 @@ fn turns(
             continue;
         }
         job.check()?;
-        if let Some(place) = in_the_way(root, at, &noted)? {
+        if let Some(place) = in_the_way(root, at, &noted, worlds)? {
             let turn = turns.entry(place.to_lowercase());
             turn.or_insert((place, at.clone()));
         }
@@ -1155,8 +1181,14 @@ fn turns(
 /// What is there of another kind than the way to `at` needs: a file where a
 /// folder goes, or a folder where the file goes. It is given by its place if
 /// all of it is as the old pack brought it, which `noted` says by places in
-/// small letters; else it is [`Error::PackBlocked`], as a link is.
-fn in_the_way(root: &Path, at: &str, noted: &HashMap<String, Sha512>) -> Result<Option<String>> {
+/// small letters; else it is [`Error::PackBlocked`], as a link is. So is a
+/// folder that is one of the `worlds` or has one in it, whoever brought that.
+fn in_the_way(
+    root: &Path,
+    at: &str,
+    noted: &HashMap<String, Sha512>,
+    worlds: &[String],
+) -> Result<Option<String>> {
     let names: Vec<&str> = at.split('/').collect();
     for depth in 1..=names.len() {
         let found = spot(root, &names[..depth].join("/"))?;
@@ -1170,7 +1202,13 @@ fn in_the_way(root: &Path, at: &str, noted: &HashMap<String, Sha512>) -> Result<
         if fits {
             continue;
         }
-        return match !is_link(&thing) && is_as_noted(root, &found.at, noted)? {
+        let place = found.at.to_lowercase();
+        let holds = |world: &String| {
+            let rest = world.strip_prefix(place.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let gives = !is_link(&thing) && !(thing.is_dir() && worlds.iter().any(holds));
+        return match gives && is_as_noted(root, &found.at, noted)? {
             true => Ok(Some(found.at)),
             false => Err(Error::PackBlocked { name: found.at }),
         };
@@ -1506,7 +1544,7 @@ impl Laying<'_> {
                 || is_refused(at)
                 || is_left_out(at)
         };
-        let turns = turns(root, had, is_left, self.job)?;
+        let turns = turns(root, had, &worlds, is_left, self.job)?;
         let is_turned = |at: &str| {
             let at = at.to_lowercase();
             let is_it = |turn: &String| {
