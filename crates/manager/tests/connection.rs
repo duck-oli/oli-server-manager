@@ -2074,3 +2074,30 @@ fn a_long_table_of_ports_scrolls_and_the_steps_and_buttons_stay(cx: &mut TestApp
         run.answer(cx, "닫기");
     }
 }
+
+#[gpui_kit::test]
+fn the_guide_shows_the_name_of_voice_chat_whole_and_cuts_a_longer_one(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        kept.add_port(OwnPort {
+            name: "마을 지도를 밖에서 보는 데에 쓰는 포트".to_string(),
+            ..own_port(8200)
+        });
+    });
+    let run = page_of(cx, backend);
+    run.step(cx, |window, cx| {
+        let down = gpui_kit::point(px(0.), px(-2000.));
+        window.scroll("reach-cards", gpui_kit::ScrollDelta::Pixels(down), cx);
+    });
+    run.click_id(cx, "reach-guide");
+    run.step(cx, |window, _| {
+        // "Simple Voice Chat" is 98px wide in the font of the app; the text
+        // system of tests measures otherwise.
+        let cell = window.find(("reach-guide-name", 1usize)).bounds();
+        assert!(cell.size.width >= px(100.), "{cell:?}");
+        // A longer name is cut: its line is as high as any other.
+        let short = window.find(("reach-guide-row", 1usize)).bounds();
+        let long = window.find(("reach-guide-row", 2usize)).bounds();
+        assert_eq!(long.size, short.size);
+    });
+}

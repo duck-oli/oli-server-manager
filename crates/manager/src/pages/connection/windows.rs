@@ -202,7 +202,15 @@ fn guide_row(
         .flex()
         .gap(size::GUIDE_CELL_GAP)
         .py(size::GUIDE_CELL_PAD)
-        .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+        .child(
+            div()
+                .id(("reach-guide-name", ix))
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(name.to_string()),
+        )
         .child(div().flex_none().w(size::GUIDE_NUMBER).child(number))
         .child(div().flex_none().w(size::GUIDE_PROTO).child(proto))
         .child(
@@ -424,9 +432,12 @@ impl ConnectionPage {
                     )
                     .child(div().flex_none().w(size::GUIDE_PROTO).child("종류"))
                     .child(div().flex_none().w(size::GUIDE_ADDRESS).child("PC 주소"));
+                // The bar stands in the margin of the window, so that the
+                // columns have the whole width of the step.
                 let table = div()
                     .flex()
                     .flex_col()
+                    .mr(-size::BAR_ROOM)
                     .text(text::CAPTION)
                     .child(head)
                     .child(with_scrollbar(
