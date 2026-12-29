@@ -20,7 +20,7 @@ use mcsm_core::{
     store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
-    BtnStyle, SideItem, SideMark, SideRow,
+    BtnStyle, Rise as _, SideItem, SideMark, SideRow, arriving,
     bar::format_size,
     button, card, radio_rows, segmented, side_list,
     tokens::{StyledText as _, color, size, text},
@@ -689,6 +689,8 @@ impl Render for AppSettingsPage {
         }
 
         let new_version = self.model.read(cx).has_update();
+        // Another part comes up, as those of a server's settings do.
+        let arrived = arriving("app-part", self.part, window, cx);
         let cards = match self.part {
             Part::General => self.general(&settings, cx),
             Part::Server => vec![rows(self.server(&settings, cx))],
@@ -729,7 +731,16 @@ impl Render for AppSettingsPage {
             .flex()
             .gap(size::SIDE_BESIDE)
             .child(list)
-            .child(cards.flex_1().min_w_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .child(cards.flex_1().min_h_0()),
+            )
             .into_any_element()
     }
 }
