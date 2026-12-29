@@ -374,7 +374,15 @@ async fn flow(
     port: u16,
     mut outlet: Outlet,
 ) {
-    if go(&way, &socket, program, port, &mut outlet).await.is_err() {
+    let gone = go(&way, &socket, program, port, &mut outlet).await;
+    ended(gone, outlet).await;
+}
+
+/// What waited for a flow counts no longer as soon as the flow has ended, however it
+/// did. Apart from that, one that was refused or did not open rests.
+async fn ended(gone: NetResult<()>, outlet: Outlet) {
+    drop(outlet);
+    if gone.is_err() {
         // The program goes on sending. It would be asked for each datagram.
         sleep(REFUSED).await;
     }
@@ -403,8 +411,13 @@ async fn go(
         answer.map_err(|_| NetError::NotThere)?;
         Ok::<_, NetError>(stream)
     };
+    // Nothing is sent meanwhile: what becomes too old for it is let go.
+    let opened = tokio::select! {
+        opened = timeout(OPENING, open) => opened,
+        never = outlet.shed() => match never {},
+    };
     // The flow is free again if it does not open.
-    let mut stream = timeout(OPENING, open).await.map_err(|_| NetError::Away)??;
+    let mut stream = opened.map_err(|_| NetError::Away)??;
     // Only now can the manager send anything for it.
     flow.allow();
     let mut more = [0; 1];
@@ -451,5 +464,30 @@ mod tests {
         let (datagram, _) = room.take(&socket).unwrap().unwrap();
         assert_eq!(datagram.len(), 65_507);
         assert_eq!(counted::large() - before, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_that_was_refused_lets_go_at_once_and_rests_apart_from_that() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let waiting = udp::Count::default();
+        for (gone, rests) in [(Err(NetError::NotThere), true), (Ok(()), false)] {
+            let (inlet, outlet) = udp::queue(&waiting);
+            for _ in 0..4 {
+                inlet.put(Instant::now(), Bytes::from_static(&[0; 65_507]));
+            }
+            assert_eq!(waiting.load(SeqCst), 4 * 65_507);
+            let began = Instant::now();
+            let mut ended = std::pin::pin!(ended(gone, outlet));
+            let at_once = timeout(Duration::from_millis(1), &mut ended).await;
+            assert_eq!(at_once.is_err(), rests);
+            assert_eq!(waiting.load(SeqCst), 0);
+            // What the program sends on meanwhile is not held either.
+            inlet.put(Instant::now(), Bytes::from_static(&[0; 100]));
+            assert_eq!(waiting.load(SeqCst), 0);
+            if rests {
+                ended.await;
+                assert_eq!(began.elapsed(), REFUSED);
+            }
+        }
     }
 }

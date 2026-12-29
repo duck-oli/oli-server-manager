@@ -8,6 +8,8 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    convert::Infallible,
+    future::pending,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -17,7 +19,10 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use iroh::endpoint::Connection;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep_until},
+};
 
 const HEAD: usize = 6;
 /// The largest there is over IPv4.
@@ -91,7 +96,11 @@ pub(crate) fn queue(all: &Count) -> (Inlet, Outlet) {
         flow: AtomicUsize::new(0),
         all: all.clone(),
     });
-    (Inlet(inlet, held), Outlet(outlet))
+    let outlet = Outlet {
+        queue: outlet,
+        oldest: None,
+    };
+    (Inlet(inlet, held), outlet)
 }
 
 #[derive(Clone)]
@@ -120,16 +129,42 @@ impl Inlet {
     }
 }
 
-pub(crate) struct Outlet(mpsc::Receiver<Waiting>);
+pub(crate) struct Outlet {
+    queue: mpsc::Receiver<Waiting>,
+    /// The oldest, where it was taken out to be watched.
+    oldest: Option<Waiting>,
+}
 
 impl Outlet {
     /// The next that is not too old. `None` once nobody puts any in.
     pub async fn next(&mut self) -> Option<Bytes> {
         loop {
-            let mut waiting = self.0.recv().await?;
+            let mut waiting = match self.oldest.take() {
+                Some(oldest) => oldest,
+                None => self.queue.recv().await?,
+            };
             if waiting.since.elapsed() <= MAX_AGE {
                 return Some(std::mem::take(&mut waiting.datagram));
             }
+        }
+    }
+
+    /// While nobody can take from it: throws away each as it becomes too old, so
+    /// that it counts no longer. It does not come back.
+    pub async fn shed(&mut self) -> Infallible {
+        loop {
+            let oldest = match self.oldest.take() {
+                Some(oldest) => oldest,
+                None => match self.queue.recv().await {
+                    Some(oldest) => oldest,
+                    None => pending().await,
+                },
+            };
+            let until = oldest.since + MAX_AGE;
+            // Still there for `next` if this is given up meanwhile.
+            self.oldest = Some(oldest);
+            sleep_until(until).await;
+            self.oldest = None;
         }
     }
 }
@@ -570,7 +605,8 @@ mod tests {
 
     /// How many wait in it.
     fn waiting_in(outlet: &mut Outlet) -> usize {
-        std::iter::from_fn(|| outlet.0.try_recv().ok()).count()
+        let aside = usize::from(outlet.oldest.take().is_some());
+        aside + std::iter::from_fn(|| outlet.queue.try_recv().ok()).count()
     }
 
     #[tokio::test(start_paused = true)]
@@ -586,6 +622,26 @@ mod tests {
         assert_eq!(flows.waiting(), 4);
         assert_eq!(outlet.next().await.unwrap(), [3; 4][..]);
         assert_eq!((flows.waiting(), waiting_in(&mut outlet)), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_becomes_too_old_while_nobody_takes_it_counts_no_longer() {
+        let all = Count::default();
+        let (inlet, mut outlet) = queue(&all);
+        let held = || all.load(Ordering::SeqCst);
+        let ms = Duration::from_millis;
+        inlet.put(Instant::now(), Bytes::from_static(&[1; 100]));
+        tokio::time::advance(ms(300)).await;
+        inlet.put(Instant::now(), Bytes::from_static(&[2; 10]));
+        assert_eq!(held(), 110);
+        // A flow that is being opened.
+        assert!(tokio::time::timeout(ms(250), outlet.shed()).await.is_err());
+        assert_eq!(held(), 10);
+        // What is not too old yet is still there to be sent.
+        assert_eq!(outlet.next().await.unwrap(), [2; 10][..]);
+        inlet.put(Instant::now(), Bytes::from_static(&[3; 5]));
+        assert!(tokio::time::timeout(ms(501), outlet.shed()).await.is_err());
+        assert_eq!((held(), waiting_in(&mut outlet)), (0, 0));
     }
 
     #[test]
