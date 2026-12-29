@@ -190,6 +190,8 @@ pub enum Call {
     /// The server, the name and the reason.
     BanWithIp(String, String, Option<String>),
     FindPlayer(String, String),
+    /// The server and the name of a row.
+    PlayerAnew(String, String),
 }
 
 struct DemoServer {
@@ -2428,6 +2430,10 @@ impl Backend for DemoBackend {
 
     fn find_player(&self, id: &str, name: String) -> Fut<Result<FoundPlayer>> {
         self.player_named(id, &name)
+    }
+
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<FoundPlayer>> {
+        self.player_of_row(id, who)
     }
 
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {

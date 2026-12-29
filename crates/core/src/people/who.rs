@@ -114,6 +114,19 @@ impl Names {
         })
     }
 
+    /// Whom the name of `who`, a row of the players, stands for now, before
+    /// anything is given to the name. With accounts a name can pass to another
+    /// one, so the files are believed as far as for a typed name. Elsewhere, and
+    /// for a name of a bridge, the number is the player's for good.
+    pub async fn anew(&self, server_dir: &Path, who: &Account) -> Result<Found> {
+        let lists = lists::read(server_dir)?;
+        let numbers = Numbers::of(server_dir, lists.online_mode);
+        if numbers != Numbers::Accounts || who.name.starts_with('.') {
+            return Ok(Found::Account(who.clone()));
+        }
+        self.find(server_dir, &who.name).await
+    }
+
     /// What Mojang says of a name. Whatever is no clear answer is none.
     async fn ask(&self, name: &str) -> Found {
         let url = format!("{}/minecraft/profile/lookup/name/{name}", self.base);

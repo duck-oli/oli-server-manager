@@ -1406,6 +1406,89 @@ fn each_tab_has_its_own_button_to_add(cx: &mut TestAppContext) {
     }
 }
 
+/// Opens the menu of `name` and gives what its entry `entry` gives, with the
+/// answer of the window where one asks.
+fn grant(run: &Run, cx: &mut TestAppContext, name: &str, entry: &str, answer: Option<&str>) {
+    run.menu(cx, name);
+    run.entry(cx, entry);
+    if let Some(answer) = answer {
+        run.answer(cx, answer);
+    }
+}
+
+const GRANTS: [(&str, Option<&str>); 3] = [
+    ("OP 주기", Some("OP 주기")),
+    ("화이트리스트에 넣기", None),
+    ("밴", Some("밴")),
+];
+
+// A name can pass to another account, and the row holds the old number.
+#[gpui_kit::test]
+fn a_row_gives_nothing_to_a_name_that_is_another_account_now(cx: &mut TestAppContext) {
+    const OTHER: &str = "이 이름은 이제 다른 계정입니다. 이름으로 다시 추가하세요";
+    let run = players(cx);
+    let now = account("someone else");
+    run.backend.set_player_found(
+        "gorani_22",
+        Found::Account(Account {
+            name: "gorani_22".to_string(),
+            ..now
+        }),
+    );
+    for (entry, answer) in GRANTS {
+        grant(&run, cx, "gorani_22", entry, answer);
+        assert!(run.has(cx, OTHER), "{entry}");
+        assert!(run.edits().is_empty(), "{entry}");
+        // The window of a question stays, that of a failure is closed.
+        match answer {
+            Some(_) => run.answer(cx, "취소"),
+            None => run.close_dialog(cx),
+        }
+    }
+}
+
+// With no answer it is as for a typed name, and with the same number all is
+// as before.
+#[gpui_kit::test]
+fn a_row_gives_by_the_number_the_name_still_has(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.set_player_found("gorani_22", Found::StartFirst);
+    for (entry, answer) in GRANTS {
+        grant(&run, cx, "gorani_22", entry, answer);
+        assert!(
+            run.has(cx, "계정 번호를 알 수 없습니다.") || answer.is_some(),
+            "{entry}"
+        );
+        assert!(run.edits().is_empty(), "{entry}");
+        match answer {
+            Some(_) => run.answer(cx, "취소"),
+            None => run.close_dialog(cx),
+        }
+    }
+    run.backend
+        .set_player_found("gorani_22", Found::Account(account("gorani_22")));
+    grant(&run, cx, "gorani_22", "OP 주기", Some("OP 주기"));
+    assert_eq!(run.edits(), [Edit::Op(account("gorani_22"))]);
+    assert!(!run.open_window(cx));
+}
+
+// Who is taken out is named by the number that stands there.
+#[gpui_kit::test]
+fn a_row_takes_away_by_its_own_number_without_asking(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend
+        .set_player_found("Mindeulle", Found::Account(account("someone else")));
+    run.menu(cx, "Mindeulle");
+    run.entry(cx, "OP 빼기");
+    assert_eq!(run.edits(), [Edit::Deop(account("Mindeulle"))]);
+    assert!(
+        run.backend
+            .calls()
+            .iter()
+            .all(|call| !matches!(call, Call::FindPlayer(..) | Call::PlayerAnew(..)))
+    );
+}
+
 #[gpui_kit::test]
 fn a_typed_name_is_looked_up_and_gets_what_was_chosen(cx: &mut TestAppContext) {
     let run = players(cx);

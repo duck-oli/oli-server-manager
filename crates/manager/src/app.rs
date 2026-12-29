@@ -30,7 +30,9 @@ pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
 pub(crate) use packs::{CanPack, ServerPack};
 pub use packs::{PackChange, PackDemo};
 pub use people::PeopleDemo;
-pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
+pub(crate) use people::{
+    Act, Doing, Held, Line, NO_SUCH_PLAYER, OTHER_ACCOUNT, Said, no_number_fix,
+};
 pub use reach::ReachDemo;
 pub(crate) use reach::Told;
 pub(crate) use rights::{WAITS, Wanted, is_of_rights};

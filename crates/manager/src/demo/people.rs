@@ -354,6 +354,18 @@ impl DemoBackend {
                 uuid: offline_uuid(name),
             })
         });
+        self.once_searched(found)
+    }
+
+    /// The name of a row has its number still, unless the test said otherwise.
+    pub(super) fn player_of_row(&self, id: &str, who: Account) -> Fut<Result<Found>> {
+        self.call(Call::PlayerAnew(id.to_string(), who.name.clone()));
+        let found = self.lock().people.found.get(&who.name).cloned();
+        self.once_searched(found.unwrap_or(Found::Account(who)))
+    }
+
+    /// `found`, once the searches are not held.
+    fn once_searched(&self, found: Found) -> Fut<Result<Found>> {
         let gate = self
             .lock()
             .people

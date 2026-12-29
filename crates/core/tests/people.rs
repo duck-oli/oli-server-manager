@@ -1373,6 +1373,45 @@ async fn with_accounts_an_entry_that_ran_out_is_asked_anew() {
     }
 }
 
+/// What is given to a name from a row of the players goes to whoever has the
+/// name now, which only the number of the row can be checked against.
+#[tokio::test]
+async fn the_name_of_a_row_is_asked_anew_where_it_can_have_passed_on() {
+    let holds = mojang(answer(NEW_HOLDER_PLAIN, "Notch")).await;
+    let anew = |mojang: &MockServer, dir: &TempDir, who: Account| {
+        let (names, path) = (names_at(mojang.uri()), dir.path().to_path_buf());
+        async move { names.anew(&path, &who).await.unwrap() }
+    };
+    let row = account("Notch", NOTCH);
+    let fresh = cache(&[("Notch", NOTCH, FUTURE)]);
+    let dir = server(&[(PROPERTIES, ONLINE), (CACHE, &fresh)]);
+    assert_eq!(anew(&holds, &dir, row.clone()).await, found("Notch", NOTCH));
+    assert_eq!(questions(&holds).await, 0);
+
+    let ran_out = cache(&[("Notch", NOTCH, PAST)]);
+    let dir = server(&[(PROPERTIES, ONLINE), (CACHE, &ran_out)]);
+    let now = anew(&holds, &dir, row.clone()).await;
+    assert_eq!(now, found("Notch", NEW_HOLDER));
+    assert_eq!(questions(&holds).await, 1);
+    let silent = mojang(ResponseTemplate::new(500)).await;
+    assert_eq!(anew(&silent, &dir, row.clone()).await, Found::StartFirst);
+
+    // Where the number is not that of an account it is the player's for good,
+    // and so is that of a bridge.
+    let computed = Account {
+        name: "Notch".to_string(),
+        uuid: offline_uuid("Notch"),
+    };
+    let dir = server(&[(PROPERTIES, OFFLINE), (CACHE, &ran_out)]);
+    let number = Found::Account(computed.clone());
+    assert_eq!(anew(&silent, &dir, computed).await, number);
+    let bridged = account(".Alex", BEDROCK);
+    let dir = server(&[(PROPERTIES, ONLINE)]);
+    let number = Found::Account(bridged.clone());
+    assert_eq!(anew(&silent, &dir, bridged).await, number);
+    assert_eq!(questions(&silent).await, 1);
+}
+
 #[tokio::test]
 async fn with_accounts_a_name_only_on_a_list_is_asked() {
     let mojang = mojang(answer(NEW_HOLDER_PLAIN, "Notch")).await;

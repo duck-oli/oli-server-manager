@@ -433,6 +433,9 @@ pub trait Backend: 'static {
     fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>>;
     /// Whom a name stands for on the server.
     fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>>;
+    /// Whom the name of `who`, a row of the players, stands for now: see
+    /// [`Names::anew`].
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>>;
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
@@ -1754,6 +1757,18 @@ impl Backend for CoreBackend {
             });
             let dir = dir.await.unwrap_or_else(|_| Err(broke_off()))?;
             names.find(&dir, &name).await
+        })
+    }
+
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        let names = Names::new(self.ctx.http.clone());
+        task(&self.runtime, async move {
+            let dir = tokio::task::spawn_blocking(move || {
+                listed_dir(&store, &id).ok_or(Error::UnknownServer(id))
+            });
+            let dir = dir.await.unwrap_or_else(|_| Err(broke_off()))?;
+            names.anew(&dir, &who).await
         })
     }
 
