@@ -110,7 +110,9 @@ mod tests {
         let asks = Asks::default();
         let (hold, held) = mpsc::channel::<()>();
         let (tell, told) = mpsc::channel();
-        assert!(asks.ask(move || drop(held.recv())));
+        assert!(asks.ask(move || {
+            let _ = held.recv();
+        }));
         assert!(asks.ask(move || tell.send(()).unwrap()));
         told.recv_timeout(Duration::from_secs(30)).unwrap();
         drop(hold);
