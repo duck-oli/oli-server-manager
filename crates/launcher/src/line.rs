@@ -82,6 +82,17 @@ pub enum Act {
 }
 
 impl Act {
+    /// For the id of its button: of two with the same word each has its own, so that a press
+    /// that began on one does nothing on the other. `why` is the text it stands with, as
+    /// what is tried again is what that tells of.
+    pub fn key(&self, why: &str) -> String {
+        match self {
+            Act::Again => format!("{self:?}-{why}"),
+            Act::OpenServer(id) => format!("OpenServer-{}", id.server),
+            _ => format!("{self:?}"),
+        }
+    }
+
     pub fn word(&self) -> &'static str {
         match self {
             Act::Update => "업데이트",
@@ -217,6 +228,12 @@ pub fn waits_for(shown: &Shown) -> Option<&'static str> {
         Some("게임이 끝나면 업데이트합니다")
     } else if shown.doing.is_some() {
         Some("받은 뒤 업데이트합니다")
+    } else if shown.login == Login::Asking {
+        Some("로그인이 끝나면 업데이트합니다")
+    } else if shown.writes > 0 {
+        Some("저장이 끝나면 업데이트합니다")
+    } else if shown.covered {
+        Some("창을 닫으면 업데이트합니다")
     } else {
         None
     }
@@ -259,6 +276,10 @@ pub fn of_account(shown: &Shown) -> Option<Line> {
                 line.mark(Mark::Turns)
                     .acts([Act::OpenBrowser, Act::StopSignIn]),
             );
+        }
+        Login::Checking => {
+            let line = Line::new(Big::Busy("확인하는 중"), "로그인 확인하는 중");
+            return Some(line.mark(Mark::Turns));
         }
         Login::Out(out) => out,
     };
@@ -448,6 +469,10 @@ impl At<'_> {
             Some(Stage::Missing) => Line::new(Big::Dead, "받은 파일을 찾을 수 없습니다")
                 .mark(Mark::Fail)
                 .acts([Act::PickFile, Act::OpenPage]),
+            // The same one is put in once there is room.
+            Some(Stage::NotStored(_)) => Line::new(Big::Dead, NOT_KEPT)
+                .mark(Mark::Fail)
+                .acts([Act::PutIn, Act::PickFile]),
             Some(Stage::Wrong) => {
                 let pack = self.shown.of.get(self.id)?.pack.as_ref();
                 let file = pack.and_then(|pack| {
@@ -523,9 +548,10 @@ impl At<'_> {
                 }
                 Failed::Files => unchecked(),
                 Failed::LoaderTooOld => failed("이 버전의 Forge는 런처로 켤 수 없습니다".into()),
-                Failed::Differs(name) => {
-                    let text = format!("{} 지우고 다시 플레이하세요", with(name, "을", "를"));
-                    failed(text).named(name).acts([Act::OpenFolder])
+                Failed::Differs(file) => {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    let text = format!("{} 지우고 다시 플레이하세요", with(&name, "을", "를"));
+                    failed(text).named(&name).acts([Act::OpenFolder])
                 }
                 // Only another folder helps.
                 Failed::Folder | Failed::FolderTaken => {

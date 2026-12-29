@@ -25,8 +25,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     app::{Launcher, Page},
     backend::Reach,
+    line::waits_for,
     paths::{APP_ID, APP_NAME},
-    shown::{Bytes, Id, Login, Shown, Update},
+    shown::{Bytes, Id, Shown, Update},
     work::Updates,
 };
 
@@ -170,10 +171,7 @@ fn page_of(value: &str) -> Option<Page> {
 /// Whether the launcher cannot end now: a game it has started runs, files are being
 /// fitted or still written, or a sign-in is under way.
 pub fn holds(shown: &Shown) -> bool {
-    shown.playing.is_some()
-        || shown.doing.is_some()
-        || shown.writes > 0
-        || shown.login == Login::Asking
+    waits_for(shown).is_some()
 }
 
 /// What is to be put in place once the launcher is over.
@@ -515,6 +513,7 @@ pub fn attend(
         loop {
             cx.background_executor().timer(SEE).await;
             let left = this.update(cx, |launcher, cx| {
+                launcher.cover(mcsm_ui::dialog_is_open(cx), cx);
                 let held = !updater.waits()
                     || holds(&launcher.desk().shown().borrow())
                     || mcsm_ui::dialog_is_open(cx);

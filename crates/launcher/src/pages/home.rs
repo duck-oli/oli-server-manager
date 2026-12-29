@@ -87,6 +87,8 @@ struct Nothing {
     text: String,
     bar: Option<Bytes>,
     acts: Vec<line::Act>,
+    /// The manager that is told of.
+    host: [u8; 32],
 }
 
 fn no_server(shown: &Shown) -> Nothing {
@@ -94,32 +96,38 @@ fn no_server(shown: &Shown) -> Nothing {
         text: text.into(),
         bar: None,
         acts,
+        host: [0; 32],
     };
-    let reaches = || shown.managers.iter().map(|one| one.reach);
     if shown.managers.is_empty() {
         return says("아직 서버가 없습니다", vec![line::Act::AddLink]);
     }
-    if reaches().any(|reach| reach == Reach::Connecting) {
+    let mut all = shown.managers.iter();
+    if all.any(|one| one.reach == Reach::Connecting) {
         return says("연결하는 중", Vec::new());
     }
-    // Of more than one that is not reached the one that can be reached soonest is told.
-    let first = reaches().min_by_key(|reach| match reach {
-        Reach::There { .. } | Reach::Connecting => 0,
-        Reach::Away => 1,
-        Reach::Refused => 2,
-        Reach::Outdated(Who::Launcher) => 3,
-        Reach::Outdated(Who::Manager) => 4,
+    // Of more than one that is not reached the one that can be reached soonest is told, and
+    // that a manager shows nothing only where nothing is to be done for another.
+    let first = shown.managers.iter().min_by_key(|one| match one.reach {
+        Reach::Away => 0,
+        Reach::Refused => 1,
+        Reach::Outdated(Who::Launcher) => 2,
+        Reach::Outdated(Who::Manager) => 3,
+        Reach::There { .. } | Reach::Connecting => 4,
     });
     // The same as on the page of a server.
-    match first.and_then(|reach| of_manager(shown, reach)) {
-        None => says("보이는 서버가 없습니다", vec![line::Act::AddLink]),
-        Some(line) => match line.mark {
-            Mark::Bar(bytes) => Nothing {
-                bar: Some(bytes),
-                ..says(&line.aside, line.acts)
-            },
-            _ => says(&line.text, line.acts),
-        },
+    let told = first.and_then(|one| Some((one.host, of_manager(shown, one.reach)?)));
+    let Some((host, line)) = told else {
+        return says("보이는 서버가 없습니다", vec![line::Act::AddLink]);
+    };
+    let (text, bar) = match line.mark {
+        Mark::Bar(bytes) => (line.aside, Some(bytes)),
+        _ => (line.text, None),
+    };
+    Nothing {
+        text,
+        bar,
+        acts: line.acts,
+        host,
     }
 }
 
@@ -261,7 +269,12 @@ impl Shell {
 
     fn no_server_page(
         &self,
-        Nothing { text, bar, acts }: Nothing,
+        Nothing {
+            text,
+            bar,
+            acts,
+            host,
+        }: Nothing,
         arrived: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -288,10 +301,10 @@ impl Shell {
                 line::Act::StopUpdate => BtnStyle::Secondary,
                 _ => BtnStyle::Primary,
             };
-            // What it does is part of its id, as in the line of a server.
+            // What it does and for whom is part of its id, as in the line of a server.
             let id = match act {
                 line::Act::AddLink => "home-add".into(),
-                _ => SharedString::from(format!("home-{}", act.word())),
+                _ => SharedString::from(format!("home-{host:?}-{}", act.key(&text))),
             };
             let shown = button(id, act.word(), style);
             let shown = match act {
@@ -303,7 +316,7 @@ impl Shell {
                 match act {
                     line::Act::AddLink => shell.ask_link(window, cx),
                     line::Act::GetSetup => cx.open_url(RELEASES),
-                    line::Act::Again => desk.reach_again(),
+                    line::Act::Again => desk.reach_again(host),
                     line::Act::Update | line::Act::UpdateAgain => desk.update(),
                     line::Act::StopUpdate => desk.stop_update(),
                     _ => {}

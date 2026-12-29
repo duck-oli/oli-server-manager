@@ -212,7 +212,7 @@ pub(super) fn is_whole(
     let Some(file) = VersionFile::usable(&text, id, game) else {
         return match note {
             Some(note) if note.claims(&text) => Ok(None),
-            _ => Err(Error::LoaderDiffers(format!("{id}.json"))),
+            _ => Err(Error::LoaderDiffers(minecraft.join(&version))),
         };
     };
     let mut files = file.named(all)?;

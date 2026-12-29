@@ -1630,15 +1630,35 @@ impl Inner {
     /// Asks once more whether the account is let in, where it could not be told. What was
     /// to be done goes on only if it is of the server `of`, where the friend asks.
     fn ask_the_account(self: &Arc<Self>, of: Option<&Id>) {
-        self.change(|shown| shown.login = Login::In);
-        let mut state = lock(&self.state);
-        if let Some(then) = state.then.take().filter(|then| Some(&then.id) == of) {
-            return self.begin_in(state, then);
-        }
-        drop(state);
+        let number = {
+            let mut state = lock(&self.state);
+            state.then.take_if(|then| Some(&then.id) != of);
+            state.number += 1;
+            let number = state.number;
+            let asked = (number, self.stop.child_token());
+            if let Some((_, before)) = state.signing.replace(asked) {
+                before.cancel();
+            }
+            self.change(|shown| shown.login = Login::Checking);
+            number
+        };
         self.goes_on(|inner| async move {
-            if let Err(out) = inner.hands.session().await {
-                inner.change(|shown| shown.login = Login::Out(Some(out)));
+            let session = inner.hands.session().await;
+            let mut state = lock(&inner.state);
+            // The friend may have signed out or in anew by now.
+            if state.signing.take_if(|(one, _)| *one == number).is_none() {
+                return;
+            }
+            inner.change(|shown| {
+                shown.login = match session {
+                    Ok(_) => Login::In,
+                    Err(out) => Login::Out(Some(out)),
+                };
+            });
+            if inner.now().login == Login::In
+                && let Some(then) = state.then.take()
+            {
+                inner.begin_in(state, then);
             }
         });
     }
@@ -1709,7 +1729,8 @@ impl Inner {
         hand.is_some_and(|hand| hand.stage == HandStage::Wrong)
     }
 
-    /// Writes how far a file by hand is, if it is still waited for by this number.
+    /// Writes how far a file by hand is, if it is still waited for by this number. What
+    /// came of another file takes nothing from one that is there.
     fn hand(&self, id: &Id, number: u64, sha512: [u8; 64], stage: HandStage) -> bool {
         let state = lock(&self.state);
         if state.waits.get(id) != Some(&number) {
@@ -1717,7 +1738,16 @@ impl Inner {
         }
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
-                of.hand = Some(Hand { sha512, stage });
+                let has = of.hand.as_ref().filter(|hand| hand.sha512 == sha512);
+                let has = has.and_then(|hand| hand.stage.file());
+                let stays = has.is_some_and(|has| match &stage {
+                    HandStage::Wrong | HandStage::Missing => true,
+                    HandStage::NotStored(file) => file != has,
+                    HandStage::Waiting | HandStage::Came(_) => false,
+                });
+                if !stays {
+                    of.hand = Some(Hand { sha512, stage });
+                }
             }
         });
         true
@@ -1729,17 +1759,14 @@ impl Inner {
             let Some(of) = shown.of.get(id) else {
                 return;
             };
-            let came = match of.hand.as_ref().map(|hand| &hand.stage) {
-                Some(HandStage::Came(file)) => Some(file.clone()),
-                _ => None,
-            };
+            let came = of.hand.as_ref().and_then(|hand| hand.stage.file().cloned());
             let web = match &of.files {
                 Files::Known(known) => first_by_hand(&known.plan).map(|web| web.sha512),
                 _ => None,
             };
             (of.pack.clone(), came, web)
         };
-        let (Some(pack), Some(file), Some(sha512)) = (pack, file.or(came), sha512) else {
+        let (Some(pack), Some(file), Some(sha512)) = (pack, file.or(came.clone()), sha512) else {
             return;
         };
         // Until the right one is there the other way to it stays open: a download that is
@@ -1764,8 +1791,29 @@ impl Inner {
                     });
                     inner.look_at(&id);
                 }
-                Ok(false) => _ = inner.hand(&id, number, sha512, HandStage::Wrong),
-                Err(_) => _ = inner.hand(&id, number, sha512, HandStage::Missing),
+                failed => {
+                    // One that cannot be read is as good as none. All else goes wrong only
+                    // where it is written to.
+                    let is_gone = match &failed {
+                        Err(Error::Core(mcsm_core::Error::Io { path, .. })) => *path == file,
+                        Ok(_) => came.as_ref() == Some(&file),
+                        _ => false,
+                    };
+                    if is_gone {
+                        inner.change(|shown| {
+                            if let Some(of) = shown.of.get_mut(&id) {
+                                let it = |hand: &mut Hand| hand.stage.file() == Some(&file);
+                                of.hand.take_if(it);
+                            }
+                        });
+                    }
+                    let stage = match failed {
+                        _ if is_gone => HandStage::Missing,
+                        Ok(_) => HandStage::Wrong,
+                        Err(_) => HandStage::NotStored(file),
+                    };
+                    inner.hand(&id, number, sha512, stage);
+                }
             }
         });
     }
@@ -2006,7 +2054,17 @@ impl Desk for Work {
             Act::AskAgain => inner.backend.tell_me(inner.now().player),
             Act::OpenPage => inner.open_page(id),
             Act::PutIn => inner.put_in(id, None),
-            Act::OpenFolder => self.open_folder(id),
+            Act::OpenFolder => {
+                // The files of a loader are of all servers, and in another folder.
+                let file = match inner.now().of.get(id).and_then(|of| of.failed.clone()) {
+                    Some(Failed::Differs(file)) => Some(file),
+                    _ => None,
+                };
+                match file.as_deref().and_then(std::path::Path::parent) {
+                    Some(folder) => inner.hands.open_folder(folder),
+                    None => self.open_folder(id),
+                }
+            }
             Act::Again => self.again(id),
             Act::PlayWithout => {
                 inner.waits_only_for(id);
@@ -2042,12 +2100,8 @@ impl Desk for Work {
         }
     }
 
-    fn reach_again(&self) {
-        let managers = self.0.now().managers;
-        let away = |one: &&Manager| matches!(one.reach, Reach::Away | Reach::Outdated(_));
-        for host in managers.iter().filter(away).map(|one| one.host) {
-            self.look_for(host);
-        }
+    fn reach_again(&self, host: [u8; 32]) {
+        self.look_for(host);
     }
 
     fn cancel(&self) {
@@ -2268,12 +2322,24 @@ impl Desk for Work {
         if shown.playing.is_some() || shown.doing.is_some() {
             return;
         }
-        lock(&self.0.state).then = None;
+        {
+            let mut state = lock(&self.0.state);
+            state.then = None;
+            // What is answered from here on is of no account any more.
+            if let Some((_, cancel)) = state.signing.take() {
+                cancel.cancel();
+            }
+        }
         // Not ended with the launcher: what it began is to be ended.
         let inner = self.0.clone();
         self.0.handle.spawn(async move {
             if inner.hands.sign_out().await.is_err() {
                 inner.tell("로그아웃하지 못했습니다");
+                inner.change(|shown| {
+                    if shown.login == Login::Checking {
+                        shown.login = Login::Out(Some(Out::NoNet));
+                    }
+                });
                 return;
             }
             inner.backend.tell_me(None);
@@ -2488,7 +2554,7 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         ) => Failed::Broken(bytes),
         Error::GameOpen | Error::Core(Core::AlreadyRunning(_)) => Failed::GameOpen,
         Error::LoaderTooOld => Failed::LoaderTooOld,
-        Error::LoaderDiffers(name) => Failed::Differs(name.clone()),
+        Error::LoaderDiffers(file) => Failed::Differs(file.clone()),
         Error::BadFolder => Failed::Folder,
         Error::FolderTaken => Failed::FolderTaken,
         Error::TooLong => Failed::TooLong,

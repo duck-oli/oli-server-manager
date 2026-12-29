@@ -248,9 +248,10 @@ impl Shell {
                     )
                     .child(div().id("line-end").test_support().flex_none().child(rest)),
             );
+        let why = now.text;
         let acts = now.acts.into_iter().enumerate().map(|(at, act)| {
             let is_main = at == 0 && first_is_main;
-            self.line_button(id, act, is_main, cx)
+            self.line_button(id, act, &why, is_main, cx)
         });
         let acts: Vec<AnyElement> = acts.collect();
         card()
@@ -284,7 +285,14 @@ impl Shell {
             })
     }
 
-    fn line_button(&self, id: &Id, act: Act, is_main: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn line_button(
+        &self,
+        id: &Id,
+        act: Act,
+        why: &str,
+        is_main: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let style = match is_main {
             true => BtnStyle::Primary,
             false => BtnStyle::Secondary,
@@ -296,7 +304,7 @@ impl Shell {
         };
         // What it does and for whom is part of its id, so a press that began on another
         // does nothing.
-        let part = SharedString::from(format!("act-{}-{}", key(id), act.word()));
+        let part = SharedString::from(format!("act-{}-{}", key(id), act.key(why)));
         let shown = button(part, act.word(), style).compact();
         let shown = match sign {
             Some(sign) => shown.icon(sign),

@@ -116,9 +116,9 @@ impl Desk for Asked {
         self.demo.act_on_account(act);
     }
 
-    fn reach_again(&self) {
-        self.note("reach again");
-        self.demo.reach_again();
+    fn reach_again(&self, host: [u8; 32]) {
+        self.note(format!("reach again {}", host[0]));
+        self.demo.reach_again(host);
     }
 
     fn cancel(&self) {
@@ -620,19 +620,19 @@ fn home_without_a_server_has_the_way_on_from_each_failure(cx: &mut TestAppContex
             "none-away",
             "서버 주인의 PC에 연결할 수 없습니다",
             "다시 시도",
-            "reach again",
+            "reach again 1",
         ),
         (
             "none-offline",
             "인터넷에 연결되어 있지 않습니다",
             "다시 시도",
-            "reach again",
+            "reach again 1",
         ),
         (
             "none-oldhost",
             "서버 주인이 업데이트해야 합니다",
             "다시 시도",
-            "reach again",
+            "reach again 1",
         ),
         (
             "none-update",
@@ -1311,7 +1311,7 @@ fn a_file_that_is_not_found_is_picked(cx: &mut TestAppContext) {
 fn the_link_that_is_no_longer_good_asks_for_another(cx: &mut TestAppContext) {
     let run = launch(cx, "link");
     // The whole number, as two can begin alike.
-    let button = format!("act-{}-lab-링크로 추가", "01".repeat(32));
+    let button = format!("act-{}-lab-AddLink", "01".repeat(32));
     run.step(cx, |window, cx| {
         window.click(gpui_kit::SharedString::from(button), cx);
     });
@@ -2090,6 +2090,47 @@ fn a_press_that_began_on_another_offer_is_no_answer(cx: &mut TestAppContext) {
     assert!(run.asked().is_empty());
     press(&run, cx, false);
     assert_eq!(run.asked(), ["press lab 받고 플레이"]);
+}
+
+/// Some have the same word at the same place: what is done is that of the press.
+#[gpui_kit::test]
+fn a_press_on_a_button_that_becomes_another_does_nothing(cx: &mut TestAppContext) {
+    for (from, to, button) in [
+        ("away", "updatefail", "다시 시도"),
+        ("away", "shutout", "다시 시도"),
+        ("browser", "check", "취소"),
+        ("none-away", "none-updatefail", "다시 시도"),
+    ] {
+        let run = launch(cx, from);
+        let at = run.find(cx, button).bounds().center();
+        let window = run.window(cx);
+        let none = gpui_kit::Modifiers::default();
+        let left = gpui_kit::MouseButton::Left;
+        VisualTestContext::from_window(window, cx).simulate_mouse_down(at, left, none);
+        let then = Demo::new(to).shown().borrow().clone();
+        run.change(cx, |shown| *shown = then);
+        run.step(cx, |_, _| ());
+        let now = run.find(cx, button).bounds();
+        assert!(now.contains(&at), "{from}, {to}: it is at another place");
+        VisualTestContext::from_window(window, cx).simulate_mouse_up(at, left, none);
+        cx.run_until_parked();
+        let asked = run.asked();
+        assert!(asked.is_empty(), "{from}, {to}: {asked:?}");
+    }
+}
+
+/// A manager that shows nothing hides no other that has something to say.
+#[gpui_kit::test]
+fn home_tells_the_failure_that_has_a_way_on_first(cx: &mut TestAppContext) {
+    let run = launch(cx, "none-visible");
+    run.change(cx, |shown| {
+        let mut other = shown.managers[0].clone();
+        (other.host, other.reach) = ([2; 32], Reach::Away);
+        shown.managers.push(other);
+    });
+    assert!(run.shows(cx, "서버 주인의 PC에 연결할 수 없습니다"));
+    run.click(cx, "다시 시도");
+    assert_eq!(run.asked(), ["reach again 2"]);
 }
 
 #[gpui_kit::test]

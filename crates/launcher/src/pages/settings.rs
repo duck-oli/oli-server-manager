@@ -90,7 +90,7 @@ impl Shell {
                         true => BtnStyle::Primary,
                         false => BtnStyle::Secondary,
                     };
-                    let id = SharedString::from(format!("account-{}", act.word()));
+                    let id = SharedString::from(format!("account-{}", act.key(&line.text)));
                     let act: Act = act.clone();
                     controls.push(button(id, act.word(), style).on_click(cx.listener(
                         move |shell, _, _, cx| {

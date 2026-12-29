@@ -1,5 +1,7 @@
 //! What can go wrong. The wording shown to the user lives with the screens.
 
+use std::path::PathBuf;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A file could not be read or written.
@@ -35,8 +37,8 @@ pub enum Error {
     /// used, and it is not for the app to take away: it differs and nothing shows
     /// which is right, it is a version file the app did not lay, no name is left to
     /// put it aside under, or it is no file at all. It names that one alone.
-    #[error("{0} is there and cannot be used")]
-    LoaderDiffers(String),
+    #[error("a file of the loader is there and cannot be used")]
+    LoaderDiffers(PathBuf),
     /// The launcher knows as many managers as it keeps.
     #[error("too many managers are kept")]
     TooMany,

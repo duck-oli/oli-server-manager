@@ -530,6 +530,7 @@ pub const VARIANTS: &[&str] = &[
     "came",
     "missing",
     "wrong",
+    "notstored",
     "differs",
     "folder",
     "foldertaken",
@@ -580,6 +581,7 @@ pub const VARIANTS: &[&str] = &[
     "none-oldhost",
     "none-update",
     "none-updating",
+    "none-updatefail",
     "none-cannotupdate",
     "app-out",
     "app-browser",
@@ -663,6 +665,10 @@ fn of_variant(variant: &str) -> Shown {
         "came" => by_hand(it, Some(Stage::Came("BossArena-26.4.1-3.2.jar".into()))),
         "missing" => by_hand(it, Some(Stage::Missing)),
         "wrong" => by_hand(it, Some(Stage::Wrong)),
+        "notstored" => {
+            let file = "BossArena-26.4.1-3.2.jar".into();
+            by_hand(it, Some(Stage::NotStored(file)));
+        }
         "differs" => failed(it, Failed::Differs("fabric-loader-0.19.2.jar".into())),
         "folder" => failed(it, Failed::Folder),
         "foldertaken" => failed(it, Failed::FolderTaken),
@@ -900,7 +906,7 @@ impl Desk for Demo {
             }
             Act::OpenPage => self.change(|shown| by_hand(shown, Some(Stage::Waiting))),
             Act::PutIn => self.put_in(id, None),
-            Act::Again => self.reach_again(),
+            Act::Again => self.reach_again(id.host),
             _ => {}
         }
     }
@@ -914,10 +920,12 @@ impl Desk for Demo {
         }
     }
 
-    fn reach_again(&self) {
+    fn reach_again(&self, host: [u8; 32]) {
         self.change(|shown| {
-            if shown.managers[0].reach == Reach::Away {
-                shown.managers[0].reach = Reach::Connecting;
+            for one in &mut shown.managers {
+                if one.host == host && one.reach == Reach::Away {
+                    one.reach = Reach::Connecting;
+                }
             }
         });
     }

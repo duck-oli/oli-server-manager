@@ -174,6 +174,13 @@ impl Launcher {
         &self.page
     }
 
+    /// Whether a window lies over the page, for which an update waits.
+    pub(crate) fn cover(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.shown.covered, covered) != covered {
+            cx.notify();
+        }
+    }
+
     /// Whether the launcher is at its end.
     pub fn quits(&self) -> bool {
         self.quits
@@ -194,6 +201,7 @@ impl Launcher {
     /// Takes in how it stands now.
     fn follow(&mut self, now: Shown, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.shown, now);
+        self.shown.covered = before.covered;
         let notices = self.shown.notices.clone();
         let followed = self.followed;
         for notice in notices.iter().filter(|one| one.number > followed) {

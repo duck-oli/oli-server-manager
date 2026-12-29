@@ -42,9 +42,8 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn act(&self, id: &Id, act: &Act);
     /// The same for a button that is of the account and of no server, as in the settings.
     fn act_on_account(&self, act: &Act);
-    /// Looks once more for every manager that is not reached, where there is no server to
-    /// ask it for.
-    fn reach_again(&self);
+    /// Looks once more for this manager, where there is no server to ask it for.
+    fn reach_again(&self, host: [u8; 32]);
     /// The window is opened or brought to the front: a manager that is not reached
     /// is looked for now.
     fn window_shown(&self) {}

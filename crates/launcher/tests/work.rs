@@ -889,6 +889,113 @@ async fn a_file_can_be_picked_while_it_is_waited_for_and_the_waiting_goes_on() {
     assert_eq!(world.line("lab").big, Big::Play);
 }
 
+/// The picker may be open still, or what it gave be looked at.
+#[tokio::test(start_paused = true)]
+async fn a_file_that_came_is_not_lost_by_what_is_picked() {
+    let refuse: fn() -> Error = || mcsm_core::Error::BadPack.into();
+    for fails in [false, true] {
+        let world = by_hand().await;
+        world.work.act(&id("lab"), &Act::OpenPage);
+        sleep(Duration::from_secs(5)).await;
+        world.fake.hold("take");
+        world.work.put_in(&id("lab"), Some("X:/wrong.jar".into()));
+        world.fake.told(|told| {
+            told.came.push(came("X:/right.jar", 30));
+            if fails {
+                told.refusals.insert("take", Box::new(refuse));
+            }
+        });
+        sleep(Duration::from_secs(3)).await;
+        let there = Some(Stage::Came("X:/right.jar".into()));
+        assert_eq!(stage(&world), there);
+        world.fake.let_on();
+        world.rest().await;
+        assert_eq!(stage(&world), there);
+        // Nor by another that is picked after it.
+        world.work.put_in(&id("lab"), Some("X:/wrong.jar".into()));
+        world.rest().await;
+        assert_eq!(stage(&world), there);
+        world.fake.told(|told| told.refusals.clear());
+        world.work.act(&id("lab"), &Act::PutIn);
+        world.rest().await;
+        assert_eq!(world.line("lab").big, Big::Play);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_right_file_that_cannot_be_stored_is_not_said_to_be_missing() {
+    let world = by_hand().await;
+    let full: fn() -> Error = || mcsm_core::Error::DiskFull { need: None }.into();
+    world.fake.told(|told| {
+        told.refusals.insert("take", Box::new(full));
+    });
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(5)).await;
+    world.work.put_in(&id("lab"), Some("X:/right.jar".into()));
+    world.rest().await;
+    let text = "저장하지 못했습니다. 디스크의 남은 공간을 확인해 주세요.";
+    assert_eq!(world.text("lab"), text);
+    // Neither time nor another download takes that away.
+    world
+        .fake
+        .told(|told| told.came.push(came("X:/other.jar", 30)));
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(world.text("lab"), text);
+    // Once there is room the same one is put in.
+    world.fake.told(|told| told.refusals.clear());
+    world.work.act(&id("lab"), &Act::PutIn);
+    world.rest().await;
+    assert_eq!(world.line("lab").big, Big::Play);
+}
+
+/// The files of a loader are not in the folder of the server.
+#[tokio::test(start_paused = true)]
+async fn the_folder_that_is_opened_is_that_of_the_file_that_is_named() {
+    let world = world().await;
+    let differs: fn() -> Error = || Error::LoaderDiffers("X:/minecraft/versions/a.jar".into());
+    world.fake.told(|told| {
+        told.refusals.insert("loader", Box::new(differs));
+    });
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    assert_eq!(world.text("lab"), "a.jar을 지우고 다시 플레이하세요");
+    world.work.act(&id("lab"), &Act::OpenFolder);
+    let took = world.fake.took();
+    assert_eq!(took.last().unwrap(), "open versions");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_is_signed_in_only_once_it_was_checked() {
+    let world = world().await;
+    world.fake.told(|told| told.sessions.push_back(Out::NoNet));
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    world.fake.hold("session");
+    world.work.act_on_account(&Act::Again);
+    world.rest().await;
+    assert_ne!(world.now().login, Login::In);
+    world.fake.let_on();
+    world.until(|shown| shown.login == Login::In).await;
+
+    // What is answered after the friend has signed out is of no account any more.
+    world.fake.told(|told| told.sessions.push_back(Out::NoNet));
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    for answer in [None, Some(Out::NoNet)] {
+        world.fake.hold("session");
+        world.work.act_on_account(&Act::Again);
+        world.rest().await;
+        world.fake.told(|told| told.sessions.extend(answer));
+        world.work.sign_out();
+        world.rest().await;
+        assert_eq!(world.now().login, Login::Out(None));
+        world.fake.let_on();
+        world.rest().await;
+        assert_eq!(world.now().login, Login::Out(None), "{answer:?}");
+        world.fake.told(|told| told.sessions.clear());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_account_is_seen_to_without_a_server_and_starts_nothing() {
     let world = world().await;
@@ -918,10 +1025,11 @@ async fn the_account_is_seen_to_without_a_server_and_starts_nothing() {
 async fn a_manager_of_which_nothing_is_known_is_looked_for_again() {
     for reach in [Reach::Away, Reach::Outdated(mcsm_link::Who::Manager)] {
         let mut list = vec![manager(1, Vec::new()), manager(2, Vec::new())];
-        list[0].reach = reach;
+        // The other is not asked for.
+        (list[0].reach, list[1].reach) = (reach, reach);
         let world = world_with(list, |_| {}).await;
         world.managers.took();
-        world.work.reach_again();
+        world.work.reach_again([1; 32]);
         world.rest().await;
         assert_eq!(world.managers.took(), ["again 1"]);
     }

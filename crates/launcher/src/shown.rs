@@ -49,6 +49,8 @@ pub enum Login {
     In,
     /// The page is open in the browser.
     Asking,
+    /// Whether the account is still let in is being asked.
+    Checking,
     /// `None` where nobody has tried.
     Out(Option<Out>),
 }
@@ -174,7 +176,7 @@ pub enum Failed {
     Files,
     LoaderTooOld,
     /// This file is in the way.
-    Differs(String),
+    Differs(PathBuf),
     Folder,
     /// The folder of the game is in that of another server or of the official launcher.
     FolderTaken,
@@ -204,6 +206,18 @@ pub enum Stage {
     Missing,
     /// The file that the friend picked is another.
     Wrong,
+    /// This file is the one, and could not be written to where it is kept.
+    NotStored(PathBuf),
+}
+
+impl Stage {
+    /// The right file, where there is one.
+    pub fn file(&self) -> Option<&PathBuf> {
+        match self {
+            Stage::Came(file) | Stage::NotStored(file) => Some(file),
+            Stage::Waiting | Stage::Missing | Stage::Wrong => None,
+        }
+    }
 }
 
 /// What is known of a server beyond what its manager says.
@@ -255,6 +269,8 @@ pub struct Shown {
     pub links: HashMap<[u8; 32], u64>,
     /// The list that was kept could not be read.
     pub set_aside: bool,
+    /// A window lies over the page. Only the app itself knows.
+    pub covered: bool,
     /// This PC is on no net.
     pub offline: bool,
     pub player: Option<Player>,
@@ -286,6 +302,7 @@ impl Default for Shown {
             managers: Vec::new(),
             links: HashMap::new(),
             set_aside: false,
+            covered: false,
             offline: false,
             player: None,
             login: Login::Out(None),

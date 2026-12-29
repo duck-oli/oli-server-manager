@@ -12,7 +12,10 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair as _},
 };
-use gpui_kit::{AppContext as _, Entity, TestAppContext, test::TestWindowExt as _};
+use gpui_kit::{
+    AppContext as _, Entity, TestAppContext,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
 use mcsm_core::{
     handover::Origin,
     http::Http,
@@ -686,6 +689,10 @@ fn an_open_window_of_a_link_holds_the_update(cx: &mut TestAppContext) {
     let site = Site::new();
     let updater = waiting(&site);
     let window = launch(cx, updater, Came::of(std::iter::empty()));
+    window.demo.change(|shown| {
+        shown.managers[0].reach = Reach::Outdated(mcsm_link::Who::Launcher);
+        shown.update = Update::Fetched("1.2.0".into());
+    });
     let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.activate_window();
@@ -696,6 +703,18 @@ fn an_open_window_of_a_link_holds_the_update(cx: &mut TestAppContext) {
     cx.run_until_parked();
     window.wait(cx, 10);
     assert!(!window.quits(cx));
+    // It says so in place of that it ends in a moment.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (text, is_there) in [
+            ("창을 닫으면 업데이트합니다", true),
+            ("곧 런처가 다시 켜집니다", false),
+        ] {
+            let found = window.try_find_by_label(text).is_some();
+            assert_eq!(found, is_there, "{text}");
+        }
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

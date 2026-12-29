@@ -785,7 +785,7 @@ async fn a_version_file_of_another_that_cannot_be_read_is_told_and_nothing_is_to
     let failed = pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.2")).await;
 
     assert!(
-        matches!(&failed, Err(Error::LoaderDiffers(name)) if *name == format!("{ID}.json")),
+        matches!(&failed, Err(Error::LoaderDiffers(name)) if name.ends_with(version_path())),
         "{failed:?}"
     );
     assert_eq!(pc.files(), [LIB.to_owned(), version_path()]);
@@ -877,7 +877,7 @@ async fn forge_ready(pc: &mut Pc) -> Result<LoaderVersion, Error> {
 }
 
 fn told(failed: &Result<LoaderVersion, Error>, file: &str) -> bool {
-    matches!(failed, Err(Error::LoaderDiffers(name)) if name == file)
+    matches!(failed, Err(Error::LoaderDiffers(name)) if name.is_absolute() && name.file_name().is_some_and(|it| it == file))
 }
 
 #[tokio::test]

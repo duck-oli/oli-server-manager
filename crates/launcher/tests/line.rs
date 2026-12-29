@@ -306,6 +306,16 @@ fn an_old_launcher_is_to_be_updated() {
     assert_eq!(waits.line().mark, Mark::None);
     let waits = fetched().doing("oak", Step::Checking);
     waits.says(Big::Dead, "받은 뒤 업데이트합니다", "", &["취소"]);
+    // Whatever else holds it.
+    let waits = fetched().login(Login::Asking);
+    let text = "로그인이 끝나면 업데이트합니다";
+    waits.says(Big::Dead, text, "", &["취소"]);
+    let mut waits = fetched();
+    waits.0.writes = 1;
+    waits.says(Big::Dead, "저장이 끝나면 업데이트합니다", "", &["취소"]);
+    let mut waits = fetched();
+    waits.0.covered = true;
+    waits.says(Big::Dead, "창을 닫으면 업데이트합니다", "", &["취소"]);
     let failed = old().update(Update::Failed("0.4.0".into()));
     failed
         .says(Big::Dead, "업데이트를 받지 못했습니다", "", &["다시 시도"])
