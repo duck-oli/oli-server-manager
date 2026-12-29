@@ -301,6 +301,13 @@ impl Meter {
         self.publish(&state);
     }
 
+    /// Who is there, as far as is known. Nobody of one that does not run.
+    pub(super) fn players(&self) -> Players {
+        let state = self.lock();
+        let run = state.run.as_ref();
+        run.map_or_else(Players::default, |run| run.attendance.players())
+    }
+
     /// Those the log of the server has said to be there.
     pub(super) fn heard_there(&self) -> Vec<String> {
         let state = self.lock();

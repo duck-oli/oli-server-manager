@@ -5,7 +5,7 @@ mod fake;
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -26,9 +26,10 @@ use mcsm_core::model::{JAVA_OWN_MB, JavaChoice, LaunchSpec, ServerConfig, Server
 use mcsm_core::paths::Paths;
 use mcsm_core::places::{self, Kind};
 use mcsm_core::plans::PlanStore;
+use mcsm_core::reach::Proto;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, RunsWith, StartError,
-    Step, Supervisor, command_line, split_args,
+    ConsoleLine, Holders, Level, Options, Orphan, Problem, RunSnapshot, RunState, RunsWith,
+    StartError, Step, Supervisor, command_line, split_args,
 };
 use mcsm_core::store::{Listed, Pace, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -2042,6 +2043,42 @@ async fn a_server_that_was_exchanged_is_not_started() {
 }
 
 // ---- What outlives the app
+
+/// What friends are carried to is asked of this.
+#[tokio::test]
+async fn a_port_is_the_servers_only_while_its_own_process_has_it() {
+    let world = World::new().await;
+    let port = free_port();
+    // As some installations of Java do: the one that listens was started by it.
+    let args = format!("--wrap --silent --port {port} --answer-when loaded");
+    let dir = world.add_with("a", &args, port);
+    std::fs::write(dir.join("loaded"), "").unwrap();
+    world.run("a").await;
+    let at = SocketAddr::from(([127, 0, 0, 1], port));
+    let run = world.supervisor.state("a").borrow().run;
+    let of = |run| world.supervisor.process_of_server("a", run);
+    let server = of(run).unwrap();
+
+    assert!(of(run.map(|run| run + 1)).is_none(), "another run");
+    assert!(world.supervisor.process_of_server("none", run).is_none());
+    let ours = TcpStream::connect(at).unwrap();
+    let holders = Holders::read();
+    assert!(holders.takes(server, at, Proto::Tcp));
+    assert!(holders.serves(server, at, ours.local_addr().unwrap()));
+    // A port of this test, which no server started.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = other.local_addr().unwrap();
+    assert!(!holders.takes(server, other, Proto::Tcp));
+    // A later start of the app, which knows it from its record.
+    let later = Supervisor::new(world.ctx.clone());
+    assert_eq!(later.process_of_server("a", None), Some(server));
+
+    drop(ours);
+    world.supervisor.stop("a").await.unwrap();
+    assert!(of(run).is_none(), "the run is over");
+    let _taken = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    assert!(!Holders::read().takes(server, at, Proto::Tcp));
+}
 
 #[tokio::test]
 async fn orphan_is_found() {

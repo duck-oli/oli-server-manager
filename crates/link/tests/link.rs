@@ -6,16 +6,19 @@ use std::{
     collections::HashSet,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use common::{wrong as wrong_secret, *};
-use mcsm_link::{Ask, Door, Invite, Linked, NetError, Pack, Reachable, Secret, Told, body_length};
+use mcsm_link::{
+    Ask, Coming, Door, Friend, Host, Invite, Key, Linked, NetError, Pack, Player, Proto, Reachable,
+    Secret, Told, body_length,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 
@@ -1212,4 +1215,191 @@ async fn a_real_server_answers_through_the_connection() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn who_plays_is_said_to_the_manager_and_again_on_each_new_link() {
+    let door = TestDoor::new();
+    let host = common::open(&door).await;
+    let friend = dial(2, invite(&door), &host);
+    let player = |name: &str, number| {
+        let name = name.to_string();
+        Some(Player {
+            name,
+            id: [number; 16],
+        })
+    };
+    // Also before there is a link.
+    friend.tell_me(player("Steve", 1));
+    let said = || door.said.lock().unwrap().clone();
+    wait("who plays was not said", || !said().is_empty()).await;
+    let id = Key::new([2; 32]).id();
+    let (who, first, one, steve) = said()[0].clone();
+    assert_eq!((who, steve), (id, player("Steve", 1)));
+    // It is said on the connection whose servers are told.
+    assert!(door.watched.lock().unwrap().contains(&first));
+
+    friend.tell_me(player("Alex", 2));
+    wait("another login was not said", || said().len() == 2).await;
+    let (_, connection, two, alex) = said()[1].clone();
+    assert_eq!((connection, alex), (first, player("Alex", 2)));
+    assert!(two > one, "{two} after {one}");
+
+    host.cut_all();
+    wait("the new link was told nothing", || said().len() == 3).await;
+    let (_, second, again, alex) = said()[2].clone();
+    assert_eq!(alex, player("Alex", 2));
+    assert!(second > first, "{second} after {first}");
+
+    friend.tell_me(None);
+    wait("that nobody is there was not said", || said().len() == 4).await;
+    let (_, connection, last, nobody) = said()[3].clone();
+    assert_eq!((connection, nobody), (second, None));
+    assert!(last > again, "{last} after {again}");
+    host.close().await;
+}
+
+/// The door names the ports of a server, and is asked of each connection that is
+/// made to one. What it says no to carries nothing either way.
+#[tokio::test]
+async fn nothing_is_carried_to_a_port_that_is_another_programs() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (heard, mut hears) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            stream.write_all(b"hi").await.ok();
+            let mut bytes = vec![];
+            stream.read_to_end(&mut bytes).await.ok();
+            heard.send(bytes).ok();
+        }
+    });
+    let (voice, mut voices) = echo_udp().await;
+    let door = TestDoor::with(vec![tcp(port), udp(voice)]);
+    door.elsewhere.store(true, Ordering::SeqCst);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let id = || "one".to_string();
+    let game = Ask::Game { id: id(), port }.frame().unwrap();
+    let mut datagrams = Ask::Udp {
+        id: id(),
+        port: voice,
+    }
+    .frame()
+    .unwrap();
+    datagrams.extend(voice.to_be_bytes());
+
+    let (mut send, mut recv) = stranger.say(&game).await;
+    send.write_all(b"in").await.ok();
+    let read = timeout(LONG, recv.read(&mut [0; 1])).await.unwrap();
+    assert!(read.is_err(), "the game was carried: {read:?}");
+    let (_send, mut recv) = stranger.say(&datagrams).await;
+    let read = timeout(LONG, recv.read(&mut [0; 1])).await.unwrap();
+    assert!(read.is_err(), "the datagrams were carried: {read:?}");
+    if let Ok(Some(bytes)) = timeout(Duration::from_secs(1), hears.recv()).await {
+        assert!(bytes.is_empty(), "{bytes:?} came to the server");
+    }
+    assert!(voices.try_recv().is_err());
+    host.close().await;
+}
+
+#[tokio::test]
+async fn the_door_is_asked_about_the_very_connection_that_was_made() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = server.local_addr().unwrap();
+    let voice = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let voice_at = voice.local_addr().unwrap();
+    let door = TestDoor::with(vec![tcp(at.port()), udp(voice_at.port())]);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let asked = || door.asked.lock().unwrap().clone();
+    let id = || "one".to_string();
+
+    let game = Ask::Game {
+        id: id(),
+        port: at.port(),
+    };
+    let _game = stranger.say(&game.frame().unwrap()).await;
+    let accepted = timeout(LONG, server.accept()).await;
+    let (_served, peer) = accepted.expect("no connection was made").unwrap();
+    wait("the door was not asked", || !asked().is_empty()).await;
+    assert_eq!(asked(), [(peer, at, Proto::Tcp)]);
+
+    let ask = Ask::Udp {
+        id: id(),
+        port: voice_at.port(),
+    };
+    let mut bytes = ask.frame().unwrap();
+    bytes.extend(7u16.to_be_bytes());
+    let (_open, mut recv) = stranger.say(&bytes).await;
+    recv.read_exact(&mut [0; 1]).await.unwrap();
+    send_parts(&stranger, 7, 0, b"voice");
+    let came = timeout(LONG, voice.recv_from(&mut [0; 100])).await;
+    let (_, from) = came.unwrap().unwrap();
+    assert_eq!(asked()[1..], [(from, voice_at, Proto::Udp)]);
+    host.close().await;
+}
+
+/// A file of eight megabytes, which a friend has begun to take.
+async fn begun() -> (Arc<TestDoor>, tempfile::TempDir, Host, Friend, Coming) {
+    let door = TestDoor::new();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("mod"), noise(8 << 20)).unwrap();
+    door.list([5; 64], folder.path().join("mod"));
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let mut coming = friend.bytes([5; 64], 0).await.unwrap();
+    coming.read_exact(&mut [0; 4096]).await.unwrap();
+    (door, folder, host, friend, coming)
+}
+
+#[tokio::test]
+async fn a_file_of_a_server_that_is_hidden_meanwhile_is_not_sent_to_its_end() {
+    let (door, _folder, host, _friend, mut coming) = begun().await;
+
+    door.hidden.store(true, Ordering::SeqCst);
+    // It is looked at once a second.
+    sleep(Duration::from_secs(3)).await;
+
+    let mut rest = vec![];
+    let ended = timeout(LONG, coming.read_to_end(&mut rest)).await.unwrap();
+    assert!(ended.is_err(), "{} bytes more came", rest.len());
+    host.close().await;
+}
+
+#[tokio::test]
+async fn a_file_that_is_replaced_meanwhile_comes_to_its_end() {
+    let (door, _folder, host, _friend, mut coming) = begun().await;
+
+    // It is found no more. What is open is read on.
+    door.files.lock().unwrap().clear();
+    sleep(Duration::from_secs(3)).await;
+
+    let mut rest = vec![];
+    let ended = timeout(LONG, coming.read_to_end(&mut rest)).await.unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+    assert!(rest == noise(8 << 20)[4096..]);
+    host.close().await;
+}
+
+#[tokio::test]
+async fn each_friend_is_told_of_the_servers_in_their_own_way() {
+    let door = TestDoor::new();
+    let mut mine = card("one", vec![tcp(1)]);
+    mine.let_in = Some(true);
+    let own = watch::Sender::new(told(vec![mine.clone()]));
+    let id = Key::new([2; 32]).id();
+    door.own.lock().unwrap().insert(id, own);
+    mine.let_in = Some(false);
+    door.told.send_replace(told(vec![mine]));
+    let host = common::open(&door).await;
+
+    for (seed, let_in) in [(2, Some(true)), (3, Some(false))] {
+        let friend = common::join(seed, &door, &host).await;
+        let mut servers = friend.servers();
+        let told = timeout(LONG, servers.wait_for(Option::is_some));
+        let told = told.await.unwrap().unwrap().clone().unwrap();
+        assert_eq!(told.servers[0].let_in, let_in, "friend {seed}");
+    }
+    host.close().await;
 }

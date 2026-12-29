@@ -45,9 +45,9 @@ fn server(id: &str, name: &str, state: State) -> Server {
             address: None,
             ports: Vec::new(),
             list: 1,
+            let_in: Some(true),
+            max: 20,
         }),
-        let_in: Some(true),
-        max: 20,
     }
 }
 
@@ -131,7 +131,7 @@ impl Put {
         self.0.managers[0].reach = reach;
         if !matches!(reach, Reach::There { .. }) {
             for server in &mut self.0.managers[0].servers {
-                (server.card, server.let_in) = (None, None);
+                server.card = None;
             }
         }
         self
@@ -143,7 +143,7 @@ impl Put {
     }
 
     fn state(mut self, state: State) -> Put {
-        self.lab().card.as_mut().unwrap().state = state;
+        self.card().state = state;
         self
     }
 
@@ -151,8 +151,12 @@ impl Put {
         &mut self.0.managers[0].servers[0]
     }
 
+    fn card(&mut self) -> &mut ServerCard {
+        self.lab().card.as_mut().unwrap()
+    }
+
     fn stranger(mut self) -> Put {
-        self.lab().let_in = Some(false);
+        self.card().let_in = Some(false);
         self
     }
 
@@ -255,7 +259,7 @@ fn nothing_in_the_way_tells_who_plays() {
     put().says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
     assert_eq!(put().line().mark, Mark::Players);
     let mut unsaid = put();
-    unsaid.lab().max = 0;
+    unsaid.card().max = 0;
     unsaid.says(Big::Play, "3", "Fabric 26.4.1", &[]);
 }
 
@@ -340,7 +344,7 @@ fn who_is_not_on_the_whitelist_is_told_what_to_do() {
         .says(Big::Dead, text, "", &["닉네임 복사", "다시 확인"])
         .main(true);
     let mut unsaid = put();
-    unsaid.lab().let_in = None;
+    unsaid.card().let_in = None;
     unsaid.says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
 }
 
@@ -583,7 +587,7 @@ fn of_all_that_stands_in_the_way_the_first_is_told() {
     let signed_in = all().login(Login::In);
     assert!(text(signed_in).contains("화이트리스트"));
     let mut let_in = all().login(Login::In).by_hand();
-    let_in.lab().let_in = Some(true);
+    let_in.card().let_in = Some(true);
     assert!(text(let_in).contains("웹 페이지에서"));
     assert_eq!(text(put().first().failed(Failed::Crash)), first);
     assert_eq!(

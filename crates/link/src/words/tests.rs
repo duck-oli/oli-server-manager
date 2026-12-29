@@ -29,6 +29,8 @@ fn card() -> ServerCard {
             },
         ],
         list: 7,
+        let_in: Some(false),
+        max: 20,
     }
 }
 
@@ -995,4 +997,84 @@ fn what_the_sender_left_out_is_told_with_the_list() {
         let read = read_pack(&json).unwrap();
         assert_eq!((read.left_out, read.left_out_needed), (4, needed));
     }
+}
+
+fn me(name: &str) -> Ask {
+    let who = Player {
+        name: name.to_string(),
+        id: std::array::from_fn(|at| at as u8 + 1),
+    };
+    Ask::Me {
+        number: 7,
+        who: Some(who),
+    }
+}
+
+#[test]
+fn a_launcher_that_nobody_is_signed_in_to_says_so() {
+    let nobody = Ask::Me {
+        number: 8,
+        who: None,
+    };
+    assert_eq!(json_of(nobody.frame()), json!({ "ask": "me", "number": 8 }));
+    assert_eq!(Ask::read(&body(nobody.frame().unwrap())), Ok(nobody));
+    let read = |sent: serde_json::Value| Ask::read(&serde_json::to_vec(&sent).unwrap());
+    let id = "0102030405060708090a0b0c0d0e0f10";
+    let whole = json!({ "ask": "me", "number": 7, "name": "Alex", "id": id });
+    assert_eq!(read(whole), Ok(me("Alex")));
+    // One of the name and the number of the account alone says nothing, and so
+    // does a word without its own number.
+    for half in [
+        json!({ "ask": "me", "number": 7, "name": "Alex" }),
+        json!({ "ask": "me", "number": 7, "id": id }),
+        json!({ "ask": "me", "name": "Alex", "id": id }),
+        json!({ "ask": "me" }),
+    ] {
+        assert!(matches!(read(half.clone()), Err(Error::Bad(_))), "{half}");
+    }
+}
+
+#[test]
+fn who_plays_is_said_with_a_name_of_minecraft_and_a_number() {
+    let said = me("Steve_1234567890");
+    assert_eq!(Ask::read(&body(said.frame().unwrap())), Ok(said));
+    let written = json_of(me("Alex").frame());
+    assert_eq!(written["ask"], "me");
+    assert_eq!(written["id"], "0102030405060708090a0b0c0d0e0f10");
+}
+
+#[test]
+fn a_name_that_minecraft_does_not_give_is_not_taken() {
+    let names = [
+        "",
+        "Steve Jobs",
+        "a-b",
+        "Steve.",
+        "\u{d55c}\u{ae00}",
+        "Steve\n",
+        "abcdefghijklmnopq",
+    ];
+    for name in names {
+        assert!(matches!(me(name).frame(), Err(Error::Bad(_))), "{name:?}");
+        let sent = json!({ "ask": "me", "number": 1, "name": name, "id": "00".repeat(16) });
+        let read = Ask::read(&serde_json::to_vec(&sent).unwrap());
+        assert!(matches!(read, Err(Error::Bad(_))), "{name:?}");
+    }
+    for id in ["", "00", &"00".repeat(17), &"0g".repeat(16)] {
+        let sent = json!({ "ask": "me", "number": 1, "name": "Steve", "id": id });
+        let read = Ask::read(&serde_json::to_vec(&sent).unwrap());
+        assert!(matches!(read, Err(Error::Bad(_))), "{id:?}");
+    }
+}
+
+#[test]
+fn a_manager_that_does_not_tell_who_is_let_in_is_still_read() {
+    let mut json = json_of(told().frame());
+    let server = json["servers"][0].as_object_mut().unwrap();
+    server.remove("let_in");
+    server.remove("max");
+    let told = read_told(&json).unwrap();
+    assert_eq!((told.servers[0].let_in, told.servers[0].max), (None, 0));
+    let said = told_with("/servers/0/let_in", json!(true)).unwrap();
+    assert_eq!(said.servers[0].let_in, Some(true));
 }

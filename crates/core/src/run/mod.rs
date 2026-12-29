@@ -52,6 +52,7 @@ pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
 pub use preflight::Problem;
+pub use process::{Holders, ProcessId};
 pub(crate) use process::{Process, Records, listeners, program_name, program_path, udp_sockets};
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
@@ -563,6 +564,12 @@ impl Supervisor {
         self.shared.late_limit
     }
 
+    /// Who is on a server and how many can be, as far as is known. Unlike
+    /// [`Supervisor::overview`] nothing more is looked at for this.
+    pub fn players(&self, id: &str) -> Players {
+        self.slot(id).meter.players()
+    }
+
     /// Those a running server has said in its log to be there.
     pub(crate) fn heard_there(&self, id: &str) -> Vec<String> {
         self.slot(id).meter.heard_there()
@@ -710,6 +717,22 @@ impl Supervisor {
             .next()
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
         next_listening(&server.dir)
+    }
+
+    /// The process of the run `run` of the server, to ask [`Holders`] about.
+    /// `run` is `None` for a server that was left by an earlier run of the app.
+    ///
+    /// Reads a file for one that was left.
+    pub fn process_of_server(&self, id: &str, run: Option<u64>) -> Option<ProcessId> {
+        let (pid, started) = match run {
+            Some(run) => self.slot(id).process_of(run).ok().flatten()?,
+            None => {
+                let left = self.shared.records.alive().unwrap_or_default();
+                let record = left.into_iter().find(|record| record.server_id == id)?;
+                (record.pid, record.started)
+            }
+        };
+        Some(ProcessId { pid, started })
     }
 
     /// The ids of the servers that have a process, sorted.

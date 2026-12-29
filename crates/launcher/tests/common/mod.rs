@@ -4,14 +4,15 @@
 use std::{
     collections::HashMap,
     fs,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use mcsm_link::{
-    Door, Host, Key, Kind, Net, Pack, Reachable, Secret, ServerCard, State, Told, VERSION,
+    Door, Host, Key, Kind, Net, Pack, Player, Proto, Reachable, Secret, ServerCard, State, Told,
+    VERSION,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -22,6 +23,27 @@ pub struct Manage {
     pub told: watch::Sender<Told>,
     /// The friends that came, by their number.
     pub friends: Mutex<Vec<[u8; 32]>>,
+    /// Who is on the whitelist. `None` if nothing is said of it.
+    pub white: Mutex<Option<Vec<Player>>>,
+    /// Who was said to play, on which connection and as the how manieth there.
+    pub said: Mutex<Vec<(u64, u64, Option<Player>)>>,
+}
+
+impl Manage {
+    /// Tells the friend, who is the only one, how they stand with each server.
+    pub fn tell(&self) {
+        let Some(white) = self.white.lock().unwrap().clone() else {
+            return;
+        };
+        let said = self.said.lock().unwrap();
+        let me = said.last().and_then(|(_, _, who)| who.as_ref());
+        let let_in = me.map(|me| white.contains(me));
+        self.told.send_modify(|told| {
+            for card in &mut told.servers {
+                (card.let_in, card.max) = (let_in, 20);
+            }
+        });
+    }
 }
 
 #[async_trait]
@@ -30,15 +52,36 @@ impl Door for Manage {
         *self.secret.lock().unwrap()
     }
 
-    fn servers(&self) -> watch::Receiver<Told> {
+    fn servers(&self, _: [u8; 32], _: u64) -> watch::Receiver<Told> {
         self.told.subscribe()
+    }
+
+    fn me(&self, _: [u8; 32], connection: u64, number: u64, who: Option<&Player>) {
+        let mut said = self.said.lock().unwrap();
+        // Each comes on a stream of its own, so one can come after a later one.
+        if said
+            .last()
+            .is_none_or(|last| (last.0, last.1) < (connection, number))
+        {
+            said.push((connection, number, who.cloned()));
+        }
+        drop(said);
+        self.tell();
+    }
+
+    async fn shows(&self, _: &str) -> bool {
+        true
+    }
+
+    async fn reaches(&self, _: &str, _: u64, _: SocketAddr, _: SocketAddr, _: Proto) -> bool {
+        true
     }
 
     async fn pack(&self, _: &str) -> Option<Pack> {
         None
     }
 
-    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
+    fn bytes(&self, _: [u8; 64]) -> Option<(fs::File, String)> {
         None
     }
 
@@ -67,6 +110,8 @@ pub fn card(id: &str, name: &str, state: State) -> ServerCard {
         address: None,
         ports: Vec::new(),
         list: 1,
+        let_in: None,
+        max: 0,
     }
 }
 
@@ -84,6 +129,8 @@ pub async fn manager(servers: Vec<ServerCard>) -> (Arc<Manage>, Host, Key) {
         secret: Mutex::new(Secret::new([7; 32])),
         told: watch::Sender::new(told(servers)),
         friends: Mutex::default(),
+        white: Mutex::default(),
+        said: Mutex::default(),
     });
     let key = Key::generate();
     let host = Host::open(key.clone(), door.clone(), Net::Here { host: 0 });

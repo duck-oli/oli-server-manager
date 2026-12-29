@@ -974,7 +974,8 @@ fn the_line_goes_on_by_itself_once_the_friend_is_let_in(cx: &mut TestAppContext)
     run.click(cx, "다시 확인");
     assert_eq!(run.asked(), ["act lab AskAgain"]);
     run.change(cx, |shown| {
-        shown.managers[0].servers[0].let_in = Some(true);
+        let card = shown.managers[0].servers[0].card.as_mut().unwrap();
+        card.let_in = Some(true);
     });
     assert!(!run.disabled(cx, "받고 플레이"));
 }

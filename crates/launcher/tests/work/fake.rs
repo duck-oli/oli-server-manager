@@ -81,9 +81,9 @@ pub fn server(id: &str, name: &str, state: State) -> Server {
             address: None,
             ports: Vec::new(),
             list: 1,
+            let_in: None,
+            max: 20,
         }),
-        let_in: None,
-        max: 20,
     }
 }
 
@@ -494,6 +494,24 @@ impl Hands for Fake {
     }
 }
 
+/// Hands that put the games under these paths.
+pub fn hands(paths: &Paths, mut told: Told) -> Arc<Fake> {
+    let earlier = told.earlier.take().map(|name| paths.games.join(name));
+    Arc::new(Fake {
+        told: Arc::new(Mutex::new(told)),
+        held: watch::Sender::default(),
+        game: watch::Sender::new(Look {
+            window: false,
+            shut_out: None,
+            ended: None,
+        }),
+        earlier: Mutex::new(earlier),
+        folders: paths.games.clone(),
+        door: Arc::default(),
+        asking: Arc::default(),
+    })
+}
+
 /// A launcher over all that.
 pub struct World {
     pub work: Work,
@@ -538,20 +556,7 @@ pub async fn world_after(
         ..Told::default()
     };
     tell(&mut told);
-    let earlier = told.earlier.take().map(|name| paths.games.join(name));
-    let fake = Arc::new(Fake {
-        told: Arc::new(Mutex::new(told)),
-        held: watch::Sender::default(),
-        game: watch::Sender::new(Look {
-            window: false,
-            shut_out: None,
-            ended: None,
-        }),
-        earlier: Mutex::new(earlier),
-        folders: paths.games.clone(),
-        door: Arc::default(),
-        asking: Arc::default(),
-    });
+    let fake = hands(&paths, told);
     let managers = Arc::new(Managers {
         list: watch::Sender::new(list),
         added: Mutex::new(Added::New),

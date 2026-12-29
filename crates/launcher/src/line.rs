@@ -214,7 +214,7 @@ impl At<'_> {
     fn calm(&self, big: Big) -> Line {
         let line = match (&self.server.card, self.state()) {
             (Some(card), Some(State::On)) => {
-                let players = match self.server.max {
+                let players = match card.max {
                     0 => card.online.to_string(),
                     max => format!("{} / {max}", card.online),
                 };
@@ -358,7 +358,8 @@ impl At<'_> {
     }
 
     fn let_in(&self) -> Option<Line> {
-        (self.server.let_in == Some(false)).then(|| {
+        let card = self.server.card.as_ref()?;
+        (card.let_in == Some(false)).then(|| {
             Line::new(
                 Big::Dead,
                 "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요",

@@ -153,6 +153,8 @@ fn server(id: &str, name: &str, kind: Kind, colour: u8, state: State, online: u3
         address: None,
         ports: Vec::new(),
         list: 1,
+        let_in: Some(true),
+        max: 20,
     };
     Server {
         id: card.id.clone(),
@@ -161,8 +163,6 @@ fn server(id: &str, name: &str, kind: Kind, colour: u8, state: State, online: u3
         game: card.game.clone(),
         color: Some(colour),
         card: Some(card),
-        let_in: Some(true),
-        max: 20,
     }
 }
 
@@ -280,7 +280,7 @@ fn reach(shown: &mut Shown, reach: Reach) {
     shown.managers[0].reach = reach;
     if !matches!(reach, Reach::There { .. }) {
         for server in &mut shown.managers[0].servers {
-            (server.card, server.let_in) = (None, None);
+            server.card = None;
         }
     }
 }
@@ -491,7 +491,8 @@ fn of_variant(variant: &str) -> Shown {
         "link" => reach(it, Reach::Refused),
         "white" => {
             not_fetched(it);
-            it.managers[0].servers[0].let_in = Some(false);
+            let card = it.managers[0].servers[0].card.as_mut();
+            card.expect("it has one").let_in = Some(false);
         }
         "update" | "updating" | "updatefail" | "cannotupdate" => {
             reach(it, Reach::Outdated(Who::Launcher));

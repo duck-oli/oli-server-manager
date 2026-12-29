@@ -1,6 +1,8 @@
 //! The work behind [플레이], over managers and hands that only remember what was asked
 //! of them.
 
+#[expect(dead_code, reason = "the tests of the backend use the rest")]
+mod common;
 #[path = "work/fake.rs"]
 mod fake;
 
@@ -10,16 +12,18 @@ use fake::*;
 use mcsm_launcher::{
     Error,
     account::Out,
-    backend::{Added, Reach},
+    backend::{Added, Backend as _, Reach, Real},
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Web},
     hands::Came,
-    line::{Act, Big, Mark},
-    shown::{Failed, Files, Goto, Login, Own, Shown, Stage, Step},
+    line::{Act, Big, Line, Mark, line},
+    paths::Paths,
+    shown::{Failed, Files, Goto, Id, Login, Own, Shown, Stage, Step},
     start::Ended,
+    work::Work,
 };
-use mcsm_link::{NetError, Place, State};
+use mcsm_link::{Invite, Net, NetError, Place, State};
 use tokio::time::{Instant, sleep};
 
 const GET: Big = Big::Get { early: false };
@@ -398,16 +402,16 @@ async fn the_managers_are_told_who_plays() {
     assert_eq!(world.managers.took(), ["me oli_friend"]);
 
     // The owner lets them in, and the line changes by itself.
-    world
-        .managers
-        .change("lab", |server| server.let_in = Some(false));
+    world.managers.change("lab", |server| {
+        server.card.as_mut().unwrap().let_in = Some(false)
+    });
     world.rest().await;
     assert!(world.text("lab").contains("화이트리스트"));
     world.work.act(&id("lab"), &Act::AskAgain);
     assert_eq!(world.managers.took(), ["me oli_friend"]);
-    world
-        .managers
-        .change("lab", |server| server.let_in = Some(true));
+    world.managers.change("lab", |server| {
+        server.card.as_mut().unwrap().let_in = Some(true)
+    });
     world.rest().await;
     assert!(!world.text("lab").contains("화이트리스트"));
 
@@ -1536,4 +1540,72 @@ async fn nothing_is_begun_in_a_folder_on_its_way_to_the_bin() {
     world.fake.let_on();
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_none());
+}
+
+/// Over a connection within this PC to a manager that knows who may join.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_line_follows_the_whitelist_of_a_manager_that_is_told_who_plays() {
+    let (door, host, key) =
+        common::manager(vec![common::card("lab", "모드 실험실", State::On)]).await;
+    *door.white.lock().unwrap() = Some(Vec::new());
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    let net = Net::Here { host: host.port() };
+    let real = Arc::new(Real::open(&paths, net).await.unwrap());
+    let hands = hands(
+        &paths,
+        Told {
+            player: Some(player("oli_friend")),
+            fitted: vec!["lab".into()],
+            ..Told::default()
+        },
+    );
+    let choices = Choices::open(&paths).unwrap();
+    let work = Work::open(real.clone(), hands, None, choices, 16 * 1024);
+    let lab = Id {
+        host: key.id(),
+        server: "lab".into(),
+    };
+    let until = async |asked: &dyn Fn(&Line) -> bool| {
+        let mut shown = work.shown();
+        let found = shown.wait_for(|shown| shown.find(&lab).is_some() && asked(&line(shown, &lab)));
+        let found = tokio::time::timeout(common::LONG, found).await;
+        line(&found.expect("it does not come").unwrap(), &lab)
+    };
+    let me = mcsm_link::Player {
+        name: "oli_friend".into(),
+        id: player("oli_friend").id.into_bytes(),
+    };
+    let said = || door.said.lock().unwrap().last().cloned().unwrap();
+
+    let secret = *door.secret.lock().unwrap();
+    let link = Invite {
+        host: key.id(),
+        secret,
+    };
+    real.add(link).await.unwrap();
+    let stranger = until(&|line| line.text.contains("화이트리스트")).await;
+    assert_eq!(stranger.big, Big::Dead);
+    let (connection, first, who) = said();
+    assert_eq!(who.as_ref(), Some(&me));
+
+    // The owner puts them on the list, and nothing is pressed here.
+    door.white.lock().unwrap().as_mut().unwrap().push(me);
+    door.tell();
+    let ready = until(&|line| line.big == Big::Play).await;
+    assert_eq!(ready.text, "3 / 20");
+    assert_eq!(said().1, first, "it was said again");
+
+    work.sign_out();
+    let mut told = door.told.subscribe();
+    let nobody = told.wait_for(|told| told.servers[0].let_in.is_none());
+    let nobody = tokio::time::timeout(common::LONG, nobody).await;
+    drop(nobody.expect("it was not told").unwrap());
+    let (same, last, who) = said();
+    assert_eq!((same, who), (connection, None));
+    assert!(last > first);
+    until(&|line| line.big == Big::SignIn).await;
+    real.close().await;
+    host.close().await;
 }

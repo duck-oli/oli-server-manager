@@ -1544,6 +1544,8 @@ fn card() -> ServerCard {
         }),
         state: State::On,
         online: 0,
+        max: 0,
+        let_in: None,
         address: None,
         ports: Vec::new(),
         list: 1,

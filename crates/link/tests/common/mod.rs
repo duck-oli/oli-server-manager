@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -20,8 +20,8 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use mcsm_link::{
-    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Port, Proto, Reachable, Secret,
-    ServerCard, State, Told, VERSION,
+    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Player, Port, Proto, Reachable,
+    Secret, ServerCard, State, Told, VERSION,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -54,6 +54,8 @@ pub fn card(id: &str, ports: Vec<Port>) -> ServerCard {
         address: None,
         ports,
         list: 1,
+        let_in: None,
+        max: 20,
     }
 }
 
@@ -65,10 +67,28 @@ pub fn told(servers: Vec<ServerCard>) -> Told {
     }
 }
 
+/// What a friend said of who plays: the friend, the connection, the number of
+/// what was said on it and who.
+pub type Said = ([u8; 32], u64, u64, Option<Player>);
+
+/// What the door was asked of a connection: from where, to where and how.
+pub type Asked = (SocketAddr, SocketAddr, Proto);
+
 /// What the manager would answer.
 pub struct TestDoor {
     pub secret: Mutex<Secret>,
     pub told: watch::Sender<Told>,
+    /// What one friend is told in place of `told`.
+    pub own: Mutex<HashMap<[u8; 32], watch::Sender<Told>>>,
+    /// Who plays where, as the friends said it, in the order it came.
+    pub said: Mutex<Vec<Said>>,
+    /// The connections the servers were asked for.
+    pub watched: Mutex<Vec<u64>>,
+    /// Whether another program has the ports.
+    pub elsewhere: AtomicBool,
+    pub asked: Mutex<Vec<Asked>>,
+    /// Whether the server is hidden by now, for whoever has a file of it.
+    pub hidden: AtomicBool,
     pub packs: Mutex<HashMap<String, Pack>>,
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
@@ -87,6 +107,12 @@ impl TestDoor {
         Arc::new(TestDoor {
             secret: Mutex::new(Secret::new([7; 32])),
             told: watch::Sender::new(told(vec![])),
+            own: Mutex::default(),
+            said: Mutex::default(),
+            watched: Mutex::default(),
+            elsewhere: AtomicBool::new(false),
+            asked: Mutex::default(),
+            hidden: AtomicBool::new(false),
             packs: Mutex::default(),
             files: Mutex::default(),
             reach: Mutex::default(),
@@ -119,15 +145,40 @@ impl Door for TestDoor {
         *self.secret.lock().unwrap()
     }
 
-    fn servers(&self) -> watch::Receiver<Told> {
-        self.told.subscribe()
+    fn servers(&self, friend: [u8; 32], connection: u64) -> watch::Receiver<Told> {
+        self.watched.lock().unwrap().push(connection);
+        match self.own.lock().unwrap().get(&friend) {
+            Some(own) => own.subscribe(),
+            None => self.told.subscribe(),
+        }
+    }
+
+    fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>) {
+        let said = (friend, connection, number, who.cloned());
+        self.said.lock().unwrap().push(said);
+    }
+
+    async fn reaches(
+        &self,
+        _: &str,
+        _: u64,
+        from: SocketAddr,
+        to: SocketAddr,
+        proto: Proto,
+    ) -> bool {
+        self.asked.lock().unwrap().push((from, to, proto));
+        !self.elsewhere.load(Ordering::SeqCst)
+    }
+
+    async fn shows(&self, _: &str) -> bool {
+        !self.hidden.load(Ordering::SeqCst)
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {
         self.packs.lock().unwrap().get(id).cloned()
     }
 
-    fn bytes(&self, sha512: [u8; 64]) -> Option<fs::File> {
+    fn bytes(&self, sha512: [u8; 64]) -> Option<(fs::File, String)> {
         let now = self.looking.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         let hold = self.hold.lock().unwrap().clone();
@@ -136,7 +187,8 @@ impl Door for TestDoor {
         }
         self.looking.fetch_sub(1, Ordering::SeqCst);
         let path = self.files.lock().unwrap().get(&sha512).cloned()?;
-        fs::File::open(path).ok()
+        let file = fs::File::open(path).ok()?;
+        Some((file, "one".into()))
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {

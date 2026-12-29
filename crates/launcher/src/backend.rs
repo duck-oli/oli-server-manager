@@ -72,11 +72,6 @@ pub struct Server {
     pub color: Option<u8>,
     /// What the manager says of it now: only while it is there.
     pub card: Option<ServerCard>,
-    /// Whether the player who is signed in can join, as the manager says. `None`
-    /// where it does not say.
-    pub let_in: Option<bool>,
-    /// How many can play at once. 0 where that is not said.
-    pub max: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,31 +372,24 @@ fn away(known: &Known) -> Server {
         game: known.game.clone(),
         color: None,
         card: None,
-        let_in: None,
-        max: 0,
     }
 }
 
 fn live(card: &ServerCard) -> Server {
-    let (let_in, max) = standing(card);
     Server {
         card: Some(card.clone()),
-        let_in,
-        max,
         ..away(&Known::from(card))
     }
 }
 
-/// Whether the player can join, and how many can. The words of the link do not say
-/// it in this line yet: with those of `stage-5-door` this is
-/// `(card.let_in, card.max)`.
-fn standing(_card: &ServerCard) -> (Option<bool>, u32) {
-    (None, 0)
+/// Says who plays here to a manager. The connection says it again by itself each
+/// time it is made anew.
+fn say(friend: &Friend, me: Option<&Player>) {
+    friend.tell_me(me.map(|me| mcsm_link::Player {
+        name: me.name.clone(),
+        id: me.id.into_bytes(),
+    }));
 }
-
-/// Says who plays here through a connection. As above: with the words of
-/// `stage-5-door` this is `friend.tell_me`, which says it again by itself.
-fn say(_friend: &Friend, _me: Option<&Player>) {}
 
 /// Connects to a manager, and shows what comes of it until it is told to stop.
 /// Within the runtime.

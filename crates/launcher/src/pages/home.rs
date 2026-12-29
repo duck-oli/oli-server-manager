@@ -112,7 +112,7 @@ fn rows(shown: &Shown) -> Vec<Row> {
             _ => Act::Open("열기"),
         };
         let online = server.card.as_ref().filter(|_| dot == Some(Dot::Run));
-        let players = online.map(|card| match server.max {
+        let players = online.map(|card| match card.max {
             0 => card.online.to_string(),
             max => format!("{} / {max}", card.online),
         });

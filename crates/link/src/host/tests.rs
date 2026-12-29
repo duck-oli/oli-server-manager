@@ -8,16 +8,26 @@ impl Door for Kept {
         Secret::new([0; 32])
     }
 
-    fn servers(&self) -> watch::Receiver<Told> {
+    fn servers(&self, _: [u8; 32], _: u64) -> watch::Receiver<Told> {
         unreachable!()
+    }
+
+    fn me(&self, _: [u8; 32], _: u64, _: u64, _: Option<&Player>) {}
+
+    async fn reaches(&self, _: &str, _: u64, _: SocketAddr, _: SocketAddr, _: Proto) -> bool {
+        true
     }
 
     async fn pack(&self, _: &str) -> Option<Pack> {
         None
     }
 
-    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
+    fn bytes(&self, _: [u8; 64]) -> Option<(fs::File, String)> {
         None
+    }
+
+    async fn shows(&self, _: &str) -> bool {
+        true
     }
 
     fn ports(&self, _: &str) -> Option<Reachable> {
@@ -49,9 +59,9 @@ fn house(kept: usize) -> (Arc<House>, Arc<Kept>) {
     (Arc::new(House::new(kept.clone())), kept)
 }
 
-fn sit(house: &Arc<House>, id: [u8; 32], number: u64) -> Option<Seat> {
+fn sit(house: &Arc<House>, id: [u8; 32]) -> Option<Seat> {
     let cut = CancellationToken::new();
-    house.seat(id, number, Secret::new([0; 32]), &cut)
+    house.seat(id, Secret::new([0; 32]), &cut)
 }
 
 #[test]
@@ -85,16 +95,16 @@ fn an_address_is_the_friends_own() {
 #[test]
 fn the_table_of_addresses_has_an_end() {
     let (house, kept) = house(MAX_KEPT - 1);
-    let last = sit(&house, id(1_000_000), 1).unwrap();
+    let last = sit(&house, id(1_000_000)).unwrap();
     assert_eq!(kept.0.lock().unwrap().len(), MAX_KEPT);
     // One more has an address while they are in, which nobody else gets.
-    let more = sit(&house, id(2_000_000), 2).unwrap();
+    let more = sit(&house, id(2_000_000)).unwrap();
     let mut same = id(2_000_000);
     same[31] = 1;
-    let another = sit(&house, same, 3).unwrap();
+    let another = sit(&house, same).unwrap();
     assert_ne!(more.address, another.address);
     // Again by the same friend, before the old one is gone.
-    let again = sit(&house, id(2_000_000), 4).unwrap();
+    let again = sit(&house, id(2_000_000)).unwrap();
     assert_eq!(again.address, more.address);
     drop(more);
     assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT + 2);
@@ -107,8 +117,8 @@ fn the_table_of_addresses_has_an_end() {
 #[test]
 fn cutting_all_forgets_the_addresses_that_do_not_stay() {
     let (house, _kept) = house(MAX_KEPT);
-    let one = sit(&house, id(1_000_000), 1).unwrap();
-    let two = sit(&house, id(2_000_000), 2).unwrap();
+    let one = sit(&house, id(1_000_000)).unwrap();
+    let two = sit(&house, id(2_000_000)).unwrap();
     assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT + 2);
     house.cut_all();
     assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT);

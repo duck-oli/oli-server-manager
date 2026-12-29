@@ -15,8 +15,8 @@ use serde_json::value::RawValue;
 
 use super::{
     Ask, Error, File, Kind, Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_MEMORY_MB, MAX_OPTIONS,
-    MAX_PORTS, MAX_SERVERS, MIN_MEMORY_MB, Modpack, Pack, Place, Port, Proto, Result, ServerCard,
-    Source, State, Told, VERSION, hex, outdated, seen,
+    MAX_PORTS, MAX_SERVERS, MIN_MEMORY_MB, Modpack, Pack, Place, Player, Port, Proto, Result,
+    ServerCard, Source, State, Told, VERSION, hex, outdated, seen,
 };
 use crate::jvm;
 use crate::names::is_short_name;
@@ -122,6 +122,14 @@ impl Ask {
             from: u64,
         }
         #[derive(Deserialize)]
+        struct Me {
+            number: u64,
+            name: Option<String>,
+            id: Option<Number>,
+        }
+        #[derive(Deserialize)]
+        struct Number(#[serde(deserialize_with = "hex::deserialize")] [u8; 16]);
+        #[derive(Deserialize)]
         struct IdAndPort {
             id: String,
             port: u16,
@@ -145,6 +153,15 @@ impl Ask {
             "udp" => {
                 let IdAndPort { id, port } = entry(raw)?;
                 Ask::Udp { id, port }
+            }
+            "me" => {
+                let Me { number, name, id } = entry(raw)?;
+                let who = match (name, id) {
+                    (Some(name), Some(Number(id))) => Some(Player { name, id }),
+                    (None, None) => None,
+                    _ => return Err(Error::Bad("a name and a number of a player")),
+                };
+                Ask::Me { number, who }
             }
             _ => return Err(Error::Bad("a question that is not known")),
         };
@@ -214,6 +231,11 @@ fn card(raw: &RawValue, left_out: &mut usize) -> Result<Option<ServerCard>> {
         #[serde(borrow)]
         ports: Bounded<&'a RawValue, MAX_PORTS>,
         list: u64,
+        // A manager of before says neither.
+        #[serde(default)]
+        let_in: Option<bool>,
+        #[serde(default)]
+        max: u32,
     }
     let tags: Tags = entry(raw)?;
     let Word::Known(kind) = tags.kind else {
@@ -250,6 +272,8 @@ fn card(raw: &RawValue, left_out: &mut usize) -> Result<Option<ServerCard>> {
         address: parts.address,
         ports,
         list: parts.list,
+        let_in: parts.let_in,
+        max: parts.max,
     }))
 }
 
