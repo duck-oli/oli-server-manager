@@ -626,7 +626,7 @@ async fn the_settings_of_newer_versions_are_shared_too() {
 }
 
 #[tokio::test]
-async fn a_resolution_that_is_set_back_is_so_on_the_others() {
+async fn a_resolution_that_is_gone_says_nothing_to_the_others() {
     let world = World::new();
     let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
     let old = server(&world, "abcd1234-old", "1.12.2");
@@ -651,13 +651,50 @@ async fn a_resolution_that_is_set_back_is_so_on_the_others() {
     assert!(one.value("fullscreenResolution").is_some());
     ended(&world).await;
 
-    // Set to "Current", the game writes no line.
+    // Set to "Current", the game writes no line, and none is there in a file that was
+    // cut short.
     two.start(&list).await;
     two.writes("version:3955\n");
     ended(&world).await;
     one.start(&list).await;
+    assert!(one.value("fullscreenResolution").is_some());
+    // There it stays as the friend has it, until they choose one.
+    for _ in 0..2 {
+        two.start(&list).await;
+        assert_eq!(two.value("fullscreenResolution"), None);
+        ended(&world).await;
+    }
+    two.start(&list).await;
+    two.changes("fullscreenResolution", "1920x1080@60:24");
+    ended(&world).await;
+    for game in [&one, &two] {
+        game.start(&list).await;
+        let now = game.value("fullscreenResolution");
+        assert_eq!(now.as_deref(), Some("1920x1080@60:24"));
+    }
+}
 
-    assert_eq!(one.value("fullscreenResolution"), None);
+#[tokio::test]
+async fn an_option_that_is_missing_or_empty_is_no_wish() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(Vec::new());
+    let set = [("lang", "ko_kr"), ("soundCategory_music", "0.5")];
+    one.writes("version:3955\n");
+    one.start(&list).await;
+    for (key, value) in set {
+        one.changes(key, value);
+    }
+    ended(&world).await;
+    // Cut short after these, at the end of a line.
+    one.start(&list).await;
+    one.writes("version:3955\nlang:\nsoundCategory_music:\n");
+    ended(&world).await;
+    two.writes("version:3955\n");
+    two.start(&list).await;
+    for (key, value) in set {
+        assert_eq!(two.value(key).as_deref(), Some(value), "{key}");
+    }
 }
 
 #[tokio::test]

@@ -114,10 +114,6 @@ impl Lines {
         }
     }
 
-    pub(super) fn remove(&mut self, key: &str) {
-        self.0.retain(|line| !Lines::is_of(line, key));
-    }
-
     pub(super) fn set_first(&mut self, key: &str, value: &str) {
         let line = Line {
             text: format!("{key}:{value}").into_bytes(),

@@ -32,8 +32,9 @@ const MAX_VALUE: usize = 4096;
 /// What the game takes a file without a version for is older than the names of
 /// the keys: this is that of 1.13.
 const FIRST_NAMED: &str = "1519";
-/// The game leaves this line out where it is set to "Current", so a line that is
-/// gone is a choice too: it is kept as the empty value.
+/// The game leaves this line out where it is set to "Current". A line that is gone tells
+/// that, or that the file was cut short: it stays gone there, and says nothing to the
+/// other games.
 const LEFT_OUT: &str = "fullscreenResolution";
 
 /// Lines that every version of the game writes, and never leaves out. Others
@@ -104,9 +105,9 @@ struct Writes {
 impl Writes {
     /// The way the value is written, if it is one this game writes so: values
     /// of one way are put over each other. `None` for what is none of this
-    /// game's.
+    /// game's, and for no value at all.
     fn form(self, key: &str, value: &str) -> Option<String> {
-        if value.len() > MAX_VALUE {
+        if value.is_empty() || value.len() > MAX_VALUE {
             return None;
         }
         let since = |major, minor, patch| u8::from(self.version >= Version(major, minor, patch));
@@ -217,6 +218,9 @@ struct Note {
     /// Not yet looked at after the game.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started: Option<Started>,
+    /// The file had a [`LEFT_OUT`] once.
+    #[serde(default)]
+    had: bool,
 }
 
 fn note_of(state: &Path, name: &str) -> PathBuf {
@@ -288,13 +292,8 @@ fn changes(started: &Started, file: &Path, text: &Lines) -> Option<Changes> {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_millis() as u64);
-    let mut now = shared_of(text, started.of_pack);
-    // Only of a file that the game wrote, one that knows the key.
-    let is_gone = text.get(LEFT_OUT).is_none() && text.get("version").is_some();
-    if is_gone && version.has_named_keys() && started.values.contains_key(LEFT_OUT) {
-        now.insert(LEFT_OUT.to_string(), String::new());
-    }
-    let changed = now
+    // Only what is written there: a file can have been cut short.
+    let changed = shared_of(text, started.of_pack)
         .into_iter()
         .filter(|(key, value)| started.values.get(key) != Some(value))
         .filter_map(|(key, value)| {
@@ -382,13 +381,16 @@ fn has_numbers_to_turn(lines: &Lines) -> bool {
 }
 
 /// Puts the last values into `lines`, as far as this game writes them so. Of
-/// the ways that it writes, the newest.
-fn put(shared: &Shared, writes: Writes, of_pack: bool, lines: &mut Lines) {
+/// the ways that it writes, the newest. With `took_out` it has no [`LEFT_OUT`] any more.
+fn put(shared: &Shared, writes: Writes, of_pack: bool, took_out: bool, lines: &mut Lines) {
     let mut named = false;
     // The names of the keys wait until the game has written the file anew.
     let no_keys = writes.version.has_named_keys() && has_numbers_to_turn(lines);
     for (key, forms) in &shared.values {
-        if !is_shared(key, of_pack) || (no_keys && key.starts_with("key_")) {
+        if !is_shared(key, of_pack)
+            || (no_keys && key.starts_with("key_"))
+            || (took_out && key == LEFT_OUT)
+        {
             continue;
         }
         let fits = forms
@@ -401,10 +403,6 @@ fn put(shared: &Shared, writes: Writes, of_pack: bool, lines: &mut Lines) {
             || newest.value.contains(['\r', '\n'])
             || key.contains([':', '\r', '\n'])
         {
-            continue;
-        }
-        if key == LEFT_OUT && newest.value.is_empty() {
-            lines.remove(key);
             continue;
         }
         lines.set(key, &newest.value);
@@ -448,8 +446,10 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
         let of_pack = pack.modpack.is_some();
         let before = text.bytes();
         if let Some(shared) = read_shared(&game.state).filter(|_| !waits) {
-            put(&shared, writes, of_pack, &mut text);
+            let took_out = note.had && text.get(LEFT_OUT).is_none();
+            put(&shared, writes, of_pack, took_out, &mut text);
         }
+        note.had |= text.get(LEFT_OUT).is_some();
         let done = packs::switch(game, pack, known, &mut text, note.packs.as_ref());
         // What the game reads is what is there, whether this could be written.
         let written = text.bytes() == before || lines::write(&options, &text);
