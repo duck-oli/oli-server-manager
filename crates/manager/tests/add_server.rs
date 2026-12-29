@@ -2417,3 +2417,32 @@ fn a_job_taller_than_its_page_has_a_scroll_bar(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(thumb(&run, cx, "job-view"));
 }
+
+/// The way of adding a server that is shown as chosen.
+fn way(run: &Run, cx: &mut TestAppContext) -> &'static str {
+    let ways = ["새로 만들기", "모드팩", "서버 불러오기"];
+    run.step(cx, |window, _| {
+        ways.into_iter()
+            .find(|name| window.find_by_label(name).checked() == Some(true))
+            .expect("one of them is chosen")
+    })
+}
+
+#[gpui_kit::test]
+fn the_page_begins_at_a_new_server_when_it_is_opened_from_another(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    for tab in ["모드팩", "서버 불러오기"] {
+        run.click(cx, tab);
+        assert_eq!(way(&run, cx), tab);
+        run.click(cx, "홈");
+        run.add_page(cx);
+        assert_eq!(way(&run, cx), "새로 만들기", "after {tab}");
+    }
+    assert_eq!(run.value(cx, "이름"), "겨울 서버", "what was typed stays");
+    // Pressing the button again on the page itself takes nothing away.
+    run.click(cx, "서버 불러오기");
+    run.add_page(cx);
+    assert_eq!(way(&run, cx), "서버 불러오기");
+}

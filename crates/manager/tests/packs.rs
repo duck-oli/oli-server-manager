@@ -228,9 +228,14 @@ impl Run {
         self.answer(cx, "동의하고 만들기");
     }
 
-    /// Back to the form that adds a server.
+    /// Back to the modpacks of the page that adds a server, which opened from
+    /// anywhere else begins at a new server.
     fn to_form(&self, cx: &mut TestAppContext) {
         self.step(cx, |window, cx| window.click("add-server", cx));
+        // The step after a pack is chosen has no row of ways: it is there still.
+        if self.has(cx, "모드팩") {
+            self.click(cx, "모드팩");
+        }
     }
 
     fn update(&self, cx: &mut TestAppContext, button: &str) {

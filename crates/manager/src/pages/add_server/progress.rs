@@ -231,6 +231,8 @@ pub(super) fn view(
                 };
                 actions = actions.child(button("job-change", label, BtnStyle::Primary).on_click(
                     move |_, _, cx| {
+                        // Opened before the tab is chosen: opening begins at a new server.
+                        model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                         form.update(cx, |form, cx| form.restore(id, cx));
                         let packs = model.read(cx).pack_form().clone();
                         packs.update(cx, |packs, cx| packs.set_front(false, cx));
@@ -239,7 +241,6 @@ pub(super) fn view(
                             page.builds_open |= chose_build;
                             cx.notify();
                         });
-                        model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                     },
                 ));
             }
@@ -248,9 +249,9 @@ pub(super) fn view(
                 actions = actions.child(
                     button("job-change", "고쳐서 다시 만들기", BtnStyle::Primary).on_click(
                         move |_, _, cx| {
+                            model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                             let packs = model.read(cx).pack_form().clone();
                             packs.update(cx, |packs, cx| packs.restore(id, cx));
-                            model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                         },
                     ),
                 );
