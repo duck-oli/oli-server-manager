@@ -40,9 +40,11 @@ use crate::backup::world::{path_of, resolved};
 use crate::exchange::{last, spot};
 use crate::files::handles::{Identity, failed, is_link, locate_directory};
 use crate::files::{RelPath, runs_elsewhere};
+use crate::friends::Friends;
 use crate::http::{Artifact, Hash};
 use crate::java::windows_name;
 use crate::model::Server;
+use crate::packs::{PackNote, players_dir};
 use crate::paths::is_file_name;
 use crate::store::{read_up_to, write_atomic, write_json};
 use crate::{Error, Result, config};
@@ -1659,6 +1661,7 @@ pub(crate) fn copy_notes(state: &Path, from: &Copied, to: &Copied) -> Result<()>
                 for known in record.files.values_mut() {
                     known.before = None;
                 }
+                copy_pack_file(state, &record, from.id, to.id);
                 write_json(&new, &record)?;
             }
             Ok(None) => {}
@@ -1745,6 +1748,29 @@ pub(crate) fn copy_notes(state: &Path, from: &Copied, to: &Copied) -> Result<()>
     write_json(&new, &next)
 }
 
+/// Takes along the copy of the file of the server's modpack that is kept among
+/// the records, if one is: friends of the copy are sent it too. Without it
+/// they only take no settings from it.
+fn copy_pack_file(state: &Path, record: &Record, from: &str, to: &str) {
+    let pack = record.pack.clone();
+    let pack: Option<PackNote> = pack.and_then(|pack| serde_json::from_value(pack).ok());
+    let Some(sha512) = pack.and_then(|pack| pack.players?.sha512) else {
+        return;
+    };
+    if !is_file_name(from) || !is_file_name(to) {
+        return;
+    }
+    let had = players_dir(state, from).join(sha512.hex());
+    let takes = players_dir(state, to);
+    if std::fs::symlink_metadata(&had).is_ok_and(|meta| meta.is_file() && !is_link(&meta)) {
+        let copied = std::fs::create_dir_all(&takes)
+            .and_then(|()| std::fs::copy(&had, takes.join(sha512.hex())));
+        if let Err(error) = copied {
+            tracing::warn!("the copy of a modpack did not go along: {:?}", error.kind());
+        }
+    }
+}
+
 /// A server that is copied, or the copy of it before it is listed.
 pub(crate) struct Copied<'a> {
     pub(crate) id: &'a str,
@@ -1769,4 +1795,6 @@ pub(crate) fn drop_notes(state: &Path, of: &str) {
         let _ = std::fs::remove_file(content.join(format!("{of}{ending}")));
     }
     let _ = std::fs::remove_dir_all(content.join(of));
+    // With the copy of its modpack's file, if one was made.
+    let _ = Friends::at(state).discard(of);
 }

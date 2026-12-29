@@ -1687,6 +1687,9 @@ mod tests {
             of_core: Vec::new(),
             settings: None,
             projects: BTreeMap::new(),
+            players: None,
+            sided: true,
+            curseforge: Default::default(),
         };
         Record {
             pack: serde_json::to_value(note).ok(),

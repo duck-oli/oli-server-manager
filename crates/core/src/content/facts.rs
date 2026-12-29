@@ -32,6 +32,8 @@ pub struct Facts {
     pub version: Option<String>,
     pub loaders: Vec<&'static str>,
     pub makes_terrain: bool,
+    /// Those of `loaders` whose file calls it a mod of the server alone.
+    pub server_only: Vec<&'static str>,
 }
 
 /// What a jar or a zip says of itself. An `Err` is only for a file that cannot be
@@ -159,6 +161,7 @@ struct Said {
     id: Option<String>,
     name: Option<String>,
     version: Option<String>,
+    server_only: bool,
 }
 
 /// Reads the files in the order of their names' first use, so that the first
@@ -181,6 +184,7 @@ fn gather(source: &mut impl Source) -> Facts {
             id,
             name,
             version,
+            server_only,
         } = said;
         if let Some(kind) = kind
             && !facts.kinds.contains(&kind)
@@ -191,6 +195,9 @@ fn gather(source: &mut impl Source) -> Facts {
             && !facts.loaders.contains(&loader)
         {
             facts.loaders.push(loader);
+        }
+        if let Some(loader) = loader.filter(|_| server_only) {
+            facts.server_only.push(loader);
         }
         first(&mut facts.id, id);
         first(&mut facts.name, name);
@@ -217,6 +224,7 @@ fn fabric(source: &mut impl Source) -> Option<Said> {
         id: text_at(&json, &["id"]),
         name: text_at(&json, &["name"]),
         version: text_at(&json, &["version"]),
+        server_only: text_at(&json, &["environment"]).as_deref() == Some("server"),
     })
 }
 
@@ -229,6 +237,10 @@ fn quilt(source: &mut impl Source) -> Option<Said> {
         id: text_at(&json, &["quilt_loader", "id"]),
         name: text_at(&json, &["quilt_loader", "metadata", "name"]),
         version: text_at(&json, &["quilt_loader", "version"]),
+        server_only: matches!(
+            text_at(&json, &["minecraft", "environment"]).as_deref(),
+            Some("dedicated_server" | "server")
+        ),
     })
 }
 
@@ -247,19 +259,35 @@ fn forge(source: &mut impl Source, name: &str, loader: &'static str) -> Option<S
         id: first_mod.text("modId"),
         name: first_mod.text("displayName"),
         version,
+        server_only: is_server_only(&document),
     })
 }
 
-/// The first entry of `mods`, as `[[mods]]` writes it or as an array of inline tables.
-fn first_mod(document: &DocumentMut) -> Option<ModTable<'_>> {
-    match document.get("mods")? {
-        Item::ArrayOfTables(tables) => tables.get(0).map(ModTable::Section),
-        Item::Value(TomlValue::Array(items)) => match items.get(0)? {
-            TomlValue::InlineTable(table) => Some(ModTable::Inline(table)),
-            _ => None,
-        },
-        _ => None,
+/// Whether a `mods.toml` says of all its mods that a player need not have them:
+/// its `displayTest` is the one Forge gives for a mod of the server alone.
+fn is_server_only(document: &DocumentMut) -> bool {
+    const SERVER: &str = "IGNORE_SERVER_VERSION";
+    if let Some(test) = document.get("displayTest") {
+        return test.as_str() == Some(SERVER);
     }
+    let mut mods = mod_tables(document).peekable();
+    mods.peek().is_some() && mods.all(|one| one.text("displayTest").as_deref() == Some(SERVER))
+}
+
+/// The first entry of `mods`.
+fn first_mod(document: &DocumentMut) -> Option<ModTable<'_>> {
+    mod_tables(document).next()
+}
+
+/// The entries of `mods`, as `[[mods]]` writes them or as an array of inline
+/// tables.
+fn mod_tables(document: &DocumentMut) -> impl Iterator<Item = ModTable<'_>> {
+    let mods = document.get("mods");
+    let sections = mods.and_then(Item::as_array_of_tables).into_iter();
+    let inline = mods.and_then(Item::as_array).into_iter();
+    let inline = inline.flatten().filter_map(TomlValue::as_inline_table);
+    let sections = sections.flatten().map(ModTable::Section);
+    sections.chain(inline.map(ModTable::Inline))
 }
 
 /// One mod of a `mods.toml`, in either of the two forms TOML has for it.

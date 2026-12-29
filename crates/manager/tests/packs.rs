@@ -308,6 +308,8 @@ fn pack(name: &str, kind: ServerKind, game: &str, mods: usize, bytes: u64) -> Pa
         mods,
         bytes,
         left_out: Vec::new(),
+        players: None,
+        curseforge: false,
     }
 }
 

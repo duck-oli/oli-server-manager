@@ -38,7 +38,7 @@ pub use names::{
 pub use words::{
     Ask, Error, File, Kind, Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_NAME, MAX_OPTIONS,
     MAX_PORTS, MAX_SERVERS, MAX_SIZE, Modpack, Pack, Place, Port, Proto, Result, ServerCard,
-    Source, State, Told, VERSION, Who, body_length,
+    Source, State, Told, VERSION, Who, body_length, folded_name, is_version, shown_text,
 };
 #[cfg(feature = "net")]
 pub use {

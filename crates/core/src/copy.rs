@@ -276,15 +276,13 @@ impl Copy<'_> {
             let copied = |id, dir| Copied { id, dir };
             let (from, to) = (copied(&req.from, &from), copied(&config.id, stage.dir()));
             if let Err(error) = copy_notes(state, &from, &to) {
-                drop_notes(state, &config.id);
+                store.unless_has(&config.id, || drop_notes(state, &config.id));
                 return Err(error);
             }
         }
         let id = (&*tools.plans, config.id.as_str());
-        let listed = list(stage, store, id, &req.name, self.cancel, |_| {}).await;
-        if listed.is_err() && req.pick.content {
-            drop_notes(state, &config.id);
-        }
+        let notes = req.pick.content.then_some(state.as_path());
+        let listed = list(stage, store, id, notes, &req.name, self.cancel, |_| {}).await;
         Ok((listed?, taken))
     }
 
@@ -840,12 +838,14 @@ impl Listening {
 }
 
 /// Lists the copy in `stage` by `name`. Its plans are written down under the
-/// id it will have, both in `planned`. `between` is called once the folder
-/// has its name and before it is listed.
+/// id it will have, both in `planned`, and what was taken along of its contents
+/// is in the state's folder `notes`, if it was. `between` is called once the
+/// folder has its name and before it is listed.
 async fn list(
     stage: &Stage,
     store: &Store,
     planned: (&PlanStore, &str),
+    notes: Option<&Path>,
     name: &str,
     cancel: &CancellationToken,
     between: impl FnMut(&Path),
@@ -856,11 +856,17 @@ async fn list(
     };
     let (plans, id) = planned;
     // An error does not say that the copy is not listed: another can have
-    // listed the folder in the moment it had its name, and then the plans are
-    // that server's. If nobody has the id and this fails too, what stays is a
-    // small record that nothing reads.
+    // listed the folder in the moment it had its name, and then the plans and
+    // what was taken along are that server's. If nobody has the id and this
+    // fails too, what stays is a small record that nothing reads.
+    let forget = || {
+        if let Some(state) = notes {
+            drop_notes(state, id);
+        }
+        plans.forget(id)
+    };
     if store
-        .unless_has(id, || plans.forget(id))
+        .unless_has(id, forget)
         .is_some_and(|gone| gone.is_err())
     {
         tracing::warn!("the plans of a copy that failed stay");
@@ -958,7 +964,29 @@ mod tests {
         async fn list(&self, between: impl FnMut(&Path)) -> Result<Server> {
             let cancel = CancellationToken::new();
             let planned = (&self.plans, "a");
-            list(&self.stage, &self.store, planned, "a", &cancel, between).await
+            let notes = Some(self.paths.state.as_path());
+            list(
+                &self.stage,
+                &self.store,
+                planned,
+                notes,
+                "a",
+                &cancel,
+                between,
+            )
+            .await
+        }
+
+        /// What was taken along of what friends get.
+        fn friends_files(&self) -> [PathBuf; 2] {
+            let friends = self.paths.state.join("friends");
+            [friends.join("a.json"), friends.join("a").join("pack")]
+        }
+
+        fn take_along(&self) {
+            let [record, copies] = self.friends_files();
+            std::fs::create_dir_all(&copies).unwrap();
+            std::fs::write(record, "{}").unwrap();
         }
 
         fn has_plans(&self) -> bool {
@@ -971,6 +999,7 @@ mod tests {
     #[tokio::test]
     async fn a_copy_that_another_listed_meanwhile_keeps_its_plans() {
         let ready = Ready::new();
+        ready.take_along();
         let relist = |dir: &Path| {
             let seen = Seen::of(dir).unwrap();
             ready.store.relist(dir, &seen).unwrap();
@@ -980,16 +1009,20 @@ mod tests {
         assert_eq!(ready.store.ids(), ["a"]);
         assert!(ready.has_plans());
         assert_eq!(ready.plans.get("a").unwrap().backup.keep_days, Some(7));
+        // And what friends get of that server.
+        assert!(ready.friends_files().iter().all(|one| one.exists()));
     }
 
     #[tokio::test]
     async fn a_copy_that_nobody_listed_leaves_no_plans() {
         let ready = Ready::new();
+        ready.take_along();
         let spoil = |dir: &Path| std::fs::remove_file(dir.join("server.json")).unwrap();
         let listed = ready.list(spoil).await;
         assert!(listed.is_err());
         assert_eq!(ready.store.ids(), [] as [&str; 0]);
         assert!(!ready.has_plans());
+        assert!(!ready.friends_files().iter().any(|one| one.exists()));
     }
 
     #[tokio::test]

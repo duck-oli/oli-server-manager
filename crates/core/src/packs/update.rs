@@ -33,6 +33,7 @@ use super::archive::{Zip, check_place, hold, open_file};
 use super::make::{
     AT_ONCE, CORE, PACK_NAME, check_free, copy_in, drive_of, said_in, sha512_of as sha512_in,
 };
+use super::players::{curseforge_mods, players_note};
 use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from};
 use super::{Pack, PackFile, PackNote, Read, Source};
 use crate::backup::moment::{Moment, reached};
@@ -862,6 +863,17 @@ async fn fetch(
         ),
         Source::File(_) => (None, None, pack.version.clone()),
     };
+    let (players, curseforge) = blocking({
+        let (pack, to, id) = (pack.clone(), to.clone(), id.clone());
+        let state = this.ctx.paths.state.clone();
+        let (files, before) = (files.clone(), looked.note.curseforge.clone());
+        move || {
+            let curseforge = curseforge_mods(&pack, &to, &files, before);
+            let players = players_note(&pack, &to, &state, &id, &files);
+            Ok((players, curseforge))
+        }
+    })
+    .await?;
     let note = PackNote {
         slug: looked
             .note
@@ -876,6 +888,9 @@ async fn fetch(
         of_core,
         settings: None,
         projects: BTreeMap::new(),
+        players,
+        sided: true,
+        curseforge,
     };
     Ok(Fetched {
         looked,

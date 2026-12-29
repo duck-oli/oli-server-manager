@@ -68,8 +68,9 @@ impl Pack {
             jvm: jvm::allowed(&options),
             modpack: None,
             files: Vec::new(),
-            left_out: 0,
-            left_out_needed: false,
+            // What the sender could not put on it.
+            left_out: wire.left_out,
+            left_out_needed: wire.left_out_needed,
         };
         if let Some(raw) = wire.modpack {
             match modpack(raw)? {
@@ -98,7 +99,7 @@ impl Pack {
     }
 
     fn leave_out(&mut self, needed: bool) {
-        self.left_out += 1;
+        self.left_out = self.left_out.saturating_add(1);
         self.left_out_needed |= needed;
     }
 }
@@ -279,6 +280,10 @@ struct WirePack<'a> {
     modpack: Option<&'a RawValue>,
     #[serde(borrow)]
     files: Bounded<&'a RawValue, MAX_FILES>,
+    #[serde(default)]
+    left_out: usize,
+    #[serde(default)]
+    left_out_needed: bool,
 }
 
 /// Where an entry is from, to be looked at before the rest of it.

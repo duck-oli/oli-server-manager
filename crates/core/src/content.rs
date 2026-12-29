@@ -24,6 +24,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::Error;
+use crate::friends::{Friends, Listing};
 use crate::http::{Http, hex};
 use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::{Paths, is_file_name};
@@ -33,6 +34,7 @@ use crate::store::{Store, read_json, write_json};
 pub use change::folder_id;
 pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
 pub(crate) use change::{Copied, copy_notes, drop_notes};
+pub(crate) use list::{Mods, Running, sha512_of, written};
 
 use change::{Before, Next};
 pub use own::{Looked, Own};
@@ -139,7 +141,7 @@ pub fn fit(
 
 /// The SHA-512 of a file, by which Modrinth knows it. Records keep it as hex
 /// digits.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Sha512(pub [u8; 64]);
 
 impl Sha512 {
@@ -395,6 +397,9 @@ pub(crate) struct Known {
     pub(crate) environment: Option<String>,
     /// The page it was downloaded from, where that is not Modrinth.
     pub(crate) page: Option<String>,
+    /// Where Modrinth has the file itself.
+    #[serde(default, deserialize_with = "if_understood")]
+    pub(crate) url: Option<String>,
     /// It was downloaded from CurseForge.
     #[serde(default, deserialize_with = "if_understood")]
     pub(crate) curseforge: bool,
@@ -471,6 +476,8 @@ struct Held {
     /// Whether a whole backup that is being made has what is noted in the
     /// folder of the server. Held by whoever looks for it there.
     carried: Mutex<bool>,
+    /// What the lists for friends of this server keep.
+    friends: Arc<Listing>,
 }
 
 #[derive(Default)]
@@ -492,6 +499,10 @@ enum Wait {
     Version(Sha512),
     Project(String),
     Newest(Kind, Sha512),
+    /// Where a file of a version that is known already is.
+    Address(Sha512),
+    /// Where the file of the server's modpack is.
+    Pack,
 }
 
 impl Memory {
@@ -567,7 +578,36 @@ impl Contents {
             );
         }
         self.forget_changes(id);
+        // And what the host chose of it for friends.
+        if let Err(error) = Friends::at(&self.state).forget(id) {
+            let why = kind_of(&error);
+            tracing::warn!(server = id, "what friends get is not forgotten: {why}");
+        }
         self.tell();
+    }
+
+    /// The store of the records, for the parts of the app beside this module.
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Where the records of the app are.
+    pub(crate) fn state(&self) -> &Path {
+        &self.state
+    }
+
+    /// What the lists for friends of this server keep.
+    pub(crate) fn listing(&self, id: &str) -> Arc<Listing> {
+        self.held(id).friends.clone()
+    }
+
+    /// Those of every server that something is kept of.
+    pub(crate) fn listings(&self) -> Vec<(String, Arc<Listing>)> {
+        let servers = lock(&self.servers);
+        let listings = servers.iter();
+        listings
+            .map(|(id, held)| (id.clone(), held.friends.clone()))
+            .collect()
     }
 
     fn tell(&self) {

@@ -17,8 +17,9 @@ use super::archive::{
     Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, list, open, put,
     read_entry,
 };
+use super::players::is_for_servers;
 use super::tell::tell;
-use super::{Inside, Pack, PackFile, Read};
+use super::{Inside, Pack, PackFile, Players, PlayersFile, Read};
 use crate::backup::world::loads_programs;
 use crate::config::properties::Properties;
 use crate::config::world_path;
@@ -27,9 +28,10 @@ use crate::java::windows_name;
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
 use crate::{Error, Result};
+use mcsm_link::MODRINTH_FILES;
 
 /// The list of a pack of Modrinth's.
-const INDEX: &str = "modrinth.index.json";
+pub(super) const INDEX: &str = "modrinth.index.json";
 /// The list of a pack of CurseForge's.
 pub(super) const MANIFEST: &str = "manifest.json";
 const SETTINGS: &str = "server.properties";
@@ -286,6 +288,7 @@ struct Gathered {
     downloads: BTreeMap<String, PackFile>,
     inside: BTreeMap<String, Inside>,
     left_out: BTreeSet<String>,
+    players: Option<Players>,
 }
 
 impl Gathered {
@@ -365,6 +368,8 @@ impl Gathered {
             mods,
             bytes,
             left_out: self.left_out.into_iter().collect(),
+            players: self.players,
+            curseforge: false,
         })
     }
 }
@@ -400,6 +405,7 @@ struct Hashes {
 #[derive(Deserialize)]
 struct Env {
     server: Option<String>,
+    client: Option<String>,
 }
 
 fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -> Result<Pack> {
@@ -419,11 +425,47 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
     };
 
     let mut gathered = Gathered::default();
+    let mut players = Players::default();
     for file in index.files {
         // Also one that no server gets: what leads out refuses the pack.
         check_place(&file.path)?;
-        let server = file.env.and_then(|env| env.server);
-        if server.as_deref() == Some("unsupported") || !gathered.take(&file.path)? {
+        let (server, client) = file
+            .env
+            .map_or((None, None), |env| (env.server, env.client));
+        let not_for_players = client.as_deref() == Some("unsupported");
+        if not_for_players {
+            players.not_for_players_at.push(file.path.clone());
+        }
+        let optional = client.as_deref() == Some("optional");
+        let sha512 = file.hashes.sha512.as_deref().and_then(Sha512::from_hex);
+        if server.as_deref() == Some("unsupported") {
+            // What a player cannot be given is left to whoever reads the pack
+            // for their game.
+            let urls: Vec<String> = file
+                .downloads
+                .iter()
+                .filter_map(|url| allowed(url))
+                .collect();
+            let of_modrinth = urls.iter().find(|url| url.starts_with(MODRINTH_FILES));
+            let url = of_modrinth.or(urls.first()).cloned();
+            if let (false, Some(url), Some(sha512)) = (not_for_players, url, sha512) {
+                players.files.push(PlayersFile {
+                    at: file.path,
+                    url,
+                    sha512,
+                    size: file.file_size,
+                    optional,
+                });
+            }
+            continue;
+        }
+        // What a player must have too. The list for friends names the mods of
+        // the server, and nothing else of this.
+        let of_both = !not_for_players && !optional && !is_mod(&file.path);
+        if let Some(sha512) = sha512.filter(|_| of_both && !is_for_servers(&file.path)) {
+            players.needed_by_both.push(sha512);
+        }
+        if !gathered.take(&file.path)? {
             continue;
         }
         // What it sets could not be looked at.
@@ -431,9 +473,12 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
             gathered.leave(&file.path);
             continue;
         }
-        let url = file.downloads.iter().find_map(|url| allowed(url));
-        let sha512 = file.hashes.sha512.as_deref().and_then(Sha512::from_hex);
-        let (Some(url), Some(sha512)) = (url, sha512) else {
+        let urls: Vec<String> = file
+            .downloads
+            .iter()
+            .filter_map(|url| allowed(url))
+            .collect();
+        let (Some(url), Some(sha512)) = (urls.first().cloned(), sha512) else {
             return Err(Error::BadPack);
         };
         if file.file_size > MAX_FILE {
@@ -448,7 +493,17 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
         if gathered.downloads.insert(file.path, download).is_some() {
             return Err(Error::BadPack);
         }
+        // Where a friend can take it, whatever the server is given it from.
+        if let Some(url) = urls.iter().find(|url| url.starts_with(MODRINTH_FILES)) {
+            players.addresses.push((sha512, url.clone()));
+        }
+        if not_for_players {
+            players.not_for_players.push(sha512);
+        } else if optional {
+            players.optional.push(sha512);
+        }
     }
+    gathered.players = Some(players);
     for layer in LAYERS {
         for entry in listed.iter().filter(|one| !one.folder) {
             if let Some(at) = entry.name.strip_prefix(layer) {
@@ -477,10 +532,11 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
         .collect();
 
     let manifest = files.iter().find(|(at, _)| *at == MANIFEST);
-    if let Some((_, manifest)) = manifest
-        && !files.iter().any(|(at, _)| is_mod(at))
-        && is_of_curseforge(zip, manifest)?
-    {
+    let curseforge = match manifest {
+        Some((_, manifest)) => is_of_curseforge(zip, manifest)?,
+        None => false,
+    };
+    if curseforge && !files.iter().any(|(at, _)| is_mod(at)) {
         return Ok(Read::NoMods);
     }
 
@@ -490,6 +546,7 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
     }
     let told = tell(zip, &files)?;
     let pack = gathered.into_pack(stem, None, told.kind, told.game, told.build)?;
+    let pack = Pack { curseforge, ..pack };
     // What a server of such a kind would not load would be lost. All of a server
     // pack is inside it.
     let tabs = tabs(pack.kind);
