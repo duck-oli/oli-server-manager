@@ -511,6 +511,14 @@ impl DemoBackend {
         folder.map_or(0, Folder::waiting)
     }
 
+    pub(super) fn waits_of(&self, id: &str) -> (usize, Option<ChangeId>) {
+        let inner = self.lock();
+        let folder = inner.content.folders.get(id);
+        let next = folder.and_then(|folder| folder.next.as_ref());
+        let change = next.map(|next| next.change.clone());
+        (folder.map_or(0, Folder::waiting), change)
+    }
+
     pub(super) fn chosen(&self, id: &str, items: &[ItemId]) -> Fut<Result<Choice>> {
         let chosen = self.choice_of(id, items);
         let inner = self.lock();
@@ -673,6 +681,14 @@ impl DemoBackend {
         }
         content.tell();
         Ok(())
+    }
+
+    pub(super) fn dropped_asked(&self, id: &str, asked: Option<ChangeId>) -> Result<bool> {
+        let waits = self.waits_of(id).1;
+        if waits.is_some() && waits != asked {
+            return Ok(false);
+        }
+        self.dropped_waiting(id).map(|()| true)
     }
 
     pub(super) fn settings_of(&self, id: &str, at: &ItemId) -> Fut<Result<Option<Settings>>> {

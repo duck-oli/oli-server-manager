@@ -466,6 +466,7 @@ fn every_error() -> Vec<Error> {
         Error::RootFolder,
         Error::Link { name: name() },
         Error::Exists { name: name() },
+        Error::PackBlocked { name: name() },
         Error::Locked {
             name: name(),
             reason: LockReason::WorldInUse,

@@ -531,6 +531,8 @@ fn pack_of_a_file() -> DemoBackend {
         mods: 1,
         bytes: 10,
         left_out: Vec::new(),
+        curseforge: false,
+        seen: None,
     })));
     demo
 }

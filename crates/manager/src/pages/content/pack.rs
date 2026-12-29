@@ -645,19 +645,19 @@ impl ContentPage {
         // What an earlier question was answered counts for none after it.
         self.model
             .update(cx, |model, _| model.forget_can_update(&server));
-        let waiting = self.model.read(cx).backend().content_waiting(&server);
+        let waiting = self.model.read(cx).backend().content_waits(&server);
         cx.spawn_in(window, async move |page, cx| {
-            let count = waiting.await;
+            let waits = waiting.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.pack.asking_update = false;
                 // Only over the page it was asked from.
                 if page.server.as_ref() != Some(&server) || !page.shown {
                     return;
                 }
-                match count {
+                match waits.0 {
                     0 => page.open_update(to, window, cx),
-                    count => page.model.update(cx, |model, cx| {
-                        model.ask_update_waits(&server, count, to, cx);
+                    _ => page.model.update(cx, |model, cx| {
+                        model.ask_update_waits(&server, waits, to, cx);
                     }),
                 }
             });
@@ -665,12 +665,20 @@ impl ContentPage {
         .detach();
     }
 
-    /// Asks for the update that waits to be asked about, now that what
-    /// waited for the next start was given up.
+    /// Asks what waits to be asked: for the update, now that what waited for
+    /// the next start was given up, and about the kept files, now that they
+    /// are others than were asked about.
     pub(super) fn ask_wanted_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone().filter(|_| self.shown) else {
             return;
         };
+        if self.model.read(cx).has_forget_wanted(&server)
+            && self
+                .model
+                .update(cx, |model, _| model.take_forget_wanted(&server))
+        {
+            self.ask_forget(server.clone(), window, cx);
+        }
         let wanted = self.model.read(cx).has_update_wanted(&server);
         if wanted
             && let Some(to) = self
@@ -1027,17 +1035,30 @@ impl ContentPage {
         let Some(pack) = self.model.read(cx).server_pack(&server) else {
             return;
         };
-        let count = pack.kept.len();
+        // What is asked about is what goes: others are asked about anew.
+        let asked = pack.kept.clone();
+        let count = asked.len();
+        if count == 0 {
+            return;
+        }
+        let (model, of) = (self.model.clone(), server.clone());
+        let label = move |cx: &App| {
+            // Not while the pack is changed: what it sets aside was not asked
+            // about.
+            let busy = model
+                .read(cx)
+                .server_pack(&of)
+                .is_some_and(|pack| pack.busy);
+            ("휴지통으로 보내기".into(), !busy)
+        };
         let model = self.model.clone();
         dialog(format!("보관한 내 파일 {count}개를 휴지통으로 보낼까요?"))
-            .careful_action(
-                "휴지통으로 보내기",
-                BtnStyle::Danger,
-                move |_, cx| {
-                    model.update(cx, |model, cx| model.forget_kept(&server, cx));
-                    true
-                },
-            )
+            .live_action(label, BtnStyle::Danger, move |_, cx| {
+                model.update(cx, |model, cx| {
+                    model.forget_kept(&server, asked.clone(), cx)
+                });
+                true
+            })
             .open(window, cx);
     }
 }

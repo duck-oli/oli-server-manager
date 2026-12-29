@@ -167,6 +167,10 @@ pub enum Error {
     /// Something is in the way.
     #[error("there is already something named {name}")]
     Exists { name: String },
+    /// Something of the user's own is where the new modpack has a file or a
+    /// folder, at this place of the server folder: the pack is not updated.
+    #[error("{name} is in the way of the modpack")]
+    PackBlocked { name: String },
     /// A part of the server folder that must not be changed now.
     #[error("{name} cannot be changed now")]
     Locked { name: String, reason: LockReason },
@@ -483,6 +487,7 @@ impl Error {
             Error::RootFolder => "root folder",
             Error::Link { .. } => "link",
             Error::Exists { .. } => "exists",
+            Error::PackBlocked { .. } => "pack blocked",
             Error::Locked { .. } => "locked",
             Error::Unconfirmed { .. } => "unconfirmed",
             Error::NoRecycleBin { .. } => "no recycle bin",
