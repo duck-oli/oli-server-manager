@@ -2,7 +2,7 @@
 //! wait or to fail at any point.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -635,7 +635,7 @@ impl Hands for Fake {
         Some(self.downloads.clone())
     }
 
-    fn walk(&self, folder: &Path) -> Option<HashSet<String>> {
+    fn walk(&self, folder: &Path) -> Option<mcsm_core::web_files::Listed> {
         self.told(|told| told.walks += 1);
         mcsm_core::web_files::listed(folder).ok()
     }

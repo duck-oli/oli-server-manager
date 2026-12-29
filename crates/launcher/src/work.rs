@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     content::modrinth::{Found, Page, Query},
     install::{Progress, Step as Stage},
-    web_files::{Watching, WebFile, gone_of},
+    web_files::{self, Watching, WebFile, gone_of},
 };
 use mcsm_link::{Invite, NetError, Pack, Place, ServerCard, State as Runs};
 use mcsm_ui::{
@@ -123,7 +123,7 @@ struct Inner {
     /// other server gets one of them.
     gone: Mutex<HashMap<Id, PathBuf>>,
     /// The folder of downloads as it was walked through last, and when.
-    walked: tokio::sync::Mutex<Option<(Instant, Arc<HashSet<String>>)>>,
+    walked: tokio::sync::Mutex<Option<(Instant, Arc<web_files::Listed>)>>,
     /// Ends all that goes on by itself.
     stop: CancellationToken,
 }
@@ -1705,7 +1705,8 @@ impl Inner {
                 inner.hand(&id, number, web.sha512, HandStage::Missing);
                 return;
             };
-            let mut others = HashSet::new();
+            // Those that did not fit or could not be read, as they were then.
+            let mut others = HashMap::new();
             // Only the time the page was seen counts.
             let mut time = Duration::ZERO;
             let mut told_nothing = false;
@@ -1722,7 +1723,8 @@ impl Inner {
                 let mut wrong = !told_nothing && time >= NOTHING_CAME;
                 told_nothing |= wrong;
                 for file in came {
-                    if others.contains(&file.path) {
+                    let stamp = watching.watching.stamp(&file.name);
+                    if others.get(&file.path) == Some(&stamp) {
                         continue;
                     }
                     if file.size == web.size && inner.hands.is_it(&file.path, web.sha512).await {
@@ -1730,7 +1732,8 @@ impl Inner {
                         inner.hand(&id, number, web.sha512, came);
                         return;
                     }
-                    wrong |= others.insert(file.path);
+                    others.insert(file.path, stamp);
+                    wrong = true;
                 }
                 let goes_on = match wrong {
                     true => inner.hand(&id, number, web.sha512, HandStage::Missing),
@@ -1768,7 +1771,7 @@ impl Inner {
     /// What the folder of downloads has now, `None` if it cannot be read. It is walked
     /// through no more than once in a step, however many wait: who comes meanwhile takes
     /// what was found. `now` for one who begins, to whom nothing that is there is new.
-    async fn walk(&self, folder: &Path, now: bool) -> Option<Arc<HashSet<String>>> {
+    async fn walk(&self, folder: &Path, now: bool) -> Option<Arc<web_files::Listed>> {
         // Held over the walk, so that who comes then waits for it.
         let mut last = self.walked.lock().await;
         if let Some((at, there)) = &*last

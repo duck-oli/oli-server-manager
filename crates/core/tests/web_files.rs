@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use mcsm_core::CoreCtx;
 use mcsm_core::backup::Backups;
@@ -127,6 +128,36 @@ fn only_files_that_came_since_and_are_whole_are_shown() {
     write(folder, "old.jar", b"again");
     watching.new_ones();
     assert!(names(&watching.new_ones()).contains(&"old.jar"));
+}
+
+/// Writes a file as one written at another time than any before it.
+fn write_at(folder: &Path, name: &str, bytes: &[u8], minutes: u64) {
+    let file = write(folder, name, bytes);
+    let written =
+        SystemTime::now() - Duration::from_secs(60 * 60) + Duration::from_secs(60 * minutes);
+    let file = OpenOptions::new().write(true).open(file).unwrap();
+    file.set_modified(written).unwrap();
+}
+
+#[test]
+fn a_file_that_takes_the_place_of_one_of_its_name_is_looked_at_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    write_at(folder, "size.jar", b"old", 1);
+    write_at(folder, "time.jar", b"old", 1);
+    let mut watching = Watching::begin(folder).unwrap();
+    assert!(watching.new_ones().is_empty());
+
+    // Another size, or the same size written at another time.
+    write_at(folder, "size.jar", b"another", 1);
+    write_at(folder, "time.jar", b"new", 2);
+    watching.new_ones();
+    assert_eq!(names(&watching.new_ones()), ["size.jar", "time.jar"]);
+
+    // One that has come is looked at anew as well.
+    write_at(folder, "time.jar", b"two", 3);
+    assert_eq!(names(&watching.new_ones()), ["size.jar"]);
+    assert_eq!(names(&watching.new_ones()), ["size.jar", "time.jar"]);
 }
 
 #[test]

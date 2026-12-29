@@ -8,13 +8,13 @@
 //! once the screen that asked is left.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::Url;
 use tokio::sync::watch;
@@ -62,8 +62,8 @@ pub fn downloads_folder() -> Option<PathBuf> {
 /// and ends when it is dropped.
 pub struct Watching {
     folder: PathBuf,
-    /// The names that were there at the start, and are there still.
-    old: HashSet<String>,
+    /// The files that were there at the start, and are there still as they were.
+    old: Listed,
     new: HashMap<String, New>,
     /// Counts the files that were found whole, for their order.
     whole: u64,
@@ -72,7 +72,7 @@ pub struct Watching {
 /// A file that has come since.
 struct New {
     /// As it was at the last look.
-    size: u64,
+    stamp: Stamp,
     /// Once it is whole: its number, and the page it is from.
     whole: Option<(u64, Option<String>)>,
 }
@@ -89,7 +89,7 @@ impl Watching {
 
     /// The same for who has walked through the folder already, see [`listed`]: what
     /// it had then is never shown.
-    pub fn among(folder: &Path, there: &HashSet<String>) -> Watching {
+    pub fn among(folder: &Path, there: &Listed) -> Watching {
         Watching {
             folder: folder.to_path_buf(),
             old: there.clone(),
@@ -108,7 +108,7 @@ impl Watching {
 
     /// The same for who has walked through the folder already: `there` is what it has
     /// now, `None` if it could not be told. So one walk serves all who watch it.
-    pub fn new_among(&mut self, there: Option<&HashSet<String>>) -> Vec<WebFile> {
+    pub fn new_among(&mut self, there: Option<&Listed>) -> Vec<WebFile> {
         // A look that fails, as of a drive that is busy, takes nothing back.
         if let Some(there) = there {
             self.note(there);
@@ -121,7 +121,7 @@ impl Watching {
                 let file = WebFile {
                     path: self.folder.join(name),
                     name: name.clone(),
-                    size: new.size,
+                    size: new.stamp.size,
                     page,
                 };
                 Some((number, file))
@@ -131,13 +131,19 @@ impl Watching {
         found.into_iter().map(|(_, file)| file).collect()
     }
 
+    /// How a file that has come was at the last look, by which it is told from one
+    /// that takes its name later.
+    pub fn stamp(&self, name: &str) -> Option<Stamp> {
+        self.new.get(name).map(|new| new.stamp)
+    }
+
     /// Notes what has become of the files of the folder, which has these now.
-    fn note(&mut self, there: &HashSet<String>) {
-        // What is gone and comes again is new.
-        self.old.retain(|name| there.contains(name));
-        self.new.retain(|name, _| there.contains(name));
-        for name in there {
-            if self.old.contains(name) {
+    fn note(&mut self, there: &Listed) {
+        // What is gone and comes again is new, and so is what takes the place of one.
+        self.old.retain(|name, was| there.get(name) == Some(was));
+        self.new.retain(|name, _| there.contains_key(name));
+        for name in there.keys() {
+            if self.old.contains_key(name) {
                 continue;
             }
             let path = self.folder.join(name);
@@ -146,16 +152,16 @@ impl Watching {
                 self.new.remove(name);
                 continue;
             };
-            let size = meta.len();
+            let stamp = Stamp::of(&meta);
             match self.new.entry(name.clone()) {
                 Entry::Vacant(at) => {
-                    at.insert(New { size, whole: None });
+                    at.insert(New { stamp, whole: None });
                 }
                 Entry::Occupied(mut at) => {
                     let new = at.get_mut();
-                    if new.size != size {
-                        *new = New { size, whole: None };
-                    } else if new.whole.is_none() && size > 0 && opens(&path) {
+                    if new.stamp != stamp {
+                        *new = New { stamp, whole: None };
+                    } else if new.whole.is_none() && stamp.size > 0 && opens(&path) {
                         // Nothing in it is one that only holds the place, as
                         // Firefox does while it writes another file.
                         self.whole += 1;
@@ -167,22 +173,44 @@ impl Watching {
     }
 }
 
-/// The names of the files in the folder that can be downloads of what a server
-/// takes. No other name is kept, and no folder below it is looked into. Reads the
-/// disk, which can take a while.
-pub fn listed(folder: &Path) -> io::Result<HashSet<String>> {
-    let mut names = HashSet::new();
+/// By this a file is told from another that has taken its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    size: u64,
+    written: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Stamp {
+        Stamp {
+            size: meta.len(),
+            written: meta.modified().ok(),
+        }
+    }
+}
+
+/// The files of a folder by their names, see [`listed`].
+pub type Listed = HashMap<String, Stamp>;
+
+/// The files in the folder that can be downloads of what a server takes. No other
+/// is kept, and no folder below it is looked into. Reads the disk, which can take
+/// a while; of each file no more is asked than the folder tells of it.
+pub fn listed(folder: &Path) -> io::Result<Listed> {
+    let mut files = HashMap::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if ENDINGS.iter().any(|ending| lower.ends_with(ending)) && entry.file_type()?.is_file() {
-            names.insert(name);
+        if ENDINGS.iter().any(|ending| lower.ends_with(ending)) {
+            let meta = entry.metadata()?;
+            if meta.is_file() {
+                files.insert(name, Stamp::of(&meta));
+            }
         }
     }
-    Ok(names)
+    Ok(files)
 }
 
 /// Whether it can be read while nobody is let write: a program that still

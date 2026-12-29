@@ -4,7 +4,7 @@
 
 use std::{
     any::Any,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -24,7 +24,7 @@ use mcsm_core::{
     ping::ping,
     run::split_args,
     store::{read_up_to, write_atomic},
-    web_files::{downloads_folder, listed},
+    web_files::{Listed, downloads_folder, listed},
 };
 use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, Place, ServerCard};
 use tokio::sync::mpsc::UnboundedSender;
@@ -215,7 +215,7 @@ pub trait Hands: Send + Sync + 'static {
     /// The folder of downloads.
     fn downloads(&self) -> Option<PathBuf>;
     /// What it has, see [`listed`]. `None` if it cannot be read. Waits for the disk.
-    fn walk(&self, folder: &Path) -> Option<HashSet<String>> {
+    fn walk(&self, folder: &Path) -> Option<Listed> {
         listed(folder).ok()
     }
 

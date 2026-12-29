@@ -6,7 +6,11 @@ mod common;
 #[path = "work/fake.rs"]
 mod fake;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use fake::*;
 use mcsm_launcher::{
@@ -2024,7 +2028,7 @@ fn found(project: &str) -> mcsm_core::content::modrinth::Found {
         loaders: Vec::new(),
         games: Vec::new(),
         downloads: 0,
-        modified: std::time::SystemTime::UNIX_EPOCH,
+        modified: SystemTime::UNIX_EPOCH,
         icon: None,
     }
 }
@@ -2643,6 +2647,37 @@ async fn what_is_found_at_the_end_of_a_wait_is_looked_at_once_more() {
     let before = walks(&world);
     sleep(Duration::from_secs(60)).await;
     assert_eq!(walks(&world), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_takes_the_place_of_a_wrong_one_is_looked_at_again() {
+    // One that was there when the wait began, and one that came and did not fit.
+    for there in [true, false] {
+        let world = by_hand().await;
+        let put = |minutes: u64| {
+            let file = came(&world, "boss.jar");
+            let written = SystemTime::now() + Duration::from_secs(60 * minutes);
+            let open = std::fs::OpenOptions::new().write(true).open(&file);
+            open.unwrap().set_modified(written).unwrap();
+            file
+        };
+        if there {
+            put(1);
+        }
+        world.work.act(&id("lab"), &Act::OpenPage);
+        sleep(Duration::from_secs(1)).await;
+        if !there {
+            put(1);
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(stage(&world), Some(Stage::Missing));
+        }
+        // Another of the same size takes its place, and is the right one.
+        let file = world.fake.downloads.join("boss.jar");
+        world.fake.told(|told| told.right.push(file));
+        let right = put(2);
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(stage(&world), Some(Stage::Came(right)), "{there}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
