@@ -1,11 +1,11 @@
 //! What is under a tab: the line about its file, and the save bar.
 
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    Context, IntoElement, ParentElement as _, Rgba, Styled as _, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::config::Format;
 use mcsm_ui::{
-    BtnStyle, button,
+    BtnStyle, button, reveal,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -116,11 +116,19 @@ impl SettingsPage {
             .chain(unread.map(|(_, said)| said))
             .cloned()
             .collect();
-        let lines = |id: &'static str, said: &[String]| {
-            let said = said.to_vec();
-            said.into_iter()
-                .enumerate()
-                .map(move |(ix, said)| div().text(text::CAPTION).child(line((id, ix), said)))
+        // Lines of one kind open and close together, above the buttons. Of each
+        // server its own, so that none closes on another.
+        let server = self.server.as_deref().unwrap_or_default();
+        let lines = |id: &'static str, said: Vec<String>, colour: Rgba| {
+            let said = (!said.is_empty()).then_some(said);
+            reveal(format!("{id}-place-{server}"), said, move |said, _, _| {
+                let lines = said.into_iter().enumerate().map(|(ix, said)| {
+                    let shown = div().text(text::CAPTION).text_color(colour);
+                    shown.child(line((id, ix), said))
+                });
+                div().flex().flex_col().gap(size::FORM_GAP).children(lines)
+            })
+            .gap(size::FORM_GAP)
         };
         div()
             .flex()
@@ -128,8 +136,8 @@ impl SettingsPage {
             .flex_none()
             .gap(size::FORM_GAP)
             .mt(size::FORM_BAR_ABOVE)
-            .children(lines("settings-note", &self.notes).map(|said| said.text_color(color::WAIT)))
-            .children(lines("settings-failure", &failures).map(|said| said.text_color(color::FAIL)))
+            .child(lines("settings-note", self.notes.clone(), color::WAIT))
+            .child(lines("settings-failure", failures, color::FAIL))
             .child(
                 div()
                     .flex()

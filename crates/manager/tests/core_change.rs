@@ -1213,3 +1213,41 @@ fn an_arclight_loader_is_chosen_and_asked_with(cx: &mut TestAppContext) {
     assert_eq!(changes[0].0.kind, ServerKind::Arclight);
     assert_eq!(changes[0].0.loader, Some(ArclightLoader::NeoForge));
 }
+
+#[gpui_kit::test]
+fn a_warning_of_the_change_opens_and_closes(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.set_core_answers(concerns_of);
+    run.click(cx, CHANGE);
+    // How far what is said of every change stands below the version.
+    let below = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let version = window.find_by_label("버전").bounds().bottom();
+            window.find("core-backup-first").bounds().top() - version
+        })
+    };
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(motion::ENTER);
+        run.step(cx, |_, _| ());
+    };
+    cx.update(|cx| cx.set_reduce_motion(false));
+    wait(cx);
+    let without = below(cx);
+    run.choose(cx, "버전", "1.21.11");
+    assert_eq!(below(cx), without, "it opens from nothing");
+    wait(cx);
+    let one = below(cx);
+    assert!(one > without);
+    // A second one opens below the first.
+    run.click(cx, "Vanilla");
+    wait(cx);
+    let two = below(cx);
+    assert!(two > one);
+    run.click(cx, "Paper");
+    assert_eq!(below(cx), two, "it closes from what it was");
+    wait(cx);
+    assert_eq!(below(cx), one);
+    run.choose(cx, "버전", "26.4.1");
+    wait(cx);
+    assert_eq!(below(cx), without);
+}
