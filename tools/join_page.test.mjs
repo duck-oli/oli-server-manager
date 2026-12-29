@@ -44,6 +44,12 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0, clipboard = 'takes' } 
       className: /class="([^"]*)"/.exec(attributes)?.[1] ?? '',
       hidden: /\shidden\b/.test(attributes),
       onclick: null,
+      value: '',
+      // Where a browser leaves a field whose whole text was chosen: at its end.
+      scrollLeft: 999,
+      focus: () => (page.focused = id),
+      select: () => (page.selected = id),
+      setSelectionRange: (from, to) => (page.range = [id, from, to]),
     };
   }
   const listeners = {};
@@ -57,6 +63,9 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0, clipboard = 'takes' } 
     copied: [],
     logged: [],
     inFront: true,
+    focused: null,
+    selected: null,
+    range: null,
   };
   const listen = (name, listener) => (listeners[name] ??= []).push(listener);
   const log = (...said) => page.logged.push(said);
@@ -118,6 +127,9 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0, clipboard = 'takes' } 
     elements[id].onclick();
   };
   page.shows = (id) => !elements[id].hidden && !(['get', 'open'].includes(id) && elements.steps.hidden);
+  // The field with the link, where it is shown.
+  page.byHand = () => (elements.hand.hidden ? null : elements.link.value);
+  page.first = () => !elements.first.hidden;
   page.says = () => ({
     title: elements.title.textContent,
     words: elements.words.textContent,
@@ -126,7 +138,10 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0, clipboard = 'takes' } 
     blue: ['get', 'open', 'copy'].filter((id) => page.shows(id) && elements[id].className === 'main'),
   });
   page.body = document.body;
-  page.written = () => [document.title, ...Object.values(elements).flatMap((one) => [one.textContent, one.className])];
+  page.written = () => [
+    document.title,
+    ...Object.values(elements).flatMap((one) => [one.textContent, one.className, one.value]),
+  ];
   page.fire('DOMContentLoaded');
   return page;
 }
@@ -138,6 +153,7 @@ const GOOD = EXAMPLES.good[1];
 const INVITED = '마인크래프트 서버에 초대받았습니다';
 const COPY_HINT = '안 열리면 런처의 [+]에 링크를 넣으세요';
 const ALLOW = '브라우저가 물으면 열기를 허용하세요';
+const INSTALLED = '설치가 끝나면 [열기]를 누르세요';
 
 test('only its own script and style are let in, by their hashes', () => {
   const hash = (text) => `'sha256-${createHash('sha256').update(text).digest('base64')}'`;
@@ -189,6 +205,7 @@ test('what is no link opens nothing and offers nothing', () => {
 });
 
 test('what stands after # is written nowhere but into the address of the launcher', async () => {
+  // Only where the link cannot be copied is it shown, which is tried further down.
   const page = open(hashOf(GOOD));
   const nowhere = () => {
     for (const written of page.written()) assert.ok(!written.toLowerCase().includes(GOOD.slice(0, 16)), written);
@@ -217,10 +234,46 @@ test('[받기] leads to the setup file of the newest release, and then [열기] 
     copy: false,
     blue: ['open'],
   });
-  // That it was asked for does not say that it is installed.
-  assert.doesNotMatch(MARKUP + SCRIPT, /✓/);
   page.click('get');
   assert.deepEqual(page.went, [SETUP, SETUP]);
+});
+
+test('the step that was done has the round mark of the draft, from then on', () => {
+  const mark = (page) => [page.elements.one.textContent, page.elements.one.className];
+  const page = open(hashOf(GOOD));
+  assert.deepEqual(mark(page), ['1', 'no']);
+  page.click('open');
+  page.wait(2500);
+  assert.deepEqual(mark(page), ['1', 'no'], 'opening is not getting');
+  page.click('get');
+  assert.deepEqual(mark(page), ['✓', 'no ok']);
+  page.click('open');
+  assert.deepEqual(mark(page), ['✓', 'no ok']);
+  page.wait(2500);
+  assert.deepEqual(mark(page), ['✓', 'no ok']);
+  // The draft's: green on the grey round.
+  assert.match(STYLE, /--run:#7fdb92/);
+  assert.match(STYLE, /\.no\.ok\{color:var\(--run\)\}/);
+});
+
+test('[열기] that fails without [받기] before points to [받기]', () => {
+  const page = open(hashOf(GOOD));
+  page.click('open');
+  assert.equal(page.first(), false);
+  assert.deepEqual(page.says().blue, ['open']);
+  page.wait(2500);
+  assert.equal(page.first(), true);
+  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['get'] });
+  assert.match(MARKUP, /id="first" hidden>런처가 없으면 먼저 설치하세요</);
+  page.click('get');
+  assert.equal(page.first(), false);
+  assert.deepEqual(page.says().blue, ['open']);
+
+  // Once it was fetched, a failure says nothing of fetching.
+  page.click('open');
+  page.wait(2500);
+  assert.equal(page.first(), false);
+  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['open'] });
 });
 
 test('the link can be copied where the page is still in front 2.5 s after [열기]', async () => {
@@ -230,7 +283,7 @@ test('the link can be copied where the page is still in front 2.5 s after [열�
   assert.equal(page.says().words, ALLOW);
   assert.equal(page.says().copy, false);
   page.wait(1);
-  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['open'] });
+  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['get'] });
   page.click('copy');
   await settled();
   // The link as the manager writes it, which the [+] of the launcher takes.
@@ -270,7 +323,7 @@ test('back in front after [열기], however late, the page offers the link to co
   }
   page.inFront = true;
   page.fire('focus');
-  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['open'] });
+  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['get'] });
 });
 
 test('coming back to the page says nothing once [받기] was pressed after', () => {
@@ -281,19 +334,73 @@ test('coming back to the page says nothing once [받기] was pressed after', () 
   page.click('get');
   page.inFront = true;
   page.fire('focus');
-  assert.equal(page.says().words, '설치가 끝나면 [열기]를 누르세요');
+  assert.equal(page.says().words, INSTALLED);
 });
 
-test('a copy that is refused says so', async () => {
+/** The page where [링크 복사] is offered: a phone, or a PC that took no launcher. */
+const offering = (on, clipboard) => {
+  if (on === 'phone') return open(hashOf(GOOD), { userAgent: PHONES[0][0], clipboard });
+  const page = open(hashOf(GOOD), { clipboard });
+  page.click('open');
+  page.wait(2500);
+  return page;
+};
+
+test('a link that cannot be copied stands in a field, chosen already', async () => {
   for (const clipboard of ['refuses', 'none']) {
-    const page = open(hashOf(GOOD), { userAgent: PHONES[0][0], clipboard });
+    for (const on of ['phone', 'pc']) {
+      const page = offering(on, clipboard);
+      assert.equal(page.byHand(), null);
+      page.click('copy');
+      await settled();
+      const said = `${on}, ${clipboard}`;
+      assert.equal(page.byHand(), EXAMPLES.page + GOOD, said);
+      assert.equal(page.focused, 'link', said);
+      assert.equal(page.selected, 'link', said);
+      assert.deepEqual(page.range, ['link', 0, page.byHand().length], said);
+      assert.equal(page.elements.link.scrollLeft, 0, `${said}: read from its start`);
+      // The button that could not do it is gone.
+      assert.equal(page.says().copy, false, said);
+      assert.deepEqual(page.logged, []);
+    }
+  }
+  assert.match(MARKUP, /id="hand" hidden><span>링크를 복사하세요<\/span><input id="link" readonly/);
+});
+
+test('where the link is copied no field shows it', async () => {
+  for (const on of ['phone', 'pc']) {
+    const page = offering(on, 'takes');
     page.click('copy');
     await settled();
-    assert.equal(page.elements.copy.textContent, '복사하지 못했습니다.', clipboard);
-    assert.deepEqual(page.logged, []);
-    page.wait(2000);
-    assert.equal(page.elements.copy.textContent, '링크 복사');
+    assert.equal(page.byHand(), null, on);
+    assert.equal(page.elements.link.value, '', on);
   }
+});
+
+test('the field and what it holds go with what the page shows next', async () => {
+  const page = offering('pc', 'refuses');
+  page.click('copy');
+  await settled();
+  page.click('open');
+  assert.equal(page.byHand(), null);
+  assert.equal(page.elements.link.value, '');
+
+  page.wait(2500);
+  page.click('copy');
+  await settled();
+  page.hash = '#no';
+  page.fire('hashchange');
+  assert.equal(page.byHand(), null);
+  assert.equal(page.elements.link.value, '');
+});
+
+test('a refusal that comes after the page shows something else puts no field there', async () => {
+  const page = offering('pc', 'refuses');
+  page.click('copy');
+  page.click('get');
+  await settled();
+  assert.equal(page.byHand(), null);
+  assert.equal(page.says().words, INSTALLED);
 });
 
 test('only the last press is waited for', () => {
@@ -308,7 +415,7 @@ test('only the last press is waited for', () => {
   page.click('open');
   page.click('get');
   page.wait(2500);
-  assert.equal(page.says().words, '설치가 끝나면 [열기]를 누르세요');
+  assert.equal(page.says().words, INSTALLED);
 });
 
 test('a phone is told to open it on a PC, and can copy the link', async () => {
