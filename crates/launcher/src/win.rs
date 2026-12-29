@@ -3,6 +3,7 @@
 use windows_sys::{
     Win32::{
         Foundation::{FALSE, HWND, LPARAM, TRUE},
+        Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName},
         System::{
             SystemInformation::{
                 GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -38,6 +39,18 @@ pub(crate) fn restore_window() {
     unsafe {
         EnumThreadWindows(GetCurrentThreadId(), Some(restore), 0);
     }
+}
+
+/// The language Windows shows itself in, such as `ko-KR`.
+pub fn language() -> Option<String> {
+    let mut name = [0u16; 85];
+    // SAFETY: the call takes nothing.
+    let of = u32::from(unsafe { GetUserDefaultUILanguage() });
+    // SAFETY: `name` outlives the call, which is told how long it is.
+    let long = unsafe { LCIDToLocaleName(of, name.as_mut_ptr(), name.len() as i32, 0) };
+    // Its closing zero is counted.
+    let long = usize::try_from(long).ok()?.checked_sub(1)?;
+    String::from_utf16(&name[..long]).ok()
 }
 
 /// The memory of this PC in MB: what is built in, else what Windows can use. 0 if

@@ -268,6 +268,8 @@ pub struct Real {
     pub paths: Paths,
     /// The `.minecraft` of the official launcher, which is only read.
     pub minecraft: Option<PathBuf>,
+    /// The language of Windows.
+    pub language: Option<String>,
 }
 
 /// Where the official launcher has its game, in the folder of the settings of all programs.
@@ -296,6 +298,7 @@ impl Real {
             http,
             paths: paths.clone(),
             minecraft: minecraft_in(std::env::var_os("APPDATA").map(PathBuf::from)),
+            language: crate::win::language(),
         })
     }
 
@@ -316,6 +319,7 @@ impl Real {
         }
         game.off.clone_from(&site.own.off);
         game.minecraft.clone_from(&self.minecraft);
+        game.language.clone_from(&self.language);
         game.others.clone_from(&site.others);
         // As the manager said it last.
         let friend = self.friends.of(&host);

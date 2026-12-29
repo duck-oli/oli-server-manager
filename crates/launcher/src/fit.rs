@@ -198,6 +198,8 @@ pub struct Game {
     /// The `.minecraft` of the official launcher, of which only `options.txt`
     /// is read.
     pub minecraft: Option<PathBuf>,
+    /// The language of Windows, for who has none in those options.
+    pub language: Option<String>,
     /// The version of the server's game and its loader, as far as they are known: what of
     /// those options such a game reads.
     pub base: Option<Base>,
@@ -230,6 +232,7 @@ impl Game {
             outside,
             off: Vec::new(),
             minecraft: None,
+            language: None,
             base: None,
             others: Vec::new(),
         })

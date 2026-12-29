@@ -135,14 +135,20 @@ fn lines_of(bytes: &[u8]) -> Vec<String> {
 /// The settings of a new game folder: what is taken over of the friend's own
 /// game, whose `.minecraft` is only read. Where the modpack brought settings,
 /// they are those, with the friend's language and volumes. Of the friend's comes only
-/// what the game of the server reads, whose version `base` tells.
+/// what the game of the server reads, whose version `base` tells. Without a language there
+/// it is that of `windows`: the game by itself begins in English.
 pub(super) fn made(
     of_pack: Option<&[u8]>,
     minecraft: Option<&Path>,
     base: Option<&Base>,
+    windows: Option<&str>,
 ) -> Vec<u8> {
     let theirs = minecraft.and_then(|folder| read_up_to(&folder.join(FILE), MAX).ok());
-    let theirs = share::readable(lines_of(&theirs.unwrap_or_default()), base);
+    let mut theirs = share::readable(lines_of(&theirs.unwrap_or_default()), base);
+    if !theirs.iter().any(|line| key_of(line) == "lang") {
+        let lang = windows.and_then(|windows| share::language(windows, base));
+        theirs.extend(lang.map(|lang| format!("lang:{lang}")));
+    }
     let is_set = |key: &str| SET.iter().any(|(set, _)| *set == key);
     let mut made: Vec<String> = match of_pack {
         Some(bytes) => {
@@ -175,7 +181,41 @@ mod tests {
     use super::*;
 
     fn made(of_pack: Option<&[u8]>, minecraft: Option<&Path>) -> Vec<u8> {
-        super::made(of_pack, minecraft, Some(&("1.21.4".to_string(), None)))
+        super::made(of_pack, minecraft, Some(&base("1.21.4")), None)
+    }
+
+    fn base(game: &str) -> Base {
+        (game.to_string(), None)
+    }
+
+    #[test]
+    fn who_never_played_here_reads_the_game_in_the_language_of_windows() {
+        let lang = |of_pack: Option<&[u8]>, minecraft: Option<&Path>, game: &str, windows: &str| {
+            let made = super::made(of_pack, minecraft, Some(&base(game)), Some(windows));
+            let lines = lines(&made).into_iter();
+            lines
+                .filter(|line| line.starts_with("lang:"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lang(None, None, "1.21.4", "ko-KR"), ["lang:ko_kr"]);
+        // As that version writes it.
+        assert_eq!(lang(None, None, "1.11", "ko-KR"), ["lang:ko_kr"]);
+        assert_eq!(lang(None, None, "1.10.2", "ko-KR"), ["lang:ko_KR"]);
+        assert_eq!(lang(None, None, "26.4.1", "ja-JP"), ["lang:ja_jp"]);
+        // One the game may not have is left to the game, as is one of nobody knows what.
+        for unknown in ["en-US", "ii-CN", "ko", "", "x:y"] {
+            assert_eq!(lang(None, None, "1.21.4", unknown), [""; 0], "{unknown}");
+        }
+        assert_eq!(lang(None, None, "of no number", "ko-KR"), [""; 0]);
+        // It goes before that of the modpack, and after what the friend has chosen.
+        let pack = b"lang:de_de\nfov:1.0\n";
+        assert_eq!(lang(Some(pack), None, "1.21.4", "ko-KR"), ["lang:ko_kr"]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), "version:4189\nlang:fr_fr\n").unwrap();
+        for of_pack in [None, Some(&pack[..])] {
+            let lang = lang(of_pack, Some(dir.path()), "1.21.4", "ko-KR");
+            assert_eq!(lang, ["lang:fr_fr"]);
+        }
     }
 
     fn lines(bytes: &[u8]) -> Vec<String> {

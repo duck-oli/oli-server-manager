@@ -220,6 +220,28 @@ pub(super) fn readable(mut lines: Vec<String>, base: Option<&Base>) -> Vec<Strin
     lines
 }
 
+/// What the game of `base` calls the language `windows`, if it surely has it. One it does
+/// not have could keep an old version from joining a server.
+pub(super) fn language(windows: &str, base: Option<&Base>) -> Option<String> {
+    let new = match windows {
+        "ko-KR" => "ko_kr",
+        "ja-JP" => "ja_jp",
+        "zh-CN" => "zh_cn",
+        "zh-TW" => "zh_tw",
+        "de-DE" => "de_de",
+        "fr-FR" => "fr_fr",
+        "es-ES" => "es_es",
+        "pt-BR" => "pt_br",
+        "ru-RU" => "ru_ru",
+        _ => return None,
+    };
+    let (game, _) = base?;
+    let writes = Writes::of(Version::of(game)?, None);
+    let ways = [new.to_string(), windows.replace('-', "_")];
+    ways.into_iter()
+        .find(|way| writes.form("lang", way).is_some())
+}
+
 fn shared_of(lines: &Lines, of_pack: bool) -> BTreeMap<String, String> {
     let all = lines.all().filter(|(key, _)| is_shared(key, of_pack));
     all.map(|(key, value)| (key.to_string(), value.to_string()))

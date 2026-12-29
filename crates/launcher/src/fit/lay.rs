@@ -668,6 +668,7 @@ pub(super) fn lay(
                 of_pack.as_deref(),
                 game.minecraft.as_deref(),
                 game.base.as_ref(),
+                game.language.as_deref(),
             );
             let mut file = std::fs::OpenOptions::new();
             let file = file.write(true).create_new(true).open(&staged);

@@ -277,6 +277,7 @@ fn game_in(root: &Path, name: &str, outside: Arc<dyn Outside>) -> Game {
         outside,
         off: Vec::new(),
         minecraft: Some(root.join(".minecraft")),
+        language: None,
         base: Some(("1.21.1".to_string(), None)),
     }
 }
@@ -421,6 +422,21 @@ fn the_folder_of_a_game_is_named_by_its_manager_and_its_server() {
         let refused = Game::of(&paths, &manager, id, Arc::new(Fake::default()));
         assert!(refused.is_err(), "{id:?}");
     }
+}
+
+#[tokio::test]
+async fn a_new_game_speaks_the_language_of_windows() {
+    let world = World::new();
+    let pack = pack(vec![world.host(Place::Mod, "a.jar", b"mod a")]);
+    let mut game = world.game();
+    game.language = Some("ko-KR".into());
+    let planned = plan(&game, &pack, &CancellationToken::new()).await.unwrap();
+    fit(&game, &pack, planned, &job()).await.unwrap();
+    let options = fs::read_to_string(world.folder().join("options.txt")).unwrap();
+    assert!(
+        options.lines().any(|line| line == "lang:ko_kr"),
+        "{options}"
+    );
 }
 
 #[tokio::test]
