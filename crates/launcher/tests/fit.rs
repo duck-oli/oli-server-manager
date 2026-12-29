@@ -34,6 +34,9 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess}
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+#[path = "fit/settings.rs"]
+mod settings;
+
 const NAME: &str = "abcd1234-one";
 /// What a child that was ended on purpose ends with.
 const ENDED: u32 = 77;

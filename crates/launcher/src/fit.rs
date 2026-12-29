@@ -30,21 +30,25 @@ use async_trait::async_trait;
 use mcsm_core::Error as CoreError;
 use mcsm_core::content::Sha512;
 use mcsm_core::http::{Artifact, Http};
-use mcsm_link::{File, Friend, Pack, Place, Source, is_file_name};
+use mcsm_link::{File, Friend, LoaderKind, Pack, Place, Source, is_file_name};
 use tokio::io::AsyncRead;
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use self::check::Wanted;
+pub(crate) use self::check::must;
 use crate::Result;
 use crate::paths::Paths;
 
 mod check;
 mod lay;
+mod lines;
 mod look;
 mod options;
+mod packs;
 mod record;
+mod share;
 mod store;
 
 /// The most that the files of one list are together.
@@ -330,6 +334,38 @@ pub fn was_fitted(game: &Game) -> bool {
     record::read(game).is_ok_and(|record| record.is_some())
 }
 
+/// Sets the settings of a game that is about to be started, for whoever has the
+/// turn of its folder: what the servers share goes into its `options.txt`, and
+/// the resource packs of this one are switched on there. What stands there then
+/// is noted, for [`after_games`]. Nothing is written while a game runs from the
+/// folder, and nothing of this ever stops a game from starting.
+pub async fn before_start(
+    game: &Game,
+    _turn: &Turn,
+    pack: &Pack,
+    version: &str,
+    loader: Option<LoaderKind>,
+) {
+    let (game, pack, version) = (game.clone(), pack.clone(), version.to_string());
+    let set = move || {
+        share::before_start(&game, &pack, &version, loader);
+        Ok(())
+    };
+    // It only fails where the launcher ends.
+    let _ = blocking(set).await;
+}
+
+/// Takes what the friend changed in the games that have ended since they were
+/// started, to be shared with the others.
+pub async fn after_games(state: &Path, runs: impl Fn(&Path) -> bool + Send + 'static) {
+    let state = state.to_path_buf();
+    let take = move || {
+        share::after_games(&state, &runs);
+        Ok(())
+    };
+    let _ = blocking(take).await;
+}
+
 /// Has `to_bin` take the folder of a game away, and forgets what was laid there: what
 /// comes there next is asked for as the first time. In the turn of the folder all the
 /// while, and before anything moves is looked whether it is this game's and none runs
@@ -346,7 +382,10 @@ pub async fn take_away(
                 return Err(CoreError::AlreadyRunning(game.name.clone()).into());
             }
             record::read(&game)?;
+            // What was changed there is taken before it goes.
+            share::after_games(&game.state, &|folder| game.outside.runs(folder));
             to_bin(&game.folder)?;
+            share::forget(&game);
             record::forget(&game)
         })
         .await

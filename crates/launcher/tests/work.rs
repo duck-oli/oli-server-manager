@@ -71,6 +71,26 @@ async fn playing_does_one_thing_after_another_up_to_the_game() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_settings_are_set_before_the_game_and_taken_once_it_has_ended() {
+    let world = world().await;
+    world.plays("lab").await;
+    let around = || world.fake.told(|told| told.around.clone());
+    assert_eq!(around(), ["before lab lab", "go"]);
+    world.ends(Ended::Fine).await;
+    assert_eq!(around(), ["before lab lab", "go", "ended"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_settings_of_a_game_of_before_are_taken_too() {
+    let world = world_with(two(), |told| {
+        told.earlier = Some("oak".into());
+    })
+    .await;
+    world.ends(Ended::Fine).await;
+    assert_eq!(world.fake.told(|told| told.around.clone()), ["ended"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_game_starts_in_the_turn_of_its_folder() {
     let world = world().await;
     let folder = world.paths.games.join("lab");

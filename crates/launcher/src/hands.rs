@@ -159,6 +159,11 @@ pub trait Hands: Send + Sync + 'static {
     ) -> Result<Set>;
     /// The address of the server if it answers, else a door on this PC.
     async fn way(&self, id: &Id, server: &ServerCard) -> Result<Way, NetError>;
+    /// Sets the settings of a game that is about to be started, for who has the turn of
+    /// its folder: see [`fit::before_start`].
+    async fn before_start(&self, _: &Site, _: &ServerCard, _: &Pack, _: &fit::Turn) {}
+    /// Takes what was changed in a game that has ended.
+    async fn game_ended(&self) {}
     /// Starts the game, and has it go to this address.
     async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>>;
     /// The game that was started before the launcher was, and the folder it runs in.
@@ -485,6 +490,24 @@ impl Hands for Real {
             taken: carried.taken().first().map(|taken| taken.by.clone()),
             door: Some(Box::new(Mutex::new(carried))),
         })
+    }
+
+    async fn before_start(&self, site: &Site, server: &ServerCard, pack: &Pack, turn: &fit::Turn) {
+        // Without the game of the server nothing is to be set, and it is told at its start.
+        let Ok(game) = self.game(site) else {
+            return;
+        };
+        let loader = server.loader.as_ref().map(|loader| loader.kind);
+        fit::before_start(&game, turn, pack, &server.game, loader).await;
+    }
+
+    async fn game_ended(&self) {
+        let play = self.play.clone();
+        let runs = move |folder: &Path| {
+            play.running()
+                .is_some_and(|game| same(game.folder(), folder))
+        };
+        fit::after_games(&self.paths.state, runs).await;
     }
 
     async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {

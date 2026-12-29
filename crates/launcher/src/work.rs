@@ -911,6 +911,8 @@ impl Inner {
         if !self.starts(number, way.door.is_some()) {
             return Err(Stop::Cancelled);
         }
+        let (_, _, pack) = listed;
+        self.hands.before_start(site, &now, pack, &turn).await;
         let game = self.hands.go(set, way.address, &session).await;
         let game = game.map_err(|error| why(&error, Bytes::default()))?;
         drop(turn);
@@ -1160,6 +1162,7 @@ impl Inner {
                 }
                 if let Some(ended) = ended {
                     drop(door);
+                    inner.hands.game_ended().await;
                     inner.game_over(playing.id, ended, ran);
                     return;
                 }
