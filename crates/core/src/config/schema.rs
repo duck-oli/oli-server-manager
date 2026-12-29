@@ -56,6 +56,15 @@ const GAMEMODE: FieldKind = Choice(&[
     ("adventure", "모험"),
     ("spectator", "관전"),
 ]);
+/// Stored as 1.19 and later write them; [`OLD_LEVEL_TYPES`] are the words of
+/// the versions before, in the same order.
+const LEVEL_TYPE: FieldKind = Choice(&[
+    ("minecraft:normal", "기본"),
+    ("minecraft:flat", "평지"),
+    ("minecraft:large_biomes", "넓은 지형"),
+    ("minecraft:amplified", "증폭"),
+]);
+const OLD_LEVEL_TYPES: [&str; 4] = ["default", "flat", "largeBiomes", "amplified"];
 const COMPRESSION: FieldKind = Choice(&[
     ("deflate", "기본 (deflate)"),
     ("lz4", "빠르게 (lz4)"),
@@ -84,7 +93,7 @@ static COMMON: [Field; 11] = [
     entry("max-players", "최대 인원", "동시에 접속할 수 있는 사람 수입니다", Int { min: 1, max: 1000 }),
     entry("view-distance", "시야 거리", "높일수록 CPU와 메모리를 더 씁니다", DISTANCE),
     entry("simulation-distance", "동작 거리", "이 거리 안에서만 몹과 작물이 움직입니다", DISTANCE),
-    entry("white-list", "허용한 사람만 접속", "화이트리스트", Bool),
+    entry("white-list", "화이트리스트 사용", "허용한 사람만 접속", Bool),
     entry("online-mode", "정품 계정만 접속", "끄면 누구나 다른 사람 이름으로 들어올 수 있습니다", Bool),
     entry("pvp", "플레이어끼리 공격", "켜면 접속한 사람끼리 서로 때릴 수 있습니다", Bool),
     entry("enable-command-block", "명령 블록 사용", "명령어를 담은 블록이 작동합니다", Bool),
@@ -125,7 +134,7 @@ static OTHERS: &[Field] = &[
     entry("key-rotation-period-seconds", "암호 키 교체 간격(초)", "서버 키를 다시 만드는 최소 간격입니다. 0이면 접속마다 새로 만듭니다", COUNT),
     entry("level-name", "월드 폴더 이름", "이 이름의 월드를 엽니다. 없으면 새로 만듭니다", Text),
     entry("level-seed", "월드 시드", "새 월드의 지형을 정합니다. 비우면 무작위입니다", Text),
-    entry("level-type", "월드 종류", "새 월드에 적용됩니다. minecraft:normal은 기본, minecraft:flat은 평지입니다", Text),
+    entry("level-type", "월드 종류", "새 월드에 적용됩니다", LEVEL_TYPE),
     entry("log-ips", "접속 IP 기록", "콘솔과 기록 파일에 접속한 사람의 IP 주소를 남깁니다", Bool),
     entry("management-server-allowed-origins", "관리 연결 허용 출처", "관리 프로토콜에 접속할 수 있는 웹 주소(Origin)를 쉼표로 나눠 적습니다", Text),
     entry("management-server-enabled", "관리 연결 사용", "다른 프로그램이 서버를 관리하게 합니다(Server Management Protocol)", Bool),
@@ -221,9 +230,13 @@ static SECTIONS: [Section; 5] = [
         id: "world",
         title: "월드",
         groups: &[
-            group(None, &["allow-nether", "spawn-protection", "max-world-size", "max-build-height"]),
+            // The name is also how a world that is there is chosen.
+            group(None, &[
+                "allow-nether", "spawn-protection", "max-world-size", "max-build-height",
+                "level-name",
+            ]),
             group(Some("새 월드"), &[
-                "level-name", "level-seed", "level-type", "generate-structures", "hardcore",
+                "level-seed", "level-type", "generate-structures", "hardcore",
                 "generator-settings", "initial-enabled-packs", "initial-disabled-packs",
             ]),
         ],
@@ -323,26 +336,63 @@ fn numbered(field: &Field) -> bool {
     matches!(field.key, "difficulty" | "gamemode")
 }
 
+/// The place of the word in the world types of the versions before 1.19.
+fn old_level_type(stored: &str) -> Option<usize> {
+    OLD_LEVEL_TYPES
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case(stored))
+}
+
+/// The place of the choice a stored value means, if it is one.
+fn chosen(field: &Field, stored: &str) -> Option<usize> {
+    let Choice(choices) = field.kind else {
+        return None;
+    };
+    if field.key == "level-type" {
+        // The server reads a word without `minecraft:` as one with it.
+        let bare = |value: &str| value.strip_prefix("minecraft:") == Some(stored);
+        return old_level_type(stored).or_else(|| {
+            let mut values = choices.iter().map(|(value, _)| *value);
+            values.position(|value| value == stored || bare(value))
+        });
+    }
+    match stored.parse::<usize>() {
+        Ok(number) if numbered(field) => (number < choices.len()).then_some(number),
+        _ => choices.iter().position(|(value, _)| *value == stored),
+    }
+}
+
 /// The label of the choice a stored value means, if it is one.
 pub fn choice_label(field: &Field, stored: &str) -> Option<&'static str> {
     let Choice(choices) = field.kind else {
         return None;
     };
-    let choice = match stored.parse::<usize>() {
-        Ok(number) if numbered(field) => choices.get(number),
-        _ => choices.iter().find(|(value, _)| *value == stored),
-    };
-    choice.map(|(_, label)| *label)
+    chosen(field, stored).map(|at| choices[at].1)
 }
 
 /// What to store for the picked choice, in the form the file already uses.
 pub fn choice_to_stored(field: &Field, picked: &str, current: &str) -> String {
-    if numbered(field)
-        && current.parse::<usize>().is_ok()
-        && let Choice(choices) = field.kind
-        && let Some(number) = choices.iter().position(|(value, _)| *value == picked)
-    {
-        return number.to_string();
+    let Choice(choices) = field.kind else {
+        return picked.to_string();
+    };
+    let Some(at) = choices.iter().position(|(value, _)| *value == picked) else {
+        return picked.to_string();
+    };
+    // The same one again is no change of the file.
+    if chosen(field, current) == Some(at) {
+        return current.to_string();
+    }
+    if field.key == "level-type" && old_level_type(current).is_some() {
+        let word = OLD_LEVEL_TYPES[at];
+        let capitals = !current.bytes().any(|byte| byte.is_ascii_lowercase());
+        return if capitals {
+            word.to_ascii_uppercase()
+        } else {
+            word.to_string()
+        };
+    }
+    if numbered(field) && current.parse::<usize>().is_ok() {
+        return at.to_string();
     }
     picked.to_string()
 }
@@ -369,7 +419,7 @@ mod tests {
                 ("max-players", "최대 인원"),
                 ("view-distance", "시야 거리"),
                 ("simulation-distance", "동작 거리"),
-                ("white-list", "허용한 사람만 접속"),
+                ("white-list", "화이트리스트 사용"),
                 ("online-mode", "정품 계정만 접속"),
                 ("pvp", "플레이어끼리 공격"),
                 ("enable-command-block", "명령 블록 사용"),
@@ -420,6 +470,62 @@ mod tests {
         assert_eq!(choice_to_stored(compression, "lz4", "1"), "lz4");
         assert_eq!(choice_label(common("difficulty"), "4"), None);
         assert_eq!(choice_label(common("motd"), "1"), None);
+    }
+
+    #[test]
+    fn the_world_type_is_a_choice_in_the_words_the_file_uses() {
+        let field = field("level-type").unwrap();
+        let FieldKind::Choice(choices) = field.kind else {
+            panic!("no choice: {:?}", field.kind);
+        };
+        let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
+        assert_eq!(labels, ["기본", "평지", "넓은 지형", "증폭"]);
+        // The words of 1.19 and later, and those of the versions before.
+        for (stored, label) in [
+            ("minecraft:normal", "기본"),
+            ("minecraft:flat", "평지"),
+            ("minecraft:large_biomes", "넓은 지형"),
+            ("minecraft:amplified", "증폭"),
+            ("default", "기본"),
+            ("DEFAULT", "기본"),
+            ("flat", "평지"),
+            ("largeBiomes", "넓은 지형"),
+            ("LARGEBIOMES", "넓은 지형"),
+            ("amplified", "증폭"),
+            ("normal", "기본"),
+            ("large_biomes", "넓은 지형"),
+        ] {
+            assert_eq!(choice_label(field, stored), Some(label), "{stored}");
+        }
+        for stored in ["buffet", "minecraft:single_biome_surface", "mod:sky", ""] {
+            assert_eq!(choice_label(field, stored), None, "{stored}");
+        }
+        for (picked, current, stored) in [
+            ("minecraft:flat", "minecraft:normal", "minecraft:flat"),
+            ("minecraft:large_biomes", "default", "largeBiomes"),
+            ("minecraft:normal", "largeBiomes", "default"),
+            ("minecraft:large_biomes", "DEFAULT", "LARGEBIOMES"),
+            ("minecraft:amplified", "flat", "amplified"),
+            ("minecraft:flat", "buffet", "minecraft:flat"),
+            // The same one again is no change of the file.
+            ("minecraft:large_biomes", "LargeBiomes", "LargeBiomes"),
+            ("minecraft:normal", "normal", "normal"),
+        ] {
+            let got = choice_to_stored(field, picked, current);
+            assert_eq!(got, stored, "{picked} over {current}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_the_world_stands_above_what_is_only_for_a_new_one() {
+        let world = sections().iter().find(|s| s.id == "world").unwrap();
+        let [first, new] = world.groups else {
+            panic!("{:?}", world.groups);
+        };
+        assert_eq!(first.title, None);
+        assert!(first.keys.contains(&"level-name"));
+        assert_eq!(new.title, Some("새 월드"));
+        assert!(!new.keys.contains(&"level-name"));
     }
 
     #[test]

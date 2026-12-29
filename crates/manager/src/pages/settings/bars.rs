@@ -20,7 +20,7 @@ impl SettingsPage {
         if !self.query(cx).is_empty() {
             return None;
         }
-        let tab = self.tab(self.open.as_ref()?)?;
+        let tab = self.tab(self.open_path()?)?;
         let path = tab.file.path.clone();
         let not_ready = self.config(cx).is_some_and(|config| !config.settings_ready);
         let said = if not_ready {
@@ -97,7 +97,7 @@ impl SettingsPage {
         let unread = self
             .unread
             .as_ref()
-            .filter(|(path, _)| self.open.as_ref() == Some(path) && self.query(cx).is_empty());
+            .filter(|(path, _)| self.open_path() == Some(path) && self.query(cx).is_empty());
         let failures: Vec<String> = self
             .failures
             .iter()

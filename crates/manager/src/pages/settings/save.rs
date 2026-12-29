@@ -188,7 +188,7 @@ async fn save_text(
                         .get(path)
                         .is_some_and(|raw| raw.texts(cx).1 == text.edited);
                 let why = if as_sent {
-                    page.open = Some(path.clone());
+                    page.open = page.open_of(path);
                     format!("{}.", page.wrong_line(path, source.line, window, cx))
                 } else {
                     format!("{}번째 줄의 형식이 맞지 않습니다.", source.line)
@@ -197,7 +197,7 @@ async fn save_text(
             }
             Err(error) => {
                 if there && matches!(error, Error::ChangedOnDisk(_)) {
-                    page.open = Some(path.clone());
+                    page.open = page.open_of(path);
                     page.conflict(path);
                 }
                 page.failed(of, &text.label, &error, cx);

@@ -73,6 +73,7 @@ impl SettingsPage {
         match row.widget {
             Widget::Switch => div()
                 .flex()
+                .justify_end()
                 .child(
                     switch(control_id, name, on(typed))
                         .track_focus(&main)
@@ -83,24 +84,38 @@ impl SettingsPage {
                 let schema::FieldKind::Choice(choices) = field.kind else {
                     return div().into_any_element();
                 };
-                let mut labels: Vec<SharedString> =
-                    choices.iter().map(|(_, label)| (*label).into()).collect();
+                let was = shown(&row.value);
+                // What the file has can be none of them. It stays to be
+                // chosen again, as it is written.
+                let mut own: Vec<String> = Vec::new();
+                for value in [was.as_str(), typed] {
+                    let known = schema::choice_label(field, value).is_some();
+                    if !known && !own.iter().any(|other| other == value) {
+                        own.push(value.to_string());
+                    }
+                }
+                let labels: Vec<SharedString> = choices
+                    .iter()
+                    .map(|(_, label)| SharedString::from(*label))
+                    .chain(own.iter().map(|value| value.clone().into()))
+                    .collect();
                 let selected = match schema::choice_label(field, typed) {
                     Some(label) => labels.iter().position(|other| other.as_ref() == label),
-                    // What the file has can be none of them.
-                    None => {
-                        labels.push(typed.to_string().into());
-                        Some(labels.len() - 1)
-                    }
+                    None => own
+                        .iter()
+                        .position(|value| value == typed)
+                        .map(|at| choices.len() + at),
                 };
-                let was = shown(&row.value);
                 select(control_id, name, &labels, selected, Surface::Card)
                     .track_focus(&main)
                     .on_select(move |ix, _, cx| {
-                        let picked = choices.get(ix).map_or_else(
-                            || was.clone(),
-                            |(value, _)| schema::choice_to_stored(field, value, &was),
-                        );
+                        let picked = match choices.get(ix) {
+                            Some((value, _)) => schema::choice_to_stored(field, value, &was),
+                            None => match own.get(ix - choices.len()) {
+                                Some(value) => value.clone(),
+                                None => return,
+                            },
+                        };
                         put(picked, cx);
                     })
                     .into_any_element()
@@ -132,7 +147,7 @@ impl SettingsPage {
                 let input = self.input(path, &row.key, typed, false, window, cx);
                 let field = text_input(&input, name, Surface::Card);
                 let field = if row.widget == Widget::Number {
-                    field.narrow()
+                    field.short_at_end(size::SETTINGS_NUMBER)
                 } else if format != Format::Properties {
                     field.mono()
                 } else {
@@ -177,6 +192,7 @@ impl SettingsPage {
             Widget::Fixed => div()
                 .flex()
                 .flex_col()
+                .items_end()
                 .gap(size::FORM_GAP)
                 .child(line(part(&id, "value"), typed.to_string()))
                 .child(
@@ -192,7 +208,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .items_start()
+                    .items_end()
                     .gap(size::FORM_GAP)
                     .child(
                         div()
@@ -208,7 +224,7 @@ impl SettingsPage {
                             .when_some(why, |button, why| button.reason(why))
                             .track_focus(&main)
                             .on_click(cx.listener(move |page, _, window, cx| {
-                                page.open_tab(Some(path.clone()), window, cx);
+                                page.open_at(page.open_of(&path), window, cx);
                                 page.open_raw(path.clone(), true, window, cx);
                             })),
                     )

@@ -432,11 +432,11 @@ impl SettingsPage {
             .child(
                 div()
                     .w_full()
-                    .min_h(size::FORM_ROW)
-                    .py(size::FORM_ROW_PAD)
+                    .min_h(size::SETTINGS_ROW)
+                    .py(size::SETTINGS_ROW_PAD)
                     .flex()
                     .items_center()
-                    .gap(size::FORM_ROW_GAP)
+                    .gap(size::SETTINGS_ROW_GAP)
                     .child(
                         div()
                             .flex_1()

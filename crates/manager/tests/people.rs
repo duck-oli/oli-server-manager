@@ -1346,7 +1346,7 @@ impl Run {
 }
 
 const SWITCH: &str = "화이트리스트 사용";
-const IN_SETTINGS: &str = "허용한 사람만 접속";
+const IN_SETTINGS: &str = "화이트리스트 사용";
 const NAME: &str = "마인크래프트 이름";
 const NAME_OR_IP: &str = "이름 또는 IP";
 const REASON: &str = "이유 (안 적어도 됨)";
@@ -1979,7 +1979,7 @@ fn the_switch_waits_while_the_server_starts_and_tells_what_was_not_taken(cx: &mu
 fn an_open_settings_page_shows_what_was_switched(cx: &mut TestAppContext) {
     let run = players(cx);
     run.open_page(cx, Page::Settings);
-    run.click(cx, "게임");
+    run.click(cx, "자주 쓰는 것");
     assert!(!run.checked(cx, IN_SETTINGS));
 
     run.open_page(cx, Page::Users);
@@ -2000,7 +2000,7 @@ fn switching_behind(cx: &mut TestAppContext) -> Run {
     run.switch(cx);
     run.answer(cx, "그냥 켜기");
     run.open_page(cx, Page::Settings);
-    run.click(cx, "게임");
+    run.click(cx, "자주 쓰는 것");
     assert!(!run.checked(cx, IN_SETTINGS), "not switched yet");
     run
 }
@@ -2048,7 +2048,7 @@ fn a_server_without_the_file_is_the_same_on_both_pages(cx: &mut TestAppContext) 
     assert!(run.checked(cx, SWITCH), "the game has it on since 26.3");
 
     run.open_page(cx, Page::Settings);
-    run.click(cx, "게임");
+    run.click(cx, "자주 쓰는 것");
     assert!(run.checked(cx, IN_SETTINGS));
     run.fill(cx, "최대 인원", "30");
     run.click(cx, "저장");

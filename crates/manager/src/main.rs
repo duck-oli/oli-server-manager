@@ -7,6 +7,10 @@
 //! it running. In `--demo unsupported` its Java
 //! cannot measure the network. `--demo settings` has the settings files of the
 //! first server, and in `--demo settings-stopped` that server is off.
+//! `--demo settings-common` opens the settings page there, `-more` at its last
+//! section, `-search` with a search, `-run` at the start of the server,
+//! `-wrong` with a value that cannot be saved, `-paper` at a file of Paper and
+//! `-folded` with the menu folded.
 //!
 //! These are on the page of performance: `--demo started`, whose server was
 //! started half a minute ago; `--demo pointed`, where the mouse is on the curve of
@@ -119,7 +123,7 @@ use mcsm_manager::{
     logfile::LogFile,
     messages::kind_of,
     open_main_window,
-    pages::settings::{CopyDemo, show_copy_demo},
+    pages::settings::{CopyDemo, SettingsDemo, show_copy_demo},
     session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
@@ -264,6 +268,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "crashed" => DemoBackend::crashed_mockup(),
         "left" => DemoBackend::left_mockup(),
         "unsupported" => DemoBackend::unsupported_mockup(),
+        // The settings page of the first server, see the variants below.
+        page if page.starts_with("settings-") && page != "settings-stopped" => {
+            DemoBackend::settings_mockup()
+        }
         "settings" => DemoBackend::settings_mockup(),
         "settings-stopped" => DemoBackend::stopped_settings_mockup(),
         "installing" => DemoBackend::downloading_mockup(),
@@ -474,6 +482,18 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
     let rights = variant.starts_with("rights-").then(|| variant.to_string());
+    let server_settings = variant.starts_with("settings-") && variant != "settings-stopped";
+    let settings_demo = match variant {
+        "settings-more" => Some(SettingsDemo::More),
+        "settings-search" => Some(SettingsDemo::Search),
+        "settings-run" => Some(SettingsDemo::Run),
+        "settings-wrong" => Some(SettingsDemo::Wrong),
+        "settings-paper" => Some(SettingsDemo::Paper),
+        // What these show is of the start of the server.
+        _ if variant.starts_with("core") || variant.starts_with("copy") => Some(SettingsDemo::Run),
+        _ => None,
+    };
+    let folded = variant == "settings-folded";
     let copy = variant == "copy-refused";
     let copy_demo = match variant {
         "copy" => Some(CopyDemo::Open),
@@ -512,6 +532,22 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if pointed {
             point_at_the_cpu_curve(model, cx);
+        }
+        if let Some(demo) = settings_demo {
+            model.update(cx, |model, _| model.set_settings_demo(demo));
+        }
+        if server_settings {
+            model.update(cx, |model, cx| model.open(Page::Settings, cx));
+        }
+        if folded {
+            let model = model.clone();
+            // Once the app's settings are read, which say how the menu was.
+            cx.spawn(async move |cx| {
+                let short = Duration::from_millis(500);
+                cx.background_executor().timer(short).await;
+                cx.update(|cx| model.update(cx, |model, cx| model.toggle_fold(cx)));
+            })
+            .detach();
         }
         if copy || copy_demo.is_some() {
             model.update(cx, |model, cx| model.open(Page::Settings, cx));
