@@ -964,8 +964,10 @@ async fn a_mod_from_curseforge_and_the_same_one_from_modrinth_are_one() {
         // As the manager does it: it asks about each file before that goes in.
         let put_file = async || {
             let (contents, file) = (&world.contents, file.clone());
-            let unfit = contents.unfit_for_friends(ID, Place::Mod, file.clone());
-            assert_eq!(unfit.await.unwrap(), None);
+            let asks = contents.asks_for_friends(ID, Place::Mod, file.clone());
+            let asks = asks.await.unwrap().map(|asks| (asks.unfit, asks.replaces));
+            let there = world.friends.own(ID).unwrap();
+            assert_eq!(asks, (!file_first).then_some((false, there)));
             // Another one than the one that asked, as the manager opens one each time.
             let friends = Friends::open(&world.paths);
             friends.put_over(ID, Place::Mod, Own::File(file)).unwrap()
@@ -1030,10 +1032,10 @@ async fn a_file_that_modrinth_knows_is_not_taken_for_another_project_of_its_titl
     let listed = [of(&menu, "one", "client_only")];
     let world = World::knowing(ServerKind::Fabric, &listed).await;
     let file = world.chosen("menu.jar", &menu);
-    let unfit = world
+    let asks = world
         .contents
-        .unfit_for_friends(ID, Place::Mod, file.clone());
-    unfit.await.unwrap();
+        .asks_for_friends(ID, Place::Mod, file.clone());
+    asks.await.unwrap();
     let friends = &world.friends;
     friends.put(ID, Place::Mod, Own::File(file)).unwrap();
 

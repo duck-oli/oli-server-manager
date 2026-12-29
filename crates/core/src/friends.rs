@@ -697,7 +697,8 @@ fn order(place: Place) -> u8 {
     }
 }
 
-/// What of `chosen` a file of the host's gives way to.
+/// What of `chosen`, which knows the project of the file, a file of the host's gives way
+/// to.
 fn replaced_by(
     chosen: Chosen,
     place: Place,
@@ -716,12 +717,9 @@ fn replaced_by(
         from: AddedFrom::Web { page: None },
         mod_id: facts.id.clone().filter(|_| place == Place::Mod),
     };
-    let mut projects = chosen.projects;
-    if let Some(project) = found().get(&sha512) {
-        projects.insert(sha512.hex(), project.clone());
-    }
+    let projects = &chosen.projects;
     let own = chosen.own.into_iter();
-    own.filter(|old| is_same_thing(old, &file, &projects))
+    own.filter(|old| is_same_thing(old, &file, projects))
         .collect()
 }
 

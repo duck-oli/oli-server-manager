@@ -68,8 +68,8 @@ impl Contents {
             );
             // What friends get now, so none that is off.
             let sent = self.for_friends(id).await?;
-            let chosen = Friends::at(self.state()).chosen(id)?;
-            let is_own = |sha512: &[u8; 64]| chosen.own.iter().any(|one| one.sha512.0 == *sha512);
+            let own = Friends::at(self.state()).own(id)?;
+            let is_own = |sha512: &[u8; 64]| own.iter().any(|one| one.sha512.0 == *sha512);
             for file in sent.files.iter().filter(|file| file.place == Place::Mod) {
                 if let Source::Modrinth {
                     project, version, ..
@@ -168,7 +168,11 @@ impl Contents {
             super::found().insert(sha512, known.project.clone());
         }
         let unfit = not_for_friends(place, kind, &game, &facts, known.as_ref());
-        let chosen = Friends::at(self.state()).chosen(id)?;
+        let mut chosen = Friends::at(self.state()).chosen(id)?;
+        if let Some(known) = &known {
+            let project = known.project.clone();
+            chosen.projects.insert(sha512.hex(), project);
+        }
         let replaces = replaced_by(chosen, place, &name, sha512, &facts);
         let title = facts.name.filter(|_| place == Place::Mod).unwrap_or(name);
         let asks = unfit || !replaces.is_empty();

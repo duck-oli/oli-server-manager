@@ -1109,7 +1109,7 @@ async fn a_press_that_saw_a_size_without_the_game_agrees_to_none_with_it() {
 async fn what_goes_wrong_is_told_by_its_kind() {
     use mcsm_core::Error as Core;
     type Case = (&'static str, fn() -> Error, fn(&Failed) -> bool);
-    let cases: [Case; 12] = [
+    let cases: [Case; 13] = [
         (
             "fit",
             || Core::Offline.into(),
