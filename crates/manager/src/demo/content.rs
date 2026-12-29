@@ -670,14 +670,22 @@ fn take_back(content: &mut DemoContent, id: &str, change: &ChangeId, off: bool) 
 }
 
 impl DemoBackend {
-    pub(super) fn dropped_waiting(&self, id: &str) -> Result<()> {
+    pub(super) fn dropped_waiting(&self, id: &str) -> Fut<Result<()>> {
         self.call(Call::DropContentWaiting(id.to_string()));
-        let content = &mut self.lock().content;
-        if let Some(folder) = content.folders.get_mut(id) {
-            folder.next = None;
-        }
-        content.tell();
-        Ok(())
+        let gate = {
+            let inner = self.lock();
+            let held = inner.content.held_changes.as_ref();
+            held.map(watch::Sender::subscribe)
+        };
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        later(gate, move || {
+            let content = &mut locked(&inner).content;
+            if let Some(folder) = content.folders.get_mut(&id) {
+                folder.next = None;
+            }
+            content.tell();
+            Ok(())
+        })
     }
 
     pub(super) fn settings_of(&self, id: &str, at: &ItemId) -> Fut<Result<Option<Settings>>> {

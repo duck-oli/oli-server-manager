@@ -330,7 +330,7 @@ impl Shell {
             ),
             Question::CancelDownloads => {
                 let mut lines = vec!["새로 만들던 서버는 지웁니다.".to_string()];
-                if model.held_by_work().is_some() {
+                if model.held_by_copies().is_some() {
                     lines.push("복사는 마친 뒤에 끝냅니다.".to_string());
                 }
                 (

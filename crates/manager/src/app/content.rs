@@ -6,6 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -13,7 +14,7 @@ use std::{
 
 use gpui_kit::{Context, Task};
 use mcsm_core::{
-    Error,
+    Error, Result,
     content::{
         ChangeId, Left, Why,
         worlds::{PutWorld, World},
@@ -21,7 +22,7 @@ use mcsm_core::{
     files::RelPath,
     run::RunState,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{AppModel, Notification, Page, Question, Wanted};
@@ -104,6 +105,8 @@ pub(super) struct ContentState {
     puts: Vec<WorldPut>,
     /// How many calls that put a world in are not back, cancelled ones too.
     calls_putting: usize,
+    /// How many changes of the contents are under way.
+    changing: usize,
     /// The servers that are being given another world.
     switching: HashSet<String>,
 }
@@ -189,6 +192,53 @@ impl AppModel {
 
     pub(crate) fn content_changes(&self) -> u64 {
         self.content.changes
+    }
+
+    /// Whether the contents of a server are being changed, on whatever page.
+    pub(crate) fn changing_contents(&self) -> bool {
+        self.content.changing > 0
+    }
+
+    /// Has `work` change the contents of `server`, and Windows asked first where
+    /// it takes rights for a folder. The app waits for it: see
+    /// [`Self::holding_for_contents`].
+    pub(crate) fn change_contents<T, F>(
+        &mut self,
+        server: &str,
+        work: impl Fn() -> F + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>>
+    where
+        T: 'static,
+        F: Future<Output = Result<T>> + 'static,
+    {
+        let wanted = Wanted::Content(server.to_string());
+        let done = self.with_rights(wanted, work, cx);
+        self.holding_for_contents(done, cx)
+    }
+
+    /// Counts `work` on the contents of a server until it is over, also if the
+    /// returned task is dropped. Until then the app neither ends nor moves its
+    /// folders: what it cut off would be left half done, and a new version would
+    /// take it back while this one still carries it out.
+    pub(super) fn holding_for_contents<T: 'static>(
+        &mut self,
+        work: impl Future<Output = Result<T>> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        self.content.changing += 1;
+        let (answer, answered) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = answer.send(done);
+            let _ = this.update(cx, |model, cx| {
+                model.content.changing -= 1;
+                cx.notify();
+                model.check_quit(cx);
+            });
+        })
+        .detach();
+        cx.spawn(async move |_, _| answered.await.unwrap_or(Err(Error::Cancelled)))
     }
 
     pub fn set_content_demo(&mut self, demo: ContentDemo) {
@@ -525,6 +575,7 @@ impl AppModel {
     /// Gives up what waits for a server, and starts it.
     pub(super) fn start_without_changes(&mut self, id: &str, cx: &mut Context<Self>) {
         let dropped = self.backend.drop_content_waiting(id);
+        let dropped = self.holding_for_contents(dropped, cx);
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
             let dropped = dropped.await;
@@ -547,7 +598,7 @@ impl AppModel {
         }
         let (backend, of, back) = (self.backend.clone(), id.clone(), change.clone());
         let work = move || backend.take_back_content(&of, back.clone());
-        let taken = self.with_rights(Wanted::Content(id.clone()), work, cx);
+        let taken = self.change_contents(&id, work, cx);
         cx.spawn(async move |this, cx| {
             let taken = taken.await;
             let _ = this.update(cx, |model, cx| {

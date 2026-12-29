@@ -106,6 +106,16 @@ impl AppModel {
         if self.session {
             return None;
         }
+        // A change of the contents that is cut off is left half done.
+        let changing = self
+            .changing_contents()
+            .then_some("서버의 파일을 바꾸는 중");
+        self.held_by_copies().or(changing)
+    }
+
+    /// The copies among what holds up the end of the app: of worlds into a
+    /// server, and of a server.
+    pub(crate) fn held_by_copies(&self) -> Option<&'static str> {
         // A world that is half copied is taken away again, which takes the app.
         if self.putting_world() {
             return Some("월드를 넣는 중");

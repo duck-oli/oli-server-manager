@@ -3503,7 +3503,7 @@ impl Backend for DemoBackend {
     }
 
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
-        ready(self.dropped_waiting(id))
+        self.dropped_waiting(id)
     }
 
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {

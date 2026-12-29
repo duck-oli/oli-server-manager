@@ -489,6 +489,7 @@ impl AppModel {
         }
         self.set_pack_busy(id, true, cx);
         let dropped = self.backend.drop_content_waiting(id);
+        let dropped = self.holding_for_contents(dropped, cx);
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
             let dropped = dropped.await;
@@ -533,10 +534,14 @@ impl AppModel {
         };
         self.set_pack_busy(id, true, cx);
         let backend = self.backend.clone();
+        let dropped = drop_first.then(|| {
+            let dropped = backend.drop_content_waiting(id);
+            self.holding_for_contents(dropped, cx)
+        });
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            if drop_first {
-                if let Err(error) = backend.drop_content_waiting(&id).await {
+            if let Some(dropped) = dropped {
+                if let Err(error) = dropped.await {
                     let _ = this.update(cx, |model, cx| {
                         model.set_pack_busy(&id, false, cx);
                         model.pack_failed(&id, change.failed(), &error, cx);
