@@ -9,7 +9,7 @@ use windows_sys::Win32::Globalization::{
     CP_ACP, CP_UTF8, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
 
-/// What of the features a version file asks for there is: a server is joined at once.
+/// What of the features a version file asks for there can be: a server is joined at once.
 const FEATURE: &str = "is_quick_play_multiplayer";
 /// The Windows that is told to the rules. Rust runs on none before it.
 const WINDOWS: &str = "10.0";
@@ -64,9 +64,9 @@ struct System {
 }
 
 impl Rule {
-    /// Whether it speaks of this PC and this start. A condition that is not known does
+    /// Whether it speaks of this PC and this start, which `joins` a server. A condition that is not known does
     /// not hold.
-    fn holds(&self) -> bool {
+    fn holds(&self, joins: bool) -> bool {
         let system = self.os.as_ref().is_none_or(|os| {
             os.others.is_empty()
                 && os.name.as_ref().is_none_or(|name| name == "windows")
@@ -76,7 +76,7 @@ impl Rule {
         let features = self.features.as_ref().is_none_or(|wanted| {
             wanted
                 .iter()
-                .all(|(name, wanted)| *wanted == (name == FEATURE))
+                .all(|(name, wanted)| *wanted == (joins && name == FEATURE))
         });
         self.others.is_empty() && system && features
     }
@@ -91,20 +91,20 @@ fn is_this_windows(pattern: &str) -> bool {
 }
 
 /// Whether what has these rules applies: the last one that holds says it.
-pub(super) fn allows(rules: Option<&[Rule]>) -> bool {
+pub(super) fn allows(rules: Option<&[Rule]>, joins: bool) -> bool {
     rules.is_none_or(|rules| {
-        let last = rules.iter().rfind(|rule| rule.holds());
+        let last = rules.iter().rfind(|rule| rule.holds(joins));
         last.is_some_and(|rule| rule.action == "allow")
     })
 }
 
 /// The arguments of a list that apply.
-pub(super) fn chosen(arguments: &[Argument]) -> Vec<String> {
+pub(super) fn chosen(arguments: &[Argument], joins: bool) -> Vec<String> {
     arguments
         .iter()
         .flat_map(|argument| match argument {
             Argument::Plain(word) => vec![word.clone()],
-            Argument::Ruled { rules, value } if allows(Some(rules)) => match value {
+            Argument::Ruled { rules, value } if allows(Some(rules), joins) => match value {
                 Words::One(word) => vec![word.clone()],
                 Words::Many(words) => words.clone(),
             },
@@ -282,13 +282,13 @@ mod tests {
 
     fn allowed(rules: Value) -> bool {
         let rules: Vec<Rule> = serde_json::from_value(rules).unwrap();
-        allows(Some(&rules))
+        allows(Some(&rules), true)
     }
 
     #[test]
     fn rules_speak_of_this_windows() {
         let allow = |os: Value| json!([{"action": "allow", "os": os}]);
-        assert!(allows(None));
+        assert!(allows(None, true));
         for (os, holds) in [
             (json!({"name": "windows"}), true),
             (json!({"name": "osx"}), false),

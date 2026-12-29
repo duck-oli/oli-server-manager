@@ -19,7 +19,9 @@ use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use zeroize::Zeroizing;
 
+use crate::account::Session;
 use crate::game::{Jvm, Ready, fill};
 use crate::loaders::failed;
 use crate::{Error, Result};
@@ -43,24 +45,6 @@ const HIDDEN: &[u8] = b"***";
 /// a program that the game has opened may hold it.
 const POLL: Duration = Duration::from_millis(250);
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
-
-/// The token that lets the player join servers. It has no `Debug`, so that it is not
-/// written anywhere by accident.
-pub struct Token(String);
-
-impl Token {
-    pub fn new(token: String) -> Token {
-        Token(token)
-    }
-}
-
-/// Who plays.
-pub struct Session {
-    pub name: String,
-    /// As the services of the game write it: 32 digits.
-    pub id: String,
-    pub token: Token,
-}
 
 /// How a game ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,12 +133,14 @@ impl Start for Direct {
                 command.arg(format!("@{ARGUMENTS}"));
             }
         }
-        let token = &session.token.0;
-        let old_token = format!("token:{token}:{}", session.id);
+        let token = session.token.expose();
+        // As the services of the game write it: 32 digits.
+        let id = session.player.id.simple().to_string();
+        let old_token = Zeroizing::new(format!("token:{token}:{id}"));
         let value = |name: &str| match name {
-            "auth_player_name" => Some(session.name.as_str()),
-            "auth_uuid" => Some(session.id.as_str()),
-            "auth_access_token" => Some(token.as_str()),
+            "auth_player_name" => Some(session.player.name.as_str()),
+            "auth_uuid" => Some(id.as_str()),
+            "auth_access_token" => Some(token),
             "auth_session" => Some(old_token.as_str()),
             _ => ready.values.get(name).map(String::as_str),
         };
@@ -184,9 +170,11 @@ impl Start for Direct {
         if self.write(&note).is_err() {
             tracing::warn!("cannot note that the game runs");
         }
-        let secret = token.clone().into_bytes();
+        let secret = session.token.clone();
         // Not one of the runtime's threads, which would be waited for at the end.
-        let output = std::thread::spawn(move || copy_without(&secret, from, log, MAX_OUTPUT));
+        let output = std::thread::spawn(move || {
+            copy_without(secret.expose().as_bytes(), from, log, MAX_OUTPUT);
+        });
         Ok(Running {
             process,
             note,
@@ -209,6 +197,16 @@ pub struct Running {
 }
 
 impl Running {
+    /// The number of its process.
+    pub fn number(&self) -> u32 {
+        self.note.id.number
+    }
+
+    /// The code it ended with, `None` while it runs.
+    pub fn code(&self) -> Option<u32> {
+        self.process.ended()
+    }
+
     /// Waits for its end.
     pub async fn ended(&mut self) -> Ended {
         let code = loop {

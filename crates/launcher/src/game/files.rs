@@ -289,8 +289,8 @@ impl Library {
 
 impl Version {
     /// Makes one of the version file of the game and that of a loader. What both have is
-    /// taken from the loader's.
-    pub fn new(game: VersionFile, loader: Option<VersionFile>) -> Result<Version> {
+    /// taken from the loader's. `joins` says whether a server is joined at once.
+    pub fn new(game: VersionFile, loader: Option<VersionFile>, joins: bool) -> Result<Version> {
         let mut version = Version {
             files: Vec::new(),
             game_jar: match game.downloads.and_then(|it| it.client) {
@@ -329,7 +329,7 @@ impl Version {
         let game_arguments = game.arguments.unwrap_or_default();
         // Whole before a loader adds to it: an old version has none, and is started with
         // what the official launcher knows by itself.
-        let mut jvm = chosen(&game_arguments.jvm);
+        let mut jvm = chosen(&game_arguments.jvm, joins);
         if jvm.is_empty() {
             jvm = OLD_JVM.map(str::to_owned).to_vec();
         }
@@ -341,7 +341,7 @@ impl Version {
             main_class = loader.main_class.or(main_class);
             kind = loader.kind.or(kind);
             let loader_arguments = loader.arguments.unwrap_or_default();
-            jvm.extend(chosen(&loader_arguments.jvm));
+            jvm.extend(chosen(&loader_arguments.jvm, joins));
             arguments.push(loader_arguments);
             libraries.extend(loader.libraries.into_iter().map(|it| (it, true)));
         }
@@ -356,7 +356,7 @@ impl Version {
             return bad("it has no main class");
         }
         version.kind = kind.unwrap_or_default();
-        version.add_libraries(libraries)?;
+        version.add_libraries(libraries, joins)?;
         if let Some(log) = logging.and_then(|it| it.client) {
             if !is_plain(&log.file.id) {
                 return bad("the settings of its log have a name that leads elsewhere");
@@ -370,7 +370,7 @@ impl Version {
         version.game = line
             .iter()
             .flat_map(|line| line.split_whitespace().map(str::to_owned))
-            .chain(arguments.iter().flat_map(|it| chosen(&it.game)))
+            .chain(arguments.iter().flat_map(|it| chosen(&it.game, joins)))
             .collect();
         Ok(version)
     }
@@ -378,12 +378,12 @@ impl Version {
     /// Adds the files of `libraries`, those of the loader first. A library can bring one
     /// for the class path, one with code that is unpacked, or both; the loader's takes the
     /// place of the game's own of the same kind.
-    fn add_libraries(&mut self, libraries: Vec<(Library, bool)>) -> Result<()> {
+    fn add_libraries(&mut self, libraries: Vec<(Library, bool)>, joins: bool) -> Result<()> {
         let mut of_the_loader = HashSet::new();
         // Windows makes no difference between large and small letters.
         let mut known = HashSet::new();
         for (mut library, loader) in libraries {
-            if !allows(library.rules.as_deref()) || library.is_for_another_processor() {
+            if !allows(library.rules.as_deref(), joins) || library.is_for_another_processor() {
                 continue;
             }
             for unpacked in [false, true] {

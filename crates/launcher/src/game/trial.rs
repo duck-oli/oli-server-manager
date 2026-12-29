@@ -175,7 +175,7 @@ async fn java_finds_the_main_class_of_each_version_and_loader() {
                 game: game.to_owned(),
                 loader,
                 game_dir: root.join("games").join(&name),
-                address: "127.0.0.1:25565".parse().unwrap(),
+                address: Some("127.0.0.1:25565".parse().unwrap()),
                 memory_mb: 1024,
                 jvm: Options::OfFriend(Vec::new()),
             };

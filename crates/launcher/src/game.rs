@@ -70,8 +70,8 @@ pub struct Launch {
     /// The loader, which [`crate::loaders::ready`] has made ready in the same folder.
     pub loader: Option<LoaderVersion>,
     pub game_dir: PathBuf,
-    /// The server that is joined right away.
-    pub address: SocketAddr,
+    /// The server that is joined right away, if one is.
+    pub address: Option<SocketAddr>,
     pub memory_mb: u32,
     pub jvm: Options,
 }
@@ -223,7 +223,7 @@ impl Plan {
         if file.id != *game {
             return Err(Error::BadVersion("its file is of another version"));
         }
-        let mut version = Version::new(file, loader)?;
+        let mut version = Version::new(file, loader, launch.address.is_some())?;
         for file in &mut version.files {
             ask_for_sha1(file, job).await?;
         }
@@ -274,7 +274,10 @@ impl Plan {
             ("user_type", "msa".to_owned()),
             // The game reads it as a list.
             ("user_properties", "{}".to_owned()),
-            ("quickPlayMultiplayer", launch.address.to_string()),
+            (
+                "quickPlayMultiplayer",
+                launch.address.map(|it| it.to_string()).unwrap_or_default(),
+            ),
             ("natives_directory", at(&natives_way(&self.id))?),
             ("library_directory", at(Path::new("libraries"))?),
             ("launcher_name", APP_ID.to_owned()),
@@ -308,12 +311,14 @@ impl Plan {
 
         let mut game = version.game.clone();
         // From 1.20 on the file says how a server is joined.
-        if !game.iter().any(|word| word == "--quickPlayMultiplayer") {
+        if let Some(address) = launch.address
+            && !game.iter().any(|word| word == "--quickPlayMultiplayer")
+        {
             game.extend([
                 "--server".to_owned(),
-                launch.address.ip().to_string(),
+                address.ip().to_string(),
                 "--port".to_owned(),
-                launch.address.port().to_string(),
+                address.port().to_string(),
             ]);
         }
 

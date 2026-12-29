@@ -9,6 +9,7 @@ pub mod game;
 pub mod loaders;
 pub mod one;
 pub mod paths;
+pub mod play;
 pub mod servers;
 pub mod start;
 

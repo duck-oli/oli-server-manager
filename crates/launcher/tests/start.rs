@@ -13,9 +13,13 @@ use async_trait::async_trait;
 use mcsm_core::http::{Artifact, Fetch, Hash};
 use mcsm_core::install::Progress;
 use mcsm_launcher::Error;
+use mcsm_launcher::account::{Player, Session};
 use mcsm_launcher::game::{Home, Launch, Need, Options, Ready, need, ready};
 use mcsm_launcher::loaders::{Job, LoaderVersion, OnBytes, Outside};
-use mcsm_launcher::start::{Direct, Ended, Session, Start, Token};
+use mcsm_launcher::paths::Paths;
+use mcsm_launcher::play::{Play, Wish};
+use mcsm_launcher::start::{Direct, Ended, Start};
+use mcsm_link::{Kind, Loader, LoaderKind, Pack, ServerCard, State};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tempfile::TempDir;
@@ -204,7 +208,7 @@ impl World {
             game: game.to_owned(),
             loader: None,
             game_dir: self.game(),
-            address: "127.0.0.1:25570".parse().unwrap(),
+            address: Some("127.0.0.1:25570".parse().unwrap()),
             memory_mb: 1024,
             jvm: Options::OfFriend(Vec::new()),
         }
@@ -291,9 +295,12 @@ fn file(url: &str, bytes: &[u8]) -> Value {
 
 fn session() -> Session {
     Session {
-        name: "Friend".to_owned(),
-        id: "0123456789abcdef0123456789abcdef".to_owned(),
-        token: Token::new(TOKEN.to_owned()),
+        player: Player {
+            name: "Friend".to_owned(),
+            id: "0123456789abcdef0123456789abcdef".parse().unwrap(),
+        },
+        token: serde_json::from_value(TOKEN.into()).unwrap(),
+        unsaved: false,
     }
 }
 
@@ -1476,10 +1483,114 @@ async fn an_address_of_the_new_family_is_written_as_each_way_wants_it() {
         ("1.16.5", "--server\n::1\n--port\n25565"),
     ] {
         let mut launch = world.launch(game);
-        launch.address = "[::1]:25565".parse().unwrap();
+        launch.address = Some("[::1]:25565".parse().unwrap());
         let args = world.args(&launch).await;
         assert!(args.ends_with(told), "{args}");
     }
+}
+
+#[tokio::test]
+async fn without_an_address_no_server_is_joined() {
+    let mut world = World::with(&["26.4.1", "1.16.5"]);
+    for (game, end) in [
+        ("26.4.1", "--versionType\nrelease"),
+        ("1.16.5", "--userType\nmsa\n--versionType\nrelease"),
+    ] {
+        let mut launch = world.launch(game);
+        launch.address = None;
+        let args = world.args(&launch).await;
+        assert!(args.ends_with(end), "{args}");
+    }
+}
+
+/// A server with Fabric, as a manager tells of it.
+fn card() -> ServerCard {
+    ServerCard {
+        id: "oak".to_owned(),
+        name: "Oak".to_owned(),
+        kind: Kind::Fabric,
+        game: "26.4.1".to_owned(),
+        loader: Some(Loader {
+            kind: LoaderKind::Fabric,
+            version: Some("0.20.1".to_owned()),
+        }),
+        state: State::On,
+        online: 0,
+        address: None,
+        ports: Vec::new(),
+        list: 1,
+    }
+}
+
+fn pack() -> Pack {
+    Pack {
+        list: 1,
+        memory_mb: 1024,
+        jvm: ["-XX:+UseZGC", "-agentlib:x"].map(str::to_owned).to_vec(),
+        modpack: None,
+        files: Vec::new(),
+        left_out: 0,
+        left_out_needed: false,
+    }
+}
+
+#[tokio::test]
+async fn a_server_of_a_manager_is_played_on_with_its_loader() {
+    let world = World::with(&["26.4.1"]);
+    let profile = fabric("26.4.1");
+    // Its files are told of only now.
+    world.publish(vec![vanilla("26.4.1")]);
+    let meta = "https://meta.fabricmc.net/v2/versions/loader/26.4.1/0.20.1/profile/json";
+    world.fake.page(meta, profile.to_string());
+    let paths = Paths::under(&world.root);
+    paths.make().unwrap();
+    let play = Play::with(&paths, world.fake.clone(), world.home());
+    let (server, pack, own) = (card(), pack(), ["-XX:+UseSerialGC".to_owned()]);
+    let mut wish = Wish {
+        server: &server,
+        pack: &pack,
+        game_dir: &world.game(),
+        address: "127.0.0.1:25570".parse().unwrap(),
+        memory_mb: None,
+        jvm: None,
+    };
+    let args = || fs::read_to_string(world.game().join("args.txt")).unwrap();
+
+    world.orders("args\nexit=3");
+    let (tx, _told) = unbounded_channel();
+    let started = play.start(&wish, &session(), tx, &world.cancel).await;
+    let mut running = started.unwrap();
+    assert_ne!(running.number(), 0);
+    assert_eq!(running.ended().await, Ended::Failed { report: None });
+    assert_eq!(running.code(), Some(3));
+    let told = args();
+    assert!(
+        told.contains("\n-Xmx1024M\n-XX:+UseZGC\nnet.fabricmc."),
+        "{told}"
+    );
+    assert!(told.ends_with(QUICKLY), "{told}");
+    let jar = "versions/fabric-loader-0.20.1-26.4.1/fabric-loader-0.20.1-26.4.1.jar";
+    assert!(paths.minecraft.join(jar).is_file());
+
+    // What the friend has set takes the place of what the manager recommends, and
+    // nothing is made ready beside a game that runs.
+    wish.memory_mb = Some(512);
+    wish.jvm = Some(&own);
+    world.orders("args\nwait");
+    let (tx, _told) = unbounded_channel();
+    let ready = play.ready(&wish, tx.clone(), &world.cancel).await.unwrap();
+    let mut running = play.go(&ready, &session()).await.unwrap();
+    assert_eq!(running.code(), None);
+    let refused = play.ready(&wish, tx, &world.cancel).await.err();
+    fs::write(world.game().join("go"), "").unwrap();
+    assert_eq!(running.ended().await, Ended::Fine);
+    assert!(matches!(refused, Some(Error::GameOpen)), "{refused:?}");
+    let told = args();
+    assert!(
+        told.contains("\n-Xmx512M\n-XX:+UseSerialGC\nnet.fabricmc."),
+        "{told}"
+    );
+    assert!(play.running().is_none());
 }
 
 #[tokio::test]

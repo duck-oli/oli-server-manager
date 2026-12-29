@@ -1,0 +1,134 @@
+//! The way from a server of a manager to a running game: its loader, the files of the
+//! game, Java, and the start. What the server wants in the folder of the game is there
+//! already when this begins.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use mcsm_core::http::Http;
+use mcsm_core::install::Progress;
+use mcsm_core::java::JavaStore;
+use mcsm_link::{Pack, ServerCard};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+use crate::account::Session;
+use crate::game::{self, Home, Launch, Options, Ready};
+use crate::loaders::{self, Job, Outside, Web};
+use crate::paths::Paths;
+use crate::start::{Direct, Running, Start};
+use crate::{Error, Result};
+
+/// A server that is to be played on.
+pub struct Wish<'a> {
+    pub server: &'a ServerCard,
+    pub pack: &'a Pack,
+    /// The folder of its game, which holds what the pack asks for.
+    pub game_dir: &'a Path,
+    /// Where the game reaches the server: its own address, or the door on this PC that
+    /// leads to it.
+    pub address: SocketAddr,
+    /// What the friend has set in place of what the manager recommends.
+    pub memory_mb: Option<u32>,
+    pub jvm: Option<&'a [String]>,
+}
+
+/// Makes games ready and starts them, in the folders of the launcher.
+pub struct Play {
+    minecraft: PathBuf,
+    tmp: PathBuf,
+    notes: PathBuf,
+    home: Home,
+    outside: Arc<dyn Outside>,
+    start: Arc<dyn Start>,
+}
+
+impl Play {
+    /// With the real publishers, and with what the user's `.minecraft` has already.
+    pub fn new(paths: &Paths) -> Result<Play> {
+        let core = paths.core();
+        let web = Web {
+            http: Arc::new(Http::new(&core)?),
+            java: Arc::new(JavaStore::new(&core)),
+        };
+        let theirs = std::env::var_os("APPDATA")
+            .map(|folder| PathBuf::from(folder).join(".minecraft"))
+            .filter(|folder| folder.is_absolute() && folder.is_dir());
+        Ok(Play::with(paths, Arc::new(web), Home { theirs }))
+    }
+
+    /// With publishers that are given, for tests.
+    pub fn with(paths: &Paths, outside: Arc<dyn Outside>, home: Home) -> Play {
+        Play {
+            minecraft: paths.minecraft.clone(),
+            tmp: paths.tmp.clone(),
+            notes: paths.state.join("loaders"),
+            home,
+            outside,
+            start: Arc::new(Direct::new(&paths.state)),
+        }
+    }
+
+    /// Makes everything ready and starts the game. `tx` has to be read meanwhile, see
+    /// [`Job::tx`]. The first time takes minutes, and a session may not last that long:
+    /// then rather [`Play::ready`], a new session, and [`Play::go`].
+    pub async fn start(
+        &self,
+        wish: &Wish<'_>,
+        session: &Session,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Running> {
+        let ready = self.ready(wish, tx, cancel).await?;
+        self.go(&ready, session).await
+    }
+
+    /// The first half of [`Play::start`]. Refused while a game runs, whose files it
+    /// could change.
+    pub async fn ready(
+        &self,
+        wish: &Wish<'_>,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Ready> {
+        if self.running().is_some() {
+            return Err(Error::GameOpen);
+        }
+        let job = Job {
+            minecraft: self.minecraft.clone(),
+            tmp: self.tmp.clone(),
+            notes: self.notes.clone(),
+            outside: self.outside.clone(),
+            tx,
+            cancel: cancel.clone(),
+        };
+        let game = &wish.server.game;
+        let loader = match &wish.server.loader {
+            Some(loader) => Some(loaders::ready(game, loader, &job).await?),
+            None => None,
+        };
+        let launch = Launch {
+            game: game.clone(),
+            loader,
+            game_dir: wish.game_dir.to_path_buf(),
+            address: Some(wish.address),
+            memory_mb: wish.memory_mb.unwrap_or(wish.pack.memory_mb),
+            jvm: match wish.jvm {
+                Some(own) => Options::OfFriend(own.to_vec()),
+                None => Options::OfManager(wish.pack.jvm.clone()),
+            },
+        };
+        game::ready(&launch, &self.home, &job).await
+    }
+
+    /// The second half of [`Play::start`].
+    pub async fn go(&self, ready: &Ready, session: &Session) -> Result<Running> {
+        self.start.start(ready, session).await
+    }
+
+    /// The game that runs, also one that was started before the launcher was.
+    pub fn running(&self) -> Option<Running> {
+        self.start.running()
+    }
+}
