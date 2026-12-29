@@ -225,7 +225,7 @@ pub struct Places {
     exe: PathBuf,
     new: PathBuf,
     old: PathBuf,
-    /// Says which version is still to be taken back.
+    /// Says which exe is still to be taken back, by its hash.
     undo: PathBuf,
 }
 
@@ -317,16 +317,28 @@ impl Places {
         }
     }
 
-    /// Notes that `version`, which is in place, is to be taken back. Until it is,
-    /// a later start of the app can try again.
-    pub fn note_undo(&self, version: Version) -> Result<()> {
-        std::fs::write(&self.undo, version.to_string())
-            .map_err(|source| io_error(&self.undo, source))
+    /// Notes that the exe of `release`, which is in place, is to be taken back.
+    /// Until it is, a later start of the app can try again.
+    pub fn note_undo(&self, release: &Release) -> Result<()> {
+        std::fs::write(&self.undo, &release.sha256).map_err(|source| io_error(&self.undo, source))
     }
 
-    /// The version that is still to be taken back.
-    pub fn to_undo(&self) -> Option<Version> {
-        std::fs::read_to_string(&self.undo).ok()?.parse().ok()
+    /// Whether the exe under the name of the app is the one that is noted to be
+    /// taken back. A note of another one, such as a copy that was put there by
+    /// hand, is dropped.
+    pub fn to_undo(&self) -> bool {
+        let Ok(noted) = std::fs::read_to_string(&self.undo) else {
+            return false;
+        };
+        // Where the exe cannot be read the note stays for another time.
+        let Ok(there) = File::open(&self.exe).and_then(|exe| Hash::Sha256(noted).matches(exe))
+        else {
+            return false;
+        };
+        if !there {
+            self.keep();
+        }
+        there
     }
 
     /// Gives up taking a version back: it has come up after all, or another one is
@@ -572,18 +584,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (places, release) = put(dir.path());
         places.swap(&release).unwrap();
-        assert_eq!(places.to_undo(), None);
-        places.note_undo(release.version).unwrap();
-        assert_eq!(places.to_undo(), Some(Version(9, 0, 0)));
+        assert!(!places.to_undo());
+        places.note_undo(&release).unwrap();
+        assert!(places.to_undo());
         places.undo().unwrap();
-        assert_eq!(places.to_undo(), None);
+        assert!(!places.to_undo());
 
         // Or it has come up after all.
-        places.note_undo(release.version).unwrap();
+        places.note_undo(&release).unwrap();
         places.keep();
-        assert_eq!(places.to_undo(), None);
+        assert!(!places.to_undo());
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(left.len(), 1);
+    }
+
+    /// A copy that was put there by hand, say: of the same version, but not the
+    /// file that did not come up.
+    #[test]
+    fn another_exe_than_the_noted_one_is_not_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, release) = put(dir.path());
+        places.swap(&release).unwrap();
+        places.note_undo(&release).unwrap();
+        std::fs::write(&places.exe, "a sound one").unwrap();
+
+        assert!(!places.to_undo());
+        // And the note is gone, also for the day the noted one is back.
+        std::fs::write(&places.exe, "new").unwrap();
+        assert!(!places.to_undo());
     }
 
     #[test]

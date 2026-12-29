@@ -16,7 +16,7 @@ use std::{
 
 use mcsm_core::{
     APP_ID, Error, Result,
-    update::{Places, Release, Version},
+    update::{Places, Release},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
@@ -26,6 +26,7 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    AppModel, autostart,
     messages::kind_of,
     single::{self, Guard, Instance},
     win::wide,
@@ -216,7 +217,7 @@ fn exchange_within(
         Became::TakenBack => {
             tracing::error!(%version, "the new version did not come up and is taken back");
             // Noted first: whatever ends this process, a later start can do it.
-            if let Err(error) = places.note_undo(version) {
+            if let Err(error) = places.note_undo(&of.release) {
                 let kind = kind_of(&error);
                 tracing::warn!(kind, "cannot note that a version is to be taken back");
             }
@@ -240,29 +241,41 @@ fn exchange_within(
 }
 
 /// Takes back a version that did not come up, where that could not be done then.
-/// `own` is the version of this process, whose guard `guard` is. `None` once the
-/// one before is in place and started: this one has to end then.
-pub fn take_back_late(places: &Places, own: Version, guard: Guard) -> Option<Guard> {
-    match places.to_undo() {
-        None => Some(guard),
-        // Another one was put in its place since, which nothing is known against.
-        Some(version) if version != own => {
-            places.keep();
+/// `guard` is that of this process, which `in_tray` says was started into the
+/// tray. `None` once the one before is in place and started: this one has to end
+/// then.
+pub fn take_back_late(places: &Places, in_tray: bool, guard: Guard) -> Option<Guard> {
+    if !places.to_undo() {
+        return Some(guard);
+    }
+    match persist(|| places.undo()) {
+        Ok(()) => {
+            drop(guard);
+            start(places, back_args(in_tray));
+            None
+        }
+        Err(error) => {
+            let kind = kind_of(&error);
+            tracing::error!(kind, "the version before cannot be put back yet");
             Some(guard)
         }
-        Some(_) => match persist(|| places.undo()) {
-            Ok(()) => {
-                drop(guard);
-                start(places, &[FAILED]);
-                None
-            }
-            Err(error) => {
-                let kind = kind_of(&error);
-                tracing::error!(kind, "the version before cannot be put back yet");
-                Some(guard)
-            }
-        },
     }
+}
+
+/// What the version before is started with when it is brought back late.
+fn back_args(in_tray: bool) -> &'static [&'static str] {
+    if in_tray {
+        &[FAILED, autostart::TRAY]
+    } else {
+        &[FAILED]
+    }
+}
+
+/// Whether this start of the app has come up: the servers and the settings are
+/// read, and there is a window. A start into the tray may have none for days, and
+/// has come up without.
+pub fn has_come_up(model: &AppModel, in_tray: bool) -> bool {
+    (in_tray || model.window().is_some()) && model.loaded() && model.settings().is_some()
 }
 
 /// This version has come up well: the one before is of no more use and goes. One
@@ -443,31 +456,41 @@ mod tests {
         let before = dir.path().join("app.exe.update-old");
         assert_eq!(became, Became::Stuck);
         assert_eq!(std::fs::read(&before).unwrap(), b"old");
-        assert_eq!(of.places.to_undo(), Some(of.release.version));
+        assert!(of.places.to_undo());
 
         // At the next start, by then let go of.
         drop(held);
         let guard = first(&app);
-        let kept = take_back_late(&of.places, of.release.version, guard);
+        let kept = take_back_late(&of.places, false, guard);
         assert!(kept.is_none(), "the one before has to be started");
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
-        assert_eq!(of.places.to_undo(), None);
+        assert!(!of.places.to_undo());
         first(&app);
     }
 
     #[test]
-    fn what_was_to_be_taken_back_is_forgotten_once_another_version_is_there() {
+    fn what_was_to_be_taken_back_is_forgotten_once_another_exe_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let (exe, of) = places(dir.path());
         std::fs::write(dir.path().join("app.exe.update-old"), "older").unwrap();
-        of.places.note_undo(of.release.version).unwrap();
+        // The exe there is not the one of the release that did not come up.
+        of.places.note_undo(&of.release).unwrap();
         let guard = first(&format!("mcsm-test-{}-other", std::process::id()));
 
-        let kept = take_back_late(&of.places, "9.0.1".parse().unwrap(), guard);
+        let kept = take_back_late(&of.places, false, guard);
 
         assert!(kept.is_some());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
-        assert_eq!(of.places.to_undo(), None);
+        assert!(!of.places.to_undo());
+    }
+
+    #[test]
+    fn the_version_before_is_brought_back_into_the_tray_where_this_one_was_started_there() {
+        for in_tray in [false, true] {
+            let args = back_args(in_tray).iter().map(ToString::to_string);
+            assert_eq!(Origin::of(args.clone()), Origin::Failed);
+            assert_eq!(crate::autostart::in_tray(args), in_tray);
+        }
     }
 
     #[test]
@@ -476,12 +499,12 @@ mod tests {
         let (exe, of) = places(dir.path());
         let before = dir.path().join("app.exe.update-old");
         std::fs::write(&before, "older").unwrap();
-        of.places.note_undo(of.release.version).unwrap();
+        of.places.note_undo(&of.release).unwrap();
 
         came_up_well(&of.places);
 
         assert!(!before.exists());
-        assert_eq!(of.places.to_undo(), None);
+        assert!(!of.places.to_undo());
         assert!(exe.is_file());
     }
 

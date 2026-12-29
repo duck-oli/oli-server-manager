@@ -110,7 +110,7 @@ use mcsm_core::{
     reach::{Answer, Astray, Held, Holder, News, Proto, Wall},
     rights::{Need, Never, Use},
     run::RunState,
-    update::{Places, Version},
+    update::Places,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
@@ -246,7 +246,7 @@ fn main() {
     // Not while the version before still tries this one out: that one decides.
     let instance = match (instance, std::env::current_exe()) {
         (Some(guard), Ok(exe)) if !matches!(origin, Origin::Updated(_)) => {
-            match update::take_back_late(&Places::of(&exe), Version::own(), guard) {
+            match update::take_back_late(&Places::of(&exe), in_tray, guard) {
                 Some(guard) => Some(guard),
                 None => return,
             }
@@ -1002,7 +1002,9 @@ fn real(
     match backend {
         Ok(backend) => {
             let told = backend.armed();
-            let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
+            let first = move |model: &Entity<AppModel>, cx: &mut App| {
+                came_up(origin, in_tray, model, cx);
+            };
             let backend = Rc::new(backend);
             run(backend, in_tray, events, heard, written.clone(), first);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1015,15 +1017,14 @@ fn real(
     armed
 }
 
-/// Once this one has a window and has read the list of servers it has come up:
-/// the version before is told so where it waits, and goes.
-fn came_up(origin: Origin, model: &Entity<AppModel>, cx: &mut App) {
+/// Once this one has come up, see [`update::has_come_up`], the version before is
+/// told so where it waits, and goes.
+fn came_up(origin: Origin, in_tray: bool, model: &Entity<AppModel>, cx: &mut App) {
     model.update(cx, |model, cx| model.started_as(origin, cx));
     let said = Rc::new(Cell::new(false));
     let heard = said.clone();
     let up = move |model: &AppModel| {
-        let ready = model.window().is_some() && model.loaded() && model.settings().is_some();
-        if ready && !said.replace(true) {
+        if update::has_come_up(model, in_tray) && !said.replace(true) {
             origin.say_up();
             // Also where the process that made the exchange is gone by now.
             if let Ok(exe) = std::env::current_exe() {
