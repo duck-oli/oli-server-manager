@@ -1446,6 +1446,37 @@ async fn another_folder_has_to_be_empty_and_the_old_one_stays() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn asking_for_the_account_can_be_stopped() {
+    let world = world().await;
+    world.fake.told(|told| told.sessions.push_back(Out::NoNet));
+    world.press("lab");
+    world.until(|shown| shown.login != Login::In).await;
+    world.fake.hold("session");
+    world.work.act(&id("lab"), &Act::Again);
+    world.rest().await;
+    assert_eq!(world.now().login, Login::Checking);
+    world.work.act(&id("lab"), &Act::StopSignIn);
+    // Nobody was signed out by that, and it can be asked again.
+    assert_eq!(world.now().login, Login::Out(Some(Out::NotNow)));
+    assert!(world.now().player.is_some());
+    world.fake.let_on();
+    world.rest().await;
+    assert_eq!(world.now().login, Login::Out(Some(Out::NotNow)));
+    world.work.act(&id("lab"), &Act::Again);
+    world.until(|shown| shown.login == Login::In).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_played_on_is_not_taken_out_and_that_is_told() {
+    let world = world().await;
+    world.plays("lab").await;
+    assert!(!world.work.take_out(&id("lab"), None));
+    assert!(!world.work.take_out(&id("lab"), world.folder("lab")));
+    assert!(world.now().find(&id("lab")).is_some());
+    assert!(world.work.take_out(&id("oak"), None));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_server_that_is_taken_out_can_be_put_back() {
     let world = world().await;
     world.work.take_out(&id("lab"), None);
@@ -2108,7 +2139,7 @@ async fn what_goes_on_after_signing_in_belongs_to_one_server_and_one_press() {
         |world| world.work.act(&id("oak"), &Act::Again),
         |world| world.work.sign_out(),
         |world| world.work.cancel(),
-        |world| world.work.take_out(&id("lab"), None),
+        |world| _ = world.work.take_out(&id("lab"), None),
         |world| world.work.sign_in(),
     ];
     for (at, end) in ends.into_iter().enumerate() {

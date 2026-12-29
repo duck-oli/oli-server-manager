@@ -99,7 +99,7 @@ fn no_server(shown: &Shown) -> Nothing {
         host: [0; 32],
     };
     if shown.managers.is_empty() {
-        return says("아직 서버가 없습니다", vec![line::Act::AddLink]);
+        return says("받은 초대 링크를 누르세요", vec![line::Act::AddLink]);
     }
     let mut all = shown.managers.iter();
     if all.any(|one| one.reach == Reach::Connecting) {

@@ -25,7 +25,7 @@ use mcsm_core::{
 use mcsm_launcher::{
     Result,
     fit::{Game, Job, OnBytes, Outside, fit, plan},
-    own::{At, Bad, Change, Done, Doubt, New, Turn, Why, change},
+    own::{At, Bad, Change, Done, Doubt, Mine, New, Turn, Why, change},
     paths::Paths,
     shown::Base,
 };
@@ -337,6 +337,13 @@ fn what_does_not_fit_is_put_in_with_a_word_and_is_held_off_until_it_does() {
     assert_eq!(done.list.files[0].bad, Some(Bad::Loader("Forge")));
     assert!(!done.list.has_mods_on());
     assert_eq!(world.names("mods"), ["old.jar.disabled"]);
+    // A friend knows the names of these, and of no other.
+    let unknown = Mine {
+        bad: Some(Bad::OtherLoader),
+        ..done.list.files[0].clone()
+    };
+    let said = "이 서버에 맞지 않아 쓸 수 없습니다";
+    assert_eq!(unknown.reason().unwrap(), said);
     // The server goes over to Forge: what the friend has on is on.
     world.base.1 = loader(LoaderKind::Forge);
     let done = world.change(Change::Look);

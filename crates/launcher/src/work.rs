@@ -2637,18 +2637,19 @@ impl Desk for Work {
         self.0.hands.open_folder(&folder);
     }
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) {
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
         let Some(folder) = bin else {
-            if !self.0.is_busy(id) {
+            let can = !self.0.is_busy(id);
+            if can {
                 self.0.hide(id, true);
             }
-            return;
+            return can;
         };
         {
             // Nothing is begun there from here on.
             let mut state = lock(&self.0.state);
             if self.0.is_busy(id) || !state.to_bin.insert(id.clone()) {
-                return;
+                return false;
             }
         }
         let id = id.clone();
@@ -2660,6 +2661,7 @@ impl Desk for Work {
             });
             let _ = gone.await;
         });
+        true
     }
 
     fn put_back(&self, id: &Id) {
@@ -2712,7 +2714,13 @@ impl Desk for Work {
             return;
         };
         cancel.cancel();
-        self.0.change(|shown| shown.login = Login::Out(None));
+        self.0.change(|shown| {
+            shown.login = Login::Out(match shown.login {
+                // Who is signed in is still. Only nobody knows whether it is good.
+                Login::Checking => Some(Out::NotNow),
+                _ => None,
+            });
+        });
     }
 
     fn sign_out(&self) {

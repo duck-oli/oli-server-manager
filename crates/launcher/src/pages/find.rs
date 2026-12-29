@@ -29,7 +29,7 @@ use mcsm_ui::{
     },
     focus_mark, icon, keyed_focus,
     numbers::grouped,
-    pointer_is_back, segmented,
+    pointer_is_back, segmented, toast,
     tokens::{StyledText as _, color, radius, size, text},
     web::{self, Chosen, Offer, Pick, Web},
 };
@@ -39,7 +39,7 @@ use crate::{
     line::of_manager,
     own::List,
     pages::server::name_of,
-    parts::said,
+    parts::{picked, said},
     shell::Shell,
     shown::Id,
 };
@@ -443,9 +443,11 @@ impl Shell {
             prompt: Some("넣기".into()),
         });
         cx.spawn(async move |shell, cx| {
-            if let Ok(Ok(Some(files))) = picked.await {
-                let _ = shell.update(cx, |shell, cx| shell.put_files(&id, place, files, cx));
-            }
+            let picked = self::picked(picked.await);
+            let _ = shell.update(cx, |shell, cx| match picked {
+                Ok(files) => shell.put_files(&id, place, files, cx),
+                Err(said) => shell.say(said, cx),
+            });
         })
         .detach();
     }
@@ -571,11 +573,10 @@ impl Zone {
             prompt: Some("넣기".into()),
         });
         cx.spawn_in(window, async move |zone, cx| {
-            let picked = picked.await;
-            let _ = zone.update_in(cx, |zone, window, cx| {
-                if let Ok(Ok(Some(files))) = picked {
-                    zone.hand_over(files, window, cx);
-                }
+            let picked = self::picked(picked.await);
+            let _ = zone.update_in(cx, |zone, window, cx| match picked {
+                Ok(files) => zone.hand_over(files, window, cx),
+                Err(said) => toast(said).show(window, cx),
             });
         })
         .detach();

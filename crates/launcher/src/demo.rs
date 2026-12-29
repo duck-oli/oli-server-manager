@@ -521,6 +521,12 @@ pub const VARIANTS: &[&str] = &[
     "noname",
     "xbox",
     "nonet",
+    "notnow",
+    "asking",
+    "gamepass",
+    "noxbox",
+    "child",
+    "age",
     "first",
     "size",
     "unchecked",
@@ -536,10 +542,16 @@ pub const VARIANTS: &[&str] = &[
     "differs",
     "folder",
     "foldertaken",
+    "blocked",
+    "badfiles",
+    "oldloader",
+    "toolong",
+    "gameopen",
     "new",
     "check",
     "start",
     "starts",
+    "slow",
     "play",
     "relayed",
     "voice",
@@ -547,6 +559,8 @@ pub const VARIANTS: &[&str] = &[
     "quit",
     "crash",
     "crash-off",
+    "graphics",
+    "memory",
     "shutout",
     "stopped",
     "off",
@@ -606,6 +620,7 @@ pub const VARIANTS: &[&str] = &[
     "mine-many",
     "mine-crash",
     "listing",
+    "unlisted",
     "find",
     "find-adding",
     "find-none",
@@ -640,6 +655,15 @@ fn of_variant(variant: &str) -> Shown {
         "noname" => out(it, Login::Out(Some(Out::NoName))),
         "xbox" => out(it, Login::Out(Some(Out::XboxRefused))),
         "nonet" => it.login = Login::Out(Some(Out::NoNet)),
+        "notnow" => it.login = Login::Out(Some(Out::NotNow)),
+        "asking" => it.login = Login::Checking,
+        "gamepass" => {
+            out(it, Login::Out(Some(Out::NotOwned)));
+            it.helped = true;
+        }
+        "noxbox" => out(it, Login::Out(Some(Out::NoXbox))),
+        "child" => out(it, Login::Out(Some(Out::Child))),
+        "age" => out(it, Login::Out(Some(Out::Age))),
         "first" => not_fetched(it),
         "size" => {
             not_fetched(it);
@@ -675,10 +699,19 @@ fn of_variant(variant: &str) -> Shown {
         "differs" => failed(it, Failed::Differs("fabric-loader-0.19.2.jar".into())),
         "folder" => failed(it, Failed::Folder),
         "foldertaken" => failed(it, Failed::FolderTaken),
+        "blocked" => failed(it, Failed::Blocked),
+        "badfiles" => failed(it, Failed::Files),
+        "oldloader" => failed(it, Failed::LoaderTooOld),
+        "toolong" => failed(it, Failed::TooLong),
+        "gameopen" => failed(it, Failed::GameOpen),
         "new" => new_mod(it),
         "check" => doing(it, "lab", Step::Checking),
         "start" => doing(it, "lab", Step::Preparing),
         "starts" => doing(it, "lab", Step::Starting),
+        "slow" => {
+            doing(it, "lab", Step::Starting);
+            it.doing.as_mut().expect("it is there").slow = true;
+        }
         "play" | "quit" => _ = playing(it, "lab"),
         "relayed" => {
             reach(it, Reach::There { relayed: true });
@@ -687,6 +720,8 @@ fn of_variant(variant: &str) -> Shown {
         "voice" => playing(it, "lab").taken = Some(Some("discord.exe".into())),
         "voice-unnamed" => playing(it, "lab").taken = Some(None),
         "crash" => failed(it, Failed::Crash),
+        "graphics" => failed(it, Failed::Graphics),
+        "memory" => failed(it, Failed::Memory),
         "crash-off" => {
             state(it, State::Off);
             failed(it, Failed::Crash);
@@ -769,6 +804,10 @@ fn of_variant(variant: &str) -> Shown {
         }
         // The list of the server is still to come.
         "listing" => (of(it).pack, of(it).files) = (None, Files::Unknown),
+        "unlisted" => {
+            (of(it).pack, of(it).files) = (None, Files::Unknown);
+            reach(it, Reach::Away);
+        }
         "find-adding" => {
             of(it).mine = my_mods().into();
             of(it).adding = Some("xaeros-minimap".into());
@@ -914,9 +953,12 @@ impl Desk for Demo {
             Act::Cancel => self.cancel(),
             Act::Update | Act::UpdateAgain => self.update(),
             Act::StopUpdate => self.stop_update(),
-            Act::StopSignIn | Act::OtherAccount | Act::OpenProfile | Act::OpenXbox => {
-                self.act_on_account(act);
-            }
+            Act::StopSignIn
+            | Act::OtherAccount
+            | Act::OpenProfile
+            | Act::OpenXbox
+            | Act::OpenFamily
+            | Act::GamePass => self.act_on_account(act),
             Act::OpenPage => self.change(|shown| by_hand(shown, Some(Stage::Waiting))),
             Act::PutIn => self.put_in(id, None),
             Act::Again => self.reach_again(id.host),
@@ -928,7 +970,9 @@ impl Desk for Demo {
         match act {
             Act::StopSignIn => self.stop_sign_in(),
             Act::OtherAccount => self.sign_in(),
-            Act::OpenProfile | Act::OpenXbox => self.change(|shown| shown.helped = true),
+            Act::OpenProfile | Act::OpenXbox | Act::OpenFamily | Act::GamePass => {
+                self.change(|shown| shown.helped = true)
+            }
             _ => {}
         }
     }
@@ -1054,7 +1098,7 @@ impl Desk for Demo {
 
     fn open_folder(&self, _: &Id) {}
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) {
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
         self.change(|shown| {
             let servers = &mut shown.managers[0].servers;
             servers.retain(|server| server.id != id.server);
@@ -1062,6 +1106,7 @@ impl Desk for Demo {
         if bin.is_some() {
             self.tell("게임 폴더를 휴지통으로 보냈습니다", false, None);
         }
+        true
     }
 
     fn put_back(&self, _: &Id) {
@@ -1187,6 +1232,7 @@ mod tests {
                 "mine-only",
                 "mine-many",
                 "listing",
+                "unlisted",
             ];
             let begins = ["find", "app-", "none-"];
             !elsewhere.contains(variant) && !begins.iter().any(|one| variant.starts_with(one))

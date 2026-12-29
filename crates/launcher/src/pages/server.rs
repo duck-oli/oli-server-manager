@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Pixels, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::update::RELEASES;
@@ -22,7 +22,7 @@ use crate::{
     app::{Page, Tab},
     line::{Act, Big, Line, Mark, line, so_far},
     pages::{contents::Contents, find::Finding, own::Settings},
-    parts::{beside, chip, cut, header, room, state_of},
+    parts::{beside, chip, cut, header, picked, room, state_of},
     rail::key,
     shell::{Shell, go_on_at},
     shown::Id,
@@ -39,6 +39,9 @@ pub(crate) struct Server {
     /// Of the button that opens the finding.
     pub(crate) find: FocusHandle,
     pub(crate) settings: Settings,
+    /// The record of a game that is being read, and for which button. Let go, it is not
+    /// waited for any more.
+    reads: Option<(Id, Act, Task<()>)>,
 }
 
 impl Server {
@@ -51,6 +54,7 @@ impl Server {
             finding: None,
             find: cx.focus_handle(),
             settings: Settings::default(),
+            reads: None,
         }
     }
 }
@@ -329,6 +333,14 @@ impl Shell {
             Some(sign) => shown.icon(sign),
             None => shown,
         };
+        // One record is read at a time.
+        let reads = self.server.reads.as_ref().filter(|(of, ..)| of == id);
+        let shown = match (&act, reads) {
+            (Act::CopyLog | Act::ShowLog, Some((_, by, _))) => shown
+                .turns(act == *by, "기록을 읽는 중")
+                .disabled(act != *by),
+            _ => shown,
+        };
         let id = id.clone();
         shown
             .on_click(cx.listener(move |shell, event, window, cx| {
@@ -351,11 +363,11 @@ impl Shell {
                 toast("닉네임을 복사했습니다").show(window, cx);
             }
             Act::PickFile => self.pick_file(id, cx),
-            Act::CopyLog => self.read_log(id, window, cx, |log, window, cx| {
+            Act::CopyLog => self.read_log(id, act, window, cx, |log, window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(log));
-                toast("기록을 복사했습니다").show(window, cx);
+                toast("기록을 복사했습니다. 서버 주인에게 보내 주세요").show(window, cx);
             }),
-            Act::ShowLog => self.read_log(id, window, cx, show_log),
+            Act::ShowLog => self.read_log(id, act, window, cx, show_log),
             Act::GetSetup => cx.open_url(RELEASES),
             Act::ChangeFolder => {
                 // Where it is told why a folder cannot be the one.
@@ -375,34 +387,50 @@ impl Shell {
             prompt: Some("고르기".into()),
         });
         let (desk, id) = (self.launcher.read(cx).desk().clone(), id.clone());
-        cx.spawn(async move |_, _| {
-            if let Ok(Ok(Some(files))) = picked.await
-                && let Some(file) = files.into_iter().next()
-            {
-                desk.put_in(&id, Some(file));
+        cx.spawn(async move |shell, cx| match self::picked(picked.await) {
+            Ok(files) => {
+                if let Some(file) = files.into_iter().next() {
+                    desk.put_in(&id, Some(file));
+                }
             }
+            Err(said) => _ = shell.update(cx, |shell, cx| shell.say(said, cx)),
         })
         .detach();
     }
 
     fn read_log(
-        &self,
+        &mut self,
         id: &Id,
+        act: &Act,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(String, &mut Window, &mut App) + 'static,
     ) {
-        let (desk, id) = (self.launcher.read(cx).desk().clone(), id.clone());
-        cx.spawn_in(window, async move |shell, cx| {
-            let log = desk.log(&id).await;
+        let (desk, of) = (self.launcher.read(cx).desk().clone(), id.clone());
+        let sends = *act == Act::CopyLog;
+        let task = cx.spawn_in(window, async move |shell, cx| {
+            let log = match sends {
+                true => desk.log_to_send(&of).await,
+                false => desk.log(&of).await,
+            };
             let _ = shell.update_in(cx, |shell, window, cx| {
+                cx.notify();
+                if let Some((_, _, task)) = shell.server.reads.take() {
+                    // It is this one, which is at its end.
+                    task.detach();
+                }
                 // The friend may be elsewhere by now.
-                if *shell.launcher.read(cx).page() == Page::Server(id) {
-                    then(log, window, cx);
+                if *shell.launcher.read(cx).page() != Page::Server(of) {
+                    return;
+                }
+                match log.is_empty() {
+                    true => toast("기록이 없습니다").show(window, cx),
+                    false => then(log, window, cx),
                 }
             });
-        })
-        .detach();
+        });
+        self.server.reads = Some((id.clone(), act.clone(), task));
+        cx.notify();
     }
 
     fn server_tabs(

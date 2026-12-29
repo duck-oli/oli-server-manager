@@ -65,6 +65,7 @@ impl Shell {
         let name = shown.player.as_ref().map(|player| player.name.clone());
         let mut fails = false;
         let mut controls = Vec::new();
+        let mut off = None;
         let who = match of_account(shown) {
             None => {
                 let why = if shown.playing.is_some() {
@@ -79,6 +80,7 @@ impl Shell {
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.launcher.read(cx).desk().sign_out();
                     }));
+                off = why;
                 let out = match why {
                     Some(why) => out.reason(why),
                     None => out,
@@ -116,7 +118,9 @@ impl Shell {
         };
         let who =
             caption(said("account-name", who)).when(fails, |this| this.text_color(color::FAIL));
-        setting(said("account", "계정"), [who], Some(beside(controls)))
+        let why = off.map(|why| caption(said("sign-out-why", why)));
+        let under = [who].into_iter().chain(why);
+        setting(said("account", "계정"), under, Some(beside(controls)))
     }
 
     fn version_row(&self, cx: &mut Context<Self>) -> gpui_kit::Div {

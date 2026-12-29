@@ -84,8 +84,9 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved;
     fn open_folder(&self, id: &Id);
     /// Takes the server out of the list. `bin` is the folder of its game that the friend
-    /// was asked about, to go to the Recycle Bin: that one, or none.
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>);
+    /// was asked about, to go to the Recycle Bin: that one, or none. `false` where nothing
+    /// is done, as something goes on for it.
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool;
     fn put_back(&self, id: &Id);
 
     async fn add(&self, invite: Invite) -> Result<()>;

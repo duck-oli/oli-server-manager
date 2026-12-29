@@ -120,12 +120,12 @@ fn ones_own_stands_above_what_the_server_has(cx: &mut TestAppContext) {
     let own = named(&run, cx, "내가 넣은 것").top();
     let servers = named(&run, cx, "서버").top();
     let (mine, of_it) = (
-        named(&run, cx, "미니맵.jar").top(),
+        named(&run, cx, "미니맵").top(),
         named(&run, cx, "Mod Menu").top(),
     );
     assert!(own < mine && mine < servers && servers < of_it);
     let run = launch(cx, "ready");
-    assert!(run.shows(cx, "겨울도우미.jar"));
+    assert!(run.shows(cx, "겨울도우미"));
     assert!(!run.shows(cx, "내가 넣은 것"));
 }
 
@@ -156,7 +156,7 @@ fn the_list_stays_where_it_is_when_something_comes_in_above(cx: &mut TestAppCont
     run.click(cx, "되돌리기");
     run.wait(cx, 1000);
     run.step(cx, |_, _| ());
-    assert!(!run.shows(cx, "new.jar"));
+    assert!(!run.names(cx).iter().any(|name| name == "new"));
     assert_eq!(named(&run, cx, "Mod 280").top(), before);
 }
 
@@ -172,11 +172,11 @@ fn the_keyboard_stays_in_the_list_when_its_line_goes(cx: &mut TestAppContext) {
     let run = small(cx, "mine-many");
     tab_to(&run, cx, "모드 목록");
     run.press(cx, "down");
-    use_with_the_keyboard(&run, cx, "내 모드 2.jar 메뉴");
+    use_with_the_keyboard(&run, cx, "내 모드 2 메뉴");
     run.press(cx, "end");
     run.press(cx, "enter");
     assert_eq!(run.asked(), ["take out mine 내 모드 2.jar"]);
-    assert!(!run.shows(cx, "내 모드 2.jar 메뉴"));
+    assert!(!run.shows(cx, "내 모드 2 메뉴"));
     assert!(focused(&run, cx, "모드 목록"));
     // It is seen where the keyboard is, though it stands at no line.
     let area = of_id(&run, cx, "contents-area");
@@ -221,7 +221,7 @@ fn a_button_of_a_line_keeps_the_keyboard_where_the_line_goes(cx: &mut TestAppCon
     let run = small(cx, "mine-many");
     tab_to(&run, cx, "모드 목록");
     run.press(cx, "down");
-    let button = "내 모드 2.jar 메뉴";
+    let button = "내 모드 2 메뉴";
     tab_to(&run, cx, button);
     drop_on(&run, cx, "contents-area", &["가.jar"]);
     assert!(focused(&run, cx, button));
@@ -317,7 +317,7 @@ fn the_line_around_a_row_of_home_is_inside_the_row(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_tile_has_the_colour_of_its_name(cx: &mut TestAppContext) {
     let run = launch(cx, "ready");
-    let row = named(&run, cx, "겨울도우미.jar");
+    let row = named(&run, cx, "겨울도우미");
     // As on the page 런처 of the manager.
     let green = grounds(&run, cx, color::SERVER_TILES[3]);
     assert!(green.iter().any(|tile| is_within(*tile, row)), "{green:?}");

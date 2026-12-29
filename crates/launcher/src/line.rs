@@ -300,7 +300,7 @@ pub fn of_account(shown: &Shown) -> Option<Line> {
         }
         Login::Checking => {
             let line = Line::new(Big::Busy("확인하는 중"), "로그인 확인하는 중");
-            return Some(line.mark(Mark::Turns));
+            return Some(line.mark(Mark::Turns).acts([Act::StopSignIn]));
         }
         Login::Out(out) => out,
     };

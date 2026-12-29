@@ -417,6 +417,9 @@ fn signing_in_has_a_line_for_each_way_it_can_end() {
     }
     let text = "인터넷이 안 돼 로그인을 확인할 수 없습니다";
     out(Some(Out::NoNet)).says(Big::Dead, text, "", &["다시 시도"]);
+    let asks = put().login(Login::Checking);
+    let text = "로그인 확인하는 중";
+    asks.says(Big::Busy("확인하는 중"), text, "", &["취소"]);
     // The net is there, and the service has no time.
     let text = "로그인을 확인할 수 없습니다";
     out(Some(Out::NotNow)).says(Big::Dead, text, "", &["다시 시도"]);
