@@ -860,13 +860,27 @@ impl Hands for Real {
     }
 
     fn open_folder(&self, folder: &Path) {
-        // One that is not made yet is looked for in the one it comes into.
-        if let Some(folder) = folder.ancestors().find(|folder| folder.is_dir()) {
+        explore(folder, Path::is_dir, |folder| open("explore", folder));
+    }
+}
+
+/// Has Windows show a folder with `open`, or the nearest one above it that `is_there`:
+/// one that is not made yet is looked for in the one it comes into. All of it on a
+/// thread of its own: a drive that is gone can take long to say so, and whoever asks
+/// is the window.
+fn explore(
+    folder: &Path,
+    is_there: impl Fn(&Path) -> bool + Send + 'static,
+    open: impl FnOnce(&str) + Send + 'static,
+) {
+    let folder = folder.to_path_buf();
+    std::thread::spawn(move || {
+        if let Some(folder) = folder.ancestors().find(|folder| is_there(folder)) {
             // Without the stroke Windows takes a program of the same name for what is
             // meant.
-            shell("explore", &format!("{}\\", folder.display()));
+            open(&format!("{}\\", folder.display()));
         }
-    }
+    });
 }
 
 /// Where a server is that answers at its address.
@@ -890,31 +904,69 @@ async fn answering(address: &str) -> Option<SocketAddr> {
 
 /// Has Windows open something, on a thread of its own as that can take a while.
 fn shell(verb: &'static str, what: &str) {
+    let what = what.to_string();
+    std::thread::spawn(move || open(verb, &what));
+}
+
+/// Has Windows open something, and waits for that.
+fn open(verb: &str, what: &str) {
     let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
     let (verb, what) = (wide(verb), wide(what));
-    std::thread::spawn(move || {
-        let none: *const u16 = std::ptr::null();
-        let how = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
-        // SAFETY: both strings end in a zero and outlive the call. What opens a page
-        // may want COM, which is begun and ended on this thread alone.
-        unsafe {
-            let begun = CoInitializeEx(none.cast(), how) >= 0;
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                what.as_ptr(),
-                none,
-                none,
-                SW_SHOWNORMAL,
-            );
-            if begun {
-                CoUninitialize();
-            }
+    let none: *const u16 = std::ptr::null();
+    let how = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
+    // SAFETY: both strings end in a zero and outlive the call. What opens a page
+    // may want COM, which is begun and ended on this thread alone.
+    unsafe {
+        let begun = CoInitializeEx(none.cast(), how) >= 0;
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            what.as_ptr(),
+            none,
+            none,
+            SW_SHOWNORMAL,
+        );
+        if begun {
+            CoUninitialize();
         }
-    });
+    }
 }
 
 /// Takes the lock of something no one could have left half done.
 pub(crate) fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::thread::current;
+
+    use super::*;
+
+    /// A drive that is gone can take long to say so, and the window stands still until
+    /// then: a click asks the disk nothing on its own thread.
+    #[test]
+    fn a_folder_is_looked_for_and_opened_off_the_thread_that_asks() {
+        let (tell, told) = channel();
+        let asked = tell.clone();
+        let is_there = move |folder: &Path| {
+            asked
+                .send((current().id(), folder.display().to_string()))
+                .unwrap();
+            folder == Path::new(r"X:\games")
+        };
+        let open = move |folder: &str| tell.send((current().id(), folder.to_string())).unwrap();
+        explore(Path::new(r"X:\games\lab\mods"), is_there, open);
+        let said: Vec<_> = told.iter().collect();
+        let folders: Vec<&str> = said.iter().map(|(_, folder)| &**folder).collect();
+        let all = [
+            r"X:\games\lab\mods",
+            r"X:\games\lab",
+            r"X:\games",
+            r"X:\games\",
+        ];
+        assert_eq!(folders, all);
+        assert!(said.iter().all(|(thread, _)| *thread != current().id()));
+    }
 }
