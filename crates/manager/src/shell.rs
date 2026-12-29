@@ -771,11 +771,15 @@ impl Shell {
         };
 
         div()
+            .id("page-head")
+            .test_support()
             .flex()
             .flex_none()
             .justify_between()
             .items_center()
             .gap(size::HEADER_GAP)
+            // As high as its buttons where it has none, so that no page jumps.
+            .min_h(size::CONTROL)
             .mb(size::HEADER_BELOW)
             .child(
                 div()

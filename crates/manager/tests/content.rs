@@ -3582,28 +3582,26 @@ fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn the_source_switch_ends_at_the_same_edge_on_the_page_of_modpacks(cx: &mut TestAppContext) {
+fn the_source_switch_stands_at_the_same_place_on_the_page_of_modpacks(cx: &mut TestAppContext) {
     let run = finding(cx);
-    let end = |cx: &mut TestAppContext| {
-        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds().right())
+    let place = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds())
     };
-    let here = end(cx);
+    let here = place(cx);
     cx.update(|cx| {
         run.model
             .update(cx, |model, cx| model.open(Page::AddServer, cx))
     });
     cx.run_until_parked();
     run.click(cx, "모드팩");
-    assert_eq!(end(cx), here);
+    assert_eq!(place(cx), here);
 }
 
 const LOOKING: &str = "찾는 중";
 const FETCHING: &str = "더 가져오는 중";
 
 #[gpui_kit::test]
-fn a_search_under_way_is_told_and_what_was_found_before_cannot_be_chosen(
-    cx: &mut TestAppContext,
-) {
+fn a_search_under_way_is_told_and_what_was_found_before_cannot_be_chosen(cx: &mut TestAppContext) {
     let run = finding(cx);
     assert!(!run.has(cx, LOOKING));
     run.backend.hold_content_searches();

@@ -2259,3 +2259,16 @@ fn every_page_without_a_menu_has_a_round_corner(cx: &mut TestAppContext) {
     run.click(cx, "참나무 마을, 꺼짐");
     assert_eq!(page_corner(&run, cx), None, "the menu is there");
 }
+
+#[gpui_kit::test]
+fn the_head_of_a_page_without_buttons_is_as_high_as_one_with_them(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    let heights = [Page::Home, Page::AddServer, Page::AppSettings].map(|page| {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+        run.step(cx, |window, _| {
+            window.find("page-head").bounds().size.height
+        })
+    });
+    assert_eq!(heights, [size::CONTROL; 3]);
+}
