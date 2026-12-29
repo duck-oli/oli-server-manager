@@ -2371,3 +2371,61 @@ fn a_name_that_is_looked_for_first_says_that_it_is(cx: &mut TestAppContext) {
     run.later(cx, 500);
     assert!(!run.has(cx, "찾는 중"));
 }
+
+#[gpui_kit::test]
+fn the_choice_with_the_keyboard_is_in_sight_in_a_line_taller_than_the_list(
+    cx: &mut TestAppContext,
+) {
+    let run = files(cx);
+    let shared = ["a-shared-folder-with-a-really-long-name-that-goes-on-and-on-and-on"; 30];
+    let shared = shared.join("\\");
+    let path = |first: &str| format!(r"D:\{first}\{shared}\eula.txt");
+    run.drop_paths(cx, &[&path("one"), &path("two")]);
+    let names = ["one", "two"].map(|first| format!("eula.txt, {first}\\{shared} 폴더"));
+    let mut reached = 0;
+    for _ in 0..12 {
+        run.press(cx, "tab");
+        let seen = run.step(cx, |window, _| {
+            let list = window.find("taken").bounds();
+            let from = window.find(("files-from", 0usize)).bounds();
+            assert!(from.size.height > list.size.height, "{from:?}");
+            names.iter().enumerate().find_map(|(ix, name)| {
+                let choice = window.find_by_label(&format!("둘 다 두기, {name}"));
+                (choice.focused() == Some(true)).then(|| (ix, list, choice.bounds()))
+            })
+        });
+        let Some((ix, list, choice)) = seen else {
+            continue;
+        };
+        assert!(
+            choice.top() >= list.top() && choice.bottom() <= list.bottom(),
+            "row {ix}: {choice:?} in {list:?}"
+        );
+        reached |= 1 << ix;
+    }
+    assert_eq!(reached, 3, "both lines were reached");
+}
+
+#[gpui_kit::test]
+fn a_search_that_was_broken_off_is_asked_again(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "이름으로 찾기");
+    run.type_text(cx, "paper");
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    run.later(cx, 500);
+    run.backend.mend_server(OAK);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    run.later(cx, 500);
+
+    assert!(!run.has(cx, "찾는 중"));
+    assert!(
+        run.file_calls()
+            .iter()
+            .any(|call| matches!(call, FileCall::Search(_))),
+        "{:?}",
+        run.file_calls()
+    );
+}

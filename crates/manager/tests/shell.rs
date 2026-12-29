@@ -2594,3 +2594,20 @@ fn a_page_without_a_server_comes_up_too(cx: &mut TestAppContext) {
     cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
     assert_eq!(first, top(cx) + mcsm_ui::tokens::size::ARRIVE);
 }
+
+#[gpui_kit::test]
+fn a_page_without_a_server_stands_in_the_middle(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    for page in [Page::Home, Page::Overview] {
+        run.model.update(cx, |model, cx| model.open(page, cx));
+        cx.run_until_parked();
+        let (words, height) = run.step(cx, |window, _| {
+            let words = window.find("empty").bounds();
+            (words.center().y, window.viewport_size().height)
+        });
+        assert!(
+            (words - height / 2.).abs() < height / 6.,
+            "{page:?}: {words:?} of {height:?}"
+        );
+    }
+}

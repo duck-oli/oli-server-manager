@@ -14,9 +14,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, AsyncWindowContext, Context, FocusHandle, InteractiveElement as _,
-    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, component::input::InputEvent, div,
+    App, AppContext as _, AsyncWindowContext, Bounds, Context, FocusHandle,
+    InteractiveElement as _, ParentElement as _, Pixels, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    base::ElementExt as _, component::input::InputEvent, div, point,
 };
 use mcsm_core::{
     Error, Result,
@@ -248,6 +249,25 @@ struct Choice {
     /// any of them, by the long name of a short one, which cannot replace.
     source: Option<usize>,
     name: String,
+}
+
+/// Scrolls `list` until `part`, with the line of the focus around it, is in it.
+fn bring_in(list: &ScrollHandle, part: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let (view, part) = (
+        list.bounds(),
+        part.dilate(size::FOCUS_LINE + size::FOCUS_GAP),
+    );
+    let by = if part.top() < view.top() {
+        view.top() - part.top()
+    } else if part.bottom() > view.bottom() {
+        view.bottom() - part.bottom()
+    } else {
+        return;
+    };
+    let offset = list.offset();
+    list.set_offset(point(offset.x, offset.y + by));
+    // What was laid out for this frame does not show it yet.
+    window.defer(cx, |window, _| window.refresh());
 }
 
 fn named(source: &Path) -> String {
@@ -1273,6 +1293,9 @@ impl FilesPage {
         let scroll = ScrollHandle::new();
         let lines_of: Rc<[FocusHandle]> = rows.iter().map(|_| cx.focus_handle()).collect();
         let stood = Cell::new(None);
+        // The line whose choice is still to be brought into sight: a line can
+        // be taller than the list.
+        let sought = Rc::new(Cell::new(None));
         dialog("같은 이름이 있습니다. 어떻게 넣을까요?")
             .body(move |window, cx| {
                 let focused = lines_of
@@ -1283,6 +1306,7 @@ impl FilesPage {
                     && window.last_input_was_keyboard()
                 {
                     scroll.scroll_to_item(at);
+                    sought.set(Some(at));
                 }
                 let lines = rows.iter().enumerate().map(|(ix, (name, from))| {
                     let (picked, rows) = (shown.clone(), Rc::clone(&rows));
@@ -1292,6 +1316,7 @@ impl FilesPage {
                         Some(from) => format!("{name}, {from}"),
                         None => name.clone(),
                     };
+                    let (sought, scroll) = (sought.clone(), scroll.clone());
                     div()
                         .track_focus(&lines_of[ix])
                         .flex()
@@ -1312,21 +1337,30 @@ impl FilesPage {
                                 })),
                         )
                         .child(
-                            segmented(("choice", ix), &["둘 다 두기", "바꾸기"], replace)
-                                .of(of)
-                                .on_select(move |option, window, _| {
-                                    let mut picked = picked.borrow_mut();
-                                    picked[ix] = option == 1;
-                                    // Only one of a name can take its place.
-                                    if option == 1 {
-                                        let name = &rows[ix].0;
-                                        for (other, row) in rows.iter().enumerate() {
-                                            if other != ix && same_name(&row.0, name) {
-                                                picked[other] = false;
+                            div()
+                                .child(
+                                    segmented(("choice", ix), &["둘 다 두기", "바꾸기"], replace)
+                                        .of(of)
+                                        .on_select(move |option, window, _| {
+                                            let mut picked = picked.borrow_mut();
+                                            picked[ix] = option == 1;
+                                            // Only one of a name can take its place.
+                                            if option == 1 {
+                                                let name = &rows[ix].0;
+                                                for (other, row) in rows.iter().enumerate() {
+                                                    if other != ix && same_name(&row.0, name) {
+                                                        picked[other] = false;
+                                                    }
+                                                }
                                             }
-                                        }
+                                            window.refresh();
+                                        }),
+                                )
+                                .on_prepaint(move |bounds, window, cx| {
+                                    if sought.get() == Some(ix) {
+                                        sought.set(None);
+                                        bring_in(&scroll, bounds, window, cx);
                                     }
-                                    window.refresh();
                                 }),
                         )
                 });
