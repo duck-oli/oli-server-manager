@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{
     Badge, BtnStyle, Dot, IconName, Rise as _, WindowButtons, arriving, button, card, dialog,
-    glide, icon_button, nav_item, nav_menu, status_dot,
+    glide, icon_button, nav_item, nav_menu, spinner, status_dot,
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
@@ -90,6 +90,25 @@ pub(crate) fn line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> i
         .aria_label(text.clone())
         // Read as it is written, and wrapped between its words.
         .child(whole_words(text))
+}
+
+/// The ring of a wait whose length nobody knows, with what goes on.
+pub(crate) fn waiting(id: &'static str, said: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(size::CHIP_GAP)
+        .text_color(color::DIM)
+        .child(spinner())
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Status)
+                .aria_label(said)
+                .child(said),
+        )
 }
 
 pub(crate) fn kind_name(kind: ServerKind) -> &'static str {
@@ -868,7 +887,7 @@ impl Shell {
             .pb(size::PAGE_PAD_BOTTOM);
 
         if nothing_yet {
-            return main;
+            return main.child(waiting("starting", "불러오는 중").flex_1());
         }
         if none {
             let to_add = self.model.clone();

@@ -2509,3 +2509,14 @@ fn a_server_that_is_new_in_the_list_of_the_running_fades_in(cx: &mut TestAppCont
     rest(cx);
     assert!(!asks_for_frames(cx));
 }
+
+#[gpui_kit::test]
+fn the_start_says_that_it_reads_while_it_does(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::mockup());
+    backend.hold_list();
+    let run = launch_on(cx, backend.clone());
+    assert!(run.has(cx, "불러오는 중"));
+    backend.release_list();
+    cx.run_until_parked();
+    assert!(!run.has(cx, "불러오는 중"));
+}

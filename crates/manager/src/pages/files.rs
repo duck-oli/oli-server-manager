@@ -33,7 +33,7 @@ use crate::{
     messages::{Notice, explain, kind_of},
     open::Place,
     pages::{Left, clearing, nothing_found, nothing_yet},
-    shell::line,
+    shell::{line, waiting},
 };
 
 mod actions;
@@ -982,6 +982,11 @@ impl FilesPage {
                 return Some(failed(why));
             }
             let answered = search.answered.is_some();
+            // Before the first answer there is nothing to show but the wait.
+            if !answered && !search.input.read(cx).value().trim().is_empty() {
+                let wait = waiting("files-looking", "찾는 중").p(size::FILE_EMPTY_PAD);
+                return Some(wait.into_any_element());
+            }
             return (answered && search.results.is_empty()).then(|| {
                 let clear = clearing(&search.input, cx);
                 nothing_found("empty-search", "찾는 이름이 없습니다", clear).into_any_element()

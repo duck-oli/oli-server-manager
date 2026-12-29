@@ -2360,3 +2360,14 @@ fn the_word_of_files_going_in_comes_little_by_little(cx: &mut TestAppContext) {
     // Half of its own height below, where it opens from.
     assert!(word >= stands.center().y - px(1.), "{word:?} {stands:?}");
 }
+
+#[gpui_kit::test]
+fn a_name_that_is_looked_for_first_says_that_it_is(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "이름으로 찾기");
+    assert!(!run.has(cx, "찾는 중"), "nothing is looked for yet");
+    run.type_text(cx, "paper");
+    assert!(run.has(cx, "찾는 중"));
+    run.later(cx, 500);
+    assert!(!run.has(cx, "찾는 중"));
+}
