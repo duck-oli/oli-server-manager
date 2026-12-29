@@ -13,6 +13,9 @@ pub enum Error {
     /// A game that the launcher has started still runs, and there is one at a time.
     #[error("a game is open")]
     GameOpen,
+    /// The server is no more what the game was made ready for, so that was not let run.
+    #[error("the server has changed")]
+    NoOffer,
     /// Something on the way to the files of a loader is a link: what is written there
     /// would go elsewhere, or take its place.
     #[error("{0} is a link")]

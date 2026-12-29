@@ -30,8 +30,8 @@ use crate::{Error, Result};
 
 mod pc;
 
-use pc::Process;
 pub(crate) use pc::{Id, is_gone, memory_mb, started};
+use pc::{Process, Tie};
 
 /// Where is noted which game runs, among what the launcher keeps.
 const NOTE: &str = "game.json";
@@ -158,7 +158,6 @@ impl Inner {
         // Held back until it is noted, see below.
         let flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
         std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
-        // In no job of the launcher's, so that it stays when that is closed.
         let child = command
             .spawn()
             .map_err(|error| match error.raw_os_error() {
@@ -174,16 +173,35 @@ impl Inner {
             id,
             game_dir: folder.clone(),
         };
+        // Should the launcher end before the game runs, it goes along: else it would be
+        // held for good, and noted as the game that is played.
+        let tie = process.tie();
+        if let Err(error) = &tie {
+            tracing::warn!(kind = ?error.kind(), "a game is not tied until it runs");
+        }
         // Noted before it does anything: a game that the next launcher does not find
         // would be started a second time, in the same folder. One that cannot be noted,
         // as on a full disk, is ended before it ran.
         let let_go = self.write(&note).and_then(|()| {
+            #[cfg(test)]
+            tests::noted();
+            // The last look at the server: the disk was waited for until now.
+            if ready.offer.as_ref().is_some_and(|offer| !offer()) {
+                return Err(Error::NoOffer);
+            }
+            // It is let go only once it runs, so that at no moment nothing would end it.
             let let_go = process.resume(number);
+            let let_go = let_go.and_then(|()| tie.map_or(Ok(()), Tie::let_go));
             Ok(let_go.map_err(failed(&ready.java))?)
         });
         if let Err(error) = let_go {
-            tracing::warn!("cannot note that the game runs");
             process.end();
+            match error {
+                Error::NoOffer => {
+                    let _ = std::fs::remove_file(&self.note);
+                }
+                _ => tracing::warn!("cannot note that the game runs"),
+            }
             return Err(error);
         }
         *last = Some(note.clone());
@@ -419,7 +437,161 @@ fn copy_without(secret: &[u8], mut from: impl Read, mut to: impl Write, most: u6
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Command, Stdio};
+
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
     use super::*;
+    use crate::account::Player;
+
+    /// Tells a test that is started by another one what it is, and where it works.
+    const ROLE: &str = "OLI_START_ROLE";
+    const WHERE: &str = "OLI_START_WHERE";
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    fn role() -> Option<(String, PathBuf)> {
+        let at = std::env::var_os(WHERE)?;
+        Some((std::env::var(ROLE).ok()?, at.into()))
+    }
+
+    /// Ends this process where it stands, as the Task Manager does.
+    fn end() -> ! {
+        // SAFETY: the handle is that of this process and needs no closing.
+        unsafe { TerminateProcess(GetCurrentProcess(), 7) };
+        unreachable!("the process has ended")
+    }
+
+    /// Is called between the note of a game and the moment it is let run.
+    pub(super) fn noted() {
+        if role().is_some_and(|(role, _)| role == "ends") {
+            end();
+        }
+    }
+
+    /// This very program, with the one test that plays the others.
+    fn this(role: &str, at: &Path) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "start::tests::another", "--ignored"])
+            .env(ROLE, role)
+            .env(WHERE, at)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Ends the held game of this very test, should one be left.
+    fn kill(number: u32) {
+        let number = number.to_string();
+        let ended = Command::new("taskkill")
+            .args(["/F", "/PID", &number])
+            .output();
+        ended.unwrap();
+    }
+
+    fn until(what: &str, mut is_so: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !is_so() {
+            assert!(began.elapsed() < PATIENCE, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The launcher that is ended, its game, and what the game starts.
+    #[test]
+    #[ignore = "is started by the other tests"]
+    fn another() {
+        let Some((role, at)) = role() else {
+            return;
+        };
+        let told = |name: &str| at.join(name);
+        if role == "game" || role == "of the game" {
+            if role == "game" {
+                // It ends by itself, as this one does.
+                drop(OwnedHandle::from(this("of the game", &at).spawn().unwrap()));
+            }
+            std::fs::write(told(&role), std::process::id().to_string()).unwrap();
+            let began = Instant::now();
+            while !told("over").exists() && began.elapsed() < PATIENCE * 2 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            end();
+        }
+        let words = ["--exact", "--ignored"].map(str::to_owned).to_vec();
+        let ready = Ready {
+            left_out: Vec::new(),
+            java: std::env::current_exe().unwrap(),
+            game_dir: told("folder"),
+            jvm: Jvm::Words(words),
+            main_class: "start::tests::game".to_owned(),
+            game: Vec::new(),
+            values: Default::default(),
+            offer: None,
+        };
+        let session = Session {
+            player: Player {
+                name: "Friend".to_owned(),
+                id: "0123456789abcdef0123456789abcdef".parse().unwrap(),
+            },
+            token: serde_json::from_value("eyJhbGciOi.a-token.sig".into()).unwrap(),
+            unsaved: false,
+        };
+        let direct = Direct::new(&told("state"));
+        let _running = direct.0.start(&ready, &session).unwrap();
+        until("the game runs", || told("of the game").exists());
+        end();
+    }
+
+    /// Is run in the place of Java.
+    #[test]
+    #[ignore = "is started by the other tests"]
+    fn game() {
+        if let Some((_, at)) = role() {
+            this("game", &at).spawn().unwrap().wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_launcher_that_ends_before_the_game_was_let_run_leaves_none_that_plays() {
+        let temp = tempfile::tempdir().unwrap();
+        this("ends", temp.path()).status().unwrap();
+        let state = temp.path().join("state");
+        assert!(state.join(NOTE).is_file(), "it was noted");
+
+        let next = Direct::new(&state);
+        let began = Instant::now();
+        while next.running().is_some() && began.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let left = next.running();
+        if let Some(left) = &left {
+            kill(left.number());
+        }
+        assert!(left.is_none(), "a game that never ran is taken for one");
+        assert!(!temp.path().join("game").exists(), "it did not run");
+    }
+
+    #[test]
+    fn a_game_that_was_let_run_outlives_the_launcher_with_all_it_started() {
+        let temp = tempfile::tempdir().unwrap();
+        this("plays", temp.path()).status().unwrap();
+
+        let next = Direct::new(&temp.path().join("state"));
+        // What would end it does so at once.
+        std::thread::sleep(Duration::from_millis(300));
+        let is_there = |name: &str| {
+            let number = std::fs::read_to_string(temp.path().join(name)).unwrap();
+            started(number.parse().unwrap()).is_some()
+        };
+        let there = [is_there("game"), is_there("of the game")];
+        let runs = next.running().is_some();
+        std::fs::write(temp.path().join("over"), "").unwrap();
+
+        assert_eq!((runs, there), (true, [true, true]));
+        until("all of it ends", || next.running().is_none());
+    }
 
     /// Gives its pieces one by one.
     struct Pieces(Vec<&'static [u8]>);

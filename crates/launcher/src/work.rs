@@ -1516,21 +1516,25 @@ impl Inner {
         }
         let (_, _, pack) = listed;
         self.hands.before_start(site, &now, pack, &turn).await;
-        // That was the last wait. What the owner did meanwhile is seen once more, and
-        // nothing is waited for from here to the start: a game for what the server
-        // is no more, or where the friend is not let in, is not started.
-        match self.unchanged(id, listed)? {
-            Some(last) if last.state != Runs::On || last.let_in == Some(false) => {
-                return Ok(Some(Done::Fetched));
-            }
-            // The way was chosen for this address, and for these ports.
-            Some(last) if last.address == now.address => {}
-            _ => return Ok(None),
+        // What the owner did meanwhile is seen once more: a game for what the server is no
+        // more, or where the friend is not let in, is not started.
+        if let Some(instead) = self.instead(id, listed, &now)? {
+            return Ok(instead);
         }
         if !self.starts(number, way.door.is_some()) {
             return Err(Stop::Cancelled);
         }
-        let game = self.hands.go(set, way.address, &session).await;
+        // And once more when the start is written down, right before the game runs.
+        let offer = {
+            let (work, id, listed, now) = (self.clone(), id.clone(), listed.clone(), now.clone());
+            Arc::new(move || matches!(work.instead(&id, &listed, &now), Ok(None)))
+        };
+        let game = self.hands.go(set, way.address, &session, offer).await;
+        if matches!(game, Err(Error::NoOffer)) {
+            self.has_not_begun(number);
+            // Where it is as before again, it is begun anew.
+            return Ok(self.instead(id, listed, &now)?.unwrap_or(None));
+        }
         let game = game.map_err(|error| why(&error, Bytes::default()))?;
         drop(turn);
         lock(&self.choices).played(id);
@@ -1557,6 +1561,24 @@ impl Inner {
         };
         self.follow(game, playing, way.door, Some(number), ran);
         Ok(Some(Done::Started))
+    }
+
+    /// What is done in the place of the start of a game that was made ready for `now`,
+    /// `None` if it is still to be started.
+    fn instead(
+        &self,
+        id: &Id,
+        listed: &Listed,
+        now: &ServerCard,
+    ) -> Result<Option<Option<Done>>, Stop> {
+        Ok(match self.unchanged(id, listed)? {
+            Some(last) if last.state != Runs::On || last.let_in == Some(false) => {
+                Some(Some(Done::Fetched))
+            }
+            // The way was chosen for this address, and for these ports.
+            Some(last) if last.address == now.address => None,
+            _ => Some(None),
+        })
     }
 
     async fn fit(
@@ -1652,6 +1674,12 @@ impl Inner {
         let mut state = lock(&self.state);
         if let Some(job) = state.job.as_mut().filter(|job| job.number == number) {
             job.starts = false;
+            // Nor does it go through the launcher.
+            self.change(|shown| {
+                if let Some(doing) = &mut shown.doing {
+                    doing.by_door = false;
+                }
+            });
         }
     }
 
