@@ -8,7 +8,10 @@ use gpui_kit::{
     MouseButton, ParentElement as _, Pixels, Point, Render, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions,
     anchored,
-    base::{Button, Popover, Root, RootPlugin, Selectable, TOP_PRIORITY, TransitionState},
+    base::{
+        Button, ElementExt as _, Popover, Root, RootPlugin, Selectable, TOP_PRIORITY,
+        TransitionState,
+    },
     component::{
         WindowExt as _,
         dialog::{DialogEntrance, DialogId},
@@ -1098,11 +1101,14 @@ impl Toast {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToastId(u64);
 
-/// Whether a notice is at the bottom of the window, so that what could lie
-/// under it can make room.
-pub fn toast_up(window: &Window, cx: &App) -> bool {
-    let host = Root::read(window, cx).plugin::<ToastHost>();
-    host.is_some_and(|host| host.read(cx).toast.is_some())
+/// While a notice is at the bottom of the window, what a page leaves free there
+/// so that nothing lies under it: more for one of several lines, as high as it
+/// was last laid out.
+pub fn toast_room(window: &Window, cx: &App) -> Option<Pixels> {
+    let host = Root::read(window, cx).plugin::<ToastHost>()?;
+    let host = host.read(cx);
+    host.toast.as_ref()?;
+    Some(size::TOAST_ROOM + (host.height - size::TOAST_LINE).max(Pixels::ZERO))
 }
 
 /// Takes the notice `id` away, if it is still the one that is shown.
@@ -1126,6 +1132,8 @@ struct ToastHost {
     seen: TransitionState<f32>,
     /// How many notices were shown.
     shown: u64,
+    /// How high the notice was laid out last.
+    height: Pixels,
     hide: Option<Task<()>>,
 }
 
@@ -1164,6 +1172,7 @@ impl Render for ToastHost {
                     handler(window, cx);
                 }))
         });
+        let host = cx.entity();
         let notice = div()
             .id("toast")
             .test_support()
@@ -1188,6 +1197,20 @@ impl Render for ToastHost {
             .text_color(color::TEXT)
             .child(div().min_w_0().child(whole_words(message)))
             .children(action)
+            // What makes room for it has to know how high it is.
+            .on_prepaint(move |bounds, window, cx| {
+                let height = bounds.size.height;
+                if host.read(cx).height == height {
+                    return;
+                }
+                let host = host.clone();
+                window.defer(cx, move |_, cx| {
+                    host.update(cx, |host, cx| {
+                        host.height = height;
+                        cx.notify();
+                    });
+                });
+            })
             .risen(part, size::ARRIVE);
         let notice = usable("notice", there, notice, window, cx);
         deferred(
