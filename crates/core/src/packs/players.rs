@@ -4,7 +4,7 @@
 //! into what friends are sent. Of a file of the user's, friends are sent a copy
 //! with only what a player takes of it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,9 @@ pub struct Players {
     /// Where Modrinth has the files a server gets, as the list of the pack
     /// says it.
     pub addresses: Vec<(Sha512, String)>,
+    /// The places the list says no player has anything at.
+    #[serde(skip)]
+    pub not_for_players_at: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,15 +140,27 @@ pub(super) fn curseforge_mods(
 }
 
 /// What is noted of the side of the players of `pack`, which came from `source`,
-/// for the server `id`. Of a file of the user's a copy is made of what a player
-/// takes of it: friends are sent that. Reads and writes the disk.
+/// for the server `id`, whose `files` came with it. Of a file of the user's a
+/// copy is made of what a player takes of it: friends are sent that. Reads and
+/// writes the disk.
 pub(super) fn players_note(
     pack: &Pack,
     source: &Source,
     state: &Path,
     id: &str,
+    files: &BTreeMap<String, Sha512>,
 ) -> Option<PlayersNote> {
-    let players = pack.players.clone()?;
+    let mut players = pack.players.clone()?;
+    // Also what the pack holds itself at such a place is not for a player.
+    let out: HashSet<PathBuf> = players
+        .not_for_players_at
+        .iter()
+        .map(|at| place(at))
+        .collect();
+    let there = files.iter().filter(|(at, _)| out.contains(&place(at)));
+    players
+        .not_for_players
+        .extend(there.map(|(_, sha512)| *sha512));
     let mut note = PlayersNote {
         game: pack.game.clone(),
         kind: pack.kind,
@@ -197,10 +212,15 @@ fn measured(file: &Path) -> Result<Kept> {
     })
 }
 
+/// A place below a game folder as Windows compares it.
+fn place(at: &str) -> PathBuf {
+    windows_name(Path::new(at))
+}
+
 /// Puts into `folder`, under its SHA-512, what of the `.mrpack` in `file` is
-/// for a player: its list without the files that are not, what it lays over
-/// every game but for what only a server takes, and what it lays over a
-/// player's.
+/// for a player: its list without the files that are not, and what it lays over
+/// every game and over a player's, without what only a server takes and what
+/// stands where the list has nothing for a player.
 fn client_copy(folder: &Path, file: &Path, pack: &Pack) -> Result<Kept> {
     let unwritten = |error| failed(folder, error);
     let loaders = fit(pack.kind, None, &pack.game, Kind::Mod);
@@ -211,50 +231,58 @@ fn client_copy(folder: &Path, file: &Path, pack: &Pack) -> Result<Kept> {
     let work = tempfile::tempdir_in(folder).map_err(unwritten)?;
     let made = work.path().join("made");
     let mut out = ZipWriter::new(File::create(&made).map_err(unwritten)?);
+    let index = listed.iter().find(|one| !one.folder && one.name == INDEX);
+    let kept_out = write_list(&mut zip, index.ok_or(Error::BadPack)?, &mut out, folder)?;
     for one in listed.iter().filter(|one| !one.folder) {
-        if one.name == INDEX {
-            write_list(&mut zip, one, &mut out, folder)?;
+        let below = one.name.strip_prefix(OVERRIDES);
+        let below = below.or_else(|| one.name.strip_prefix(CLIENT_OVERRIDES));
+        let Some(at) = below else {
+            continue;
+        };
+        if is_for_servers(at)
+            || kept_out.contains(&place(at))
+            || is_server_mod(&mut zip, one, at, work.path(), &loaders)?
+        {
             continue;
         }
-        let taken = match one.name.strip_prefix(OVERRIDES) {
-            Some(at) => {
-                !is_for_servers(at) && !is_server_mod(&mut zip, one, at, work.path(), &loaders)?
-            }
-            None => one.name.starts_with(CLIENT_OVERRIDES),
-        };
-        if taken {
-            let entry = zip.by_index_raw(one.index).map_err(|_| Error::BadPack)?;
-            out.raw_copy_file(entry)
-                .map_err(|error| unwritten(error.into()))?;
-        }
+        let entry = zip.by_index_raw(one.index).map_err(|_| Error::BadPack)?;
+        out.raw_copy_file(entry)
+            .map_err(|error| unwritten(error.into()))?;
     }
     // Closed, so that all of it is written before it is read.
     out.finish().map_err(|error| unwritten(error.into()))?;
     take_in(folder, &made)
 }
 
-/// Writes the list of the pack without the files that are not for a player.
+/// Writes the list of the pack without the files that are not for a player, and
+/// tells the places at which it says a player has nothing.
 fn write_list(
     zip: &mut Zip,
     index: &Listed,
     out: &mut ZipWriter<File>,
     folder: &Path,
-) -> Result<()> {
+) -> Result<HashSet<PathBuf>> {
     let unwritten = |error: std::io::Error| failed(folder, error);
     let bytes = read_entry(zip, index.index, index.size, MAX_INDEX)?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let mut list: Value = serde_json::from_slice(bytes).map_err(|_| Error::BadPack)?;
+    let mut kept_out = HashSet::new();
     if let Some(files) = list.get_mut("files").and_then(Value::as_array_mut) {
         files.retain(|file| {
-            file["env"]["client"] != "unsupported"
-                && !file["path"].as_str().is_some_and(is_for_servers)
+            let at = file["path"].as_str();
+            let unsupported = file["env"]["client"] == "unsupported";
+            if let Some(at) = at.filter(|_| unsupported) {
+                kept_out.insert(place(at));
+            }
+            !unsupported && !at.is_some_and(is_for_servers)
         });
     }
     let bytes = serde_json::to_vec(&list).map_err(|_| Error::BadPack)?;
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     out.start_file(INDEX, deflated)
         .map_err(|error| unwritten(error.into()))?;
-    out.write_all(&bytes).map_err(unwritten)
+    out.write_all(&bytes).map_err(unwritten)?;
+    Ok(kept_out)
 }
 
 /// Whether the place `at` of a game folder is one only a server has something

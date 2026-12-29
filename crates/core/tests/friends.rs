@@ -30,8 +30,8 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
-use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 /// The one server of most tests.
 const ID: &str = "a";
@@ -1226,11 +1226,14 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
     // Its file was a file of the user's, of which no copy is there: that is
     // told as missing, and so is the file whose name another has.
     assert_eq!(told.modpack, None);
-    assert_eq!((told.left_out, told.left_out_needed), (2, true));
+    // With them what only the pack would have brought.
+    assert_eq!((told.left_out, told.left_out_needed), (4, true));
 
     // The server has another game by now: the mods would not load there.
     fs::write(folder.join("a.json"), pack("1.20.1").to_string()).unwrap();
     let older = pack_of(&world.again()).await;
+    // Mods of another game would not load: they are not missing.
+    assert_eq!((older.left_out, older.left_out_needed), (2, true));
     assert_eq!(
         names(&older),
         ["optional.jar", "shared.jar", "pretty.zip", "shine.zip"]
@@ -1343,15 +1346,14 @@ async fn a_pack_noted_before_the_players_side_is_asked_about_once() {
 #[tokio::test]
 async fn what_cannot_be_known_of_an_old_pack_is_said_to_be_missing() {
     // Modrinth does not answer for it, a file of the user's with a version of
-    // its own, which only an `.mrpack` has, and a server pack, which says
-    // nothing of players.
+    // its own and one without, of which the note does not say what it was.
     let cases = [
         (
             json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" }),
             1,
         ),
         (json!({ "number": "1.2" }), 1),
-        (json!({}), 0),
+        (json!({}), 1),
         // And one noted by now without a players side is a server pack.
         (json!({ "sided": true, "number": "1.2" }), 0),
     ];
@@ -1510,4 +1512,156 @@ async fn an_own_file_that_is_no_archive_is_not_taken() {
     // A jar that says nothing of itself is one.
     world.add(Place::Mod, "plain.jar", &zipped(&[("a/b.class", "x")]));
     assert_eq!(friends.own(ID).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_old_note_that_could_not_be_asked_about_is_asked_again_later() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = b"the file of the pack";
+    Mock::given(method("GET"))
+        .and(path("/v2/versions"))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(1)
+        .mount(&world.modrinth)
+        .await;
+    has_the_pack(&world, bytes, 1).await;
+    let noted = json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" });
+    note_pack(&world, noted);
+
+    let pack = world.pack().await;
+    assert_eq!((pack.modpack, pack.left_out), (None, 1));
+    // Not at once again.
+    assert_eq!(world.pack().await.left_out, 1);
+
+    // At the next start of the app.
+    let pack = pack_of(&world.again()).await;
+    assert_eq!(pack.left_out, 0);
+    assert!(pack.modpack.is_some());
+}
+
+#[tokio::test]
+async fn two_files_of_one_project_are_both_sent() {
+    let server_mod = fabric("shared", "Shared", "*");
+    let listed = [of(&server_mod, "shared", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &listed).await;
+    world.put("mods/shared.jar", &server_mod);
+    // A file for players of the very project, as the pack lists it, and one
+    // that was added for friends from there.
+    let mut client = for_players(1, 1, false);
+    client["at"] = json!("mods/shared-client.jar");
+    client["url"] = json!("https://cdn.modrinth.com/data/shared/versions/v/x.jar");
+    note_players(&world, vec![client]);
+    let version = Version {
+        id: "v2".to_string(),
+        project: "shared".to_string(),
+        number: "2".to_string(),
+        channel: Channel::Release,
+        published: std::time::SystemTime::UNIX_EPOCH,
+        games: Vec::new(),
+        loaders: Vec::new(),
+        environment: None,
+        needs: Vec::new(),
+        files: vec![VersionFile {
+            name: "shared-extra.jar".to_string(),
+            url: address("shared"),
+            sha512: Hash([7; 64]),
+            size: 10,
+        }],
+    };
+    let title = "Shared".to_string();
+    let own = Own::Modrinth { title, version };
+    world.friends.put(ID, Place::Mod, own).unwrap();
+
+    let pack = world.pack().await;
+
+    assert_eq!(
+        names(&pack),
+        ["shared-client.jar", "shared-extra.jar", "shared.jar"]
+    );
+    assert_eq!(pack.left_out, 0);
+}
+
+#[tokio::test]
+async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
+    // What the list itself cannot name: a file Modrinth does not have, and
+    // one outside the folders of the list.
+    let elsewhere = |at: &str, optional: bool| {
+        json!({
+            "at": at,
+            "url": "https://github.com/a/b",
+            "sha512": hex(at.as_bytes()),
+            "size": 5,
+            "optional": optional,
+        })
+    };
+    let cases = [
+        // Its own file is gone: the pack and all three.
+        (
+            vec![
+                ("mods/a.jar", false),
+                ("resourcepacks/b.zip", true),
+                ("config/c", false),
+            ],
+            4,
+            true,
+        ),
+        (vec![("resourcepacks/b.zip", true)], 2, false),
+        (Vec::new(), 1, false),
+    ];
+    for (files, missing, needed) in cases {
+        let world = World::new(ServerKind::Fabric).await;
+        let files: Vec<Value> = files
+            .into_iter()
+            .map(|(at, optional)| elsewhere(at, optional))
+            .collect();
+        let players = json!({
+            "game": "26.4.1", "kind": ServerKind::Fabric, "size": 5,
+            "sha512": hex(b"pack"), "url": null, "files": files,
+        });
+        note_pack(&world, json!({ "sided": true, "players": players }));
+
+        let pack = world.pack().await;
+
+        assert_eq!(pack.modpack, None);
+        assert_eq!((pack.left_out, pack.left_out_needed), (missing, needed));
+    }
+}
+
+#[tokio::test]
+async fn an_own_file_that_cannot_be_read_through_is_not_taken() {
+    let world = World::new(ServerKind::Fabric).await;
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("a.class", stored).unwrap();
+    zip.write_all(b"what was written").unwrap();
+    let good = zip.finish().unwrap().into_inner();
+    // Changes the field at this place of the only entry, in both of its heads.
+    let patched = |local: usize, central: usize, value: &[u8]| {
+        let mut zip = good.clone();
+        for (mark, at) in [(b"PK\x03\x04", local), (b"PK\x01\x02", central)] {
+            let start = zip.windows(4).position(|four| four == mark).unwrap() + at;
+            zip[start..start + value.len()].copy_from_slice(value);
+        }
+        zip
+    };
+    let mut changed = good.clone();
+    let text = changed.windows(4).position(|four| four == b"what").unwrap();
+    changed[text] ^= 1;
+    for (name, bytes) in [
+        ("checksum.jar", changed),
+        // Bzip2, which the app does not read.
+        ("compression.jar", patched(8, 10, &12u16.to_le_bytes())),
+        ("encrypted.jar", patched(6, 8, &1u16.to_le_bytes())),
+        ("length.jar", patched(22, 24, &15u32.to_le_bytes())),
+        ("huge.jar", patched(22, 24, &(3u32 << 30).to_le_bytes())),
+    ] {
+        let own = Own::File(world.chosen(name, &bytes));
+        let refused = world.friends.put(ID, Place::Mod, own);
+        assert!(
+            matches!(refused, Err(Error::NotContent)),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(world.friends.own(ID).unwrap(), []);
+    world.add(Place::Mod, "good.jar", &good);
 }

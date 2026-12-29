@@ -6,7 +6,7 @@
 
 mod pack;
 
-use std::io::{BufReader, ErrorKind, Read, Seek, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -14,16 +14,15 @@ use mcsm_link::{File, MAX_SIZE, Place, Source, folded_name, shown_text};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
-use zip::ZipArchive;
 
 pub use pack::recommended_memory;
 pub(crate) use pack::{Listing, calls_server_only};
 
-use crate::content::facts::{MAX_ENTRIES, facts_of};
+use crate::content::facts::facts_of;
 use crate::content::modrinth::Version;
 use crate::content::{Sha512, sha512_of, written};
 use crate::files::handles::{failed, is_link, open_plain};
-use crate::import::claims_too_many;
+use crate::packs::reads_through;
 use crate::paths::{Paths, is_file_name};
 use crate::store::{read_json, write_json};
 use crate::web_files::origin;
@@ -252,6 +251,13 @@ impl Friends {
     pub(crate) fn forget(&self, id: &str) -> Result<()> {
         let _editing = editing();
         let _writing = writing();
+        self.discard(id)
+    }
+
+    /// The same for a server that did not come to be. Nothing is waited for:
+    /// nobody else knows its id, and this is done while the list of the servers
+    /// is held, which others ask for while they hold what would be waited for.
+    pub(crate) fn discard(&self, id: &str) -> Result<()> {
         let record = self.record(id)?;
         let removed = |done: std::io::Result<()>, path: &Path| match done {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(path, error)),
@@ -320,7 +326,7 @@ impl Friends {
         check_name(place, name)?;
         self.record(id)?;
         let kept = take_in(&self.copies(id), file)?;
-        if !is_archive(&self.copies(id).join(kept.sha512.hex())) {
+        if !reads_through(&self.copies(id).join(kept.sha512.hex())) {
             self.drop_unused(id, kept.sha512);
             return Err(Error::NotContent);
         }
@@ -383,25 +389,6 @@ fn of_modrinth(place: Place, title: String, version: &Version) -> Result<Added> 
         },
         mod_id: None,
     })
-}
-
-/// Whether the file is a zip that can be read, of no more entries than a mod
-/// or a pack that is looked into.
-fn is_archive(file: &Path) -> bool {
-    let Ok(mut file) = open_plain(file) else {
-        return false;
-    };
-    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
-        return false;
-    };
-    // The room for the entries a zip claims is made before they are read.
-    if !matches!(claims_too_many(&file, length), Ok(false)) || file.rewind().is_err() {
-        return false;
-    }
-    let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) else {
-        return false;
-    };
-    zip.len() <= MAX_ENTRIES && (0..zip.len()).all(|at| zip.by_index_raw(at).is_ok())
 }
 
 /// A copy of a file among the records.
@@ -541,5 +528,43 @@ mod tests {
             assert!(friends.show(id, false).is_err(), "{id:?}");
             assert!(other.exists(), "{id:?}");
         }
+    }
+
+    #[test]
+    fn cleaning_up_under_the_lock_of_the_list_does_not_wait_for_what_asks_the_list() {
+        use std::sync::Arc;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        // Stands for the list of the servers and its lock.
+        let listed = Arc::new(Mutex::new(()));
+        let (held, holds) = channel();
+        let (asks, asked) = channel();
+        let (done, ended) = channel();
+        let (list, at) = (listed.clone(), state.clone());
+        std::thread::spawn(move || {
+            let _listing = list.lock().unwrap();
+            held.send(()).unwrap();
+            asked.recv().unwrap();
+            // As the making of a server that did not come to be does it.
+            crate::content::drop_notes(&at, "new");
+            done.send(()).unwrap();
+        });
+        let ended_too = std::thread::spawn(move || {
+            holds.recv().unwrap();
+            let numbered = Friends::at(&state).number("a", "digest", || {
+                asks.send(()).unwrap();
+                drop(listed.lock().unwrap());
+                true
+            });
+            numbered.is_ok()
+        });
+
+        let in_time = ended.recv_timeout(Duration::from_secs(10));
+
+        assert!(in_time.is_ok(), "the two wait for each other");
+        assert!(ended_too.join().unwrap());
     }
 }

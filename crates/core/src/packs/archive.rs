@@ -12,6 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::files::RelPath;
+use crate::files::handles::open_plain;
 use crate::http::write_error_to_error;
 use crate::import::claims_too_many;
 use crate::java::windows_name;
@@ -67,6 +68,46 @@ pub(super) fn open_file(mut file: File, path: &Path) -> Result<Zip> {
     ZipArchive::new(BufReader::new(file)).map_err(|_| Error::BadPack)
 }
 
+/// Whether all of the zip at `path`, which is no link, can be read: every entry
+/// of a kind of compression the app reads, none encrypted, each as long as it
+/// says and with its checksum, and none longer than one of a pack may be, nor
+/// all of them together.
+pub(crate) fn reads_through(path: &Path) -> bool {
+    read_through(path).is_ok()
+}
+
+fn read_through(path: &Path) -> Result<()> {
+    let file = open_plain(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut zip = open_file(file, path)?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(Error::BadPack);
+    }
+    let mut total = 0u64;
+    for index in 0..zip.len() {
+        let entry = zip.by_index_raw(index).map_err(|_| Error::BadPack)?;
+        let size = entry.size();
+        total = total.saturating_add(size);
+        let known = is_known(entry.compression());
+        if !known || entry.encrypted() || size > MAX_FILE || total > MAX_TOTAL {
+            return Err(Error::BadPack);
+        }
+        drop(entry);
+        drain(&mut zip, index, size, &mut |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+/// Whether the app reads what is compressed so.
+fn is_known(method: CompressionMethod) -> bool {
+    matches!(
+        method,
+        CompressionMethod::Stored | CompressionMethod::Deflated
+    )
+}
+
 /// An entry of the zip, without the `/` a folder ends in.
 pub(super) struct Listed {
     pub(super) index: usize,
@@ -91,10 +132,7 @@ pub(super) fn list(zip: &mut Zip) -> Result<Vec<Listed>> {
             Some(name) => (name, true),
             None => (&*name, false),
         };
-        let known = matches!(
-            entry.compression(),
-            CompressionMethod::Stored | CompressionMethod::Deflated
-        );
+        let known = is_known(entry.compression());
         let size = entry.size();
         total = total.saturating_add(size);
         // The length first: what is done with a name takes as long as it is.

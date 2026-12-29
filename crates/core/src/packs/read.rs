@@ -432,6 +432,9 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
             .env
             .map_or((None, None), |env| (env.server, env.client));
         let not_for_players = client.as_deref() == Some("unsupported");
+        if not_for_players {
+            players.not_for_players_at.push(file.path.clone());
+        }
         let optional = client.as_deref() == Some("optional");
         let sha512 = file.hashes.sha512.as_deref().and_then(Sha512::from_hex);
         if server.as_deref() == Some("unsupported") {

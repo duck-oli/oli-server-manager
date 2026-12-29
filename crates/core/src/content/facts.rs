@@ -20,7 +20,7 @@ use crate::files::handles::{is_link, open_plain};
 /// The most that is read of one text file.
 const MAX_TEXT: u64 = 1 << 20;
 /// The most entries of a zip that are looked at.
-pub(crate) const MAX_ENTRIES: usize = 100_000;
+const MAX_ENTRIES: usize = 100_000;
 /// What a Forge or NeoForge file writes when the version is that of the jar.
 const JAR_VERSION: &str = "${file.jarVersion}";
 

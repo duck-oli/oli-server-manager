@@ -18,6 +18,7 @@ use crate::content::modrinth::Version;
 use crate::model::ServerKind;
 
 pub use about::{PackAbout, pack_about, read_kept};
+pub(crate) use archive::reads_through;
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use players::{Players, PlayersFile};

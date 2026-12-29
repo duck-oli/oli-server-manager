@@ -24,14 +24,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::{AddedFrom, Chosen, Friends, order};
-use crate::Result;
 use crate::content::facts::Facts;
 use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, written};
 use crate::files::handles::is_link;
 use crate::http::hex;
 use crate::model::{ArclightLoader, Server, ServerKind};
-use crate::packs::{PackNote, PlayersNote, players_dir};
+use crate::packs::{PackNote, PlayersFile, PlayersNote, players_dir};
 use crate::web_files::{curseforge_page, origin, search_for};
+use crate::{Error, Result};
 
 /// The search of CurseForge, before the kind that is searched.
 const SEARCH: &str = "https://www.curseforge.com/minecraft/search?class=";
@@ -135,8 +135,7 @@ struct Entry {
     file: mcsm_link::File,
     /// Where this PC has it, if it sends it.
     given: Option<Given>,
-    /// The project of Modrinth's and what the mod calls itself, as far as known.
-    project: Option<String>,
+    /// What the mod calls itself, as far as it is a jar that says so.
     mod_id: Option<String>,
 }
 
@@ -162,7 +161,6 @@ impl Missing {
 struct Gathered {
     missing: Missing,
     entries: Vec<Entry>,
-    projects: HashSet<String>,
     mod_ids: HashSet<String>,
 }
 
@@ -188,12 +186,10 @@ impl Gathered {
             .entries
             .iter()
             .any(|had| had.file.place == file.place && folded_name(&had.file.name) == name);
-        let is = |known: &HashSet<String>, one: &Option<String>| {
-            one.as_ref().is_some_and(|one| known.contains(one))
-        };
-        let there = is(&self.projects, &entry.project) || is(&self.mod_ids, &entry.mod_id);
-        // The same mod is there: nothing is lacking.
-        if file.place == Place::Mod && there {
+        // The same mod is there: nothing is lacking. A project alone does not
+        // say that two files are one mod.
+        let id = entry.mod_id.as_ref();
+        if file.place == Place::Mod && id.is_some_and(|id| self.mod_ids.contains(id)) {
             return;
         }
         match taken {
@@ -209,7 +205,6 @@ impl Gathered {
             .iter()
             .filter(|one| one.file.place == Place::Mod);
         for one in mods {
-            self.projects.extend(one.project.clone());
             self.mod_ids.extend(one.mod_id.clone());
         }
     }
@@ -322,7 +317,8 @@ impl Contents {
         gathered.end_part();
         self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
         gathered.end_part();
-        for entry in of_players(&server, players) {
+        let (for_players, only_in_pack) = of_players(&server, players);
+        for entry in for_players {
             gathered.add(entry, false);
         }
 
@@ -334,6 +330,12 @@ impl Contents {
             .is_some_and(|note| lacks_pack(note, modpack.is_some()))
         {
             gathered.missing.one(false);
+        }
+        // Without the pack's own file nobody brings what only it has.
+        if modpack.is_none() {
+            for must in only_in_pack {
+                gathered.missing.one(must);
+            }
         }
         let mut given = HashMap::new();
         let modpack = modpack.map(|(modpack, one)| {
@@ -379,8 +381,10 @@ impl Contents {
         // Names, numbers and addresses: nothing of it fails to be written.
         let written = serde_json::to_vec(&pack).unwrap_or_default();
         let digest = hex(&sha2::Sha512::digest(written));
-        pack.list = friends.number(id, &digest, || {
-            self.store().ids().iter().any(|listed| listed == id)
+        let pack = with_number(pack, || {
+            friends.number(id, &digest, || {
+                self.store().ids().iter().any(|listed| listed == id)
+            })
         })?;
         *lock(&listing.given) = given;
         Ok(pack)
@@ -400,7 +404,6 @@ impl Contents {
         for added in &chosen.own {
             let title = titled(&added.title, &added.name);
             let mut given = None;
-            let mut project = None;
             let class = match added.place {
                 Place::Mod => "mc-mods",
                 Place::ResourcePack => "texture-packs",
@@ -430,16 +433,13 @@ impl Contents {
                 }
                 AddedFrom::Modrinth {
                     url,
-                    project: of,
+                    project,
                     version,
-                } => {
-                    project = Some(of.clone());
-                    Source::Modrinth {
-                        url: url.clone(),
-                        project: of.clone(),
-                        version: version.clone(),
-                    }
-                }
+                } => Source::Modrinth {
+                    url: url.clone(),
+                    project: project.clone(),
+                    version: version.clone(),
+                },
                 AddedFrom::Web { page } => web(page.as_deref(), class, &title),
             };
             let entry = Entry {
@@ -454,7 +454,6 @@ impl Contents {
                     from,
                 },
                 given,
-                project,
                 mod_id: added.mod_id.clone(),
             };
             gathered.add(entry, true);
@@ -505,17 +504,27 @@ impl Contents {
     }
 }
 
+/// `pack` with the number that `number` gives it. It is checked as it is sent
+/// first, with the longest number there is: none is given out for a list that
+/// cannot be sent.
+fn with_number(mut pack: Pack, number: impl FnOnce() -> Result<u64>) -> Result<Pack> {
+    pack.list = u64::MAX;
+    pack.frame().map_err(|_| Error::BadValue {
+        key: "friends".to_string(),
+        reason: "the list cannot be sent",
+    })?;
+    pack.list = number()?;
+    Ok(pack)
+}
+
 /// Whether the file of the server's modpack, or what a player takes from it,
 /// is lacking: `given` says whether it is on the list.
 fn lacks_pack(note: &PackNote, given: bool) -> bool {
     match note.players {
         Some(_) => !given,
-        // Noted before the side of the players was looked at, of an `.mrpack`
-        // or a pack of Modrinth's: a server pack says nothing of players.
-        None => {
-            let of_index = note.version.is_some() || note.number.is_some();
-            !note.sided && (of_index || !note.projects.is_empty())
-        }
+        // A note from before the side of the players was looked at does not
+        // say what kind of pack it was: it may have had something for them.
+        None => !note.sided,
     }
 }
 
@@ -590,10 +599,6 @@ fn of_server(server: &Server, noted: &Noted, one: Running) -> Option<Entry> {
     let indexed = indexed.and_then(|url| at_modrinth(url));
     let modrinth = modrinth.filter(Source::is_sendable);
     let modrinth = modrinth.or_else(|| indexed.filter(Source::is_sendable));
-    let project = match &modrinth {
-        Some(Source::Modrinth { project, .. }) => Some(project.clone()),
-        _ => known.project.clone(),
-    };
     let from = modrinth.unwrap_or_else(|| {
         let here = origin(&server.dir.join(&at));
         let page = known.page.as_deref().and_then(curseforge_page);
@@ -621,54 +626,60 @@ fn of_server(server: &Server, noted: &Noted, one: Running) -> Option<Entry> {
             from,
         },
         given,
-        project,
         mod_id: facts.id,
     })
 }
 
-/// What the modpack has for players that no server gets. Its mods are left out
-/// once the server is of another game or kind than the pack is for: they would
-/// not load there.
-fn of_players(server: &Server, players: Option<&PlayersNote>) -> Vec<Entry> {
+/// What the modpack has for players that no server gets, as far as the list
+/// can name it, and of each file that only the pack's own file brings them,
+/// whether it must be there. Its mods are left out once the server is of another
+/// game or kind than the pack is for: they would not load there.
+fn of_players(server: &Server, players: Option<&PlayersNote>) -> (Vec<Entry>, Vec<bool>) {
+    let (mut entries, mut only_in_pack) = (Vec::new(), Vec::new());
     let Some(note) = players else {
-        return Vec::new();
+        return (entries, only_in_pack);
     };
     let same = note.game == server.config.game && note.kind == server.config.kind;
-    let entries = note.players.files.iter().filter_map(|file| {
-        let (folder, name) = file.at.split_once('/')?;
-        let (place, ending) = match folder {
-            "mods" if same => (Place::Mod, ".jar"),
-            "resourcepacks" => (Place::ResourcePack, ".zip"),
-            "shaderpacks" => (Place::Shader, ".zip"),
-            _ => return None,
-        };
-        if !name.to_ascii_lowercase().ends_with(ending) {
-            return None;
+    for file in &note.players.files {
+        let of_mods = file.at.split_once('/').is_some_and(|(it, _)| it == "mods");
+        if of_mods && !same {
+            continue;
         }
-        // Only Modrinth has an address a friend can be given. The rest is left
-        // to whoever reads the pack's own file.
-        let from = at_modrinth(&file.url)?;
-        let project = match &from {
-            Source::Modrinth { project, .. } => Some(project.clone()),
-            _ => None,
-        };
-        Some(Entry {
-            file: mcsm_link::File {
-                place,
-                name: name.to_string(),
-                title: shown_text(name),
-                number: None,
-                size: file.size,
-                sha512: file.sha512.0,
-                must: !file.optional,
-                from,
-            },
-            given: None,
-            project,
-            mod_id: None,
-        })
-    });
-    entries.collect()
+        match listed_for_players(file) {
+            Some(entry) => entries.push(entry),
+            None => only_in_pack.push(!file.optional),
+        }
+    }
+    (entries, only_in_pack)
+}
+
+/// The entry of a file for players, if the list can name it: it has a folder of
+/// the list, and Modrinth, the only address a friend can be given.
+fn listed_for_players(file: &PlayersFile) -> Option<Entry> {
+    let (folder, name) = file.at.split_once('/')?;
+    let (place, ending) = match folder {
+        "mods" => (Place::Mod, ".jar"),
+        "resourcepacks" => (Place::ResourcePack, ".zip"),
+        "shaderpacks" => (Place::Shader, ".zip"),
+        _ => return None,
+    };
+    if !name.to_ascii_lowercase().ends_with(ending) {
+        return None;
+    }
+    Some(Entry {
+        file: mcsm_link::File {
+            place,
+            name: name.to_string(),
+            title: shown_text(name),
+            number: None,
+            size: file.size,
+            sha512: file.sha512.0,
+            must: !file.optional,
+            from: at_modrinth(&file.url)?,
+        },
+        given: None,
+        mod_id: None,
+    })
 }
 
 /// The source that an address of Modrinth's files is, as it names the project
@@ -754,5 +765,38 @@ mod tests {
         });
 
         assert_eq!(held, Some(true));
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_sent_is_not_given_a_number() {
+        // Nothing that is put together is such a one as the parts are now:
+        // the check stands for when a limit of the words changes.
+        let pack = Pack {
+            list: 0,
+            memory_mb: 2048,
+            jvm: Vec::new(),
+            modpack: None,
+            files: vec![mcsm_link::File {
+                place: Place::Mod,
+                name: "a.jar".to_string(),
+                title: "a".repeat(mcsm_link::MAX_NAME + 1),
+                number: None,
+                size: 1,
+                sha512: [0; 64],
+                must: true,
+                from: Source::Host,
+            }],
+            left_out: 0,
+            left_out_needed: false,
+        };
+        let mut asked = false;
+
+        let numbered = with_number(pack, || {
+            asked = true;
+            Ok(1)
+        });
+
+        assert!(numbered.is_err());
+        assert!(!asked);
     }
 }

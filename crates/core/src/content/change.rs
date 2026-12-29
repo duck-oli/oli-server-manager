@@ -1796,5 +1796,5 @@ pub(crate) fn drop_notes(state: &Path, of: &str) {
     }
     let _ = std::fs::remove_dir_all(content.join(of));
     // With the copy of its modpack's file, if one was made.
-    let _ = Friends::at(state).forget(of);
+    let _ = Friends::at(state).discard(of);
 }

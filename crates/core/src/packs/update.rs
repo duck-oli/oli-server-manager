@@ -869,7 +869,8 @@ async fn fetch(
         let (files, before) = (files.clone(), looked.note.curseforge.clone());
         move || {
             let curseforge = curseforge_mods(&pack, &to, &files, before);
-            Ok((players_note(&pack, &to, &state, &id), curseforge))
+            let players = players_note(&pack, &to, &state, &id, &files);
+            Ok((players, curseforge))
         }
     })
     .await?;

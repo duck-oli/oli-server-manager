@@ -2108,12 +2108,7 @@ mod making {
             ("resourcepacks/pretty.zip", "required"),
             ("shaderpacks/shine.zip", "optional"),
         ] {
-            // Each of a project of its own.
-            let name = at.rsplit('/').next().unwrap();
-            let project = name.split('.').next().unwrap();
-            let url = format!("https://cdn.modrinth.com/data/{project}/versions/b/{name}");
-            let mut file = listed(at, at.as_bytes());
-            file["downloads"] = json!([url]);
+            let file = listed(at, at.as_bytes());
             files.push(for_sides(file, "unsupported", on_client));
         }
         let of_server = zip_of(&[(
@@ -2130,6 +2125,12 @@ mod making {
                 ("overrides/server.properties", b"motd=of the pack"),
                 ("overrides/ops.json", b"[]"),
                 ("overrides/world/datapacks/a.zip", b"a data pack"),
+                ("overrides/mods/admin.jar", b"the pack's own admin"),
+                ("client-overrides/server.properties", b"motd=of the pack"),
+                ("client-overrides/ops.json", b"[]"),
+                ("client-overrides/plugins/b.jar", b"a plugin"),
+                ("client-overrides/mods/guard2.jar", &of_server),
+                ("client-overrides/mods/ADMIN.jar", b"the admin once more"),
                 ("server-overrides/config/secret.toml", b"a secret"),
                 ("notes.txt", b"the maker's own"),
             ],
@@ -2166,8 +2167,8 @@ mod making {
         assert_eq!(
             sodium.unwrap().from,
             mcsm_link::Source::Modrinth {
-                url: "https://cdn.modrinth.com/data/sodium/versions/b/sodium.jar".to_string(),
-                project: "sodium".to_string(),
+                url: format!("{CDN}sodium.jar"),
+                project: "a".to_string(),
                 version: "b".to_string(),
             }
         );

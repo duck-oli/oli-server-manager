@@ -500,6 +500,7 @@ impl Making<'_> {
         };
         let source = &self.req.source;
         let curseforge = curseforge_mods(pack, source, &files, Default::default());
+        let players = players_note(pack, source, &self.tools.paths.state, &config.id, &files);
         let note = PackNote {
             project,
             slug: None,
@@ -510,7 +511,7 @@ impl Making<'_> {
             of_core: came.of_core,
             settings: Some(came.said),
             projects: projects_of(pack),
-            players: players_note(pack, source, &self.tools.paths.state, &config.id),
+            players,
             sided: true,
             curseforge,
         };
