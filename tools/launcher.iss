@@ -446,6 +446,18 @@ begin
     RemoveDir(Path);
 end;
 
+{ Where the launcher keeps what it knows of the friend. }
+function Data(): String;
+begin
+  Result := ExpandConstant('{localappdata}\oli-launcher');
+end;
+
+{ The one folder, where all that is large is: the one the program's folder is in. }
+function Place(): String;
+begin
+  Result := ExtractFileDir(ExpandConstant('{app}'));
+end;
+
 { Whether the setup took the one folder: its mark is there, `MARK` in `place.rs`. What
   is beside it the launcher made. }
 function Made(): Boolean;
@@ -464,18 +476,6 @@ begin
     or DirExists(P + 'cache') or DirExists(P + 'tmp'))
   then
     DeleteFile(Place() + '\.oli-launcher');
-end;
-
-{ Where the launcher keeps what it knows of the friend. }
-function Data(): String;
-begin
-  Result := ExpandConstant('{localappdata}\oli-launcher');
-end;
-
-{ The one folder, where all that is large is: the one the program's folder is in. }
-function Place(): String;
-begin
-  Result := ExtractFileDir(ExpandConstant('{app}'));
 end;
 
 #ifndef TryOut
