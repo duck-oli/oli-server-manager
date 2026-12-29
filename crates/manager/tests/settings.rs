@@ -24,7 +24,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, BrokenWhy, Desktop, Notification, Page, Place,
+    AppModel, Backend as _, BrokenWhy, Desktop, Notification, Page, Place,
     demo::{Call, ConfigCall, DemoBackend},
     open_main_window,
 };
