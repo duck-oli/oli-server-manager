@@ -24,10 +24,15 @@ pub enum Error {
     /// it is none, or names an address or a file that is not theirs to name.
     #[error("the version of the game is not what it should be: {0}")]
     BadVersion(&'static str),
-    /// The folder of the game, or that of the launcher, has a name that Java cannot be
-    /// told: it is not whole, or has letters the code page of Windows lacks.
+    /// The folder of the game has a name that Java cannot be told: it is not whole, or
+    /// has letters the code page of Windows lacks.
     #[error("the folder of the game cannot be told to Java")]
     BadFolder,
+    /// The same of the folder of the launcher, which has the name of the Windows user in
+    /// it. Java and the files of the game lie there, so another one for the game does not
+    /// help.
+    #[error("the folder of the launcher cannot be told to Java")]
+    BadHome,
     #[error("the folder of the game is in that of another")]
     FolderTaken,
     /// This build of Forge can only be set up by hand, in a window of its own.

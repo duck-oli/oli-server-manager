@@ -2850,6 +2850,7 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         Error::LoaderTooOld => Failed::LoaderTooOld,
         Error::LoaderDiffers(file) => Failed::Differs(file.clone()),
         Error::BadFolder => Failed::Folder,
+        Error::BadHome => Failed::UserName,
         Error::FolderTaken => Failed::FolderTaken,
         Error::TooLong => Failed::TooLong,
         _ => Failed::Files,

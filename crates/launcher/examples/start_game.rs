@@ -182,7 +182,7 @@ fn kind(error: &Error) -> &'static str {
     match error {
         Error::Core(error) => error.kind(),
         Error::BadVersion(why) => why,
-        Error::BadFolder => "Java cannot be told the folder",
+        Error::BadFolder | Error::BadHome => "Java cannot be told the folder",
         Error::TooLong => "the command is too long",
         _ => "something else",
     }

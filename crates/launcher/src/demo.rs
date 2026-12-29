@@ -534,6 +534,7 @@ pub const VARIANTS: &[&str] = &[
     "notstored",
     "differs",
     "folder",
+    "username",
     "foldertaken",
     "new",
     "check",
@@ -673,6 +674,7 @@ fn of_variant(variant: &str) -> Shown {
         }
         "differs" => failed(it, Failed::Differs("fabric-loader-0.19.2.jar".into())),
         "folder" => failed(it, Failed::Folder),
+        "username" => failed(it, Failed::UserName),
         "foldertaken" => failed(it, Failed::FolderTaken),
         "new" => new_mod(it),
         "check" => doing(it, "lab", Step::Checking),

@@ -1377,6 +1377,26 @@ async fn without_the_list_of_its_versions_a_loader_that_is_whole_is_used() {
 }
 
 #[tokio::test]
+async fn no_installer_is_fetched_for_a_folder_that_java_cannot_be_told() {
+    if unsafe { windows_sys::Win32::Globalization::GetACP() } == 65001 {
+        return;
+    }
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    let mut job = pc.job();
+    job.minecraft = pc.root.path().join("\u{1f600}");
+    let loader = Loader {
+        kind: LoaderKind::Forge,
+        version: Some("68.0.2".to_owned()),
+    };
+
+    let refused = ready("26.4.1", &loader, &job).await;
+
+    assert!(matches!(refused, Err(Error::BadHome)), "{refused:?}");
+    assert_eq!(pc.fake.asked(), [""; 0]);
+}
+
+#[tokio::test]
 async fn an_old_forge_is_too_old_before_anything_is_fetched() {
     let mut pc = Pc::new();
     for (game, version) in [

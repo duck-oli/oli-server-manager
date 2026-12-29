@@ -717,7 +717,7 @@ async fn under_a_game_only_the_files_of_the_server_come() {
 async fn what_goes_wrong_is_told_by_its_kind() {
     use mcsm_core::Error as Core;
     type Case = (&'static str, fn() -> Error, fn(&Failed) -> bool);
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         (
             "fit",
             || Core::Offline.into(),
@@ -749,6 +749,7 @@ async fn what_goes_wrong_is_told_by_its_kind() {
             |it| *it == Failed::Differs("a.jar".into()),
         ),
         ("ready", || Error::BadFolder, |it| *it == Failed::Folder),
+        ("ready", || Error::BadHome, |it| *it == Failed::UserName),
         ("go", || Error::TooLong, |it| *it == Failed::TooLong),
         ("go", || Error::GameOpen, |it| *it == Failed::GameOpen),
         ("way", || Error::Closed, |it| *it == Failed::Way),

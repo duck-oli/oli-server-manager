@@ -31,6 +31,7 @@ use self::lay::{Made, lay};
 pub(crate) use self::version::{MAX_VERSION, inside, maven_path};
 use self::whole::is_whole;
 pub(crate) use self::whole::sha1_of;
+use crate::game::can_be_told;
 use crate::hands::lock;
 use crate::{Error, Result};
 
@@ -211,6 +212,8 @@ pub async fn ready(game: &str, loader: &Loader, job: &Job) -> Result<LoaderVersi
     if loader.kind == LoaderKind::Forge && too_old(game, loader.version.as_deref()) {
         return Err(Error::LoaderTooOld);
     }
+    // Neither an installer nor the game could be run.
+    can_be_told(&job.minecraft)?;
     job.seen.take_right();
     let turn = job
         .stoppable(async { Ok(TURN.clone().lock_owned().await) })

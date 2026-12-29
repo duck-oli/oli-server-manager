@@ -572,8 +572,17 @@ fn what_did_not_come_goes_on_where_it_was() {
 
 #[test]
 fn each_other_reason_has_words_of_its_own() {
+    // No other folder for the game helps there.
+    let line = put().failed(Failed::UserName).line();
+    assert_eq!(
+        line.text,
+        "Windows 사용자 이름 때문에 게임을 켤 수 없습니다"
+    );
+    assert!(!line.acts.contains(&Act::ChangeFolder));
+
     let mut texts = Vec::new();
     for failed in [
+        Failed::UserName,
         Failed::LoaderTooOld,
         Failed::Differs("a.jar".into()),
         Failed::TooLong,
@@ -584,7 +593,7 @@ fn each_other_reason_has_words_of_its_own() {
         assert!(!texts.contains(&line.text) && !line.text.is_empty());
         texts.push(line.text);
     }
-    assert_eq!(texts[1], "a.jar을 지우고 다시 플레이하세요");
+    assert_eq!(texts[2], "a.jar을 지우고 다시 플레이하세요");
 }
 
 #[test]

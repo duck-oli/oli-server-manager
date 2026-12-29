@@ -556,6 +556,9 @@ impl At<'_> {
                     line.acts([Act::OpenFolder])
                 }
                 Failed::Files => unchecked(),
+                Failed::UserName => {
+                    failed("Windows 사용자 이름 때문에 게임을 켤 수 없습니다".into())
+                }
                 Failed::LoaderTooOld => failed("이 버전의 Forge는 런처로 켤 수 없습니다".into()),
                 Failed::Differs(file) => {
                     let name = file.file_name().unwrap_or_default().to_string_lossy();
