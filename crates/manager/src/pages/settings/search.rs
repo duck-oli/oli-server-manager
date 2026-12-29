@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use gpui_kit::App;
-use mcsm_core::config::schema;
+use mcsm_core::{config::schema, model::ServerConfig};
 
 use super::{
     PROPERTIES,
@@ -13,6 +13,7 @@ use super::{
     raw::Raw,
     side::{self, Open},
 };
+use crate::{pages::add_server::KINDS, shell::kind_name};
 
 /// Whether a name, key, explanation or group holds `query`, which is in small
 /// letters. Never a value: a password is not to be found by trying.
@@ -25,6 +26,18 @@ fn holds(row: &Row, query: &str) -> bool {
     .into_iter()
     .flatten()
     .any(|text| text.to_lowercase().contains(query))
+}
+
+/// What the line of the core is looked for by, beside the names of the kinds.
+const CORE_WORDS: [&str; 5] = ["코어 바꾸기", "종류", "버전 바꾸기", "빌드", "업데이트"];
+
+/// Whether the line of the core of `config` is what is looked for: what it is
+/// called, what is done in its window, and each kind that can be chosen there.
+pub(super) fn finds_core(config: &ServerConfig, query: &str) -> bool {
+    let kinds = KINDS.iter().map(|kind| kind_name(*kind).to_string());
+    let words = CORE_WORDS.iter().map(|word| word.to_string());
+    let mut told = words.chain(kinds).chain([super::core::told_core(config)]);
+    told.any(|text| text.to_lowercase().contains(query))
 }
 
 /// The entries of a file under the names they are found under: those of the

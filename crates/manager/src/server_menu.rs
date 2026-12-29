@@ -65,6 +65,7 @@ pub(crate) enum Act {
     Address,
     Rename,
     Copy,
+    Core,
     Explorer,
     LeaveFolder,
     NewFolder,
@@ -131,6 +132,7 @@ fn offers(model: &AppModel, id: &str) -> Option<[Vec<Offer>; 3]> {
     let kept = vec![
         offer(Act::Rename, needs_reading.clone()),
         offer(Act::Copy, settings::not_copyable(model, id)),
+        offer(Act::Core, settings::not_changeable(model, id)),
         offer(Act::Explorer, removing.clone()),
         offer(folder, needs_reading),
     ];
@@ -191,6 +193,8 @@ pub(crate) fn sign(act: Act) -> IconName {
         Act::Address => IconName::Copy,
         Act::Rename => IconName::Pencil,
         Act::Copy => IconName::CopyPlus,
+        // That of the page that has the line of the core.
+        Act::Core => IconName::SlidersHorizontal,
         Act::Explorer => IconName::FolderOpen,
         Act::LeaveFolder => IconName::Folder,
         Act::NewFolder => IconName::FolderPlus,
@@ -206,6 +210,7 @@ fn entry(act: Act, on_use: impl Fn(&mut Window, &mut App) + 'static) -> MenuEntr
         Act::Address => ("menu-address", "주소 복사"),
         Act::Rename => ("menu-rename", "이름 바꾸기"),
         Act::Copy => ("menu-copy", "서버 복사"),
+        Act::Core => ("menu-core", "코어 바꾸기"),
         Act::Explorer => ("menu-explorer", "탐색기로 열기"),
         Act::LeaveFolder => ("menu-leave-folder", "폴더에서 빼기"),
         Act::NewFolder => ("menu-new-folder", "새 폴더에 넣기"),
@@ -244,7 +249,8 @@ fn use_entry(asked: &Asked, act: Act, window: &mut Window, cx: &mut App) {
                 name_beside(model, of, asked.at, window, cx);
             }
         },
-        Act::Copy => ask_copy(model, id, asked.ask_first.clone(), window, cx),
+        Act::Copy => ask_then(asked, settings::open_copy, window, cx),
+        Act::Core => ask_then(asked, settings::open_core, window, cx),
         Act::Explorer => model.update(cx, |model, cx| {
             model.open_place(id, Place::Folder(RelPath::root()), cx);
         }),
@@ -602,22 +608,23 @@ impl Render for NameField {
 
 // Deleting
 
-/// Opens the window for copying the server, once what is not saved about it has
-/// been asked about: the copy is of what is saved.
-fn ask_copy(
-    model: &Entity<AppModel>,
-    id: &str,
-    ask_first: AskFirst,
+/// Opens the window for copying the server or for changing its core, once what is
+/// not saved about it has been asked about: the copy is of what is saved, and
+/// the files can be others after the change.
+fn ask_then(
+    asked: &Asked,
+    open: fn(&Entity<AppModel>, &str, &mut Window, &mut App),
     window: &mut Window,
     cx: &mut App,
 ) {
+    let (model, id) = (&asked.model, asked.id.as_str());
     let read = model.read(cx);
     // Only the page about this server holds what would be lost.
     let shown = read.page().of_a_server() && read.selected().is_some_and(|item| item.id == id);
     let (model, id) = (model.clone(), id.to_string());
-    let then: Left = settings::once(move |window, cx| settings::open_copy(&model, &id, window, cx));
+    let then: Left = settings::once(move |window, cx| open(&model, &id, window, cx));
     if shown {
-        ask_first(then, window, cx);
+        (asked.ask_first)(then, window, cx);
     } else {
         then(true, window, cx);
     }

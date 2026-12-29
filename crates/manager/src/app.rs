@@ -870,6 +870,12 @@ impl AppModel {
         self.servers.iter().find(|item| item.id == selected)
     }
 
+    /// The page in front, with the server it is about if it is about one.
+    pub(crate) fn page_in_front(&self) -> (Page, Option<String>) {
+        let of = self.page.of_a_server().then(|| self.selected.clone());
+        (self.page, of.flatten())
+    }
+
     /// The chosen server, if it could be read.
     pub fn current(&self) -> Option<&ServerView> {
         self.selected()?.view()

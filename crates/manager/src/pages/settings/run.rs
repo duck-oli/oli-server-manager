@@ -37,6 +37,7 @@ use crate::{
 pub(super) const NAME_MAX: usize = 64;
 /// The lines of the card, in their order.
 const ROWS: usize = 7;
+const CORE_ROW: usize = 1;
 const JAVA_ROW: usize = 3;
 
 pub(crate) fn wrong_name(name: &str) -> Option<&'static str> {
@@ -165,6 +166,11 @@ impl RunTab {
         self.options = None;
         self.java_wrong = None;
         self.asked += 1;
+    }
+
+    /// The line of the core.
+    pub(super) fn core_row(&self) -> &FocusHandle {
+        &self.rows[CORE_ROW]
     }
 
     pub(super) fn show_java(&mut self) {
@@ -296,6 +302,15 @@ pub(super) fn narrow() -> Div {
 }
 
 impl SettingsPage {
+    /// The line of the core among what a search found.
+    pub(super) fn found_core(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(config) = self.config(cx) else {
+            return div().into_any_element();
+        };
+        let (notes, control) = self.core_line(&config, cx);
+        row(&self.run.rows[CORE_ROW], "코어", notes, control).into_any_element()
+    }
+
     /// Puts the server's settings, or what the user made of them, into the
     /// fields.
     pub(super) fn fill_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -421,7 +436,7 @@ impl SettingsPage {
         let (core_notes, core) = self.core_line(&config, cx);
         let lines: [Div; ROWS] = [
             row(&rows[0], "서버 이름", Vec::new(), narrow().child(name)),
-            row(&rows[1], "코어", core_notes, core),
+            row(&rows[CORE_ROW], "코어", core_notes, core),
             row(
                 &rows[2],
                 "서버 메모리",

@@ -14,7 +14,7 @@ use mcsm_core::{
     model::ServerKind,
 };
 
-use super::{AppModel, Notification, Page, Wanted};
+use super::{AppModel, Notification, Wanted};
 use crate::{
     backend::CoreSeen,
     messages::{explain, kind_of},
@@ -34,7 +34,7 @@ pub enum CoreDone {
     /// It did not work, and the user was told or had stopped it.
     Failed,
     /// The server is not what the answer that was agreed to was given of, and
-    /// the settings of it are in front: the window is to ask anew.
+    /// the page it was asked over is still in front: the window is to ask anew.
     Stale,
 }
 
@@ -99,6 +99,7 @@ impl AppModel {
             return Task::ready(CoreDone::Failed);
         }
         tracing::info!(server = %id, kind = ?wish.kind, game = %wish.game, "a change of the core is asked");
+        let asked_at = self.page_in_front();
         let (backend, of) = (self.backend.clone(), id.to_string());
         let work = move || backend.change_core(&of, wish.clone(), seen.clone(), may_stop);
         let done = self.with_rights(Wanted::Core(id.to_string()), work, cx);
@@ -116,9 +117,7 @@ impl AppModel {
                     return (CoreDone::Changed, read);
                 };
                 tracing::warn!(server = %id, kind = kind_of(&error), "cannot change the core");
-                let in_front = model.window.is_some()
-                    && model.page() == Page::Settings
-                    && model.selected().is_some_and(|item| item.id == id);
+                let in_front = model.window.is_some() && model.page_in_front() == asked_at;
                 // It was on when the button was pressed, which said that it
                 // is stopped, and is off now: whatever ended the change came
                 // after the stop, and that is told with it.

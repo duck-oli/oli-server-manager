@@ -15,7 +15,7 @@ use super::{
 
 /// The id of the section the entries go to which the app does not know.
 pub(super) const LAST: &str = "more";
-const RUN_TITLE: &str = "서버 실행";
+pub(super) const RUN_TITLE: &str = "서버 실행";
 const FILES_TITLE: &str = "서버 파일";
 
 /// What the page has open.

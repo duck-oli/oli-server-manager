@@ -35,6 +35,8 @@ use serde_json::Value as Json;
 
 const OAK: &str = "oak";
 const CHANGE: &str = "서버의 코어 바꾸기";
+/// [코어 바꾸기] in the menu of a server.
+const ENTRY: &str = "menu-core";
 const UNDO: &str = "Vanilla 26.3으로 되돌리기";
 const LEFT: &str = "구동기 밖에서 켜져 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
@@ -154,6 +156,27 @@ impl Run {
             let bounds = found.bounds();
             click_at(window, bounds.center(), cx);
         });
+    }
+
+    fn click_id(&self, cx: &mut TestAppContext, id: &'static str) {
+        self.step(cx, |window, cx| window.click(id, cx));
+    }
+
+    fn right_click(&self, cx: &mut TestAppContext, id: &'static str) {
+        self.step(cx, |window, cx| window.right_click(id, cx));
+    }
+
+    /// Whether the entry of the open menu cannot be used, and why.
+    fn entry(&self, cx: &mut TestAppContext) -> (bool, String) {
+        self.step(cx, |window, _| {
+            let entry = window.find(ENTRY);
+            let why = entry.description().unwrap_or_default().to_string();
+            (entry.disabled() == Some(true), why)
+        })
+    }
+
+    fn page(&self, cx: &mut TestAppContext) -> Page {
+        cx.read(|cx| self.model.read(cx).page())
     }
 
     fn press(&self, cx: &mut TestAppContext, key: &str) {
@@ -1279,4 +1302,202 @@ fn a_warning_of_the_change_opens_and_closes(cx: &mut TestAppContext) {
     run.choose(cx, "버전", "26.4.1");
     wait(cx);
     assert_eq!(below(cx), without);
+}
+
+// The menu of a server
+
+#[gpui_kit::test]
+fn the_menu_opens_the_window_over_the_page_in_front(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = launch(cx, demo);
+
+    // The tile in the row of servers, over a page of the server.
+    run.click(cx, "파일");
+    run.right_click(cx, "server-oak");
+    assert_eq!(run.entry(cx), (false, String::new()));
+    run.click_id(cx, ENTRY);
+    assert!(run.shows(cx, BACKUP_FIRST), "{:?}", run.names(cx));
+    assert_eq!(run.value(cx, "버전"), "26.4.1");
+    run.click(cx, "취소");
+    assert!(!run.shows(cx, BACKUP_FIRST));
+    assert_eq!(run.page(cx), Page::Files, "all is as it was");
+
+    // The row on the home page and the button at its end.
+    run.click_id(cx, "home");
+    for more in [false, true] {
+        match more {
+            true => run.click_id(cx, "home-more-oak"),
+            false => run.right_click(cx, "home-row-oak"),
+        }
+        run.click_id(cx, ENTRY);
+        assert!(run.shows(cx, BACKUP_FIRST), "{more}");
+        run.click(cx, "취소");
+        assert_eq!(run.page(cx), Page::Home);
+    }
+    assert!(run.changes().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_running_server_asks_what_the_settings_ask(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::core_mockup());
+    run.click_id(cx, "home");
+    run.right_click(cx, "home-row-oak");
+    run.click_id(cx, ENTRY);
+    run.answer(cx, "끄고 바꾸기");
+    assert!(run.has(cx, "서버를 끄고 바꿀까요?"), "{:?}", run.names(cx));
+    assert!(run.changes().is_empty());
+    run.answer(cx, "끄고 바꾸기");
+
+    assert_eq!(run.changes().len(), 1);
+    assert!(run.shows(cx, "Paper 26.4.1로 바꿨습니다"));
+    assert_eq!(run.page(cx), Page::Home);
+}
+
+#[gpui_kit::test]
+fn the_menu_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = launch(cx, demo);
+    run.step(cx, |window, cx| {
+        let tile = window.find("server-oak").bounds().center();
+        click_at(window, tile, cx);
+    });
+    run.press(cx, "shift-f10");
+    for _ in 0..12 {
+        let there = run.step(cx, |window, _| window.find(ENTRY).focused() == Some(true));
+        if there {
+            break;
+        }
+        run.press(cx, "down");
+    }
+    run.press(cx, "enter");
+    assert!(run.shows(cx, BACKUP_FIRST), "{:?}", run.names(cx));
+    run.press(cx, "escape");
+    assert!(!run.shows(cx, BACKUP_FIRST));
+}
+
+#[gpui_kit::test]
+fn the_entry_is_off_with_why_where_the_settings_have_no_button(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::core_mockup());
+    let entry = |cx: &mut TestAppContext| {
+        run.right_click(cx, "server-oak");
+        let entry = run.entry(cx);
+        run.press(cx, "escape");
+        entry
+    };
+    run.backend.set_state(OAK, RunState::Unknown);
+    cx.run_until_parked();
+    assert_eq!(entry(cx), (true, CHECKING.to_string()));
+    let left = RunState::Left {
+        since: SystemTime::now(),
+    };
+    run.backend.set_state(OAK, left);
+    cx.run_until_parked();
+    assert_eq!(entry(cx), (true, LEFT.to_string()));
+
+    // A change of this app, also one that another page began.
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.backend.set_backup_jobs(vec![core_job(Stage::Fetching)]);
+    cx.run_until_parked();
+    assert_eq!(entry(cx), (true, "코어를 바꾸는 중입니다".to_string()));
+    run.backend.set_backup_jobs(Vec::new());
+    cx.run_until_parked();
+    assert_eq!(entry(cx), (false, String::new()));
+}
+
+#[gpui_kit::test]
+fn an_entry_that_came_to_be_off_does_nothing(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = launch(cx, demo);
+    run.right_click(cx, "server-oak");
+    run.backend.set_state(OAK, RunState::Unknown);
+    cx.run_until_parked();
+    run.click_id(cx, ENTRY);
+    assert!(!run.shows(cx, BACKUP_FIRST), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn servers_of_a_pack_and_imported_ones_have_the_same_window(cx: &mut TestAppContext) {
+    // Of an imported server the build is not known.
+    let demo = DemoBackend::core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    demo.alter_config(OAK, |config| config.build = String::new());
+    let run = launch(cx, demo);
+    run.right_click(cx, "server-oak");
+    run.click_id(cx, ENTRY);
+    assert!(run.shows(cx, BACKUP_FIRST));
+    assert!(!run.shows(cx, "모드팩과 맞지 않을 수 있습니다."));
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.changes().len(), 1);
+
+    let run = launch(cx, DemoBackend::pack_mockup());
+    run.right_click(cx, "server-cobble");
+    run.click_id(cx, ENTRY);
+    assert!(
+        run.shows(cx, "모드팩과 맞지 않을 수 있습니다."),
+        "{:?}",
+        run.names(cx)
+    );
+}
+
+#[gpui_kit::test]
+fn the_menu_asks_about_settings_that_are_not_saved(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, "JVM 옵션");
+    run.step(cx, |window, cx| window.input("-Xss1M", cx));
+    run.right_click(cx, "server-oak");
+    run.click_id(cx, ENTRY);
+    assert!(run.has(cx, "저장하지 않은 항목이 1개 있습니다. 저장할까요?"));
+    run.click(cx, "계속 고치기");
+    assert!(!run.shows(cx, BACKUP_FIRST));
+    run.right_click(cx, "server-oak");
+    run.click_id(cx, ENTRY);
+    run.click(cx, "버리기");
+    assert!(run.shows(cx, BACKUP_FIRST));
+}
+
+#[gpui_kit::test]
+fn a_change_from_the_menu_is_asked_about_anew_only_over_the_same_page(cx: &mut TestAppContext) {
+    for leaves in [false, true] {
+        let demo = DemoBackend::core_mockup();
+        demo.set_state(OAK, RunState::Stopped);
+        let run = launch(cx, demo);
+        run.click_id(cx, "home");
+        run.right_click(cx, "home-row-oak");
+        run.click_id(cx, ENTRY);
+        run.backend.hold_core_change();
+        run.backend.outdate_core_answers();
+        run.answer(cx, "바꾸기");
+        if leaves {
+            run.click_id(cx, "server-oak");
+        }
+        run.backend.release_core_change();
+        cx.run_until_parked();
+        assert_eq!(run.shows(cx, BACKUP_FIRST), !leaves, "{leaves}");
+        let told: &[&str] = if leaves { &[NOT_CHANGED] } else { &[] };
+        assert_eq!(run.told(cx), told);
+    }
+}
+
+#[gpui_kit::test]
+fn the_core_is_found_in_the_settings_and_can_be_changed_there(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    let look_for = |cx: &mut TestAppContext, query: &str| {
+        run.click(cx, "설정 찾기");
+        run.press(cx, "ctrl-a");
+        run.step(cx, |window, cx| window.input(query, cx));
+    };
+    for query in ["코어", "버전", "버전 바꾸기", "업데이트", "Paper", "purpur"] {
+        look_for(cx, query);
+        assert!(run.has(cx, CHANGE), "{query}: {:?}", run.names(cx));
+        assert!(run.shows(cx, "Paper 26.4.1, 빌드 93"), "{query}");
+    }
+    look_for(cx, "난이도");
+    assert!(!run.has(cx, CHANGE), "only where it is looked for");
+    look_for(cx, "코어");
+    run.tab_to(cx, CHANGE);
+    run.press(cx, "enter");
+    assert!(run.shows(cx, BACKUP_FIRST));
 }

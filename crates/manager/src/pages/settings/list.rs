@@ -63,6 +63,8 @@ pub(super) enum Item {
         path: String,
         key: Vec<String>,
     },
+    /// The line of the core, which is of the server and not of a file.
+    Core,
     Said(String),
 }
 
@@ -73,7 +75,7 @@ impl Item {
             Item::Entry { path, key }
             | Item::Elsewhere { path, key }
             | Item::Missing { path, key } => Some((path, key)),
-            Item::Group(_) | Item::Said(_) => None,
+            Item::Group(_) | Item::Core | Item::Said(_) => None,
         }
     }
 }
@@ -165,7 +167,7 @@ impl FileList {
     }
 
     /// Takes the lines there are to show now.
-    fn show(&mut self, view: String, items: Vec<Item>, cx: &App) {
+    fn show(&mut self, view: String, items: Vec<Item>, core: &FocusHandle, cx: &App) {
         if view == self.view && items == self.items {
             return;
         }
@@ -177,6 +179,9 @@ impl FileList {
         let handles: Vec<Option<FocusHandle>> = items
             .iter()
             .map(|item| {
+                if *item == Item::Core {
+                    return Some(core.clone());
+                }
                 let (path, key) = item.entry()?;
                 Some(self.control(path, key, cx).row.clone())
             })
@@ -207,7 +212,7 @@ impl SettingsPage {
         items: Vec<Item>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.list.show(view, items, cx);
+        self.list.show(view, items, self.run.core_row(), cx);
         let lines = list(
             self.list.state.clone(),
             cx.processor(|page, ix, window, cx| page.list_item(ix, window, cx)),
@@ -252,6 +257,7 @@ impl SettingsPage {
                 .text_color(color::DIM)
                 .child(line(("settings-said", ix), said))
                 .into_any_element(),
+            Some(Item::Core) => self.found_core(cx),
             Some(Item::Entry { path, key }) => self.entry(&path, &key, window, cx),
             Some(Item::Elsewhere { path, key }) => self.elsewhere(&path, &key, cx),
             Some(Item::Missing { path, key }) => self.missing(&path, &key, cx),

@@ -41,7 +41,9 @@ mod save;
 mod search;
 mod side;
 
-pub(crate) use self::core::{JAVA, OLDER, WOULD_EXCEED, unheld, warning};
+pub(crate) use self::core::{
+    JAVA, OLDER, WOULD_EXCEED, not_changeable, open_core, unheld, warning,
+};
 pub use copy::{CopyDemo, show_copy_demo};
 
 /// What `--demo settings-*` shows of the page once the files are read.
@@ -62,6 +64,7 @@ pub(crate) use remove::{forget, held, no_inline, once, removable, trash};
 pub(crate) use run::wrong_name;
 
 use file::{FileTab, Lost, tab_label};
+use list::Item;
 use side::Open;
 
 pub const TITLE: &str = "설정";
@@ -650,7 +653,14 @@ impl Render for SettingsPage {
         let shown = (self.open.clone(), query.is_empty());
         let arrived = arriving_in("settings-tab", self.server.clone(), shown, window, cx);
         let body = if !query.is_empty() {
-            let items = search::items(&self.tabs, &self.raws, &query, cx);
+            let mut items = search::items(&self.tabs, &self.raws, &query, cx);
+            if self
+                .config(cx)
+                .is_some_and(|config| search::finds_core(&config, &query))
+            {
+                // In the order of the list at the left, the server comes first.
+                items.splice(0..0, [Item::Group(side::RUN_TITLE.to_string()), Item::Core]);
+            }
             if items.is_empty() {
                 let clear = clearing(&self.search, cx);
                 nothing_found("settings-none", "찾는 설정이 없습니다", clear).into_any_element()
