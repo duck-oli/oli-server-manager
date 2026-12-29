@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Seek, SeekFrom},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -16,7 +16,7 @@ use std::{
 use async_trait::async_trait;
 use iroh::{
     Endpoint,
-    endpoint::{Connection, Incoming},
+    endpoint::{Connection, Incoming, IncomingAddr},
 };
 use tokio::{
     net::{TcpSocket, TcpStream, UdpSocket},
@@ -42,8 +42,12 @@ use crate::{
 /// How many friends are in at once.
 pub const MAX_FRIENDS: usize = 64;
 /// How many connections there are that have not shown the secret. One more puts out
-/// the oldest: who has the secret shows it at once.
+/// the oldest of whoever has the most: who has the secret shows it at once.
 const MAX_STRANGERS: usize = 32;
+/// How many of them are of one source. One more puts out the oldest of that source:
+/// the number of this PC stays when the link is exchanged, so who had an old link
+/// can knock without end.
+const MAX_OF_ONE: usize = 4;
 /// For how long a stranger may take, and a friend to say what a stream is for.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// For how long a server on this PC may take to answer the knock.
@@ -254,10 +258,55 @@ struct House {
 
 struct Rooms {
     /// Each connection that has not shown the secret, the oldest first.
-    strangers: VecDeque<(u64, CancellationToken)>,
+    strangers: VecDeque<Stranger>,
     friends: HashMap<[u8; 32], Friend>,
     /// Of every friend there was, up to `MAX_KEPT`, and of those who are in.
     addresses: HashMap<[u8; 32], Ipv4Addr>,
+}
+
+struct Stranger {
+    /// Of the connection.
+    number: u64,
+    from: Source,
+    cut: CancellationToken,
+}
+
+/// Where a connection comes from, as far as iroh tells.
+#[derive(Clone, Copy, Default)]
+struct Source {
+    /// Not told of what comes through a relay.
+    at: Option<IpAddr>,
+    /// The number of the PC. Of a direct connection it is known once that stands.
+    id: Option<[u8; 32]>,
+}
+
+impl Source {
+    fn of(incoming: &Incoming) -> Source {
+        match incoming.remote_addr() {
+            IncomingAddr::Ip(from) => Source {
+                at: Some(line_of(from.ip())),
+                id: None,
+            },
+            IncomingAddr::Relay { endpoint_id, .. } => Source {
+                at: None,
+                id: Some(*endpoint_id.as_bytes()),
+            },
+            _ => Source::default(),
+        }
+    }
+
+    fn is_same(&self, other: &Source) -> bool {
+        let same_line = self.at.is_some() && self.at == other.at;
+        same_line || self.id.is_some() && self.id == other.id
+    }
+}
+
+/// The address by which one line is known: a home has 2^64 of IPv6.
+fn line_of(at: IpAddr) -> IpAddr {
+    match at.to_canonical() {
+        IpAddr::V6(at) => Ipv6Addr::from_bits(at.to_bits() >> 64 << 64).into(),
+        at => at,
+    }
 }
 
 struct Friend {
@@ -266,6 +315,30 @@ struct Friend {
     cut: CancellationToken,
     /// Whether the address is forgotten when the friend leaves.
     passing: bool,
+}
+
+impl Rooms {
+    /// Puts out a stranger if there are too many of `from`, who came last, or of all.
+    fn make_room(&mut self, from: &Source) {
+        let of = |from: &Source| {
+            let same = self.strangers.iter().filter(|one| one.from.is_same(from));
+            same.count()
+        };
+        let out = if of(from) > MAX_OF_ONE {
+            self.strangers.iter().position(|one| one.from.is_same(from))
+        } else if self.strangers.len() > MAX_STRANGERS {
+            // The first of those with as many is the oldest.
+            let counts = self.strangers.iter().map(|one| of(&one.from));
+            let counts: Vec<usize> = counts.collect();
+            let most = counts.iter().max();
+            counts.iter().position(|count| Some(count) == most)
+        } else {
+            None
+        };
+        if let Some(stranger) = out.and_then(|at| self.strangers.remove(at)) {
+            stranger.cut.cancel();
+        }
+    }
 }
 
 impl House {
@@ -299,24 +372,31 @@ impl House {
             (std::mem::take(&mut rooms.strangers), friends)
         };
         let count = friends.len();
-        strangers.iter().for_each(|(_, cut)| cut.cancel());
+        strangers.iter().for_each(|one| one.cut.cancel());
         friends.values().for_each(|friend| friend.cut.cancel());
         tracing::info!(count, "every friend was cut off");
     }
 
-    fn knocks(&self, number: u64, cut: CancellationToken) {
+    fn knocks(&self, number: u64, from: Source, cut: CancellationToken) {
         let mut rooms = self.rooms.lock().unwrap();
-        rooms.strangers.push_back((number, cut));
-        if rooms.strangers.len() > MAX_STRANGERS
-            && let Some((_, oldest)) = rooms.strangers.pop_front()
-        {
-            oldest.cancel();
+        rooms.strangers.push_back(Stranger { number, from, cut });
+        rooms.make_room(&from);
+    }
+
+    /// The connection of a stranger stands, by which the number of their PC is known.
+    fn is_called(&self, number: u64, id: [u8; 32]) {
+        let mut rooms = self.rooms.lock().unwrap();
+        let known = rooms.strangers.iter_mut().find(|one| one.number == number);
+        if let Some(stranger) = known {
+            stranger.from.id = Some(id);
+            let from = stranger.from;
+            rooms.make_room(&from);
         }
     }
 
     fn is_no_stranger(&self, number: u64) {
         let mut rooms = self.rooms.lock().unwrap();
-        rooms.strangers.retain(|(other, _)| *other != number);
+        rooms.strangers.retain(|one| one.number != number);
     }
 
     /// The seat of one who has shown `secret`. `None` if it does not hold, or all
@@ -513,7 +593,7 @@ async fn receive(house: Arc<House>, endpoint: Endpoint, stop: CancellationToken)
         };
         number += 1;
         let cut = stop.child_token();
-        house.knocks(number, cut.clone());
+        house.knocks(number, Source::of(&incoming), cut.clone());
         connections.spawn(connection(house.clone(), incoming, number, cut));
     }
     // Each says goodbye.
@@ -523,7 +603,7 @@ async fn receive(house: Arc<House>, endpoint: Endpoint, stop: CancellationToken)
 async fn connection(house: Arc<House>, incoming: Incoming, number: u64, cut: CancellationToken) {
     let met = tokio::select! {
         () = cut.cancelled() => None,
-        met = timeout(PATIENCE, meet(incoming)) => met.ok().flatten(),
+        met = timeout(PATIENCE, meet(&house, incoming, number)) => met.ok().flatten(),
     };
     house.is_no_stranger(number);
     // Put out without a word, whatever it was. A connection that is dropped closes
@@ -544,8 +624,13 @@ async fn connection(house: Arc<House>, incoming: Incoming, number: u64, cut: Can
 
 /// What a stranger shows, before it is looked at: the secret, and what is asked first
 /// as on every other stream.
-async fn meet(incoming: Incoming) -> Option<(Connection, Secret, Ask, Stream)> {
+async fn meet(
+    house: &House,
+    incoming: Incoming,
+    number: u64,
+) -> Option<(Connection, Secret, Ask, Stream)> {
     let connection = incoming.accept().ok()?.await.ok()?;
+    house.is_called(number, *connection.remote_id().as_bytes());
     let mut first = Stream::new(connection.accept_bi().await.ok()?);
     let mut shown = [0; 32];
     first.recv.read_exact(&mut shown).await.ok()?;
