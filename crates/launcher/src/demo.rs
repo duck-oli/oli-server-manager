@@ -263,6 +263,7 @@ fn plan(ask: Ask, fetch: Vec<File>) -> Files {
             gone: Vec::new(),
             by_hand: Vec::new(),
             from_host: from_host.map(|file| file.sha512).collect(),
+            settled: false,
             ask,
             lacking: false,
             fetch,

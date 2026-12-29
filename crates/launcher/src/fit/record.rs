@@ -18,6 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use super::{Game, HELD, failed, key, path_of};
 use crate::Result;
+use crate::count::{Does, count};
 
 /// The folder of these records among those of the app.
 pub(super) const RECORDS: &str = "fit";
@@ -244,6 +245,7 @@ pub(super) fn write(game: &Game, now: State, coming: Option<Coming>) -> Result<(
         coming,
     };
     let file = file_of(game);
+    count(Does::Writes, &file);
     let folder = game.state.join(RECORDS);
     std::fs::create_dir_all(&folder).map_err(failed(&folder))?;
     let bytes = serde_json::to_vec(&record).map_err(|_| crate::Error::NotWritten)?;

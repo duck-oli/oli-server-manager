@@ -516,6 +516,7 @@ async fn where_nothing_changed_nothing_is_fetched_or_asked() {
         ask: Ask::Nothing,
         from_host: Vec::new(),
         lacking: false,
+        settled: true,
     };
     assert_eq!(planned, nothing);
     fit(&world.game(), &pack, planned, &job()).await.unwrap();
@@ -965,6 +966,7 @@ async fn a_list_is_a_strangers_word() {
             ask: Ask::First,
             from_host: Vec::new(),
             lacking: false,
+            settled: false,
         };
         let refused = fit(&world.game(), &pack, nothing, &job()).await;
         assert!(refused.is_err(), "{what}");

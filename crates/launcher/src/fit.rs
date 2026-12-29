@@ -42,6 +42,8 @@ use crate::Result;
 use crate::paths::Paths;
 
 mod check;
+#[cfg(test)]
+mod counted;
 mod lay;
 mod lines;
 mod look;
@@ -262,6 +264,8 @@ pub struct Plan {
     /// the modpack is none that is read, so the game may not get onto the
     /// server.
     pub lacking: bool,
+    /// The game has all of it, and [`fit`] would do nothing.
+    pub settled: bool,
 }
 
 /// What the friend is asked before [`fit`]: calling it with the plan says that
@@ -315,11 +319,14 @@ pub async fn plan(game: &Game, pack: &Pack, cancel: &CancellationToken) -> Resul
         blocking(move || {
             is_its_own(&game)?;
             // Nothing is moved under a game that runs.
-            if !game.outside.runs(&game.folder) {
+            let runs = game.outside.runs(&game.folder);
+            if !runs {
                 record::settle(&game)?;
             }
             let looked = look::look(&game, &wanted)?;
-            Ok(looked.plan(&game.store, &pack))
+            // What stands in the way of a fit is told by that.
+            let settled = !runs && lay::is_settled(&game, &wanted, &looked).unwrap_or(false);
+            Ok(looked.plan(&game.store, &pack, settled))
         })
         .await
     })
@@ -331,6 +338,8 @@ pub async fn plan(game: &Game, pack: &Pack, cancel: &CancellationToken) -> Resul
 pub struct Fitted {
     /// The file of the modpack is none that is read: nothing of it is there.
     pub pack_unread: bool,
+    /// Something is other than it was.
+    pub changed: bool,
 }
 
 /// Fetches what is lacking and then changes the folder of the game at once. While
@@ -531,11 +540,12 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<Fi
     }
     let (game, cancel) = (game.clone(), job.cancel.clone());
     let agreed = plan.from_host;
-    let fitted = Fitted {
-        pack_unread: own.as_ref().is_some_and(|own| !own.read),
-    };
-    blocking(move || lay::lay(&game, &wanted, own, &agreed, &cancel)).await?;
-    Ok(fitted)
+    let pack_unread = own.as_ref().is_some_and(|own| !own.read);
+    let changed = blocking(move || lay::lay(&game, &wanted, own, &agreed, &cancel)).await?;
+    Ok(Fitted {
+        pack_unread,
+        changed,
+    })
 }
 
 /// Takes a file the friend downloaded into the store, if it is one that the list

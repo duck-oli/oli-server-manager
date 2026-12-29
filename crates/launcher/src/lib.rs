@@ -4,6 +4,7 @@ pub mod account;
 pub mod app;
 pub mod backend;
 pub mod choices;
+mod count;
 pub mod demo;
 pub mod desk;
 mod downloads;

@@ -263,7 +263,21 @@ async fn a_list_that_is_kept_is_only_that_of_its_manager() {
         left_out_needed: false,
     };
     world.hands.keep_pack(&world.id, &pack);
-    assert_eq!(world.hands.kept_pack(&world.id).await, Some(pack));
+    assert_eq!(world.hands.kept_pack(&world.id).await, Some(pack.clone()));
+    // The same again is not written once more, and another is.
+    let kept = fs::read_dir(world.temp.path().join("oli-launcher/state/lists")).unwrap();
+    let file = kept.map(|one| one.unwrap().path()).next().unwrap();
+    let then = SystemTime::now() - Duration::from_secs(100);
+    let open = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    open.set_modified(then).unwrap();
+    drop(open);
+    let written = || fs::metadata(&file).unwrap().modified().unwrap();
+    let before = written();
+    world.hands.keep_pack(&world.id, &pack);
+    assert_eq!(written(), before);
+    let next = Pack { list: 8, ..pack };
+    world.hands.keep_pack(&world.id, &next);
+    assert_eq!(world.hands.kept_pack(&world.id).await, Some(next));
     // Its number begins alike, and so its file has the same name.
     let mut other = world.id.clone();
     other.host[31] ^= 1;

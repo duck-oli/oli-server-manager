@@ -41,6 +41,7 @@ use zip::ZipArchive;
 
 use crate::{
     Result,
+    count::{Does, count},
     fit::{self, Entry, Game, copy_new, failed, folder_of, is_link, key, listing, written},
     hands::lock,
     line::with,
@@ -283,6 +284,8 @@ pub struct Done {
     pub list: List,
     /// Something is still to be done, once the game has ended.
     pub waits: bool,
+    /// Something was turned, named or taken away by it.
+    pub moved: bool,
     /// What was put in, and what came along with it, by their titles.
     pub put: Vec<Mine>,
     pub along: Vec<String>,
@@ -447,6 +450,7 @@ fn read_notes(game: &Game) -> Notes {
 }
 
 fn write_notes(game: &Game, notes: &Notes) -> Result<()> {
+    count(Does::Writes, &file_of(game));
     let folder = game.state.join(NOTES);
     std::fs::create_dir_all(&folder).map_err(failed(&folder))?;
     let bytes = serde_json::to_vec(notes).map_err(|_| crate::Error::NotWritten)?;
@@ -469,10 +473,8 @@ pub(crate) struct PackOn {
 /// themselves they switch on in the game.
 pub(crate) fn packs_on(game: &Game) -> Result<Vec<PackOn>> {
     let notes = read_notes(game);
-    let found = look(game, &fit::laid(game)?)?;
-    let on = found
-        .into_iter()
-        .filter(|one| one.place == Place::ResourcePack && one.is_on);
+    let found = look_at(game, &fit::laid(game)?, &[Place::ResourcePack])?;
+    let on = found.into_iter().filter(|one| one.is_on);
     let packs = on.filter_map(|one| {
         let note = notes.files.iter().find(|note| note.is_of(&one))?;
         Some(PackOn {
@@ -587,8 +589,12 @@ pub(crate) fn is_named_as(place: Place, name: &str) -> bool {
 }
 
 fn look(game: &Game, laid: &fit::Laid) -> Result<Vec<Found>> {
+    look_at(game, laid, &PLACES)
+}
+
+fn look_at(game: &Game, laid: &fit::Laid, places: &[Place]) -> Result<Vec<Found>> {
     let mut all = Vec::new();
-    for place in PLACES {
+    for &place in places {
         let folder = folder_of(place);
         let dir = game.folder.join(folder);
         let mut found = Vec::new();
@@ -622,23 +628,39 @@ fn look(game: &Game, laid: &fit::Laid) -> Result<Vec<Found>> {
 
 type FactsOf = HashMap<PathBuf, (Stamp, Arc<Facts>)>;
 
-/// What a mod says of itself. Read once as long as the file is the same.
 fn facts(found: &Found) -> Arc<Facts> {
-    static READ: LazyLock<Mutex<FactsOf>> = LazyLock::new(Mutex::default);
-    if found.place != Place::Mod {
-        return Arc::default();
+    match found.place {
+        Place::Mod => read_once(&found.path, found.stamp),
+        _ => Arc::default(),
     }
-    if let Some((stamp, facts)) = lock(&READ).get(&found.path)
-        && *stamp == found.stamp
+}
+
+/// What the mod at `path` says of itself.
+pub(crate) fn facts_at(path: &Path) -> Option<Arc<Facts>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(read_once(path, Stamp::of(&meta)))
+}
+
+/// What a mod says of itself. Read once as long as the file is the same.
+fn read_once(path: &Path, stamp: Stamp) -> Arc<Facts> {
+    static READ: LazyLock<Mutex<FactsOf>> = LazyLock::new(Mutex::default);
+    if let Some((known, facts)) = lock(&READ).get(path)
+        && *known == stamp
     {
         return facts.clone();
     }
-    let facts = Arc::new(facts_of(&found.path).unwrap_or_default());
+    count(Does::Opens, path);
+    let facts = match facts_of(path) {
+        Ok(facts) => Arc::new(facts),
+        // Something can hold it for now: it is asked again.
+        Err(CoreError::Io { .. }) => return Arc::default(),
+        Err(_) => Arc::default(),
+    };
     let mut read = lock(&READ);
     if read.len() >= MAX_FACTS {
         read.clear();
     }
-    read.insert(found.path.clone(), (found.stamp, facts.clone()));
+    read.insert(path.to_path_buf(), (stamp, facts.clone()));
     facts
 }
 
@@ -724,22 +746,20 @@ fn judge(
     }
 }
 
-fn listed(game: &Game, notes: &Notes, base: Option<&Base>) -> Result<List> {
-    let laid = fit::laid(game)?;
-    let found = look(game, &laid)?;
+fn listed(found: &[Found], laid: &fit::Laid, notes: &Notes, base: Option<&Base>) -> List {
     let goes = |one: &&Found| {
         let mut out = notes.out.iter();
-        out.any(|out| find(&found, &out.at).is_some_and(|it| std::ptr::eq(it, *one)))
+        out.any(|out| find(found, &out.at).is_some_and(|it| std::ptr::eq(it, *one)))
     };
     let there = found.iter().filter(|one| !goes(one));
-    let judged = there.map(|one| judge(one, wish_of(notes, &found, one), notes, &laid, base));
+    let judged = there.map(|one| judge(one, wish_of(notes, found, one), notes, laid, base));
     let mut files: Vec<Mine> = judged.collect();
     files.sort_by_cached_key(|one| (key(&one.title), key(&one.name)));
-    Ok(List {
+    List {
         number: LISTS.fetch_add(1, Ordering::SeqCst) + 1,
         files,
         all_off: notes.all_off.clone(),
-    })
+    }
 }
 
 /// A step of a change is done. Tests break off here.
@@ -780,14 +800,18 @@ fn name_parts(game: &Game, notes: &mut Notes) -> Vec<String> {
     failed
 }
 
+/// What was not done, by the names of the files.
+type Told = Vec<(String, Why)>;
+
 /// Has the folder follow what was noted. Only for who has the turn of the folder, while no
-/// game runs from it. What was not done is told.
+/// game runs from it. What was not done is told, and what is in the folder if nothing was
+/// to be done.
 fn follow(
     game: &Game,
     notes: &mut Notes,
     base: Option<&Base>,
     to_bin: &dyn Fn(&Path) -> Result<()>,
-) -> Result<Vec<(String, Why)>> {
+) -> Result<(Told, Option<Vec<Found>>)> {
     let laid = fit::laid(game)?;
     let mut told = Vec::new();
     name_parts(game, notes);
@@ -851,7 +875,8 @@ fn follow(
         let mut found = found.iter();
         found.any(|one| note.is_of(one))
     });
-    if !steps.is_empty() {
+    let moves = !steps.is_empty();
+    if moves {
         write_notes(game, notes)?;
     }
     let mut over = HashSet::new();
@@ -883,7 +908,7 @@ fn follow(
     notes
         .wishes
         .retain(|_| !at.next().is_some_and(|at| over.contains(&at)));
-    Ok(told)
+    Ok((told, (!moves).then_some(found)))
 }
 
 /// Whether the zip is what is loaded from the folder of `place`.
@@ -1294,11 +1319,11 @@ pub fn change(
     let mut restored = Vec::new();
     let mut is_group = false;
     let replaces = matches!(change, Change::Put(..) | Change::TakeOut(_));
-    let look = || look(game, &fit::laid(game)?);
+    let look_now = || look(game, &fit::laid(game)?);
     match change {
         Change::Look | Change::Follow => {}
         Change::Turn(at, on) => {
-            let found = look()?;
+            let found = look_now()?;
             match find(&found, &at) {
                 Some(one) => notes.wish(one.at(), on),
                 None => done.refused.push((at.name, Why::Changed)),
@@ -1345,7 +1370,7 @@ pub fn change(
             }
         }
         Change::TakeOut(at) => {
-            let found = look()?;
+            let found = look_now()?;
             match find(&found, &at) {
                 Some(one) => {
                     let wish = wish_of(&notes, &found, one);
@@ -1401,7 +1426,7 @@ pub fn change(
             undo = Undo::default();
         }
         for at in not {
-            if let Some(one) = find(&look()?, &at) {
+            if let Some(one) = find(&look_now()?, &at) {
                 let _ = std::fs::remove_file(&one.path);
             }
         }
@@ -1409,8 +1434,12 @@ pub fn change(
         done.refused
             .extend(unnamed.into_iter().map(|name| (name, Why::Other)));
     }
+    let mut found = None;
     if can_follow {
-        let told = follow(game, &mut notes, base, to_bin)?;
+        let has_more = !notes.parts.is_empty() || !notes.out.is_empty();
+        let (told, as_found) = follow(game, &mut notes, base, to_bin)?;
+        done.moved = has_more || as_found.is_none();
+        found = as_found;
         let stays = |gone: &Gone| {
             let mut told = told.iter();
             told.any(|(name, why)| *why == Why::Bin && *name == gone.at.name)
@@ -1422,7 +1451,13 @@ pub fn change(
         write_notes(game, &notes)?;
     }
     done.waits = !can_follow || !notes.out.is_empty() || notes.wishes.iter().any(|one| !one.done);
-    done.list = listed(game, &notes, base)?;
+    let laid = fit::laid(game)?;
+    // One look is enough where nothing was moved since.
+    let found = match found {
+        Some(found) => found,
+        None => look(game, &laid)?,
+    };
+    done.list = listed(&found, &laid, &notes, base);
     for (one, along) in &coming {
         let mut files = done.list.files.iter();
         let one = files.find(|mine| mine.at.is_of(one.place, &one.name, one.stamp));
@@ -1438,7 +1473,6 @@ pub fn change(
     if !coming.is_empty() {
         done.over = undo.gone.iter().map(|gone| gone.title.clone()).collect();
     }
-    let found = look()?;
     let on = found.iter();
     let on = on.filter(|one| one.place == Place::Mod && one.is_on);
     done.still_on = on.map(|one| one.name.clone()).collect();

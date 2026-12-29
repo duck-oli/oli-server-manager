@@ -522,6 +522,9 @@ impl Hands for Real {
             let mut bytes = whose(id).into_bytes();
             // Without the four bytes that say how long it is.
             bytes.extend_from_slice(frame.get(4..)?);
+            if read_up_to(&file, bytes.len() as u64).is_ok_and(|kept| kept == bytes) {
+                return Some(());
+            }
             write_atomic(&file, &bytes).ok()
         };
         if keep().is_none() {

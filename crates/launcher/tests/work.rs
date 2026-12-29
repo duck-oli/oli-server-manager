@@ -72,6 +72,27 @@ async fn playing_does_one_thing_after_another_up_to_the_game() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn where_the_server_changed_nothing_the_folder_is_looked_at_once() {
+    let settled = || fit::Plan {
+        settled: true,
+        ..fake::plan(Ask::Nothing, 0, Vec::new())
+    };
+    // Whether something was turned meanwhile, and whether the fit changed something.
+    for (moved, same, fits, looks) in [(false, true, 0, 1), (true, true, 1, 1), (true, false, 1, 2)]
+    {
+        let world = world().await;
+        world.fake.told(|told| {
+            told.plans.insert("lab".into(), settled());
+            (told.moved, told.same) = (moved, same);
+        });
+        world.press("lab");
+        world.called("go oli_friend").await;
+        let done = world.fake.told(|told| (told.fits.len(), told.looks));
+        assert_eq!(done, (fits, looks), "{moved} {same}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_settings_are_set_before_the_game_and_taken_once_it_has_ended() {
     let world = world().await;
     world.plays("lab").await;

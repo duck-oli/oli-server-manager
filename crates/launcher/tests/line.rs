@@ -60,6 +60,7 @@ fn plan(ask: Ask) -> Plan {
         ask,
         from_host: Vec::new(),
         lacking: false,
+        settled: false,
     }
 }
 

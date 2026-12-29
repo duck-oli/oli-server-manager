@@ -124,6 +124,7 @@ pub fn plan(ask: Ask, bytes: u64, from_host: Vec<[u8; 64]>) -> Plan {
         ask,
         from_host,
         lacking: false,
+        settled: false,
     }
 }
 
@@ -224,6 +225,12 @@ pub struct Told {
     pub keeps: Vec<(String, u64)>,
     /// The modpack is none that is read.
     pub unread: bool,
+    /// A fit finds all as it is to be.
+    pub same: bool,
+    /// Something of the friend's was turned as the folder followed.
+    pub moved: bool,
+    /// How often the folder followed.
+    pub looks: usize,
     /// Where the games were sent to.
     pub went: Vec<SocketAddr>,
     /// The plans that were fitted.
@@ -414,6 +421,7 @@ impl Hands for Fake {
         });
         Ok(fit::Fitted {
             pack_unread: self.told(|told| told.unread),
+            changed: !self.told(|told| told.same),
         })
     }
 
@@ -550,8 +558,10 @@ impl Hands for Fake {
             self.pass("mine", &call).await?;
         }
         Ok(self.told(|told| {
+            told.looks += usize::from(matches!(change, Change::Follow));
             let mut done = Done {
                 waits: told.waits,
+                moved: told.moved,
                 ..Done::default()
             };
             let mine = &mut told.mine;

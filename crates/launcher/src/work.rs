@@ -1128,7 +1128,12 @@ impl Inner {
         let meter = Arc::new(Meter::new(plan.bytes, sizes));
         let fetches = meter.bytes().total > 0;
         self.step(number, meter.step(*plays));
-        let fitted = self.fit(site, pack, plan, number, cancel, &meter).await?;
+        // Nobody else is asked, and nothing looked at anew, where nothing is to be done.
+        let fitted = match plan.settled && !own.moved {
+            true => fit::Fitted::default(),
+            false => self.fit(site, pack, plan, number, cancel, &meter).await?,
+        };
+        meter.over(FILES);
         self.came(number, |shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = true;
@@ -1146,9 +1151,15 @@ impl Inner {
             return Err(Stop::Failed(Failed::Files));
         }
         // What the server has by now can be what the friend has, too.
-        let own = or_stop(cancel, self.change_mine_until(id, Change::Follow, cancel)).await?;
-        let own = own.map_err(|error| why(&error, meter.bytes()))?;
-        let dressed = own.list.dress(card);
+        let dressed = match fitted.changed {
+            true => {
+                let own = self.change_mine_until(id, Change::Follow, cancel);
+                let own = or_stop(cancel, own).await?;
+                let own = own.map_err(|error| why(&error, meter.bytes()))?;
+                own.list.dress(card)
+            }
+            false => dressed,
+        };
         if with_game {
             let wrong = |error: Error| why(&error, meter.bytes());
             let (tx, rx) = unbounded_channel();
@@ -1279,9 +1290,7 @@ impl Inner {
         let (_tx, unsaid) = unbounded_channel();
         let fitted = self.hands.fit(site, pack, plan, &job);
         let fitted = self.hearing(number, meter, FILES, unsaid, fitted).await;
-        let fitted = fitted.map_err(|error| why(&error, meter.bytes()))?;
-        meter.over(FILES);
-        Ok(fitted)
+        fitted.map_err(|error| why(&error, meter.bytes()))
     }
 
     /// Shows what `work` says of itself meanwhile.

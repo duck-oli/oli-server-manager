@@ -9,7 +9,6 @@ use std::fs::Metadata;
 use std::path::Path;
 
 use mcsm_core::Error as CoreError;
-use mcsm_core::content::facts::facts_of;
 use mcsm_core::content::{Sha512, sha512_of};
 use mcsm_core::packs::for_players;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
@@ -18,6 +17,7 @@ use super::check::{Want, Wanted, folder_of};
 use super::record::{self, Brought, Ours, State, is_link, plain_folder, written};
 use super::{Ask, Fetch, Game, OFF, Plan, Web, failed, key, path_of, store};
 use crate::Result;
+use crate::count::{Does, count};
 
 /// How many other names are tried for a file whose own a file of the friend's
 /// has.
@@ -40,6 +40,7 @@ impl Entry {
 
 /// What is in the folder `dir`, which is no link. Nothing if it is not there.
 pub(crate) fn listing(dir: &Path) -> Result<Listing> {
+    count(Does::Walks, dir);
     let mut found = Listing::new();
     if !plain_folder(dir)? {
         return Ok(found);
@@ -116,6 +117,7 @@ fn hash_now(folder: &Path, at: &str, entry: &Entry, noted: &Ours) -> Result<Sha5
 
 pub(super) fn hash_of(folder: &Path, at: &str) -> Result<Sha512> {
     let path = path_of(folder, at);
+    count(Does::Reads, &path);
     Ok(sha512_of(&path).map_err(failed(&path))?)
 }
 
@@ -303,7 +305,7 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
 
 /// What a mod calls itself, if its file says.
 pub(super) fn mod_id(file: &Path) -> Option<String> {
-    facts_of(file).ok()?.id
+    crate::own::facts_at(file)?.id.clone()
 }
 
 /// Of the mods that a pack brings by itself, those the game is to have: each
@@ -489,7 +491,7 @@ impl Looked {
     }
 
     /// What is to do, for what the store has now.
-    pub(super) fn plan(&self, store: &Path, pack: &Pack) -> Plan {
+    pub(super) fn plan(&self, store: &Path, pack: &Pack, settled: bool) -> Plan {
         let fetches = self.fetches(store);
         let fetched = |file: &&File| {
             let mut fetches = fetches.iter();
@@ -514,6 +516,7 @@ impl Looked {
             },
             from_host: new.into_iter().map(|(_, sha512)| sha512).collect(),
             lacking: pack.left_out_needed || self.pack_is_unread(store),
+            settled,
         }
     }
 }

@@ -442,15 +442,37 @@ fn entry_of<'a>(mods: &'a Listing, at: &str) -> Option<&'a Entry> {
     mods.get(&key(last(at)))
 }
 
+/// What the folder is where nothing comes and nothing is turned.
+fn as_it_is(wanted: &Wanted, looked: &Looked, turned_off: Vec<Turned>) -> State {
+    State {
+        ours: looked.kept.clone(),
+        turned_off,
+        agreed: looked.record.agreed.clone(),
+        pack: looked.record.pack.clone(),
+        brought: wanted.brought.clone().or(looked.record.brought.clone()),
+    }
+}
+
+/// Whether [`lay`] would leave the folder and what is noted of it as they are.
+pub(super) fn is_settled(game: &Game, wanted: &Wanted, looked: &Looked) -> Result<bool> {
+    if looked.first || looked.pack.is_some() || !looked.lay.is_empty() || !looked.gone.is_empty() {
+        return Ok(false);
+    }
+    let ids = looked.kept.iter().filter_map(|ours| ours.mod_id.clone());
+    let (off, on, stays) = turns(game, wanted, looked, &[], &ids.collect())?;
+    let same = as_it_is(wanted, looked, stays) == looked.record;
+    Ok(off.is_empty() && on.is_empty() && same)
+}
+
 /// Lays what the game lacks and takes away what the server has no longer, all at
-/// once, and notes what the folder is then.
+/// once, and notes what the folder is then. Tells whether anything is other than it was.
 pub(super) fn lay(
     game: &Game,
     wanted: &Wanted,
     own: Option<Own>,
     agreed: &[[u8; 64]],
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<bool> {
     let root = &game.folder;
     // The files can have been long in coming.
     super::is_its_own(game)?;
@@ -501,13 +523,7 @@ pub(super) fn lay(
     let (off, on, stays) = turns(game, wanted, &looked, &comes, &ids)?;
 
     // What the folder is once all is done.
-    let mut next = State {
-        ours: looked.kept.clone(),
-        turned_off: stays,
-        agreed: looked.record.agreed.clone(),
-        pack: looked.record.pack.clone(),
-        brought: wanted.brought.clone().or(looked.record.brought.clone()),
-    };
+    let mut next = as_it_is(wanted, &looked, stays);
     let from_host = |one: &&Comes| one.lay.file.from == Source::Host;
     let agreed = comes.iter().filter(from_host);
     let agreed = agreed.map(|one| Sha512(one.lay.file.sha512).hex());
@@ -557,7 +573,7 @@ pub(super) fn lay(
 
     let changes = !comes.is_empty() || !looked.gone.is_empty() || !off.is_empty() || !on.is_empty();
     if !changes && inside.is_empty() && downloads.is_empty() && !settings {
-        return record::write(game, next, None);
+        return note(game, next, &looked);
     }
     super::is_its_own(game)?;
     if cancel.is_cancelled() {
@@ -630,7 +646,7 @@ pub(super) fn lay(
         // Nothing of the game was touched.
         Ok(_) => {
             begun.discard();
-            return record::write(game, next, None);
+            return note(game, next, &looked);
         }
         Err(error) => {
             begun.discard();
@@ -700,5 +716,15 @@ pub(super) fn lay(
             ours.written = written(&found);
         }
     }
-    record::write(game, next, None)
+    record::write(game, next, None)?;
+    Ok(true)
+}
+
+/// Notes what a folder is of which nothing was changed, if that is not noted.
+fn note(game: &Game, next: State, looked: &Looked) -> Result<bool> {
+    let is_new = looked.first || next != looked.record;
+    if is_new {
+        record::write(game, next, None)?;
+    }
+    Ok(is_new)
 }
