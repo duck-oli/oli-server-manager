@@ -98,6 +98,8 @@ pub trait Runs: Send {
     async fn look(&mut self, window: bool) -> Look;
     /// Comes back once there is something new to look at: it has ended, or said more.
     async fn changed(&mut self);
+    /// The file with what this game prints, and no other. `None` if there is none.
+    fn output(&self) -> Option<PathBuf>;
 }
 
 /// A project of Modrinth's as it was found.
@@ -482,7 +484,7 @@ fn to_bin(what: &Path) -> Result<()> {
 /// A game that was started, as [`Runs`] looks at it.
 pub struct Started {
     running: Running,
-    /// Away while it reads.
+    /// Away while it reads, and where nothing is taken down.
     listen: Option<Listen>,
     /// It showed a window once.
     window: bool,
@@ -491,7 +493,7 @@ pub struct Started {
 impl Started {
     pub fn new(running: Running) -> Started {
         Started {
-            listen: Some(Listen::to(running.folder())),
+            listen: running.output().map(Listen::to),
             running,
             window: false,
         }
@@ -502,6 +504,10 @@ impl Started {
 impl Runs for Started {
     async fn changed(&mut self) {
         self.running.changed().await;
+    }
+
+    fn output(&self) -> Option<PathBuf> {
+        self.running.output()
     }
 
     async fn look(&mut self, window: bool) -> Look {

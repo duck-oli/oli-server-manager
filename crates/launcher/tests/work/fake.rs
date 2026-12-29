@@ -352,7 +352,7 @@ impl Fake {
 }
 
 /// The game of a test, which is as the test says.
-struct Game(watch::Receiver<Look>, Arc<Mutex<Told>>);
+struct Game(watch::Receiver<Look>, Arc<Mutex<Told>>, PathBuf);
 
 #[async_trait]
 impl Runs for Game {
@@ -365,6 +365,10 @@ impl Runs for Game {
 
     async fn changed(&mut self) {
         let _ = self.0.changed().await;
+    }
+
+    fn output(&self) -> Option<PathBuf> {
+        Some(self.2.clone())
     }
 }
 
@@ -538,7 +542,7 @@ impl Hands for Fake {
         let passed = cancel.run_until_cancelled(passed).await;
         passed.unwrap_or(Err(mcsm_core::Error::Cancelled.into()))?;
         let _ = tx.send(Progress::Step(Stage::Finish));
-        Ok(Set(Box::new(())))
+        Ok(Set(Box::new(site.id.server.clone())))
     }
 
     async fn way(&self, id: &Id, _: &ServerCard) -> Result<Way, NetError> {
@@ -568,7 +572,7 @@ impl Hands for Fake {
 
     async fn go(
         &self,
-        _: Set,
+        set: Set,
         to: SocketAddr,
         session: &Session,
         offer: Offer,
@@ -580,15 +584,15 @@ impl Hands for Fake {
         if !offer() {
             return Err(Error::NoOffer);
         }
-        Ok(Box::new(Game(self.game.subscribe(), self.told.clone())))
+        let of = PathBuf::from(*set.0.downcast::<String>().unwrap());
+        let game = self.game.subscribe();
+        Ok(Box::new(Game(game, self.told.clone(), of)))
     }
 
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)> {
         let folder = self.earlier.lock().unwrap().clone()?;
-        Some((
-            folder,
-            Box::new(Game(self.game.subscribe(), self.told.clone())),
-        ))
+        let game = Game(self.game.subscribe(), self.told.clone(), folder.clone());
+        Some((folder, Box::new(game)))
     }
 
     async fn mine(
@@ -702,10 +706,10 @@ impl Hands for Fake {
     }
 
     async fn log(&self, ran: Ran) -> String {
-        let folder = ran.folder.file_name().unwrap().to_string_lossy();
+        let of = ran.output.unwrap().display().to_string();
         let report = ran.report.map(|it| it.display().to_string());
         let (player, knows) = (ran.player, ran.token.is_some());
-        format!("{folder} {report:?} {knows} {player:?} {:?}", ran.addresses)
+        format!("{of} {report:?} {knows} {player:?} {:?}", ran.addresses)
     }
 
     async fn log_to_send(&self, ran: Ran) -> String {
