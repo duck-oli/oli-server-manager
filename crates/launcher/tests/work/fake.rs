@@ -654,6 +654,11 @@ impl World {
         self.rest().await;
     }
 
+    /// The folder of the game as it is shown, for the question about it.
+    pub fn folder(&self, server: &str) -> Option<PathBuf> {
+        Some(self.now().of.get(&id(server))?.folder.clone())
+    }
+
     pub fn notices(&self) -> Vec<String> {
         let notices = self.now().notices.into_iter();
         notices.map(|notice| notice.text).collect()

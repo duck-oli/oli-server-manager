@@ -169,6 +169,8 @@ pub enum Failed {
     TooLong,
     GameOpen,
     Away,
+    /// The server was not reached, though its manager is there.
+    Way,
     Crash,
     ShutOut,
 }

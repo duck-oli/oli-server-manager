@@ -664,7 +664,7 @@ async fn what_goes_wrong_is_told_by_its_kind() {
         ("ready", || Error::BadFolder, |it| *it == Failed::Folder),
         ("go", || Error::TooLong, |it| *it == Failed::TooLong),
         ("go", || Error::GameOpen, |it| *it == Failed::GameOpen),
-        ("way", || Error::Closed, |it| *it == Failed::Away),
+        ("way", || Error::Closed, |it| *it == Failed::Way),
         ("plan", || Core::BadPack.into(), |it| *it == Failed::Files),
     ];
     for (point, refuse, is_right) in cases {
@@ -684,12 +684,7 @@ async fn what_goes_wrong_is_told_by_its_kind() {
         let failed = world.now().of[&id("lab")].failed.clone();
         let failed = failed.unwrap_or_else(|| panic!("nothing is told of {point}"));
         assert!(is_right(&failed), "{point}: {failed:?}");
-        // That the manager is away is told only while it is.
-        let mark = match failed {
-            Failed::Away => Mark::Players,
-            _ => Mark::Fail,
-        };
-        assert_eq!(world.line("lab").mark, mark);
+        assert_eq!(world.line("lab").mark, Mark::Fail);
         // Pressed again it is tried again, and the room is looked at again.
         world.fake.told(|told| told.refusals.clear());
         if world.line("lab").acts == [Act::Again] {
@@ -859,7 +854,7 @@ async fn another_folder_has_to_be_empty_and_the_old_one_stays() {
 #[tokio::test(start_paused = true)]
 async fn a_server_that_is_taken_out_can_be_put_back() {
     let world = world().await;
-    world.work.take_out(&id("lab"), false);
+    world.work.take_out(&id("lab"), None);
     assert!(world.now().find(&id("lab")).is_none());
     assert!(world.now().find(&id("oak")).is_some());
     sleep(Duration::from_secs(60)).await;
@@ -881,8 +876,8 @@ async fn a_server_that_is_taken_out_can_be_put_back() {
 async fn the_last_server_that_is_taken_out_takes_its_manager_along() {
     let world = world().await;
     world.managers.took();
-    world.work.take_out(&id("lab"), false);
-    world.work.take_out(&id("oak"), false);
+    world.work.take_out(&id("lab"), None);
+    world.work.take_out(&id("oak"), None);
     sleep(Duration::from_secs(5)).await;
     assert!(
         world.managers.took().is_empty(),
@@ -922,7 +917,7 @@ async fn a_folder_goes_to_the_bin_before_its_server_does() {
         let refuse = || Error::NotWritten;
         told.refusals.insert("to_bin", Box::new(refuse));
     });
-    world.work.take_out(&id("lab"), true);
+    world.work.take_out(&id("lab"), world.folder("lab"));
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_some(), "it is there still");
     assert_eq!(
@@ -930,7 +925,7 @@ async fn a_folder_goes_to_the_bin_before_its_server_does() {
         ["게임 폴더를 휴지통으로 보내지 못했습니다"]
     );
     world.fake.told(|told| told.refusals.clear());
-    world.work.take_out(&id("lab"), true);
+    world.work.take_out(&id("lab"), world.folder("lab"));
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_none());
     assert_eq!(world.notices()[1], "게임 폴더를 휴지통으로 보냈습니다");
@@ -941,7 +936,9 @@ async fn a_server_that_is_played_on_stays() {
     let world = world().await;
     world.plays("lab").await;
     for bin in [false, true] {
-        world.work.take_out(&id("lab"), bin);
+        world
+            .work
+            .take_out(&id("lab"), world.folder("lab").filter(|_| bin));
     }
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_some());
@@ -960,7 +957,7 @@ async fn a_link_tells_what_came_of_it() {
     world.work.add(invite(1, 2)).await.unwrap();
     assert_eq!((&*last().text, last().open), ("이미 있는 서버입니다", None));
     // The very link brings back what was taken out.
-    world.work.take_out(&id("lab"), false);
+    world.work.take_out(&id("lab"), None);
     world.work.add(invite(1, 2)).await.unwrap();
     assert_eq!(last().text, "서버 1개를 추가했습니다");
     assert_eq!(last().open, Some(Goto::Server(id("lab"))));
@@ -1295,7 +1292,7 @@ async fn the_folder_of_another_server_cannot_be_chosen() {
     }
     // Nor one that is out of the list for now.
     world.work.set_folder(&id("oak"), "X:/oak".into()).await;
-    world.work.take_out(&id("oak"), false);
+    world.work.take_out(&id("oak"), None);
     let moved = world.work.set_folder(&id("lab"), "x:/oak".into()).await;
     assert_eq!(moved, Moved::No);
 }
@@ -1304,9 +1301,9 @@ async fn the_folder_of_another_server_cannot_be_chosen() {
 async fn the_time_to_take_it_back_counts_from_the_last_that_was_taken_out() {
     let world = world().await;
     world.managers.took();
-    world.work.take_out(&id("lab"), false);
+    world.work.take_out(&id("lab"), None);
     sleep(Duration::from_secs(8)).await;
-    world.work.take_out(&id("oak"), false);
+    world.work.take_out(&id("oak"), None);
     sleep(Duration::from_secs(5)).await;
     assert!(world.managers.took().is_empty());
     sleep(Duration::from_secs(6)).await;
@@ -1319,8 +1316,8 @@ async fn a_link_that_is_put_in_anew_keeps_its_manager() {
     world.managers.took();
     *world.managers.added.lock().unwrap() = Added::Same;
     *world.managers.slow.lock().unwrap() = Duration::from_secs(4);
-    world.work.take_out(&id("lab"), false);
-    world.work.take_out(&id("oak"), false);
+    world.work.take_out(&id("lab"), None);
+    world.work.take_out(&id("oak"), None);
     sleep(Duration::from_secs(8)).await;
     // The manager would go while the link is being taken in.
     world.work.add(invite(1, 2)).await.unwrap();
@@ -1335,7 +1332,7 @@ async fn what_goes_on_after_signing_in_belongs_to_one_server_and_one_press() {
         |world| world.work.act(&id("oak"), &Act::Again),
         |world| world.work.sign_out(),
         |world| world.work.cancel(),
-        |world| world.work.take_out(&id("lab"), false),
+        |world| world.work.take_out(&id("lab"), None),
         |world| world.work.sign_in(),
     ];
     for (at, end) in ends.into_iter().enumerate() {
@@ -1355,7 +1352,7 @@ async fn what_goes_on_after_signing_in_belongs_to_one_server_and_one_press() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_manager_that_is_there_again_is_not_said_to_be_away() {
+async fn a_way_that_fails_while_the_manager_is_there_is_told() {
     let world = world().await;
     world.fake.told(|told| {
         told.refusals.insert("way", Box::new(|| Error::Closed));
@@ -1364,7 +1361,28 @@ async fn a_manager_that_is_there_again_is_not_said_to_be_away() {
     world.until(|shown| shown.doing.is_none()).await;
     world.rest().await;
     let line = world.line("lab");
-    assert_eq!((line.big, &*line.text), (Big::Play, "3 / 20"));
+    let told = "서버에 연결하지 못했습니다";
+    assert_eq!((line.big, &*line.text), (Big::Play, told));
+    assert_eq!(line.acts, [Act::Again]);
+    world.fake.told(|told| told.refusals.clear());
+    world.work.act(&id("lab"), &Act::Again);
+    world.called("go oli_friend").await;
+
+    // The same for the list, before anything was fetched.
+    let world = world_with(two(), |told| {
+        told.plans.insert("lab".into(), first(vec![]));
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    world
+        .fake
+        .told(|told| told.packs = vec![NetError::Away].into());
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    world.rest().await;
+    let line = world.line("lab");
+    assert_eq!((line.big, &*line.text), (GET, told));
 }
 
 /// A first plan with these files of the owner's.
@@ -1541,7 +1559,7 @@ async fn a_game_that_was_started_is_known_before_its_window_is_there() {
 async fn nothing_is_begun_in_a_folder_on_its_way_to_the_bin() {
     let world = world().await;
     world.fake.hold("to_bin");
-    world.work.take_out(&id("lab"), true);
+    world.work.take_out(&id("lab"), world.folder("lab"));
     world.called("to_bin lab").await;
     world.press("lab");
     assert_eq!(world.now().doing, None);
@@ -1737,6 +1755,7 @@ async fn the_size_of_a_game_is_gone_with_it_also_where_nobody_looks() {
 #[tokio::test(start_paused = true)]
 async fn only_the_folder_that_was_shown_goes_to_the_bin() {
     let world = world().await;
+    let shown = world.now().of[&id("lab")].folder.clone();
     let new = PathBuf::from("X:/new");
     let id = id("lab");
     let moves = world.work.set_folder(&id, new.clone());
@@ -1744,7 +1763,7 @@ async fn only_the_folder_that_was_shown_goes_to_the_bin() {
         // It has begun, and is not through.
         tokio::task::yield_now().await;
         assert_ne!(world.now().of[&id].folder, new);
-        world.work.take_out(&id, true);
+        world.work.take_out(&id, Some(shown));
     };
     let (moved, ()) = tokio::join!(moves, takes_out);
     assert_eq!(moved, Moved::LeftSome);
@@ -1754,7 +1773,7 @@ async fn only_the_folder_that_was_shown_goes_to_the_bin() {
     assert_eq!(world.notices(), [told]);
     assert!(world.now().find(&id).is_some());
     // What is shown now does.
-    world.work.take_out(&id, true);
+    world.work.take_out(&id, Some(new.clone()));
     world.rest().await;
     assert_eq!(count(&world, "to_bin lab"), 1);
 }
@@ -1764,8 +1783,8 @@ async fn a_server_is_not_put_back_while_its_manager_is_being_forgotten() {
     let world = world().await;
     world.managers.took();
     *world.managers.slow.lock().unwrap() = Duration::from_secs(4);
-    world.work.take_out(&id("lab"), false);
-    world.work.take_out(&id("oak"), false);
+    world.work.take_out(&id("lab"), None);
+    world.work.take_out(&id("oak"), None);
     sleep(Duration::from_secs(12)).await;
     assert_eq!(world.managers.took(), ["remove 1"]);
     world.work.put_back(&id("lab"));
@@ -1776,7 +1795,7 @@ async fn a_server_is_not_put_back_while_its_manager_is_being_forgotten() {
     );
     // Before that it can be.
     let world = self::world().await;
-    world.work.take_out(&id("lab"), false);
+    world.work.take_out(&id("lab"), None);
     world.work.put_back(&id("lab"));
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_some());
@@ -1847,4 +1866,91 @@ async fn the_record_of_a_game_stays_when_another_is_started() {
     world.fake.took();
     world.plays("oak").await;
     assert_eq!(world.work.log(&id("lab")).await, before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fault_while_the_server_has_no_card_begins_anew() {
+    for has_new_link in [true, false] {
+        let world = world().await;
+        world.fake.hold("loader");
+        world.press("lab");
+        world.called("loader lab").await;
+        world.fake.told(|told| {
+            let refuse = || mcsm_core::Error::Offline.into();
+            told.refusals.insert("loader", Box::new(refuse));
+        });
+        if has_new_link {
+            *world.managers.added.lock().unwrap() = Added::Changed;
+            world.work.add(invite(1, 9)).await.unwrap();
+        }
+        let before = world.managers.list.borrow().clone();
+        world.managers.list.send_modify(|list| {
+            list[0].reach = Reach::Connecting;
+            list[0].servers[0].card = None;
+        });
+        world.rest().await;
+        world.fake.let_on();
+        world.rest().await;
+        assert!(world.now().does(&id("lab")), "{has_new_link}");
+        world.fake.told(|told| told.refusals.clear());
+        world.managers.list.send_replace(before);
+        world.called("go oli_friend").await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_of_a_game_that_broke_is_sized_for_the_game_there_is_now() {
+    let broken = || mcsm_core::Error::Offline.into();
+    let full = || mcsm_core::Error::DiskFull { need: Some(5) }.into();
+    let refusals: [fn() -> Error; 2] = [broken, full];
+    for (at, refuse) in refusals.into_iter().enumerate() {
+        let world = world_with(two(), |told| {
+            told.plans.insert("lab".into(), first(vec![]));
+        })
+        .await;
+        world.work.look(&id("lab"));
+        world.rest().await;
+        world
+            .fake
+            .told(|told| told.refusals.insert("ready", Box::new(refuse)));
+        world.press("lab");
+        world.until(|shown| shown.doing.is_none()).await;
+        world.rest().await;
+        assert!(world.now().of[&id("lab")].fitted);
+        assert_eq!(world.line("lab").big, GET, "{at}");
+        world.fake.hold("sizes");
+        has_game(&world.managers, "26.4.2");
+        world.rest().await;
+        let line = world.line("lab");
+        assert_eq!((line.big, &*line.aside), (Big::Dead, ""), "{at}");
+        assert!(!line.text.contains("5 B"), "{}", line.text);
+        world.fake.let_on();
+        world.rest().await;
+        let line = world.line("lab");
+        assert_eq!((line.big, &*line.aside), (GET, "모두 428 MB"), "{at}");
+        // It cannot be told.
+        world.fake.told(|told| {
+            let refuse = || mcsm_core::Error::Offline.into();
+            told.refusals.insert("sizes", Box::new(refuse));
+        });
+        has_game(&world.managers, "26.4.3");
+        world.rest().await;
+        let line = world.line("lab");
+        assert_eq!(line.big, Big::Dead, "{at}");
+        assert_eq!(line.acts.last(), Some(&Act::Again), "{at}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_on_an_old_button_elsewhere_gives_up_what_waits_for_the_sign_in() {
+    let world = world().await;
+    world.fake.told(|told| told.sessions.push_back(Out::NoNet));
+    world.press("lab");
+    world.until(|shown| shown.login != Login::In).await;
+    // It is another by now.
+    world.work.press(&id("oak"), Big::Play, None);
+    world.work.act(&id("lab"), &Act::OpenBrowser);
+    world.until(|shown| shown.login == Login::In).await;
+    world.rest().await;
+    assert_eq!(world.now().doing, None);
 }

@@ -426,17 +426,35 @@ impl At<'_> {
         {
             return Some(other);
         }
-        // Nobody agrees to a size that is not told.
-        let lacks = self.asks(get).filter(|line| line.big == Big::Dead);
+        // Nobody agrees to a size that is not told, also where only the game itself is still
+        // to come.
+        let broke = matches!(of.failed, Some(Failed::Broken(_) | Failed::Disk(_)));
+        let game = match &of.files {
+            Files::Known(_) if self.shown.playing.is_some() => Some(0),
+            Files::Known(known) => known.game_bytes,
+            _ => None,
+        };
+        let lacks = match &of.files {
+            Files::Failed if broke => Some(unchecked()),
+            _ if broke && game.is_none() => Some(Line::new(Big::Dead, SIZE)),
+            _ => self.asks(get).filter(|line| line.big == Big::Dead),
+        };
         let lacks = lacks.filter(|_| next == get);
         let next = lacks.as_ref().map_or(next, |line| line.big);
         let failed = |text: String| Line::new(next, text).mark(Mark::Fail);
         if let Some(why) = &of.failed {
+            // Where nothing else tells how much is to come.
+            let all = match (&of.files, game) {
+                (Files::Known(known), Some(game)) if known.plan.bytes + game > 0 => {
+                    format!("모두 {}", format_size(known.plan.bytes + game))
+                }
+                _ => String::new(),
+            };
             let mut line = match why {
                 Failed::Broken(bytes) => {
                     let line = failed("받다가 끊겼습니다".into());
                     match bytes.total {
-                        0 => line,
+                        0 => line.aside(all),
                         _ => line.aside(so_far(*bytes)),
                     }
                 }
@@ -445,7 +463,8 @@ impl At<'_> {
                     failed(format!("디스크 공간이 {need} 모자랍니다")).acts([Act::OpenFolder])
                 }
                 Failed::Disk(None) => {
-                    failed("디스크 공간이 모자랍니다".into()).acts([Act::OpenFolder])
+                    let line = failed("디스크 공간이 모자랍니다".into()).aside(all);
+                    line.acts([Act::OpenFolder])
                 }
                 Failed::Files => unchecked(),
                 Failed::LoaderTooOld => failed("이 버전의 Forge는 런처로 켤 수 없습니다".into()),
@@ -458,9 +477,15 @@ impl At<'_> {
                     failed("게임에 넘길 내용이 너무 깁니다. JVM 옵션을 줄여 주세요".into())
                 }
                 Failed::GameOpen => failed("게임이 이미 켜져 있습니다".into()),
+                // Of a server that was fitted it is told last, see `last_time`.
+                Failed::Way if self.state() == Some(State::On) && self.asks(get).is_some() => {
+                    failed(NO_WAY.into()).acts([Act::Again])
+                }
                 // The manager is there by now. The others are told only once nothing else
                 // stands in the way.
-                Failed::Away | Failed::Crash | Failed::ShutOut => return self.asks(get),
+                Failed::Away | Failed::Way | Failed::Crash | Failed::ShutOut => {
+                    return self.asks(get);
+                }
             };
             for act in lacks.map(|line| line.acts).unwrap_or_default() {
                 if !line.acts.contains(&act) {
@@ -552,6 +577,9 @@ impl At<'_> {
             Some(Failed::Crash) => Line::new(Big::Play, "게임이 오류로 끝났습니다")
                 .mark(Mark::Fail)
                 .acts([Act::CopyLog, Act::ShowLog]),
+            Some(Failed::Way) => Line::new(Big::Play, NO_WAY)
+                .mark(Mark::Fail)
+                .acts([Act::Again]),
             Some(Failed::ShutOut) => Line::new(Big::Play, SHUT_OUT)
                 .mark(Mark::Fail)
                 .acts([Act::Again]),
@@ -562,6 +590,7 @@ impl At<'_> {
 
 const SIZE: &str = "파일 크기 확인 중";
 const SHUT_OUT: &str = "서버에 들어가지 못했습니다";
+const NO_WAY: &str = "서버에 연결하지 못했습니다";
 pub const AWAY: &str = "서버 주인의 PC에 연결할 수 없습니다";
 pub const OFFLINE: &str = "인터넷에 연결되어 있지 않습니다";
 pub const REFUSED: &str = "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요";
