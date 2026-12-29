@@ -1752,8 +1752,19 @@ impl AppModel {
 
     /// The window is minimized, or is seen again.
     pub(crate) fn window_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        let other = self.minimized != minimized;
         self.minimized = minimized;
         self.watch_overview(cx);
+        // A page that reads something from time to time goes by this.
+        if other {
+            cx.notify();
+        }
+    }
+
+    /// Whether a window shows the app: it is neither minimized nor in the
+    /// notification area. One behind another window counts as seen.
+    pub fn window_seen(&self) -> bool {
+        !self.hidden && !self.minimized
     }
 
     /// Opens the window, or brings it forward.

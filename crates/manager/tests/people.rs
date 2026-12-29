@@ -14,6 +14,7 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window,
+    WindowVisibility,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -1023,6 +1024,37 @@ fn the_page_is_read_anew_while_it_is_shown(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(60));
     cx.run_until_parked();
     assert_eq!(run.backend.people_reads(), reads);
+}
+
+/// A window that is minimized shows nothing, so nothing is read for it. When it
+/// is back, what is shown is read anew at once.
+#[gpui_kit::test]
+fn nothing_is_read_while_the_window_is_not_seen(cx: &mut TestAppContext) {
+    let run = players(cx);
+    let show = |cx: &mut TestAppContext, visibility| {
+        let window = run.open(cx);
+        cx.simulate_window_visibility_change(window, visibility);
+        cx.run_until_parked();
+    };
+    show(cx, WindowVisibility::Hidden);
+    let reads = run.backend.people_reads();
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    // Nor for someone who joins meanwhile.
+    let mut overview = run.backend.overview_now(OAK);
+    overview.players.online = 1;
+    overview.players.names = vec!["Haneul7".to_string()];
+    run.backend.set_overview(OAK, overview);
+    cx.run_until_parked();
+    assert_eq!(run.backend.people_reads(), reads);
+
+    show(cx, WindowVisibility::Visible);
+    let back = run.backend.people_reads();
+    assert!(back > reads, "read anew at once");
+    assert_eq!(run.description(cx, "Haneul7"), "접속 중");
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(run.backend.people_reads(), back + 1);
 }
 
 #[gpui_kit::test]
