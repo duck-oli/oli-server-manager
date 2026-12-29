@@ -813,6 +813,8 @@ async fn a_file_by_hand_is_told_only_once_it_is_the_right_one() {
     assert_eq!(stage(&world), Some(Stage::Came("X:/right.jar".into())));
     assert!(world.now().of[&id("oak")].hand.is_none());
 
+    // [넣기] is on its page.
+    world.work.look(&id("lab"));
     world.work.act(&id("lab"), &Act::PutIn);
     world.rest().await;
     assert_eq!(stage(&world), None);
@@ -2481,4 +2483,66 @@ async fn of_a_game_of_before_no_window_is_looked_for() {
     assert_eq!(windows, 0);
     assert!(all <= 2, "{all}");
     world.ends(Ended::Fine).await;
+}
+
+/// What was asked of a manager or looked through, for the files of a server.
+fn asked_for_files(world: &World) -> Vec<String> {
+    let mut asked = world.fake.took();
+    asked.retain(|call| call.starts_with("pack ") || call.starts_with("plan "));
+    asked
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_that_was_left_asks_and_looks_at_nothing() {
+    for closed in [false, true] {
+        let world = world().await;
+        world.work.look(&id("lab"));
+        world.rest().await;
+        world.work.leave(closed);
+        asked_for_files(&world);
+        world
+            .managers
+            .change("lab", |server| server.card.as_mut().unwrap().list = 2);
+        world.rest().await;
+        world
+            .managers
+            .list
+            .send_modify(|list| list[0].reach = Reach::Away);
+        world.rest().await;
+        world
+            .managers
+            .list
+            .send_modify(|list| list[0].reach = Reach::There { relayed: false });
+        world.rest().await;
+        assert_eq!(asked_for_files(&world), Vec::<String>::new(), "{closed}");
+        // Seen again, it is looked at as it is now.
+        world.fake.told(|told| told.list = Some(2));
+        world.work.look(&id("lab"));
+        world.rest().await;
+        assert_eq!(asked_for_files(&world), ["pack lab", "plan lab"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaving_a_page_ends_the_look_at_it() {
+    let world = world().await;
+    world.fake.hold("pack");
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 2);
+    world.work.leave(false);
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_ends_behind_a_page_that_is_not_seen_is_not_looked_through() {
+    let world = world().await;
+    world.work.look(&id("lab"));
+    world.plays("lab").await;
+    world.work.leave(true);
+    world.rest().await;
+    asked_for_files(&world);
+    world.ends(Ended::Fine).await;
+    assert_eq!(asked_for_files(&world), Vec::<String>::new());
 }

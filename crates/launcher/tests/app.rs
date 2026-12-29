@@ -98,6 +98,10 @@ impl Desk for Asked {
         self.note(format!("look {}", id.server));
     }
 
+    fn leave(&self, closed: bool) {
+        self.note(format!("leave {closed}"));
+    }
+
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
         self.note(format!("press {} {}", id.server, big.word()));
         self.demo.press(id, big, agreed);
@@ -425,7 +429,14 @@ impl Run {
     /// What was asked of the desk since the last time, without the looks.
     fn asked(&self) -> Vec<String> {
         let mut asked = std::mem::take(&mut *self.desk.asked.lock().unwrap());
-        asked.retain(|one| !one.starts_with("look "));
+        asked.retain(|one| !one.starts_with("look ") && !one.starts_with("leave "));
+        asked
+    }
+
+    /// Which pages the desk was told are seen, since the last time.
+    fn looked(&self) -> Vec<String> {
+        let mut asked = std::mem::take(&mut *self.desk.asked.lock().unwrap());
+        asked.retain(|one| one.starts_with("look ") || one.starts_with("leave "));
         asked
     }
 
@@ -2259,4 +2270,50 @@ fn two_files_of_one_name_are_two_lines(cx: &mut TestAppContext) {
     for name in ["미니맵.jar 켜기", "다른 하나 켜기"] {
         assert_eq!(names.iter().filter(|one| *one == name).count(), 1, "{name}");
     }
+}
+
+fn open(run: &Run, cx: &mut TestAppContext, page: Page) {
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.open(page, cx))
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn only_a_page_that_is_seen_is_told_to_the_desk(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    open(&run, cx, Page::Server(id("oak")));
+    open(&run, cx, Page::Server(id("lab")));
+    run.looked();
+    open(&run, cx, Page::Home);
+    assert_eq!(run.looked(), ["leave false"]);
+    open(&run, cx, Page::Settings);
+    assert_eq!(run.looked(), Vec::<String>::new(), "nothing was seen");
+    open(&run, cx, Page::Server(id("oak")));
+    assert_eq!(run.looked(), ["look oak"]);
+    // To the notification area, and nothing is seen.
+    run.close(cx);
+    assert_eq!(run.looked(), ["leave true"]);
+    open(&run, cx, Page::Server(id("lab")));
+    assert_eq!(run.looked(), Vec::<String>::new(), "there is no window");
+    // And back, to the page that was left in front.
+    cx.update(|cx| run.launcher.update(cx, |launcher, cx| launcher.show(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.looked(), ["look lab"]);
+}
+
+#[gpui_kit::test]
+fn a_window_that_can_only_be_made_small_is_left_until_it_is_back(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    open(&run, cx, Page::Server(id("lab")));
+    run.looked();
+    run.corner.takes.set(false);
+    run.close(cx);
+    assert_eq!(run.corner.small.get(), 1);
+    assert_eq!(run.looked(), ["leave false"]);
+    // As Windows does with one that is small, and brought back.
+    VisualTestContext::from_window(run.window(cx), cx).deactivate_window();
+    run.activate(cx);
+    assert_eq!(run.looked(), ["look lab"]);
 }

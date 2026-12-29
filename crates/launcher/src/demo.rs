@@ -805,6 +805,8 @@ impl Desk for Demo {
 
     fn look(&self, _: &Id) {}
 
+    fn leave(&self, _: bool) {}
+
     fn press(&self, id: &Id, big: Big, _: Option<&Consent>) {
         self.change(|shown| match big {
             Big::SignIn => shown.login = Login::Asking,

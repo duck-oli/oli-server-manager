@@ -144,7 +144,7 @@ struct State {
     then: Option<Then>,
     /// The number of the newest look at the files of each server, and what ends it.
     looks: HashMap<Id, (u64, CancellationToken)>,
-    /// The server whose page is open.
+    /// The server whose page is seen. For no other anything is asked or looked at.
     open: Option<Id>,
     /// What the lists and the games were when they were looked at.
     lists: HashMap<Id, Option<(u64, Base)>>,
@@ -761,11 +761,15 @@ impl Inner {
 
     // The files.
 
-    /// Looks at what is to do for a server, for the line. An older look ends.
+    /// Looks at what is to do for a server, for the line, if its page is seen: else that
+    /// is done when it is. An older look ends.
     fn look_at(self: &Arc<Self>, id: &Id) {
         let stop = self.stop.child_token();
         let number = {
             let mut state = lock(&self.state);
+            if state.open.as_ref() != Some(id) {
+                return;
+            }
             state.number += 1;
             let look = (state.number, stop.clone());
             if let Some((_, before)) = state.looks.insert(id.clone(), look) {
@@ -1906,6 +1910,16 @@ impl Desk for Work {
             state.lists.remove(id);
         }
         self.0.follow_the_list();
+    }
+
+    fn leave(&self, _: bool) {
+        let mut state = lock(&self.0.state);
+        let Some(left) = state.open.take() else {
+            return;
+        };
+        if let Some((_, look)) = state.looks.remove(&left) {
+            look.cancel();
+        }
     }
 
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {

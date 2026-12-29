@@ -105,6 +105,10 @@ pub struct Launcher {
     page: Page,
     tab: Tab,
     window: Option<AnyWindowHandle>,
+    /// The window was closed, or made small, and no page is seen.
+    unseen: bool,
+    /// The server whose page the desk was told is seen.
+    seen: Option<Id>,
     /// The window is being made.
     opens: bool,
     /// The last notice that was followed, and the last that was shown.
@@ -147,6 +151,8 @@ impl Launcher {
             page: Page::Home,
             tab: Tab::ALL[0],
             window: None,
+            unseen: false,
+            seen: None,
             opens: false,
             followed: 0,
             told: 0,
@@ -287,18 +293,46 @@ impl Launcher {
     }
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
-        if let Page::Server(id) = &page
-            && self.page != page
-        {
-            self.desk.look(id);
-            self.tab = self.first_tab(id);
-        }
         if self.page != page {
+            if let Page::Server(id) = &page {
+                self.tab = self.first_tab(id);
+            }
             self.page = page;
             self.big = None;
+            self.see();
         }
         self.mark_big(cx);
         cx.notify();
+    }
+
+    /// Tells the desk which page is seen, where that is another by now.
+    fn see(&mut self) {
+        let seen = match &self.page {
+            Page::Server(id) if !self.unseen => Some(id.clone()),
+            _ => None,
+        };
+        if self.seen == seen {
+            return;
+        }
+        self.seen = seen;
+        match &self.seen {
+            Some(id) => self.desk.look(id),
+            None => self.desk.leave(false),
+        }
+    }
+
+    /// Nothing of the window is seen from here on. It is gone if `closed`.
+    fn lose_sight(&mut self, closed: bool) {
+        self.unseen = true;
+        self.seen = None;
+        self.desk.leave(closed);
+    }
+
+    /// The window is there to be seen again.
+    pub(crate) fn seen_again(&mut self) {
+        if std::mem::take(&mut self.unseen) {
+            self.see();
+        }
     }
 
     /// The tab that was in front, or another where that has nothing of the server.
@@ -454,11 +488,13 @@ impl Launcher {
             return self.quit_requested(cx);
         }
         if !self.desktop.stay() {
-            if !self.desktop.make_small(window) {
-                self.quit_requested(cx);
+            match self.desktop.make_small(window) {
+                true => self.lose_sight(false),
+                false => self.quit_requested(cx),
             }
             return;
         }
+        self.lose_sight(true);
         self.window = None;
         window.remove_window();
         self.tell_that_it_stays();
@@ -525,6 +561,7 @@ pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
             // With the window it is there to be seen.
             launcher.unsaid = None;
             launcher.desktop.leave();
+            launcher.seen_again();
         });
         let closing = of.clone();
         window.on_window_should_close(cx, move |window, cx| {
