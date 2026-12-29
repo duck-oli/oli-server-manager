@@ -2605,6 +2605,23 @@ pub(crate) mod tests {
         (backups, place, server, copy)
     }
 
+    /// The folder is changed after the tidying first asked whether backups were
+    /// left in another one: in the new one nothing names what they need.
+    #[test]
+    fn a_copy_stays_if_the_backup_folder_is_changed_while_it_is_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backups, _, server, copy) = with_a_spare_copy(dir.path());
+        let other = dir.path().join("other");
+        let opened = |_: &Path| {
+            crate::packs::backups_stay_behind(&backups.ctx.paths.state, "a")?;
+            Ok(((), Arc::new(Home::create(&other, &server)?)))
+        };
+
+        backups.ctx.contents.drop_packs("a", opened).unwrap();
+
+        assert!(copy.exists());
+    }
+
     /// The tidying takes the folder of the backups with whoever has it, so that
     /// neither finds it in use, and only while nothing is done with the backups.
     #[test]

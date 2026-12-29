@@ -151,6 +151,11 @@ impl Contents {
                 }
             }
         }
+        // The folder may have been changed since that was asked first, and what
+        // was looked through be the new one. It is noted before that is taken.
+        if has_left_behind(&folder) {
+            return Ok(());
+        }
         unless_coming(&folder, || {
             self.keep_noted(id, &mut spare)?;
             for name in &spare {
