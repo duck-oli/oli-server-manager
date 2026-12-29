@@ -1438,7 +1438,7 @@ fn the_menu_copies_the_address_opens_the_folder_and_moves_between_folders(cx: &m
     run.click_id(cx, "menu-address");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("192.168.0.12:25565"));
-    assert!(run.shows(cx, "복사했습니다"));
+    assert!(run.shows(cx, "같은 네트워크 주소를 복사했습니다"));
 
     run.right_click(cx, "home-row-b");
     run.click_id(cx, "menu-explorer");

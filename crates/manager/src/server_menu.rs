@@ -23,6 +23,7 @@ use mcsm_ui::{
 };
 
 use crate::{
+    address::copied_words,
     app::{AppModel, Content, Page},
     backend::ServerChanges,
     messages::{explain, explain_no_address, kind_of},
@@ -38,8 +39,6 @@ pub(crate) const CHECKING: &str = "서버가 켜져 있는지 확인하고 있�
 pub(crate) const LEFT: &str = "구동기 밖에서 켜져 있습니다";
 const STARTING: &str = "서버를 켜는 중입니다";
 const STOPPING: &str = "서버를 끄는 중입니다";
-/// What the notice says once the address is on the clipboard.
-const COPIED: &str = "복사했습니다";
 
 // Where a menu opens
 
@@ -399,8 +398,9 @@ fn copy_address(model: &Entity<AppModel>, id: &str, window: &mut Window, cx: &mu
             let _ = cx.update(|window, cx| {
                 let said = match address {
                     Ok(address) => {
+                        let words = copied_words(&address);
                         cx.write_to_clipboard(ClipboardItem::new_string(address));
-                        COPIED
+                        words
                     }
                     Err(why) => explain_no_address(why),
                 };
