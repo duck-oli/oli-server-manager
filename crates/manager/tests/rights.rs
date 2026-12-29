@@ -1099,7 +1099,7 @@ fn a_picked_folder_that_was_overtaken_brings_no_prompt(cx: &mut TestAppContext) 
     demo.set_parent(r"D:\rights", parent(false, Need::Rights));
     demo.need_rights(r"D:\rights", Use::Servers);
     let run = launch(cx, demo);
-    run.show_page(cx, Page::AppSettings);
+    run.show_folders(cx);
     let slow = run.backend.hold_folder_checks();
     run.pick(cx, "만들 폴더 바꾸기", r"D:\rights");
     run.backend.stop_holding_folder_checks();
@@ -1234,6 +1234,7 @@ fn two_presses_of_a_copy_before_it_is_one_make_one(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::copy_mockup());
     let slow = run.backend.hold_folder_checks();
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     for _ in 0..2 {
         run.click(cx, "서버 복사");
         run.answer(cx, "복사");
@@ -1560,6 +1561,7 @@ fn a_copy_goes_to_the_folder_that_was_asked_about(cx: &mut TestAppContext) {
     let asked = run.servers_dir();
     let slow = run.backend.hold_folder_checks();
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run.click(cx, "서버 복사");
     run.answer(cx, "복사");
     run.answer(cx, "동의하고 복사");
@@ -1683,7 +1685,7 @@ fn a_window_closed_during_a_move_keeps_the_app_until_it_starts_again(cx: &mut Te
     let run = launch(cx, DemoBackend::new());
     run.backend.need_rights(r"D:\java", Use::Java);
     run.backend.hold_rights();
-    run.show_page(cx, Page::AppSettings);
+    run.show_folders(cx);
     run.pick(cx, "Java 폴더 바꾸기", r"D:\java");
     close_window(&run, cx);
     assert_eq!(run.desktop.quits.get(), 0);
