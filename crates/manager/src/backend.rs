@@ -2079,7 +2079,10 @@ impl Backend for CoreBackend {
         changes: Vec<Change>,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| config::save(dir, &file, &changes))
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config(&id, &file, &changes)
+        })
     }
 
     fn save_config_raw(
@@ -2090,8 +2093,9 @@ impl Backend for CoreBackend {
         edited: String,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| {
-            config::save_raw(dir, &file, &original, &edited)
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config_raw(&id, &file, &original, &edited)
         })
     }
 

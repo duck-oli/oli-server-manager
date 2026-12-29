@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcsm_core::catalog::Catalog;
+use mcsm_core::config::{self, ConfigFile, Format};
 use mcsm_core::http::Http;
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
@@ -1105,6 +1106,139 @@ async fn a_running_server_is_not_edited_by_its_files() {
         .edit_lists("a", &Edit::Op(alex()))
         .unwrap()
         .unwrap();
+}
+
+/// A server "a" that is listed and off, with these settings and `REAL_OPS`.
+fn off_server(settings: &str) -> (Arc<Supervisor>, PathBuf, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+    let http = Arc::new(Http::new(&paths).unwrap());
+    let java = JavaStore::new(&paths)
+        .with_sources("http://127.0.0.1:9/all.json", "http://127.0.0.1:9/adoptium");
+    let store = Arc::new(Store::open(&paths).unwrap());
+    let modrinth =
+        mcsm_core::content::modrinth::Modrinth::at(http.clone(), "http://127.0.0.1:9".into());
+    let contents = mcsm_core::content::Contents::new(&paths, store.clone(), http.clone(), modrinth);
+    let ctx = CoreCtx {
+        paths: paths.clone(),
+        contents,
+        store,
+        java: Arc::new(java),
+        catalog: Catalog::open(&paths, http.clone()),
+        jobs: Arc::new(Jobs::new()),
+        layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
+        plans: Arc::new(PlanStore::open(&paths)),
+        cores: mcsm_core::cores::Cores::open(&paths),
+        reach: mcsm_core::reach::Reach::open(&paths),
+        http,
+    };
+    let supervisor = Supervisor::with_options(ctx.clone(), Options::default());
+    let folder = paths.servers.join("a");
+    ctx.store.add(&folder, &config("a", "")).unwrap();
+    fs::write(folder.join(PROPERTIES), settings).unwrap();
+    fs::write(folder.join(OPS), REAL_OPS).unwrap();
+    (supervisor, folder, dir)
+}
+
+/// The lock the game holds on the world it has open, while this is kept.
+fn game_holds(folder: &Path, world: &str) -> fs::File {
+    fs::create_dir_all(folder.join(world)).unwrap();
+    let lock = fs::File::create(folder.join(world).join("session.lock")).unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+/// `server.properties` as the settings page names it.
+fn properties_file() -> ConfigFile {
+    ConfigFile {
+        path: PROPERTIES.to_string(),
+        label: PROPERTIES.to_string(),
+        format: Format::Properties,
+    }
+}
+
+fn set(key: &str, value: &str) -> Vec<(Vec<String>, config::Value)> {
+    vec![(
+        vec![key.to_string()],
+        config::Value::Text(value.to_string()),
+    )]
+}
+
+// Another program runs it: it keeps the lists it read at its start.
+#[test]
+fn who_may_come_in_is_not_written_while_the_world_is_open_elsewhere() {
+    let settings = "level-name=my world\nwhite-list=false\nmotd=a\n";
+    let (supervisor, folder, _dir) = off_server(settings);
+    let before = supervisor
+        .edit_lists("a", &Edit::Deop(jeb()))
+        .unwrap()
+        .unwrap();
+    let ops = fs::read(folder.join(OPS)).unwrap();
+    let held = game_holds(&folder, "my world");
+
+    let elsewhere = |refused: Result<(), Error>| {
+        assert!(
+            matches!(&refused, Err(Error::RunsElsewhere(id)) if id == "a"),
+            "{refused:?}"
+        );
+    };
+    let properties = properties_file();
+    elsewhere(supervisor.edit_lists("a", &Edit::Op(alex())).map(drop));
+    elsewhere(
+        supervisor
+            .edit_lists("a", &Edit::WhitelistOn(true))
+            .map(drop),
+    );
+    elsewhere(supervisor.undo_lists("a", &before));
+    for key in [
+        "white-list",
+        "enforce-whitelist",
+        "online-mode",
+        "op-permission-level",
+    ] {
+        elsewhere(
+            supervisor
+                .save_config("a", &properties, &set(key, "true"))
+                .map(drop),
+        );
+    }
+    let raw = settings.replace("white-list=false", "white-list=true");
+    elsewhere(
+        supervisor
+            .save_config_raw("a", &properties, settings, &raw)
+            .map(drop),
+    );
+    assert_eq!(fs::read(folder.join(OPS)).unwrap(), ops);
+    assert_eq!(
+        fs::read_to_string(folder.join(PROPERTIES)).unwrap(),
+        settings
+    );
+
+    // What says nothing of who may come in is saved as ever.
+    supervisor
+        .save_config("a", &properties, &set("motd", "b"))
+        .unwrap();
+    drop(held);
+    supervisor
+        .edit_lists("a", &Edit::Op(alex()))
+        .unwrap()
+        .unwrap();
+    supervisor
+        .save_config("a", &properties, &set("white-list", "true"))
+        .unwrap();
+}
+
+#[test]
+fn a_lock_that_cannot_be_judged_stops_nothing() {
+    let (supervisor, folder, _dir) = off_server("white-list=false\n");
+    // No world yet, then one that was never locked, then a folder in its place.
+    supervisor.edit_lists("a", &Edit::Deop(jeb())).unwrap();
+    fs::create_dir_all(folder.join("world")).unwrap();
+    fs::write(folder.join("world/session.lock"), "").unwrap();
+    supervisor.edit_lists("a", &Edit::Op(jeb())).unwrap();
+    fs::remove_file(folder.join("world/session.lock")).unwrap();
+    fs::create_dir(folder.join("world/session.lock")).unwrap();
+    supervisor.edit_lists("a", &Edit::Op(alex())).unwrap();
 }
 
 // Whom a name stands for.

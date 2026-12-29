@@ -25,6 +25,7 @@ use super::lists::{
 };
 use super::who::is_new_to_the_game;
 use super::{Account, has_control, is_player_name, reason_of};
+use crate::files::runs_elsewhere;
 use crate::model::ServerKind;
 use crate::ping::Players;
 use crate::run::{ConsoleLine, Level, RunSnapshot, RunState, Supervisor, message_of};
@@ -722,7 +723,7 @@ impl Asking<'_> {
             if !gone() && self.is_over() {
                 let seen = Some((true, Some(self.run)));
                 let _ = self.supervisor.change_files(self.id, seen, |server, _| {
-                    match is_it(&server.dir) {
+                    match is_it(&server.dir) && !runs_elsewhere(&server.dir) {
                         true => lists::edit(&server.dir, &back, SystemTime::now()),
                         false => Ok(None),
                     }
