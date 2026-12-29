@@ -2040,6 +2040,11 @@ fn a_long_table_of_ports_scrolls_and_the_steps_and_buttons_stay(cx: &mut TestApp
                 window.find(("reach-guide-row", 17usize)).bounds(),
             )
         });
+        // The window keeps clear of the title bar, however many lines the words
+        // about a second router take.
+        let head = run.step(cx, |window, _| window.find("dialog-title").bounds());
+        let top = head.top() - mcsm_ui::tokens::size::DIALOG_PAD;
+        assert!(top >= mcsm_ui::tokens::size::TITLE_BAR, "{height}: {top:?}");
         assert!(close.bottom() <= px(height), "{height}: {close:?}");
         assert!(
             last_step.bottom() <= close.top(),

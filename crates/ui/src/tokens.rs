@@ -629,7 +629,7 @@ pub mod size {
     /// The height of the guide beside the lines of its table, with the window's
     /// room around it, and what the words about a second router add.
     pub const GUIDE_REST: Pixels = px(378.);
-    pub const GUIDE_BEHIND: Pixels = px(48.);
+    pub const GUIDE_BEHIND: Pixels = px(69.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
 
