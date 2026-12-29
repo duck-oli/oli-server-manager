@@ -283,7 +283,9 @@ fn is_own_name(name: &str, at: Place) -> bool {
         (None, Place::Cache) => Some(own),
         (None, Place::Kept) => None,
     });
-    is_hash || own.is_some_and(|own| own.len() == 36 && Uuid::parse_str(own).is_ok())
+    // Earlier versions fetched what is at an address under the short form.
+    let length = |own: &str| own.len() == 36 || own.len() == 32 && at == Place::Cache;
+    is_hash || own.is_some_and(|own| length(own) && Uuid::parse_str(own).is_ok())
 }
 
 /// Notes that a file was used now.
@@ -378,6 +380,26 @@ mod tests {
 
     fn sha512(bytes: &[u8]) -> Sha512 {
         Sha512(sha2::Sha512::digest(bytes).into())
+    }
+
+    #[test]
+    fn the_names_of_both_forms_are_the_apps_own() {
+        let compact = "own-0123456789abcdef0123456789abcdef";
+        let long = "own-01234567-89ab-cdef-0123-456789abcdef";
+        for name in [compact, long] {
+            assert!(is_own_name(name, Place::Cache), "{name}");
+            assert!(is_own_name(&format!("{name}.part"), Place::Cache), "{name}");
+        }
+        assert!(is_own_name(&format!("{long}.part"), Place::Kept));
+        // Nothing of the cache is given that name where kept files are.
+        assert!(!is_own_name(&format!("{compact}.part"), Place::Kept));
+        for name in [
+            "own-notes",
+            "own-0123456789abcdef",
+            "own-{0123456789abcdef}",
+        ] {
+            assert!(!is_own_name(name, Place::Cache), "{name}");
+        }
     }
 
     #[test]

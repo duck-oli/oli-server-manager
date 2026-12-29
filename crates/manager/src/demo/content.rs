@@ -5,7 +5,7 @@
 mod find;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, MutexGuard, PoisonError},
     time::SystemTime,
 };
@@ -13,7 +13,7 @@ use std::{
 use mcsm_core::{
     Error, Result,
     content::{
-        ChangeId, Done, Edit, From, Item, ItemId, Kind, Newer, Told, Waiting,
+        ChangeId, Done, Edit, From, Item, ItemId, Kind, Left, Newer, Told, Waiting,
         choose::{Choice, Clash, Put},
         modrinth::{Channel, Version},
     },
@@ -38,7 +38,9 @@ pub(super) struct DemoContent {
     held_settings: Option<Vec<watch::Sender<bool>>>,
     held_failed: Option<Vec<watch::Sender<bool>>>,
     /// What the next change and the next taking back answer.
-    change_error: Option<Error>,
+    change_errors: VecDeque<Error>,
+    /// What the next change is said to have left, and where each is.
+    change_left: (Vec<Left>, Vec<ItemId>),
     take_back_error: Option<Error>,
     /// What every choice is said to take along, to clash with and to miss.
     along: Vec<String>,
@@ -448,9 +450,14 @@ impl DemoBackend {
         }
     }
 
-    /// The next change does not work.
+    /// The next change does not work, after those that are told of already.
     pub fn fail_content_change(&self, error: Error) {
-        self.lock().content.change_error = Some(error);
+        self.lock().content.change_errors.push_back(error);
+    }
+
+    /// The next change that is made leaves these, which are at these places.
+    pub fn leave_of_content_change(&self, left: Vec<Left>, at: Vec<ItemId>) {
+        self.lock().content.change_left = (left, at);
     }
 
     /// The next taking back does not work.
@@ -569,7 +576,7 @@ impl DemoBackend {
         let (inner, id) = (self.inner.clone(), id.to_string());
         later(gate, move || {
             let content = &mut locked(&inner).content;
-            if let Some(error) = content.change_error.take() {
+            if let Some(error) = content.change_errors.pop_front() {
                 return Err(error);
             }
             let change = content.next_change();
@@ -591,10 +598,12 @@ impl DemoBackend {
                 }));
             }
             content.tell();
+            let (left, left_at) = std::mem::take(&mut content.change_left);
             Ok(Done {
                 change,
                 told: if off { Told::Now } else { Told::AtNextStart },
-                left: Vec::new(),
+                left,
+                left_at,
             })
         })
     }

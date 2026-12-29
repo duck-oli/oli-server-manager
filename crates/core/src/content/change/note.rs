@@ -177,6 +177,7 @@ impl Contents {
             Ok(true) => Applied {
                 changed: next.steps.iter().filter(|step| step.done).count(),
                 left: next.noting.clone().unwrap_or_default().left,
+                left_at: Vec::new(),
             },
             Ok(false) => Applied::default(),
             Err(error) => {

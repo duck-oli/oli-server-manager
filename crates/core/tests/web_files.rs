@@ -316,6 +316,7 @@ impl World {
             page: looked.page.clone(),
             curseforge: looked.curseforge,
             over: None,
+            seen: None,
         };
         self.contents
             .change(

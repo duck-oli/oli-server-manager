@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    content::{Edit, ItemId, Kind, Looked, Own, Tab, worlds::FoundWorld},
+    content::{Edit, ItemId, Kind, Looked, Own, Seen, Tab, worlds::FoundWorld},
 };
 use mcsm_ui::{
     BtnStyle,
@@ -44,6 +44,8 @@ pub(super) enum Source {
     Path(PathBuf),
     /// What was downloaded, and looked at already.
     Looked(Box<Looked>),
+    /// What was downloaded, to be looked at anew.
+    Downloaded { file: PathBuf, name: String },
 }
 
 /// The putting of one drop or choice that is under way.
@@ -114,6 +116,8 @@ struct Outcome {
     edits: Vec<Edit>,
     /// The titles of what the edits put in, and the kind of each.
     added: Vec<(String, Kind)>,
+    /// What each of them was found to be.
+    looked: Vec<Looked>,
     worlds: Vec<(PathBuf, String)>,
     refused: Vec<Notice>,
     /// The user was told in this drop that their files are programs.
@@ -135,6 +139,18 @@ impl ContentPage {
     pub(super) fn put_own(
         &mut self,
         sources: Vec<Source>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.put_these(sources, false, window, cx);
+    }
+
+    /// The same. With `again` they are looked at once more, as one of the
+    /// files was another by the time it was put in: not a third time.
+    pub(super) fn put_these(
+        &mut self,
+        sources: Vec<Source>,
+        again: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -167,6 +183,7 @@ impl ContentPage {
             tab: self.tab(cx),
             number,
             cancel,
+            again,
         };
         cx.spawn_in(window, async move |_, cx| flow.run(sources, cx).await)
             .detach();
@@ -194,6 +211,7 @@ struct Flow {
     tab: Option<Tab>,
     number: u64,
     cancel: CancellationToken,
+    again: bool,
 }
 
 impl Flow {
@@ -217,7 +235,8 @@ impl Flow {
                 return;
             }
         }
-        self.page_do(cx, |page, window, cx| page.finish(made, window, cx));
+        let again = self.again;
+        self.page_do(cx, |page, window, cx| page.finish(made, again, window, cx));
     }
 
     /// Looks at one source and notes in `made` what becomes of it.
@@ -230,6 +249,13 @@ impl Flow {
         let found = match source {
             Source::Looked(looked) => Found::Content(looked),
             Source::Path(path) => self.find(path).await,
+            Source::Downloaded { file, name } => {
+                let own = Own::Downloaded {
+                    file,
+                    name: name.clone(),
+                };
+                self.look(own, name, None).await
+            }
         };
         if !self.still(cx) {
             return Err(Gone);
@@ -261,10 +287,19 @@ impl Flow {
         if self.cancel.is_cancelled() {
             return Found::Given(Gone);
         }
-        let own = match folder {
-            true => Own::Folder(path),
-            false => Own::File(path),
-        };
+        // A folder is a world or nothing that is taken: data packs go in as
+        // zips.
+        if folder {
+            let error = no_world.unwrap_or(Error::NotContent);
+            tracing::info!(kind = kind_of(&error), "cannot put a folder in");
+            return Found::Refused(refused(&name, explain(&error)));
+        }
+        self.look(Own::File(path), name, no_world).await
+    }
+
+    /// What `own` is to be put into a folder of contents, `no_world` being why
+    /// it is no world.
+    async fn look(&self, own: Own, name: String, no_world: Option<Error>) -> Found {
         let looked = self
             .backend
             .look_at(&self.server, own, Arc::new(|_, _| {}), self.cancel.clone())
@@ -399,9 +434,19 @@ impl Flow {
         if asks_where {
             lines.clear();
         }
-        if there.is_some() || !lines.is_empty() {
-            let (title, yes) = match &there {
-                Some(There { name, .. }) => (format!("{name}{} 바꿀까요?", object(name)), "바꾸기"),
+        // One of the same mod that goes in with this choice already: only one
+        // of the two does.
+        let mut with = made.added.iter().zip(&made.looked);
+        let earlier = with.position(|((_, of), one)| *of == kind && one.is_same_as(&looked, kind));
+        // What this one would replace, by its name: that one, what the server
+        // has, or what waits to be put in.
+        let replaces = earlier
+            .map(|at| made.added[at].0.clone())
+            .or_else(|| there.as_ref().map(|there| there.name.clone()))
+            .or_else(|| looked.coming.clone());
+        if replaces.is_some() || !lines.is_empty() {
+            let (title, yes) = match &replaces {
+                Some(name) => (format!("{name}{} 바꿀까요?", object(name)), "바꾸기"),
                 None => (
                     format!("{}{} 넣을까요?", looked.title, object(&looked.title)),
                     "넣기",
@@ -421,14 +466,37 @@ impl Flow {
             made.told = true;
             self.backend.warned(&self.server).await;
         }
-        made.added.push((looked.title, kind));
+        let mut over = there.map(|there| there.at);
+        let mut over_was = over.as_ref().and(looked.has_sha512);
+        if let Some(at) = earlier {
+            made.added.remove(at);
+            made.looked.remove(at);
+            // What that one was to take the place of, this one takes.
+            if let Edit::PutFile {
+                over: had, seen, ..
+            } = made.edits.remove(at)
+                && over.is_none()
+            {
+                (over, over_was) = (had, seen.and_then(|seen| seen.over));
+            }
+        }
+        let seen = looked.sha512.map(|sha512| {
+            Box::new(Seen {
+                sha512,
+                over: over_was,
+                version: looked.known.clone(),
+            })
+        });
+        made.added.push((looked.title.clone(), kind));
+        made.looked.push(looked.clone());
         made.edits.push(Edit::PutFile {
             from: looked.from,
             name: looked.name,
             kind,
             page: looked.page,
             curseforge: looked.curseforge,
-            over: there.map(|there| there.at),
+            over,
+            seen,
         });
         Ok(())
     }
@@ -550,7 +618,7 @@ fn open_question(
 
 impl ContentPage {
     /// What a drop came to: one change of the contents, then the worlds.
-    fn finish(&mut self, made: Outcome, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish(&mut self, made: Outcome, again: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
@@ -583,6 +651,7 @@ impl ContentPage {
                 along: Vec::new(),
                 found: None,
             };
+            self.looked_again = again;
             self.change(edits, said, window, cx);
         } else if !worlds.is_empty() {
             self.choose_tab(Tab::Worlds, window, cx);

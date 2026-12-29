@@ -15,10 +15,10 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use super::facts::{Facts, facts_of, facts_of_folder};
-use super::list::{any_fits, facts_for, known, scan, sha512_as, within, written};
+use super::list::{any_fits, facts_for, known, scan, sha512_as, sha512_of, within, written};
 use super::modrinth::Version;
 use super::{Contents, ItemId, Kind, OnBytes, Sha512, fit, lock, tab, tabs};
-use crate::files::handles::{is_link, open_plain};
+use crate::files::handles::{failed, is_link, open_plain};
 use crate::http::{Artifact, may_ask};
 use crate::model::Server;
 use crate::paths::is_file_name;
@@ -29,6 +29,8 @@ use crate::{Error, Result};
 /// near either.
 const MAX_DEPTH: usize = 32;
 const MAX_ENTRIES: usize = 100_000;
+/// How much all that is in a jar may come to, as of a modpack.
+const MAX_UNPACKED: u64 = 20 << 30;
 
 /// What the user wants to put in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +40,12 @@ pub enum Own {
     Folder(PathBuf),
     /// The address a jar or zip is downloaded from.
     Url(String),
+    /// What was downloaded already, to be looked at anew under the name it
+    /// has.
+    Downloaded {
+        file: PathBuf,
+        name: String,
+    },
 }
 
 /// What was found out about it.
@@ -65,6 +73,28 @@ pub struct Looked {
     pub page: Option<String>,
     /// It was downloaded from CurseForge, whether or not the page is told.
     pub curseforge: bool,
+    /// The hash of the file as it was looked at, none of a folder, and that
+    /// of the file that `has` names: see [`super::Seen`].
+    pub sha512: Option<Sha512>,
+    pub has_sha512: Option<Sha512>,
+    /// What it says of itself.
+    pub facts: Facts,
+    /// The title of one of the same mod or project that waits to be put in,
+    /// which this one would take the place of. Told where `has` is nothing.
+    pub coming: Option<String>,
+}
+
+impl Looked {
+    /// Whether a server takes the two for one mod or plugin of this kind: by
+    /// the project of Modrinth's, or by what each calls itself. Of two such
+    /// only one goes in.
+    pub fn is_same_as(&self, other: &Looked, kind: Kind) -> bool {
+        let project = |one: &Looked| one.known.as_ref().map(|known| known.project.clone());
+        let same_project = project(self).is_some_and(|mine| project(other) == Some(mine));
+        let calls = id_of(kind, &self.facts).zip(id_of(kind, &other.facts));
+        same_project
+            || kind != Kind::DataPack && calls.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
 }
 
 /// A download, which is removed again unless it is kept.
@@ -113,6 +143,12 @@ impl Contents {
             Own::Folder(dir) => {
                 let name = chosen_name(&dir)?;
                 (dir, name, true)
+            }
+            Own::Downloaded { file, name } => {
+                if !is_file_name(&name) || !ends_as_content(name.as_bytes()) {
+                    return Err(Error::NotContent);
+                }
+                (file, name, false)
             }
             Own::Url(address) => {
                 let (download, name) = self.fetch_own(&address, &on, &cancel).await?;
@@ -164,8 +200,17 @@ impl Contents {
                 .any(|kind| runs(&server, *kind, &facts, known.as_ref()));
         let (of, what, is) = (id.to_string(), among.to_vec(), facts.clone());
         let project = known.as_ref().map(|known| known.project.clone());
-        let has = self
-            .blocking(move |contents| contents.already(&of, &what, &is, project.as_deref()))
+        let (has, has_sha512, coming) = self
+            .blocking(move |contents| {
+                let project = project.as_deref();
+                let has = contents.already(&of, &what, &is, project)?;
+                let coming = match has {
+                    Some(_) => None,
+                    None => contents.coming_as(&of, &what, &is, project),
+                };
+                let (has, has_sha512) = has.map_or((None, None), |(at, sha)| (Some(at), sha));
+                Ok::<_, Error>((has, has_sha512, coming))
+            })
             .await?;
 
         if cancel.is_cancelled() {
@@ -176,11 +221,13 @@ impl Contents {
         }
         Ok(Looked {
             from,
-            title: title.or(facts.name).unwrap_or_else(|| name.clone()),
+            title: title
+                .or_else(|| facts.name.clone())
+                .unwrap_or_else(|| name.clone()),
             version: known
                 .as_ref()
                 .map(|known| known.number.clone())
-                .or(facts.version),
+                .or_else(|| facts.version.clone()),
             name,
             kinds,
             known,
@@ -188,6 +235,10 @@ impl Contents {
             fits,
             page: origin.page,
             curseforge: origin.curseforge,
+            sha512,
+            has_sha512,
+            facts,
+            coming,
         })
     }
 
@@ -223,7 +274,7 @@ impl Contents {
         let http = self.http.for_public(trusted)?;
 
         let dir = self.blocking(|contents| contents.cache_dir()).await?;
-        let file = dir.join(format!("own-{}", Uuid::new_v4().simple()));
+        let file = dir.join(format!("own-{}", Uuid::new_v4()));
         self.blocking(move |_| {
             fs::create_dir_all(&dir).map_err(|source| Error::Io { path: dir, source })
         })
@@ -279,7 +330,7 @@ impl Contents {
         kinds: &[Kind],
         facts: &Facts,
         project: Option<&str>,
-    ) -> Result<Option<ItemId>> {
+    ) -> Result<Option<(ItemId, Option<Sha512>)>> {
         let held = self.held(id);
         let (server, mut found) = self.store.with_server(id, |server| {
             let mut found = Vec::new();
@@ -309,13 +360,24 @@ impl Contents {
                 .zip(id_of(*kind, &there))
                 .is_some_and(|(new, old)| new.eq_ignore_ascii_case(old))
         });
-        Ok(same.map(|(_, entry)| ItemId(entry.at.clone())))
+        let Some((_, entry)) = same else {
+            return Ok(None);
+        };
+        // By this the change knows whether it is still the file that was told.
+        let sha512 = match entry.folder {
+            true => None,
+            false => {
+                let file = server.dir.join(&entry.path);
+                Some(sha512_of(&file).map_err(|error| failed(&file, error))?)
+            }
+        };
+        Ok(Some((ItemId(entry.at.clone()), sha512)))
     }
 }
 
 /// What the server tells apart by: the id of a mod, and the name of a plugin,
 /// which has no other.
-fn id_of(kind: Kind, facts: &Facts) -> Option<&str> {
+pub(super) fn id_of(kind: Kind, facts: &Facts) -> Option<&str> {
     match kind {
         Kind::Plugin => facts.name.as_deref(),
         Kind::Mod | Kind::DataPack => facts.id.as_deref(),
@@ -431,11 +493,44 @@ fn read_file(file: &Path, name: &str, cancel: &CancellationToken) -> Result<(Fac
     if ZipArchive::new(opened).is_err() {
         return Err(Error::NotContent);
     }
+    if ends_in(name.as_bytes(), b".jar") {
+        read_through(file, cancel)?;
+    }
     let opened = open_plain(file).map_err(failed)?;
     let read = UntilCancelled(&opened, cancel);
     let sha512 = sha512_as(&opened, read, meta.len(), written(&meta));
     unless_cancelled(cancel)?;
     facts_and_hash(file, sha512)
+}
+
+/// Reads every entry of a jar to its end, at which the zip reader holds it
+/// against its checksum: a jar that is broken inside can keep a server from
+/// starting. One with more in it than can be read through counts as broken.
+fn read_through(file: &Path, cancel: &CancellationToken) -> Result<()> {
+    let failed = |source: io::Error| Error::Io {
+        path: file.to_path_buf(),
+        source,
+    };
+    let broken = || failed(ErrorKind::InvalidData.into());
+    let opened = open_plain(file).map_err(failed)?;
+    let mut archive = ZipArchive::new(opened).map_err(|_| broken())?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(broken());
+    }
+    let mut left = MAX_UNPACKED;
+    for at in 0..archive.len() {
+        unless_cancelled(cancel)?;
+        let read = archive.by_index(at).map_err(io::Error::other);
+        let read = read.and_then(|entry| {
+            let entry = UntilCancelled(entry, cancel);
+            io::copy(&mut entry.take(left.saturating_add(1)), &mut io::sink())
+        });
+        // Not for broken what was only given up.
+        unless_cancelled(cancel)?;
+        let read = read.map_err(|_| broken())?;
+        left = left.checked_sub(read).ok_or_else(broken)?;
+    }
+    Ok(())
 }
 
 /// What the file says of itself, with its hash as it was taken.

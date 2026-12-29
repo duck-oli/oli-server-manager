@@ -738,6 +738,10 @@ fn a_file_the_pack_brought_already_is_asked_about_by_its_name(cx: &mut TestAppCo
             fits: true,
             page: None,
             curseforge: false,
+            sha512: None,
+            has_sha512: None,
+            facts: Default::default(),
+            coming: None,
         },
     );
     let run = contents(cx, backend);

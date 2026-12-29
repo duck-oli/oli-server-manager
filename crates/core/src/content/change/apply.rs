@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::keep::{copy_checked, keep};
+use super::later::{self, There};
 use super::{
-    Applied, Draft, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at,
+    Applied, Draft, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at, turned,
 };
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
@@ -15,7 +16,7 @@ use crate::backup::world::{path_of, resolved};
 use crate::backup::{Backups, Cause};
 use crate::content::list::sha512_of;
 use crate::content::modrinth::How;
-use crate::content::{Contents, Held, Kind, Sha512, lock, tab, tabs};
+use crate::content::{Contents, Held, ItemId, Kind, Sha512, lock, tab, tabs};
 use crate::exchange::{Purpose, Unit, last, purpose_of, spot};
 use crate::files::RelPath;
 use crate::files::handles::failed;
@@ -244,7 +245,12 @@ impl Contents {
         for step in &next.steps {
             standing.push(match is_elsewhere(server, world.as_deref(), step) {
                 true => Standing::Left(Why::Elsewhere),
-                false => stand(&root, step),
+                false => match stand(&root, step) {
+                    Ok(standing) => standing,
+                    // Nothing of what was not begun need be read to be given up.
+                    Err(_) if give_up && !step.begun => Standing::GivenUp,
+                    Err(error) => return Err(error),
+                },
             });
         }
         // Which thing each file was, before any of them is moved.
@@ -281,6 +287,8 @@ impl Contents {
             }
         }
         leave_what_needs(&next.steps, &mut standing);
+        let now = self.there_now(id, held, server);
+        leave_what_is_needed(&next.steps, &mut standing, &now);
 
         let todo: Vec<usize> = (0..standing.len())
             .filter(|at| standing[*at] == Standing::Todo)
@@ -323,6 +331,7 @@ impl Contents {
                 return Err(error);
             }
             reached(Moment::ContentSwapped);
+            let mut gone = false;
             for at in &todo {
                 let step = &next.steps[*at];
                 let (Some(was), None) = (&step.was, &step.then) else {
@@ -330,11 +339,29 @@ impl Contents {
                 };
                 // Only the very thing that was chosen goes, as it is right
                 // before it goes.
-                if find(&root, was) != Found::Is {
-                    standing[*at] = Standing::Left(Why::Changed);
-                    continue;
+                match find(&root, was) {
+                    Ok(Found::Is) => {}
+                    Ok(_) => {
+                        standing[*at] = Standing::Left(Why::Changed);
+                        continue;
+                    }
+                    // It cannot be read just now. While nothing is moved yet
+                    // all of it goes on waiting.
+                    Err(error) if !has_units && !gone => {
+                        for at in &todo {
+                            next.steps[*at].begun = false;
+                        }
+                        self.write_next(id, held, Some(&next))?;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        standing[*at] = Standing::Left(Why::NotTakenOut);
+                        continue;
+                    }
                 }
-                if let Err(error) = self.trash(server, &was.path) {
+                let trashed = self.trash(server, &was.path);
+                gone |= trashed.is_ok();
+                if let Err(error) = trashed {
                     // The folder is whole, and the thing is where it was:
                     // this keeps the server from nothing.
                     tracing::warn!(server = %id, kind = error.kind(), "cannot take something out");
@@ -362,10 +389,19 @@ impl Contents {
                 _ => None,
             })
             .collect();
+        let left_at = next.steps.iter().zip(&standing);
+        let left_at: Vec<ItemId> = left_at
+            .filter(|(_, at)| matches!(at, Standing::Left(_)))
+            .filter_map(|(step, _)| item_of(step, &ids))
+            .collect();
         tracing::info!(server = %id, changed, left = left.len(), "the contents are changed");
         if changed == 0 {
             self.write_next(id, held, None)?;
-            return Ok(Applied { changed, left });
+            return Ok(Applied {
+                changed,
+                left,
+                left_at,
+            });
         }
         // It is done, and to be noted. Written down first: a record that
         // cannot be written just now does not lose what was done.
@@ -380,7 +416,11 @@ impl Contents {
             // down, and is noted at the next occasion.
             tracing::warn!(server = %id, kind = error.kind(), "a change of contents is not noted yet");
         }
-        Ok(Applied { changed, left })
+        Ok(Applied {
+            changed,
+            left,
+            left_at,
+        })
     }
 
     fn trash(&self, server: &Server, at: &str) -> Result<()> {
@@ -422,39 +462,39 @@ fn is_elsewhere(server: &Server, world: Option<&str>, step: &Step) -> bool {
 
 /// How far a step is, by what is on the disk. What is as it should be was
 /// done by the app only if the step was to do when the change was begun.
-fn stand(root: &Path, step: &Step) -> Standing {
+fn stand(root: &Path, step: &Step) -> Result<Standing> {
     use Found::{Is, Missing};
     let done = match step.begun {
         true => Standing::Done,
         false => Standing::Already,
     };
-    match (&step.was, &step.then) {
+    Ok(match (&step.was, &step.then) {
         (None, None) => Standing::Already,
         (Some(was), Some(then)) if step.is_in_place() => {
-            match (find(root, then), find(root, was)) {
+            match (find(root, then)?, find(root, was)?) {
                 // Also what is to be there already.
                 (Is, _) => done,
                 (_, Is) => Standing::Todo,
                 _ => Standing::Left(Why::Changed),
             }
         }
-        (Some(was), Some(then)) => match (find(root, was), find(root, then)) {
+        (Some(was), Some(then)) => match (find(root, was)?, find(root, then)?) {
             (Missing, Is) => done,
             (Is, Missing) => Standing::Todo,
             // Changed or gone, or something is in the place.
             _ => Standing::Left(Why::Changed),
         },
-        (None, Some(then)) => match find(root, then) {
+        (None, Some(then)) => match find(root, then)? {
             Is => done,
             Missing => Standing::Todo,
             Found::Other => Standing::Left(Why::Changed),
         },
-        (Some(was), None) => match find(root, was) {
+        (Some(was), None) => match find(root, was)? {
             Missing => done,
             Is => Standing::Todo,
             Found::Other => Standing::Left(Why::Changed),
         },
-    }
+    })
 }
 
 /// The project that a step brings or turns.
@@ -498,6 +538,48 @@ fn leave_what_needs(steps: &[Step], standing: &mut [Standing]) {
             return;
         }
     }
+}
+
+/// Leaves what turns off or takes out something that another does not work
+/// without, as it will be then. Who the user was told of when they asked for
+/// it is not asked about again: that was their choice.
+fn leave_what_is_needed(steps: &[Step], standing: &mut [Standing], now: &[There]) {
+    loop {
+        let done = steps.iter().zip(standing.iter());
+        let done = done.filter(|(_, at)| matches!(at, Standing::Todo | Standing::Done));
+        let then = later::after(now, done.map(|(step, _)| step));
+        let mut changed = false;
+        for (step, at) in steps.iter().zip(standing.iter_mut()) {
+            if *at != Standing::Todo {
+                continue;
+            }
+            let Some(project) = later::taken_away(step, now) else {
+                continue;
+            };
+            let stays = |one: &There| one.on && one.project() == Some(&project);
+            let is_needed = later::needers(&then, &project)
+                .any(|needer| !step.told.iter().any(|told| told == needer));
+            if !then.iter().any(stays) && is_needed {
+                *at = Standing::Left(Why::Needed);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// What a step is about, by the id the list gave it: of what was there, or
+/// of what was to come, by its place while it is on. `ids` says which thing
+/// each file was.
+fn item_of(step: &Step, ids: &HashMap<String, String>) -> Option<ItemId> {
+    let thing = step.was.as_ref().or(step.then.as_ref())?;
+    let id = ids.get(&key(&thing.path)).cloned();
+    let folder = thing.sha512.is_none();
+    Some(ItemId(
+        id.unwrap_or_else(|| turned(&thing.path, folder, true)),
+    ))
 }
 
 /// The id of each thing of the server, by its place as Windows compares it.

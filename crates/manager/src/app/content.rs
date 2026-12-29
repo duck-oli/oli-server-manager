@@ -638,6 +638,7 @@ fn what_to_do(why: &Why) -> &'static str {
         Why::Changed => "파일이 바뀌었는지 확인하세요.",
         Why::NotHad => "받아 둔 파일이 없습니다. 다시 시도하세요.",
         Why::Needs => "함께 필요한 것이 빠졌습니다.",
+        Why::Needed => "다른 것에 필요합니다.",
         Why::NoRecycleBin => "이 드라이브에는 휴지통이 없습니다.",
         Why::NotTakenOut => "빼지 못했습니다. 다시 시도하세요.",
         Why::Elsewhere => "월드나 코어가 바뀌었습니다.",

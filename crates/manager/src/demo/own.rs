@@ -12,6 +12,7 @@ use mcsm_core::{
     Error, Result,
     content::{
         Kind, Looked, OnBytes, Own, Tab,
+        facts::Facts,
         worlds::{FoundWorld, PutWorld, World},
     },
     core_change::Why,
@@ -131,6 +132,10 @@ fn taken_for(kind: ServerKind, from: PathBuf, name: String, folder: bool) -> Res
         fits: true,
         page: None,
         curseforge: false,
+        sha512: None,
+        has_sha512: None,
+        facts: Facts::default(),
+        coming: None,
     })
 }
 
@@ -382,6 +387,7 @@ impl DemoBackend {
                 let name = name_of(&dir);
                 (dir, name.clone(), name, true, false)
             }
+            Own::Downloaded { file, name } => (file, name.clone(), name, false, false),
             Own::Url(address) => {
                 let name = address.rsplit('/').next().unwrap_or_default().to_string();
                 (PathBuf::from("own-download"), name, address, false, true)
