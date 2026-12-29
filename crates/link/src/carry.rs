@@ -92,6 +92,7 @@ impl Carried {
             servers,
             line,
             quiet,
+            ours: owner::is_ours,
         });
         // Any number does for the game, which is told it.
         let listener = TcpListener::from_std(bind(Type::STREAM, 0)?.into())?;
@@ -195,6 +196,9 @@ struct Way {
     servers: watch::Receiver<Option<Told>>,
     line: watch::Receiver<Option<Line>>,
     quiet: Duration,
+    /// Whether what came from there is a program of this Windows user: nobody else
+    /// on this PC goes through. The tests have their own.
+    ours: fn(SocketAddr, Proto) -> bool,
 }
 
 impl Way {
@@ -220,10 +224,10 @@ impl Way {
 async fn listen(way: Arc<Way>, listener: TcpListener, extra: Option<u16>) {
     let mut connections = JoinSet::new();
     loop {
-        let tcp = tokio::select! {
+        let (tcp, from) = tokio::select! {
             Some(_) = connections.join_next() => continue,
             tcp = listener.accept() => match tcp {
-                Ok((tcp, _)) => tcp,
+                Ok(accepted) => accepted,
                 // One that was gone before it was taken.
                 Err(_) => {
                     sleep(Duration::from_millis(10)).await;
@@ -233,7 +237,9 @@ async fn listen(way: Arc<Way>, listener: TcpListener, extra: Option<u16>) {
         };
         // Whatever happens to it from here on, it does not end as if all were said.
         tcp.set_zero_linger().ok();
-        if connections.len() >= MAX_CONNECTIONS {
+        // Another account of this PC gets to 127.0.0.1 too: it is not let through to
+        // the server with what this user was let in for.
+        if connections.len() >= MAX_CONNECTIONS || !(way.ours)(from, Proto::Tcp) {
             continue;
         }
         let way = way.clone();
@@ -335,6 +341,8 @@ impl Room {
 async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     let socket = Arc::new(socket);
     let mut flows: HashMap<SocketAddr, Inlet> = HashMap::new();
+    // Who was refused, and when: not asked about again for each datagram.
+    let mut strangers: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut room = Room::default();
     // How much waits of all programs at this port.
@@ -359,6 +367,19 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
         if let Some(inlet) = flows.get(&from) {
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
         } else if flows.len() < MAX_FLOWS {
+            // Whose the program is, is asked of Windows once: here, for its first
+            // datagram. Its port can be another program's a moment later.
+            let now = Instant::now();
+            strangers.retain(|_, since| now.duration_since(*since) < REFUSED);
+            if strangers.contains_key(&from) {
+                continue;
+            }
+            if !(way.ours)(from, Proto::Udp) {
+                if strangers.len() < MAX_FLOWS {
+                    strangers.insert(from, now);
+                }
+                continue;
+            }
             let (inlet, outlet) = udp::queue(&waiting);
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
             flows.insert(from, inlet);
@@ -476,6 +497,65 @@ mod tests {
         let (datagram, _) = room.take(&socket).unwrap().unwrap();
         assert_eq!(datagram.len(), 65_507);
         assert_eq!(counted::large() - before, 1);
+    }
+
+    /// A way to nowhere, on which `ours` says who may go.
+    fn way(ours: fn(SocketAddr, Proto) -> bool) -> Arc<Way> {
+        let (_, servers) = watch::channel(None);
+        let (_, line) = watch::channel(None);
+        Arc::new(Way {
+            id: "one".to_string(),
+            servers,
+            line,
+            quiet: QUIET,
+            ours,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_tcp_connection_is_asked_about_before_anything_is_carried() {
+        use std::sync::Mutex;
+        static ASKED: Mutex<Vec<(SocketAddr, Proto)>> = Mutex::new(Vec::new());
+        fn stranger(from: SocketAddr, proto: Proto) -> bool {
+            ASKED.lock().unwrap().push((from, proto));
+            false
+        }
+        let listener = TcpListener::from_std(bind(Type::STREAM, 0).unwrap().into()).unwrap();
+        let to = listener.local_addr().unwrap();
+        let _listening = tokio::spawn(listen(way(stranger), listener, None));
+        let mut other = TcpStream::connect(to).await.unwrap();
+        let from = other.local_addr().unwrap();
+        // Reset, and never as if all were said.
+        assert!(other.read(&mut [0; 1]).await.is_err());
+        assert_eq!(*ASKED.lock().unwrap(), [(from, Proto::Tcp)]);
+    }
+
+    #[tokio::test]
+    async fn a_udp_program_is_asked_about_once_and_not_for_each_datagram() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static STRANGERS: AtomicUsize = AtomicUsize::new(0);
+        fn known(_: SocketAddr, proto: Proto) -> bool {
+            assert_eq!(proto, Proto::Udp);
+            ASKED.fetch_add(1, SeqCst);
+            true
+        }
+        fn stranger(_: SocketAddr, _: Proto) -> bool {
+            STRANGERS.fetch_add(1, SeqCst);
+            false
+        }
+        for (ours, asked) in [(known as fn(_, _) -> _, &ASKED), (stranger, &STRANGERS)] {
+            let socket = UdpSocket::from_std(bind(Type::DGRAM, 0).unwrap().into()).unwrap();
+            let to = socket.local_addr().unwrap();
+            let _gathering = tokio::spawn(gather(way(ours), socket, to.port()));
+            let program = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for number in 0..20 {
+                program.send_to(&[number; 8], to).await.unwrap();
+            }
+            // Until all were taken.
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(asked.load(SeqCst), 1);
+        }
     }
 
     #[test]
