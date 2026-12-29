@@ -516,6 +516,57 @@ async fn a_copy_of_all_has_all_but_what_never_goes() {
     world.assert_nothing_left(&["a", &made.config.id]);
 }
 
+#[tokio::test]
+async fn what_was_chosen_for_friends_stays_with_the_server_that_is_copied() {
+    let world = World::new();
+    world.add("a");
+    let friends = mcsm_core::friends::Friends::open(&world.paths);
+    let mine = world.paths.servers.with_file_name("fresh.zip");
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("pack.mcmeta", options).unwrap();
+    fs::write(&mine, zip.finish().unwrap().into_inner()).unwrap();
+    let own = mcsm_core::friends::Own::File(mine);
+    friends
+        .put("a", mcsm_link::Place::ResourcePack, own)
+        .unwrap();
+    friends.show("a", false).unwrap();
+    // The pack it was made of, from a file of which a copy is kept.
+    let pack = b"the file of a pack";
+    let digest = <sha2::Sha512 as sha2::Digest>::digest(pack);
+    let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let state = &world.paths.state;
+    write(
+        state,
+        &format!("friends/a/pack/{hash}"),
+        "the file of a pack",
+    );
+    let content = state.join("content");
+    let record = serde_json::json!({ "schema": 1, "pack": {
+        "project": null, "slug": null, "name": "Cobble", "version": null,
+        "number": null, "files": {}, "curseforge": [hash],
+        "players": {
+            "game": "26.4.1", "kind": ServerKind::Fabric, "size": pack.len(),
+            "sha512": hash, "url": null,
+        },
+    }});
+    write(&content, "a.json", &record.to_string());
+
+    let (made, _) = world.copy("a", ALL).await;
+
+    let id = &made.config.id;
+    assert_eq!(friends.own(id).unwrap(), []);
+    assert!(friends.shown(id));
+    // What came with its pack is the copy's too.
+    let told = world.ctx.contents.for_friends(id).await.unwrap();
+    assert_eq!(told.modpack.unwrap().size, pack.len() as u64);
+    // And what is noted of where its files came from.
+    let copied = fs::read(content.join(format!("{id}.json"))).unwrap();
+    let copied: serde_json::Value = serde_json::from_slice(&copied).unwrap();
+    assert_eq!(copied["pack"]["curseforge"], serde_json::json!([hash]));
+    assert_eq!(told.files, []);
+}
+
 /// Removes files with names that only a path which Windows takes as it is
 /// written reaches, also when the test fails: the folder of the test would
 /// stay otherwise.

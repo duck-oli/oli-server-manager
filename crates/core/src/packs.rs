@@ -3,11 +3,12 @@
 mod about;
 mod archive;
 mod make;
+mod players;
 pub mod read;
 mod tell;
 mod update;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,11 @@ use crate::content::modrinth::Version;
 use crate::model::ServerKind;
 
 pub use about::{PackAbout, pack_about, read_kept};
+pub(crate) use archive::reads_through;
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
+pub use players::{Players, PlayersFile};
+pub(crate) use players::{PlayersNote, is_for_servers, players_dir};
 pub use read::read;
 pub(crate) use update::claiming_what_is_there;
 pub use update::{
@@ -56,6 +60,11 @@ pub struct Pack {
     /// What the pack holds that a server does not get, sorted. A folder of what
     /// the server is started from is named once.
     pub left_out: Vec<String>,
+    /// What the pack says of a player's game. `None` of a server pack, which
+    /// says nothing of it.
+    pub players: Option<Players>,
+    /// It holds the list of a modpack of CurseForge's.
+    pub curseforge: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,4 +128,16 @@ pub(crate) struct PackNote {
     /// address told: by this an update knows a mod again under another name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, String>,
+    /// What the pack has for a player's game, for what friends are sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub players: Option<PlayersNote>,
+    /// The side of the players was looked at when this was noted. Without it
+    /// and without `players`, a version of the app before that noted the pack.
+    #[serde(default)]
+    pub sided: bool,
+    /// The mods that came with a pack from CurseForge, by their hashes: of
+    /// this one, and of those the server had before. Friends are not sent
+    /// them from this PC.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub curseforge: BTreeSet<Sha512>,
 }

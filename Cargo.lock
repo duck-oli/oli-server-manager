@@ -5040,13 +5040,18 @@ name = "mcsm-launcher"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
  "gpui-kit",
  "mcsm-core",
  "mcsm-link",
  "mcsm-ui",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -5054,7 +5059,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "windows-sys 0.61.2",
+ "wiremock",
+ "zeroize",
  "zip",
 ]
 

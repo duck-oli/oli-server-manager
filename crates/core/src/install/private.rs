@@ -16,10 +16,10 @@ use windows_sys::Win32::Security::Authorization::{
     SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -117,23 +117,7 @@ pub(crate) fn check_ours(dir: &Path) -> Result<()> {
     if is_link(&found) || !found.is_dir() {
         return Err(Error::UnsafeFolder(dir.to_path_buf()));
     }
-    let mut flags = 0;
-    // SAFETY: the handle is open, `flags` outlives the call, and nothing else is asked
-    // for.
-    check(unsafe {
-        GetVolumeInformationByHandleW(
-            folder.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            &mut flags,
-            null_mut(),
-            0,
-        )
-    })
-    .map_err(failed)?;
-    if flags & FILE_PERSISTENT_ACLS == 0 {
+    if !keeps_access(&folder).map_err(failed)? {
         return Ok(());
     }
     let user = User::current().map_err(failed)?;
@@ -142,6 +126,26 @@ pub(crate) fn check_ours(dir: &Path) -> Result<()> {
     } else {
         Err(Error::UnsafeFolder(dir.to_path_buf()))
     }
+}
+
+/// Whether the drive of what `open` is a handle on keeps access lists.
+pub(crate) fn keeps_access(open: &File) -> io::Result<bool> {
+    let mut flags = 0;
+    // SAFETY: the handle is open, `flags` outlives the call, and nothing else is asked
+    // for.
+    check(unsafe {
+        GetVolumeInformationByHandleW(
+            open.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    })?;
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
 }
 
 /// Holds `folder` if it is a folder of ours: no link, and private.
@@ -226,7 +230,7 @@ impl User {
 
 /// Full access for the user, SYSTEM and administrators, also to all that is made
 /// inside, and nothing taken over from the folder above.
-fn private_to(user: &User) -> io::Result<String> {
+pub(crate) fn private_to(user: &User) -> io::Result<String> {
     let user = user.text()?;
     Ok(format!(
         "O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -302,13 +306,23 @@ impl Descriptor {
         }
     }
 
+    /// Its list of who may do what, which lives as long as it does.
+    pub(crate) fn dacl(&self) -> io::Result<*const ACL> {
+        let (mut dacl, mut present, mut defaulted) = (null_mut(), 0, 0);
+        // SAFETY: the descriptor is valid and the rest outlives the call.
+        check(unsafe {
+            GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted)
+        })?;
+        Ok(dacl)
+    }
+
     /// Whether an account `user` trusts owns it and no other may write.
     fn is_private(&self, user: &User) -> bool {
         self.lets_others(READING, user)
     }
 
     /// Whether an account `user` trusts owns it and others may do no more than this.
-    fn lets_others(&self, most: u32, user: &User) -> bool {
+    pub(crate) fn lets_others(&self, most: u32, user: &User) -> bool {
         let mut owner = null_mut();
         let (mut dacl, mut present, mut defaulted) = (null_mut(), 0, 0);
         // SAFETY: the descriptor is valid and the rest outlives the calls.

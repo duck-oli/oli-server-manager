@@ -1,86 +1,17 @@
 //! The real backend against a manager of the test's own, within this PC: without
 //! relay, without looking anybody up, and in a temporary folder.
 
-use std::{
-    collections::HashMap,
-    fs,
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+mod common;
 
-use async_trait::async_trait;
+use std::{fs, sync::Arc, time::Duration};
+
+use common::*;
 use mcsm_launcher::{
     backend::{Backend, Manager, Reach, Real},
     paths::Paths,
 };
-use mcsm_link::{
-    Door, Host, Invite, Key, Kind, Net, Pack, Reachable, Secret, ServerCard, State, Told, VERSION,
-};
-use tokio::{sync::watch, time::timeout};
-
-const LONG: Duration = Duration::from_secs(20);
-
-struct Manage {
-    secret: Mutex<Secret>,
-    told: watch::Sender<Told>,
-    /// The friends that came, by their number.
-    friends: Mutex<Vec<[u8; 32]>>,
-}
-
-#[async_trait]
-impl Door for Manage {
-    fn secret(&self) -> Secret {
-        *self.secret.lock().unwrap()
-    }
-
-    fn servers(&self) -> watch::Receiver<Told> {
-        self.told.subscribe()
-    }
-
-    async fn pack(&self, _: &str) -> Option<Pack> {
-        None
-    }
-
-    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
-        None
-    }
-
-    fn ports(&self, _: &str) -> Option<Reachable> {
-        None
-    }
-
-    fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {
-        HashMap::new()
-    }
-
-    fn keep_address(&self, friend: [u8; 32], _: Ipv4Addr) {
-        self.friends.lock().unwrap().push(friend);
-    }
-}
-
-fn card(id: &str, name: &str, state: State) -> ServerCard {
-    ServerCard {
-        id: id.into(),
-        name: name.into(),
-        kind: Kind::Fabric,
-        game: "26.4.1".into(),
-        loader: None,
-        state,
-        online: 3,
-        address: None,
-        ports: Vec::new(),
-        list: 1,
-    }
-}
-
-fn told(servers: Vec<ServerCard>) -> Told {
-    Told {
-        version: VERSION,
-        servers,
-        left_out: 0,
-    }
-}
+use mcsm_link::{Host, Invite, Key, Kind, Net, Secret, State};
+use tokio::time::timeout;
 
 struct World {
     door: Arc<Manage>,
@@ -90,19 +21,14 @@ struct World {
 }
 
 async fn world() -> World {
-    let door = Arc::new(Manage {
-        secret: Mutex::new(Secret::new([7; 32])),
-        told: watch::Sender::new(told(vec![
-            card("lab", "모드 실험실", State::On),
-            card("oak", "참나무 마을", State::Off),
-        ])),
-        friends: Mutex::default(),
-    });
-    let key = Key::generate();
-    let host = Host::open(key.clone(), door.clone(), Net::Here { host: 0 });
+    let servers = vec![
+        card("lab", "모드 실험실", State::On),
+        card("oak", "참나무 마을", State::Off),
+    ];
+    let (door, host, key) = manager(servers).await;
     World {
-        host: host.await.unwrap(),
         door,
+        host,
         key,
         temp: tempfile::tempdir().unwrap(),
     }
@@ -230,8 +156,7 @@ async fn the_same_link_again_leaves_the_connection_as_it_is() {
     let real = world.launcher().await;
     real.add(world.invite()).await.unwrap();
     until(&real, there).await;
-    let mut friends = world.host.friends();
-    friends.wait_for(|in_house| *in_house == 1).await.unwrap();
+    let friends = in_house(&world.host, 1).await;
     let mut list = real.managers();
     list.mark_unchanged();
     real.add(world.invite()).await.unwrap();
@@ -247,12 +172,10 @@ async fn a_manager_that_is_removed_is_left_at_once() {
     let real = world.launcher().await;
     real.add(world.invite()).await.unwrap();
     until(&real, there).await;
-    let mut friends = world.host.friends();
-    friends.wait_for(|in_house| *in_house == 1).await.unwrap();
+    in_house(&world.host, 1).await;
     real.remove(world.key.id()).await.unwrap();
     assert!(real.managers().borrow().is_empty());
-    let left = timeout(LONG, friends.wait_for(|in_house| *in_house == 0)).await;
-    left.expect("still connected").unwrap();
+    in_house(&world.host, 0).await;
     real.close().await;
     assert!(world.launcher().await.managers().borrow().is_empty());
 }
@@ -266,8 +189,7 @@ async fn the_manager_knows_this_friend_again_the_next_time() {
         until(&real, there).await;
         real.close().await;
         // Its seat is free before the next comes.
-        let mut friends = world.host.friends();
-        friends.wait_for(|in_house| *in_house == 0).await.unwrap();
+        in_house(&world.host, 0).await;
     }
     assert_eq!(world.door.friends.lock().unwrap().len(), 1);
 }
@@ -290,5 +212,60 @@ async fn a_list_that_was_put_aside_is_told() {
     let real = world.launcher().await;
     assert!(real.list_set_aside());
     assert!(real.managers().borrow().is_empty());
+    real.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_managers_is_taken_out_while_the_other_goes_on() {
+    let (one, two) = (world().await, world().await);
+    let new = told(vec![card("two", "둘째 마을", State::On)]);
+    two.door.told.send_replace(new);
+    let ports = [
+        (one.key.id(), one.host.port()),
+        (two.key.id(), two.host.port()),
+    ];
+    let net = Net::Among(ports.into());
+    let real = Real::open(&one.paths(), net).await.unwrap();
+    real.add(one.invite()).await.unwrap();
+    real.add(two.invite()).await.unwrap();
+    let both = |list: &[Manager]| {
+        let mut all = list.iter();
+        list.len() == 2 && all.all(|one| matches!(one.reach, Reach::There { .. }))
+    };
+    until(&real, both).await;
+    real.remove(one.key.id()).await.unwrap();
+    in_house(&one.host, 0).await;
+    let newer = told(vec![card("two", "새 마을", State::Off)]);
+    two.door.told.send_replace(newer);
+    let shown = until(&real, |list| names(list) == ["새 마을"]).await;
+    assert!(there(&shown), "{shown:?}");
+    assert_eq!(*two.host.friends().borrow(), 1);
+    real.close().await;
+    in_house(&two.host, 0).await;
+}
+
+/// The list is read only, as is any file of a folder its owner may only read.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_manager_tells_and_cannot_be_saved_is_said_of_it() {
+    let world = world().await;
+    let real = world.launcher().await;
+    real.add(world.invite()).await.unwrap();
+    let shown = until(&real, there).await;
+    assert!(!shown[0].unsaved);
+    let file = world.paths().state.join("servers.json");
+    let before = fs::metadata(&file).unwrap().permissions();
+    let mut locked = before.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(&file, locked).unwrap();
+    let new = told(vec![card("oak", "새 마을", State::On)]);
+    world.door.told.send_replace(new);
+    let unsaved = |list: &[Manager]| list[0].unsaved && names(list) == ["새 마을"];
+    let shown = until(&real, unsaved).await;
+    assert!(there(&shown), "{shown:?}");
+    fs::set_permissions(&file, before).unwrap();
+    let newer = told(vec![card("oak", "또 마을", State::On)]);
+    world.door.told.send_replace(newer);
+    let saved = |list: &[Manager]| !list[0].unsaved && names(list) == ["또 마을"];
+    until(&real, saved).await;
     real.close().await;
 }

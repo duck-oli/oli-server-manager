@@ -358,6 +358,17 @@ fn open_attributes(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
+/// How many names lead to the file that `file` is a handle on.
+pub(crate) fn names_of(file: &File) -> std::io::Result<u32> {
+    // SAFETY: a structure of numbers, for which zeroes are values.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the call, which fills `info`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks)
+}
+
 pub(crate) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
     // SAFETY: a structure of numbers, for which zeroes are values.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };

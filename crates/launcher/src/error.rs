@@ -5,6 +5,9 @@ pub enum Error {
     /// A file could not be read or written.
     #[error(transparent)]
     Core(#[from] mcsm_core::Error),
+    /// The launcher is closing, and takes no more work.
+    #[error("the launcher is closing")]
+    Closed,
     /// A game that the launcher has started still runs, and there is one at a time.
     #[error("a game is open")]
     GameOpen,

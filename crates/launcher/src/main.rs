@@ -8,11 +8,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{sync::Arc, time::Duration};
+use std::{panic::Location, path::Path, sync::Arc, time::Duration};
 
 use gpui_kit::{AppContext as _, QuitMode};
 use mcsm_core::logfile::LogFile;
 use mcsm_launcher::{
+    Error,
+    account::{Account, Ends},
     app::{Launcher, open_window},
     backend::{Backend, Real},
     demo::Demo,
@@ -27,10 +29,13 @@ use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 
-/// How long leave of the managers and the rest of the log are waited for at the
-/// end.
+/// How long the rest of the log, and what still runs, are waited for at the end.
 const END_LIMIT: Duration = Duration::from_secs(2);
 const CANNOT_START: &str = "런처를 시작하지 못했습니다. PC를 다시 시작해 주세요.";
+const NOT_TAKEN: &str =
+    "켜져 있는 런처에 링크를 전하지 못했습니다. 잠시 뒤 링크를 다시 눌러 주세요.";
+const UNSAFE_FOLDER: &str =
+    "런처의 폴더를 다른 계정이 바꿀 수 있거나 다른 곳으로 이어져 있어 시작하지 않았습니다.";
 
 fn main() {
     // A DLL that is loaded by its name from here on comes from System32 and not
@@ -62,6 +67,13 @@ fn real(link: Option<Invite>) {
     let first = match one::acquire(APP_ID, link.as_ref(), runtime.handle(), said) {
         Ok(Instance::First(first)) => first,
         Ok(Instance::Second) => return,
+        // The first one shows why.
+        Ok(Instance::Refused) => std::process::exit(1),
+        Ok(Instance::Unheard) => {
+            message_box(APP_NAME, NOT_TAKEN);
+            // Not as if all were well: the link is nowhere.
+            std::process::exit(1);
+        }
         Err(_) => {
             message_box(APP_NAME, CANNOT_START);
             return;
@@ -71,24 +83,31 @@ fn real(link: Option<Invite>) {
     let opened = Paths::detect().and_then(|paths| {
         paths.make()?;
         log = log_to(&paths);
-        runtime.block_on(Real::open(&paths, Net::Real { relay: None }))
+        let backend = runtime.block_on(Real::open(&paths, Net::Real { relay: None }))?;
+        Ok((backend, Account::open(&paths.state, Ends::real())))
     });
     match opened {
-        Ok(backend) => {
+        Ok((backend, account)) => {
             let backend = Arc::new(backend);
             run(backend.clone(), link, heard);
-            // The managers know at once that this friend is gone.
-            runtime.block_on(async {
-                let _ = tokio::time::timeout(END_LIMIT, backend.close()).await;
-            });
+            // What is still owed to the disk comes before the managers, who may take
+            // their time: Windows can end the launcher meanwhile.
+            account.close();
+            // The managers know at once that this friend is gone, and nothing is
+            // written any more. Waited for however long the disk takes: only
+            // then may the next one read what is kept.
+            runtime.block_on(backend.close());
+            // Which tries it once more, if that did not work.
+            drop(account);
         }
         // The kind is enough for the log, and nothing of it has a path.
-        Err(_) => {
+        Err(error) => {
             tracing::error!("the launcher cannot read what it keeps");
-            message_box(
-                APP_NAME,
-                "런처의 폴더를 읽거나 쓸 수 없습니다. PC를 다시 시작해 주세요.",
-            );
+            let said = match error {
+                Error::Core(mcsm_core::Error::UnsafeFolder(_)) => UNSAFE_FOLDER,
+                _ => "런처의 폴더를 읽거나 쓸 수 없습니다. PC를 다시 시작해 주세요.",
+            };
+            message_box(APP_NAME, said);
         }
     }
     if let Some(log) = &log {
@@ -113,11 +132,18 @@ fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {
     let last = log.clone();
     // Only where it happened: the message can hold a path.
     std::panic::set_hook(Box::new(move |panic| {
-        let at = panic.location().map(ToString::to_string);
+        let at = panic.location().map(place);
         tracing::error!(at, "the launcher broke");
         last.flush_within(END_LIMIT);
     }));
     Some(log)
+}
+
+/// Where the program broke, by the name of the file alone: the whole path of one
+/// from a crate holds the name of whoever built the launcher.
+fn place(at: &Location) -> String {
+    let file = Path::new(at.file()).file_name().unwrap_or_default();
+    format!("{}:{}:{}", file.to_string_lossy(), at.line(), at.column())
 }
 
 /// The window, until it is closed. `link` is what it was started with, and
@@ -138,8 +164,8 @@ fn run(backend: Arc<dyn Backend>, link: Option<Invite>, mut heard: UnboundedRece
             while let Some(said) = heard.recv().await {
                 cx.update(|cx| {
                     launcher.update(cx, |launcher, cx| {
-                        if let Heard::Link(invite) = said {
-                            launcher.add(invite, cx);
+                        if let Heard::Link(invite, taken) = said {
+                            launcher.take(invite, taken, cx);
                         }
                         launcher.show(cx);
                     });
@@ -148,4 +174,16 @@ fn run(backend: Arc<dyn Backend>, link: Option<Invite>, mut heard: UnboundedRece
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_says_where_it_broke_without_a_path() {
+        let here = Location::caller();
+        let said = place(here);
+        assert_eq!(said, format!("main.rs:{}:{}", here.line(), here.column()));
+    }
 }

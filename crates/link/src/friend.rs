@@ -15,7 +15,7 @@ use iroh::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::watch,
+    sync::{Mutex, watch},
     task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
@@ -114,28 +114,41 @@ impl Line {
     }
 }
 
-/// Keeps the connection to one manager until it is closed or dropped.
-pub struct Friend {
-    state: watch::Receiver<Linked>,
-    servers: watch::Receiver<Option<Told>>,
-    line: watch::Receiver<Option<Line>>,
-    stop: CancellationToken,
-    /// Ended with this.
-    tasks: JoinSet<()>,
+/// The launcher's end towards all its managers: one number, and so one endpoint of
+/// iroh, however many managers there are. A relay knows an end by its number, so
+/// that with an endpoint each they would push one another off it.
+#[derive(Clone)]
+pub struct Way(Arc<Shared>);
+
+struct Shared {
+    key: Key,
+    net: Net,
+    end: Mutex<End>,
 }
 
-impl Friend {
-    /// Within a tokio runtime. The same `key` each time, by which the manager knows
-    /// this friend again.
-    pub fn dial(key: Key, invite: Invite, net: Net) -> Friend {
+enum End {
+    /// Made by the first attempt that gets so far.
+    Unmade,
+    Made(Endpoint),
+    Closed,
+}
+
+impl Way {
+    /// The same `key` each time, by which the managers know this friend again.
+    pub fn new(key: Key, net: Net) -> Way {
+        let end = Mutex::new(End::Unmade);
+        Way(Arc::new(Shared { key, net, end }))
+    }
+
+    /// Keeps a connection to the manager of a link. Within a tokio runtime.
+    pub fn dial(&self, invite: Invite) -> Friend {
         let (state, states) = watch::channel(Linked::Away);
         let (servers, told) = watch::channel(None);
         let (line, lines) = watch::channel(None);
         let stop = CancellationToken::new();
         let dialer = Dialer {
-            key,
+            way: self.clone(),
             invite,
-            net,
             state,
             servers,
             line,
@@ -149,7 +162,52 @@ impl Friend {
             line: lines,
             stop,
             tasks,
+            own: None,
         }
+    }
+
+    /// Ends the endpoint, once its friends are closed: what they said last is on
+    /// its way then. Nothing is dialled over it any more.
+    pub async fn close(&self) {
+        let end = std::mem::replace(&mut *self.0.end.lock().await, End::Closed);
+        if let End::Made(endpoint) = end {
+            endpoint.close().await;
+        }
+    }
+
+    async fn endpoint(&self) -> Option<Endpoint> {
+        let mut end = self.0.end.lock().await;
+        if let End::Unmade = *end {
+            let made = self.0.net.endpoint(&self.0.key, Side::Friend).await;
+            *end = End::Made(made.ok()?);
+        }
+        match &*end {
+            End::Made(endpoint) => Some(endpoint.clone()),
+            End::Unmade | End::Closed => None,
+        }
+    }
+}
+
+/// Keeps the connection to one manager until it is closed or dropped.
+pub struct Friend {
+    state: watch::Receiver<Linked>,
+    servers: watch::Receiver<Option<Told>>,
+    line: watch::Receiver<Option<Line>>,
+    stop: CancellationToken,
+    /// Ended with this.
+    tasks: JoinSet<()>,
+    /// The endpoint of one that was dialled by itself, which ends with it.
+    own: Option<Way>,
+}
+
+impl Friend {
+    /// For one that knows one manager only, over a [`Way`] of its own. Who may
+    /// know more dials each over the same one.
+    pub fn dial(key: Key, invite: Invite, net: Net) -> Friend {
+        let way = Way::new(key, net);
+        let mut friend = way.dial(invite);
+        friend.own = Some(way);
+        friend
     }
 
     pub fn state(&self) -> watch::Receiver<Linked> {
@@ -192,6 +250,9 @@ impl Friend {
     pub async fn close(mut self) {
         self.stop.cancel();
         while self.tasks.join_next().await.is_some() {}
+        if let Some(way) = self.own.take() {
+            way.close().await;
+        }
     }
 
     fn line(&self) -> NetResult<Line> {
@@ -229,9 +290,8 @@ impl AsyncRead for Coming {
 }
 
 struct Dialer {
-    key: Key,
+    way: Way,
     invite: Invite,
-    net: Net,
     state: watch::Sender<Linked>,
     servers: watch::Sender<Option<Told>>,
     line: watch::Sender<Option<Line>>,
@@ -240,27 +300,23 @@ struct Dialer {
 
 impl Dialer {
     async fn run(self) {
-        let mut endpoint = None;
         let stop = self.stop.clone();
         tokio::select! {
             () = stop.cancelled() => {}
-            () = self.dial(&mut endpoint) => {}
+            () = self.dial() => {}
         }
         if let Some(line) = self.line.send_replace(None) {
             line.connection.close(CLOSED, b"");
         }
         self.become_(Linked::Away);
-        if let Some(endpoint) = endpoint {
-            endpoint.close().await;
-        }
     }
 
-    async fn dial(&self, endpoint: &mut Option<Endpoint>) {
+    async fn dial(&self) {
         let mut linked = false;
         let mut refusals = 0;
         loop {
             let began = Instant::now();
-            let begun = timeout(limit(linked), self.begin(endpoint)).await;
+            let begun = timeout(limit(linked), self.begin()).await;
             let (ended, wait) = match begun.unwrap_or(Err(Linked::Away)) {
                 Ok((line, told)) => {
                     linked = true;
@@ -285,15 +341,9 @@ impl Dialer {
 
     /// One attempt, up to the first list of servers. Until then the state is as it
     /// was, so that it does not flicker.
-    async fn begin(&self, endpoint: &mut Option<Endpoint>) -> Result<(Line, Stream), Linked> {
+    async fn begin(&self) -> Result<(Line, Stream), Linked> {
         let address = self.address().ok_or(Linked::Refused)?;
-        let endpoint = match endpoint {
-            Some(endpoint) => endpoint,
-            None => {
-                let new = self.net.endpoint(&self.key, Side::Friend).await;
-                endpoint.insert(new.map_err(|_| Linked::Away)?)
-            }
-        };
+        let endpoint = self.way.endpoint().await.ok_or(Linked::Away)?;
         let connection = endpoint.connect(address, ALPN).await;
         let connection = connection.map_err(|_| Linked::Away)?;
         let line = Line {
@@ -343,10 +393,14 @@ impl Dialer {
     fn address(&self) -> Option<EndpointAddr> {
         let id = EndpointId::from_bytes(&self.invite.host).ok()?;
         let address = EndpointAddr::new(id);
-        Some(match &self.net {
+        Some(match &self.way.0.net {
             Net::Real { relay: Some(url) } => address.with_relay_url(RelayUrl::from(url.clone())),
             Net::Real { relay: None } => address,
             Net::Here { host } => address.with_ip_addr(([127, 0, 0, 1], *host).into()),
+            Net::Among(ports) => {
+                let (_, port) = ports.iter().find(|(host, _)| *host == self.invite.host)?;
+                address.with_ip_addr(([127, 0, 0, 1], *port).into())
+            }
         })
     }
 
@@ -416,6 +470,7 @@ mod tests {
         common::{self, LONG, TestDoor, tcp, udp},
         words::VERSION,
     };
+    use iroh::endpoint::IncomingAddr;
     use tokio::net::UdpSocket;
 
     #[test]
@@ -475,6 +530,35 @@ mod tests {
         common::wait("it is still held", || line.datagrams.count() == 0).await;
         let after = began.elapsed().as_secs();
         assert!((9..12).contains(&after), "{after}");
+    }
+
+    /// A relay knows an end by its number: two ends of one number push one another
+    /// off it.
+    #[tokio::test]
+    async fn all_managers_are_dialled_from_one_end() {
+        let here = Net::Here { host: 0 };
+        let mut managers = Vec::new();
+        for seed in [1, 3] {
+            let host = here.endpoint(&Key::new([seed; 32]), Side::Host).await;
+            managers.push((Key::new([seed; 32]).id(), host.ok().unwrap()));
+        }
+        let ports: Vec<([u8; 32], u16)> = managers
+            .iter()
+            .map(|(id, host)| (*id, host.bound_sockets()[0].port()))
+            .collect();
+        let way = Way::new(Key::new([2; 32]), Net::Among(ports.into()));
+        let mut friends = Vec::new();
+        let mut from = Vec::new();
+        for (id, host) in &managers {
+            let secret = crate::Secret::new([9; 32]);
+            friends.push(way.dial(Invite { host: *id, secret }));
+            let incoming = timeout(LONG, host.accept()).await.unwrap().unwrap();
+            let IncomingAddr::Ip(address) = incoming.remote_addr() else {
+                panic!("not from this PC");
+            };
+            from.push(address);
+        }
+        assert_eq!(from[0], from[1]);
     }
 
     /// It is there, as its signs of life say, and answers nothing.
