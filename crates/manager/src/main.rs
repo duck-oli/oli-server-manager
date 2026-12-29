@@ -113,7 +113,9 @@ use mcsm_core::{
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, PackDemo, Page, ParentFolder, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
+    Notification, PackDemo, Page, ParentFolder, Part, PeopleDemo, ReachDemo, ScheduleDemo,
+    autostart,
+    awake::Awake,
     demo::{DEMO_FOLDER, DemoBackend, RightsAnswer},
     explain, installer,
     logfile::LogFile,
@@ -141,6 +143,7 @@ const WINDOW_LIMIT: Duration = Duration::from_secs(30);
 
 struct Windows {
     tray: Option<Rc<Tray>>,
+    awake: Awake,
 }
 
 impl Desktop for Windows {
@@ -182,6 +185,10 @@ impl Desktop for Windows {
         if let Some(tray) = &self.tray {
             tray.set_live(servers);
         }
+    }
+
+    fn keep_awake(&self, on: bool) {
+        self.awake.set(on);
     }
 
     fn has_tray(&self) -> bool {
@@ -393,11 +400,16 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     );
     let folder = matches!(variant, "folder" | "saved");
     let total = matches!(variant, "total" | "total-question");
-    let settings = total
-        || matches!(
-            variant,
-            "update" | "places" | "moving" | "kept-cores" | "reach-switch"
-        );
+    // The part of the app's settings, for those whose card does not choose it.
+    let part = match variant {
+        "app-general" => Some(Part::General),
+        "app-server" | "reach-switch" => Some(Part::Server),
+        "app-backup" => Some(Part::Backup),
+        "app-java" | "places" | "moving" => Some(Part::Java),
+        "app-about" | "update" => Some(Part::About),
+        _ => None,
+    };
+    let settings = total || part.is_some() || variant == "kept-cores";
     let core = variant.starts_with("core");
     let content = variant.starts_with("content");
     let content_demo = match variant {
@@ -542,7 +554,12 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             });
         }
         if settings {
-            model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+            model.update(cx, |model, cx| {
+                model.open(Page::AppSettings, cx);
+                if let Some(part) = part {
+                    model.show_part(part, cx);
+                }
+            });
         }
         if total {
             model.update(cx, |model, cx| model.set_total_demo(cx));
@@ -1083,7 +1100,10 @@ fn run(
         {
             tracing::warn!("cannot show the icon in the notification area");
         }
-        let desktop = Rc::new(Windows { tray: tray.clone() });
+        let desktop = Rc::new(Windows {
+            tray: tray.clone(),
+            awake: Awake::new(),
+        });
         let hidden = in_tray && desktop.has_tray();
         let model = AppModel::launch(backend.clone(), desktop, cx);
         if hidden {

@@ -204,12 +204,26 @@ pub enum Notification {
     HomeMoved,
 }
 
+/// A part of the app's settings, as the list at the left of that page names them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    General,
+    Server,
+    Backup,
+    Java,
+    About,
+}
+
 /// What the model needs of Windows.
 pub trait Desktop: 'static {
     fn quit(&self, cx: &mut App);
     fn notify(&self, notice: Notification);
     /// How many servers run or are about to, for when Windows shuts down.
     fn set_live(&self, servers: usize);
+    /// Whether the PC is to be kept from going to sleep by itself. Told only when
+    /// that changes. A desktop with nothing to keep awake leaves it.
+    fn keep_awake(&self, _on: bool) {}
     /// Whether there is an icon in the notification area to come back with.
     fn has_tray(&self) -> bool;
     fn minimize(&self, window: &mut Window);
@@ -263,6 +277,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         backups_limit_gb,
         asked_outside,
         look_at_address,
+        keep_awake,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -293,6 +308,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *look_at_address != before.look_at_address {
         onto.look_at_address = *look_at_address;
+    }
+    if *keep_awake != before.keep_awake {
+        onto.keep_awake = *keep_awake;
     }
 }
 
@@ -464,6 +482,8 @@ type SettingsChange = Box<dyn FnOnce(&mut AppSettings)>;
 pub struct AppModel {
     backend: Rc<dyn Backend>,
     desktop: Rc<dyn Desktop>,
+    /// What the desktop was last told of keeping the PC awake.
+    awake: bool,
     servers: Vec<ServerItem>,
     /// Whether the list has been read.
     loaded: bool,
@@ -538,6 +558,9 @@ pub struct AppModel {
     copies: HashMap<u64, String>,
     /// The list of downloads is to be opened once, for `--demo`.
     downloads_wanted: bool,
+    /// How often a part of the app's settings was asked for, and which was the
+    /// last.
+    part_asked: (u64, Part),
     /// The servers that are being taken off the list or recycled now.
     removing: HashSet<String>,
     /// Where friends join a server, as it was last read.
@@ -596,6 +619,7 @@ impl AppModel {
             let mut model = AppModel {
                 backend,
                 desktop,
+                awake: false,
                 servers: Vec::new(),
                 loaded: false,
                 lists_asked: 0,
@@ -636,6 +660,7 @@ impl AppModel {
                 arrived: HashSet::new(),
                 copies: HashMap::new(),
                 downloads_wanted: false,
+                part_asked: (0, Part::default()),
                 removing: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
@@ -1159,6 +1184,34 @@ impl AppModel {
         self.run_settings
     }
 
+    /// Opens the app's settings as the button of the rail does: where the dot
+    /// on it leads, if it has one.
+    pub fn press_app_settings(&mut self, cx: &mut Context<Self>) {
+        // Pressed on the page itself it is no way in, and moves nothing. Asked
+        // for also without a dot: an earlier way in may not have been gone.
+        if self.page != Page::AppSettings {
+            let part = if self.has_update() {
+                Part::About
+            } else {
+                Part::default()
+            };
+            self.show_part(part, cx);
+        }
+        self.open(Page::AppSettings, cx);
+    }
+
+    /// Has the app's settings show this part.
+    pub fn show_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        self.part_asked = (self.part_asked.0 + 1, part);
+        cx.notify();
+    }
+
+    /// What [`AppModel::show_part`] was asked last, and how often: the page looks
+    /// for a number it has not seen.
+    pub(crate) fn part_asked(&self) -> (u64, Part) {
+        self.part_asked
+    }
+
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page && self.hold_back(Leave::Open(page), cx) {
             return;
@@ -1220,6 +1273,7 @@ impl AppModel {
                 change(settings);
                 let after = settings.clone();
                 self.save_settings(before, after, cx);
+                self.keep_awake();
                 cx.notify();
             }
             None => self.changes.push(Box::new(change)),
@@ -1498,6 +1552,8 @@ impl AppModel {
                         .retain(|(_, question)| *question != Question::Minimized);
                     window.remove_window();
                     self.window = None;
+                    // The next window begins as a new way in does.
+                    self.part_asked = Default::default();
                     self.overview = None;
                     self.home_overviews.clear();
                     self.hidden = true;
@@ -1840,6 +1896,7 @@ impl AppModel {
         }
         self.folded = None;
         self.settings = Some(settings);
+        self.keep_awake();
         // The end of the app may have waited for this.
         if self.quit_asked && self.written() {
             self.leave(cx);
@@ -1881,6 +1938,7 @@ impl AppModel {
                                 carry(&mut shown, before, after);
                             }
                             model.settings = Some(shown);
+                            model.keep_awake();
                         }
                         model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
                         cx.notify();
@@ -2356,7 +2414,17 @@ impl AppModel {
     fn update_live(&mut self, cx: &mut Context<Self>) {
         self.settle_unread(cx);
         self.desktop.set_live(self.live().len());
+        self.keep_awake();
         self.check_quit(cx);
+    }
+
+    /// Keeps the PC awake while a server is in use, unless that is switched off.
+    fn keep_awake(&mut self) {
+        let wanted = self.settings.as_ref().is_some_and(|s| s.keep_awake);
+        let on = wanted && self.servers.iter().any(|item| self.in_use(item));
+        if std::mem::replace(&mut self.awake, on) != on {
+            self.desktop.keep_awake(on);
+        }
     }
 
     // Starting

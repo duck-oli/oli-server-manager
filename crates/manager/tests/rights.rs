@@ -29,7 +29,7 @@ use mcsm_core::{
     run::{Problem, RunState, StartError},
 };
 use mcsm_manager::{
-    AppModel, Backend as _, CoreSeen, Desktop, Notification, Page, ParentFolder,
+    AppModel, Backend as _, CoreSeen, Desktop, Notification, Page, ParentFolder, Part,
     demo::{Call, DemoBackend, RightsAnswer},
     open_main_window,
 };
@@ -192,6 +192,16 @@ impl Run {
 
     fn show_page(&self, cx: &mut TestAppContext, page: Page) {
         cx.update(|cx| self.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+    }
+
+    /// The part of the app's settings that has the folders.
+    fn show_folders(&self, cx: &mut TestAppContext) {
+        self.show_page(cx, Page::AppSettings);
+        cx.update(|cx| {
+            let model = &self.model;
+            model.update(cx, |model, cx| model.show_part(Part::Java, cx));
+        });
         cx.run_until_parked();
     }
 
@@ -565,7 +575,7 @@ fn the_folder_for_new_servers_is_taken_once_the_rights_are_given(cx: &mut TestAp
     demo.set_parent(r"D:\never", parent(false, Need::Never(Never::System)));
     demo.need_rights(r"D:\rights", Use::Servers);
     let run = launch(cx, demo);
-    run.show_page(cx, Page::AppSettings);
+    run.show_folders(cx);
     let before = run.servers_dir();
 
     run.backend.answer_rights(RightsAnswer::Declined);
@@ -594,7 +604,7 @@ fn java_is_moved_once_the_rights_are_given(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::new().with_server(OAK, NAME));
     run.backend.need_rights(r"D:\java", Use::Java);
     run.backend.hold_rights();
-    run.show_page(cx, Page::AppSettings);
+    run.show_folders(cx);
     run.pick(cx, "Java 폴더 바꾸기", r"D:\java");
     assert_eq!(
         run.backend.prompts(),
@@ -612,7 +622,7 @@ fn java_that_is_not_allowed_stays_where_it_is(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::new().with_server(OAK, NAME));
     run.backend.need_rights(r"D:\java", Use::Java);
     run.backend.answer_rights(RightsAnswer::Declined);
-    run.show_page(cx, Page::AppSettings);
+    run.show_folders(cx);
     run.pick(cx, "Java 폴더 바꾸기", r"D:\java");
     assert_eq!(run.backend.prompts().len(), 1);
     assert_eq!(moves(&run), 1);

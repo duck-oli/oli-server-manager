@@ -777,6 +777,7 @@ impl DemoBackend {
                 backups_limit_gb: None,
                 asked_outside: false,
                 look_at_address: true,
+                keep_awake: true,
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
