@@ -57,6 +57,9 @@ struct Arguments {
     game: Vec<Argument>,
     #[serde(default)]
     jvm: Vec<Argument>,
+    /// Read only where it is given: what is wrong with it keeps no game from starting.
+    #[serde(default, rename = "default-user-jvm")]
+    of_mojang: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -159,6 +162,8 @@ pub(super) struct Version {
     pub kind: String,
     /// With `${…}` still in them, as in those of the game.
     pub jvm: Vec<String>,
+    /// The options that Mojang lists for the Java the version asks for.
+    pub of_mojang: Option<Value>,
     pub game: Vec<String>,
 }
 
@@ -308,10 +313,11 @@ impl Version {
             natives: Vec::new(),
             log: None,
             // Those of before had it for all of them.
-            java: game.java_version.map_or(8, |it| it.major_version),
+            java: game.java_version.as_ref().map_or(8, |it| it.major_version),
             main_class: String::new(),
             kind: String::new(),
             jvm: Vec::new(),
+            of_mojang: None,
             game: Vec::new(),
         };
         let Some(index) = game.asset_index else {
@@ -326,7 +332,10 @@ impl Version {
 
         let (mut logging, mut line) = (game.logging, game.minecraft_arguments);
         let (mut main_class, mut kind) = (game.main_class, game.kind);
-        let game_arguments = game.arguments.unwrap_or_default();
+        let mut game_arguments = game.arguments.unwrap_or_default();
+        // An option that another Java does not know would keep it from starting.
+        let of_mojang = game_arguments.of_mojang.take();
+        version.of_mojang = of_mojang.filter(|_| game.java_version.is_some());
         // Whole before a loader adds to it: an old version has none, and is started with
         // what the official launcher knows by itself.
         let mut jvm = chosen(&game_arguments.jvm, joins);

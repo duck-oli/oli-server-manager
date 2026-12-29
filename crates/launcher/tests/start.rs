@@ -998,7 +998,8 @@ async fn code_for_other_processors_stays_out() {
     }
     let mut world = World::new();
     world.publish(vec![version]);
-    let args = world.args(&world.launch("26.4.1")).await;
+    let launch = world.launch("26.4.1");
+    let args = world.args(&launch).await;
     assert!(args.contains(NATIVES), "{args}");
     assert!(!args.contains("arm64") && !args.contains("x86"), "{args}");
 }
@@ -1465,6 +1466,59 @@ async fn options_that_run_programs_or_undo_ours_are_left_out() {
     }
 }
 
+/// The version file of `game` with a list of options as 26.4.1 has one.
+fn with_list(game: &str) -> Value {
+    let mut version = vanilla(game);
+    version["arguments"]["default-user-jvm"] = json!([{"value": [
+        "-XX:MaxRAMPercentage=25",
+        "-XX:+UseCompactObjectHeaders",
+        "-XX:+UseStringDeduplication",
+    ]}]);
+    version
+}
+
+#[tokio::test]
+async fn the_options_that_mojang_lists_come_before_ours_and_the_friends() {
+    let mut world = World::new();
+    world.publish(vec![with_list("26.4.1")]);
+    let mut launch = world.launch("26.4.1");
+    launch.jvm = Options::OfFriend(vec!["-XX:-UseStringDeduplication".to_owned()]);
+    let listed = "\n-XX:+UseCompactObjectHeaders\n-XX:+UseStringDeduplication\n-Xmx1024M\n\
+                  -XX:-UseStringDeduplication\nnet.";
+    let args = world.args(&launch).await;
+    assert!(args.contains(listed), "{args}");
+    assert!(!args.contains("RAMPercentage"), "{args}");
+    // With a loader too.
+    launch.loader = Some(world.lay(&fabric("26.4.1"), &[]));
+    let args = world.args(&launch).await;
+    assert!(args.contains(listed), "{args}");
+    // And whoever names a collector has none of what belongs to one.
+    launch.jvm = Options::OfManager(vec!["-XX:+UseZGC".to_owned()]);
+    let args = world.args(&launch).await;
+    let named = "\n-XX:+UseCompactObjectHeaders\n-Xmx1024M\n-XX:+UseZGC\nnet.";
+    assert!(args.contains(named), "{args}");
+}
+
+#[tokio::test]
+async fn a_list_of_options_is_for_the_java_that_the_version_asks_for() {
+    let mut world = World::new();
+    let mut version = with_list("26.4.1");
+    version.as_object_mut().unwrap().remove("javaVersion");
+    world.publish(vec![version]);
+    // Then it is started with Java 8, as those of before it was told.
+    let launch = world.launch("26.4.1");
+    let args = world.args(&launch).await;
+    assert!(!args.contains("-XX:+Use"), "{args}");
+    // One that cannot be read is none, and keeps no game from starting.
+    let mut world = World::new();
+    let mut version = vanilla("26.4.1");
+    version["arguments"]["default-user-jvm"] = json!({"a": 1});
+    world.publish(vec![version]);
+    let launch = world.launch("26.4.1");
+    let args = world.args(&launch).await;
+    assert!(!args.contains("-XX:+Use"), "{args}");
+}
+
 #[tokio::test]
 async fn of_a_manager_only_what_is_known_is_given() {
     let bad = [
@@ -1715,7 +1769,8 @@ async fn the_token_is_in_no_file_and_in_no_error() {
     let option = "-Dstolen=${auth_access_token}${auth_session}";
     jvm.as_array_mut().unwrap().push(option.into());
     world.publish(vec![version]);
-    let args = world.args(&world.launch("26.4.1")).await;
+    let launch = world.launch("26.4.1");
+    let args = world.args(&launch).await;
     assert!(args.contains("\n-Dstolen=\n"), "{args}");
 
     let ready = world.ready(&world.launch("26.4.1")).await.unwrap();

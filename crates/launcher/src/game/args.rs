@@ -5,9 +5,11 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::Value;
+use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::Globalization::{
     CP_ACP, CP_UTF8, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
 /// What of the features a version file asks for there can be: a server is joined at once.
 const FEATURE: &str = "is_quick_play_multiplayer";
@@ -33,7 +35,11 @@ pub(super) const OLD_JVM: [&str; 7] = [
 #[serde(untagged)]
 pub(super) enum Argument {
     Plain(String),
-    Ruled { rules: Vec<Rule>, value: Words },
+    Ruled {
+        /// None for one that always applies.
+        rules: Option<Vec<Rule>>,
+        value: Words,
+    },
 }
 
 #[derive(Deserialize)]
@@ -41,6 +47,15 @@ pub(super) enum Argument {
 pub(super) enum Words {
     One(String),
     Many(Vec<String>),
+}
+
+impl Words {
+    fn all(&self) -> &[String] {
+        match self {
+            Words::One(word) => std::slice::from_ref(word),
+            Words::Many(words) => words,
+        }
+    }
 }
 
 /// When something of a version file applies.
@@ -59,19 +74,49 @@ struct System {
     name: Option<String>,
     arch: Option<String>,
     version: Option<String>,
+    #[serde(rename = "versionRange")]
+    range: Option<Range>,
     #[serde(flatten)]
     others: HashMap<String, Value>,
+}
+
+/// From a version of the system on, and before another.
+#[derive(Deserialize)]
+struct Range {
+    min: Option<String>,
+    max: Option<String>,
+    #[serde(flatten)]
+    others: HashMap<String, Value>,
+}
+
+impl Range {
+    /// The largest is not of it: the lists of Mojang name one version as the end of one
+    /// range and the beginning of the next, and Java takes only one of the two collectors.
+    fn has(&self, windows: [u32; 3]) -> bool {
+        let numbers = |text: &str| {
+            let parts = text.split('.').map(|part| part.parse().ok());
+            parts.collect::<Option<Vec<u32>>>()
+        };
+        let holds = |bound: &Option<String>, fits: fn(&[u32], &[u32]) -> bool| match bound {
+            Some(bound) => numbers(bound).is_some_and(|bound| fits(&windows, &bound)),
+            None => true,
+        };
+        self.others.is_empty()
+            && holds(&self.min, |now, bound| now >= bound)
+            && holds(&self.max, |now, bound| now < bound)
+    }
 }
 
 impl Rule {
     /// Whether it speaks of this PC and this start, which `joins` a server. A condition that is not known does
     /// not hold.
-    fn holds(&self, joins: bool) -> bool {
+    fn holds(&self, joins: bool, windows: [u32; 3]) -> bool {
         let system = self.os.as_ref().is_none_or(|os| {
             os.others.is_empty()
                 && os.name.as_ref().is_none_or(|name| name == "windows")
                 && os.arch.as_ref().is_none_or(|arch| arch == "x86_64")
                 && os.version.as_deref().is_none_or(is_this_windows)
+                && os.range.as_ref().is_none_or(|range| range.has(windows))
         });
         let features = self.features.as_ref().is_none_or(|wanted| {
             wanted
@@ -92,22 +137,40 @@ fn is_this_windows(pattern: &str) -> bool {
 
 /// Whether what has these rules applies: the last one that holds says it.
 pub(super) fn allows(rules: Option<&[Rule]>, joins: bool) -> bool {
+    allows_on(rules, joins, this_windows())
+}
+
+fn allows_on(rules: Option<&[Rule]>, joins: bool, windows: [u32; 3]) -> bool {
     rules.is_none_or(|rules| {
-        let last = rules.iter().rfind(|rule| rule.holds(joins));
+        let last = rules.iter().rfind(|rule| rule.holds(joins, windows));
         last.is_some_and(|rule| rule.action == "allow")
     })
 }
 
+/// The version of this Windows, as it is: others are told an older one.
+pub(super) fn this_windows() -> [u32; 3] {
+    let mut told = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `told` says its own size and outlives the call, which always works.
+    unsafe { RtlGetVersion(&mut told) };
+    [told.dwMajorVersion, told.dwMinorVersion, told.dwBuildNumber]
+}
+
 /// The arguments of a list that apply.
 pub(super) fn chosen(arguments: &[Argument], joins: bool) -> Vec<String> {
+    chosen_on(arguments, joins, this_windows())
+}
+
+fn chosen_on(arguments: &[Argument], joins: bool, windows: [u32; 3]) -> Vec<String> {
     arguments
         .iter()
         .flat_map(|argument| match argument {
             Argument::Plain(word) => vec![word.clone()],
-            Argument::Ruled { rules, value } if allows(Some(rules), joins) => match value {
-                Words::One(word) => vec![word.clone()],
-                Words::Many(words) => words.clone(),
-            },
+            Argument::Ruled { rules, value } if allows_on(rules.as_deref(), joins, windows) => {
+                value.all().to_vec()
+            }
             Argument::Ruled { .. } => Vec::new(),
         })
         .collect()
@@ -157,6 +220,85 @@ pub(super) fn memory(chosen: u32, there: Option<u32>) -> String {
     format!("-Xmx{}M", chosen.min(there.unwrap_or(MEMORY_UNKNOWN)))
 }
 
+/// What the options that Mojang lists go by.
+#[derive(Clone, Copy)]
+pub(super) struct Pc {
+    pub windows: [u32; 3],
+    /// All that it has, 0 where it does not tell.
+    pub memory_mb: u32,
+}
+
+/// ZGC and a heap that is touched at the start take their memory at once, and more than
+/// `-Xmx` says: about 2 GB were measured. Below this, or for a game that is given more
+/// than half of the PC, that would come from Windows and all else that runs.
+const TO_SPARE_MB: u32 = 12 * 1024;
+
+/// The options for Java that Mojang lists for a version (`default-user-jvm`), which
+/// everything else is told behind. How large the heap is we say ourselves, and beside a
+/// collector that is named in `others` none of Mojang's is given. A list with anything
+/// else than plain options is left out as a whole.
+pub(super) fn of_mojang(list: &Value, pc: Pc, memory_mb: u32, others: &[String]) -> Vec<String> {
+    let Ok(list) = Vec::<Argument>::deserialize(list) else {
+        return Vec::new();
+    };
+    let mut words = list.iter().flat_map(|argument| match argument {
+        Argument::Plain(word) => std::slice::from_ref(word),
+        Argument::Ruled { value, .. } => value.all(),
+    });
+    if !words.all(|word| is_plain_option(word)) {
+        return Vec::new();
+    }
+    let mut options = chosen_on(&list, false, pc.windows);
+    // Java does not start with two.
+    if options.iter().filter(|it| names_collector(it)).count() > 1 {
+        return Vec::new();
+    }
+    let is_named = others.iter().any(|it| names_collector(it));
+    let is_poor = pc.memory_mb < TO_SPARE_MB || memory_mb > pc.memory_mb / 2;
+    options.retain(|option| {
+        let name = name_of(option).unwrap_or_default();
+        !(sets_memory(option)
+            || (is_named && is_of_a_collector(name))
+            || (is_poor && (name == "AlwaysPreTouch" || is_of_zgc(name))))
+    });
+    options
+}
+
+/// Whether it is one option of Java's own or one property, which runs nothing and takes
+/// nothing of ours.
+fn is_plain_option(word: &str) -> bool {
+    (word.starts_with("-X") || word.starts_with("-D"))
+        && !word.contains(char::is_whitespace)
+        && !word.contains("${")
+        && (may_be_given(word) || sets_memory(word))
+}
+
+/// The name in an option such as `-XX:+Name` or `-XX:Name=1`.
+fn name_of(option: &str) -> Option<&str> {
+    let name = option.strip_prefix("-XX:")?;
+    let name = name.strip_prefix(['+', '-']).unwrap_or(name);
+    name.split('=').next()
+}
+
+/// Whether it chooses a collector, such as `-XX:+UseZGC`.
+fn names_collector(option: &str) -> bool {
+    let name = option.strip_prefix("-XX:+Use");
+    name.is_some_and(|name| name.ends_with("GC"))
+}
+
+fn is_of_zgc(name: &str) -> bool {
+    let after = name.strip_prefix('Z').and_then(|it| it.chars().next());
+    name == "UseZGC" || after.is_some_and(|it| it.is_ascii_uppercase())
+}
+
+fn is_of_a_collector(name: &str) -> bool {
+    name.contains("GC")
+        || name.starts_with("G1")
+        || name.starts_with("Shenandoah")
+        || name == "UseStringDeduplication"
+        || is_of_zgc(name)
+}
+
 /// Whether Java is given an option that the friend or the manager wants. It is one word
 /// that is an option by itself, so that it cannot take the next one or the game's place;
 /// it runs no program, loads no code and reads no options from elsewhere, and it does
@@ -194,7 +336,8 @@ pub(super) fn may_be_given(option: &str) -> bool {
 /// one of these could undo it, or keep Java from starting beside it.
 fn sets_memory(option: &str) -> bool {
     const SHORT: [&str; 3] = ["-Xmx", "-Xms", "-Xmn"];
-    const LONG: [&str; 13] = [
+    const LONG: [&str; 14] = [
+        "ErgoHeapSizeLimit",
         "MaxHeapSize",
         "InitialHeapSize",
         "MinHeapSize",
@@ -315,6 +458,187 @@ mod tests {
         assert!(!allowed(
             json!([{"action": "allow", "features": {FEATURE: true, "is_demo_user": true}}])
         ));
+    }
+
+    /// What the file of 26.4.1 lists.
+    fn list() -> Value {
+        let allow = |os: Value| json!({"action": "allow", "os": os});
+        let windows = |range: Value| allow(json!({"name": "windows", "versionRange": range}));
+        json!([
+            {"value": [
+                "-XX:ErgoHeapSizeLimit=4G",
+                "-XX:MaxRAMPercentage=25",
+                "-XX:+UseCompactObjectHeaders",
+                "-XX:+AlwaysPreTouch",
+                "-XX:+UseStringDeduplication",
+            ]},
+            {
+                "rules": [
+                    allow(json!({"name": "osx"})),
+                    allow(json!({"name": "linux"})),
+                    windows(json!({"min": "10.0.17134"})),
+                ],
+                "value": ["-XX:+UseZGC"],
+            },
+            {
+                "rules": [windows(json!({"max": "10.0.17134"}))],
+                "value": [
+                    "-XX:+UnlockExperimentalVMOptions",
+                    "-XX:+UseG1GC",
+                    "-XX:G1NewSizePercent=20",
+                    "-XX:G1ReservePercent=20",
+                    "-XX:MaxGCPauseMillis=50",
+                    "-XX:G1HeapRegionSize=32M",
+                ],
+            },
+        ])
+    }
+
+    const WINDOWS_11: [u32; 3] = [10, 0, 26300];
+    const PC: Pc = Pc {
+        windows: WINDOWS_11,
+        memory_mb: 16 * 1024,
+    };
+
+    fn given(list: Value, pc: Pc, memory_mb: u32, others: &[&str]) -> Vec<String> {
+        let others: Vec<String> = others.iter().map(|it| it.to_string()).collect();
+        of_mojang(&list, pc, memory_mb, &others)
+    }
+
+    #[test]
+    fn what_mojang_lists_goes_by_the_build_of_windows_and_without_its_sizes() {
+        let new = [
+            "-XX:+UseCompactObjectHeaders",
+            "-XX:+AlwaysPreTouch",
+            "-XX:+UseStringDeduplication",
+            "-XX:+UseZGC",
+        ];
+        let old = [
+            "-XX:+UseCompactObjectHeaders",
+            "-XX:+AlwaysPreTouch",
+            "-XX:+UseStringDeduplication",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+UseG1GC",
+            "-XX:G1NewSizePercent=20",
+            "-XX:G1ReservePercent=20",
+            "-XX:MaxGCPauseMillis=50",
+            "-XX:G1HeapRegionSize=32M",
+        ];
+        for (build, options) in [
+            (26300, &new[..]),
+            // Never both: Java does not start with two collectors.
+            (17134, &new[..]),
+            // Windows 10 1709.
+            (16299, &old[..]),
+        ] {
+            let pc = Pc {
+                windows: [10, 0, build],
+                ..PC
+            };
+            assert_eq!(given(list(), pc, 4096, &[]), options, "{build}");
+        }
+    }
+
+    #[test]
+    fn a_range_of_versions_is_compared_by_its_numbers() {
+        let holds = |range: Value| {
+            let os = json!({"name": "windows", "versionRange": range});
+            let rules = json!([{"action": "allow", "os": os}]);
+            let rules: Vec<Rule> = serde_json::from_value(rules).unwrap();
+            allows_on(Some(&rules), true, [10, 0, 9000])
+        };
+        for (range, is_in) in [
+            (json!({"min": "10.0.17134"}), false),
+            (json!({"min": "10.0.9000"}), true),
+            (json!({"min": "10"}), true),
+            (json!({"max": "10.0.9000"}), false),
+            (json!({"max": "10.0.17134"}), true),
+            (json!({"min": "6.1", "max": "10.0.9001"}), true),
+            (json!({"min": "6.1", "max": "10"}), false),
+            (json!({}), true),
+            // One we do not know.
+            (json!({"min": "ten"}), false),
+            (json!({"min": "10", "but": "10.0.9000"}), false),
+        ] {
+            assert_eq!(holds(range.clone()), is_in, "{range}");
+        }
+    }
+
+    #[test]
+    fn who_names_a_collector_gets_none_of_mojangs() {
+        let without = ["-XX:+UseCompactObjectHeaders", "-XX:+AlwaysPreTouch"];
+        assert_eq!(given(list(), PC, 4096, &["-XX:+UseSerialGC"]), without);
+        let old = Pc {
+            windows: [10, 0, 16299],
+            ..PC
+        };
+        let unlocked = [&without[..], &["-XX:+UnlockExperimentalVMOptions"]].concat();
+        assert_eq!(
+            given(list(), old, 4096, &["-Da=b", "-XX:+UseG1GC"]),
+            unlocked
+        );
+        // One that is only turned off, or another option, names none.
+        for other in ["-XX:-UseZGC", "-XX:+UseLargePages", "-XX:ConcGCThreads=2"] {
+            assert_eq!(given(list(), PC, 4096, &[other]).len(), 4, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_pc_without_memory_to_spare_gets_nothing_that_takes_more_of_it() {
+        let rest = [
+            "-XX:+UseCompactObjectHeaders",
+            "-XX:+UseStringDeduplication",
+        ];
+        for (there, chosen, is_poor) in [
+            (16 * 1024, 8 * 1024, false),
+            (16 * 1024, 8 * 1024 + 1, true),
+            (12 * 1024, 4096, false),
+            (12 * 1024 - 1, 2048, true),
+            // It does not tell.
+            (0, 2048, true),
+        ] {
+            let pc = Pc {
+                memory_mb: there,
+                ..PC
+            };
+            let options = given(list(), pc, chosen, &[]);
+            assert_eq!(options == rest, is_poor, "{there} {chosen}: {options:?}");
+            assert!(is_poor || options.len() == 4);
+        }
+    }
+
+    #[test]
+    fn a_list_with_anything_but_plain_options_is_left_out() {
+        for odd in [
+            json!("--add-modules=x"),
+            json!("-cp"),
+            json!("a.Main"),
+            json!("-XX:OnError=calc"),
+            json!("-Xbootclasspath/a:x.jar"),
+            json!("-Dpath=${classpath}"),
+            json!("-Da=b c"),
+            json!("-Da=b\n-Dc=d"),
+            json!(""),
+            json!({"value": ["-Da=b", "x"]}),
+            json!({"value": 7}),
+            json!(7),
+            // Another system's, too.
+            json!({"rules": [{"action": "allow", "os": {"name": "osx"}}], "value": "-agentlib:x"}),
+        ] {
+            let mut list = list();
+            list.as_array_mut().unwrap().push(odd.clone());
+            assert_eq!(given(list, PC, 4096, &[]), [""; 0], "{odd}");
+        }
+        let two = json!(["-XX:+UseZGC", "-XX:+UseG1GC"]);
+        assert_eq!(given(two, PC, 4096, &[]), [""; 0]);
+        assert_eq!(given(json!("-XX:+UseZGC"), PC, 4096, &[]), [""; 0]);
+        assert_eq!(given(json!(["-Da=b"]), PC, 4096, &[]), ["-Da=b"]);
+    }
+
+    #[test]
+    fn this_windows_tells_its_build() {
+        let [major, _, build] = this_windows();
+        assert!(major >= 10 && build > 10_000, "{major} {build}");
     }
 
     #[test]

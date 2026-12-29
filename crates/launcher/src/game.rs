@@ -24,6 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 
+use self::args::Pc;
 use self::files::{Assets, Version, VersionFile, Wanted};
 use crate::count::{Does, count};
 use crate::loaders::{Job, LoaderVersion, MAX_VERSION, Right, blocking, failed, is_plain, sha1_of};
@@ -368,8 +369,6 @@ impl Plan {
                 (name == "path").then_some(path.as_str())
             }));
         }
-        // Behind those of the version, so that these count.
-        jvm.push(args::memory(launch.memory_mb, memory_mb()));
         let (wanted, may_come): (_, fn(&str) -> bool) = match &launch.jvm {
             Options::OfManager(wanted) => (wanted, mcsm_link::jvm_allowed),
             Options::OfFriend(wanted) => (wanted, |_| true),
@@ -378,6 +377,17 @@ impl Plan {
             .iter()
             .cloned()
             .partition(|option| may_come(option) && args::may_be_given(option));
+        // Of two the last counts: ours comes behind that of the version, and what is
+        // chosen here behind all.
+        if let Some(list) = &version.of_mojang {
+            let pc = Pc {
+                windows: args::this_windows(),
+                memory_mb: crate::win::memory_mb(),
+            };
+            let others = [jvm.as_slice(), &given].concat();
+            jvm.extend(args::of_mojang(list, pc, launch.memory_mb, &others));
+        }
+        jvm.push(args::memory(launch.memory_mb, memory_mb()));
         jvm.extend(given);
 
         let mut game = version.game.clone();
