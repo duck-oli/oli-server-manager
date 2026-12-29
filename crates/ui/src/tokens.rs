@@ -257,6 +257,8 @@ pub mod size {
     pub const SIDE_GAP: Pixels = px(2.);
     pub const SIDE_HEADING_ABOVE: Pixels = px(16.);
     pub const SIDE_HEADING_BELOW: Pixels = px(4.);
+    /// Between that list and what stands beside it.
+    pub const SIDE_BESIDE: Pixels = px(16.);
 
     pub const CHECKBOX: Pixels = px(18.);
     pub const CHECK_ICON: Pixels = px(12.);
@@ -340,6 +342,11 @@ pub mod size {
     /// its title.
     pub const APP_CARD_PAD_Y: Pixels = px(16.);
     pub const APP_TITLE_BELOW: Pixels = px(10.);
+    /// A card of settings one under another on that page: a line of it, the room
+    /// above and below what a line holds, and above and below the lines.
+    pub const APP_ROW: Pixels = px(56.);
+    pub const APP_ROW_PAD: Pixels = px(6.);
+    pub const APP_ROWS_PAD_Y: Pixels = px(4.);
 
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);

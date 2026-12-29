@@ -29,7 +29,7 @@ pub mod win;
 
 pub use app::{
     AppModel, BackupDemo, CloseAction, Content, ContentDemo, CoreDemo, CoreOp, Desktop, HomeDemo,
-    Instead, Notification, PackChange, PackDemo, Page, PeopleDemo, Question, ReachDemo,
+    Instead, Notification, PackChange, PackDemo, Page, Part, PeopleDemo, Question, ReachDemo,
     ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
 };
 pub use backend::{

@@ -200,6 +200,17 @@ pub enum Notification {
     HomeMoved,
 }
 
+/// A part of the app's settings, as the list at the left of that page names them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    General,
+    Server,
+    Backup,
+    Java,
+    About,
+}
+
 /// What the model needs of Windows.
 pub trait Desktop: 'static {
     fn quit(&self, cx: &mut App);
@@ -540,6 +551,9 @@ pub struct AppModel {
     copies: HashMap<u64, String>,
     /// The list of downloads is to be opened once, for `--demo`.
     downloads_wanted: bool,
+    /// How often a part of the app's settings was asked for, and which was the
+    /// last.
+    part_asked: (u64, Part),
     /// The servers that are being taken off the list or recycled now.
     removing: HashSet<String>,
     /// Where friends join a server, as it was last read.
@@ -638,6 +652,7 @@ impl AppModel {
                 arrived: HashSet::new(),
                 copies: HashMap::new(),
                 downloads_wanted: false,
+                part_asked: (0, Part::default()),
                 removing: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
@@ -1161,6 +1176,34 @@ impl AppModel {
         self.run_settings
     }
 
+    /// Opens the app's settings as the button of the rail does: where the dot
+    /// on it leads, if it has one.
+    pub fn press_app_settings(&mut self, cx: &mut Context<Self>) {
+        // Pressed on the page itself it is no way in, and moves nothing. Asked
+        // for also without a dot: an earlier way in may not have been gone.
+        if self.page != Page::AppSettings {
+            let part = if self.has_update() {
+                Part::About
+            } else {
+                Part::default()
+            };
+            self.show_part(part, cx);
+        }
+        self.open(Page::AppSettings, cx);
+    }
+
+    /// Has the app's settings show this part.
+    pub fn show_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        self.part_asked = (self.part_asked.0 + 1, part);
+        cx.notify();
+    }
+
+    /// What [`AppModel::show_part`] was asked last, and how often: the page looks
+    /// for a number it has not seen.
+    pub(crate) fn part_asked(&self) -> (u64, Part) {
+        self.part_asked
+    }
+
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page && self.hold_back(Leave::Open(page), cx) {
             return;
@@ -1471,6 +1514,8 @@ impl AppModel {
                         .retain(|(_, question)| *question != Question::Minimized);
                     window.remove_window();
                     self.window = None;
+                    // The next window begins as a new way in does.
+                    self.part_asked = Default::default();
                     self.overview = None;
                     self.home_overviews.clear();
                     self.hidden = true;

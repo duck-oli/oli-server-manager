@@ -20,7 +20,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, Desktop, Notification, Page, Part,
     demo::{Call, DEMO_OUTSIDE, DemoBackend},
     open_main_window,
 };
@@ -1708,8 +1708,10 @@ const LOOK: &str = "켤 때 접속 주소 확인";
 fn the_look_at_a_start_is_on_until_its_switch_is_turned_off(cx: &mut TestAppContext) {
     let run = launch(cx, agreed());
     cx.update(|cx| {
-        run.model
-            .update(cx, |model, cx| model.open(Page::AppSettings, cx))
+        run.model.update(cx, |model, cx| {
+            model.open(Page::AppSettings, cx);
+            model.show_part(Part::Server, cx);
+        })
     });
     cx.run_until_parked();
     let on = |run: &Run, cx: &mut TestAppContext| {

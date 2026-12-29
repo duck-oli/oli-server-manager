@@ -26,7 +26,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, CoreSeen, Desktop, Notification, Page, Question,
+    AppModel, CoreSeen, Desktop, Notification, Page, Part, Question,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -663,8 +663,10 @@ fn the_kept_cores_are_counted_and_emptied(cx: &mut TestAppContext) {
     demo.set_kept_cores(4, 640 * 1024 * 1024);
     let run = launch(cx, demo);
     cx.update(|cx| {
-        run.model
-            .update(cx, |model, cx| model.open(Page::AppSettings, cx));
+        run.model.update(cx, |model, cx| {
+            model.open(Page::AppSettings, cx);
+            model.show_part(Part::Java, cx);
+        });
     });
     cx.run_until_parked();
     assert!(run.shows(cx, "4개, 640 MB"), "{:?}", run.names(cx));

@@ -16,7 +16,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, KeptIn, Notification, Page,
+    AppModel, Desktop, KeptIn, Notification, Page, Part,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -114,8 +114,14 @@ impl Run {
         cx.run_until_parked();
     }
 
+    /// The part of the app's settings that has the folders.
     fn open_settings(&self, cx: &mut TestAppContext) {
         self.open(cx, Page::AppSettings);
+        cx.update(|cx| {
+            let model = &self.model;
+            model.update(cx, |model, cx| model.show_part(Part::Java, cx));
+        });
+        cx.run_until_parked();
     }
 
     fn pick(&self, cx: &mut TestAppContext, dir: &str) {

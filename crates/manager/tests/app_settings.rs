@@ -21,7 +21,7 @@ use mcsm_core::{
     store::{CloseBehavior, Pace},
 };
 use mcsm_manager::{
-    AppModel, Backend as _, Desktop, Notification, Page, ParentFolder,
+    AppModel, Backend as _, Desktop, Notification, Page, ParentFolder, Part,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -33,6 +33,9 @@ const OAK: &str = "oak";
 const LAB: &str = "lab";
 const BUILD: &str = "build";
 const PACE: &str = "성능 정보를 읽는 간격";
+/// The parts in the list at the left of the page.
+const PARTS: [&str; 5] = ["일반", "서버", "백업", "Java와 폴더", "정보"];
+const JAVA: &str = "Java와 폴더";
 
 #[derive(Default)]
 struct FakeDesktop {
@@ -231,6 +234,39 @@ impl Run {
         })
     }
 
+    fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.step(cx, |window, _| !window.find_all_by_label(name).is_empty())
+    }
+
+    /// Chooses a part in the list at the left of the app's settings. A mark
+    /// adds to its name.
+    fn part(&self, cx: &mut TestAppContext, name: &str) {
+        self.step(cx, |window, cx| {
+            let found = window
+                .find_all_by_role(Role::Tab)
+                .into_iter()
+                .find(|tab| tab.label().is_some_and(|label| label.starts_with(name)))
+                .unwrap_or_else(|| panic!("no part is called {name}"));
+            let at = found.bounds().center();
+            click_at(window, at, cx);
+        });
+    }
+
+    /// The names in the list at the left, and of those the chosen ones.
+    fn parts(&self, cx: &mut TestAppContext) -> (Vec<String>, Vec<String>) {
+        self.step(cx, |window, _| {
+            let tabs = window.find_all_by_role(Role::Tab);
+            let name = |label: Option<&str>| label.unwrap_or_default().to_string();
+            let all = tabs.iter().map(|tab| name(tab.label())).collect();
+            let chosen = tabs
+                .iter()
+                .filter(|tab| tab.selected() == Some(true))
+                .map(|tab| name(tab.label()))
+                .collect();
+            (all, chosen)
+        })
+    }
+
     fn focused(&self, cx: &mut TestAppContext, name: &str) -> bool {
         self.step(cx, |window, _| {
             window
@@ -328,6 +364,7 @@ fn app_settings_are_saved(cx: &mut TestAppContext) {
     assert!(run.checked(cx, "백그라운드에서 계속 실행"));
     run.click(cx, "서버도 함께 끄기");
     assert_eq!(run.backend.settings_now().close, CloseBehavior::StopServers);
+    run.part(cx, JAVA);
     run.click(cx, "Adoptium");
     assert_eq!(run.backend.settings_now().java_vendor, JavaVendor::Adoptium);
     run.click(cx, "만들 폴더 바꾸기");
@@ -346,6 +383,7 @@ fn app_settings_are_saved(cx: &mut TestAppContext) {
     let again = launch_with(cx, backend);
     again.click(cx, "구동기 설정");
     assert!(again.checked(cx, "서버도 함께 끄기"));
+    again.part(cx, JAVA);
     assert!(again.checked(cx, "Adoptium"));
     assert!(again.shows(cx, r"D:\servers"));
 }
@@ -354,6 +392,7 @@ fn app_settings_are_saved(cx: &mut TestAppContext) {
 fn servers_dir_change_affects_new_only(cx: &mut TestAppContext) {
     let run = settings(cx);
     run.click(cx, "구동기 설정");
+    run.part(cx, JAVA);
     run.click(cx, "만들 폴더 바꾸기");
     cx.simulate_path_prompt_response(|_: &PathPromptOptions| {
         Some(vec![PathBuf::from(r"D:\servers")])
@@ -398,32 +437,32 @@ fn how_often_the_readings_come_is_chosen_in_the_app_settings(cx: &mut TestAppCon
     assert!(run.checked(cx, "5초"));
     // The title and the choices say it all.
     assert!(!run.shows(cx, "짧게 하면"));
-    // Of the choices only the one with a rule of its own says more.
-    for name in ["백그라운드에서 계속 실행", "서버도 함께 끄기", "Adoptium"] {
+    for name in ["백그라운드에서 계속 실행", "서버도 함께 끄기"] {
         assert_eq!(run.description(cx, name), "", "{name}");
     }
+    // Below the card about closing, in the same part.
+    let (heading, pace) = run.step(cx, |window, _| {
+        let headings = window.find_all_by_role(Role::Heading);
+        let heading = headings
+            .iter()
+            .find(|one| one.label() == Some("창을 닫을 때"))
+            .map(|one| one.bounds().top());
+        let groups = window.find_all_by_role(Role::RadioGroup);
+        let pace = groups
+            .iter()
+            .find(|one| one.label() == Some(PACE))
+            .map(|one| one.bounds().top());
+        (heading, pace)
+    });
+    assert!(heading.is_some() && pace.is_some() && heading < pace);
+    // Of the choices of Java only the one with a rule of its own says more.
+    run.part(cx, JAVA);
+    assert_eq!(run.description(cx, "Adoptium"), "");
     assert_eq!(
         run.description(cx, "Mojang"),
         "1.16.5 이하 서버는 Adoptium을 씁니다"
     );
-    // A card of its own, after the one about closing and before the one of Java.
-    let (tops, groups) = run.step(cx, |window, _| {
-        let headings = window.find_all_by_role(Role::Heading);
-        let top = |name| {
-            let found = headings.iter().find(|one| one.label() == Some(name));
-            found.map(|one| one.bounds().top())
-        };
-        let tops = ["창을 닫을 때", PACE, "Java"].map(top);
-        let groups: Vec<String> = window
-            .find_all_by_role(Role::RadioGroup)
-            .iter()
-            .filter_map(|group| group.label().map(str::to_string))
-            .collect();
-        (tops, groups)
-    });
-    assert!(tops.iter().all(Option::is_some), "{tops:?}");
-    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
-    assert!(groups.iter().any(|name| name == PACE), "{groups:?}");
+    run.part(cx, "일반");
 
     for (name, pace) in [("1초", Pace::Second), ("10초", Pace::TenSeconds)] {
         run.click(cx, name);
@@ -486,6 +525,7 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
     );
     let run = launch(cx, backend);
     run.click(cx, "구동기 설정");
+    run.part(cx, JAVA);
     let before = run.backend.settings_now().servers_dir;
     let refused = [
         (r"D:\locked", "이 폴더에는 쓸 수 없습니다"),
@@ -516,6 +556,7 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
 fn the_folder_of_the_logs_opens(cx: &mut TestAppContext) {
     let run = settings(cx);
     run.click(cx, "구동기 설정");
+    run.part(cx, "정보");
     assert!(run.shows(cx, concat!("버전 ", env!("CARGO_PKG_VERSION"))));
     run.click(cx, "기록 폴더 열기");
     assert!(run.calls().contains(&Call::OpenLogs));
@@ -525,6 +566,7 @@ fn the_folder_of_the_logs_opens(cx: &mut TestAppContext) {
 fn the_licenses_open(cx: &mut TestAppContext) {
     let run = settings(cx);
     run.click(cx, "구동기 설정");
+    run.part(cx, "정보");
     run.click(cx, "라이선스 보기");
     assert!(run.calls().contains(&Call::OpenNotices));
     assert!(!run.shows(cx, "열지 못했습니다"));
@@ -548,6 +590,7 @@ fn the_last_folder_chosen_wins(cx: &mut TestAppContext) {
     );
     let run = launch(cx, backend);
     run.click(cx, "구동기 설정");
+    run.part(cx, JAVA);
     for older in [r"D:\older", r"D:\locked"] {
         run.backend.hold_check(older);
         run.click(cx, "만들 폴더 바꾸기");
@@ -576,13 +619,15 @@ fn a_write_that_fails_puts_back_only_its_own_field(cx: &mut TestAppContext) {
         source: std::io::ErrorKind::PermissionDenied.into(),
     });
     run.click(cx, "서버도 함께 끄기");
+    run.part(cx, JAVA);
     run.click(cx, "Adoptium");
     run.backend.release_saves();
     cx.run_until_parked();
 
     run.answer(cx, "닫기");
-    assert!(run.checked(cx, "백그라운드에서 계속 실행"));
     assert!(run.checked(cx, "Adoptium"));
+    run.part(cx, "일반");
+    assert!(run.checked(cx, "백그라운드에서 계속 실행"));
     let kept = run.backend.settings_now();
     assert_eq!(kept.close, CloseBehavior::Background);
     assert_eq!(kept.java_vendor, JavaVendor::Adoptium);
@@ -626,6 +671,7 @@ fn an_answer_counts_only_for_the_newest_check_of_a_folder(cx: &mut TestAppContex
     );
     run.backend.hold_check(first.clone());
     // Another folder is taken and the write of it fails: back to the first.
+    run.part(cx, JAVA);
     run.backend.fail_next_settings_save(Error::Io {
         path: PathBuf::new(),
         source: std::io::ErrorKind::PermissionDenied.into(),
@@ -649,8 +695,10 @@ fn an_answer_counts_only_for_the_newest_check_of_a_folder(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn app_settings_longer_than_the_page_have_a_scroll_bar(cx: &mut TestAppContext) {
     let run = launch(cx, stopped_demo());
-    resize(&run, cx, 940., 600.);
+    // Lower than the app lets its window be: the longest part fits in that.
+    resize(&run, cx, 940., 440.);
     run.click(cx, "구동기 설정");
+    run.part(cx, JAVA);
     assert!(has_thumb(&run, cx, "app-settings-page"));
     resize(&run, cx, 1100., 1600.);
     assert!(!has_thumb(&run, cx, "app-settings-page"));
@@ -660,19 +708,26 @@ fn app_settings_longer_than_the_page_have_a_scroll_bar(cx: &mut TestAppContext) 
 fn the_choices_of_app_settings_have_names(cx: &mut TestAppContext) {
     let run = settings(cx);
     run.click(cx, "구동기 설정");
-    let groups = run.step(cx, |window, _| {
-        window
-            .find_all_by_role(Role::RadioGroup)
-            .iter()
-            .map(|group| group.label().unwrap_or_default().to_string())
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(groups, ["창을 닫을 때", PACE, "Java"]);
+    let of = |cx: &mut TestAppContext, role: Role| {
+        run.step(cx, |window, _| {
+            window
+                .find_all_by_role(role)
+                .iter()
+                .map(|group| group.label().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(of(cx, Role::TabList), ["분류"]);
+    assert_eq!(of(cx, Role::RadioGroup), ["창을 닫을 때", PACE]);
+    run.part(cx, JAVA);
+    assert_eq!(of(cx, Role::RadioGroup), ["Java"]);
 }
 
-// The cards "서버" and "백업" of the app's settings.
+// The switches and the limit of the backups.
 
 const REVIVE: &str = "비정상 종료되면 다시 켜기";
+const LOOK: &str = "켤 때 접속 주소 확인";
+const KEEP_AWAKE: &str = "서버가 켜져 있으면 절전 막기";
 const WITH_WINDOWS: &str = "Windows를 켤 때 구동기도 켜기";
 const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작합니다";
 const NOT_SAVED: &str = "설정을 저장하지 못했습니다";
@@ -689,6 +744,13 @@ fn refused() -> Error {
 fn app_settings(cx: &mut TestAppContext, backend: Rc<DemoBackend>) -> Run {
     let run = launch_with(cx, backend);
     run.click(cx, "구동기 설정");
+    run
+}
+
+/// The same with a part of them chosen.
+fn app_settings_at(cx: &mut TestAppContext, backend: Rc<DemoBackend>, part: &str) -> Run {
+    let run = app_settings(cx, backend);
+    run.part(cx, part);
     run
 }
 
@@ -711,37 +773,25 @@ fn count_of(run: &Run, call: &Call) -> usize {
 fn both_switches_are_in_the_settings_of_the_app(cx: &mut TestAppContext) {
     let backend = Rc::new(DemoBackend::settings_mockup());
     let run = app_settings(cx, backend.clone());
-    let headings = run.step(cx, |window, _| {
-        window
-            .find_all_by_role(Role::Heading)
-            .iter()
-            .map(|heading| heading.label().unwrap_or_default().to_string())
-            .collect::<Vec<_>>()
-    });
-    let at = |title: &str| headings.iter().position(|heading| heading == title);
-    assert_eq!(
-        at("서버"),
-        at("창을 닫을 때").map(|ix| ix + 1),
-        "{headings:?}"
-    );
     assert!(run.shows(cx, WITH_WINDOWS_NOTE), "{:?}", run.names(cx));
-    assert!(!run.checked(cx, REVIVE));
     assert!(!run.checked(cx, WITH_WINDOWS));
-
-    run.click(cx, REVIVE);
-    assert!(run.checked(cx, REVIVE));
-    assert!(run.backend.settings_now().restart_after_crash);
-
     run.click(cx, WITH_WINDOWS);
     assert!(run.checked(cx, WITH_WINDOWS));
     assert_eq!(count_of(&run, &Call::StartWithWindows(true)), 1);
 
+    run.part(cx, "서버");
+    assert!(!run.checked(cx, REVIVE));
+    run.click(cx, REVIVE);
+    assert!(run.checked(cx, REVIVE));
+    assert!(run.backend.settings_now().restart_after_crash);
+
     // Opened anew, both are as they were left.
     let again = app_settings(cx, backend);
-    assert!(again.checked(cx, REVIVE));
     assert!(again.checked(cx, WITH_WINDOWS));
-    again.click(cx, REVIVE);
     again.click(cx, WITH_WINDOWS);
+    again.part(cx, "서버");
+    assert!(again.checked(cx, REVIVE));
+    again.click(cx, REVIVE);
     assert!(!again.backend.settings_now().restart_after_crash);
     assert_eq!(count_of(&again, &Call::StartWithWindows(false)), 1);
 }
@@ -799,6 +849,7 @@ fn a_switch_that_cannot_be_set_goes_back(cx: &mut TestAppContext) {
     assert!(!run.checked(cx, WITH_WINDOWS));
     assert!(!run.disabled(cx, WITH_WINDOWS));
 
+    run.part(cx, "서버");
     run.backend.fail_next_settings_save(refused());
     run.click(cx, REVIVE);
     assert!(run.shows(cx, NOT_SAVED), "{:?}", run.names(cx));
@@ -829,13 +880,15 @@ fn a_switch_of_windows_that_cannot_be_read_is_told_once(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn the_card_of_the_server_works_with_the_keyboard(cx: &mut TestAppContext) {
-    let run = app_settings(cx, Rc::new(DemoBackend::settings_mockup()));
+    let demo = Rc::new(DemoBackend::settings_mockup());
+    let run = app_settings_at(cx, demo, "서버");
     tab_to(&run, cx, REVIVE);
     run.press(cx, "space");
     assert!(run.backend.settings_now().restart_after_crash);
     run.press(cx, "enter");
     assert!(!run.backend.settings_now().restart_after_crash);
 
+    run.part(cx, "일반");
     tab_to(&run, cx, WITH_WINDOWS);
     run.press(cx, "space");
     assert_eq!(count_of(&run, &Call::StartWithWindows(true)), 1);
@@ -897,16 +950,7 @@ fn lowering_the_total_asks_how_many_go(cx: &mut TestAppContext) {
     let backend = Rc::new(DemoBackend::settings_mockup());
     backend.set_total_backup_bytes(86 * GIB);
     backend.set_total_backup_deletes(12);
-    let run = app_settings(cx, backend);
-    let headings = run.step(cx, |window, _| {
-        window
-            .find_all_by_role(Role::Heading)
-            .iter()
-            .map(|heading| heading.label().unwrap_or_default().to_string())
-            .collect::<Vec<_>>()
-    });
-    let at = |title: &str| headings.iter().position(|heading| heading == title);
-    assert_eq!(at("백업"), at("서버").map(|ix| ix + 1), "{headings:?}");
+    let run = app_settings_at(cx, backend, "백업");
     assert!(run.shows(cx, "모두 86.0 GB"), "{:?}", run.names(cx));
     assert!(!run.checked(cx, LIMIT));
     // Switched off, the field takes nothing.
@@ -963,7 +1007,7 @@ fn lowering_the_total_asks_how_many_go(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn only_a_whole_number_of_gigabytes_is_taken_as_the_limit(cx: &mut TestAppContext) {
-    let run = app_settings(cx, limited(100));
+    let run = app_settings_at(cx, limited(100), "백업");
     for wrong in ["0", "100001", ""] {
         type_limit(&run, cx, wrong);
         assert_eq!(run.value(cx, LIMIT_GB), "100", "after {wrong:?}");
@@ -991,7 +1035,7 @@ fn only_a_whole_number_of_gigabytes_is_taken_as_the_limit(cx: &mut TestAppContex
 fn a_late_answer_is_dropped(cx: &mut TestAppContext) {
     let backend = limited(100);
     backend.hold_total_backup_deletes();
-    let run = app_settings(cx, backend);
+    let run = app_settings_at(cx, backend, "백업");
 
     run.backend.set_total_backup_deletes(3);
     type_limit(&run, cx, "10");
@@ -1023,7 +1067,7 @@ fn a_question_is_not_asked_on_another_page(cx: &mut TestAppContext) {
     let backend = limited(100);
     backend.hold_total_backup_deletes();
     backend.set_total_backup_deletes(3);
-    let run = app_settings(cx, backend);
+    let run = app_settings_at(cx, backend, "백업");
     type_limit(&run, cx, "10");
 
     cx.update(|cx| {
@@ -1036,12 +1080,13 @@ fn a_question_is_not_asked_on_another_page(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
     assert_eq!(limit_of(&run), Some(100));
     run.click(cx, "구동기 설정");
+    run.part(cx, "백업");
     assert_eq!(run.value(cx, LIMIT_GB), "100");
 }
 
 #[gpui_kit::test]
 fn a_limit_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
-    let run = app_settings(cx, limited(100));
+    let run = app_settings_at(cx, limited(100), "백업");
     run.backend.fail_next_settings_save(refused());
     type_limit(&run, cx, "200");
     assert!(run.shows(cx, NOT_SAVED), "{:?}", run.names(cx));
@@ -1054,7 +1099,7 @@ fn a_limit_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
 fn what_all_backups_take_follows_them(cx: &mut TestAppContext) {
     let backend = limited(100);
     backend.set_total_backup_bytes(86 * GIB);
-    let run = app_settings(cx, backend);
+    let run = app_settings_at(cx, backend, "백업");
     assert!(run.shows(cx, "모두 86.0 GB"));
 
     // Over the limit, it is asked whether something can still go.
@@ -1068,7 +1113,7 @@ fn what_all_backups_take_follows_them(cx: &mut TestAppContext) {
 fn the_card_of_the_backups_works_with_the_keyboard(cx: &mut TestAppContext) {
     let backend = Rc::new(DemoBackend::settings_mockup());
     backend.set_total_backup_deletes(12);
-    let run = app_settings(cx, backend);
+    let run = app_settings_at(cx, backend, "백업");
 
     tab_to(&run, cx, LIMIT);
     run.press(cx, "space");
@@ -1090,6 +1135,191 @@ fn the_card_of_the_backups_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.type_text(cx, "40");
     run.press(cx, "enter");
     assert_eq!(limit_of(&run), Some(40));
+}
+
+// The list at the left
+
+/// The name of the button of the rail while there is a newer version.
+const DOT: &str = "구동기 설정, 새 버전 있음";
+
+#[gpui_kit::test]
+fn the_list_names_the_parts_and_general_is_open(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(DemoBackend::settings_mockup()));
+    let (all, chosen) = run.parts(cx);
+    assert_eq!(all, PARTS);
+    assert_eq!(chosen, ["일반"]);
+}
+
+#[gpui_kit::test]
+fn each_part_has_what_the_design_puts_there(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(DemoBackend::settings_mockup()));
+    let version = concat!("버전 ", env!("CARGO_PKG_VERSION"));
+    let holds: [(&str, &[&str]); 5] = [
+        ("일반", &["창을 닫을 때", WITH_WINDOWS, PACE]),
+        ("서버", &[KEEP_AWAKE, REVIVE, LOOK]),
+        ("백업", &[LIMIT]),
+        (
+            JAVA,
+            &[
+                "Java",
+                "만들 폴더 바꾸기",
+                "Java 폴더 바꾸기",
+                "캐시 폴더 바꾸기",
+                "보관한 코어 비우기",
+            ],
+        ),
+        ("정보", &[version, "기록 폴더 열기", "라이선스 보기"]),
+    ];
+    for (part, _) in holds {
+        run.part(cx, part);
+        assert_eq!(run.parts(cx).1, [part]);
+        for (of, names) in holds {
+            for name in names {
+                assert_eq!(run.has(cx, name), of == part, "{name} in {part}");
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_parts_are_chosen_with_the_keyboard(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(DemoBackend::settings_mockup()));
+    tab_to(&run, cx, "일반");
+    run.press(cx, "down");
+    assert_eq!(run.parts(cx).1, ["서버"]);
+    assert!(run.has(cx, KEEP_AWAKE));
+    run.press(cx, "up");
+    assert_eq!(run.parts(cx).1, ["일반"]);
+}
+
+#[gpui_kit::test]
+fn coming_back_begins_at_general_again(cx: &mut TestAppContext) {
+    let demo = Rc::new(DemoBackend::settings_mockup());
+    let run = app_settings_at(cx, demo, "백업");
+    open_again(&run, cx);
+    assert_eq!(run.parts(cx).1, ["일반"]);
+}
+
+#[gpui_kit::test]
+fn the_button_with_a_dot_leads_to_the_part_about_the_new_version(cx: &mut TestAppContext) {
+    let run = launch_with(cx, Rc::new(DemoBackend::update_mockup()));
+    run.click(cx, DOT);
+    let (all, chosen) = run.parts(cx);
+    assert_eq!(chosen, [all[4].clone()]);
+    assert!(all[4].starts_with("정보"), "{all:?}");
+    // The dot is in the list too, and said.
+    assert!(all[4].contains("새 소식"), "{all:?}");
+    assert_eq!(all[..4], PARTS[..4]);
+
+    // Left for another part and come back to by the button: there again.
+    run.part(cx, "일반");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Overview, cx));
+    });
+    cx.run_until_parked();
+    run.click(cx, DOT);
+    assert!(run.parts(cx).1[0].starts_with("정보"));
+}
+
+/// Windows builds the window some time after it was asked for, and `--demo` asks
+/// for its part in between.
+#[gpui_kit::test]
+fn a_part_asked_for_before_the_window_is_there_is_shown_in_it(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    let desktop = Rc::new(FakeDesktop::default());
+    let model = cx.update(|cx| {
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
+        model.update(cx, |model, cx| {
+            model.open(Page::AppSettings, cx);
+            model.show_part(Part::Java, cx);
+        });
+        model
+    });
+    cx.run_until_parked();
+    cx.update(|cx| open_main_window(&model, cx));
+    cx.run_until_parked();
+    let run = Run {
+        backend,
+        desktop,
+        model,
+    };
+    assert_eq!(run.parts(cx).1, [JAVA]);
+
+    // A server runs, so the app stays. Its next window begins at the first part.
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(run.window(cx).is_none());
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.parts(cx).1, ["일반"]);
+}
+
+#[gpui_kit::test]
+fn a_version_that_comes_meanwhile_moves_nothing(cx: &mut TestAppContext) {
+    let demo = Rc::new(DemoBackend::settings_mockup());
+    let run = app_settings_at(cx, demo, "서버");
+    run.backend.set_update(Some("9.9.9"));
+    cx.executor().advance_clock(Duration::from_secs(24 * 3600));
+    cx.run_until_parked();
+    let (all, chosen) = run.parts(cx);
+    assert!(all[4].contains("새 소식"), "{all:?}");
+    assert_eq!(chosen, ["서버"]);
+    // Pressing the button of the page that is shown is no coming back.
+    run.click(cx, DOT);
+    assert_eq!(run.parts(cx).1, ["서버"]);
+}
+
+#[gpui_kit::test]
+fn the_switch_of_staying_awake_is_written_at_once_and_goes_back(cx: &mut TestAppContext) {
+    let demo = stopped_demo();
+    demo.set_state(LAB, running());
+    let run = app_settings_at(cx, Rc::new(demo), "서버");
+    assert!(run.checked(cx, KEEP_AWAKE));
+    assert_eq!(told(&run), [true]);
+
+    run.click(cx, KEEP_AWAKE);
+    assert!(!run.checked(cx, KEEP_AWAKE));
+    assert!(!run.backend.settings_now().keep_awake);
+    assert_eq!(told(&run), [true, false]);
+
+    run.backend.fail_next_settings_save(refused());
+    run.click(cx, KEEP_AWAKE);
+    assert!(run.shows(cx, NOT_SAVED), "{:?}", run.names(cx));
+    run.answer(cx, "닫기");
+    assert!(!run.checked(cx, KEEP_AWAKE));
+    assert!(!run.backend.settings_now().keep_awake);
+}
+
+#[gpui_kit::test]
+fn a_limit_is_not_asked_about_in_another_part(cx: &mut TestAppContext) {
+    let backend = limited(100);
+    backend.hold_total_backup_deletes();
+    backend.set_total_backup_deletes(3);
+    let run = app_settings_at(cx, backend, "백업");
+    type_limit(&run, cx, "10");
+    run.part(cx, "일반");
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
+    assert_eq!(limit_of(&run), Some(100));
+    run.part(cx, "백업");
+    assert_eq!(run.value(cx, LIMIT_GB), "100");
+}
+
+#[gpui_kit::test]
+fn what_is_typed_as_the_limit_is_taken_when_the_part_is_left(cx: &mut TestAppContext) {
+    let run = app_settings_at(cx, limited(100), "백업");
+    run.fill(cx, LIMIT_GB, "200");
+    run.part(cx, "일반");
+    assert_eq!(limit_of(&run), Some(200));
 }
 
 // The PC stays awake while a server runs
