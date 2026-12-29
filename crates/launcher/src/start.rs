@@ -213,9 +213,15 @@ impl Inner {
             return Err(error);
         }
         *last = Some(note.clone());
-        if let Err(error) = log.set_len(0) {
-            tracing::warn!(kind = ?error.kind(), "what the game before has printed stays");
-        }
+        // Where it cannot be emptied nothing is taken down: the end of the game before
+        // would stand below what this one prints.
+        let log = match log.set_len(0) {
+            Ok(()) => Some(log),
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "what the game before has printed stays");
+                None
+            }
+        };
         let secret = session.token.clone();
         let (tell, printed) = watch::channel(());
         let log = Told(log, tell);
@@ -257,11 +263,14 @@ pub struct Running {
 }
 
 /// What a game prints goes through this, which tells that there is more of it.
-struct Told(File, watch::Sender<()>);
+struct Told(Option<File>, watch::Sender<()>);
 
 impl Write for Told {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = self.0.write(bytes)?;
+        let Some(file) = &mut self.0 else {
+            return Ok(bytes.len());
+        };
+        let written = file.write(bytes)?;
         // Nothing is written where nothing is left to write, or to tell.
         if written > 0 {
             self.1.send_replace(());
@@ -270,7 +279,7 @@ impl Write for Told {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.0.as_mut().map_or(Ok(()), File::flush)
     }
 }
 

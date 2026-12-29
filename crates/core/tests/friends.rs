@@ -956,7 +956,7 @@ fn found(project: &str, title: &str) -> Own {
 #[tokio::test]
 async fn a_mod_from_curseforge_and_the_same_one_from_modrinth_are_one() {
     // Modrinth calls the project otherwise than the mod calls itself.
-    let menu = fabric("menu", "Mod Menu", "client");
+    let menu = fabric("menu-both", "Mod Menu", "client");
     let listed = [of(&menu, "menuproject", "client_only")];
     for file_first in [true, false] {
         let world = World::knowing(ServerKind::Fabric, &listed).await;
@@ -1053,7 +1053,7 @@ async fn where_modrinth_does_not_know_a_file_the_title_tells_the_same_mod() {
 
 #[tokio::test]
 async fn a_file_that_modrinth_knows_is_not_taken_for_another_project_of_its_title() {
-    let menu = fabric("menu", "Mod Menu", "client");
+    let menu = fabric("menu-known", "Mod Menu", "client");
     let listed = [of(&menu, "one", "client_only")];
     let world = World::knowing(ServerKind::Fabric, &listed).await;
     let file = world.chosen("menu.jar", &menu);

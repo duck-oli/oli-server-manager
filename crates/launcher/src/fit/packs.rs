@@ -337,10 +337,10 @@ pub(super) fn switch(
     }
 
     if version.has_named_keys() {
-        let had = anyway_before.as_ref();
+        // Also one that stood in both lists before, as in the settings of a modpack or
+        // after a start that came to nothing.
         for one in &now {
-            let is_new = had.is_some_and(|had| had.position(&one.name).is_none());
-            if is_new && anyway.position(&one.name).is_some() {
+            if anyway.position(&one.name).is_some() {
                 on.twice(&one.name);
             }
         }

@@ -26,13 +26,6 @@ pub const MARK: &str = ".oli-launcher";
 /// Those of its folders that a player can have of their own under the same names, and
 /// that the removal takes.
 const LARGE: [&str; 5] = ["minecraft", "java", "games", "cache", "tmp"];
-/// What the launcher alone writes, in its `state`: the key of this PC, the list of the
-/// servers and what was chosen.
-const KEPT: [&str; 3] = [
-    crate::backend::KEY,
-    crate::servers::FILE,
-    crate::choices::FILE,
-];
 /// The folders the launcher has in the one folder, and where it was not installed.
 const OURS: [&str; 8] = [
     PROGRAM,
@@ -282,9 +275,10 @@ fn is_usual(pc: &Pc, one: &Path) -> bool {
 
 /// Whether the folder at `one` is the launcher's, or can become it: it holds the
 /// program or the mark of the setup, or it is the usual one and holds nothing but
-/// folders under the names the launcher gives its own, with its records among them, as
-/// after a removal that left those, or with nothing in the [`LARGE`] ones. Names alone
-/// say nothing, there as elsewhere: a player calls folders of their own `minecraft` and
+/// folders under the names the launcher gives its own, with nothing in the [`LARGE`]
+/// ones, as after a removal that left its records: while something is in those, the mark
+/// stays. The records say nothing of the folder: they are in the usual one wherever the
+/// launcher is. Nor do names alone: a player calls folders of their own `minecraft` and
 /// `games`, and a copy as they like, and the removal would take those. A link is none of
 /// them, and an `app` without the program in it is another program's.
 fn is_ours(pc: &Pc, one: &Path) -> bool {
@@ -305,10 +299,7 @@ fn is_ours(pc: &Pc, one: &Path) -> bool {
         Ok(mut entries) => entries.all(|entry| entry.is_ok_and(ours)),
         Err(error) => error.kind() == ErrorKind::NotFound,
     };
-    let state = one.join("state");
-    only_ours
-        && (KEPT.iter().any(|kept| state.join(kept).is_file())
-            || !LARGE.iter().any(|large| has_content(&one.join(large))))
+    only_ours && !LARGE.iter().any(|large| has_content(&one.join(large)))
 }
 
 /// The one folder that comes of what the friend chose, if it does: a drive, and a
@@ -492,14 +483,12 @@ mod tests {
             assert_eq!(settle(&pc, &usual), Ok(usual.clone()), "{large}");
             std::fs::create_dir(usual.join(large).join("saves")).unwrap();
             let beside = usual.join("oli launcher");
-            assert_eq!(settle(&pc, &usual), Ok(beside), "{large}");
-            // Any of these the launcher alone has written.
+            assert_eq!(settle(&pc, &usual), Ok(beside.clone()), "{large}");
+            // The records are there also of a launcher that was somewhere else.
             for kept in ["key", "servers.json", "choices.json"] {
-                let kept = usual.join("state").join(kept);
-                std::fs::write(&kept, "").unwrap();
-                assert_eq!(settle(&pc, &usual), Ok(usual.clone()), "{kept:?}");
-                std::fs::remove_file(&kept).unwrap();
+                std::fs::write(usual.join("state").join(kept), "").unwrap();
             }
+            assert_eq!(settle(&pc, &usual), Ok(beside), "{large}");
             // An installation of 1.0.0 leaves its mark while one of these is there.
             std::fs::write(usual.join(MARK), "").unwrap();
             assert_eq!(settle(&pc, &usual), Ok(usual), "{large}");
@@ -510,18 +499,27 @@ mod tests {
     fn what_the_launcher_left_there_is_its_own() {
         let temp = tempfile::tempdir().unwrap();
         let pc = pc(temp.path());
-        // After a removal that left the games and what is kept, in the usual folder.
+        // After a removal that left what is kept, in the usual folder.
+        let usual = pc.local.join("OLI-Launcher");
+        for left in ["games", "state", "LOG"] {
+            std::fs::create_dir_all(usual.join(left)).unwrap();
+        }
+        std::fs::write(usual.join("state").join("key"), [7; 32]).unwrap();
+        assert_eq!(settle(&pc, &usual), Ok(usual.clone()));
         let left_in = |one: &Path| {
             for left in ["games", "state", "LOG"] {
                 std::fs::create_dir_all(one.join(left).join("inner")).unwrap();
             }
             std::fs::write(one.join("state").join("key"), [7; 32]).unwrap();
         };
-        let usual = pc.local.join("OLI-Launcher");
-        left_in(&usual);
-        assert_eq!(settle(&pc, &usual), Ok(usual.clone()));
-        // A name alone says nothing: a copy of the friend's own can be called so.
-        for named in ["oli launcher", "oli-launcher", "oli-launcher-backup"] {
+        // A name alone says nothing: a copy of the friend's own can be called so. Nor do
+        // the records in the usual folder, which are there wherever the launcher was.
+        for named in [
+            "oli launcher",
+            "oli-launcher",
+            "oli-launcher-backup",
+            "local/oli-launcher",
+        ] {
             let one = temp.path().join(named);
             left_in(&one);
             assert_eq!(settle(&pc, &one), Ok(one.join("oli launcher")), "{named}");
