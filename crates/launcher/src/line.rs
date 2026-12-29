@@ -579,6 +579,7 @@ impl At<'_> {
                     line.acts([Act::FreeSpace])
                 }
                 Failed::Files => again(OF_THE_SERVER),
+                Failed::Game => again(NOT_READY),
                 Failed::Blocked => again(BLOCKED),
                 // It ends the same way each time, whatever the friend does.
                 Failed::LoaderTooOld => {
@@ -752,6 +753,7 @@ impl At<'_> {
 const SIZE: &str = "파일 크기 확인 중";
 const BROKE: &str = "게임이 오류로 끝났습니다";
 const OF_THE_SERVER: &str = "서버 파일에 문제가 있습니다. 서버 주인에게 알려 주세요";
+const NOT_READY: &str = "게임을 준비하지 못했습니다";
 const BLOCKED: &str = "다른 프로그램이 파일을 막았습니다. 백신을 확인하세요";
 const NOT_BY_US: &str = "이 서버는 런처로 들어갈 수 없습니다. 서버 주인에게 알려 주세요";
 const SHUT_OUT: &str = "서버에 들어가지 못했습니다";

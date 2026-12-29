@@ -1440,7 +1440,11 @@ impl Inner {
             false => dressed,
         };
         if with_game {
-            let wrong = |error: Error| why(&error, meter.bytes());
+            // What goes wrong here is of the game, and nothing the owner could mend.
+            let wrong = |error: Error| match why(&error, meter.bytes()) {
+                Stop::Failed(Failed::Files) => Stop::Failed(Failed::Game),
+                why => why,
+            };
             let (tx, rx) = unbounded_channel();
             let loader = self.hands.loader(&dressed, tx, cancel);
             let loader = self.hearing(number, &meter, LOADER, rx, loader).await;
@@ -3149,7 +3153,14 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         Error::BadHome => Failed::UserName,
         Error::FolderTaken => Failed::FolderTaken,
         Error::TooLong => Failed::TooLong,
-        _ => Failed::Files,
+        error => {
+            let kind = match error {
+                Error::Core(error) => error.kind(),
+                _ => "of the launcher",
+            };
+            tracing::warn!(kind, "the work for a server failed");
+            Failed::Files
+        }
     })
 }
 

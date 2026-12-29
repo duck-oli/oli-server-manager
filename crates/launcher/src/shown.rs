@@ -182,6 +182,9 @@ pub enum Failed {
     Disk(Option<u64>),
     /// Something is not what it should be. It can be tried again.
     Files,
+    /// The game itself, its loader or its Java could not be made ready. It is nothing of
+    /// the server's.
+    Game,
     /// Another program holds a file, such as a virus scanner.
     Blocked,
     LoaderTooOld,

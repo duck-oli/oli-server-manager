@@ -138,7 +138,9 @@ impl Paths {
     }
 
     /// What the parts of the core take, with the folders of the launcher in place of
-    /// those of the server manager.
+    /// those of the server manager. Its records are in a folder of their own: the core
+    /// reads `servers.json` as the list of the server manager, and the launcher has a
+    /// file of that name, which is another.
     pub fn core(&self) -> mcsm_core::paths::Paths {
         let mut core = mcsm_core::paths::Paths::with_roots(&self.root, &self.root);
         core.servers = self.games.clone();
@@ -148,7 +150,7 @@ impl Paths {
         core.buildtools = self.tmp.join("buildtools");
         core.agent = self.tmp.join("agent");
         core.logs = self.log.clone();
-        core.state = self.state.clone();
+        core.state = self.state.join("core");
         core.own = vec![self.root.clone()];
         if self.is_apart() {
             core.own.push(self.place.clone());
@@ -228,7 +230,9 @@ mod tests {
         assert_eq!(core.java, paths.java);
         assert_eq!(core.cache, paths.cache);
         assert_eq!(core.tmp, paths.tmp);
-        assert_eq!(core.state, paths.state);
+        // Not the folder where the launcher's own `servers.json` is, which is none of
+        // the core's: it would be read as one, and no Java be got.
+        assert_eq!(core.state, paths.state.join("core"));
         assert_eq!(core.logs, paths.log);
         for folder in [&core.java, &core.cache, &core.tmp, &core.state, &core.logs]
             .into_iter()
@@ -261,7 +265,8 @@ mod tests {
         let core = paths.core();
         assert_eq!(core.own, [paths.root.clone(), paths.place.clone()]);
         assert_eq!((&core.java, &core.cache), (&paths.java, &paths.cache));
-        assert_eq!((&core.state, &core.logs), (&paths.state, &paths.log));
+        assert_eq!(core.state, paths.state.join("core"));
+        assert_eq!(core.logs, paths.log);
         // The usual one, however it is written, is the folder of before.
         let usual = Paths::placed(local, Some(Path::new(r"x:\LOCAL\Oli-Launcher\")));
         assert_eq!(usual, Paths::under(local));
