@@ -420,6 +420,14 @@ impl Launcher {
         self.drafts.insert(id.clone(), Draft { text, filled_with });
     }
 
+    /// Whether something that can be used is typed on the page in front and not kept yet.
+    pub(crate) fn types(&self) -> bool {
+        let Page::Server(id) = &self.page else {
+            return false;
+        };
+        self.draft(id).is_some_and(|text| split_args(text).is_ok())
+    }
+
     /// Keeps what was typed on the page in front, if it can be used.
     pub(crate) fn keep_draft(&mut self) {
         let Page::Server(id) = &self.page else {

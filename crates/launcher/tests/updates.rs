@@ -23,7 +23,7 @@ use mcsm_core::{
     update::{App, Feed, LAUNCHER, MANAGER, Places, Release, Version, manifest_of},
 };
 use mcsm_launcher::{
-    app::{Desktop, Launcher, NoDesktop, Page, open_window},
+    app::{Desktop, Launcher, NoDesktop, Page, Tab, open_window},
     backend::Reach,
     demo::Demo,
     desk::Desk as _,
@@ -752,6 +752,45 @@ fn it_ends_for_the_new_version_only_once_nothing_holds_it(cx: &mut TestAppContex
     assert_eq!(leaving.places, site.places());
     assert_eq!(leaving.release, Release::made_up(version("1.2.0"), NEW));
     assert_eq!(leaving.passed_on, updates::passed_on(&Page::Server(server)));
+}
+
+/// What is typed there and not yet taken would be gone with the launcher.
+#[gpui_kit::test]
+fn options_that_are_typed_hold_the_update(cx: &mut TestAppContext) {
+    let site = Site::new();
+    let updater = waiting(&site);
+    let demo = Arc::new(Demo::new("set"));
+    let desktop = Rc::new(NoDesktop { goes_on: false });
+    let window = launch_over(cx, demo, desktop, updater, Came::of(std::iter::empty()));
+    let server = window.a_server();
+    cx.update(|cx| {
+        window.launcher.update(cx, |launcher, cx| {
+            launcher.open(Page::Server(server.clone()), cx);
+            launcher.choose(Tab::Settings, cx);
+        });
+    });
+    cx.run_until_parked();
+    let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        let field = window.find_by_label("JVM 옵션");
+        window.click(field.path().last().unwrap().clone(), cx);
+        window.press("end", cx);
+        window.input(" -Da=b", cx);
+    })
+    .unwrap();
+
+    window.wait(cx, 10);
+    assert!(!window.quits(cx));
+
+    // Once it is taken, the update goes on.
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    window.wait(cx, 10);
+    assert!(window.quits(cx));
+    let jvm = window.demo.shown().borrow().of[&server].own.jvm.clone();
+    assert!(jvm.is_some_and(|jvm| jvm.ends_with("-Da=b")));
 }
 
 /// The address being typed would be gone with the window.
