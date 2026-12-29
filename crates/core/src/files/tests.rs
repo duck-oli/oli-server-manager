@@ -119,10 +119,15 @@ impl RecycleBin for Fake {
 /// An item as the shell shows one, with the place it was in spelled plainly.
 fn item(was: &Path, kept: &Path, when: i64) -> TrashItem {
     let parent = was.parent().unwrap().to_str().unwrap();
+    // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+    let plain = parent
+        .replacen(r"\\?\UNC\", r"\\", 1)
+        .trim_start_matches(r"\\?\")
+        .to_string();
     TrashItem {
         id: kept.as_os_str().to_os_string(),
         name: was.file_name().unwrap().to_os_string(),
-        original_parent: parent.strip_prefix(r"\\?\").unwrap_or(parent).into(),
+        original_parent: plain.into(),
         time_deleted: when,
     }
 }
@@ -1588,7 +1593,9 @@ fn a_save_that_waits_does_not_overwrite_what_is_newer() {
         drop(held);
     });
 
+    PLAIN_DRIVE.set(true);
     let saved = files.write_text(&rel("a.txt"), &read, "mine");
+    PLAIN_DRIVE.set(false);
 
     assert!(done.get());
     assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");

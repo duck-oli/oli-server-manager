@@ -374,7 +374,12 @@ mod tests {
     /// A folder, spelled as the records spell it.
     fn resolved(path: &Path) -> PathBuf {
         let real = std::fs::canonicalize(path).unwrap();
-        PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"))
+        let text = real.to_str().unwrap();
+        // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+        PathBuf::from(
+            text.replacen(r"\\?\UNC\", r"\\", 1)
+                .trim_start_matches(r"\\?\"),
+        )
     }
 
     /// What 0.1.0 left when it ended after the rename of a move of Java from `a` to
