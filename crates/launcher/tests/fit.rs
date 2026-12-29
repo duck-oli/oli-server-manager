@@ -1670,6 +1670,30 @@ async fn the_mods_only_the_pack_brings_are_the_servers_as_those_of_the_list() {
     );
 }
 
+/// Windows makes no difference between `Mods` and `mods`, and neither does the game.
+#[tokio::test]
+async fn the_folder_of_the_mods_of_a_pack_is_known_however_it_is_written() {
+    let world = World::new();
+    let (map, zoom) = (jar("minimap", "1"), jar("zoom", "1"));
+    world.modrinth(Place::Mod, "zoom.jar", &zoom);
+    let first = mrpack(
+        json!([listed_for("Mods/zoom.jar", &zoom, "unsupported")]),
+        &[("client-overrides/Mods/x.jar", &map)],
+    );
+    let mut pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    pack.modpack = modpack_of(&world, &first);
+    let game = world.game();
+
+    let now = mods_after(&world, &game, &pack).await;
+    assert_eq!(names(&now), ["mods/a.jar", "mods/x.jar", "mods/zoom.jar"]);
+
+    // The next version of the pack is without them, and writes the folder otherwise.
+    let second = mrpack(json!([]), &[("overrides/MODS/y.jar", &jar("other", "1"))]);
+    pack.modpack = modpack_of(&world, &second);
+    let now = mods_after(&world, &game, &pack).await;
+    assert_eq!(names(&now), ["mods/a.jar", "mods/y.jar"]);
+}
+
 #[tokio::test]
 async fn a_file_that_came_whole_is_looked_at_and_used() {
     let world = World::new();
