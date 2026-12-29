@@ -150,6 +150,8 @@ pub struct Btn {
     disabled: bool,
     selected: bool,
     expanded: Option<bool>,
+    /// An arrow after the words shows whether it is open.
+    arrow: bool,
     reason: Option<SharedString>,
     tab_stop: bool,
     /// What goes on while the press of it is not done with.
@@ -171,6 +173,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         disabled: false,
         selected: false,
         expanded: None,
+        arrow: false,
         reason: None,
         tab_stop: true,
         turns: None,
@@ -226,6 +229,13 @@ impl Btn {
     pub fn expanded(mut self, expanded: bool) -> Self {
         self.expanded = Some(expanded);
         self
+    }
+
+    /// [`Self::expanded`] with an arrow after the words: down while what it
+    /// shows is closed, up while it is open. The words stay as they are.
+    pub fn arrow(mut self, open: bool) -> Self {
+        self.arrow = true;
+        self.expanded(open)
     }
 
     /// Why it is disabled: shown under the mouse and read aloud.
@@ -311,6 +321,18 @@ impl RenderOnce for Btn {
             (size::ICON, padding, size::CONTROL_GAP)
         };
         let sign = self.icon.filter(|_| !waits);
+        let arrow = self.expanded.filter(|_| self.arrow).map(|open| {
+            let (id, name) = if open {
+                ("arrow-open", IconName::ChevronUp)
+            } else {
+                ("arrow-closed", IconName::ChevronDown)
+            };
+            div()
+                .id(id)
+                .test_support()
+                .flex_none()
+                .child(icon(name, size::ICON, front))
+        });
 
         Button::new(self.id)
             .track_focus(&focus)
@@ -356,6 +378,7 @@ impl RenderOnce for Btn {
             )
             .children(sign.map(|name| icon(name, size::ICON, front)))
             .child(self.label.clone().test_text(self.label))
+            .children(arrow)
             .children(focus_mark(&focus, corner, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))

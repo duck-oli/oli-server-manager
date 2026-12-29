@@ -675,7 +675,7 @@ impl AddServerPage {
             .filter(|_| !open && self.form.read(cx).mode == Mode::New);
         let more = div().flex_none().child(
             button("more", "더 보기", BtnStyle::Secondary)
-                .expanded(open)
+                .arrow(open)
                 .on_click(move |_, _, cx| {
                     page.update(cx, |page, cx| {
                         page.more = !page.more;

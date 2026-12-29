@@ -420,6 +420,21 @@ fn lists_are_instant(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn more_keeps_its_name_and_its_arrow_shows_open_and_closed(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    let arrows = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            assert!(window.try_find_by_label("더 보기").is_some());
+            ["arrow-closed", "arrow-open"].map(|id| window.try_find(id).is_some())
+        })
+    };
+    assert_eq!(arrows(cx), [true, false]);
+    run.click(cx, "더 보기");
+    assert_eq!(arrows(cx), [false, true]);
+}
+
+#[gpui_kit::test]
 fn builds_are_asked_for_once_each(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
