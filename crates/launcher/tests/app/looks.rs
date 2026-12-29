@@ -362,6 +362,9 @@ fn ending_a_game_with_the_launcher_is_a_grey_button(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_cut_name_takes_no_more_room_than_is_drawn(cx: &mut TestAppContext) {
     let run = small(cx, "long");
+    run.change(cx, |shown| {
+        shown.managers[0].servers[0].name = "참나무 마을 ".repeat(20);
+    });
     let mut free = Vec::new();
     for wide in (940..=1000).step_by(6) {
         run.resize(cx, wide as f32, HIGH);
