@@ -186,19 +186,6 @@ fn change_if_it_moves(model: &Entity<AppModel>, change: LayoutChange, cx: &mut A
     moves
 }
 
-/// The most urgent of the states of the servers in a folder. `None` if all of
-/// them are off.
-fn most_urgent(dots: impl Iterator<Item = Dot>) -> Option<Dot> {
-    let urgency = |dot: Dot| match dot {
-        Dot::Fail => 3,
-        Dot::Wait => 2,
-        Dot::Run => 1,
-        Dot::Off | Dot::New => 0,
-    };
-    dots.max_by_key(|dot| urgency(*dot))
-        .filter(|dot| urgency(*dot) > 0)
-}
-
 /// What is shown of a server, both on its tile and on that of its folder.
 struct Shown {
     letter: String,
@@ -512,17 +499,15 @@ impl Shell {
         let (dragged, quiet) = self.dragging(id);
         let model = self.model.read(cx);
         let states = group.servers.iter().filter_map(|id| {
-            let (ix, item) = find(model, id)?;
-            Some((model.status(item), shown(model, ix, item).dot))
+            let (_, item) = find(model, id)?;
+            model.status(item)
         });
-        let states: Vec<_> = states.collect();
         let running = states
-            .iter()
-            .filter(|(state, _)| {
+            .filter(|state| {
                 matches!(
                     state,
-                    Some(mcsm_core::run::RunState::Running { .. })
-                        | Some(mcsm_core::run::RunState::Left { .. })
+                    mcsm_core::run::RunState::Running { .. }
+                        | mcsm_core::run::RunState::Left { .. }
                 )
             })
             .count();
@@ -546,7 +531,6 @@ impl Shell {
             group.open,
             minis,
         )
-        .dot(most_urgent(states.iter().map(|(_, dot)| *dot)))
         .chosen(hides_chosen)
         .dragged(dragged)
         .quiet(quiet)
@@ -973,13 +957,9 @@ impl Shell {
             }
             Held::Folder(id) => {
                 let group = folder(model.layout(), id)?;
-                let dots = group.servers.iter().filter_map(|id| {
-                    let (ix, item) = find(model, id)?;
-                    Some(shown(model, ix, item).dot)
-                });
                 let minis = group.servers.iter().take(4);
                 let minis = minis.filter_map(|id| mini(model, id)).collect();
-                Some(folder_face(group.open, minis, most_urgent(dots)))
+                Some(folder_face(group.open, minis))
             }
         }
     }

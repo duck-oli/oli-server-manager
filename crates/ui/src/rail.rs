@@ -275,7 +275,6 @@ pub struct FolderTile {
     tip: SharedString,
     open: bool,
     minis: Vec<Mini>,
-    dot: Option<Dot>,
     chosen: bool,
     dragged: bool,
     quiet: bool,
@@ -286,7 +285,8 @@ pub struct FolderTile {
 
 /// A folder of the row of servers. `name` is read aloud and says what is in it,
 /// `tip` is what shows under the mouse. Closed, it shows the first four of
-/// `minis`; open, the icon of a folder, and its servers are drawn after it.
+/// `minis`, and no state: which of them it is about could not be told. Open, the
+/// icon of a folder, and its servers are drawn after it.
 pub fn folder_tile(
     id: impl Into<SharedString>,
     name: impl Into<SharedString>,
@@ -300,7 +300,6 @@ pub fn folder_tile(
         tip: tip.into(),
         open,
         minis,
-        dot: None,
         chosen: false,
         dragged: false,
         quiet: false,
@@ -311,12 +310,6 @@ pub fn folder_tile(
 }
 
 impl FolderTile {
-    /// The most urgent state of what is in it, unless all of them are off.
-    pub fn dot(mut self, dot: Option<Dot>) -> Self {
-        self.dot = dot;
-        self
-    }
-
     /// It hides the chosen server.
     pub fn chosen(mut self, chosen: bool) -> Self {
         self.chosen = chosen;
@@ -393,7 +386,7 @@ fn head_height(open: bool) -> Pixels {
 }
 
 /// The square of a folder, without anything to press.
-pub fn folder_face(open: bool, minis: Vec<Mini>, dot: Option<Dot>) -> Div {
+pub fn folder_face(open: bool, minis: Vec<Mini>) -> Div {
     div()
         .relative()
         .w(size::SERVER_TILE)
@@ -405,9 +398,7 @@ pub fn folder_face(open: bool, minis: Vec<Mini>, dot: Option<Dot>) -> Div {
         .bg(color::RAISED)
         .map(|this| match open {
             true => this.child(icon(IconName::FolderOpen, size::NAV_ICON, color::DIM)),
-            false => this
-                .child(minis_of(minis))
-                .children(dot.map(|dot| dot_on_ring(dot, color::RAIL))),
+            false => this.child(minis_of(minis)),
         })
 }
 
@@ -451,7 +442,6 @@ impl RenderOnce for FolderTile {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
         let button = tipped(button, &element, wanted, window, cx);
-        let dot = self.dot.filter(|_| !open);
 
         row(&self.id, height, self.chosen, self.mark)
             .when(self.dragged, |this| this.opacity(tokens::DRAGGED_OPACITY))
@@ -460,19 +450,7 @@ impl RenderOnce for FolderTile {
                     .relative()
                     .w(size::SERVER_TILE)
                     .h(height)
-                    .child(button)
-                    .children(dot.map(|dot| {
-                        let kind = match dot {
-                            Dot::Run => "run",
-                            Dot::Wait => "wait",
-                            Dot::Fail => "fail",
-                            Dot::Off => "off",
-                            Dot::New => "new",
-                        };
-                        dot_on_ring(dot, color::RAIL)
-                            .id(SharedString::from(format!("{}-dot-{kind}", self.id)))
-                            .test_support()
-                    })),
+                    .child(button),
             )
     }
 }
