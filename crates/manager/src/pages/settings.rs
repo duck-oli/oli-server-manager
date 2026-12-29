@@ -356,7 +356,10 @@ impl SettingsPage {
     /// in any letters.
     fn world_told(&self, name: &str) -> Option<String> {
         let name = name.trim();
-        let worlds = self.worlds.as_ref().filter(|_| !name.is_empty())?;
+        // Only the folders right in the server's are looked at: of a name that
+        // goes further in, nothing is known.
+        let known = !name.is_empty() && !name.contains(['/', '\\']);
+        let worlds = self.worlds.as_ref().filter(|_| known)?;
         let does = if worlds.contains(&name.to_lowercase()) {
             "엽니다"
         } else {
