@@ -132,8 +132,8 @@ async fn those_who_show_no_secret_take_no_place_from_one_who_does() {
     let door = TestDoor::new();
     let host = open(&door).await;
     let mut silent = vec![];
-    for _ in 0..32 {
-        silent.push(Stranger::connect(&host).await);
+    for one in 0..32 {
+        silent.push(Stranger::from(2 + one / 4, &host).await);
     }
     sleep(Duration::from_millis(100)).await;
     assert!(silent[0].connection.close_reason().is_none());
@@ -143,6 +143,25 @@ async fn those_who_show_no_secret_take_no_place_from_one_who_does() {
     silent[0].thrown_out().await;
     assert!(began.elapsed() < Duration::from_secs(3));
     assert!(silent[31].connection.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn one_who_knocks_without_end_puts_out_only_their_own() {
+    let door = TestDoor::new();
+    let host = open(&door).await;
+    // A friend whose line is slow: they have not shown the secret yet.
+    let friend = Stranger::connect(&host).await;
+    let mut knocks = vec![];
+    for _ in 0..40 {
+        knocks.push(Stranger::from(2, &host).await);
+    }
+    // All but the last few of that one are out.
+    knocks[35].thrown_out().await;
+    assert!(knocks[36].connection.close_reason().is_none());
+    assert!(friend.connection.close_reason().is_none());
+    let (_, mut recv) = friend.say(&first(&door)).await;
+    assert!(!recv.read_to_end(1 << 20).await.unwrap().is_empty());
+    assert_eq!(*host.friends().borrow(), 1);
 }
 
 #[tokio::test]

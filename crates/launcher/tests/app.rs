@@ -674,7 +674,7 @@ fn home_without_a_server_has_the_way_on_from_each_failure(cx: &mut TestAppContex
     assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
 }
 
-const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
+const RELEASES: &str = "https://github.com/duck-oli/oli-launcher/releases";
 
 #[gpui_kit::test]
 fn home_says_why_each_server_is_not_reached(cx: &mut TestAppContext) {

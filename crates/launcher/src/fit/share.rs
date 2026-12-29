@@ -53,6 +53,123 @@ const ALWAYS: [&str; 4] = [
 /// One at a time reads and writes these files.
 static ONE: Mutex<()> = Mutex::new(());
 
+/// The number each release writes into the first line of its options, the newest
+/// last. Before 1.9 there was none.
+const NUMBERS: &[(Version, u32)] = &[
+    (Version(1, 9, 0), 169),
+    (Version(1, 9, 1), 175),
+    (Version(1, 9, 2), 176),
+    (Version(1, 9, 3), 183),
+    (Version(1, 9, 4), 184),
+    (Version(1, 10, 0), 510),
+    (Version(1, 10, 1), 511),
+    (Version(1, 10, 2), 512),
+    (Version(1, 11, 0), 819),
+    (Version(1, 11, 1), 921),
+    (Version(1, 11, 2), 922),
+    (Version(1, 12, 0), 1139),
+    (Version(1, 12, 1), 1241),
+    (Version(1, 12, 2), 1343),
+    (Version(1, 13, 0), 1519),
+    (Version(1, 13, 1), 1628),
+    (Version(1, 13, 2), 1631),
+    (Version(1, 14, 0), 1952),
+    (Version(1, 14, 1), 1957),
+    (Version(1, 14, 2), 1963),
+    (Version(1, 14, 3), 1968),
+    (Version(1, 14, 4), 1976),
+    (Version(1, 15, 0), 2225),
+    (Version(1, 15, 1), 2227),
+    (Version(1, 15, 2), 2230),
+    (Version(1, 16, 0), 2566),
+    (Version(1, 16, 1), 2567),
+    (Version(1, 16, 2), 2578),
+    (Version(1, 16, 3), 2580),
+    (Version(1, 16, 4), 2584),
+    (Version(1, 16, 5), 2586),
+    (Version(1, 17, 0), 2724),
+    (Version(1, 17, 1), 2730),
+    (Version(1, 18, 0), 2860),
+    (Version(1, 18, 1), 2865),
+    (Version(1, 18, 2), 2975),
+    (Version(1, 19, 0), 3105),
+    (Version(1, 19, 1), 3117),
+    (Version(1, 19, 2), 3120),
+    (Version(1, 19, 3), 3218),
+    (Version(1, 19, 4), 3337),
+    (Version(1, 20, 0), 3463),
+    (Version(1, 20, 1), 3465),
+    (Version(1, 20, 2), 3578),
+    (Version(1, 20, 3), 3698),
+    (Version(1, 20, 4), 3700),
+    (Version(1, 20, 5), 3837),
+    (Version(1, 20, 6), 3839),
+    (Version(1, 21, 0), 3953),
+    (Version(1, 21, 1), 3955),
+    (Version(1, 21, 2), 4080),
+    (Version(1, 21, 3), 4082),
+    (Version(1, 21, 4), 4189),
+    (Version(1, 21, 5), 4325),
+    (Version(1, 21, 6), 4435),
+    (Version(1, 21, 7), 4438),
+    (Version(1, 21, 8), LAST_KNOWN),
+    (Version(1, 21, 9), 4554),
+    (Version(1, 21, 10), 4556),
+    (Version(1, 21, 11), 4671),
+    (Version(26, 1, 0), 4786),
+    (Version(26, 1, 1), 4788),
+    (Version(26, 1, 2), 4790),
+    (Version(26, 2, 0), 4903),
+    (Version(26, 3, 0), 5023),
+    (Version(26, 4, 0), 5136),
+    (Version(26, 4, 1), 5141),
+];
+
+/// The newest number that is certainly not newer than the game of this name: its
+/// own, or that of one that was out before it.
+fn number_of(name: &str) -> Option<u32> {
+    let version = Version::of(name)?;
+    if Version::of_snapshot(name).is_some() {
+        // Named by its week: what was out when its year began.
+        return Some(match name.split_once('w')?.0.parse::<u32>().ok()? {
+            ..=18 => 1343,
+            19 => 1631,
+            20 => 2227,
+            21 => 2584,
+            22 => 2865,
+            23 => 3218,
+            24 => 3700,
+            25 => 4189,
+            _ => 4671,
+        });
+    }
+    // Where more follows the name of a release, it came before that one.
+    let is_release = name.split('.').all(|it| it.parse::<u32>().is_ok());
+    let out = |of: Version| of < version || of == version && is_release;
+    let found = NUMBERS.iter().rev().find(|(of, _)| out(*of));
+    found.map(|(_, number)| *number)
+}
+
+/// Puts a number that is not newer than the game of `base` in the place of a
+/// newer one: by it the game turns what is older, and would take none of that
+/// for newer. A game that writes none gets none.
+pub(super) fn not_newer(lines: &mut Vec<String>, base: Option<&Base>) {
+    let Some((game, _)) = base.filter(|(game, _)| Version::of(game).is_some()) else {
+        return;
+    };
+    let newest = number_of(game);
+    lines.retain_mut(|line| {
+        let number = line.strip_prefix("version:");
+        let Some(number) = number.and_then(|it| it.parse::<u32>().ok()) else {
+            return true;
+        };
+        newest.is_some_and(|newest| {
+            *line = format!("version:{}", number.min(newest));
+            true
+        })
+    });
+}
+
 /// The version of a game, as far as its name is that of a release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Version(u32, u32, u32);
@@ -254,6 +371,10 @@ struct Started {
     /// The folder went to the bin: nothing there is looked at any more.
     #[serde(default)]
     gone: bool,
+    /// A game was started on a file that was cut: what it wrote in its place
+    /// says nothing of what the friend chose.
+    #[serde(default)]
+    torn: bool,
 }
 
 /// What the friend changed in a game: keys, the ways their values are written,
@@ -366,6 +487,8 @@ fn take_from(state: &Path, started: &mut Started) -> bool {
     let read = match (!started.gone).then(|| lines::read(&file)) {
         // Nothing is taken over from a file that was cut.
         Some(Read::Is(text)) if is_cut(&text, Some(started)) => return false,
+        // The next start notes anew what is there.
+        Some(Read::Is(_)) if started.torn => started.read.clone(),
         Some(Read::Is(text)) => changes(started, &file, &text),
         Some(Read::Held) => return false,
         // What was read before it went, or nothing.
@@ -489,16 +612,26 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
     // A file that was cut is not written.
     let of_here = note.started.as_ref();
     let of_here = of_here.filter(|it| it.folder == game.folder && !it.gone);
-    let read = match lines::read(&options) {
-        Read::Is(text) if !is_cut(&text, of_here) => Some(text),
-        _ => None,
+    let (read, torn) = match lines::read(&options) {
+        Read::Is(text) if is_cut(&text, of_here) => (None, true),
+        Read::Is(text) => (Some(text), false),
+        _ => (None, false),
     };
+    let of_this = |it: &&mut Started| torn && it.folder == game.folder && !it.gone;
+    if let Some(started) = note.started.as_mut().filter(of_this) {
+        started.torn = true;
+    }
+    if let Some(done) = note.packs.as_mut().filter(|_| torn) {
+        done.was_cut(&game.folder);
+    }
     if let (Some(known), Some(mut text)) = (Version::of(version), read) {
         let writes = Writes::of(known, loader);
         let of_pack = pack.modpack.is_some();
         let before = text.bytes();
+        let done = note.packs.as_ref();
+        let mended = done.is_some_and(|done| done.put_back(&game.folder, &mut text));
         if let Some(shared) = read_shared(&game.state).filter(|_| !waits) {
-            let took_out = note.had && text.get(LEFT_OUT).is_none();
+            let took_out = note.had && !mended && text.get(LEFT_OUT).is_none();
             put(&shared, writes, of_pack, took_out, &mut text);
         }
         note.had |= text.get(LEFT_OUT).is_some();
@@ -507,6 +640,9 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
         let written = text.bytes() == before || lines::write(&options, &text);
         if written {
             note.packs = done.or(note.packs);
+            if let Some(done) = &mut note.packs {
+                done.note(&text);
+            }
         } else {
             tracing::warn!("the settings of a game are not written");
             text = Lines::of(&before);
@@ -520,6 +656,7 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
                 values: shared_of(&text, of_pack),
                 read: None,
                 gone: false,
+                torn: false,
             });
         }
     }

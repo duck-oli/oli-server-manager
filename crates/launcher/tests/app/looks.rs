@@ -251,6 +251,133 @@ fn a_notice_does_not_cover_the_line_of_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(named(&run, cx, "Mod 300").top(), before);
 }
 
+/// Whether the middle of this is inside the list.
+fn is_seen(run: &Run, cx: &mut TestAppContext, name: &str) -> bool {
+    let (of, area) = (named(run, cx, name), of_id(run, cx, "contents-area"));
+    of.center().y > area.top() && of.center().y < area.bottom()
+}
+
+/// Nothing of one's own, every line of the server a choice, and the keyboard at the lowest
+/// line that is seen whole with the list still at its top. Gives its name.
+fn at_the_lowest_line(run: &Run, cx: &mut TestAppContext) -> String {
+    run.change(cx, |shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        Arc::make_mut(&mut of.mine).files.clear();
+        let pack = Arc::make_mut(of.pack.as_mut().unwrap());
+        pack.files.iter_mut().for_each(|file| file.must = false);
+    });
+    tab_to(run, cx, "모드 목록");
+    let lowest = (1..20)
+        .rev()
+        .find(|at| {
+            let name = format!("Mod {at}");
+            let area = of_id(run, cx, "contents-area");
+            run.shows(cx, &name) && named(run, cx, &name).bottom() <= area.bottom()
+        })
+        .unwrap();
+    for _ in 1..lowest {
+        run.press(cx, "down");
+    }
+    format!("Mod {lowest}")
+}
+
+/// What comes in above, and the notice of it that makes the list lower, do not take the
+/// chosen line out of sight. One the friend had scrolled away stays away.
+#[gpui_kit::test]
+fn the_chosen_line_stays_in_sight_when_a_line_comes_in_above(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    let name = at_the_lowest_line(&run, cx);
+    drop_on(&run, cx, "contents-area", &["new.jar"]);
+    run.wait(cx, 300);
+    run.step(cx, |_, _| ());
+    let area = of_id(&run, cx, "contents-area");
+    let line = named(&run, cx, &name);
+    assert!(is_within(line, area), "{line:?} {area:?}");
+    run.asked();
+    run.press(cx, "space");
+    let turned = format!("turn lab {name}.jar false");
+    assert_eq!(run.asked(), [turned]);
+
+    let run = small(cx, "mine-many");
+    let name = at_the_lowest_line(&run, cx);
+    scroll(&run, cx, "contents-list", -5000.);
+    drop_on(&run, cx, "contents-area", &["new.jar"]);
+    run.wait(cx, 300);
+    run.step(cx, |_, _| ());
+    assert!(!is_seen(&run, cx, &name));
+}
+
+#[gpui_kit::test]
+fn space_turns_nothing_that_is_not_seen(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    let name = at_the_lowest_line(&run, cx);
+    let turned = format!("turn lab {name}.jar false");
+    scroll(&run, cx, "contents-list", -5000.);
+    assert!(!is_seen(&run, cx, &name));
+    run.asked();
+
+    run.press(cx, "space");
+
+    assert_eq!(run.asked(), Vec::<String>::new());
+    assert!(is_seen(&run, cx, &name), "it is shown instead");
+    run.press(cx, "space");
+    assert_eq!(run.asked(), [turned]);
+
+    // Nor by its switch, once the wheel took it away.
+    let switch = format!("{name} 켜기");
+    tab_to(&run, cx, &switch);
+    scroll(&run, cx, "contents-list", -5000.);
+    assert!(!is_seen(&run, cx, &name));
+    run.asked();
+    run.press(cx, "space");
+    assert_eq!(run.asked(), Vec::<String>::new());
+    assert!(is_seen(&run, cx, &name));
+    assert!(focused(&run, cx, &switch));
+    run.press(cx, "space");
+    assert_eq!(run.asked().len(), 1);
+
+    // Nor all of one's own at once.
+    let all = "내가 넣은 것 모두 켜기";
+    let run = small(cx, "mine-many");
+    tab_to(&run, cx, all);
+    scroll(&run, cx, "contents-list", -5000.);
+    assert!(!is_seen(&run, cx, all));
+    run.press(cx, "space");
+    assert_eq!(run.asked(), Vec::<String>::new());
+    assert!(is_seen(&run, cx, all));
+    run.press(cx, "space");
+    assert_eq!(run.asked().len(), 1);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_does_not_stay_at_a_switch_that_is_gone(cx: &mut TestAppContext) {
+    let run = small(cx, "ready");
+    tab_to(&run, cx, "모드 목록");
+    run.press(cx, "end");
+    tab_to(&run, cx, "Mod Menu 켜기");
+    // The owner makes it one that the game may not be without.
+    run.change(cx, |shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        let pack = Arc::make_mut(of.pack.as_mut().unwrap());
+        let mut files = pack.files.iter_mut();
+        files.find(|file| file.title == "Mod Menu").unwrap().must = true;
+    });
+    assert!(!run.shows(cx, "Mod Menu 켜기"));
+    assert!(focused(&run, cx, "모드 목록"));
+    // At the line it was at, from which the arrows go on.
+    let chosen = |run: &Run, cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let all = window.find_all_by_label("Mod Menu");
+            all.iter().any(|one| one.selected() == Some(true))
+        })
+    };
+    assert!(chosen(&run, cx));
+    run.press(cx, "space");
+    assert_eq!(run.asked(), Vec::<String>::new());
+    run.press(cx, "up");
+    assert!(!chosen(&run, cx));
+}
+
 /// The arrows move the list only as far as their line needs to be seen.
 #[gpui_kit::test]
 fn a_line_that_is_seen_is_not_moved(cx: &mut TestAppContext) {

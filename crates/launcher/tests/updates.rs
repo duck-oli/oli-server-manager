@@ -86,7 +86,7 @@ impl Site {
         let public = self.key.public_key().as_ref().try_into().unwrap();
         let feed = Feed::new(&self.server.uri(), public).for_app(LAUNCHER);
         let paths = Paths::with_roots(&self.dir.path().join("home"), self.dir.path());
-        let http = Http::named(&paths, APP_ID)
+        let http = Http::named(&paths, APP_ID, env!("CARGO_PKG_VERSION"))
             .unwrap()
             .with_retry_delays([Duration::ZERO; 3]);
         let handle = self.runtime.handle().clone();
@@ -476,6 +476,23 @@ fn its_requests_name_the_launcher() {
         let agent = one.headers.get("user-agent").unwrap().to_str().unwrap();
         assert_eq!(agent, format!("oli-launcher/{}", env!("CARGO_PKG_VERSION")));
     }
+}
+
+/// The server manager's repository has none of them.
+#[test]
+fn new_versions_come_from_the_launchers_own_repository() {
+    let release = Release::made_up(version("1.0.1"), NEW);
+    assert_eq!(
+        mcsm_launcher::updates::feed().page(&release),
+        "https://github.com/duck-oli/oli-launcher/releases/tag/v1.0.1"
+    );
+}
+
+/// Not the server manager's, which the workspace and with it the core have.
+#[test]
+fn the_version_that_runs_is_the_launchers_own() {
+    let own = mcsm_launcher::updates::own_version();
+    assert_eq!(own.to_string(), env!("CARGO_PKG_VERSION"));
 }
 
 #[test]

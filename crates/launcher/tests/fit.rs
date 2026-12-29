@@ -828,6 +828,63 @@ async fn where_there_is_no_room_nothing_is_fetched() {
 }
 
 #[tokio::test]
+async fn what_no_hard_link_goes_to_takes_room_on_the_drive_of_the_game() {
+    let bytes = [3; 600];
+    let world = World::new();
+    let pack = pack(vec![world.modrinth(Place::Mod, "a.jar", &bytes)]);
+    // In the store already, and with as many names as a drive gives one file: no
+    // link goes to it, as to another drive.
+    let kept = world.dir.path().join("cache/files");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join(hex(&sha(&bytes))), bytes).unwrap();
+    for number in 0..1024 {
+        let name = world.dir.path().join("cache").join(number.to_string());
+        if fs::hard_link(kept.join(hex(&sha(&bytes))), name).is_err() {
+            break;
+        }
+    }
+    *world.fake.free.lock().unwrap() = Some(100);
+
+    let error = core_error(world.fit(&pack).await);
+
+    assert!(
+        matches!(error, CoreError::DiskFull { need: Some(500) }),
+        "{error:?}"
+    );
+    assert!(world.files().is_empty());
+    // Where the link goes, the file takes no room.
+    fs::remove_file(world.dir.path().join("cache/0")).unwrap();
+    *world.fake.free.lock().unwrap() = Some(0);
+    world.fit(&pack).await.unwrap();
+    assert_eq!(world.files()["mods/a.jar"], bytes);
+}
+
+#[tokio::test]
+async fn a_mod_of_the_friends_that_is_turned_off_takes_room_where_it_is_copied() {
+    let world = World::new();
+    // Larger than what is fetched, so that only its copy lacks room.
+    let text: String = (0..200u8).map(|byte| hex(&sha(&[byte]))).collect();
+    let mine = jar("a", &text);
+    let theirs = world.modrinth(Place::Mod, "a.jar", &jar("a", "new"));
+    let size = mine.len() as u64;
+    assert!(size > theirs.size + 100);
+    world.write("mods/mine.jar", &mine);
+    let pack = pack(vec![theirs]);
+    *world.fake.free.lock().unwrap() = Some(size - 100);
+
+    let error = core_error(world.fit(&pack).await);
+
+    assert!(
+        matches!(error, CoreError::DiskFull { need: Some(100) }),
+        "{error:?}"
+    );
+    assert_eq!(names(&world.files()), ["mods/mine.jar"]);
+    *world.fake.free.lock().unwrap() = Some(size);
+    world.fit(&pack).await.unwrap();
+    assert_eq!(world.files()["mods/mine.jar.disabled"], mine);
+}
+
+#[tokio::test]
 async fn while_a_game_runs_from_the_folder_nothing_is_changed() {
     let world = World::new();
     let first = pack(vec![world.modrinth(Place::Mod, "a-1.jar", b"a one")]);

@@ -66,13 +66,37 @@ impl Contents {
     }
 
     /// Keeps the lines that are read where they are when others come or go. A line that went
-    /// leaves its place to the next. A list at its top stays there.
-    fn keep_place(&mut self, made: &Rc<Made>) {
+    /// leaves its place to the next. A list at its top stays there, unless that would take
+    /// the line of the keyboard out of sight.
+    fn keep_place(&mut self, made: &Rc<Made>, has_keyboard: bool) {
         let Some(was) = self.was.replace(made.clone()) else {
             return;
         };
+        if Rc::ptr_eq(&was, made) {
+            return;
+        }
+        // Where the chosen line was and where it is, if it was seen.
+        let chosen = self.cursor.file.as_ref().filter(|_| has_keyboard);
+        let chosen = chosen.and_then(|file| {
+            let (from, to) = (was.line_of(file)?, made.line_of(file)?);
+            let top = was.places.top(from) + self.scroll.offset().y;
+            let below = self.scroll.bounds().size.height;
+            let seen = top < below && top + size::CONTENT_ROW > Pixels::ZERO;
+            seen.then_some((top, to))
+        });
+        self.keep_first(&was, made);
+        // A line that did not move is left as it is, also where half of it is seen.
+        if let Some((top, at)) = chosen
+            && made.places.top(at) + self.scroll.offset().y != top
+        {
+            self.bring_into_view(made.places, at);
+        }
+    }
+
+    /// Keeps the first line that is seen where it is, in a list that is not at its top.
+    fn keep_first(&mut self, was: &Made, made: &Made) {
         let mut offset = self.scroll.offset();
-        if Rc::ptr_eq(&was, made) || offset.y >= Pixels::ZERO {
+        if offset.y >= Pixels::ZERO {
             return;
         }
         let first = was
@@ -460,7 +484,11 @@ impl Shell {
             Some((made, here)) => {
                 let is_there = match list.all.is_focused(window) {
                     true => made.places.own > 0,
-                    false => here.is_some(),
+                    // A line without a switch or a menu has nothing that can have the focus.
+                    false => here.is_some_and(|at| {
+                        let row = &made.rows[at];
+                        row.on.is_some() || row.mine.is_some()
+                    }),
                 };
                 if is_there || list.focus.is_focused(window) {
                     return;
@@ -515,13 +543,13 @@ impl Shell {
                 false => div().into_any_element(),
             };
         };
-        self.server.contents.keep_place(&made);
+        let focused = self.server.contents.focus.contains_focused(window, cx);
+        self.server.contents.keep_place(&made, focused);
         let count = made.rows.len();
         if count == 0 {
             let words = format!("{} 없습니다", with(name, "이", "가"));
             return nothing_here("contents-none", words).into_any_element();
         }
-        let focused = self.server.contents.focus.contains_focused(window, cx);
         let cursor = &mut self.server.contents.cursor;
         let here = cursor.line(&made);
         cursor.at = here.unwrap_or(cursor.at).min(count - 1);
@@ -567,6 +595,7 @@ impl Shell {
             .h(places.high())
             .when(places.own > 0, |this| {
                 let (launcher, id) = (self.launcher.clone(), id.clone());
+                let shell = cx.entity().downgrade();
                 let words = match all_off {
                     true => "내가 넣은 것, 모두 꺼짐",
                     false => "내가 넣은 것",
@@ -578,7 +607,14 @@ impl Shell {
                         .child(
                             switch("contents-all", "내가 넣은 것 모두 켜기", !all_off)
                                 .track_focus(&all_focus)
-                                .on_change(move |on, _, cx| {
+                                .on_change(move |on, window, cx| {
+                                    if window.last_input_was_keyboard()
+                                        && !shell
+                                            .update(cx, |shell, cx| shell.sees_all(cx))
+                                            .unwrap_or(false)
+                                    {
+                                        return;
+                                    }
                                     launcher.read(cx).desk().turn_all(&id, place, on);
                                 }),
                         ),
@@ -693,6 +729,7 @@ impl Shell {
             let launcher = self.launcher.clone();
             let own = mine.as_ref().map(|one| one.at.clone());
             let place = list.of.as_ref().map(|(_, place)| *place);
+            let shell = cx.entity().downgrade();
             switch(
                 SharedString::from(format!("{kind}-on-{key}")),
                 format!("{title} 켜기"),
@@ -700,7 +737,15 @@ impl Shell {
             )
             .disabled(is_bad || rests)
             .tab_stop(cursor)
-            .on_change(move |on, _, cx| {
+            .on_change(move |on, window, cx| {
+                // A key reaches it also where the wheel or a new line took it out of sight.
+                if window.last_input_was_keyboard()
+                    && !shell
+                        .update(cx, |shell, cx| shell.sees_line(at, cx))
+                        .unwrap_or(false)
+                {
+                    return;
+                }
                 let desk = launcher.read(cx).desk();
                 match (&own, place) {
                     (Some(at), _) => desk.turn_mine(&id, at, on),
@@ -881,6 +926,35 @@ impl Shell {
         Some((made, here))
     }
 
+    /// Whether the line is seen. One that is not is brought into view instead of being
+    /// turned: nothing is turned that the friend does not see.
+    fn sees_line(&mut self, at: usize, cx: &mut Context<Self>) -> bool {
+        let Some((made, _)) = self.lines_in_front(cx) else {
+            return false;
+        };
+        let list = &self.server.contents;
+        let middle = made.places.top(at) + size::CONTENT_ROW / 2. + list.scroll.offset().y;
+        if middle > Pixels::ZERO && middle < list.scroll.bounds().size.height {
+            return true;
+        }
+        list.bring_into_view(made.places, at);
+        cx.notify();
+        false
+    }
+
+    /// The same of the switch of all that is one's own, at the top of the list.
+    fn sees_all(&mut self, cx: &mut Context<Self>) -> bool {
+        let scroll = &self.server.contents.scroll;
+        let mut offset = scroll.offset();
+        if offset.y + size::LAUNCHER_GROUP_OWN / 2. > Pixels::ZERO {
+            return true;
+        }
+        offset.y = Pixels::ZERO;
+        scroll.set_offset(offset);
+        cx.notify();
+        false
+    }
+
     fn turn_at_cursor(&mut self, cx: &mut Context<Self>) {
         let Some((id, place)) = self.server.contents.of.clone() else {
             return;
@@ -888,9 +962,12 @@ impl Shell {
         let Some((made, here)) = self.lines_in_front(cx) else {
             return;
         };
-        let row = here.and_then(|at| made.rows.get(at));
-        if let Some((row, on)) = row.and_then(|row| Some((row, row.on?))) {
+        let row = here.and_then(|at| Some((at, made.rows.get(at)?)));
+        if let Some((at, row, on)) = row.and_then(|(at, row)| Some((at, row, row.on?))) {
             cx.stop_propagation();
+            if !self.sees_line(at, cx) {
+                return;
+            }
             let shown = self.shown(cx).of.get(&id);
             let rests = shown.is_some_and(|of| of.mine.is_all_off(place));
             let desk = self.launcher.read(cx).desk();

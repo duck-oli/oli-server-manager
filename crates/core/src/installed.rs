@@ -137,10 +137,10 @@ fn one_folder_in(root: HKEY, apps: &str, exe: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Has the list say the version of `exe`, which is the one that runs. Does nothing
-/// if this one was not installed.
-pub fn note_version(exe: &Path) {
-    note_in(HKEY_CURRENT_USER, APPS, exe, &Version::own().to_string());
+/// Has the list say the version of `exe`, which is the one that runs, of an app
+/// whose version is `version`. Does nothing if this one was not installed.
+pub fn note_version(exe: &Path, version: Version) {
+    note_in(HKEY_CURRENT_USER, APPS, exe, &version.to_string());
 }
 
 fn note_in(root: HKEY, apps: &str, exe: &Path, version: &str) {

@@ -368,7 +368,7 @@ fn a_version_that_cannot_be_fetched_can_be_tried_again(cx: &mut TestAppContext) 
     ));
     run.pass(cx, LONG);
     assert!(!run.left());
-    run.click(cx, "다시 해보기");
+    run.click(cx, "다시 시도");
     run.pass(cx, LONG);
     assert!(run.left());
 }

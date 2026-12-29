@@ -165,6 +165,7 @@ pub(super) fn made(
         }
     };
     made.retain(|line| !is_set(key_of(line)));
+    share::not_newer(&mut made, base);
     made.extend(SET.iter().map(|(key, value)| format!("{key}:{value}")));
     made.push(String::new());
     made.join("\n").into_bytes()
