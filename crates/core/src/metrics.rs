@@ -1,4 +1,4 @@
-//! What a server uses, and the last ten minutes of it.
+//! What a server uses, and the last half hour of it.
 
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
@@ -11,17 +11,17 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use crate::config::world_path;
 use crate::net_agent::NetState;
 use crate::ping::Players;
+use crate::store::Pace;
 
-/// How far back the curves reach.
-pub const SPAN: Duration = Duration::from_secs(600);
+/// How far back the readings and marks are kept, whatever pace is chosen: as far as
+/// the longest curve reaches.
+pub const KEPT: Duration = Pace::FiveSeconds.span();
 /// How much longer than that a reading is kept: a curve that moves on still shows
 /// what leaves it, and the last one before its left edge says how it comes in.
 const LEAVING: Duration = Duration::from_secs(15);
 /// How much longer a time can seem than the PC was awake in it without a sleep:
 /// the two are counted by different clocks, and a sleep is longer.
 const CLOCKS_APART: Duration = Duration::from_secs(1);
-/// How much later than its pace says a reading can come before it is missed.
-const LATE: Duration = Duration::from_secs(2);
 /// How many marks are kept at most.
 const MAX_MARKS: usize = 200;
 
@@ -76,7 +76,7 @@ pub enum MarkKind {
     },
 }
 
-/// Something that happened in the last ten minutes.
+/// Something that happened lately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
     /// When it was, counted as the readings are.
@@ -89,7 +89,8 @@ pub struct Mark {
 pub struct Reading {
     /// When, since the first moment of the run.
     pub at: Duration,
-    /// Whether nothing is known of the time right before it: the PC slept.
+    /// Whether nothing is known of the time right before it: the PC slept, or
+    /// readings were missed.
     pub after_gap: bool,
     pub usage: Usage,
 }
@@ -103,8 +104,8 @@ pub struct Overview {
     /// `None` if it does not run, or has just been started.
     pub usage: Option<Usage>,
     pub space: Space,
-    /// What was read lately, the oldest first: all of the last ten minutes, and a
-    /// little before that. Each has its own time, and some are closer together
+    /// What was read lately, the oldest first: all that is [`KEPT`], and a little
+    /// before that. Each has its own time, and some are closer together
     /// than others.
     pub history: Arc<Vec<Reading>>,
     /// The oldest first. None is later than `history_now`.
@@ -112,9 +113,12 @@ pub struct Overview {
     /// The number of the run that `history` and `marks` began with: the last
     /// there was, also once it has ended. Zero before the first.
     pub history_run: u64,
-    /// The moment this is of, counted as the times of the readings are. While it
-    /// is read that is the time of the last reading.
+    /// The moment this is of, counted as the times of the readings are. It never goes
+    /// back within a run.
     pub history_now: Duration,
+    /// Whether the last reading still stands for that moment: the next one is not
+    /// overdue.
+    pub history_holds: bool,
     pub players: Players,
     /// What it sends and receives, since it started and lately.
     pub net: NetState,
@@ -130,6 +134,7 @@ impl Default for Overview {
             marks: Vec::new(),
             history_run: 0,
             history_now: Duration::ZERO,
+            history_holds: false,
             players: Players::default(),
             net: NetState::default(),
         }
@@ -137,26 +142,31 @@ impl Default for Overview {
 }
 
 impl Overview {
-    /// The readings of the last ten minutes, the oldest first.
-    pub fn lately(&self) -> impl DoubleEndedIterator<Item = &Reading> {
-        let from = self.history_now.saturating_sub(SPAN);
-        self.history.iter().filter(move |of| of.at >= from)
+    /// The readings of the last `span`, the oldest first.
+    pub fn lately(&self, span: Duration) -> impl DoubleEndedIterator<Item = &Reading> {
+        let from = self.history_now.saturating_sub(span);
+        let older = self.history.partition_point(|of| of.at < from);
+        self.history[older..].iter()
     }
 }
 
 /// What is known of the network at a reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetRead {
-    /// This much a second, on average over the time that ends now.
-    New(Net, Duration),
+    /// This much a second, on average since the last report that was told of.
+    New(Net),
     /// Nothing new was told since the last reading: it is told of less often than
-    /// it is read. What there was last stands until the next, which is then that of
-    /// all the time since.
+    /// it is read. What there was last stands until the next.
     Awaited,
     Unknown,
 }
 
-/// The readings of the last 10 minutes of one run, and what happened in it and
+/// After how long without a reading some were missed, which were to come every `pace`.
+fn overdue(pace: Duration) -> Duration {
+    2 * pace + Duration::from_secs(1)
+}
+
+/// The latest readings of one run, and what happened in it and
 /// since it ended.
 ///
 /// The clock it is given goes on while the PC sleeps, so that time is a gap.
@@ -168,8 +178,6 @@ pub struct History {
     /// When the last reading was.
     read: Option<Instant>,
     readings: Arc<Vec<Reading>>,
-    /// How many of the last readings have only what the network was before.
-    awaiting: usize,
     /// The oldest first.
     marks: VecDeque<(Duration, MarkKind)>,
 }
@@ -183,57 +191,42 @@ impl History {
         }
     }
 
-    /// Takes what was measured over the time `over` that ends at `at`. That is as
-    /// long as the PC was awake since the reading before, so one that comes late
-    /// leaves no gap, and a sleep does. The network of `usage` does not count: `net`
-    /// tells of it.
-    pub fn push(&mut self, at: Instant, usage: Usage, over: Duration, net: NetRead) {
+    /// Takes what was measured over the time `over` that ends at `at`, as long as the
+    /// PC was awake since the reading before. A little late leaves no gap, by the
+    /// `pace` that it was to be read at, and a sleep does. The network of `usage`
+    /// does not count: `net` tells of it.
+    pub fn push(
+        &mut self,
+        at: Instant,
+        usage: Usage,
+        over: Duration,
+        pace: Duration,
+        net: NetRead,
+    ) {
         self.start.get_or_insert(at);
         let time = self.time(at);
-        if self.readings.last().is_some_and(|last| last.at > time) {
+        let last = self.readings.last().copied();
+        if last.is_some_and(|last| last.at > time) {
             return;
         }
-        let began = time.saturating_sub(over);
-        let last = self.readings.last().copied();
-        let after_gap = last.is_some_and(|last| began > last.at + CLOCKS_APART);
+        let after_gap = last.is_some_and(|last| {
+            let since = time - last.at;
+            since > over + CLOCKS_APART || since > overdue(pace)
+        });
+        let net = match net {
+            NetRead::New(net) => Some(net),
+            NetRead::Awaited => last.and_then(|last| last.usage.net),
+            NetRead::Unknown => None,
+        };
         // Only copied while someone still looks at how it was.
         let readings = Arc::make_mut(&mut self.readings);
-        let awaiting = readings.len().saturating_sub(self.awaiting);
-        let known = match net {
-            NetRead::New(net, over) => {
-                let from = time.saturating_sub(over);
-                for reading in &mut readings[awaiting..] {
-                    // One that is before that time had nothing to wait for.
-                    if reading.at > from {
-                        reading.usage.net = Some(net);
-                    }
-                }
-                self.awaiting = 0;
-                Some(net)
-            }
-            NetRead::Awaited => {
-                self.awaiting += 1;
-                last.and_then(|last| last.usage.net)
-            }
-            NetRead::Unknown => {
-                for reading in &mut readings[awaiting..] {
-                    reading.usage.net = None;
-                }
-                self.awaiting = 0;
-                None
-            }
-        };
-        let gone = readings.partition_point(|of| of.at + SPAN + LEAVING < time);
+        let gone = readings.partition_point(|of| of.at + KEPT + LEAVING < time);
         readings.drain(..gone);
         readings.push(Reading {
             at: time,
             after_gap,
-            usage: Usage {
-                net: known,
-                ..usage
-            },
+            usage: Usage { net, ..usage },
         });
-        self.awaiting = self.awaiting.min(readings.len());
         self.read = Some(at);
     }
 
@@ -242,17 +235,18 @@ impl History {
         &self.readings
     }
 
-    /// Whether at `now` nothing is missing: the next reading comes `pace` after the
-    /// last, or a little later. And the PC has not slept since the last: it was
-    /// `awake` for all of the time.
+    /// Whether at `now` nothing is missing: the next reading is not overdue by its
+    /// `pace`. And the PC has not slept since the last: it was `awake` for all of the
+    /// time.
     pub(crate) fn is_up_to_date(&self, now: Instant, pace: Duration, awake: Duration) -> bool {
         self.read.is_some_and(|at| {
             let since = now.saturating_duration_since(at);
-            since <= pace + LATE && since <= awake + CLOCKS_APART
+            since <= overdue(pace) && since <= awake + CLOCKS_APART
         })
     }
 
     /// The time of the last reading.
+    #[cfg(test)]
     pub(crate) fn last(&self) -> Option<Duration> {
         self.readings.last().map(|last| last.at)
     }
@@ -260,7 +254,7 @@ impl History {
     pub fn mark(&mut self, at: Instant, kind: MarkKind) {
         self.start.get_or_insert(at);
         let time = self.time(at);
-        self.marks.retain(|(of, _)| *of + SPAN >= time);
+        self.marks.retain(|(of, _)| *of + KEPT >= time);
         if self.marks.len() == MAX_MARKS {
             // Someone who joins again and again is not to hide a crash.
             let joined = |(_, kind): &(Duration, MarkKind)| matches!(kind, MarkKind::Joined(_));
@@ -270,12 +264,11 @@ impl History {
         self.marks.push_back((time, kind));
     }
 
-    /// Those of the ten minutes before `now`, the oldest first. What came after it
-    /// is told of as of `now`.
+    /// Those that are kept at `now`, the oldest first.
     pub fn marks(&self, now: Duration) -> Vec<Mark> {
-        let shown = self.marks.iter().filter(|(of, _)| *of + SPAN >= now);
+        let shown = self.marks.iter().filter(|(of, _)| *of + KEPT >= now);
         let mark = |(of, kind): &(Duration, MarkKind)| Mark {
-            at: (*of).min(now),
+            at: *of,
             kind: kind.clone(),
         };
         shown.map(mark).collect()
@@ -434,7 +427,13 @@ mod tests {
         for at in at {
             let over = millis(at - last);
             let usage = usage(at as f32);
-            history.push(start + millis(at), usage, over, NetRead::Unknown);
+            history.push(
+                start + millis(at),
+                usage,
+                over,
+                seconds(5),
+                NetRead::Unknown,
+            );
             last = at;
         }
     }
@@ -467,17 +466,23 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_that_comes_late_leaves_no_gap() {
-        let start = Instant::now();
-        let mut history = History::since(start);
-        // Ten minutes at half a second, each a little late and some far too late.
-        let mut at = 0;
-        let late = (1..1200).map(|n| {
-            at += if n % 100 == 0 { 3_700 } else { 512 };
-            at
-        });
-        read(&mut history, start, late.collect::<Vec<_>>());
-        assert!(!has_gap(&history));
+    fn a_reading_that_comes_late_leaves_no_gap_and_missed_ones_do() {
+        for (pace, late, missed) in [
+            (500, 1_990, 2_010),
+            (1_000, 2_990, 3_010),
+            (5_000, 10_990, 11_010),
+        ] {
+            let start = Instant::now();
+            let mut history = History::since(start);
+            let mut at = 0;
+            for since in [pace, late, pace, missed, pace] {
+                at += since;
+                let (at, over) = (start + millis(at), millis(since));
+                history.push(at, usage(1.), over, millis(pace), NetRead::Unknown);
+            }
+            let gaps: Vec<bool> = history.readings.iter().map(|of| of.after_gap).collect();
+            assert_eq!(gaps, [false, false, false, true, false], "{pace}");
+        }
     }
 
     #[test]
@@ -487,7 +492,7 @@ mod tests {
         read(&mut history, start, [500, 1000]);
         // The PC was awake for half a second of the thirty.
         let after = start + seconds(31);
-        history.push(after, usage(7.), millis(500), NetRead::Unknown);
+        history.push(after, usage(7.), millis(500), seconds(60), NetRead::Unknown);
         read(&mut history, start, [31_500]);
         let gaps: Vec<bool> = history.readings.iter().map(|of| of.after_gap).collect();
         assert_eq!(gaps, [false, false, true, false]);
@@ -510,55 +515,53 @@ mod tests {
     }
 
     #[test]
-    fn ten_minutes_are_kept_and_no_more() {
+    fn half_an_hour_is_kept_and_no_more() {
         let start = Instant::now();
         let mut history = History::since(start);
-        read(&mut history, start, (1..=4000).map(|n| n * 500));
+        read(&mut history, start, (1..=8000).map(|n| n * 500));
         let now = history.last().unwrap();
-        assert_eq!(now, seconds(2000));
+        assert_eq!(now, seconds(4000));
         let overview = Overview {
             history: history.readings.clone(),
             history_now: now,
             ..Overview::default()
         };
-        assert_eq!(overview.lately().count(), 1201);
-        assert_eq!(overview.lately().next().unwrap().at, seconds(1400));
+        for (pace, minutes) in Pace::ALL.into_iter().zip([2, 5, 10, 30]) {
+            let lately = || overview.lately(pace.span());
+            assert_eq!(lately().count(), minutes * 120 + 1);
+            let first = lately().next().unwrap().at;
+            assert_eq!(first, now - seconds(minutes as u64 * 60));
+        }
         // A little more, for a curve that moves on.
-        assert_eq!(history.readings[0].at, now - SPAN - LEAVING);
+        assert_eq!(history.readings[0].at, now - KEPT - LEAVING);
         // Nothing of the past comes back.
-        history.push(start, usage(9.), seconds(1), NetRead::Unknown);
+        history.push(start, usage(9.), seconds(1), seconds(1), NetRead::Unknown);
         assert_eq!(history.last(), Some(now));
     }
 
     #[test]
-    fn the_network_stands_until_the_next_report_and_is_then_of_all_that_time() {
+    fn the_network_stands_until_the_next_report_and_no_reading_changes() {
         let start = Instant::now();
         let mut history = History::since(start);
-        let net = |up| Net { up, down: 0 };
-        let mut push = |at, net| history.push(start + seconds(at), usage(1.), seconds(1), net);
-        push(1, NetRead::Awaited);
-        push(2, NetRead::New(net(5), seconds(1)));
-        push(3, NetRead::Awaited);
-        push(4, NetRead::Awaited);
-        let ups = |history: &History| -> Vec<Option<u64>> {
-            let nets = history.readings.iter().map(|of| of.usage.net);
-            nets.map(|net| net.map(|net| net.up)).collect()
-        };
-        // Not known yet, and then as it was last.
-        assert_eq!(ups(&history), [None, Some(5), Some(5), Some(5)]);
-        let mut push = |at, net| history.push(start + seconds(at), usage(1.), seconds(1), net);
-        push(5, NetRead::New(net(9), seconds(3)));
-        push(6, NetRead::Awaited);
-        assert_eq!(
-            ups(&history),
-            [None, Some(5), Some(9), Some(9), Some(9), Some(9)]
-        );
-        // No report came, or some of it was lost.
-        history.push(start + seconds(7), usage(1.), seconds(1), NetRead::Unknown);
-        assert_eq!(
-            ups(&history),
-            [None, Some(5), Some(9), Some(9), Some(9), None, None]
-        );
+        let net = |up| NetRead::New(Net { up, down: 0 });
+        let reads = [
+            (NetRead::Awaited, None),
+            (net(5), Some(5)),
+            (NetRead::Awaited, Some(5)),
+            (net(9), Some(9)),
+            (NetRead::Awaited, Some(9)),
+            (NetRead::Unknown, None),
+            (NetRead::Awaited, None),
+        ];
+        for (ix, (read, _)) in reads.into_iter().enumerate() {
+            let at = start + seconds(ix as u64 + 1);
+            history.push(at, usage(1.), seconds(1), seconds(1), read);
+            let ups = history
+                .readings
+                .iter()
+                .map(|of| of.usage.net.map(|net| net.up));
+            assert!(ups.eq(reads[..=ix].iter().map(|(_, up)| *up)), "{ix}");
+        }
     }
 
     #[test]
@@ -572,10 +575,8 @@ mod tests {
             marks.map(|mark| mark.at).collect()
         };
         assert_eq!(marks(seconds(12)), [millis(1300), seconds(11)]);
-        // None is later than what is shown as now.
-        assert_eq!(marks(seconds(10)), [millis(1300), seconds(10)]);
-        assert_eq!(marks(seconds(602)), [seconds(11)]);
-        assert_eq!(marks(seconds(612)), []);
+        assert_eq!(marks(seconds(1802)), [seconds(11)]);
+        assert_eq!(marks(seconds(1812)), []);
     }
 
     #[test]

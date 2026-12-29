@@ -1166,6 +1166,28 @@ fn a_reading_is_drawn_only_where_it_shows_something_new(cx: &mut TestAppContext)
     run.click(cx, "현황");
     assert_eq!(now(cx), last);
     assert!(last.is_some_and(|cpu| cpu > 3.0), "{last:?}");
+
+    // Home shows the players and the memory, and that to a tenth.
+    run.click(cx, "홈");
+    let read = |cx: &mut TestAppContext, cpu: f32, memory_mb: u32| {
+        let before = told.get();
+        let usage = Usage {
+            cpu,
+            memory_mb,
+            net: None,
+        };
+        let overview = Overview {
+            usage: Some(usage),
+            ..Overview::default()
+        };
+        run.backend.set_overview(OAK, overview);
+        cx.run_until_parked();
+        told.get() - before
+    };
+    assert_eq!(read(cx, 1.0, 2048), 1);
+    assert_eq!(read(cx, 9.0, 2048), 0, "the processor");
+    assert_eq!(read(cx, 9.0, 2050), 0, "too little to see");
+    assert_eq!(read(cx, 9.0, 3072), 1);
 }
 
 #[gpui_kit::test]

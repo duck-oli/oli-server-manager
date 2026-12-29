@@ -15,7 +15,7 @@
 //! These are on the page of performance: `--demo started`, whose server was
 //! started half a minute ago; `--demo pointed`, where the mouse is on the curve of
 //! the CPU; and `--demo live-0.5s`, `-1s`, `-2s` and `-5s`, whose server has been
-//! read at that pace for ten minutes and goes on to be, and `--demo live-mixed`,
+//! read at that pace for half an hour and goes on to be, and `--demo live-mixed`,
 //! where the pace was changed twice in that time. `--demo live-overview-1s` and so on
 //! are the same on the overview.
 //!
@@ -581,7 +581,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     };
     let backend = Rc::new(backend);
     // How long there is between two readings of a server that is read anew.
-    let pace = live_paces(variant).last().copied();
+    let pace = live_paces(variant).last().map(|pace| pace.interval());
     let pointed = variant == "pointed";
     let performance =
         (pace.is_some() && !variant.contains("overview")) || pointed || variant == "started";
@@ -939,10 +939,10 @@ fn keep_moving(moves: Moves, model: &Entity<AppModel>, cx: &mut App) {
 
 /// How long there is between two readings of a `--demo live-*` variant, one after the
 /// other where that was changed.
-fn live_paces(variant: &str) -> Vec<Duration> {
+fn live_paces(variant: &str) -> Vec<Pace> {
     let named = |pace: &str| {
-        let mut paces = Pace::ALL.into_iter().map(Pace::interval);
-        paces.find(|of| format!("{}s", of.as_secs_f32()) == pace)
+        let mut paces = Pace::ALL.into_iter();
+        paces.find(|of| format!("{}s", of.interval().as_secs_f32()) == pace)
     };
     match variant.strip_prefix("live-") {
         Some("mixed") => ["5s", "0.5s", "1s"].into_iter().filter_map(named).collect(),

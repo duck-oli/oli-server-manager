@@ -11,7 +11,7 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, Window, base::Button, component::input::InputEvent,
     div, img, prelude::FluentBuilder as _,
 };
-use mcsm_core::{layout::Item, run::RunState};
+use mcsm_core::{layout::Item, metrics::Overview, run::RunState};
 use mcsm_ui::{
     BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, focus_mark,
     icon, icon_button, keyed_focus, segmented, status_dot, text_input,
@@ -208,13 +208,11 @@ impl RowData {
         };
 
         let running = matches!(state, Some(RunState::Running { .. }));
-        let players = running
-            .then_some(&view.overview.players)
-            .and_then(|p| (p.max > 0).then(|| format!("{} / {}", p.online, p.max)));
-        let memory = running
-            .then_some(view.overview.usage)
-            .flatten()
-            .map(|usage| format!("{:.1} GB", usage.memory_mb as f32 / 1024.));
+        let (players, memory) = if running {
+            shown_of(&view.overview)
+        } else {
+            Default::default()
+        };
 
         let action = if removing {
             let idle = state
@@ -298,6 +296,14 @@ enum Section {
         name: String,
         rows: Vec<RowData>,
     },
+}
+
+/// What a row says of a server that runs: who is there and its memory.
+pub(crate) fn shown_of(overview: &Overview) -> (Option<String>, Option<String>) {
+    let players = &overview.players;
+    let players = (players.max > 0).then(|| format!("{} / {}", players.online, players.max));
+    let memory = overview.usage.map(|usage| usage.memory_mb as f32 / 1024.);
+    (players, memory.map(|memory| format!("{memory:.1} GB")))
 }
 
 impl HomePage {

@@ -371,6 +371,8 @@ pub mod size {
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);
     pub const CURVE_LINE: Pixels = px(2.);
+    /// How wide a part of a curve is that has one mean, where values are close.
+    pub const CURVE_COLUMN: Pixels = px(5.);
     /// The value now, or the one under the mouse.
     pub const CURVE_DOT: Pixels = px(9.);
     /// A value with a gap on both sides, which no line can show.
@@ -719,6 +721,9 @@ pub mod size {
 
 /// Below a curve, in `color::BAR`.
 pub const CURVE_FILL_OPACITY: f32 = 0.18;
+/// Between the lowest and the highest value around a curve that is their mean, in the
+/// color of its line.
+pub const CURVE_BAND_OPACITY: f32 = 0.35;
 /// Below a curve where it is too high, in `color::WAIT`.
 pub const CURVE_FILL_HIGH_OPACITY: f32 = 0.42;
 

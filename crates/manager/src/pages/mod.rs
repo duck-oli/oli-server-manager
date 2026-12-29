@@ -1,7 +1,7 @@
 //! One file per page. The shell draws the title and the server's buttons; the
 //! page draws what is below.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Div, Entity, InteractiveElement as _, IntoElement,
@@ -291,15 +291,29 @@ pub(crate) fn said_of_locked(rights: Need, locked: &str) -> Option<SharedString>
     }
 }
 
-/// The readings of a server as a curve shows them, of each what `value` tells.
-pub(crate) fn past(overview: &Overview, value: impl Fn(Usage) -> Option<f32>) -> Past {
+/// The readings of a server as a curve of the last `span` shows them, of each what
+/// `value` tells. The points are those of the history, at the same places.
+pub(crate) fn past(
+    overview: &Overview,
+    span: Duration,
+    value: impl Fn(Usage) -> Option<f32>,
+) -> Past {
     let point = |of: &Reading| CurvePoint {
         at: of.at.as_secs_f64(),
         value: value(of.usage),
         after_gap: of.after_gap,
     };
-    let now = overview.history_now.as_secs_f64();
-    Past::new(now, overview.history.iter().map(point))
+    let now = overview.history_now;
+    // Until the next reading comes the last one stands.
+    let last = overview.history.last();
+    let held = last.filter(|last| overview.history_holds && last.at < now);
+    let held = held.map(|last| Reading {
+        at: now,
+        after_gap: false,
+        ..*last
+    });
+    let points = overview.history.iter().chain(&held).map(point);
+    Past::new(now.as_secs_f64(), span.as_secs_f64(), points)
 }
 
 /// When something was that is pointed at, or `None` if that is now.

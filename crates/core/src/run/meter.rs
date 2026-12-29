@@ -23,14 +23,38 @@ use super::log::LogEvent;
 use super::preflight::AtStart;
 use super::process::{Process, awake, processors};
 use super::slot::{Shared, Slot};
-use crate::metrics::{FolderSize, History, MarkKind, NetRead, Overview, Space, Usage, cpu_share};
+use crate::metrics::{
+    FolderSize, History, KEPT, MarkKind, NetRead, Overview, Space, Usage, cpu_share,
+};
 use crate::net_agent::{Counted, NetAgent, NetState, NoNet, net_since};
 use crate::ping::{self, Players};
 
 /// How many names are kept, whatever the log says.
 const MAX_NAMES: usize = 1000;
 
+/// A moment, by the clock that goes on while the PC sleeps and by how long it has been
+/// awake, as `awake` counts it.
+#[derive(Clone, Copy)]
+struct Moment {
+    at: Instant,
+    awake: Option<u64>,
+}
+
+impl Moment {
+    fn now() -> Moment {
+        Moment {
+            at: Instant::now(),
+            awake: awake(),
+        }
+    }
+}
+
+type Clock = dyn Fn() -> Moment + Send + Sync;
+
 pub(super) struct Meter {
+    clock: Box<Clock>,
+    /// Whether the drive is being asked for its room.
+    asking_drive: AtomicBool,
     /// Held for a moment only: the server's output is read by someone who needs it.
     state: Mutex<State>,
     /// Woken when there is a reason to look at once.
@@ -43,9 +67,13 @@ struct State {
     history: History,
     /// How often it is read now.
     pace: Duration,
+    /// The longest `pace` there was since the last reading.
+    slowest: Duration,
     usage: Option<Usage>,
     /// The PC's time awake, as `awake` counts it, when `usage` was read.
     awake_at_read: Option<u64>,
+    /// The latest moment of this run that was told of.
+    told: Duration,
     space: Space,
     run: Option<Run>,
     /// When someone was on it last, unless someone is.
@@ -149,7 +177,13 @@ impl Attendance {
 
 impl Meter {
     pub(super) fn new() -> Meter {
+        Meter::with_clock(Box::new(Moment::now))
+    }
+
+    fn with_clock(clock: Box<Clock>) -> Meter {
         Meter {
+            clock,
+            asking_drive: AtomicBool::new(false),
             state: Mutex::default(),
             woken: Condvar::new(),
             overview: watch::Sender::new(Overview::default()),
@@ -169,7 +203,9 @@ impl Meter {
         net: Result<NetAgent, NoNet>,
     ) -> u64 {
         let mut state = self.lock();
-        state.history = History::since(Instant::now());
+        state.history = History::since((self.clock)().at);
+        state.told = Duration::ZERO;
+        state.slowest = state.pace;
         state.usage = None;
         state.counted.get_or_insert_with(Instant::now);
         state.runs += 1;
@@ -182,7 +218,7 @@ impl Meter {
             settings,
             net,
         });
-        self.publish(&state);
+        self.publish(&mut state);
         self.wake(state);
         number
     }
@@ -197,9 +233,9 @@ impl Meter {
         let run = state.run.take();
         state.usage = None;
         if crashed {
-            state.history.mark(Instant::now(), MarkKind::Crashed);
+            state.history.mark((self.clock)().at, MarkKind::Crashed);
         }
-        self.publish(&state);
+        self.publish(&mut state);
         self.wake(state);
         drop(run);
     }
@@ -209,8 +245,8 @@ impl Meter {
         let mut state = self.lock();
         state
             .history
-            .mark(Instant::now(), MarkKind::Backup { manual });
-        self.publish(&state);
+            .mark((self.clock)().at, MarkKind::Backup { manual });
+        self.publish(&mut state);
     }
 
     /// What was last heard of the network of the process.
@@ -237,9 +273,11 @@ impl Meter {
         }
         state.note_who_left(|run| run.attendance.heard(&event));
         if let LogEvent::Joined(name) = event {
-            state.history.mark(Instant::now(), MarkKind::Joined(name));
+            state
+                .history
+                .mark((self.clock)().at, MarkKind::Joined(name));
         }
-        self.publish(&state);
+        self.publish(&mut state);
     }
 
     /// The process was asked who is there. `None` if it gave no answer.
@@ -247,15 +285,16 @@ impl Meter {
         let mut state = self.lock();
         if state.run_of(process).is_some() {
             state.note_who_left(|run| run.attendance.answer = answer);
-            self.publish(&state);
+            self.publish(&mut state);
         }
     }
 
-    /// The process was found to have used this over the time `over`, and the PC to
-    /// have so much memory left.
+    /// The process was found at `read` to have used this over the time `over`, and the
+    /// PC to have so much memory left.
     fn used(
         &self,
         process: &Arc<Process>,
+        read: Moment,
         usage: Usage,
         over: Duration,
         net: NetRead,
@@ -263,30 +302,45 @@ impl Meter {
     ) {
         let mut state = self.lock();
         if state.run_of(process).is_some() {
-            state.history.push(Instant::now(), usage, over, net);
+            let pace = state.slowest;
+            state.slowest = state.pace;
+            state.history.push(read.at, usage, over, pace, net);
             state.usage = state.history.readings().last().map(|last| last.usage);
-            state.awake_at_read = awake();
+            state.awake_at_read = read.awake;
             let free = &mut state.space.pc_memory_free_mb;
             *free = memory_mb.unwrap_or(*free);
-            self.publish(&state);
+            self.publish_at(&mut state, read);
         }
     }
 
     /// It is read this often from now on.
     fn is_read_every(&self, pace: Duration) {
-        self.lock().pace = pace;
+        let mut state = self.lock();
+        state.pace = pace;
+        state.slowest = state.slowest.max(pace);
+    }
+
+    /// The server is gone from the list, and nothing of it is kept.
+    pub(super) fn forget(&self) {
+        let mut state = self.lock();
+        if state.run.is_none() {
+            state.history = History::default();
+            state.told = Duration::ZERO;
+            state.space = Space::default();
+            self.publish(&mut state);
+        }
     }
 
     /// Whether the curve of a server that is off still has something to show, which
     /// goes on to the left.
     fn flows(&self) -> bool {
         let overview = self.overview.borrow();
-        overview.lately().next().is_some() || !overview.marks.is_empty()
+        overview.lately(KEPT).next().is_some() || !overview.marks.is_empty()
     }
 
     /// Tells how it is by now.
     fn go_on(&self) {
-        self.publish(&self.lock());
+        self.publish(&mut self.lock());
     }
 
     /// Whether someone is told how it is.
@@ -299,14 +353,20 @@ impl Meter {
         self.wake(self.lock());
     }
 
-    /// Takes the room there is. What cannot be told stays as it was.
-    fn has_room(&self, memory_mb: Option<u32>, drive: Option<u64>) {
+    /// Takes how much memory the PC has left, or keeps what it was.
+    fn has_memory(&self, memory_mb: Option<u32>) {
         let mut state = self.lock();
         let space = &mut state.space;
         space.pc_memory_free_mb = memory_mb.unwrap_or(space.pc_memory_free_mb);
-        space.drive_free = drive.or(space.drive_free);
-        // Also when neither has changed: time goes on.
-        self.publish(&state);
+        // Also when that has not changed: time goes on.
+        self.publish(&mut state);
+    }
+
+    /// Takes the room there is on its drive, or keeps what it was.
+    fn has_drive(&self, drive: Option<u64>) {
+        let mut state = self.lock();
+        state.space.drive_free = drive.or(state.space.drive_free);
+        self.publish(&mut state);
     }
 
     /// Its folder is to be counted from now on.
@@ -317,7 +377,7 @@ impl Meter {
     pub(super) fn counted(&self, folder: FolderSize) {
         let mut state = self.lock();
         state.space.folder = folder;
-        self.publish(&state);
+        self.publish(&mut state);
     }
 
     /// Those the log of the server has said to be there.
@@ -430,31 +490,34 @@ impl Meter {
 
     /// Tells the watchers how it is now, if that is new. Under the lock, so that
     /// the last to change something also tells it last.
-    fn publish(&self, state: &State) {
-        let now = Instant::now();
+    fn publish(&self, state: &mut State) {
+        self.publish_at(state, (self.clock)());
+    }
+
+    fn publish_at(&self, state: &mut State, now: Moment) {
+        // What was told of is not taken back, whoever comes with an earlier moment.
+        state.told = state.told.max(state.history.time(now.at));
+        let state = &*state;
         let run = state.run.as_ref();
         let history = &state.history;
         // Windows counts it in units of 100 ns.
         let awake = state
             .awake_at_read
-            .zip(awake())
+            .zip(now.awake)
             .map(|(then, now)| Duration::from_nanos(now.saturating_sub(then).saturating_mul(100)));
         // Until the next reading comes, that of now is the last there was.
-        let is_read = run.is_some()
+        let history_holds = run.is_some()
             && state.usage.is_some()
-            && awake.is_some_and(|awake| history.is_up_to_date(now, state.pace, awake));
-        let history_now = history
-            .last()
-            .filter(|_| is_read)
-            .unwrap_or_else(|| history.time(now));
+            && awake.is_some_and(|awake| history.is_up_to_date(now.at, state.slowest, awake));
         let overview = Overview {
             run: run.map(|run| run.number),
             usage: state.usage,
             space: state.space,
             history: history.readings().clone(),
-            marks: history.marks(history_now),
+            marks: history.marks(state.told),
             history_run: state.runs,
-            history_now,
+            history_now: state.told,
+            history_holds,
             players: run.map_or_else(Players::default, |run| run.attendance.players()),
             net: run.map_or(NetState::Waiting, |run| match &run.net {
                 Ok(net) => *net.state().borrow(),
@@ -507,7 +570,7 @@ pub(super) fn overview(slot: &Arc<Slot>) -> watch::Receiver<Overview> {
             count(slot);
         }
         // It may be long since anyone told how it is.
-        meter.publish(&meter.lock());
+        meter.publish(&mut meter.lock());
         look_after(slot);
         meter.wake_up();
     }
@@ -567,6 +630,8 @@ fn keep_looking(slot: &Arc<Slot>) {
         });
         let interval = shared.interval_of(&slot.id);
         meter.is_read_every(interval);
+        // Asked for once a round, whatever is due in it.
+        let mut memory = None;
         // A new process is read at once, to have something to compare with.
         if let Some((process, ..)) = &target
             && (last.is_none() || is_due(read, interval))
@@ -580,8 +645,8 @@ fn keep_looking(slot: &Arc<Slot>) {
                         if let Some((usage, over)) = look.since(before) {
                             look.net = before.net;
                             let net = net_since(&mut look.net, counted, Instant::now());
-                            let free = (shared.free_memory_mb)();
-                            meter.used(process, usage, over, net, free);
+                            let free = *memory.get_or_insert_with(|| (shared.free_memory_mb)());
+                            meter.used(process, look.read, usage, over, net, free);
                             last = Some((process.clone(), look));
                         }
                     }
@@ -609,9 +674,10 @@ fn keep_looking(slot: &Arc<Slot>) {
                 count(slot);
             }
 
-            // One that hangs holds up only what is shown of the servers on it.
-            let drive = dir.and_then(|dir| (shared.free_disk)(&dir));
-            meter.has_room((shared.free_memory_mb)(), drive);
+            meter.has_memory(memory.unwrap_or_else(|| (shared.free_memory_mb)()));
+            if let Some(dir) = dir {
+                ask_drive(slot, dir);
+            }
 
             if is_other {
                 asking = Arc::default();
@@ -643,24 +709,52 @@ fn keep_looking(slot: &Arc<Slot>) {
     }
 }
 
+/// Asks for the room on the drive of `dir`, unless that is being asked for: one that
+/// hangs or has to wake up holds up nothing but itself.
+fn ask_drive(slot: &Arc<Slot>, dir: PathBuf) {
+    if slot.meter.asking_drive.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let of = slot.clone();
+    let asks = spawn(format!("drive of {}", slot.id), move || {
+        let free = (of.shared.free_disk)(&dir);
+        of.meter.asking_drive.store(false, Ordering::SeqCst);
+        of.meter.has_drive(free);
+    });
+    if !asks {
+        slot.meter.asking_drive.store(false, Ordering::SeqCst);
+    }
+}
+
 fn ask_who_is_there(slot: &Slot, process: &Arc<Process>, address: SocketAddr) {
     let listened = slot.starts_at(process, address);
-    let answer = ask(&mut None, address);
-    // One that has ended since did not give it, or is not there any more.
-    if !process.has_ended() {
-        let answers = answer.is_some();
-        slot.meter.answered(process, answer.flatten());
-        // It may have gone unnoticed that it is ready.
-        if listened {
-            slot.look_if_ready(process, address, answers);
-        }
+    let Some(answer) = while_there(process, || ask(&mut None, address)) else {
+        return;
+    };
+    slot.meter.answered(process, answer.clone().flatten());
+    // It may have gone unnoticed that it is ready.
+    if listened {
+        slot.look_if_ready(process, address, answer.is_some());
     }
+}
+
+/// What `ask` gives, if the process is there before and after: another one may listen
+/// where it did, and what that says is not its own.
+fn while_there<T>(process: &Process, ask: impl FnOnce() -> T) -> Option<T> {
+    if process.has_ended() {
+        return None;
+    }
+    let answer = ask();
+    (!process.has_ended()).then_some(answer)
 }
 
 /// What a process had used at one moment.
 struct Look {
     computed: u64,
     memory: u64,
+    /// When the two were read.
+    read: Moment,
+    /// Its time awake.
     at: u64,
     /// Up to which report the network has been told of.
     net: Option<Counted>,
@@ -668,10 +762,13 @@ struct Look {
 
 impl Look {
     fn at(process: &Process) -> Option<Look> {
+        let (computed, memory) = (process.computed().ok()?, process.memory().ok()?);
+        let read = Moment::now();
         Some(Look {
-            computed: process.computed().ok()?,
-            memory: process.memory().ok()?,
-            at: awake()?,
+            computed,
+            memory,
+            read,
+            at: read.awake?,
             net: None,
         })
     }
@@ -854,79 +951,189 @@ mod tests {
         Duration::from_millis(millis)
     }
 
-    /// A meter whose process began `ago` milliseconds ago, is read every `pace` and
-    /// was read at these times since then. The PC has been awake for `awake_since` ms
-    /// of the time since the last reading.
-    fn read(ago: u64, pace: u64, readings: &[u64], awake_since: u64) -> (Meter, Arc<Process>) {
-        let process = own_process();
-        let meter = Meter::new();
-        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
-        {
-            let mut state = meter.lock();
-            let start = Instant::now() - millis(ago);
-            state.history = History::since(start);
-            state.pace = millis(pace);
-            let mut last = 0;
-            for &at in readings {
-                let over = millis(at - last);
-                let read = usage(at as f32);
-                let at_then = start + millis(at);
-                state.history.push(at_then, read, over, NetRead::Unknown);
-                state.usage = Some(read);
-                last = at;
+    /// A clock that stands until the test sets it, in milliseconds since it was made.
+    #[derive(Clone)]
+    struct Hands {
+        start: Instant,
+        /// The time, and how much of it the PC slept.
+        now: Arc<Mutex<(u64, u64)>>,
+    }
+
+    impl Hands {
+        fn moment(&self) -> Moment {
+            let (now, slept) = *self.now.lock().unwrap();
+            Moment {
+                at: self.start + millis(now),
+                // Windows counts it in units of 100 ns.
+                awake: Some((now - slept) * 10_000),
             }
-            // Windows counts it in units of 100 ns.
-            state.awake_at_read = awake().map(|now| now - awake_since * 10_000);
         }
-        meter.has_room(Some(1024), None);
-        (meter, process)
+
+        fn set(&self, now: u64) {
+            self.now.lock().unwrap().0 = now;
+        }
+
+        /// The PC sleeps until `now`.
+        fn sleep_until(&self, now: u64) {
+            let mut hands = self.now.lock().unwrap();
+            hands.1 += now - hands.0;
+            hands.0 = now;
+        }
+    }
+
+    /// A meter whose process begins at 0, read every `pace`.
+    fn begun(pace: u64) -> (Meter, Arc<Process>, Hands) {
+        let hands = Hands {
+            start: Instant::now(),
+            now: Arc::default(),
+        };
+        let clock = hands.clone();
+        let meter = Meter::with_clock(Box::new(move || clock.moment()));
+        let process = own_process();
+        meter.is_read_every(millis(pace));
+        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
+        (meter, process, hands)
+    }
+
+    /// The process is read at `at`, over the time `over`.
+    fn read(meter: &Meter, process: &Arc<Process>, hands: &Hands, at: u64, over: u64) {
+        hands.set(at);
+        let usage = usage(at as f32);
+        let read = hands.moment();
+        meter.used(process, read, usage, millis(over), NetRead::Unknown, None);
     }
 
     #[test]
-    fn the_last_reading_is_that_of_now_until_the_next_comes() {
-        for (ago, pace, readings) in [
-            (1_400, 500, [500, 1_000]),
-            // Later than its pace, by a little.
-            (2_600, 500, [500, 1_000]),
-            (6_000, 5_000, [500, 1_000]),
-        ] {
-            let (meter, process) = read(ago, pace, &readings, ago - 1_000);
-            let now = shown(&meter);
-            assert_eq!(now.history_now, millis(1_000), "{ago}");
-            assert_eq!(now.history.last().unwrap().usage, usage(1_000.));
+    fn the_last_reading_stands_until_the_next_is_overdue() {
+        for (pace, held, overdue) in [(500, 2_990, 3_010), (5_000, 11_990, 12_010)] {
+            let (meter, process, hands) = begun(pace);
+            read(&meter, &process, &hands, 1_000, 1_000);
+            assert_eq!(shown(&meter).history_now, millis(1_000));
+            for (at, holds) in [(held, true), (overdue, false)] {
+                hands.set(at);
+                meter.has_memory(None);
+                let now = shown(&meter);
+                assert_eq!((now.history_now, now.history_holds), (millis(at), holds));
+            }
             // Without the process that time is empty.
+            read(&meter, &process, &hands, 13_000, 500);
+            assert!(shown(&meter).history_holds);
             meter.end(&process, false);
-            assert!(shown(&meter).history_now >= millis(ago), "{ago}");
+            assert!(!shown(&meter).history_holds);
         }
-    }
-
-    #[test]
-    fn a_reading_that_is_overdue_leaves_its_time_empty() {
-        let (meter, _process) = read(9_000, 500, &[500, 1_000], 8_000);
-        assert!(shown(&meter).history_now >= millis(9_000));
     }
 
     #[test]
     fn a_sleep_since_the_last_reading_is_a_gap() {
-        // Read a second after the start and awake for a tenth of one since.
-        let (meter, _process) = read(4_000, 5_000, &[1_000], 100);
-        assert!(shown(&meter).history_now >= millis(4_000));
+        let (meter, process, hands) = begun(5_000);
+        read(&meter, &process, &hands, 1_000, 1_000);
+        hands.sleep_until(4_000);
+        meter.has_drive(None);
+        assert!(!shown(&meter).history_holds);
+    }
+
+    /// Whatever asks for it, also when it is read less often from then on.
+    #[test]
+    fn the_right_edge_never_goes_back() {
+        let (meter, process, hands) = begun(500);
+        read(&meter, &process, &hands, 1_000, 1_000);
+        let mut last = Duration::ZERO;
+        let mut check = |at: u64| {
+            let now = shown(&meter).history_now;
+            assert!(now >= last && now == millis(at), "{now:?} after {last:?}");
+            last = now;
+        };
+        hands.set(4_000);
+        meter.has_drive(Some(7));
+        check(4_000);
+        meter.is_read_every(millis(5_000));
+        hands.set(4_200);
+        meter.heard(&process, joined("a"));
+        check(4_200);
+        hands.set(4_300);
+        meter.backed_up(true);
+        check(4_300);
+        // A reading whose counters were read before something else was told.
+        let read = Moment {
+            at: hands.start + millis(4_250),
+            awake: Some(42_500_000),
+        };
+        let over = millis(3_250);
+        meter.used(&process, read, usage(5.), over, NetRead::Unknown, None);
+        check(4_300);
+        assert_eq!(shown(&meter).history[1].at, millis(4_250));
     }
 
     #[test]
-    fn what_happens_between_two_readings_is_marked_at_the_last_until_the_next() {
-        let (meter, process) = read(1_300, 500, &[500, 1_000], 300);
+    fn a_mark_stands_at_its_time_from_the_first() {
+        let (meter, process, hands) = begun(5_000);
+        read(&meter, &process, &hands, 1_000, 1_000);
+        hands.set(4_000);
         meter.heard(&process, joined("a"));
-        let now = shown(&meter);
-        assert_eq!(now.marks[0].at, now.history_now);
-        meter.used(&process, usage(1.), millis(300), NetRead::Unknown, None);
-        let next = shown(&meter);
-        assert!(next.marks[0].at > now.history_now && next.marks[0].at <= next.history_now);
+        assert_eq!(shown(&meter).marks[0].at, millis(4_000));
+        assert!(shown(&meter).history_holds);
+        read(&meter, &process, &hands, 6_000, 5_000);
+        assert_eq!(shown(&meter).marks[0].at, millis(4_000));
+    }
+
+    /// Each reading is judged by the slowest pace there was since the one before.
+    #[test]
+    fn a_change_of_the_pace_is_no_gap() {
+        let (meter, process, hands) = begun(5_000);
+        read(&meter, &process, &hands, 1_000, 1_000);
+        meter.is_read_every(millis(500));
+        read(&meter, &process, &hands, 5_000, 4_000);
+        read(&meter, &process, &hands, 5_500, 500);
+        // Missed, though the PC was awake.
+        read(&meter, &process, &hands, 8_500, 3_000);
+        let gaps: Vec<bool> = shown(&meter)
+            .history
+            .iter()
+            .map(|of| of.after_gap)
+            .collect();
+        assert_eq!(gaps, [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_server_that_is_removed_leaves_no_history() {
+        let (meter, process, hands) = begun(500);
+        read(&meter, &process, &hands, 1_000, 1_000);
+        meter.backed_up(true);
+        // Not while it runs.
+        meter.forget();
+        assert_eq!(shown(&meter).history.len(), 1);
+        meter.end(&process, false);
+        meter.forget();
+        let left = shown(&meter);
+        assert!(left.history.is_empty() && left.marks.is_empty());
+    }
+
+    #[test]
+    fn a_process_that_has_ended_is_not_asked() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Process::open(child.id(), false).unwrap().unwrap();
+        assert_eq!(while_there(&process, || 1), Some(1));
+        let mut asked = false;
+        // It ends while it is asked.
+        let answer = while_there(&process, || {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        });
+        assert_eq!(answer, None);
+        assert_eq!(while_there(&process, || asked = true), None);
+        assert!(!asked);
     }
 
     #[test]
     fn a_run_begins_the_history_anew() {
-        let (meter, process) = read(45_000, 1_000, &[1_000, 2_000], 43_000);
+        let (meter, process, hands) = begun(1_000);
+        read(&meter, &process, &hands, 1_000, 1_000);
+        read(&meter, &process, &hands, 2_000, 1_000);
         meter.heard(&process, joined("a"));
         meter.end(&process, true);
         meter.backed_up(true);
@@ -940,12 +1147,12 @@ mod tests {
         assert!(begun.history.is_empty());
         assert_eq!(begun.marks, []);
         assert!(begun.history_run > stopped.history_run);
-        assert!(begun.history_now < millis(10_000));
+        assert_eq!(begun.history_now, Duration::ZERO);
 
-        meter.used(&process, usage(90.), millis(1_000), NetRead::Unknown, None);
+        read(&meter, &process, &hands, 3_000, 1_000);
         let read = shown(&meter);
         assert_eq!(read.history.len(), 1);
-        assert_eq!(read.history[0].usage, usage(90.));
+        assert_eq!(read.history[0].usage, usage(3_000.));
     }
 
     #[test]
@@ -954,7 +1161,15 @@ mod tests {
         let meter = Meter::new();
         meter.begin(&first, Path::new("."), settings(), Err(NoNet::Failed));
         meter.begin(&second, Path::new("."), settings(), Err(NoNet::Failed));
-        meter.used(&first, usage(90.), millis(1_000), NetRead::Unknown, None);
+        let read = Moment::now();
+        meter.used(
+            &first,
+            read,
+            usage(90.),
+            millis(1_000),
+            NetRead::Unknown,
+            None,
+        );
         let overview = shown(&meter);
         assert!(overview.history.is_empty());
         assert_eq!(overview.usage, None);
@@ -962,14 +1177,18 @@ mod tests {
 
     #[test]
     fn the_curve_of_one_that_is_off_flows_until_nothing_is_left() {
-        let (meter, process) = read(4_000, 1_000, &[1_000], 3_000);
+        let (meter, process, hands) = begun(1_000);
+        read(&meter, &process, &hands, 1_000, 1_000);
         meter.end(&process, false);
         assert!(meter.flows());
-        let before = shown(&meter).history_now;
+        hands.set(3_000);
         meter.go_on();
-        assert!(shown(&meter).history_now > before);
-        let (meter, process) = read(700_000, 1_000, &[1_000], 699_000);
-        meter.end(&process, false);
+        assert_eq!(shown(&meter).history_now, millis(3_000));
+        hands.set(1_801_000);
+        meter.go_on();
+        assert!(meter.flows());
+        hands.set(1_802_000);
+        meter.go_on();
         assert!(!meter.flows());
     }
 }

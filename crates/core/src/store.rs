@@ -110,6 +110,18 @@ impl Pace {
             Pace::FiveSeconds => 5000,
         })
     }
+
+    /// How far back the curves reach at this pace: about as many readings at each, so
+    /// that a line is as calm.
+    pub const fn span(self) -> Duration {
+        let minutes = match self {
+            Pace::HalfSecond => 2,
+            Pace::Second => 5,
+            Pace::TwoSeconds => 10,
+            Pace::FiveSeconds => 30,
+        };
+        Duration::from_secs(minutes * 60)
+    }
 }
 
 impl Serialize for Pace {

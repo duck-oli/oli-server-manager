@@ -2308,9 +2308,11 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         let contents = self.ctx.contents.clone();
+        let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
+            supervisor.removed(&id);
             open_anew(&files, &id);
             // Its folder stays, and may be added again.
             contents.unlist(&id);
@@ -2322,9 +2324,11 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         let contents = self.ctx.contents.clone();
+        let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.trash(&id)?;
+            supervisor.removed(&id);
             open_anew(&files, &id);
             contents.forget(&id);
             Ok(())
