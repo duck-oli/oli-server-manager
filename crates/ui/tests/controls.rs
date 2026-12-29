@@ -3099,6 +3099,24 @@ fn a_tooltip_stays_away_after_a_click_until_the_pointer_has_left(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_tooltip_stays_away_after_a_key_too_until_the_pointer_has_left(cx: &mut TestAppContext) {
+    let window = tipped(cx);
+    for (tabs, id, key) in [(1, "more", "enter"), (1, "server-a", "space")] {
+        for _ in 0..tabs {
+            step(cx, window, |window, cx| window.press("tab", cx));
+        }
+        step(cx, window, |window, cx| window.press(key, cx));
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_none(), "{id} used by the keyboard");
+        point_at(cx, window, "away");
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_some(), "{id} come back to");
+        point_at(cx, window, "away");
+        assert!(rested(cx, window).is_none(), "{id} left");
+    }
+}
+
+#[gpui_kit::test]
 fn the_tooltip_of_a_tile_stands_to_its_right(cx: &mut TestAppContext) {
     let window = tipped(cx);
     point_at(cx, window, "server-a");
