@@ -10,6 +10,7 @@ edition = "2024"
 async-trait = "0.1.92"
 # What `rustls` is built with here.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+base64 = "0.22.1"
 bytes = "1.12.2"
 encoding_rs = "0.8.44"
 # The same code that `zip` packs with.
@@ -43,6 +44,8 @@ uuid = { version = "1.30.0", features = ["v4"] }
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_NetworkManagement_WindowsFirewall", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
 wiremock = "0.6.5"
+# Wipes what must stay secret when it is let go.
+zeroize = "1.9.2"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Dependencies are not stepped into, and their debug data fills the disk.
