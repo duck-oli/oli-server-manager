@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    content::{ItemId, Kind, Looked, modrinth::What},
+    content::{Edit, ItemId, Kind, Looked, Sha512, modrinth::What},
     jobs::JobState,
     model::{ArclightLoader, ServerKind},
     packs::{Inside, Pack, PackChanged, Read, Source},
@@ -24,7 +24,7 @@ use mcsm_core::{
     web_files::WebFile,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, Backend as _, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     explain, open_main_window,
 };
@@ -313,6 +313,8 @@ fn pack(name: &str, kind: ServerKind, game: &str, mods: usize, bytes: u64) -> Pa
         mods,
         bytes,
         left_out: Vec::new(),
+        curseforge: false,
+        seen: None,
     }
 }
 
@@ -448,6 +450,55 @@ fn a_file_of_my_pc_makes_a_server_or_says_why_not(cx: &mut TestAppContext) {
     assert_eq!(
         request.source,
         Source::File(PathBuf::from("D:\\packs\\SkyVillage-Server.zip"))
+    );
+}
+
+#[gpui_kit::test]
+fn a_pack_file_that_is_another_by_then_is_looked_at_anew(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let file = PathBuf::from("D:\\packs\\SkyVillage.mrpack");
+    let looked = |mods: usize, seen: u8| {
+        let mut pack = pack("Sky Village", ServerKind::Fabric, "1.21.1", mods, 1 << 20);
+        pack.seen = Some(Sha512([seen; 64]));
+        Ok(Read::Pack(pack))
+    };
+    run.backend.set_pack_read(looked(5, 1));
+    run.pick_file(cx, "D:\\packs\\SkyVillage.mrpack");
+    run.make(cx);
+    // What is asked for is the very file that was looked at.
+    let first = run.backend.pack_requests().pop().unwrap();
+    assert_eq!(
+        first.source,
+        Source::Looked {
+            file: file.clone(),
+            sha512: Sha512([1; 64]),
+        }
+    );
+
+    // Another by the time it is made: nothing is made, and it is looked at anew.
+    run.backend.set_pack_read(looked(9, 2));
+    let job = job_of(&run.backend);
+    let changed = Error::Changed {
+        name: "SkyVillage.mrpack".to_string(),
+    };
+    run.backend.fail_job(job, changed);
+    cx.run_until_parked();
+    assert_eq!(
+        run.backend.pack_looks().last(),
+        Some(&Source::File(file.clone()))
+    );
+    assert_eq!(run.backend.pack_looks().len(), 2);
+
+    run.click(cx, "고쳐서 다시 만들기");
+    assert!(run.shows(cx, "모드 9개"));
+    run.make(cx);
+    let second = run.backend.pack_requests().pop().unwrap();
+    assert_eq!(
+        second.source,
+        Source::Looked {
+            file,
+            sha512: Sha512([2; 64]),
+        }
     );
 }
 
@@ -826,6 +877,41 @@ fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn kept_files_that_are_others_by_then_are_asked_about_anew(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 1개를 휴지통으로 보낼까요?"));
+
+    // Another came while the question was up.
+    run.backend.set_pack_kept(
+        COBBLE,
+        &["1.8.3/config/old.toml", "1.8.3/config/other.toml"],
+    );
+    run.answer(cx, "휴지통으로 보내기");
+    assert_eq!(run.backend.pack_kept(COBBLE).len(), 2, "none is gone");
+    assert!(run.shows(cx, "보관한 내 파일 2개를 휴지통으로 보낼까요?"));
+    run.answer(cx, "휴지통으로 보내기");
+    assert_eq!(run.backend.pack_kept(COBBLE), Vec::<String>::new());
+}
+
+#[gpui_kit::test]
+fn kept_files_stay_while_the_pack_is_updated(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    backend.hold_pack_updates();
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(!forgot(&run.backend));
+}
+
+#[gpui_kit::test]
 fn the_menu_lists_every_kept_file_and_the_card_those_of_the_update(cx: &mut TestAppContext) {
     let backend = DemoBackend::pack_mockup();
     backend.set_pack_kept(
@@ -1131,6 +1217,26 @@ fn what_waits_is_dropped_before_an_update_only_if_the_user_says_so(cx: &mut Test
         run.backend.pack_agreed(),
         [vec![mcsm_core::core_change::Concern::OlderVersion]]
     );
+}
+
+#[gpui_kit::test]
+fn changes_that_are_others_by_then_are_not_dropped_unasked(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Lithium 켜기");
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다."));
+
+    // Another change is made while the question is up.
+    let other = ItemId::stand_in("mods/겨울도우미.jar");
+    let backend = run.backend.clone();
+    gpui_kit::block_on(backend.change_content(COBBLE, vec![Edit::Off(other)])).unwrap();
+    cx.run_until_parked();
+    run.answer(cx, "버리고 업데이트");
+    assert!(!dropped(&run.backend));
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 2개가 있습니다."));
+    run.answer(cx, "버리고 업데이트");
+    assert!(dropped(&run.backend));
+    assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
 }
 
 #[gpui_kit::test]
@@ -1633,4 +1739,31 @@ fn an_answer_of_an_earlier_question_does_not_count_for_a_new_one(cx: &mut TestAp
         run.answer(cx, "끄고 업데이트");
         assert_eq!(run.backend.pack_updates().len(), 2);
     }
+}
+
+#[gpui_kit::test]
+fn the_rows_of_a_pack_stay_while_another_version_of_it_is_read(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.hold_pack_looks();
+    let run = finding(cx, backend);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.click(cx, "Cobblemon 고르기");
+    run.backend.release_pack_look(0);
+    cx.run_until_parked();
+    run.wait(cx, Duration::from_millis(300));
+    let form =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("pack-form").bounds());
+    let stands = form(cx);
+    run.choose(cx, "모드팩 버전", "1.8.3");
+    for _ in 0..4 {
+        run.wait(cx, Duration::from_millis(50));
+        assert_eq!(form(cx), stands);
+    }
+    assert!(run.shows(cx, "모드팩 파일을 읽는 중"));
+    assert_eq!(run.value(cx, "이름"), "Cobblemon");
+    assert!(run.disabled(cx, "서버 만들기"), "not known yet what of");
+    run.backend.release_pack_look(1);
+    cx.run_until_parked();
+    assert_eq!(form(cx), stands);
+    assert!(!run.disabled(cx, "서버 만들기"));
 }

@@ -12,7 +12,7 @@ use mcsm_core::{
     model::ServerKind,
 };
 use mcsm_ui::{
-    BtnStyle, button, card, keyboard_scroll, progress_bar,
+    BtnStyle, Reveal, button, card, keyboard_scroll, progress_bar, reveal_drawn,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar, with_scrollbar,
 };
@@ -71,7 +71,11 @@ pub fn plain_line(line: &str) -> String {
 }
 
 /// Above the form: the latest server that could not be made, to get back to.
-pub(super) fn failed_note(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Option<Div> {
+pub(super) fn failed_note(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Reveal<()> {
+    reveal_drawn("failed", failed_card(page, cx))
+}
+
+fn failed_card(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Option<Div> {
     let form = page.form.read(cx);
     let packs = page.model.read(cx).pack_form().read(cx);
     let can_restore = |id| form.can_restore(id) || packs.can_restore(id);

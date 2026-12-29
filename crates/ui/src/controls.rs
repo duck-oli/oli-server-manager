@@ -24,6 +24,7 @@ pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use crate::{
     fields::Surface,
     icons::{IconName, icon},
+    motion::{Glide, Rise as _, glide, mix, slowing, turn},
     ring::turning,
     tips::{Tip, tipped},
     tokens::{
@@ -363,6 +364,7 @@ pub struct IconBtn {
     rail: bool,
     tab_stop: bool,
     dot: Option<Dot>,
+    mark: Option<Glide>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -386,6 +388,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         rail: false,
         tab_stop: true,
         dot: None,
+        mark: None,
         focus: None,
         on_click: None,
     }
@@ -410,6 +413,13 @@ impl IconBtn {
     /// For a large one that has something new. The name should say it too.
     pub fn dot(mut self, dot: Option<Dot>) -> Self {
         self.dot = dot;
+        self
+    }
+
+    /// Leaves the ground it has while it is selected to the mark of the row it
+    /// is in, which glides to it.
+    pub fn mark(mut self, mark: &Glide) -> Self {
+        self.mark = Some(mark.clone());
         self
     }
 
@@ -504,6 +514,8 @@ impl RenderOnce for IconBtn {
         } else {
             color::DIM
         };
+        let (mark, selected) = (self.mark, self.selected);
+        let grounded = self.filled || (selected && mark.is_none());
         let button = Button::new(self.id.clone())
             .track_focus(&focus)
             .tab_stop(self.tab_stop)
@@ -522,7 +534,7 @@ impl RenderOnce for IconBtn {
             .flex_none()
             .size(self.side)
             .rounded(self.corner)
-            .when(self.selected || self.filled, |this| this.bg(color::RAISED))
+            .when(grounded, |this| this.bg(color::RAISED))
             .hover(move |style| {
                 style.bg(if self.on_raised || self.filled {
                     color::OVER
@@ -553,7 +565,11 @@ impl RenderOnce for IconBtn {
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
-        tipped(button, &self.id, wanted, window, cx)
+        let button = tipped(button, &self.id, wanted, window, cx);
+        match mark {
+            Some(mark) => mark.on(selected, button),
+            None => button.into_any_element(),
+        }
     }
 }
 
@@ -582,6 +598,7 @@ pub struct NavMenu {
     id: ElementId,
     folded: bool,
     name: Option<SharedString>,
+    mark: Option<Glide>,
     children: Vec<AnyElement>,
 }
 
@@ -590,6 +607,7 @@ pub fn nav_menu(id: impl Into<ElementId>, folded: bool) -> NavMenu {
         id: id.into(),
         folded,
         name: None,
+        mark: None,
         children: Vec::new(),
     }
 }
@@ -598,6 +616,13 @@ impl NavMenu {
     /// What the menu is read as, such as "참나무 마을 메뉴".
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// The mark of the chosen item, the same that its items got with
+    /// [`NavItem::mark`].
+    pub fn mark(mut self, mark: Glide) -> Self {
+        self.mark = Some(mark.rounded(radius::CONTROL));
         self
     }
 }
@@ -617,7 +642,7 @@ impl RenderOnce for NavMenu {
             } else {
                 size::NAV
             },
-            Transition::new(motion::FOLD),
+            Transition::new(motion::MOVE).easing(slowing()),
             window,
             cx,
         );
@@ -626,6 +651,7 @@ impl RenderOnce for NavMenu {
             .test_support()
             .role(Role::Navigation)
             .when_some(self.name, |this, name| this.aria_label(name))
+            .relative()
             .w(width)
             .h_full()
             .flex_none()
@@ -637,6 +663,7 @@ impl RenderOnce for NavMenu {
             .py(size::NAV_PAD_Y)
             .rounded_tl(radius::NAV)
             .bg(color::NAV)
+            .children(self.mark)
             .children(self.children)
     }
 }
@@ -649,6 +676,7 @@ pub struct NavItem {
     selected: bool,
     badge: Option<Badge>,
     folded: bool,
+    mark: Option<Glide>,
     on_click: Option<ClickHandler>,
 }
 
@@ -669,11 +697,18 @@ pub fn nav_item(
         selected,
         badge,
         folded,
+        mark: None,
         on_click: None,
     }
 }
 
 impl NavItem {
+    /// Leaves its ground to the mark of the menu, which glides to it.
+    pub fn mark(mut self, mark: &Glide) -> Self {
+        self.mark = Some(mark.clone());
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -715,16 +750,14 @@ impl NavItem {
 impl RenderOnce for NavItem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = keyed_focus(&self.id, window, cx);
-        let front = if self.selected {
-            color::TEXT
-        } else {
-            color::DIM
-        };
+        let lit = turn(self.id.clone(), self.selected, window, cx);
+        let front = mix(color::DIM, color::TEXT, lit);
         let name = self.label.clone();
+        let mark = self.mark;
         let shown = self.selected.then(|| "지금 보는 화면".to_owned());
         let badge = self.badge.map(Badge::spoken);
         let described: Vec<_> = shown.into_iter().chain(badge).collect();
-        Button::new(self.id)
+        let item = Button::new(self.id)
             .track_focus(&focus)
             .accessibility_label(self.label.clone())
             // Windows offers no press of a button that is called selected.
@@ -747,10 +780,12 @@ impl RenderOnce for NavItem {
             .text(text::LABEL)
             .text_color(front)
             .map(|this| {
-                if self.selected {
+                if !self.selected {
+                    this.hover(|style| style.bg(color::RAIL).text_color(color::TEXT))
+                } else if mark.is_none() {
                     this.bg(color::RAISED)
                 } else {
-                    this.hover(|style| style.bg(color::RAIL).text_color(color::TEXT))
+                    this
                 }
             })
             .child(
@@ -767,7 +802,11 @@ impl RenderOnce for NavItem {
             .children(focus_mark(&focus, radius::CONTROL, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        match mark {
+            Some(mark) => mark.on(self.selected, item),
+            None => item.into_any_element(),
+        }
     }
 }
 
@@ -1055,6 +1094,7 @@ impl RenderOnce for Segmented {
             ..place
         };
         let of = self.of.clone();
+        let mark = glide((self.id.clone(), "chosen"), place.current).rounded(radius::BADGE);
         let options: Vec<_> = self
             .options
             .into_iter()
@@ -1066,7 +1106,8 @@ impl RenderOnce for Segmented {
                     Some(of) => format!("{label}, {of}").into(),
                     None => label.clone(),
                 };
-                place
+                let lit = turn(id.clone(), selected, window, cx);
+                let option = place
                     .radio(id, ix, name)
                     .relative()
                     .flex()
@@ -1077,28 +1118,27 @@ impl RenderOnce for Segmented {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .text(text::LABEL)
-                    .map(|this| {
-                        if selected {
-                            this.bg(color::RAISED).text_color(color::TEXT)
-                        } else {
-                            this.text_color(color::DIM)
-                                .hover(|style| style.text_color(color::TEXT))
-                        }
+                    .text_color(mix(color::DIM, color::TEXT, lit))
+                    .when(!selected, |this| {
+                        this.hover(|style| style.text_color(color::TEXT))
                     })
                     .child(label.clone().test_text(label))
-                    .children(place.mark(ix, radius::BADGE, window))
+                    .children(place.mark(ix, radius::BADGE, window));
+                mark.on(selected, option)
             })
             .collect();
         place
             .row(self.id, Role::RadioGroup)
             .aria_orientation(Orientation::Horizontal)
             .when_some(self.name.or(self.of), |this, name| this.aria_label(name))
+            .relative()
             .flex()
             .flex_none()
             .p(size::SEGMENTED_PAD)
             .gap(size::SEGMENTED_GAP)
             .rounded(radius::CONTROL)
             .bg(self.surface.ground_of_choices())
+            .child(mark)
             .children(options)
     }
 }
@@ -1157,6 +1197,7 @@ impl RenderOnce for RadioRows {
             .map(|(ix, (label, help))| {
                 let id = ElementId::from((self.id.clone(), ix.to_string()));
                 let selected = place.current == Some(ix);
+                let lit = turn(id.clone(), selected, window, cx);
                 let mark = div()
                     .mt(size::RADIO_TOP)
                     .size(size::RADIO)
@@ -1165,17 +1206,14 @@ impl RenderOnce for RadioRows {
                     .items_center()
                     .justify_center()
                     .rounded(radius::ROUND)
-                    .bg(if selected {
-                        color::ACCENT
-                    } else {
-                        color::RAISED
-                    })
-                    .when(selected, |this| {
+                    .bg(mix(color::RAISED, color::ACCENT, lit))
+                    .when(lit > 0., |this| {
                         this.child(
                             div()
                                 .size(size::RADIO_DOT)
                                 .rounded(radius::ROUND)
-                                .bg(color::ON_ACCENT),
+                                .bg(color::ON_ACCENT)
+                                .risen(lit, Pixels::ZERO),
                         )
                     });
                 place
@@ -1190,7 +1228,7 @@ impl RenderOnce for RadioRows {
                     .py(size::RADIO_ROW_PAD_Y)
                     .rounded(radius::CONTROL)
                     .cursor_pointer()
-                    .bg(if selected { color::RAISED } else { color::MAIN })
+                    .bg(mix(color::MAIN, color::RAISED, lit))
                     .child(mark)
                     .child(
                         div()
@@ -1396,69 +1434,77 @@ impl RenderOnce for TabRow {
         }
         let (handle, watch) = scrolled_to(&self.id, place.current, window, cx);
 
-        let row = self.items.into_iter().enumerate().map(|(ix, item)| {
-            let is_selected = place.current == Some(ix);
-            let badge = item.count.map(|count| {
-                div()
-                    .flex_none()
-                    .min_w(size::BADGE_MIN)
-                    .px(size::BADGE_PAD_X)
-                    .py(size::BADGE_PAD_Y)
-                    .flex()
-                    .justify_center()
-                    .rounded(radius::BADGE)
-                    .bg(if is_selected {
-                        color::OVER
-                    } else {
-                        color::RAISED
+        let mark = glide((self.id.clone(), "chosen"), place.current)
+            .rounded(radius::CONTROL)
+            .clipped();
+        let row: Vec<_> = self
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let is_selected = place.current == Some(ix);
+                let badge = item.count.map(|count| {
+                    div()
+                        .flex_none()
+                        .min_w(size::BADGE_MIN)
+                        .px(size::BADGE_PAD_X)
+                        .py(size::BADGE_PAD_Y)
+                        .flex()
+                        .justify_center()
+                        .rounded(radius::BADGE)
+                        .bg(if is_selected {
+                            color::OVER
+                        } else {
+                            color::RAISED
+                        })
+                        .text(text::BADGE)
+                        .text_color(color::TEXT)
+                        .child(count.to_string())
+                });
+                let count_desc = item.count.map(|count| format!("{count}개"));
+                let description = match (&item.tooltip, &count_desc) {
+                    (Some(tip), Some(count)) => Some(SharedString::from(format!("{tip}, {count}"))),
+                    (Some(tip), None) => Some(tip.clone()),
+                    (None, Some(count)) => Some(SharedString::from(count.clone())),
+                    (None, None) => None,
+                };
+                let lit = turn((self.id.clone(), ix.to_string()), is_selected, window, cx);
+                let tab = place
+                    .choice(ix.into(), ix, Role::Tab, item.label.clone())
+                    .when_some(description, |this, description| {
+                        this.aria_description(description)
                     })
-                    .text(text::BADGE)
-                    .text_color(color::TEXT)
-                    .child(count.to_string())
-            });
-            let count_desc = item.count.map(|count| format!("{count}개"));
-            let description = match (&item.tooltip, &count_desc) {
-                (Some(tip), Some(count)) => Some(SharedString::from(format!("{tip}, {count}"))),
-                (Some(tip), None) => Some(tip.clone()),
-                (None, Some(count)) => Some(SharedString::from(count.clone())),
-                (None, None) => None,
-            };
-            let tab = place
-                .choice(ix.into(), ix, Role::Tab, item.label.clone())
-                .when_some(description, |this, description| {
-                    this.aria_description(description)
-                })
-                .when_some(item.tooltip, |this, tooltip| {
-                    this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
-                })
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(size::TAB_BADGE_GAP)
-                .h(size::TAB)
-                .rounded(radius::CONTROL)
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text(text::LABEL)
-                .map(|this| {
-                    if is_selected {
-                        this.bg(color::RAISED).text_color(color::TEXT)
-                    } else {
-                        this.text_color(color::DIM)
-                            .hover(|style| style.text_color(color::TEXT))
-                    }
-                })
-                .child(item.label.clone().test_text(item.label))
-                .children(badge);
-            marked_inside(tab, size::TAB_PAD)
-        });
+                    .when_some(item.tooltip, |this, tooltip| {
+                        this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                    })
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(size::TAB_BADGE_GAP)
+                    .h(size::TAB)
+                    .rounded(radius::CONTROL)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text(text::LABEL)
+                    .text_color(mix(color::DIM, color::TEXT, lit))
+                    .when(!is_selected, |this| {
+                        this.hover(|style| style.text_color(color::TEXT))
+                    })
+                    .child(item.label.clone().test_text(item.label))
+                    .children(badge);
+                mark.on(is_selected, marked_inside(tab, size::TAB_PAD))
+            })
+            .collect();
 
         place
             .row(self.id, Role::TabList)
             .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Horizontal)
+            .relative()
             .w_full()
             .min_w_0()
+            // Not in the row that scrolls, which counts what is in it.
+            .child(mark)
             .child(
                 div()
                     .id("scroll")
@@ -1617,6 +1663,9 @@ impl RenderOnce for SideList {
         }
         let chosen = place.current.map(|ix| lines[ix]);
         let (handle, watch) = scrolled_to(&self.id, chosen, window, cx);
+        let mark = glide((self.id.clone(), "chosen"), place.current)
+            .rounded(radius::CONTROL)
+            .clipped();
 
         let mut items = 0;
         let rows: Vec<AnyElement> = self
@@ -1662,7 +1711,7 @@ impl RenderOnce for SideList {
                         .text(text::LABEL)
                         .map(|this| {
                             if place.current == Some(ix) {
-                                this.bg(color::RAISED).text_color(color::TEXT)
+                                this.text_color(color::TEXT)
                             } else {
                                 this.text_color(color::DIM)
                                     .hover(|style| style.bg(color::CARD).text_color(color::TEXT))
@@ -1682,7 +1731,8 @@ impl RenderOnce for SideList {
                                 .rounded(radius::ROUND)
                                 .bg(mark.color())
                         }));
-                    marked_inside(line, size::SIDE_PAD_X).into_any_element()
+                    let is_chosen = place.current == Some(ix);
+                    mark.on(is_chosen, marked_inside(line, size::SIDE_PAD_X))
                 }
             })
             .collect();
@@ -1701,10 +1751,13 @@ impl RenderOnce for SideList {
             .row(self.id, Role::TabList)
             .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Vertical)
+            .relative()
             .w_full()
             .min_h_0()
             .flex()
             .flex_col()
+            // Not in the list that scrolls, which counts what is in it.
+            .child(mark)
             .child(with_margin_scrollbar(scrolled, "side-bar", &handle))
             .child(watch)
     }
@@ -1899,6 +1952,7 @@ impl RenderOnce for Chips {
                 if chip.blocked {
                     return blocked_chip(id, name, chip.label, chip.description).into_any_element();
                 }
+                let lit = turn(id.clone(), selected, window, cx);
                 place
                     .radio(id, ix, name)
                     .when_some(chip.description, |this, description| {
@@ -1915,14 +1969,11 @@ impl RenderOnce for Chips {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .text(text::LABEL)
-                    .map(|this| {
-                        if selected {
-                            this.bg(color::RAISED).text_color(color::TEXT)
-                        } else {
-                            this.bg(color::MAIN)
-                                .text_color(color::DIM)
-                                .hover(|style| style.text_color(color::TEXT))
-                        }
+                    // They wrap onto more lines, so nothing glides over them.
+                    .bg(mix(color::MAIN, color::RAISED, lit))
+                    .text_color(mix(color::DIM, color::TEXT, lit))
+                    .when(!selected, |this| {
+                        this.hover(|style| style.text_color(color::TEXT))
                     })
                     .child(chip.label.clone().test_text(chip.label))
                     .children(place.mark(ix, radius::CHIP, window))
@@ -2238,22 +2289,11 @@ impl RenderOnce for Toggle {
         let focus = self
             .focus
             .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
-        let (track, thumb, target) = if self.on {
-            (
-                color::ACCENT,
-                color::ON_ACCENT,
-                size::SWITCH_WIDTH - size::SWITCH_THUMB - size::SWITCH_INSET,
-            )
-        } else {
-            (color::RAISED, color::DIM, size::SWITCH_INSET)
-        };
-        let left = transition(
-            (self.id.clone(), "thumb"),
-            target,
-            Transition::new(motion::QUICK),
-            window,
-            cx,
-        );
+        let lit = turn(self.id.clone(), self.on, window, cx);
+        let track = mix(color::RAISED, color::ACCENT, lit);
+        let thumb = mix(color::DIM, color::ON_ACCENT, lit);
+        let way = size::SWITCH_WIDTH - size::SWITCH_THUMB - size::SWITCH_INSET * 2.;
+        let left = size::SWITCH_INSET + way * lit;
         Switch::new(self.id)
             .checked(self.on)
             .disabled(self.disabled)
@@ -2336,6 +2376,7 @@ impl RenderOnce for Check {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = keyed_focus(&self.id, window, cx);
         let on = self.on;
+        let lit = turn(self.id.clone(), on, window, cx);
         let square = div()
             .size(size::CHECKBOX)
             .mt(size::CHECK_TOP)
@@ -2344,12 +2385,13 @@ impl RenderOnce for Check {
             .items_center()
             .justify_center()
             .rounded(radius::BADGE)
-            .bg(if on { color::ACCENT } else { color::RAISED })
+            .bg(mix(color::RAISED, color::ACCENT, lit))
             .when(!on && !self.disabled, |this| {
                 this.group_hover(HOVER, |style| style.bg(color::OVER))
             })
-            .when(on, |this| {
-                this.child(icon(IconName::Check, size::CHECK_ICON, color::ON_ACCENT))
+            .when(lit > 0., |this| {
+                let tick = icon(IconName::Check, size::CHECK_ICON, color::ON_ACCENT);
+                this.child(div().child(tick).risen(lit, Pixels::ZERO))
             });
         let words = div()
             .flex_1()

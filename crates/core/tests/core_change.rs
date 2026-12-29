@@ -30,7 +30,7 @@ use mcsm_core::core_change::{CanChange, Concern, CoreWish, Why};
 use mcsm_core::cores::{CoreFile, CoreKey, CoreList};
 use mcsm_core::http::{Artifact, Fetch, Hash};
 use mcsm_core::jobs::{JobState, JobView, Jobs};
-use mcsm_core::model::{LaunchSpec, ServerConfig, ServerKind};
+use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::provider::{Build, Channel, GameVersion, InstallPlan, Method, Provider};
 use mcsm_core::run::{RunState, StartError};
 use mcsm_core::{Error, Instead, Result};
@@ -68,7 +68,7 @@ enum Mode {
 /// A publisher that offers one build of everything, which is downloaded from
 /// nowhere: what a test wants to come is in the store already.
 #[derive(Clone)]
-struct Offer(Arc<Mutex<Mode>>);
+struct Offer(Arc<Mutex<Mode>>, Arc<AtomicU32>);
 
 impl Offer {
     async fn asked(&self) -> Result<()> {
@@ -101,7 +101,7 @@ impl Provider for Offer {
     async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
         self.asked().await?;
         Ok(InstallPlan {
-            java_major: 25,
+            java_major: self.1.load(Ordering::SeqCst),
             artifact: Artifact {
                 url: "http://127.0.0.1:1/server.jar".to_string(),
                 file_name: "server.jar".to_string(),
@@ -139,7 +139,8 @@ impl World {
         let free = Arc::new(Mutex::new(Some(1 << 40)));
         let (hooked, told) = (hook.clone(), free.clone());
         let backups = root.join("home/MinecraftServers/_backups");
-        let offer = Offer(Arc::new(Mutex::new(Mode::Answers)));
+        let major = Arc::new(AtomicU32::new(25));
+        let offer = Offer(Arc::new(Mutex::new(Mode::Answers)), major);
         let asked = offer.clone();
         let jobs = Jobs::new().with_providers(move |_, _| Box::new(asked.clone()));
         let options = |options: &mut Options| {
@@ -765,6 +766,30 @@ async fn cancelling_before_the_swap_leaves_all_as_it_was() {
     world.change("a", ServerKind::Purpur).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     assert_eq!(fs::read(dir.join("server.jar")).unwrap(), b"the new jar");
+}
+
+/// The Java is the one `server.json` names, and the folder may be anybody's:
+/// one off the drives of this PC is not run to be asked its version.
+#[tokio::test]
+async fn a_java_off_the_drives_of_this_pc_is_not_run_before_a_change_of_the_core() {
+    let world = World::new();
+    world.add("a");
+    // The core needs another Java than the one of the user's own is.
+    world.offer.1.store(21, Ordering::SeqCst);
+    let own = java_exe(&world.place.paths);
+    // The same file, by a way that is not of a drive of this PC.
+    let away = PathBuf::from(format!(r"\\.\{}", own.display()));
+    for (path, told) in [(own, vec![Concern::JavaDoesNotFit]), (away, Vec::new())] {
+        let java = JavaChoice::Custom { path };
+        let set = move |config: &mut ServerConfig| config.java = java.clone();
+        world.place.ctx.store.change("a", set).unwrap();
+        let wish = wish(ServerKind::Purpur);
+        let asked = world.backups().can_change_core("a", &wish).await;
+        let CanChange::Yes { concerns, .. } = asked else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(concerns, told);
+    }
 }
 
 #[tokio::test]

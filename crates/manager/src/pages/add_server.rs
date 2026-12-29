@@ -7,7 +7,11 @@ mod packs;
 mod progress;
 
 use self::form::NewServerView;
-use std::{cell::RefCell, path::PathBuf, time::Duration, time::SystemTime};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime},
+};
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
@@ -22,10 +26,11 @@ use mcsm_core::{
     provider::Channel,
 };
 use mcsm_ui::{
-    BtnStyle, Chip, InputState, Surface, button, card, choice_chips,
+    BtnStyle, Chip, InputState, Reveal, Rise as _, Surface, arriving, button, card, choice_chips,
+    controls::Chips,
     fields::InputEvent,
-    keyboard_scroll, link, segmented, select, switch, text_input,
-    tokens::{StyledText as _, color, radius, size, text},
+    keyboard_scroll, link, reveal, segmented, select, switch, text_input,
+    tokens::{StyledText as _, color, motion, radius, size, text},
     with_scrollbar,
 };
 
@@ -85,8 +90,8 @@ fn said_too_old((has, needs): (u32, u32)) -> String {
 
 /// A list that is older says when it was read.
 const OLD_LIST: Duration = Duration::from_secs(24 * 3600);
-/// Not fewer than the rows the form can have.
-const ROWS: usize = 9;
+/// Not fewer than the rows the form can have, with those that are not there.
+const ROWS: usize = 18;
 
 pub(crate) fn loader_name(loader: ArclightLoader) -> &'static str {
     match loader {
@@ -121,6 +126,64 @@ fn caption(id: impl Into<SharedString>, text_: impl Into<SharedString>) -> Div {
 /// Something to look at before going on.
 fn warning(id: impl Into<SharedString>, text_: impl Into<SharedString>) -> Div {
     caption(id, text_).text_color(color::WAIT)
+}
+
+/// A [`warning`] below a control, that is there or not.
+fn warns(id: &'static str, said: Option<impl Into<SharedString>>) -> Reveal<SharedString> {
+    reveal(id, said.map(Into::into), move |said, _, _| {
+        warning(id, said)
+    })
+    .gap(size::FORM_GAP)
+}
+
+/// The same below what lies at the right.
+fn warns_right(id: &'static str, said: Option<impl Into<SharedString>>) -> Reveal<SharedString> {
+    let said = said.map(Into::into);
+    reveal(id, said, move |said, _, _| {
+        warning(id, said).flex().justify_end()
+    })
+    .gap(size::FORM_GAP)
+}
+
+/// What is told of the chosen kind.
+fn about_kind(id: &'static str, kind: Option<ServerKind>) -> Reveal<&'static str> {
+    reveal(id, kind.map(description), move |said, window, cx| {
+        let part = arriving(id, said, window, cx);
+        let said = caption(id, said).flex().justify_end();
+        said.risen(part, Pixels::ZERO)
+    })
+    .gap(size::FORM_GAP)
+}
+
+/// The way to support Forge, while that is the kind.
+fn supports_forge(id: &'static str, kind: Option<ServerKind>) -> Reveal<()> {
+    let is_forge = kind == Some(ServerKind::Forge);
+    reveal(
+        format!("{id}-row"),
+        is_forge.then_some(()),
+        move |(), _, _| forge_support(id),
+    )
+    .gap(size::FORM_GAP)
+}
+
+/// Which loader Arclight runs, `None` if that is not known.
+pub(crate) type Loader = Option<usize>;
+
+pub(crate) fn loader_choice(
+    id: &'static str,
+    selected: Loader,
+    choose: impl Fn(usize, &mut App) + 'static,
+) -> Chips {
+    let chips = LOADERS
+        .iter()
+        .map(|loader| {
+            let name = format!("{} 로더", loader_name(*loader));
+            Chip::new(loader_name(*loader)).name(name)
+        })
+        .collect();
+    choice_chips(id, chips, selected)
+        .name("모드 로더")
+        .on_select(move |ix, _, cx| choose(ix, cx))
 }
 
 /// A value that is only shown.
@@ -202,6 +265,10 @@ pub struct AddServerPage {
     shown_name: String,
     memory: Option<MemoryField>,
     more: bool,
+    /// Since when "더 보기" opens, while it does: the form stays at its end.
+    follows_more: Option<Instant>,
+    /// How much of what is below the ways of adding a server has arrived.
+    arrived: f32,
     builds_open: bool,
     /// Whether the lines of an installer are shown, the box they are in, and
     /// the last one that was shown.
@@ -254,6 +321,8 @@ impl AddServerPage {
             shown_name: String::new(),
             memory: None,
             more: false,
+            follows_more: None,
+            arrived: 1.,
             builds_open: false,
             output_open: false,
             output_scroll: ScrollHandle::new(),
@@ -302,6 +371,10 @@ impl AddServerPage {
             .position(|row| row.contains_focused(window, cx));
         if focused != self.focused_row {
             self.focused_row = focused;
+            // The form is where the user goes now, not at its end.
+            if focused.is_some() {
+                self.follows_more = None;
+            }
             if let Some(row) = focused
                 && window.last_input_was_keyboard()
             {
@@ -324,57 +397,41 @@ impl AddServerPage {
         let selected = kind.and_then(|kind| KINDS.iter().position(|k| *k == kind));
         let to = self.form.clone();
         let kinds = choice_chips("kinds", chips, selected).name("종류");
-        let mut control = wide().child(kinds.on_select(move |ix, _, cx| {
+        let control = wide().child(kinds.on_select(move |ix, _, cx| {
             to.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
         }));
-        if let Some(kind) = kind {
-            control = control.child(
-                caption("kind-about", description(kind))
-                    .flex()
-                    .justify_end(),
-            );
-        }
-        if kind == Some(ServerKind::Spigot) && existing.is_none() {
-            control = control.child(warning("spigot", SPIGOT_TAKES_LONG).flex().justify_end());
-        }
-        if let Some(existing) = existing {
-            let mark = match existing.kind {
-                None => Some(KIND_MISSING),
-                Some(_) => existing.kind_unsure().then_some(KIND_UNSURE),
-            };
-            control =
-                control.children(mark.map(|mark| warning("kind-mark", mark).flex().justify_end()));
-        }
-        if kind == Some(ServerKind::Forge) {
-            control = control.child(forge_support("forge"));
-        }
+        let slow = kind == Some(ServerKind::Spigot) && existing.is_none();
+        let mark = existing.and_then(|existing| match existing.kind {
+            None => Some(KIND_MISSING),
+            Some(_) => existing.kind_unsure().then_some(KIND_UNSURE),
+        });
+        let control = control
+            .child(about_kind("kind-about", kind))
+            .child(warns_right("spigot", slow.then_some(SPIGOT_TAKES_LONG)))
+            .child(warns_right("kind-mark", mark))
+            .child(supports_forge("forge", kind));
         row_of(wide_label("종류"), control)
     }
 
-    fn loader_row(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// The loader, if the kind has one.
+    fn loader(&self, cx: &App) -> Option<Loader> {
         let form = self.form.read(cx);
-        if form.kind() != Some(ServerKind::Arclight) {
-            return None;
-        }
-        let selected = form
-            .loader()
-            .and_then(|loader| LOADERS.iter().position(|l| *l == loader));
-        let chips = LOADERS
-            .iter()
-            .map(|loader| {
-                let name = format!("{} 로더", loader_name(*loader));
-                Chip::new(loader_name(*loader)).name(name)
-            })
-            .collect();
+        (form.kind() == Some(ServerKind::Arclight)).then(|| {
+            let loader = form.loader()?;
+            LOADERS.iter().position(|l| *l == loader)
+        })
+    }
+
+    fn loader_row(&self, selected: Loader) -> Div {
         let to = self.form.clone();
-        let loaders = choice_chips("loaders", chips, selected).name("모드 로더");
-        let mut control = wide().child(loaders.on_select(move |ix, _, cx| {
+        let loaders = loader_choice("loaders", selected, move |ix, cx| {
             to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
-        }));
-        if selected.is_none() {
-            control = control.child(warning("loader-mark", LOADER_MISSING).flex().justify_end());
-        }
-        Some(row_of(wide_label("모드 로더"), control))
+        });
+        let missing = selected.is_none().then_some(LOADER_MISSING);
+        let control = wide()
+            .child(loaders)
+            .child(warns_right("loader-mark", missing));
+        row_of(wide_label("모드 로더"), control)
     }
 
     fn game_row(&self, cx: &mut Context<Self>) -> Div {
@@ -399,7 +456,7 @@ impl AddServerPage {
         let test = form.test_versions();
         let gone = form
             .version_gone()
-            .then(|| warning("version-gone", "새로 받은 목록에 없는 버전입니다"));
+            .then_some("새로 받은 목록에 없는 버전입니다");
 
         let options: Vec<SharedString> = versions.iter().cloned().map(Into::into).collect();
         let to = self.form.clone();
@@ -428,9 +485,9 @@ impl AddServerPage {
                         },
                     )),
             )
-            .children(gone)
-            .children(missing.then(|| warning("game-mark", GAME_MISSING)))
-            .children(empty.map(|empty| warning("no-versions", empty)));
+            .child(warns("version-gone", gone))
+            .child(warns("game-mark", missing.then_some(GAME_MISSING)))
+            .child(warns("no-versions", empty));
         row_of(label("버전", read.map(|read| ("list-read", read))), control)
     }
 
@@ -464,6 +521,7 @@ impl AddServerPage {
         let selected = build.and_then(|build| builds.iter().position(|b| b.id == build.id));
         let open = self.builds_open && !builds.is_empty();
         let has_builds = !builds.is_empty();
+        let ids: Vec<String> = builds.iter().map(|build| build.id.clone()).collect();
         let to = self.form.clone();
         let page = cx.entity();
 
@@ -489,28 +547,35 @@ impl AddServerPage {
                         )
                     }),
             )
-            .when(open, |this| {
-                let ids: Vec<String> = builds.iter().map(|build| build.id.clone()).collect();
-                this.child(
-                    select("builds", "빌드", &options, selected, Surface::Card).on_select(
-                        move |ix, _, cx| {
-                            let build = ids[ix].clone();
-                            to.update(cx, |form, cx| form.set_build(build, cx));
-                        },
-                    ),
+            .child(
+                reveal(
+                    "builds-list",
+                    open.then_some((options, ids, selected)),
+                    move |(options, ids, selected), _, _| {
+                        select("builds", "빌드", &options, selected, Surface::Card).on_select(
+                            move |ix, _, cx| {
+                                let build = ids[ix].clone();
+                                to.update(cx, |form, cx| form.set_build(build, cx));
+                            },
+                        )
+                    },
                 )
-            })
-            .children(again.then(|| {
-                div().flex().justify_end().child(
-                    button("builds-again", "다시 받기", BtnStyle::Secondary)
-                        .small()
-                        .name("빌드 목록 다시 받기")
-                        .on_click(move |_, _, cx| {
-                            retry.update(cx, |form, cx| form.retry_builds(cx));
-                        }),
-                )
-            }))
-            .children(dropped.map(|dropped| warning("dropped", dropped)));
+                .gap(size::FORM_GAP),
+            )
+            .child(
+                reveal("builds-retry", again.then_some(()), move |(), _, _| {
+                    div().flex().justify_end().child(
+                        button("builds-again", "다시 받기", BtnStyle::Secondary)
+                            .small()
+                            .name("빌드 목록 다시 받기")
+                            .on_click(move |_, _, cx| {
+                                retry.update(cx, |form, cx| form.retry_builds(cx));
+                            }),
+                    )
+                })
+                .gap(size::FORM_GAP),
+            )
+            .child(warns("dropped", dropped));
         row_of(label("빌드", None), control)
     }
 
@@ -549,10 +614,11 @@ impl AddServerPage {
                         }),
                 ),
             )
-            .children(mark.map(|mark| warning("launch-mark", mark)))
-            .children(
-                outside.then(|| warning("jar-outside", "서버 폴더 안의 jar 파일을 골라 주세요")),
-            );
+            .child(warns("launch-mark", mark))
+            .child(warns(
+                "jar-outside",
+                outside.then_some("서버 폴더 안의 jar 파일을 골라 주세요"),
+            ));
         row_of(label("실행 파일", None), control)
     }
 
@@ -612,10 +678,8 @@ impl AddServerPage {
                 .on_click(move |_, _, cx| {
                     page.update(cx, |page, cx| {
                         page.more = !page.more;
-                        if page.more {
-                            // What it holds is at the end of the form.
-                            page.scroll.scroll_to_bottom();
-                        }
+                        // What it holds is at the end of the form.
+                        page.follows_more = page.more.then(|| cx.background_executor().now());
                         cx.notify();
                     });
                 }),
@@ -623,9 +687,12 @@ impl AddServerPage {
         (more, note)
     }
 
-    fn parent_row(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Div {
-        let default = drawn.default_parent.clone();
-        let shown = drawn.parent.as_ref().map(|path| path.display().to_string());
+    fn parent_row(
+        &self,
+        (parent, default): (Option<PathBuf>, Option<PathBuf>),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let shown = parent.map(|path| path.display().to_string());
         let to = self.form.clone();
         let control = wide()
             .child(
@@ -646,10 +713,7 @@ impl AddServerPage {
                             }),
                     ),
             )
-            .children(
-                self.parent_note(cx)
-                    .map(|note| warning("parent-mark", note).flex().justify_end()),
-            );
+            .child(warns_right("parent-mark", self.parent_note(cx)));
         row_of(wide_label("만들 폴더"), control)
     }
 
@@ -700,59 +764,107 @@ impl AddServerPage {
         let checking = form.java_checking();
 
         let to = self.form.clone();
-        let control =
-            narrow()
-                .child(
-                    select("java", "Java", &options, Some(selected), Surface::Card).on_select(
-                        move |ix, _, cx| {
-                            let choice = match ix {
-                                0 => JavaChoice::Auto,
-                                1 => JavaChoice::Vendor(JavaVendor::Mojang),
-                                2 => JavaChoice::Vendor(JavaVendor::Adoptium),
-                                ix if ix == last => {
-                                    pick(false, Field::Java, &to, cx, |form, exe, ticket, cx| {
-                                        form.choose_java(exe, ticket, cx);
-                                    });
-                                    return;
-                                }
-                                // The Java of this PC stays.
-                                _ => return,
-                            };
-                            to.update(cx, |form, cx| {
-                                form.set_java(
-                                    Java {
-                                        choice,
-                                        major: None,
-                                    },
-                                    cx,
-                                );
-                            });
-                        },
-                    ),
-                )
-                .children(checking.then(|| caption("java-checking", "Java를 확인하는 중입니다")))
-                .children(old.then(|| warning("java-old", OLD_JAVA_8)))
-                .children(custom.map(|path| mono("java-path", path)))
-                .children(too_old.map(|too_old| warning("java-too-old", too_old)))
-                .children(error.map(|why| {
+        let control = narrow()
+            .child(
+                select("java", "Java", &options, Some(selected), Surface::Card).on_select(
+                    move |ix, _, cx| {
+                        let choice = match ix {
+                            0 => JavaChoice::Auto,
+                            1 => JavaChoice::Vendor(JavaVendor::Mojang),
+                            2 => JavaChoice::Vendor(JavaVendor::Adoptium),
+                            ix if ix == last => {
+                                pick(false, Field::Java, &to, cx, |form, exe, ticket, cx| {
+                                    form.choose_java(exe, ticket, cx);
+                                });
+                                return;
+                            }
+                            // The Java of this PC stays.
+                            _ => return,
+                        };
+                        to.update(cx, |form, cx| {
+                            form.set_java(
+                                Java {
+                                    choice,
+                                    major: None,
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                ),
+            )
+            .child(
+                reveal("java-checked", checking.then_some(()), |(), _, _| {
+                    caption("java-checking", "Java를 확인하는 중입니다")
+                })
+                .gap(size::FORM_GAP),
+            )
+            .child(warns("java-old", old.then_some(OLD_JAVA_8)))
+            .child(
+                reveal("java-custom", custom, |path, _, _| mono("java-path", path))
+                    .gap(size::FORM_GAP),
+            )
+            .child(warns("java-too-old", too_old))
+            .child(
+                reveal("java-wrong", error, |why, _, _| {
                     warning("java-error", why.what).child(line("java-error-fix", why.fix))
-                }));
+                })
+                .gap(size::FORM_GAP),
+            );
         row_of(label("Java", None), control)
     }
 
     // The modes
 
-    fn new_rows(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Vec<Div> {
-        let mut rows = vec![self.kind_row(cx)];
-        rows.extend(self.loader_row(cx));
-        rows.push(self.game_row(cx));
-        rows.push(self.build_row(drawn, cx));
-        rows.push(self.name_row(cx));
-        rows.push(self.memory_row(cx));
-        if self.more {
-            rows.push(self.parent_row(drawn, cx));
-            rows.push(self.java_row(cx));
-        }
+    /// A row that stands.
+    fn stands(&self, rows: &mut Vec<AnyElement>, row: Div) {
+        let focus = &self.rows[rows.len()];
+        rows.push(row.track_focus(focus).into_any_element());
+    }
+
+    /// A row that is there or not. It keeps its number in the form, so that
+    /// those after it keep theirs. `build` can find that the form has nothing
+    /// for it any more while it closes: then its place closes without it.
+    fn comes<T: Clone + 'static>(
+        &self,
+        rows: &mut Vec<AnyElement>,
+        id: &'static str,
+        shown: Option<T>,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(&Self, T, &mut Context<Self>) -> Option<Div> + 'static,
+    ) {
+        let focus = self.rows[rows.len()].clone();
+        let page = cx.entity();
+        // The forms are not each other's: nothing opens when one takes the
+        // place of the other.
+        let id = (id, self.form.read(cx).mode as usize);
+        let row = reveal(id, shown, move |shown, _, cx| {
+            let row = page.update(cx, |page, cx| build(page, shown, cx));
+            row.map_or_else(div, |row| row.track_focus(&focus))
+        });
+        rows.push(row.into_any_element());
+    }
+
+    fn new_rows(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        self.stands(&mut rows, self.kind_row(cx));
+        let loader = self.loader(cx);
+        self.comes(&mut rows, "loader-row", loader, cx, |page, loader, _| {
+            Some(page.loader_row(loader))
+        });
+        self.stands(&mut rows, self.game_row(cx));
+        self.stands(&mut rows, self.build_row(drawn, cx));
+        self.stands(&mut rows, self.name_row(cx));
+        self.stands(&mut rows, self.memory_row(cx));
+        let parent = (drawn.parent.clone(), drawn.default_parent.clone());
+        let parent = self.more.then_some(parent);
+        self.comes(&mut rows, "parent-row", parent, cx, |page, parent, cx| {
+            Some(page.parent_row(parent, cx))
+        });
+        let more = self.more.then_some(());
+        self.comes(&mut rows, "java-row", more, cx, |page, (), cx| {
+            Some(page.java_row(cx))
+        });
         rows
     }
 
@@ -784,79 +896,129 @@ impl AddServerPage {
         row_of(wide_label("서버 폴더"), control)
     }
 
-    fn saved_rows(&self, config: &ServerConfig) -> Vec<Div> {
-        let read_only = |name: &'static str, id: &'static str, text_: String| {
-            row_of(wide_label(name), wide().items_end().child(value(id, text_)))
+    fn saved_rows(
+        &self,
+        rows: &mut Vec<AnyElement>,
+        config: Option<&ServerConfig>,
+        cx: &mut Context<Self>,
+    ) {
+        let read_only = |name: &'static str, id: &'static str| {
+            move |_: &Self, text_: String, _: &mut Context<Self>| {
+                let shown = wide().items_end().child(value(id, text_));
+                Some(row_of(wide_label(name), shown))
+            }
         };
         // What is run is shown as it is, however long, ending at the right like
         // the others.
-        let as_is = |name: &'static str, id: &'static str, text_: String| {
-            let shown = mono(id, text_).max_w_full().text_right();
-            row_of(wide_label(name), wide().items_end().child(shown))
-        };
-        let java = match &config.java {
-            JavaChoice::Auto => "자동".to_string(),
-            JavaChoice::Vendor(vendor) => vendor_name(*vendor).to_string(),
-            JavaChoice::Custom { .. } => "이 PC의 Java".to_string(),
+        let as_is = |name: &'static str, id: &'static str| {
+            move |_: &Self, text_: String, _: &mut Context<Self>| {
+                let shown = mono(id, text_).max_w_full().text_right();
+                Some(row_of(wide_label(name), wide().items_end().child(shown)))
+            }
         };
         // The folder can come from someone else, and these are run. They come
         // first, so that they are seen without scrolling.
-        let launch = launch_name(&config.launch);
-        let mut rows = vec![as_is("실행 파일", "saved-launch", launch)];
-        if !config.jvm_args.trim().is_empty() {
-            let options = config.jvm_args.clone();
-            rows.push(as_is("Java 옵션", "saved-options", options));
-        }
-        if let JavaChoice::Custom { path } = &config.java {
-            let path = path.display().to_string();
-            rows.push(as_is("Java 파일", "saved-path", path));
-        }
-        rows.extend([
-            read_only("이름", "saved-name", config.name.clone()),
-            read_only(
-                "종류",
-                "saved-kind",
-                format!("{} {}", kind_name(config.kind), config.game),
-            ),
-            read_only("메모리", "saved-memory", gigabytes(config.memory_mb)),
-            read_only("Java", "saved-java", java),
-        ]);
-        rows
+        let launch = config.map(|config| launch_name(&config.launch));
+        self.comes(
+            rows,
+            "launch-is",
+            launch,
+            cx,
+            as_is("실행 파일", "saved-launch"),
+        );
+        let options = config
+            .filter(|config| !config.jvm_args.trim().is_empty())
+            .map(|config| config.jvm_args.clone());
+        self.comes(
+            rows,
+            "options-are",
+            options,
+            cx,
+            as_is("Java 옵션", "saved-options"),
+        );
+        let path = config.and_then(|config| match &config.java {
+            JavaChoice::Custom { path } => Some(path.display().to_string()),
+            _ => None,
+        });
+        self.comes(rows, "path-is", path, cx, as_is("Java 파일", "saved-path"));
+        let name = config.map(|config| config.name.clone());
+        self.comes(rows, "name-is", name, cx, read_only("이름", "saved-name"));
+        let kind = config.map(|config| format!("{} {}", kind_name(config.kind), config.game));
+        self.comes(rows, "kind-is", kind, cx, read_only("종류", "saved-kind"));
+        let memory = config.map(|config| gigabytes(config.memory_mb));
+        self.comes(
+            rows,
+            "memory-is",
+            memory,
+            cx,
+            read_only("메모리", "saved-memory"),
+        );
+        let java = config.map(|config| match &config.java {
+            JavaChoice::Auto => "자동".to_string(),
+            JavaChoice::Vendor(vendor) => vendor_name(*vendor).to_string(),
+            JavaChoice::Custom { .. } => "이 PC의 Java".to_string(),
+        });
+        self.comes(rows, "java-is", java, cx, read_only("Java", "saved-java"));
     }
 
-    fn existing_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
-        let mut rows = vec![self.folder_row(cx)];
+    fn existing_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        self.stands(&mut rows, self.folder_row(cx));
         let form = self.form.read(cx);
-        let Some(chosen) = &form.folder else {
-            return rows;
+        let look = form.folder.as_ref().map(|chosen| &chosen.look);
+        let looking = matches!(look, Some(Look::Looking)).then_some(());
+        let failed = match look {
+            Some(Look::Failed(why)) => Some(why.clone()),
+            _ => None,
         };
-        match &chosen.look {
-            Look::Looking => rows.push(row().child(caption("looking", "폴더를 살펴보는 중입니다"))),
-            Look::Failed(why) => rows.push(
+        let saved = match look {
+            Some(Look::Saved(saved)) => Some(saved.1.clone()),
+            _ => None,
+        };
+        let is_server = matches!(look, Some(Look::Server(_)));
+        self.comes(&mut rows, "looking-row", looking, cx, |_, (), _| {
+            Some(row().child(caption("looking", "폴더를 살펴보는 중입니다")))
+        });
+        self.comes(&mut rows, "failed-row", failed, cx, |_, why, _| {
+            Some(
                 row().child(
                     wide()
-                        .child(value("folder-what", why.what.clone()).text_color(color::FAIL))
-                        .child(value("folder-fix", why.fix.clone()).text_color(color::DIM)),
+                        .child(value("folder-what", why.what).text_color(color::FAIL))
+                        .child(value("folder-fix", why.fix).text_color(color::DIM)),
                 ),
-            ),
-            Look::Saved(saved) => {
-                let config = saved.1.clone();
-                rows.extend(self.saved_rows(&config));
+            )
+        });
+        self.saved_rows(&mut rows, saved.as_ref(), cx);
+
+        let there = is_server.then_some(());
+        // Of another folder nothing of this one is told any more.
+        type Row = fn(&AddServerPage, &mut Context<AddServerPage>) -> Div;
+        let of_server = |row: Row| {
+            move |page: &Self, (): (), cx: &mut Context<Self>| {
+                let still = page.form.read(cx).existing().is_some();
+                still.then(|| row(page, cx))
             }
-            Look::Server(existing) => {
-                let existing = existing.clone();
-                let outside = form.jar_outside;
-                rows.push(self.kind_row(cx));
-                rows.extend(self.loader_row(cx));
-                rows.push(self.game_row(cx));
-                rows.push(self.launch_row(&existing, outside));
-                rows.push(self.name_row(cx));
-                rows.push(self.memory_row(cx));
-                if self.more {
-                    rows.push(self.java_row(cx));
-                }
-            }
-        }
+        };
+        self.comes(&mut rows, "kind-row", there, cx, of_server(Self::kind_row));
+        let loader = self.loader(cx).filter(|_| is_server);
+        self.comes(&mut rows, "loader-row", loader, cx, |page, loader, _| {
+            Some(page.loader_row(loader))
+        });
+        self.comes(&mut rows, "game-row", there, cx, of_server(Self::game_row));
+        self.comes(&mut rows, "launch-row", there, cx, |page, (), cx| {
+            let form = page.form.read(cx);
+            Some(page.launch_row(form.existing()?, form.jar_outside))
+        });
+        self.comes(&mut rows, "name-row", there, cx, of_server(Self::name_row));
+        self.comes(
+            &mut rows,
+            "memory-row",
+            there,
+            cx,
+            of_server(Self::memory_row),
+        );
+        let more = there.filter(|()| self.more);
+        self.comes(&mut rows, "java-row", more, cx, of_server(Self::java_row));
         rows
     }
 
@@ -871,19 +1033,23 @@ impl AddServerPage {
         let more = with_more.then(|| self.more_button(cx));
         let (more, parent_note) = more.unzip();
         let form = self.form.read(cx);
-        let mut notes = Vec::new();
-        if form.picker_error() {
-            notes.push(warning("no-picker", NO_PICKER));
-        }
-        if form.folder_changed && form.mode == Mode::Existing {
-            notes.push(warning("folder-changed", FOLDER_CHANGED));
-        }
-        let mut of_folder: Vec<Div> = Vec::new();
-        of_folder.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
+        let mode = form.mode as usize;
+        let warns = |id: &'static str, said: Option<SharedString>| {
+            reveal((id, mode), said, move |said, _, _| warning(id, said))
+        };
+        let fails = |id: &'static str, said: Option<String>| {
+            reveal(
+                (id, mode),
+                said.map(SharedString::from),
+                move |said, _, _| caption(id, said).text_color(color::FAIL),
+            )
+        };
+        let no_picker = form.picker_error().then(|| NO_PICKER.into());
+        let changed = form.folder_changed && form.mode == Mode::Existing;
         // Said here while the row of the Java is away. For a new server it is
         // also what keeps the button off.
         let away = form.java_too_old().filter(|_| !self.more && with_more);
-        notes.extend(away.map(|too_old| warning("java-too-old", said_too_old(too_old))));
+        let too_old = away.map(|too_old| said_too_old(too_old).into());
         // What kept the last press from doing anything, unless it is said of
         // the chosen folder already.
         let noted = (form.mode == Mode::New)
@@ -892,18 +1058,23 @@ impl AddServerPage {
         let refused = form.refused(form.mode);
         let refused = refused.map(|why| format!("{} {}", why.what, why.fix));
         let refused = refused.filter(|said| noted.as_deref() != Some(said.as_str()));
-        let refused = refused.map(|said| caption("rights-refused", said).text_color(color::FAIL));
         // Of a new server it is the folder that Windows refused.
-        match form.mode {
-            Mode::New => of_folder.extend(refused),
-            Mode::Existing => notes.extend(refused),
-        }
-        if !of_folder.is_empty() {
-            let default = drawn
-                .as_ref()
-                .and_then(|drawn| drawn.default_parent.clone());
-            notes.push(self.with_other_folder(of_folder, default));
-        }
+        let (of_new, refused) = match form.mode {
+            Mode::New => (refused, None),
+            Mode::Existing => (None, refused),
+        };
+        let of_folder = (parent_note.flatten(), of_new);
+        let said = of_folder.0.is_some() || of_folder.1.is_some();
+        let default = drawn
+            .as_ref()
+            .and_then(|drawn| drawn.default_parent.clone());
+        let mut notes = vec![
+            warns("no-picker", no_picker).into_any_element(),
+            warns("folder-changed", changed.then(|| FOLDER_CHANGED.into())).into_any_element(),
+            self.with_other_folder(said.then_some(of_folder), default, mode),
+            warns("java-too-old", too_old).into_any_element(),
+            fails("rights-refused", refused).into_any_element(),
+        ];
         // What is run is the folder's own, whoever made it.
         let added = match form.folder.as_ref().map(|chosen| &chosen.look) {
             _ if form.mode == Mode::New => None,
@@ -911,21 +1082,21 @@ impl AddServerPage {
             Some(Look::Server(_)) => Some(form.kind().zip(form.game())),
             _ => None,
         };
-        if let Some(server) = added {
-            if server.is_some_and(|(kind, game)| may_have_log4j_hole(kind, game)) {
-                let why = explain_warning(&InstallWarning::OldLog4j);
-                notes.push(warning("old-log4j", format!("{} {}", why.what, why.fix)));
-            }
-            notes.push(warning("trust", TRUST));
-        }
+        let hole = added
+            .flatten()
+            .is_some_and(|(kind, game)| may_have_log4j_hole(kind, game));
+        let hole = hole.then(|| {
+            let why = explain_warning(&InstallWarning::OldLog4j);
+            format!("{} {}", why.what, why.fix).into()
+        });
+        notes.push(warns("old-log4j", hole).into_any_element());
+        notes.push(warns("trust", added.map(|_| TRUST.into())).into_any_element());
+        let mut relist_failed = None;
         let button_ = match form.mode {
             Mode::New => drawn.map(|drawn| self.make_button(drawn, cx)),
             Mode::Existing => match form.folder.as_ref().map(|chosen| &chosen.look) {
                 Some(Look::Saved(_)) => {
-                    notes.extend(form.relist_failed.as_ref().map(|why| {
-                        let said = format!("{} {}", why.what, why.fix);
-                        caption("action-failed", said).text_color(color::FAIL)
-                    }));
+                    relist_failed = form.relist_failed.clone();
                     let model = self.model.clone();
                     let waits = self.model.read(cx).asks_rights(&Wanted::Relist);
                     let again = button("relist", "다시 추가", BtnStyle::Primary)
@@ -940,9 +1111,8 @@ impl AddServerPage {
                 Some(Look::Looking | Look::Failed(_)) | None => None,
             },
         };
-        if more.is_none() && button_.is_none() && notes.is_empty() {
-            return None;
-        }
+        let relist_failed = relist_failed.map(|why| format!("{} {}", why.what, why.fix));
+        notes.push(fails("action-failed", relist_failed).into_any_element());
         Some(
             div()
                 .flex()
@@ -958,25 +1128,40 @@ impl AddServerPage {
 
     /// What is said of the folder for new servers, and right beside it the way
     /// to another.
-    fn with_other_folder(&self, said: Vec<Div>, default: Option<PathBuf>) -> Div {
+    fn with_other_folder(
+        &self,
+        said: Option<(Option<SharedString>, Option<String>)>,
+        default: Option<PathBuf>,
+        mode: usize,
+    ) -> AnyElement {
         let to = self.form.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap(size::FORM_GAP)
-            .child(div().min_w_0().children(said))
-            .child(
-                div().flex_none().child(
-                    button("other-folder", "폴더 고르기", BtnStyle::Secondary)
-                        .small()
-                        .on_click(move |_, _, cx| {
-                            let default = default.clone();
-                            pick(true, Field::Parent, &to, cx, move |form, dir, _, cx| {
-                                form.set_parent(dir, default.as_deref(), cx);
-                            });
-                        }),
-                ),
-            )
+        reveal(("folder-said", mode), said, move |(note, refused), _, _| {
+            let refused =
+                refused.map(|said| caption("rights-refused", said).text_color(color::FAIL));
+            div()
+                .flex()
+                .items_center()
+                .gap(size::FORM_GAP)
+                .child(
+                    div()
+                        .min_w_0()
+                        .children(note.map(|note| warning("parent-mark", note)))
+                        .children(refused),
+                )
+                .child(
+                    div().flex_none().child(
+                        button("other-folder", "폴더 고르기", BtnStyle::Secondary)
+                            .small()
+                            .on_click(move |_, _, cx| {
+                                let default = default.clone();
+                                pick(true, Field::Parent, &to, cx, move |form, dir, _, cx| {
+                                    form.set_parent(dir, default.as_deref(), cx);
+                                });
+                            }),
+                    ),
+                )
+        })
+        .into_any_element()
     }
 
     fn make_button(&self, drawn: NewServerView, cx: &App) -> AnyElement {
@@ -1074,16 +1259,27 @@ impl AddServerPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.follow_focus(window, cx);
+        if let Some(since) = self.follows_more {
+            let passed = cx.background_executor().now() - since;
+            // After the first frame it is at the end, unless the user scrolled.
+            let left = self.scroll.offset().y + self.scroll.max_offset().y;
+            if !passed.is_zero() && left > Pixels::from(1.) {
+                self.follows_more = None;
+            } else {
+                self.scroll.scroll_to_bottom();
+                // By now all of it is there.
+                if cx.reduce_motion() || passed >= motion::ENTER {
+                    self.follows_more = None;
+                }
+            }
+        }
+        let arrived = self.arrived;
         let form = self.form.read(cx);
         let mode = form.mode;
         let rows = match &drawn {
             Some(drawn) => self.new_rows(drawn, cx),
             None => self.existing_rows(cx),
         };
-        let rows = rows
-            .into_iter()
-            .zip(&self.rows)
-            .map(|(row, focus)| row.track_focus(focus));
         let card = card()
             .id("add-form")
             .test_support()
@@ -1121,9 +1317,12 @@ impl AddServerPage {
             .flex()
             .flex_col()
             .child(mode_row(&self.model, &self.form, cx))
-            .children(progress::failed_note(self, cx))
-            .child(card)
-            .children(self.actions(drawn, cx))
+            .child(progress::failed_note(self, cx))
+            .child(card.risen(arrived, size::ARRIVE))
+            .children(
+                self.actions(drawn, cx)
+                    .map(|actions| actions.risen(arrived, size::ARRIVE)),
+            )
             .into_any_element()
     }
 }
@@ -1233,7 +1432,14 @@ impl Render for AddServerPage {
             .form
             .update(cx, |form, cx| form.sync(default.as_deref(), cx));
         self.fill(window, cx);
-        let pack_front = self.model.read(cx).pack_form().read(cx).is_front();
+        let pack_form = self.model.read(cx).pack_form().read(cx);
+        let pack_front = pack_form.is_front();
+        let front = match (pack_front, self.form.read(cx).mode) {
+            (true, _) if pack_form.chosen().is_some() => 3,
+            (true, _) => 2,
+            (false, mode) => mode as usize,
+        };
+        self.arrived = arriving("add-front", front, window, cx);
         match self.model.read(cx).watching().cloned() {
             Some(job) => progress::view(self, &job, window, cx),
             None if pack_front => self.packs_view(window, cx),

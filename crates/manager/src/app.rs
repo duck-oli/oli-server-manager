@@ -56,6 +56,7 @@ use gpui_kit::{
 use mcsm_core::{
     APP_NAME, Error,
     backup::Cause,
+    content::ChangeId,
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
@@ -463,6 +464,8 @@ pub enum Question {
         id: String,
         /// How many, or 0 where only the core knows of it.
         count: usize,
+        /// The last of them, by which they are known again.
+        asked: Option<ChangeId>,
         change: PackChange,
         may_stop: bool,
     },
@@ -1490,12 +1493,13 @@ impl AppModel {
             }
             Question::PackWaits {
                 id,
+                asked,
                 change,
                 may_stop,
                 ..
             } => {
                 if yes {
-                    self.drop_and_change(&id, change, may_stop, cx);
+                    self.drop_and_change(&id, asked, change, may_stop, cx);
                 }
             }
             Question::PortsHeld { id, .. } => {
@@ -2401,7 +2405,7 @@ impl AppModel {
         for job in &self.jobs {
             if !matches!(job.state, JobState::Active) {
                 self.add.update(cx, |form, _| form.ended(job.id));
-                self.pack_form.update(cx, |form, _| form.ended(job.id));
+                self.pack_form.update(cx, |form, cx| form.ended(job, cx));
             }
         }
         for job in &made {

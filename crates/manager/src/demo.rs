@@ -3440,6 +3440,10 @@ impl Backend for DemoBackend {
         ready(self.waiting_of(id))
     }
 
+    fn content_waits(&self, id: &str) -> Fut<(usize, Option<ChangeId>)> {
+        ready(self.waits_of(id))
+    }
+
     fn search_content(&self, query: Query) -> Fut<Result<SearchPage>> {
         if matches!(query.what, SearchWhat::Pack { .. }) {
             return self.packs_searched(query);
@@ -3511,8 +3515,8 @@ impl Backend for DemoBackend {
         ready(self.kept_of(id))
     }
 
-    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
-        ready(self.forgot_kept(id))
+    fn forget_kept_files(&self, id: &str, asked: Vec<String>) -> Fut<Result<()>> {
+        ready(self.forgot_kept(id, &asked))
     }
 
     fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
@@ -3562,7 +3566,11 @@ impl Backend for DemoBackend {
     }
 
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
-        ready(self.dropped_waiting(id))
+        self.dropped_waiting(id)
+    }
+
+    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
+        self.dropped_asked(id, asked)
     }
 
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
@@ -3632,8 +3640,8 @@ impl Backend for DemoBackend {
         self.world_used(id, name, may_stop)
     }
 
-    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
-        self.world_trashed(id, name)
+    fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>> {
+        self.world_trashed(id, &world)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

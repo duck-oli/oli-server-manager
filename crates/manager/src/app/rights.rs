@@ -125,6 +125,11 @@ impl AppModel {
         self.rights.asking.as_ref() == Some(wanted)
     }
 
+    /// Whether Windows is asked for rights right now, for whatever press.
+    pub(super) fn asking_for_rights(&self) -> bool {
+        self.rights.asking.is_some()
+    }
+
     /// Whether Windows is asked for the start of this server, which counts as
     /// no start as long as that goes on.
     pub(super) fn asks_start(&self, id: &str) -> bool {

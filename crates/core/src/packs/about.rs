@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
+use super::archive::hold;
+use super::make::sha512_of;
 use super::read::read_as;
-use super::{PackNote, Read, Source, kept_dir, kept_settings, read};
-use crate::content::Contents;
+use super::{Pack, PackNote, Read, Source, kept_dir, kept_settings, read};
 use crate::content::modrinth::Version;
+use crate::content::{Contents, Sha512};
 use crate::files::{RelPath, ServerFiles, TextFile};
 use crate::model::Server;
 use crate::{CoreCtx, Error, Result};
@@ -80,9 +82,16 @@ impl Contents {
         cancel: &CancellationToken,
     ) -> Result<Read> {
         let version = match source {
-            Source::File(file) => {
-                let file = file.clone();
-                return blocking(move || read(&file)).await;
+            Source::File(file) | Source::Looked { file, .. } => {
+                let (file, cancel) = (file.clone(), cancel.clone());
+                return blocking(move || {
+                    // Held while it is read, so that the hash is of what is
+                    // shown: by it the file is known again later.
+                    let mut held = hold(&file)?;
+                    let seen = sha512_of(&mut held, &file, &cancel)?;
+                    Ok(seen_as(read(&file)?, seen))
+                })
+                .await;
             }
             Source::Modrinth { version, .. } => version,
         };
@@ -107,6 +116,19 @@ impl Contents {
             read_as(&kept, &stem, true)
         })
         .await
+    }
+}
+
+/// What was read, with the hash of the file it was read from.
+fn seen_as(read: Read, seen: Sha512) -> Read {
+    let with = |pack| Pack {
+        seen: Some(seen),
+        ..pack
+    };
+    match read {
+        Read::Pack(pack) => Read::Pack(with(pack)),
+        Read::AskKind(pack) => Read::AskKind(with(pack)),
+        Read::NoMods => Read::NoMods,
     }
 }
 

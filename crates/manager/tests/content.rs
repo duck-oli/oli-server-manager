@@ -17,6 +17,7 @@ use mcsm_core::{
     content::{
         Edit, From, Item, ItemId, Kind, Left, Looked, Told, Why,
         modrinth::{Found, Query, Sort},
+        worlds::FolderId,
     },
     core_change::{CoreWish, Seen, Why as WorldWhy},
     model::ServerKind,
@@ -3266,4 +3267,154 @@ fn the_ground_of_a_half_of_a_category_has_the_corners_of_the_piece(cx: &mut Test
         Some([flat, round, round, flat])
     );
     assert_eq!(corners(&run, cx, "모험"), None);
+}
+
+/// The mockup with its servers off and no downloads: only the contents can be
+/// what something waits for.
+fn still(cx: &mut TestAppContext) -> Run {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_jobs(Vec::new());
+    shown(cx, backend)
+}
+
+fn held(run: &Run, cx: &mut TestAppContext) -> (Option<&'static str>, Option<&'static str>) {
+    cx.update(|cx| {
+        let model = run.model.read(cx);
+        (model.holds_update(cx), model.holds_places(cx))
+    })
+}
+
+const FOR_UPDATE: &str = "하던 일이 끝나면 바꿉니다";
+const FOR_PLACES: &str = "하던 일이 끝나면 바꿀 수 있습니다";
+
+fn overview(run: &Run, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Overview, cx))
+    });
+    cx.run_until_parked();
+}
+
+/// The yes is for the folders that were there when it was asked, also if the
+/// list has been read since.
+#[gpui_kit::test]
+fn a_world_that_became_another_while_asked_is_not_deleted(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.worlds_tab(cx);
+    run.click(cx, "하늘섬 메뉴");
+    run.click(cx, "삭제");
+    // Another world by the same name, and the page reads it.
+    let listed = || gpui_kit::block_on(run.backend.worlds(OAK)).unwrap();
+    let mut others = listed();
+    others[1].ids = vec![FolderId::stand_in(u64::MAX)];
+    let sized = others.into_iter().map(|world| (world, 1 << 20));
+    run.backend.set_worlds(OAK, sized.collect());
+    run.backend.tell_contents_changed();
+    cx.run_until_parked();
+    run.answer(cx, "삭제");
+
+    assert_eq!(listed().len(), 2, "nothing is deleted");
+    assert!(run.shows(cx, "월드를 삭제하지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_change_of_the_contents_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.backend.hold_content_changes();
+    run.click(cx, "LuckPerms 업데이트");
+    // Also from another page: the change goes on.
+    overview(&run, cx);
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (None, None));
+}
+
+#[gpui_kit::test]
+fn taking_a_change_back_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.click(cx, "LuckPerms 업데이트");
+    run.backend.hold_content_changes();
+    run.click(cx, "되돌리기");
+    overview(&run, cx);
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (None, None));
+}
+
+/// As offered where a start failed, with no page of contents in front.
+#[gpui_kit::test]
+fn taking_back_after_a_failed_start_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.click(cx, "LuckPerms 업데이트");
+    overview(&run, cx);
+    run.backend.set_content_failed_after(OAK, true);
+    let change = gpui_kit::block_on(run.backend.content_failed_after(OAK)).expect("a change");
+    run.backend.hold_content_changes();
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.take_back_change(OAK, change, cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (None, None));
+}
+
+#[gpui_kit::test]
+fn giving_up_what_waits_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.set_jobs(Vec::new());
+    run.click(cx, "LuckPerms 업데이트");
+    run.click(cx, "끄기");
+    run.answer(cx, "끄기");
+    run.backend
+        .fail_next_start(StartError::Other(Error::NoRoom { need: 1, free: 0 }));
+    run.click(cx, "켜기");
+    run.backend.hold_content_changes();
+    run.answer(cx, "바꾸지 않고 켜기");
+    overview(&run, cx);
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    assert_eq!(run.count(&Call::Start(OAK.into(), false)), 1);
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(run.count(&Call::Start(OAK.into(), false)), 2);
+}
+
+/// The close of the window waits once, for the press: the window goes at once,
+/// and the app once the change is through.
+#[gpui_kit::test]
+fn the_window_closed_on_a_change_of_the_contents_waits_for_it(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.backend.hold_content_changes();
+    run.click(cx, "LuckPerms 업데이트");
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| run.model.read(cx).window()).is_none());
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn the_app_is_not_closed_on_a_change_of_the_contents(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.backend.hold_content_changes();
+    run.click(cx, "LuckPerms 업데이트");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert!(run.shows(cx, "서버의 파일을 바꾸는 중"));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
 }

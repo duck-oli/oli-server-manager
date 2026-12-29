@@ -294,10 +294,14 @@ async fn meta_game(f: &dyn Fetch, meta: &str, game: &str) -> Result<()> {
 
 /// The SHA-256 a Maven repository keeps beside the file at `url`.
 async fn sidecar_sha256(f: &dyn Fetch, url: &str) -> Result<String> {
-    let sidecar = format!("{url}.sha256");
-    let body = f.get(&sidecar).await?;
-    let text = String::from_utf8(body).map_err(|error| bad_answer(&sidecar, error))?;
-    checksum(&sidecar, text.trim().to_string(), 64)
+    sidecar(f, format!("{url}.sha256"), 64).await
+}
+
+/// The checksum of `digits` hex digits in the file at `address`.
+async fn sidecar(f: &dyn Fetch, address: String, digits: usize) -> Result<String> {
+    let body = f.get(&address).await?;
+    let text = String::from_utf8(body).map_err(|error| bad_answer(&address, error))?;
+    checksum(&address, text.trim().to_string(), digits)
 }
 
 /// The plan of a Forge or NeoForge installer, kept as
@@ -313,13 +317,17 @@ async fn maven_installer(
     let installer = format!("{name}-{version}-installer.jar");
     let url = format!("{maven}/{version}/{installer}");
     let file_name = file_name(&url, installer)?;
-    let hash = Some(Hash::Sha256(sidecar_sha256(f, &url).await?));
+    let hash = match sidecar_sha256(f, &url).await {
+        // The newest Forge for 1.12.2 has only the older kind.
+        Err(Error::HttpStatus(404)) => Hash::Sha1(sidecar(f, format!("{url}.sha1"), 40).await?),
+        sha256 => Hash::Sha256(sha256?),
+    };
     Ok(InstallPlan {
         java_major: mojang_java(f, game).await?,
         artifact: Artifact {
             url,
             file_name,
-            hash,
+            hash: Some(hash),
             size: None,
         },
         method: Method::Installer {

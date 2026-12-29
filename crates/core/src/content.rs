@@ -139,7 +139,7 @@ pub fn fit(
 
 /// The SHA-512 of a file, by which Modrinth knows it. Records keep it as hex
 /// digits.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Sha512(pub [u8; 64]);
 
 impl Sha512 {

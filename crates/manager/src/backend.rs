@@ -60,7 +60,7 @@ use mcsm_core::{
         CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
         forget_kept_settings, kept_settings, pack_about, read_kept,
     },
-    paths::Paths,
+    paths::{Paths, may_look_at},
     people::{self, Account, Found, Names, People, lists, live},
     places::{self, Kind, Spots, can_write},
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
@@ -658,6 +658,9 @@ pub trait Backend: 'static {
     fn content_changed(&self) -> watch::Receiver<u64>;
     /// How many changes wait for the next start of a server.
     fn content_waiting(&self, id: &str) -> Fut<usize>;
+    /// `content_waiting`, with the change that was asked for last: by it a
+    /// question about what waits knows it again.
+    fn content_waits(&self, id: &str) -> Fut<(usize, Option<ChangeId>)>;
     /// One page of what Modrinth finds.
     fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>>;
     /// The projects of which a server has something of this kind, or is to have
@@ -695,6 +698,10 @@ pub trait Backend: 'static {
     fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>>;
     /// Gives up what waits for a server, so that it starts as it is.
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
+    /// `drop_content_waiting` of what the user was asked about, as
+    /// `content_waits` named it. `false`, and nothing is given up, where
+    /// something else waits by now.
+    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>>;
     /// Where the settings of a plugin or mod are, if it has made any.
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
 
@@ -732,8 +739,9 @@ pub trait Backend: 'static {
     /// The files of the user's own that updates of the modpack took the place
     /// of, by their places.
     fn kept_files(&self, id: &str) -> Fut<Vec<String>>;
-    /// Sends them to the Recycle Bin.
-    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>>;
+    /// Sends them to the Recycle Bin, if they are still those that were
+    /// asked about: [`Error::Changed`] if not.
+    fn forget_kept_files(&self, id: &str, asked: Vec<String>) -> Fut<Result<()>>;
     fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>>;
 
     // What is downloaded in the browser
@@ -776,8 +784,8 @@ pub trait Backend: 'static {
     ) -> Fut<Result<PutWorld>>;
     /// `may_stop`: the server is stopped for it if it runs.
     fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>>;
-    /// To the Recycle Bin.
-    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>>;
+    /// To the Recycle Bin, if the folders of `world` are those still.
+    fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -901,9 +909,13 @@ fn ports_of(server: &Server, kept: &Kept, supervisor: &Supervisor) -> Vec<Port> 
 
 /// The Java of the server that the firewall can be told of: none before it was
 /// ever fetched.
-fn java_of(ctx: &CoreCtx, config: &ServerConfig) -> Option<PathBuf> {
+fn java_of(ctx: &CoreCtx, server: &Server) -> Option<PathBuf> {
+    let config = &server.config;
     if let JavaChoice::Custom { path } = &config.java {
-        return path.is_file().then(|| path.clone());
+        // Asked first: the page is as before a Java was fetched for one that is
+        // not looked at.
+        let there = may_look_at(path, &server.dir) && path.is_file();
+        return there.then(|| path.clone());
     }
     let default = ctx.store.settings().java_vendor;
     let vendor = java::resolve(&config.java, default, config.java_major).unwrap_or(default);
@@ -929,7 +941,7 @@ fn needless(
         let Listed::Ok(server) = listed else {
             return Vec::new();
         };
-        let Some(java) = java_of(ctx, &server.config) else {
+        let Some(java) = java_of(ctx, &server) else {
             continue;
         };
         let Ok(kept) = ctx.reach.read(&server.config.id) else {
@@ -976,7 +988,7 @@ fn needless_at_rest(
 fn asked_now(ctx: &CoreCtx, supervisor: &Supervisor, id: &str, seen: &Asked) -> Result<Asked> {
     let server = server_of(&ctx.store, id)?;
     let ports = ports_of(&server, &ctx.reach.get(id), supervisor);
-    let asked = java_of(ctx, &server.config).map(|java| Asked::of(&java, &ports));
+    let asked = java_of(ctx, &server).map(|java| Asked::of(&java, &ports));
     asked
         .filter(|asked| asked.is_same_java(seen))
         .ok_or(Error::Firewall(NotAllowed::Changed))
@@ -1001,7 +1013,7 @@ fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Con
         .checked(server_port)
         .is_some_and(|checked| checked.java != Answer::Open);
     let left = !kept.closed().is_empty() || !kept.taken_out().is_empty();
-    let asked = java_of(ctx, &server.config).map(|java| Asked::of(&java, &ports));
+    let asked = java_of(ctx, &server).map(|java| Asked::of(&java, &ports));
     let look = asked.as_ref().filter(|_| looks || left);
     let look = look.map(|asked| (asked, firewall::look(asked)));
     let mut left_open = look.as_ref().map_or_else(Vec::new, |(asked, look)| {
@@ -1108,7 +1120,7 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let ports = ports_of(&server, &kept, supervisor);
     let server_port = ports.first().map_or(25565, |port| port.number);
     let says = ServerSays::of(&server.dir);
-    let java = java_of(ctx, &server.config);
+    let java = java_of(ctx, &server);
     let wall = java.map(|java| firewall::look(&Asked::of(&java, &ports)).wall);
     let blocked = matches!(wall, Some(Wall::Blocked { .. }));
     Ok(Asks {
@@ -2636,6 +2648,12 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, || 0, move || contents.waiting(&id))
     }
 
+    fn content_waits(&self, id: &str) -> Fut<(usize, Option<ChangeId>)> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        let none = || (0, None);
+        blocking(&self.runtime, none, move || contents.waiting_as(&id))
+    }
+
     fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>> {
         let contents = self.ctx.contents.clone();
         task(&self.runtime, async move { contents.search(&query).await })
@@ -2745,9 +2763,11 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, Vec::new, move || kept_settings(&ctx, &id))
     }
 
-    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+    fn forget_kept_files(&self, id: &str, asked: Vec<String>) -> Fut<Result<()>> {
         let (ctx, id) = (self.ctx.clone(), id.to_string());
-        result(&self.runtime, move || forget_kept_settings(&ctx, &id))
+        result(&self.runtime, move || {
+            forget_kept_settings(&ctx, &id, &asked)
+        })
     }
 
     fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
@@ -2834,6 +2854,16 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             joined.until_ready().await;
             contents.drop_waiting(&joined.backups, &id).await
+        })
+    }
+
+    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
+        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
+        let id = id.to_string();
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            let dropped = contents.drop_waiting_of(&joined.backups, &id, asked.as_ref());
+            dropped.await
         })
     }
 
@@ -2933,9 +2963,9 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
-        let (id, name) = (id.to_string(), name.to_string());
-        self.with_backups(move |backups| async move { backups.trash_world(&id, &name).await })
+    fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>> {
+        let id = id.to_string();
+        self.with_backups(move |backups| async move { backups.trash_world(&id, &world).await })
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
@@ -4577,6 +4607,47 @@ mod tests {
         let left = before.exists();
         std::fs::remove_file(&before).ok();
         assert!(left);
+    }
+
+    /// Somebody else can have written what `server.json` names, and whoever has
+    /// a computer it names would be told who asks.
+    #[test]
+    fn a_java_off_the_drives_of_this_pc_is_not_looked_at() {
+        let (temp, _runtime, backend) = core();
+        // A path of the space of devices stands for one of the network here: it
+        // is on no drive of this PC either, and there is something at it.
+        let by_no_drive = |path: &Path| PathBuf::from(format!(r"\\.\{}", path.display()));
+        let dir = temp.path().join("server");
+        std::fs::create_dir_all(dir.join("jre")).unwrap();
+        std::fs::write(dir.join("jre/java.exe"), "").unwrap();
+        let elsewhere = temp.path().join("java.exe");
+        std::fs::write(&elsewhere, "").unwrap();
+        let java = |dir: &Path, path: &Path| {
+            let mut config: ServerConfig = serde_json::from_value(serde_json::json!({
+                "schema": 1, "id": "a", "name": "a", "kind": "paper", "loader": null,
+                "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+                "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+                "color": 0
+            }))
+            .unwrap();
+            config.java = JavaChoice::Custom {
+                path: path.to_path_buf(),
+            };
+            let server = Server {
+                dir: dir.to_path_buf(),
+                config,
+            };
+            java_of(&backend.ctx, &server)
+        };
+
+        assert_eq!(java(&dir, &elsewhere), Some(elsewhere.clone()));
+        let named = by_no_drive(&elsewhere);
+        assert!(named.is_file(), "it would be found, if it were asked");
+        assert_eq!(java(&dir, &named), None);
+        // A server that is kept on a share goes on with a Java in its folder.
+        let shared = by_no_drive(&dir);
+        let own = shared.join("jre/java.exe");
+        assert_eq!(java(&shared, &own), Some(own.clone()));
     }
 
     #[test]

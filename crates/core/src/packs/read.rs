@@ -17,6 +17,7 @@ use super::archive::{
     Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, list, open, put,
     read_entry,
 };
+use super::controls::{is_watched, opens_the_server};
 use super::tell::tell;
 use super::{Inside, Pack, PackFile, Read};
 use crate::backup::world::loads_programs;
@@ -153,10 +154,12 @@ pub(super) fn unpack_from(
 /// what the server is started from.
 pub(crate) fn is_refused(at: &str) -> bool {
     /// Right in the server folder, with all that is in it.
-    const ROOT: [&str; 17] = [
+    const ROOT: [&str; 18] = [
         "EULA.TXT",
         "OPS.JSON",
         "OPS.TXT",
+        // What everyone may do, the commands of an operator too.
+        "PERMISSIONS.YML",
         "WHITELIST.JSON",
         "WHITE-LIST.TXT",
         "SERVER.JSON",
@@ -315,12 +318,26 @@ impl Gathered {
         self.left_out.insert(named.to_string());
     }
 
-    fn lay(&mut self, at: &str, entry: &Listed) -> Result<()> {
+    fn lay(&mut self, zip: &mut Zip, at: &str, entry: &Listed) -> Result<()> {
         if !self.take(at)? {
             return Ok(());
         }
         if is_settings(at) && entry.size > MAX_SETTINGS {
             return Err(Error::BadPack);
+        }
+        if is_watched(at) {
+            // One that is longer than any settings file cannot be looked at.
+            let harmless = entry.size <= MAX_SETTINGS && {
+                let bytes = read_entry(zip, entry.index, entry.size, MAX_SETTINGS)?;
+                !opens_the_server(at, &bytes)
+            };
+            if !harmless {
+                // Also not the one of a layer below: this is the file there is.
+                self.inside.remove(at);
+                self.leave(at);
+                return Ok(());
+            }
+            self.left_out.remove(at);
         }
         self.downloads.remove(at);
         let file = Inside {
@@ -366,6 +383,8 @@ impl Gathered {
             mods,
             bytes,
             left_out: self.left_out.into_iter().collect(),
+            curseforge: false,
+            seen: None,
         })
     }
 }
@@ -428,7 +447,7 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
             continue;
         }
         // What it sets could not be looked at.
-        if is_settings(&file.path) {
+        if is_settings(&file.path) || is_watched(&file.path) {
             gathered.leave(&file.path);
             continue;
         }
@@ -453,7 +472,7 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
     for layer in LAYERS {
         for entry in listed.iter().filter(|one| !one.folder) {
             if let Some(at) = entry.name.strip_prefix(layer) {
-                gathered.lay(at, entry)?;
+                gathered.lay(zip, at, entry)?;
             }
         }
     }
@@ -478,19 +497,21 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
         .collect();
 
     let manifest = files.iter().find(|(at, _)| *at == MANIFEST);
-    if let Some((_, manifest)) = manifest
-        && !files.iter().any(|(at, _)| is_mod(at))
-        && is_of_curseforge(zip, manifest)?
-    {
+    let curseforge = match manifest {
+        Some((_, manifest)) => is_of_curseforge(zip, manifest)?,
+        None => false,
+    };
+    if curseforge && !files.iter().any(|(at, _)| is_mod(at)) {
         return Ok(Read::NoMods);
     }
 
     let mut gathered = Gathered::default();
     for &(at, entry) in &files {
-        gathered.lay(at, entry)?;
+        gathered.lay(zip, at, entry)?;
     }
     let told = tell(zip, &files)?;
     let pack = gathered.into_pack(stem, None, told.kind, told.game, told.build)?;
+    let pack = Pack { curseforge, ..pack };
     // What a server of such a kind would not load would be lost. All of a server
     // pack is inside it.
     let tabs = tabs(pack.kind);
