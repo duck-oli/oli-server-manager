@@ -57,6 +57,9 @@ const MAX_KEPT: usize = 4096;
 const MAX_ASK: usize = 4096;
 /// How much of a file is sent at a time.
 const PIECE: usize = 16 << 10;
+/// How much of it is read at a time, by one job that may wait for the disk: some
+/// pieces, so that there are fewer jobs than pieces.
+const READ: usize = 4 * PIECE;
 /// How many files are looked for on the disk at once, of all friends.
 const LOOKS: usize = 4;
 /// How often it is asked whether what is carried may still go to its server.
@@ -740,18 +743,13 @@ impl Guest {
         })
     }
 
-    async fn send_file(
-        &self,
-        stream: &mut Stream,
-        mut file: fs::File,
-        mut left: u64,
-    ) -> NetResult<()> {
+    async fn send_file(&self, stream: &mut Stream, file: fs::File, mut left: u64) -> NetResult<()> {
         let house = &self.house;
         send(stream, &[1]).await?;
         let servers = self.told();
         let play = || house.play(&servers);
         let mut on_way = OnWay::new(&self.backlog);
-        let mut piece = vec![0; PIECE];
+        let mut reading = Reading::new(file, left);
         while left > 0 {
             while on_way.bytes() + PIECE > FILE_ON_WAY {
                 let mut said = [0; 16];
@@ -759,25 +757,14 @@ impl Guest {
                 let read = read.ok().flatten().ok_or(NetError::Away)?;
                 on_way.read(read * FILE_READ);
             }
-            let most = left.min(PIECE as u64) as usize;
-            let next = move || {
-                let mut file = file;
-                let read = file.read(&mut piece[..most])?;
-                Ok((file, piece, read))
-            };
-            let read;
-            (file, piece, read) = house.on_disk(next).await?;
-            if read == 0 {
-                return Err(NetError::NotThere);
-            }
-            let mut rest = &piece[..read];
+            let mut rest = reading.next(house).await?;
+            left -= rest.len() as u64;
             while !rest.is_empty() {
                 let to = &mut stream.send;
                 let wrote = on_way.write(&house.pace, to, rest, play).await;
                 let wrote = wrote.map_err(|_| NetError::Away)?;
                 rest = &rest[wrote..];
             }
-            left -= read as u64;
         }
         stream.end();
         // Until all has arrived it has its part of what may be on its way.
@@ -879,6 +866,62 @@ impl Guest {
                 }
             }
         }
+    }
+}
+
+/// A file that is sent: read `READ` at a time, and given out a `PIECE` at a time.
+struct Reading {
+    /// `None` while a job has it, and after one that did not come back.
+    file: Option<fs::File>,
+    /// How much of the file is still to be read.
+    left: u64,
+    read: Vec<u8>,
+    /// What of `read` is still to be given out.
+    rest: std::ops::Range<usize>,
+    /// How many jobs have read.
+    #[cfg(test)]
+    jobs: usize,
+}
+
+impl Reading {
+    /// `left` bytes of the file, from where it stands.
+    fn new(file: fs::File, left: u64) -> Reading {
+        Reading {
+            file: Some(file),
+            left,
+            read: vec![0; left.min(READ as u64) as usize],
+            rest: 0..0,
+            #[cfg(test)]
+            jobs: 0,
+        }
+    }
+
+    /// The next piece. An error if the file has ended before all of it was read.
+    async fn next(&mut self, house: &House) -> NetResult<&[u8]> {
+        if self.rest.is_empty() {
+            let file = self.file.take().ok_or(NetError::NotThere)?;
+            let mut read = std::mem::take(&mut self.read);
+            let most = self.left.min(read.len() as u64) as usize;
+            let job = move || {
+                let mut file = file;
+                let count = file.read(&mut read[..most])?;
+                Ok((file, read, count))
+            };
+            let (file, read, count) = house.on_disk(job).await?;
+            #[cfg(test)]
+            {
+                self.jobs += 1;
+            }
+            if count == 0 {
+                return Err(NetError::NotThere);
+            }
+            (self.file, self.read) = (Some(file), read);
+            self.left -= count as u64;
+            self.rest = 0..count;
+        }
+        let piece = self.rest.start..self.rest.end.min(self.rest.start + PIECE);
+        self.rest.start = piece.end;
+        Ok(&self.read[piece])
     }
 }
 
