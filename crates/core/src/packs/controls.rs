@@ -168,23 +168,36 @@ fn documents(text: &str) -> Option<Vec<Rc<Node>>> {
         match events.next()?? {
             Event::StreamEnd => return Some(documents),
             Event::Nothing | Event::StreamStart | Event::DocumentStart(_) | Event::DocumentEnd => {}
-            event => documents.push(node(event, &mut events, &mut anchors, 0)?),
+            event => documents.push(node(event, &mut events, &mut anchors, 0)?.0),
         }
     }
 }
 
-/// The value that `first` begins.
+/// The value that `first` begins, and how many levels there are under it. What
+/// an alias names counts where the alias stands: nothing that is given is
+/// deeper than [`MAX_DEPTH`], so that going through it, and letting it go, stay
+/// within the stack.
 fn node<'a>(
     first: Event<'a>,
     events: &mut impl Iterator<Item = Option<Event<'a>>>,
-    anchors: &mut HashMap<usize, Rc<Node>>,
+    anchors: &mut HashMap<usize, (Rc<Node>, usize)>,
     depth: usize,
-) -> Option<Rc<Node>> {
+) -> Option<(Rc<Node>, usize)> {
     if depth > MAX_DEPTH {
         return None;
     }
+    let mut under = 0;
+    let mut inner = |(node, below): (Rc<Node>, usize)| {
+        under = under.max(below + 1);
+        node
+    };
     let (anchor, node) = match first {
-        Event::Alias(anchor) => return anchors.get(&anchor).cloned(),
+        Event::Alias(anchor) => {
+            let named = anchors
+                .get(&anchor)
+                .filter(|(_, below)| depth + below <= MAX_DEPTH);
+            return named.cloned();
+        }
         Event::Scalar(value, style, anchor, _) => {
             let plain = style == ScalarStyle::Plain;
             (anchor, Node::Scalar(value.into_owned(), plain))
@@ -194,7 +207,7 @@ fn node<'a>(
             loop {
                 match events.next()?? {
                     Event::SequenceEnd => break (anchor, Node::List(items)),
-                    event => items.push(node(event, events, anchors, depth + 1)?),
+                    event => items.push(inner(node(event, events, anchors, depth + 1)?)),
                 }
             }
         }
@@ -203,17 +216,55 @@ fn node<'a>(
             loop {
                 let key = match events.next()?? {
                     Event::MappingEnd => break (anchor, Node::Map(entries)),
-                    event => node(event, events, anchors, depth + 1)?,
+                    event => inner(node(event, events, anchors, depth + 1)?),
                 };
                 let value = events.next()??;
-                entries.push((key, node(value, events, anchors, depth + 1)?));
+                entries.push((key, inner(node(value, events, anchors, depth + 1)?)));
             }
         }
         _ => return None,
     };
     let node = Rc::new(node);
     if anchor > 0 {
-        anchors.insert(anchor, node.clone());
+        anchors.insert(anchor, (node.clone(), under));
     }
-    Some(node)
+    Some((node, under))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An alias is as deep as what it names: lines that each merge the one
+    /// before are as deep as they are many, and going through them or letting
+    /// them go takes a frame of the stack for each.
+    #[test]
+    fn what_is_deep_by_its_aliases_is_not_read_to_the_end_of_the_stack() {
+        let mut text = String::from("k: &a {}\n");
+        for line in 0..50_000 {
+            let (to, of) = if line % 2 == 0 {
+                ('b', 'a')
+            } else {
+                ('a', 'b')
+            };
+            text.push_str(&format!("k: &{to} {{<<: *{of}}}\n"));
+        }
+        text.push_str("<<: *a\n");
+        // As small as the stack of a thread of tokio.
+        let small = std::thread::Builder::new().stack_size(2 << 20);
+        let read = small.spawn(move || opens_the_server("bukkit.yml", text.as_bytes()));
+        assert!(read.unwrap().join().unwrap(), "it cannot be read");
+    }
+
+    #[test]
+    fn an_alias_is_read_as_far_down_as_what_is_written() {
+        let nested = |deep: usize| format!("a: &a {}{}\n", "[".repeat(deep), "]".repeat(deep));
+        // The map of the document, the list in it, and what the alias names.
+        let text = |deep| nested(deep) + "b: [*a]\n";
+        assert!(!opens_the_server(
+            "bukkit.yml",
+            text(MAX_DEPTH - 1).as_bytes()
+        ));
+        assert!(opens_the_server("bukkit.yml", text(MAX_DEPTH).as_bytes()));
+    }
 }
