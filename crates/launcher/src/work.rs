@@ -67,7 +67,9 @@ const LIST: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_millis(500);
 /// A game that shows no window that is seen counts as there after this.
 const NO_WINDOW: Duration = Duration::from_secs(180);
-/// How often is looked whether this PC is on a net, while a manager is away.
+/// How often is looked whether this PC is on a net, while a manager is away. The
+/// hands know it without asking Windows each time, and tell when it is another:
+/// this is for the case that they were not told.
 const NET: Duration = Duration::from_secs(5);
 /// How often is looked for a file that is downloaded by hand, how long until it is told
 /// that nothing came, and how long it is looked for at all.
@@ -262,6 +264,14 @@ impl Work {
             loop {
                 inner.look_at_the_net().await;
                 sleep(NET).await;
+            }
+        });
+        let mut net = inner.hands.net_changes();
+        inner.goes_on(|inner| async move {
+            while net.changed().await.is_ok() {
+                inner.look_at_the_net().await;
+                // A manager may be reached again, or by another way.
+                inner.backend.hurry(None);
             }
         });
         if let Some(updates) = inner.updates.clone() {
@@ -1882,6 +1892,8 @@ impl Desk for Work {
     }
 
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
+        // The friend wants there: its manager is not waited for.
+        self.0.backend.hurry(Some(id.host));
         self.0.waits_only_for(id);
         let shown = self.0.now();
         if !big.can_be_pressed() || line(&shown, id).big != big {
@@ -1904,6 +1916,10 @@ impl Desk for Work {
                 without: false,
             }),
         }
+    }
+
+    fn window_shown(&self) {
+        self.0.backend.hurry(None);
     }
 
     fn act(&self, id: &Id, act: &Act) {
@@ -2250,10 +2266,12 @@ impl Work {
         };
         if matches!(manager.reach, Reach::Away | Reach::Outdated(_)) {
             let host = id.host;
-            // The door of a game that runs would be shut for good. It is looked for the
-            // manager by itself, too.
+            // The door of a game that runs would be shut for good. So it is only looked
+            // for the manager now, which leaves what goes through as it is.
             if shown.carried().is_none_or(|id| id.host != host) {
                 inner.goes_on(|inner| async move { inner.backend.again(host).await });
+            } else {
+                inner.backend.hurry(Some(host));
             }
             return;
         }

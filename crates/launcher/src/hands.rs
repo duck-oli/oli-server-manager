@@ -27,15 +27,10 @@ use mcsm_core::{
     web_files::{Watching, downloads_folder},
 };
 use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, Place, ServerCard};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use windows_sys::Win32::{
-    NetworkManagement::IpHelper::GetNetworkConnectivityHint,
-    Networking::WinSock::{
-        NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintLocalAccess,
-        NetworkConnectivityLevelHintNone,
-    },
     System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     },
@@ -51,6 +46,7 @@ use crate::{
     game::Ready,
     loaders::LoaderVersion,
     logs::{self, Listen, Ran},
+    net,
     own::{self, Change, Done, New},
     paths::{APP_ID, Paths},
     play::{Play, Sizes, Wish},
@@ -235,6 +231,11 @@ pub trait Hands: Send + Sync + 'static {
     async fn holds_something(&self, folder: &Path) -> bool;
     /// Whether this PC is on no net at all.
     async fn offline(&self) -> bool;
+    /// Another number each time this PC's net has become another. One that is never
+    /// told of it is as good as one that is not there.
+    fn net_changes(&self) -> watch::Receiver<u64> {
+        watch::channel(0).1
+    }
     fn browse(&self, address: &str);
     fn open_folder(&self, folder: &Path);
 }
@@ -829,18 +830,11 @@ impl Hands for Real {
     }
 
     async fn offline(&self) -> bool {
-        let look = || {
-            let mut hint = NL_NETWORK_CONNECTIVITY_HINT::default();
-            // SAFETY: `hint` outlives the call.
-            let told = unsafe { GetNetworkConnectivityHint(&mut hint) } == 0;
-            let level = hint.ConnectivityLevel;
-            told && [
-                NetworkConnectivityLevelHintNone,
-                NetworkConnectivityLevelHintLocalAccess,
-            ]
-            .contains(&level)
-        };
-        blocking(look).await == Some(true)
+        net::offline().await
+    }
+
+    fn net_changes(&self) -> watch::Receiver<u64> {
+        net::changes()
     }
 
     fn browse(&self, address: &str) {
