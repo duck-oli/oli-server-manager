@@ -25,7 +25,7 @@ use mcsm_ui::{
     progress_ring, radio_rows, ring_arc, segmented, select, server_tile, side_list, slider,
     split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
     tokens::{self, color, motion, radius, size as sizes},
-    usage_curve,
+    usage_curve, whole_words,
 };
 
 type Build = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -3211,5 +3211,23 @@ fn a_search_field_with_words_has_a_cross_that_takes_them_away(cx: &mut TestAppCo
     assert_eq!(changes.get(), 1, "who filters hears of it");
     assert!(!cross(cx));
     drop(heard);
+}
+
+#[gpui_kit::test]
+fn korean_text_is_wrapped_between_its_words(cx: &mut TestAppContext) {
+    const WORDS: &str = "가나다라 마바사아 자차카타";
+    let window = open(cx, |_, _| {
+        // Room for a word and most of the next, not for two.
+        div()
+            .id("narrow")
+            .test_support()
+            .w(px(110.))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .child(whole_words(WORDS))
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("narrow").bounds().size.height, px(60.));
+    });
 }
 

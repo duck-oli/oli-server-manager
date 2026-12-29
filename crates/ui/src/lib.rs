@@ -20,6 +20,7 @@ mod tips;
 pub mod title_bar;
 pub mod tokens;
 pub mod usage_curve;
+mod words;
 
 pub use bar::{moving_bar, progress_bar, split_bar};
 pub use controls::{
@@ -46,6 +47,7 @@ pub use title_bar::{
     WindowButtons, WindowState, title_bar, title_bar_in, title_bar_with_actions, window_options,
 };
 pub use usage_curve::{CurveMark, Scale, usage_curve};
+pub use words::whole_words;
 
 /// Starts `gpui-kit` with the app's colors and fonts. Call it once, before
 /// the first window.

@@ -27,6 +27,7 @@ use mcsm_ui::{
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
+    whole_words,
 };
 
 use crate::{
@@ -87,7 +88,8 @@ pub(crate) fn line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> i
         .test_support()
         .role(Role::Label)
         .aria_label(text.clone())
-        .child(text)
+        // Read as it is written, and wrapped between its words.
+        .child(whole_words(text))
 }
 
 pub(crate) fn kind_name(kind: ServerKind) -> &'static str {

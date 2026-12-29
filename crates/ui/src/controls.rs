@@ -22,6 +22,7 @@ use gpui_kit::{
 pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 use crate::{
+    words::whole_words,
     fields::Surface,
     icons::{IconName, icon},
     motion::{Glide, Rise as _, glide, mix, slowing, turn},
@@ -88,7 +89,12 @@ pub fn focus_mark_within(focus: &FocusHandle, radius: Pixels, window: &Window) -
 
 /// What a tooltip looks like, for a text that may be cut off.
 pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
-    Tooltip::element(move |_, _| div().id("tip").test_support().child(name.clone()))
+    Tooltip::element(move |_, _| {
+        div()
+            .id("tip")
+            .test_support()
+            .child(whole_words(name.clone()))
+    })
         .border_0()
         .shadow(Vec::new())
         .rounded(radius::BADGE)

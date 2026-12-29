@@ -22,6 +22,7 @@ use crate::{
     icons::{IconName, icon},
     motion::{Rise as _, coming, passing, usable, way},
     tokens::{self, StyledText as _, color, motion, radius, size, text},
+    words::whole_words,
 };
 
 pub(crate) fn init(cx: &mut App) {
@@ -250,7 +251,7 @@ impl Dialog {
                 .role(Role::Label)
                 .aria_label(text.clone())
                 .text_color(color::DIM)
-                .child(text.clone())
+                .child(whole_words(text.clone()))
         })
     }
 
@@ -543,7 +544,7 @@ impl Dialog {
                 .role(Role::Heading)
                 .aria_label(title.clone())
                 .text(text::SERVER_NAME)
-                .child(title.clone());
+                .child(whole_words(title.clone()));
             dialog
                 // One that goes would keep what is under it from the mouse until
                 // it is gone, so it goes at once: the kit has no way out for one
@@ -1163,7 +1164,7 @@ impl Render for ToastHost {
             .bg(color::RAISED)
             .text(text::BODY)
             .text_color(color::TEXT)
-            .child(div().min_w_0().child(message))
+            .child(div().min_w_0().child(whole_words(message)))
             .children(action)
             .risen(part, size::ARRIVE);
         let notice = usable("notice", there, notice, window, cx);
