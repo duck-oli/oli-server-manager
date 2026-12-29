@@ -330,12 +330,19 @@ impl Fake {
 
     async fn pass(&self, point: &'static str, of: &str) -> Result<()> {
         self.told(|told| told.calls.push(format!("{point} {of}").trim().to_string()));
-        let mut held = self.held.subscribe();
-        let _ = held.wait_for(|held| !held.contains(&point)).await;
+        self.wait(point).await;
         match self.told(|told| told.refusals.get(point).map(|refuse| refuse())) {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+impl Fake {
+    /// Waits where a test holds this point, and is no call.
+    async fn wait(&self, point: &'static str) {
+        let mut held = self.held.subscribe();
+        let _ = held.wait_for(|held| !held.contains(&point)).await;
     }
 }
 
@@ -542,6 +549,7 @@ impl Hands for Fake {
     async fn before_start(&self, site: &Site, server: &ServerCard, _: &Pack, _: &fit::Turn) {
         let said = format!("before {} {}", site.id.server, server.id);
         self.told(|told| told.around.push(said));
+        self.wait("before").await;
     }
 
     async fn tidy(&self, had: fit::Had, busy: Box<dyn Fn() -> bool + Send>) {

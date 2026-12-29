@@ -16,7 +16,7 @@ use fake::*;
 use mcsm_launcher::{
     Error,
     account::Out,
-    backend::{Added, Backend as _, Reach, Real},
+    backend::{Added, Backend as _, Reach, Real, Server},
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Web},
@@ -717,7 +717,7 @@ async fn under_a_game_only_the_files_of_the_server_come() {
 async fn what_goes_wrong_is_told_by_its_kind() {
     use mcsm_core::Error as Core;
     type Case = (&'static str, fn() -> Error, fn(&Failed) -> bool);
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         (
             "fit",
             || Core::Offline.into(),
@@ -751,6 +751,12 @@ async fn what_goes_wrong_is_told_by_its_kind() {
         ("ready", || Error::BadFolder, |it| *it == Failed::Folder),
         ("go", || Error::TooLong, |it| *it == Failed::TooLong),
         ("go", || Error::GameOpen, |it| *it == Failed::GameOpen),
+        // A game that could not be noted was not started, see `start`.
+        (
+            "go",
+            || Core::DiskFull { need: None }.into(),
+            |it| *it == Failed::Disk(None),
+        ),
         ("way", || Error::Closed, |it| *it == Failed::Way),
         ("plan", || Core::BadPack.into(), |it| *it == Failed::Files),
     ];
@@ -1575,6 +1581,92 @@ async fn a_server_that_is_off_or_gone_at_the_end_is_not_started() {
             assert_eq!(world.now().playing, None);
         }
     }
+}
+
+/// Waits until the settings of the game are being set, which is the last wait before it.
+async fn until_before_start(world: &World) {
+    while !world
+        .fake
+        .told(|told| told.around.iter().any(|it| it.starts_with("before")))
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    world.rest().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_owner_changes_in_the_last_wait_before_the_game_is_not_started_over() {
+    type Change = fn(&World);
+    let stops: [(Change, &str); 3] = [
+        (
+            |world| {
+                let off = |server: &mut Server| server.card.as_mut().unwrap().state = State::Off;
+                world.managers.change("lab", off);
+            },
+            "서버가 꺼져 있습니다",
+        ),
+        (
+            |world| {
+                let out = |server: &mut Server| server.card.as_mut().unwrap().let_in = Some(false);
+                world.managers.change("lab", out);
+            },
+            "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요",
+        ),
+        (|world| unlist(world, "lab"), ""),
+    ];
+    for (at, (change, text)) in stops.into_iter().enumerate() {
+        let world = world().await;
+        world.fake.hold("before");
+        world.press("lab");
+        until_before_start(&world).await;
+        change(&world);
+        world.rest().await;
+        world.fake.let_on();
+        world.until(|shown| shown.doing.is_none()).await;
+        world.rest().await;
+        assert_eq!(count(&world, "go oli_friend"), 0, "{at}");
+        assert_eq!(world.now().playing, None, "{at}");
+        assert_eq!(world.text("lab"), text, "{at}");
+    }
+    // Where it is another by then, it is made ready for that: once.
+    let anew: [Change; 3] = [
+        |world| {
+            let moved = |server: &mut Server| {
+                server.card.as_mut().unwrap().address = Some("other.example:25565".into());
+            };
+            world.managers.change("lab", moved);
+        },
+        |world| {
+            world.fake.told(|told| told.list = Some(2));
+            world
+                .managers
+                .change("lab", |server| server.card.as_mut().unwrap().list = 2);
+        },
+        |world| {
+            world
+                .managers
+                .change("lab", |server| has_game_of(server, "26.5"))
+        },
+    ];
+    for (at, change) in anew.into_iter().enumerate() {
+        let world = world().await;
+        world.fake.hold("before");
+        world.press("lab");
+        until_before_start(&world).await;
+        assert_eq!(count(&world, "go oli_friend"), 0, "{at}");
+        change(&world);
+        world.rest().await;
+        world.fake.let_on();
+        world.called("go oli_friend").await;
+        world.rest().await;
+        assert_eq!(count(&world, "go oli_friend"), 1, "{at}");
+        assert_eq!(count(&world, "way lab"), 2, "{at}");
+    }
+}
+
+fn has_game_of(server: &mut Server, game: &str) {
+    server.game = game.into();
+    server.card.as_mut().unwrap().game = game.into();
 }
 
 #[tokio::test(start_paused = true)]

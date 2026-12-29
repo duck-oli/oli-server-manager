@@ -1390,11 +1390,22 @@ impl Inner {
                 return Err(Stop::Failed(Failed::Crash));
             }
         }
+        let (_, _, pack) = listed;
+        self.hands.before_start(site, &now, pack, &turn).await;
+        // That was the last wait. What the owner did meanwhile is seen once more, and
+        // nothing is waited for from here to the start: a game for what the server
+        // is no more, or where the friend is not let in, is not started.
+        match self.unchanged(id, listed)? {
+            Some(last) if last.state != Runs::On || last.let_in == Some(false) => {
+                return Ok(Some(Done::Fetched));
+            }
+            // The way was chosen for this address, and for these ports.
+            Some(last) if last.address == now.address => {}
+            _ => return Ok(None),
+        }
         if !self.starts(number, way.door.is_some()) {
             return Err(Stop::Cancelled);
         }
-        let (_, _, pack) = listed;
-        self.hands.before_start(site, &now, pack, &turn).await;
         let game = self.hands.go(set, way.address, &session).await;
         let game = game.map_err(|error| why(&error, Bytes::default()))?;
         drop(turn);
