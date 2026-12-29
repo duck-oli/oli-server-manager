@@ -24,7 +24,7 @@ use crate::{
     autostart, installed,
     lan::{join_address, lan_ip},
     link::{
-        Link, Processes, States,
+        Link, Moves, Processes, States,
         chosen::{self, Choices, Put, Sent},
     },
     messages::{Notice, explain},
@@ -1558,8 +1558,12 @@ impl CoreBackend {
             let joined = joined.clone();
             Arc::new(move |id: &str, run| joined.process_of(id, run))
         };
+        let moves: Moves = {
+            let joined = joined.clone();
+            Arc::new(move |id: &str| joined.backups.moves_files(id))
+        };
         let (on, at) = (supervisor.clone(), runtime.clone());
-        let link = Link::new(ctx.clone(), on, states, processes, at);
+        let link = Link::new(ctx.clone(), on, states, processes, moves, at);
         let (opening, ready) = (link.clone(), joined.clone());
         // Once the folders are whole, as for the servers. Before the release
         // nobody comes, also by a link that was left.
@@ -1734,6 +1738,16 @@ impl CoreBackend {
     #[cfg(test)]
     pub(crate) fn open_released(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
         let options = backup::service::Options::default();
+        Ok(CoreBackend::with(ctx_of(paths)?, runtime, options, true))
+    }
+
+    /// The same, with these options for the backups.
+    #[cfg(test)]
+    pub(crate) fn open_released_with(
+        paths: &Paths,
+        runtime: Handle,
+        options: backup::service::Options,
+    ) -> Result<CoreBackend> {
         Ok(CoreBackend::with(ctx_of(paths)?, runtime, options, true))
     }
 

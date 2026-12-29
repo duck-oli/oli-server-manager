@@ -289,6 +289,20 @@ impl Backups {
         jobs.any(|job| job.server_id == id && matches!(job.work, Work::Core | Work::Pack))
     }
 
+    /// Whether what is in the folder of the server is about to be exchanged, or
+    /// is just now: a file that is open in a folder keeps that from being moved.
+    /// Not while another core or pack is only fetched, which can take long.
+    pub fn moves_files(&self, id: &str) -> bool {
+        let jobs = self.board.views.borrow();
+        let exchanges = |job: &BackupJob| {
+            matches!(job.work, Work::Restore | Work::Core | Work::Pack)
+                && job.server_id == id
+                && matches!(job.state, JobState::Active)
+                && job.stage != Stage::Fetching
+        };
+        jobs.iter().any(exchanges)
+    }
+
     /// Whether a backup is being put back into the server or it is getting
     /// another core, or is about to, or it is read for a copy: its contents
     /// are not changed then.
