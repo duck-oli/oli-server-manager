@@ -6,12 +6,20 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 use mcsm_core::{
     Error,
+    backup::{
+        Tab, What,
+        service::{Options, Step},
+    },
     friends::{Defaults, Friends},
     model::ServerConfig,
     paths::Paths,
@@ -19,7 +27,7 @@ use mcsm_core::{
     run::{RunSnapshot, RunState},
 };
 use mcsm_link::{
-    Friend, Invite, Key, Kind, Linked, Net, NetError, Place, Player, Port, Proto, ServerCard,
+    Door, Friend, Invite, Key, Kind, Linked, Net, NetError, Place, Player, Port, Proto, ServerCard,
     State, Told,
 };
 use tokio::{
@@ -61,7 +69,7 @@ impl World {
 
     fn started(
         temp: tempfile::TempDir,
-        open: fn(&Paths, Handle) -> mcsm_core::Result<CoreBackend>,
+        open: impl FnOnce(&Paths, Handle) -> mcsm_core::Result<CoreBackend>,
     ) -> World {
         let paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -680,6 +688,94 @@ fn a_file_goes_on_only_while_its_server_is_shown_and_there() {
 
     assert!(!shows("a"), "it is hidden");
     assert!(!shows("b"), "it is gone");
+}
+
+/// A server with a mod of its own, a whole backup of it and the door for
+/// friends, with the hash of the mod.
+fn with_a_backup(world: &World) -> (Arc<dyn Door>, String, [u8; 64]) {
+    let dir = world.add("a", "fabric", "");
+    std::fs::create_dir(dir.join("mods")).unwrap();
+    // Without it the backup would be of no server that starts.
+    jar_of(&dir, "s.jar");
+    jar_of(&dir.join("mods"), "own.jar");
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let sent = world.block(world.backend.sent_to_friends("a")).unwrap();
+    let made = world.block(world.backend.back_up("a", String::new()));
+    (door, made.unwrap().info.id, sent.pack.files[0].sha512)
+}
+
+#[test]
+fn a_file_on_its_way_to_a_friend_does_not_keep_a_backup_from_being_put_back() {
+    let world = World::new();
+    let (door, backup, mod_file) = with_a_backup(&world);
+    let (begun, has_begun) = mpsc::channel();
+    let over = Arc::new(AtomicBool::new(false));
+    // A friend who takes the file, and asks for it again when it breaks off. The
+    // host asks each second whether it may still go.
+    let (at, ended) = (world.runtime.handle().clone(), over.clone());
+    let friend = std::thread::spawn(move || {
+        while !ended.load(Ordering::SeqCst) {
+            if let Some((_file, server)) = door.bytes(mod_file) {
+                begun.send(()).ok();
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if ended.load(Ordering::SeqCst) || !at.block_on(door.shows(&server)) {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        door
+    });
+    has_begun.recv_timeout(LONG).unwrap();
+
+    let back = world
+        .backend
+        .restore_backup("a", Tab::Manual, &backup, What::Whole, false);
+    let done = world.block(back);
+
+    over.store(true, Ordering::SeqCst);
+    let door = friend.join().unwrap();
+    done.unwrap();
+    assert!(world.block(door.shows("a")));
+    world.block(world.backend.sent_to_friends("a")).unwrap();
+    assert!(door.bytes(mod_file).is_some(), "it goes on");
+}
+
+#[test]
+fn a_file_goes_to_friends_while_the_server_is_only_backed_up() {
+    let (reached, is_reached) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let held = Arc::new(AtomicBool::new(false));
+    let (holds, both) = (held.clone(), Mutex::new((reached, may_go_on)));
+    let options = Options {
+        on_step: Arc::new(move |step| {
+            if step == Step::Copying && holds.load(Ordering::SeqCst) {
+                let both = both.lock().unwrap();
+                both.0.send(()).unwrap();
+                both.1.recv().unwrap();
+            }
+        }),
+        ..Options::default()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let world = World::started(temp, |paths, at| {
+        CoreBackend::open_released_with(paths, at, options)
+    });
+    let (door, _, mod_file) = with_a_backup(&world);
+    held.store(true, Ordering::SeqCst);
+
+    let made = world
+        .runtime
+        .spawn(world.backend.back_up("a", String::new()));
+    is_reached.recv_timeout(LONG).unwrap();
+    let goes = world.block(door.shows("a")) && door.bytes(mod_file).is_some();
+    go_on.send(()).unwrap();
+
+    assert!(goes);
+    world.block(made).unwrap().unwrap();
 }
 
 #[test]

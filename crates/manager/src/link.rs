@@ -67,6 +67,11 @@ pub(crate) type States = Arc<dyn Fn(&str) -> watch::Receiver<RunSnapshot> + Send
 /// The process of a run of a server, see [`Supervisor::process_of_server`].
 pub(crate) type Processes = Arc<dyn Fn(&str, Option<u64>) -> Option<ProcessId> + Send + Sync>;
 
+/// Whether files of a server are about to be moved, see [`Backups::moves_files`].
+///
+/// [`Backups::moves_files`]: mcsm_core::backup::Backups::moves_files
+pub(crate) type Moves = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// How long an opening waits to be told who has a port.
 const ANSWER: Duration = Duration::from_secs(5);
 
@@ -105,6 +110,7 @@ struct Core {
     supervisor: Arc<Supervisor>,
     states: States,
     processes: Processes,
+    moves: Moves,
     runtime: Handle,
     /// The one place that Windows is asked about ports through.
     asking: Arc<Asking<Holders>>,
@@ -236,6 +242,7 @@ impl Link {
         supervisor: Arc<Supervisor>,
         states: States,
         processes: Processes,
+        moves: Moves,
         runtime: Handle,
     ) -> Arc<Link> {
         Arc::new(Link {
@@ -244,6 +251,7 @@ impl Link {
                 supervisor,
                 states,
                 processes,
+                moves,
                 runtime,
                 asking: Default::default(),
                 #[cfg(test)]
@@ -890,6 +898,14 @@ impl ServerDoor {
         })
     }
 
+    /// Whether friends see the server, by what is saved alone: this asks Windows
+    /// nothing.
+    async fn shown(&self, id: &str) -> bool {
+        let id = id.to_string();
+        let shown = self.core.blocking(move |core| Ok(core.shows(&id)));
+        shown.await.unwrap_or(false)
+    }
+
     /// Makes the list of what a friend needs of a server, and notes its number.
     async fn list(&self, id: &str) -> Option<Pack> {
         let made = self.core.ctx.contents.for_friends(id).await;
@@ -952,7 +968,7 @@ impl Door for ServerDoor {
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {
-        if !self.shows(id).await {
+        if !self.shown(id).await {
             return None;
         }
         let pack = self.list(id).await;
@@ -964,18 +980,18 @@ impl Door for ServerDoor {
             locked(&self.seen).refused.insert(id.to_string());
         }
         // Making it takes a while: not of a server that was hidden meanwhile.
-        self.shows(id).await.then_some(pack).flatten()
+        self.shown(id).await.then_some(pack).flatten()
     }
 
     fn bytes(&self, sha512: [u8; 64]) -> Option<(File, String)> {
-        self.core.ctx.contents.friends_bytes(sha512)
+        let found = self.core.ctx.contents.friends_bytes(sha512);
+        found.filter(|(_, id)| !(self.core.moves)(id))
     }
 
+    /// Asked while a file goes to a friend. One that is open would keep its
+    /// folder from being moved: the friend takes the rest of it later.
     async fn shows(&self, id: &str) -> bool {
-        // By what is saved alone: this asks Windows nothing.
-        let id = id.to_string();
-        let shows = self.core.blocking(move |core| Ok(core.shows(&id)));
-        shows.await.unwrap_or(false)
+        !(self.core.moves)(id) && self.shown(id).await
     }
 
     async fn reaches(
