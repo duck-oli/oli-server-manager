@@ -17,7 +17,7 @@ use crate::{
     shown::{Id, Own},
 };
 
-const FILE: &str = "choices.json";
+pub(crate) const FILE: &str = "choices.json";
 /// The folders the friend set for games, one to a line, beside the choices: the removal
 /// of the launcher reads it and leaves them, see `tools/launcher.iss`.
 pub const FOLDERS: &str = "game-folders.txt";
