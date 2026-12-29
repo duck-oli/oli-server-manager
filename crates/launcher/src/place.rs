@@ -20,6 +20,9 @@ use crate::paths::{APP_ID, APP_NAME};
 pub const EXE: &str = "oli-launcher.exe";
 /// The folder of the program in the one folder.
 pub const PROGRAM: &str = "app";
+/// The file the setup leaves in the one folder it took: what is beside it the launcher
+/// made, and the removal takes nothing from a folder without it.
+pub const MARK: &str = ".oli-launcher";
 /// The folders the launcher has in the one folder, and where it was not installed.
 const OURS: [&str; 8] = [
     PROGRAM,
@@ -46,6 +49,9 @@ pub enum Why {
     /// The code page of the PC cannot write it: Java finds neither its own libraries
     /// nor those of the game there.
     Letters,
+    /// It has a sign in its name at which Java parts what it is told: `;` between the
+    /// libraries, `!` in the address of a file in a jar.
+    Signs,
     /// On a network drive or one that can be taken out.
     Away,
     /// Its drive keeps no rights, so every account of the PC could change the programs
@@ -77,6 +83,10 @@ impl Why {
             Why::Letters => {
                 "이 PC에서는 게임이 읽지 못하는 글자가 폴더 이름에 있습니다. \
                  영어와 숫자로 된 폴더를 고르세요."
+            }
+            Why::Signs => {
+                "폴더 이름에 ; 이나 ! 가 있으면 게임을 켤 수 없습니다. \
+                 이 글자가 없는 폴더를 고르세요."
             }
             Why::Away => {
                 "네트워크 드라이브나 USB 드라이브는 쓸 수 없습니다. 이 PC의 드라이브를 고르세요."
@@ -252,13 +262,27 @@ fn is_link(found: &std::fs::Metadata) -> bool {
     found.file_attributes() & 0x400 != 0
 }
 
+/// Whether `one` is a folder that only the launcher makes: the one with its records, or
+/// the one that is offered, see [`default_folder`].
+fn is_usual(pc: &Pc, one: &Path) -> bool {
+    [pc.local.join(APP_ID), default_folder(pc)]
+        .iter()
+        .any(|usual| names(usual) == names(one))
+}
+
 /// Whether the folder at `one` is the launcher's, or can become it: it holds the
-/// program, or nothing but folders under the names the launcher gives its own, as after
-/// a removal that left the games. A link is none of them, and an `app` without the
-/// program in it is another program's.
-fn is_ours(one: &Path) -> bool {
-    if one.join(PROGRAM).join(EXE).is_file() {
+/// program or the mark of the setup, or it is the usual one and holds nothing but
+/// folders under the names the launcher gives its own, as after a removal that left the
+/// records. Its name and the names in it say nothing of any other: a player calls
+/// folders of their own `minecraft` and `games`, and a copy as they like, and the
+/// removal would take those. A link is none of them, and an `app` without the program in
+/// it is another program's.
+fn is_ours(pc: &Pc, one: &Path) -> bool {
+    if one.join(PROGRAM).join(EXE).is_file() || one.join(MARK).is_file() {
         return true;
+    }
+    if !is_usual(pc, one) {
+        return false;
     }
     let ours = |entry: std::fs::DirEntry| {
         let name = entry.file_name();
@@ -289,14 +313,18 @@ pub fn settle(pc: &Pc, wanted: &Path) -> Result<PathBuf, Why> {
     if std::fs::metadata(&one).is_ok_and(|found| !found.is_dir()) {
         return Err(Why::Others);
     }
-    if one.parent().is_none() || (has_content(&one) && !is_ours(&one)) {
+    if one.parent().is_none() || (has_content(&one) && !is_ours(pc, &one)) {
         one.push(APP_NAME);
-        if has_content(&one) && !is_ours(&one) {
+        if has_content(&one) && !is_ours(pc, &one) {
             return Err(Why::Others);
         }
     }
     if !one.to_str().is_some_and(pc.writes) {
         return Err(Why::Letters);
+    }
+    // The libraries of the game lie in this folder, and Java is told them in one list.
+    if one.to_string_lossy().contains([';', '!']) {
+        return Err(Why::Signs);
     }
     match (pc.drive)(&one) {
         Drive::Here => {}
@@ -420,16 +448,46 @@ mod tests {
         assert_eq!(settle(&pc, &file), Err(Why::Others));
     }
 
+    /// The names are those a player gives folders of their own: the removal would take
+    /// a copy of their game with its worlds.
+    #[test]
+    fn a_folder_of_the_friends_own_is_not_the_launchers_by_the_names_in_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let pc = pc(temp.path());
+        let theirs = temp.path().join("Games");
+        for own in ["Minecraft", "games"] {
+            std::fs::create_dir_all(theirs.join(own).join("saves")).unwrap();
+        }
+        assert_eq!(settle(&pc, &theirs), Ok(theirs.join("oli launcher")));
+        // What the setup took before bears its mark, whatever it is called.
+        std::fs::write(theirs.join(MARK), "").unwrap();
+        assert_eq!(settle(&pc, &theirs), Ok(theirs.clone()));
+    }
+
     #[test]
     fn what_the_launcher_left_there_is_its_own() {
         let temp = tempfile::tempdir().unwrap();
         let pc = pc(temp.path());
-        let one = temp.path().join("one");
-        // After a removal that left the games and what is kept.
-        for left in ["games", "state", "LOG"] {
-            std::fs::create_dir_all(one.join(left).join("inner")).unwrap();
+        // After a removal that left the games and what is kept, in the usual folder.
+        let left_in = |one: &Path| {
+            for left in ["games", "state", "LOG"] {
+                std::fs::create_dir_all(one.join(left).join("inner")).unwrap();
+            }
+        };
+        let usual = pc.local.join("OLI-Launcher");
+        left_in(&usual);
+        assert_eq!(settle(&pc, &usual), Ok(usual.clone()));
+        // A name alone says nothing: a copy of the friend's own can be called so.
+        for named in ["oli launcher", "oli-launcher", "oli-launcher-backup"] {
+            let one = temp.path().join(named);
+            left_in(&one);
+            assert_eq!(settle(&pc, &one), Ok(one.join("oli launcher")), "{named}");
+            std::fs::write(one.join(MARK), "").unwrap();
+            assert_eq!(settle(&pc, &one), Ok(one.clone()), "{named}");
         }
-        assert_eq!(settle(&pc, &one), Ok(one.clone()));
+        let one = temp.path().join("one");
+        std::fs::create_dir_all(one.join("games")).unwrap();
+        assert_eq!(settle(&pc, &one), Ok(one.join("oli launcher")));
         // With the program in it, whatever else is there.
         let app = one.join("app");
         std::fs::create_dir(&app).unwrap();
@@ -449,6 +507,10 @@ mod tests {
         assert_eq!(said(&pc, Path::new(r"games\oli")), Why::NotFull);
         assert_eq!(said(&pc, Path::new(r"C:games")), Why::NotFull);
         assert_eq!(said(&pc, &at("게임")), Why::Letters);
+        // Java parts its list of libraries at the one, and a loader its addresses at
+        // the other.
+        assert_eq!(said(&pc, &at("a;b")), Why::Signs);
+        assert_eq!(said(&pc, &at("wow!")), Why::Signs);
         assert_eq!(said(&pc, &at("share")), Why::Away);
         assert_eq!(said(&pc, &at("stick")), Why::Away);
         assert_eq!(said(&pc, &at("fat")), Why::NoRights);
@@ -492,6 +554,7 @@ mod tests {
         let all = [
             Why::NotFull,
             Why::Letters,
+            Why::Signs,
             Why::Away,
             Why::NoRights,
             Why::Windows,

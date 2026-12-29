@@ -24,6 +24,7 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Plan},
+    game::Offer,
     hands::{self, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
@@ -565,10 +566,20 @@ impl Hands for Fake {
         self.told(|told| told.around.push("ended".to_string()));
     }
 
-    async fn go(&self, _: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
+    async fn go(
+        &self,
+        _: Set,
+        to: SocketAddr,
+        session: &Session,
+        offer: Offer,
+    ) -> Result<Box<dyn Runs>> {
         self.told(|told| told.around.push("go".to_string()));
         self.told(|told| told.went.push(to));
         self.pass("go", &session.player.name).await?;
+        // It was written down by now, and is held back.
+        if !offer() {
+            return Err(Error::NoOffer);
+        }
         Ok(Box::new(Game(self.game.subscribe(), self.told.clone())))
     }
 

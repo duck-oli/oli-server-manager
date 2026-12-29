@@ -13,6 +13,11 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, OpenThread,
@@ -30,6 +35,37 @@ pub(crate) struct Id {
     pub number: u32,
     /// When it was started, as Windows counts. `None` if it does not tell.
     pub started: Option<u64>,
+}
+
+/// Ends a process with the launcher, however that ends, until it is let go: Windows does
+/// it when the last handle of the job is closed.
+pub(super) struct Tie(OwnedHandle);
+
+impl Tie {
+    /// From here on the process, and all it starts, may outlive the launcher.
+    pub fn let_go(self) -> io::Result<()> {
+        self.limit(0)
+    }
+
+    fn limit(&self, more: JOB_OBJECT_LIMIT) -> io::Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // What the game starts may leave the job, as if there were none.
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK | more;
+        // SAFETY: the job is open, and `limits` is the structure of this class, with its
+        // size.
+        let done = unsafe {
+            SetInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        };
+        match done {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A process that is held, so that its number stays its own and its end can be seen.
@@ -55,6 +91,23 @@ impl Process {
         let process = Process(unsafe { OwnedHandle::from_raw_handle(process) });
         let same = id.started.is_some() && started_of(&process.0) == id.started;
         (same && process.ended().is_none()).then_some(process)
+    }
+
+    /// Ties one that was started held back to the launcher.
+    pub fn tie(&self) -> io::Result<Tie> {
+        // SAFETY: both may be null: no name, and a handle that no process inherits.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle is new and belongs to no one else.
+        let tie = Tie(unsafe { OwnedHandle::from_raw_handle(job) });
+        tie.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+        // SAFETY: the job and the process are open.
+        match unsafe { AssignProcessToJobObject(tie.0.as_raw_handle(), self.0.as_raw_handle()) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(tie),
+        }
     }
 
     /// Lets one run that was started held back, whose number is `number`. Windows

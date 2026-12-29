@@ -3106,6 +3106,16 @@ impl AppModel {
         self.numbered
     }
 
+    /// Asks the same again in its place: what it says has only just changed.
+    pub(crate) fn ask_again(&mut self, asked: u64, cx: &mut Context<Self>) {
+        let anew = self.number();
+        let question = self.questions.iter_mut().find(|(of, _)| *of == asked);
+        if let Some((number, _)) = question {
+            *number = anew;
+            cx.notify();
+        }
+    }
+
     fn ask(&mut self, question: Question, cx: &mut Context<Self>) {
         if !self.questions.iter().any(|(_, asked)| *asked == question) {
             let number = self.number();

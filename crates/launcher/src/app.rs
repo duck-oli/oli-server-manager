@@ -227,6 +227,13 @@ impl Launcher {
 
     /// Takes in how it stands now.
     fn follow(&mut self, now: Shown, cx: &mut Context<Self>) {
+        // A server can be hidden for a moment: what was typed on its page is kept while
+        // it is still shown.
+        if let Page::Server(id) = &self.page
+            && now.find(id).is_none()
+        {
+            self.keep_draft();
+        }
         let before = std::mem::replace(&mut self.shown, now);
         self.shown.covered = before.covered;
         let notices = self.shown.notices.clone();
@@ -418,6 +425,14 @@ impl Launcher {
         }
         let text = text.to_string();
         self.drafts.insert(id.clone(), Draft { text, filled_with });
+    }
+
+    /// Whether something that can be used is typed on the page in front and not kept yet.
+    pub(crate) fn types(&self) -> bool {
+        let Page::Server(id) = &self.page else {
+            return false;
+        };
+        self.draft(id).is_some_and(|text| split_args(text).is_ok())
     }
 
     /// Keeps what was typed on the page in front, if it can be used.

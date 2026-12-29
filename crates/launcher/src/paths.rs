@@ -88,10 +88,19 @@ impl Paths {
     /// Makes the one folder alone, as the setup does before the program is put there.
     pub fn make_place(&self) -> Result<()> {
         if self.is_apart() {
-            own(&self.place, &mcsm_core::rights::keep_ours)
+            own(&self.place, &mcsm_core::rights::keep_ours)?;
+            keep(&self.program(), mcsm_core::rights::keep_ours)
         } else {
-            own(&self.root, &mcsm_core::rights::keep_closed)
+            own(&self.root, &mcsm_core::rights::keep_closed)?;
+            keep(&self.program(), mcsm_core::rights::keep_closed)
         }
+    }
+
+    /// The folder of the program, if the launcher was installed. One that lies ready
+    /// there keeps its own rights and its owner, so it is held as the folder it is in:
+    /// the exe would run from what another account can change.
+    fn program(&self) -> PathBuf {
+        self.place.join(crate::place::PROGRAM)
     }
 
     /// Whether the one folder is another than that of what the launcher keeps.
@@ -112,19 +121,26 @@ impl Paths {
             &self.tmp,
         ];
         if !self.is_apart() {
+            keep(&self.program(), &keep_closed)?;
             return large
                 .into_iter()
                 .try_for_each(|folder| inner(folder, &keep_closed));
         }
         let keep_ours = mcsm_core::rights::keep_ours;
         own(&self.place, &keep_ours)?;
-        large
-            .into_iter()
+        keep(&self.program(), keep_ours)?;
+        // What a game writes there is the friend's own, as what the launcher keeps
+        // is: nobody else reads it, whatever the folder above lets them.
+        inner(&self.games, &keep_closed)?;
+        large[1..]
+            .iter()
             .try_for_each(|folder| inner(folder, &keep_ours))
     }
 
     /// What the parts of the core take, with the folders of the launcher in place of
-    /// those of the server manager.
+    /// those of the server manager. Its records are in a folder of their own: the core
+    /// reads `servers.json` as the list of the server manager, and the launcher has a
+    /// file of that name, which is another.
     pub fn core(&self) -> mcsm_core::paths::Paths {
         let mut core = mcsm_core::paths::Paths::with_roots(&self.root, &self.root);
         core.servers = self.games.clone();
@@ -134,7 +150,7 @@ impl Paths {
         core.buildtools = self.tmp.join("buildtools");
         core.agent = self.tmp.join("agent");
         core.logs = self.log.clone();
-        core.state = self.state.clone();
+        core.state = self.state.join("core");
         core.own = vec![self.root.clone()];
         if self.is_apart() {
             core.own.push(self.place.clone());
@@ -214,7 +230,9 @@ mod tests {
         assert_eq!(core.java, paths.java);
         assert_eq!(core.cache, paths.cache);
         assert_eq!(core.tmp, paths.tmp);
-        assert_eq!(core.state, paths.state);
+        // Not the folder where the launcher's own `servers.json` is, which is none of
+        // the core's: it would be read as one, and no Java be got.
+        assert_eq!(core.state, paths.state.join("core"));
         assert_eq!(core.logs, paths.log);
         for folder in [&core.java, &core.cache, &core.tmp, &core.state, &core.logs]
             .into_iter()
@@ -247,7 +265,8 @@ mod tests {
         let core = paths.core();
         assert_eq!(core.own, [paths.root.clone(), paths.place.clone()]);
         assert_eq!((&core.java, &core.cache), (&paths.java, &paths.cache));
-        assert_eq!((&core.state, &core.logs), (&paths.state, &paths.log));
+        assert_eq!(core.state, paths.state.join("core"));
+        assert_eq!(core.logs, paths.log);
         // The usual one, however it is written, is the folder of before.
         let usual = Paths::placed(local, Some(Path::new(r"x:\LOCAL\Oli-Launcher\")));
         assert_eq!(usual, Paths::under(local));
@@ -284,6 +303,23 @@ mod tests {
         paths.make().unwrap();
         assert_eq!(owner_and_access(&one).1, read);
         assert!(!owner_and_access(&paths.root).1.contains(";;;BU)"));
+        // What a game writes is the friend's own: nobody else reads it, whatever the
+        // folder above lets them.
+        readable_by_users(&paths.games);
+        readable_by_users(&paths.minecraft);
+        paths.make().unwrap();
+        assert!(!owner_and_access(&paths.games).1.contains(";;;BU)"));
+        assert!(owner_and_access(&paths.minecraft).1.contains(";;;BU)"));
+        // The folder the program goes to is held as the one it is in, also one that
+        // lay ready there.
+        let app = one.join("app");
+        std::fs::create_dir(&app).unwrap();
+        open_to_all(&app);
+        paths.make_place().unwrap();
+        assert!(!owner_and_access(&app).1.contains(";;;WD)"));
+        open_to_all(&app);
+        paths.make().unwrap();
+        assert!(!owner_and_access(&app).1.contains(";;;WD)"));
         open_to_all(&one);
         open_to_all(&paths.java);
         paths.make().unwrap();

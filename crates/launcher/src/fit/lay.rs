@@ -25,6 +25,7 @@ use super::record::{
 };
 use super::{Fetch, Game, OFF, failed, key, options, path_of, store};
 use crate::Result;
+use crate::count::{Does, count};
 
 /// How many names are tried for a mod that is turned off.
 const OFF_NAMES: u32 = 9;
@@ -85,6 +86,7 @@ fn is_only_read(at: &str) -> bool {
 /// Whether the file of the store can be in this folder under a second name. The
 /// drives are asked: by their letters it cannot be told.
 fn links_go(file: &Path, folder: &Path) -> bool {
+    count(Does::Links, folder);
     let mut probe = tempfile::Builder::new();
     let linked = probe
         .prefix(".link-")
@@ -633,9 +635,16 @@ pub(super) fn lay(
     let only_read = only_read
         .into_iter()
         .map(|one| (store::path(store, &one.sha512), one.size));
-    let unlinked = listed
-        .chain(only_read)
-        .filter(|(file, _)| !links_go(file, root));
+    // One store is on one drive: what holds for a file of it holds for all. A file
+    // that is not there says nothing of the drives.
+    let mut go: Option<bool> = None;
+    let unlinked = listed.chain(only_read).filter(|(file, _)| {
+        let goes = go.unwrap_or_else(|| links_go(file, root));
+        if goes || file.exists() {
+            go = Some(goes);
+        }
+        !goes
+    });
     let copied: u64 = unlinked
         .map(|(_, size)| size)
         .chain(others.iter().map(|one| one.size))

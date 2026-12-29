@@ -43,7 +43,7 @@ use crate::{
     backend::Friends,
     desk::Moved,
     fit::{self, Game, Plan},
-    game::Ready,
+    game::{Offer, Ready},
     loaders::LoaderVersion,
     logs::{self, Listen, Ran, Why},
     net,
@@ -180,8 +180,15 @@ pub trait Hands: Send + Sync + 'static {
     async fn tidy(&self, _: fit::Had, _: Box<dyn Fn() -> bool + Send>) {}
     /// Takes what was changed in a game that has ended.
     async fn game_ended(&self) {}
-    /// Starts the game, and has it go to this address.
-    async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>>;
+    /// Starts the game, and has it go to this address, if `offer` still says so right
+    /// before it runs: [`Error::NoOffer`] otherwise.
+    async fn go(
+        &self,
+        set: Set,
+        to: SocketAddr,
+        session: &Session,
+        offer: Offer,
+    ) -> Result<Box<dyn Runs>>;
     /// The game that was started before the launcher was, and the folder it runs in.
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)>;
 
@@ -689,9 +696,16 @@ impl Hands for Real {
         fit::after_games(&self.paths.state, runs).await;
     }
 
-    async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
+    async fn go(
+        &self,
+        set: Set,
+        to: SocketAddr,
+        session: &Session,
+        offer: Offer,
+    ) -> Result<Box<dyn Runs>> {
         let mut ready = set.0.downcast::<Ready>().map_err(|_| Error::NoVersion)?;
         ready.join(to);
+        ready.only_if(offer);
         let running = self.play.go(&ready, session).await?;
         Ok(Box::new(Started::new(running)))
     }
@@ -835,7 +849,11 @@ impl Hands for Real {
     }
 
     async fn free(&self) -> Option<u64> {
-        let folder = self.paths.root.clone();
+        // Where the game files, Java and the cache go, which need not be the drive of
+        // what the launcher keeps. One that is not made yet is asked by what it is in.
+        let place = self.paths.place.clone();
+        let there = place.ancestors().find(|folder| folder.exists());
+        let folder = there.unwrap_or(&place).to_path_buf();
         blocking(move || mcsm_core::metrics::drive_free(&folder))
             .await
             .flatten()

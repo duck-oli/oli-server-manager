@@ -247,6 +247,66 @@ fn what_is_large_goes_from_the_one_folder_and_the_rest_from_its_own() {
     at("if (Lines[I] <> '') and not IsIn(Lines[I], Place() + '\\games') then");
 }
 
+/// Nothing is removed from a folder the setup did not take: the names of the launcher's
+/// folders are those a player gives their own.
+#[test]
+fn only_beside_the_mark_of_the_setup_is_anything_removed() {
+    let script = script();
+    let code = section(&script, "Code");
+    let at = |line: &str| {
+        let found = code.iter().position(|one| *one == line);
+        found.unwrap_or_else(|| panic!("{line}"))
+    };
+    let mark = mcsm_launcher::place::MARK;
+    let made = at("function Made(): Boolean;");
+    assert_eq!(
+        code[made + 2],
+        format!("Result := FileExists(Place() + '\\{mark}');")
+    );
+    let gone = at("procedure Gone(Name: String);");
+    let guard = at("if (CompareText(Above(Name), Place()) = 0) and not Made() then");
+    assert!(gone < guard && guard < at("Clear(Path);"));
+    assert_eq!(code[guard + 1], "exit;");
+    // The mark goes once nothing of the launcher's is beside it, and not before.
+    let drop = at("procedure DropMark();");
+    assert!(
+        code[drop..]
+            .iter()
+            .any(|line| line.contains("DeleteFile(Place() + '\\"))
+    );
+    assert!(at("DropMark();") < at("RemoveEmpty(Place());"));
+}
+
+/// A trial setup must never land on the program of the real one, nor remove it.
+#[test]
+fn a_trial_setup_has_a_folder_of_its_own_and_takes_no_other_program() {
+    let script = script();
+    let (real, trial) = (seen(&script, false), seen(&script, true));
+    let (real, trial) = (section(&real, "Code"), section(&trial, "Code"));
+    let own = "Result := ExpandConstant('{localappdata}\\{#AppName}')";
+    let asked = "else if (AskSetup('default', '', Said) = 0) and (GetArrayLength(Said) = 1) then";
+    assert!(trial.contains(&own) && !real.contains(&own));
+    assert!(real.contains(&asked) && !trial.contains(&asked));
+    let taken = "if (ProgramBeforeId = '') and FileExists(AddBackslash(OneFolder) + 'app\\{#ExeName}') then";
+    assert!(trial.contains(&taken) && !real.contains(&taken));
+}
+
+/// What was installed before there was a folder to choose has its program in no `app`:
+/// the folder above it is no folder of the launcher's.
+#[test]
+fn an_installation_without_the_one_folder_is_not_installed_over() {
+    let script = script();
+    let code = section(&script, "Code");
+    let at = code
+        .iter()
+        .position(|line| *line == "if CompareText(ExtractFileName(Before), 'app') <> 0 then");
+    assert_eq!(code[at.unwrap() + 1], "exit;");
+    let taken = code
+        .iter()
+        .position(|line| *line == "ProgramBefore := Before;");
+    assert!(at < taken);
+}
+
 /// Words a friend who knows nothing of computers can act on.
 #[test]
 fn the_words_of_setup_say_what_to_do() {
@@ -436,4 +496,39 @@ fn setup_puts_the_licenses_beside_the_launcher() {
     let script = script();
     let line = r#"Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion"#;
     assert!(section(&script, "Files").contains(&line));
+}
+
+/// After a removal that left games or downloads, the next setup offers their folder:
+/// only while the folder still bears the mark, and before the usual one.
+#[test]
+fn the_folder_a_removal_left_is_offered_while_it_bears_the_mark() {
+    let script = seen(&script(), false);
+    let code = section(&script, "Code");
+    let at = |line: &str| {
+        let found = code.iter().position(|one| *one == line);
+        found.unwrap_or_else(|| panic!("{line}"))
+    };
+    let mark = mcsm_launcher::place::MARK;
+    // The removal notes it after the mark went or stayed.
+    let note = at("if Made() then");
+    assert!(at("DropMark();") < note);
+    assert!(
+        code[note + 1]
+            .starts_with("RegWriteStringValue(HKCU, 'Software\\{#AppName}', 'Kept', Place())")
+    );
+    let kept = at("function Kept(): String;");
+    let read = "if not RegQueryStringValue(HKCU, 'Software\\{#AppName}', 'Kept', Result)";
+    assert_eq!(code[kept + 2], read);
+    assert_eq!(
+        code[kept + 3],
+        format!("or not FileExists(Result + '\\{mark}')")
+    );
+    let offered = at("else if Kept() <> '' then");
+    assert_eq!(code[offered + 1], "Result := Kept()");
+    assert!(
+        offered
+            < at("else if (AskSetup('default', '', Said) = 0) and (GetArrayLength(Said) = 1) then")
+    );
+    // A trial setup neither notes nor reads it.
+    assert!(!seen(&self::script(), true).contains("'Kept'"));
 }

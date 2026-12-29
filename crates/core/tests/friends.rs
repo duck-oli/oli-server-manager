@@ -1001,12 +1001,37 @@ async fn a_mod_from_curseforge_and_the_same_one_from_modrinth_are_one() {
 }
 
 #[tokio::test]
+async fn what_is_asked_about_is_replaced_also_where_modrinth_does_not_answer() {
+    let menu = fabric("joinedmenu", "Joined Menu", "client");
+    let listed = [of(&menu, "joinedproject", "client_only")];
+    let first = World::knowing(ServerKind::Fabric, &listed).await;
+    let file = first.chosen("joined.jar", &menu);
+    let asks = first.contents.asks_for_friends(ID, Place::Mod, file);
+    asks.await.unwrap();
+    // Another server, where the same file is looked at while nothing is known.
+    let world = World::new(ServerKind::Fabric).await;
+    let own = found("joinedproject", "Menu of the shop");
+    world.friends.put(ID, Place::Mod, own).unwrap();
+    let file = world.chosen("joined.jar", &menu);
+
+    let asks = world
+        .contents
+        .asks_for_friends(ID, Place::Mod, file.clone());
+    let asks = asks.await.unwrap();
+
+    let friends = &world.friends;
+    let (_, gone) = friends.put_over(ID, Place::Mod, Own::File(file)).unwrap();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(asks.map(|asks| asks.replaces), Some(gone));
+}
+
+#[tokio::test]
 async fn where_modrinth_does_not_know_a_file_the_title_tells_the_same_mod() {
     let world = World::new(ServerKind::Fabric).await;
     world.add(
         Place::Mod,
         "menu.jar",
-        &fabric("menu", "Mod Menu", "client"),
+        &fabric("menu-alone", "Mod Menu", "client"),
     );
     world.add(Place::Mod, "other.jar", &fabric("other", "Other", "client"));
     let friends = &world.friends;
@@ -1747,6 +1772,27 @@ async fn a_pack_noted_before_the_players_side_is_asked_about_once() {
     // It is noted: nobody is asked again.
     assert_eq!(world.pack().await.modpack, pack.modpack);
     assert_eq!(pack_of(&world.again()).await.modpack, pack.modpack);
+}
+
+#[tokio::test]
+async fn an_old_pack_is_checked_by_the_game_and_loader_of_its_own_version() {
+    let noted = json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" });
+    for (kind, game) in [
+        (ServerKind::Fabric, "1.21.11"),
+        (ServerKind::NeoForge, "26.4.1"),
+        (ServerKind::Paper, "26.4.1"),
+    ] {
+        let world = World::new(ServerKind::Fabric).await;
+        has_the_pack(&world, b"the file of the pack", 1).await;
+        note_pack(&world, noted.clone());
+        change_core(&world, kind, game, "1");
+        assert_eq!(world.pack().await.modpack, None, "{kind:?} {game}");
+
+        // With the core it is for it is sent, and nobody is asked again.
+        change_core(&world, ServerKind::Fabric, "26.4.1", "1");
+        let pack = world.pack().await;
+        assert!(pack.modpack.is_some(), "{kind:?} {game}");
+    }
 }
 
 #[tokio::test]

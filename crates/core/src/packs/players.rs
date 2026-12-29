@@ -400,5 +400,37 @@ fn is_server_mod(
     }
     let jar = work.join("mod");
     extract(zip, entry.index, entry.size, &jar, &mut |_| Ok(()))?;
-    Ok(calls_server_only(&facts_of(&jar)?, loaders))
+    let facts = facts_of(&jar)?;
+    // It would take room beside the copy, which is not counted.
+    std::fs::remove_file(&jar).map_err(|error| failed(&jar, error))?;
+    Ok(calls_server_only(&facts, loaders))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The room for the copy counts none of what a mod takes unpacked.
+    #[test]
+    fn a_mod_that_was_looked_at_does_not_stay_beside_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pack.mrpack");
+        let options = SimpleFileOptions::default();
+        let mut jar = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        jar.start_file("a.txt", options).unwrap();
+        let jar = jar.finish().unwrap().into_inner();
+        let mut pack = ZipWriter::new(File::create(&file).unwrap());
+        pack.start_file("overrides/mods/a.jar", options).unwrap();
+        pack.write_all(&jar).unwrap();
+        pack.finish().unwrap();
+        let mut zip = open_file(hold(&file).unwrap(), &file).unwrap();
+        let listed = list(&mut zip).unwrap();
+        let entry = listed.iter().find(|one| !one.folder).unwrap();
+        let work = tempfile::tempdir().unwrap();
+
+        let of_server = is_server_mod(&mut zip, entry, "mods/a.jar", work.path(), &["fabric"]);
+
+        assert!(!of_server.unwrap());
+        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+    }
 }
