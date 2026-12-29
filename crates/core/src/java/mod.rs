@@ -662,9 +662,10 @@ enum Fault {
 }
 
 /// What is wrong with the Java of the app in the folder `home`, which is to be of
-/// version `major`: it says another one, a file of its list is missing or of
-/// another size, it ran and showed no version, or Windows says that its `java.exe` is no program. One that
-/// could not be started just now, or did not answer in time, has shown nothing.
+/// version `major`: it says another one, a file of its list is missing or was cut
+/// short, it ran and showed no version, or Windows says that its `java.exe` is no
+/// program. One that could not be started just now, or did not answer in time, has
+/// shown nothing.
 async fn fault(home: &Path, major: u32) -> Option<Fault> {
     let broken = match version_of(&java_exe(home)).await {
         Ok(Answer::Version(of)) if of != major => return Some(Fault::OtherVersion),
@@ -697,8 +698,9 @@ fn is_no_program(error: &io::Error) -> bool {
     )
 }
 
-/// Whether a file of the list of the Java in `home` is missing, or is of another
-/// size than the list says. Each file is looked at, and none is read.
+/// Whether a file of the list of the Java in `home` is missing, or is shorter than
+/// the list says. One that is longer was changed on purpose, as `cacerts` with a
+/// certificate of the owner's. Each file is looked at, and none is read.
 fn has_damage(home: &Path) -> bool {
     // A Java that was got before lists were written has none.
     std::fs::read_to_string(home.join(FILES)).is_ok_and(|list| {
@@ -709,7 +711,7 @@ fn has_damage(home: &Path) -> bool {
                 None => (line, None),
             };
             match std::fs::metadata(home.join(file)) {
-                Ok(found) => size.is_some_and(|size| found.len() != size),
+                Ok(found) => size.is_some_and(|size| found.len() < size),
                 Err(error) => error.kind() == io::ErrorKind::NotFound,
             }
         })

@@ -1683,6 +1683,22 @@ async fn a_java_with_a_file_cut_short_is_got_anew() {
     assert_eq!(world.requests_for("/zip/").await, 2);
 }
 
+/// The owner may have added to it, as a certificate of their own to `cacerts`.
+#[tokio::test]
+async fn a_java_with_a_file_made_longer_is_left_as_it_is() {
+    let world = World::new().await;
+    world.adoptium(25, "jre", &whole_zip()).await;
+    world.to_run().await.unwrap();
+    let file = world.paths.java.join("adoptium-25-jre/lib/modules");
+    write(&file, b"modules and more");
+    let asked = world.requests().await;
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests().await, asked);
+    assert_eq!(world.read("lib/modules"), b"modules and more");
+}
+
 #[tokio::test]
 async fn a_java_that_is_whole_is_not_got_again() {
     let world = World::new().await;
