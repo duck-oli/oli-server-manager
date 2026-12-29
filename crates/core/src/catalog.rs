@@ -22,9 +22,10 @@ use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::{OnceCell, watch};
 
-use crate::http::Fetch;
+use crate::http::{Fetch, hex};
 use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::Paths;
 use crate::places::Kind;
@@ -155,9 +156,13 @@ impl List {
             && self.builds.iter().all(same)
     }
 
-    /// It was asked for at these times and said what it says here, if they are
-    /// later than its own.
+    /// It was asked for at these times, if they are later than its own and it
+    /// holds what it said then. A date never counts for other contents: a list
+    /// that was written since, at whatever time the clock had then, has its own.
     fn was_asked(&mut self, asked: &AskedList) {
+        if asked.of != contents_of(self) {
+            return;
+        }
         let later = |own: &mut SystemTime, seconds: u64| {
             if let Some(asked) = time(seconds) {
                 *own = (*own).max(asked);
@@ -824,15 +829,30 @@ struct Asked {
 
 #[derive(Serialize, Deserialize)]
 struct AskedList {
+    /// What the list held when it was asked: `contents_of` it.
+    #[serde(default)]
+    of: String,
     at: u64,
     /// By game version.
     builds: BTreeMap<String, u64>,
+}
+
+/// What tells the versions and builds of one list from those of another,
+/// whenever they were read.
+fn contents_of(list: &List) -> String {
+    let mut saved = encode(list);
+    saved.fetched_at = 0;
+    saved.builds.values_mut().for_each(|(_, at)| *at = 0);
+    hex(&Sha256::digest(
+        serde_json::to_vec(&saved).unwrap_or_default(),
+    ))
 }
 
 impl AskedList {
     fn of(list: &List) -> AskedList {
         let builds = list.builds.iter();
         AskedList {
+            of: contents_of(list),
             at: seconds(list.fetched_at),
             builds: builds
                 .map(|(game, builds)| (game.clone(), seconds(builds.fetched_at)))
