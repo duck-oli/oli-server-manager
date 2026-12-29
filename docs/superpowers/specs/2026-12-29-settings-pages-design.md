@@ -23,7 +23,7 @@
 
 ## 서버 설정
 
-- 위쪽 탭을 없애고 왼쪽에 목록(폭 168)을 둔다. 맨 위는 "설정 찾기", 그 아래로 **자주 쓰는 것, 서버 실행, 접속과 보안, 월드, 몹과 플레이, 성능, 고급**, 작은 제목 **서버 파일** 아래에 나머지 설정 파일(Paper 전체, Paper 월드, Bukkit …)이 지금 순서와 이름으로 나온다. 다른 설정 파일이 없으면 제목도 없다.
+- 위쪽 탭을 없애고 왼쪽에 목록(폭 168)을 둔다. 맨 위는 "설정 찾기", 그 아래로 **자주 쓰는 것, 서버 실행, 접속과 보안, 월드, 몹과 플레이, 성능, 고급**, 작은 제목 **서버 파일** 아래에 나머지 설정 파일(Paper 전체, Paper 월드, Bukkit …)이 지금 순서와 이름으로 나온다. 다른 설정 파일이 없으면 제목도 없다. `server.properties`에 보일 항목이 하나도 없으면(비었거나 읽을 수 없음) "게임"이 여기 나와, 까닭과 원문을 볼 수 있다.
 - 처음 열면 "자주 쓰는 것"이다. `server.properties`를 읽을 수 없거나 링크로 연결되어 있으면 "서버 실행"이다. 코어나 Java를 고치러 온 때는 지금처럼 "서버 실행"이 열린다.
 - "자주 쓰는 것"은 지금의 11개이고, 같은 항목이 제 분류에도 나온다. 값은 하나라 어느 쪽에서 고쳐도 같다.
 - 파일에 없는 항목은 나오지 않는다. 보일 항목이 하나도 없는 분류는 목록에서 뺀다.
@@ -41,8 +41,8 @@
 | 접속과 보안 | 접속 | server-port, max-players, motd, enable-status, hide-online-players, player-idle-timeout, accepts-transfers, server-ip |
 | | 보안 | white-list, enforce-whitelist, online-mode, enforce-secure-profile, prevent-proxy-connections, log-ips, chat-spam-threshold-seconds, command-spam-threshold-seconds, rate-limit, enable-code-of-conduct |
 | | 리소스 팩 | resource-pack, resource-pack-sha1, require-resource-pack, resource-pack-prompt, resource-pack-id, resource-pack-hash |
-| 월드 | (없음) | allow-nether, spawn-protection, max-world-size, max-build-height |
-| | 새 월드 | level-name, level-seed, level-type, generate-structures, hardcore, generator-settings, initial-enabled-packs, initial-disabled-packs |
+| 월드 | (없음) | level-name, allow-nether, spawn-protection, max-world-size, max-build-height |
+| | 새 월드 | level-seed, level-type, generate-structures, hardcore, generator-settings, initial-enabled-packs, initial-disabled-packs |
 | 몹과 플레이 | 플레이 | difficulty, gamemode, force-gamemode, pvp, allow-flight, announce-player-achievements, enable-command-block |
 | | 몹 | spawn-monsters, spawn-animals, spawn-npcs |
 | | 권한 | op-permission-level, function-permission-level |
