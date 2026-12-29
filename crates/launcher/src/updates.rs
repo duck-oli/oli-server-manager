@@ -197,6 +197,8 @@ enum Busy {
 #[derive(Default)]
 struct Known {
     busy: Busy,
+    /// The number of the look that was begun last: an older one has no say any more.
+    look: u64,
     /// The newest there is, if it is newer than this one.
     found: Option<Release>,
     /// This one is here as the next one did not come up, which is still to be said.
@@ -358,25 +360,28 @@ impl Inner {
 
     fn look(self: &Arc<Self>, asked: bool) {
         let before = self.state.borrow().clone();
-        {
+        let number = {
             let mut known = self.known();
             if !matches!(known.busy, Busy::No) {
                 return;
             }
             known.busy = Busy::Looking;
+            known.look += 1;
             // What else is told is of more use than that it is looked for.
             if matches!(before, Update::Unknown | Update::Newest | Update::NotFound) {
                 self.say(Update::Looking);
             }
-        }
+            known.look
+        };
         let inner = self.clone();
         let stop = self.stop.clone();
         self.handle
             .spawn(stop.run_until_cancelled_owned(async move {
                 let looked = inner.feed.look(&inner.http, inner.own).await;
                 let mut known = inner.known();
-                // The friend has pressed [업데이트] meanwhile.
-                if !matches!(known.busy, Busy::Looking) {
+                // The friend has pressed [업데이트] meanwhile, and perhaps given that up
+                // and looked anew: that look answers.
+                if !matches!(known.busy, Busy::Looking) || known.look != number {
                     return;
                 }
                 known.busy = Busy::No;

@@ -63,11 +63,13 @@ impl Shell {
             }),
             // A window that was made small is seen again once it is in front.
             cx.observe_window_activation(window, |shell, window, cx| {
-                if window.is_window_active() {
-                    shell
-                        .launcher
-                        .update(cx, |launcher, _| launcher.seen_again());
-                }
+                let front = window.is_window_active();
+                shell.launcher.update(cx, |launcher, _| {
+                    if front {
+                        launcher.seen_again();
+                    }
+                    launcher.desk().fronted(front);
+                });
             }),
         ];
         cx.defer_in(window, |shell, window, cx| shell.follow(window, cx));
@@ -132,7 +134,7 @@ impl Shell {
 
     pub(crate) fn open(&self, page: Page, cx: &mut App) {
         self.launcher
-            .update(cx, |launcher, cx| launcher.open(page, cx));
+            .update(cx, |launcher, cx| launcher.go_to(page, cx));
     }
 
     /// The window of [+]: a field for a link.

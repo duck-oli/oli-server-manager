@@ -845,6 +845,34 @@ fn what_came_of_a_link_is_told_and_leads_to_its_servers(cx: &mut TestAppContext)
     assert_eq!(run.page(cx), Page::Home);
 }
 
+/// What came of the link is told all the same.
+#[gpui_kit::test]
+fn the_servers_of_a_link_do_not_open_once_the_friend_went_elsewhere(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    let add = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            run.launcher
+                .update(cx, |launcher, cx| launcher.add(invite(5), cx));
+        });
+        cx.run_until_parked();
+    };
+    let came = |cx: &mut TestAppContext| {
+        let oak = Some(Goto::Server(id("oak")));
+        run.desk.demo.tell("서버 1개를 추가했습니다", false, oak);
+        cx.run_until_parked();
+    };
+    add(cx);
+    run.click_id(cx, "settings");
+    assert_eq!(run.page(cx), Page::Settings);
+    came(cx);
+    assert_eq!(run.page(cx), Page::Settings);
+    assert!(run.shows(cx, "서버 1개를 추가했습니다"));
+    // The next link leads to its servers again.
+    add(cx);
+    came(cx);
+    assert_eq!(run.page(cx), Page::Server(id("oak")));
+}
+
 // The page of a server: the table
 
 /// A variant, what its line says, what the big button says and whether it can be pressed,
@@ -980,7 +1008,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요",
             "플레이",
             false,
-            &["닉네임 복사", "다시 확인"],
+            &["닉네임 복사"],
         ),
         (
             "web",
@@ -1206,12 +1234,13 @@ fn the_button_changes_by_itself_once_the_server_is_on(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_line_goes_on_by_itself_once_the_friend_is_let_in(cx: &mut TestAppContext) {
     let run = launch(cx, "white");
+    run.asked();
     run.click(cx, "닉네임 복사");
     assert!(run.shows(cx, "닉네임을 복사했습니다"));
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("oli_friend"));
-    run.click(cx, "다시 확인");
-    assert_eq!(run.asked(), ["act lab AskAgain"]);
+    // The owner is told the name next: the work asks anew by itself from here.
+    assert_eq!(run.asked(), ["act lab CopyName"]);
     run.change(cx, |shown| {
         let card = shown.managers[0].servers[0].card.as_mut().unwrap();
         card.let_in = Some(true);

@@ -50,6 +50,9 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     /// The window is opened or brought to the front: a manager that is not reached
     /// is looked for now.
     fn window_shown(&self) {}
+    /// Whether the window is in front, and so seen: not behind another, made small or
+    /// gone to the notification area.
+    fn fronted(&self, _: bool) {}
     /// Ends what is done now, unless the game is there already.
     fn cancel(&self);
 

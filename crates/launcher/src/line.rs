@@ -77,7 +77,6 @@ pub enum Act {
     OpenProfile,
     OpenXbox,
     CopyName,
-    AskAgain,
     OpenPage,
     PutIn,
     PickFile,
@@ -114,7 +113,6 @@ impl Act {
             Act::OpenProfile => "minecraft.net 열기",
             Act::OpenXbox => "Xbox 열기",
             Act::CopyName => "닉네임 복사",
-            Act::AskAgain => "다시 확인",
             Act::OpenPage => "CurseForge 열기",
             Act::PutIn => "넣기",
             Act::PickFile => "파일 고르기",
@@ -438,7 +436,8 @@ impl At<'_> {
                 Big::Dead,
                 "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요",
             )
-            .acts([Act::CopyName, Act::AskAgain])
+            // Nothing asks again by hand: the work does, see `Inner::ask_who`.
+            .acts([Act::CopyName])
         })
     }
 

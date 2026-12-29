@@ -494,8 +494,7 @@ async fn the_managers_are_told_who_plays() {
     });
     world.rest().await;
     assert!(world.text("lab").contains("화이트리스트"));
-    world.work.act(&id("lab"), &Act::AskAgain);
-    assert_eq!(world.managers.took(), ["me oli_friend"]);
+    assert_eq!(world.line("lab").acts, [Act::CopyName]);
     world.managers.change("lab", |server| {
         server.card.as_mut().unwrap().let_in = Some(true)
     });
@@ -506,6 +505,80 @@ async fn the_managers_are_told_who_plays() {
     let shown = world.until(|shown| shown.login == Login::Out(None)).await;
     assert_eq!(shown.player, None);
     assert_eq!(world.managers.took(), ["me nobody"]);
+}
+
+/// What a manager tells by itself can be missed: it is asked anew whenever the friend
+/// may want to know, and nothing is pressed for that.
+#[tokio::test(start_paused = true)]
+async fn the_managers_are_asked_anew_who_is_let_in_at_each_such_moment() {
+    let world = world().await;
+    let asked = || {
+        let asked = world.managers.took();
+        asked.iter().filter(|one| *one == "me oli_friend").count()
+    };
+    asked();
+    // The page of a server is opened.
+    world.work.look(&id("lab"));
+    assert_eq!(asked(), 1, "a page");
+    // The window comes to the front, from the tray or from behind another.
+    world.work.window_shown();
+    assert_eq!(asked(), 1, "the window is opened");
+    world.work.fronted(true);
+    assert_eq!(asked(), 1, "the window is in front");
+    // [닉네임 복사]: the owner is about to be told the name.
+    world.work.act(&id("lab"), &Act::CopyName);
+    assert_eq!(asked(), 1, "the name is copied");
+    // The PC has slept.
+    let second = Duration::from_secs(1);
+    world
+        .fake
+        .told(|told| told.clocks = (60 * second, 5 * second));
+    sleep(6 * second).await;
+    assert_eq!(asked(), 1, "the PC slept");
+}
+
+/// As long as the line is seen that says the friend is not let in.
+#[tokio::test(start_paused = true)]
+async fn while_the_friend_is_seen_not_to_be_let_in_it_is_asked_every_ten_seconds() {
+    let world = world().await;
+    let asked = || {
+        let asked = world.managers.took();
+        asked.iter().filter(|one| *one == "me oli_friend").count()
+    };
+    let let_in = |let_in: Option<bool>| {
+        world.managers.change("lab", |server| {
+            server.card.as_mut().unwrap().let_in = let_in
+        });
+    };
+    world.work.fronted(true);
+    world.work.look(&id("lab"));
+    world.rest().await;
+    asked();
+    // Nothing stands in the way: nothing is asked.
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(asked(), 0);
+    let_in(Some(false));
+    world.rest().await;
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(asked(), 3);
+    // Not behind another window or made small, and not in the tray.
+    world.work.fronted(false);
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(asked(), 0);
+    world.work.fronted(true);
+    assert_eq!(asked(), 1);
+    world.work.leave(true);
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(asked(), 0);
+    // Let in, the friend can play, and nothing begins before they press.
+    world.work.look(&id("lab"));
+    let_in(Some(true));
+    world.rest().await;
+    assert_eq!(world.line("lab").big, Big::Play);
+    assert_eq!(world.now().doing, None);
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(world.now().doing, None);
+    assert_eq!(count(&world, "plan lab"), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -527,6 +600,31 @@ async fn signing_in_can_be_stopped_and_begun_anew() {
     world.fake.let_on();
     world.until(|shown| shown.login == Login::In).await;
     assert_eq!(world.notices().len(), 1);
+}
+
+/// The browser is opened anew just as the sign-in before it comes to its end.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_an_older_sign_in_does_not_hide_a_newer_one() {
+    let world = world_with(two(), |told| told.player = None).await;
+    world.fake.hold("sign_in");
+    world.press("lab");
+    world.called("sign_in").await;
+    let (work, fake) = (world.work.clone(), world.fake.clone());
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let again = move || {
+        if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            fake.hold("sign_in");
+            work.act(&id("lab"), &Act::OpenBrowser);
+        }
+    };
+    *world.managers.on_me.lock().unwrap() = Some(Box::new(again));
+    world.fake.let_on();
+    world.rest().await;
+    // The newer one still asks, with its buttons.
+    assert_eq!(world.now().login, Login::Asking);
+    assert_eq!(world.line("lab").acts, [Act::OpenBrowser, Act::StopSignIn]);
+    world.fake.let_on();
+    world.until(|shown| shown.login == Login::In).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1354,6 +1452,34 @@ async fn a_link_tells_what_came_of_it() {
     world.rest().await;
     assert_eq!(last().text, "서버 2개를 추가했습니다");
     assert_eq!(last().open, Some(Goto::Home));
+}
+
+/// Its servers are told of, and the friend is not taken from where the newer link led.
+#[tokio::test(start_paused = true)]
+async fn the_servers_of_an_older_link_do_not_open_over_a_newer_one() {
+    let world = world().await;
+    world.work.add(invite(2, 2)).await.unwrap();
+    world.work.add(invite(3, 3)).await.unwrap();
+    let comes = |host: u8, name: &str| {
+        let one = manager(host, vec![server(name, name, State::On)]);
+        world.managers.list.send_modify(|list| list.push(one));
+    };
+    let last = || world.now().notices.last().cloned().unwrap();
+    comes(3, "sea");
+    world.rest().await;
+    let sea = Id {
+        host: [3; 32],
+        server: "sea".into(),
+    };
+    assert_eq!(last().open, Some(Goto::Server(sea)));
+    let count = world.now().notices.len();
+    comes(2, "sky");
+    world.rest().await;
+    assert_eq!(world.now().notices.len(), count + 1);
+    assert_eq!(
+        (&*last().text, last().open),
+        ("서버 1개를 추가했습니다", None)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2965,8 +3091,8 @@ async fn a_window_that_does_not_come_is_given_up_and_looked_for_no_more() {
     world.until(|shown| shown.plays(&id("lab"))).await;
     world.rest().await;
     let before = looks(&world);
-    // Three minutes of looking, twice a second.
-    assert!((300..=362).contains(&before.1), "{before:?}");
+    // Ten minutes of looking, twice a second: a large pack on a slow PC takes long.
+    assert!((1100..=1202).contains(&before.1), "{before:?}");
     sleep(Duration::from_secs(3600)).await;
     assert_eq!(looks(&world), before);
 }
