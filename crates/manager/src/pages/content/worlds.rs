@@ -689,10 +689,13 @@ impl ContentPage {
             room > px(0.) && (top + size::CONTENT_ROW <= px(0.) || top >= room)
         };
         let area = card()
+            .id("world-card")
+            .test_support()
             .relative()
             .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
+            .pr(size::BAR_ROOM)
             .child(list)
             .when(marked, |this| {
                 let mark = focus_mark(&self.focus, radius::CARD, window);

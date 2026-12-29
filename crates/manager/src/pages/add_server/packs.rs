@@ -499,6 +499,7 @@ impl AddServerPage {
             .flex_1()
             .min_h_0()
             .p(size::FOUND_PAD)
+            .pr(size::BAR_ROOM)
             .overflow_y_scroll()
             .track_scroll(&view.narrowing)
             // The list below is named by it: it is not said twice.
@@ -655,13 +656,15 @@ impl AddServerPage {
             _ => chosen.title.clone(),
         };
         let head = card()
+            .id("pack-head")
+            .test_support()
             .flex()
             .flex_none()
             .items_center()
             .gap(size::FOUND_GAP)
             .px(size::FORM_PAD_X)
             .py(size::FOUND_PAD)
-            .mb(size::CONTENT_GAP)
+            .mb(size::CARD_GAP)
             .child(tile)
             .child(
                 div()
@@ -752,11 +755,12 @@ impl AddServerPage {
                         }),
                 )
         });
+        // Where the row of ways stands on the other steps, and as high.
         let header = div()
             .flex()
             .flex_none()
             .items_center()
-            .mb(size::CONTENT_GAP)
+            .mb(size::CARD_GAP)
             .child(back);
         div()
             .size_full()
@@ -853,7 +857,7 @@ impl AddServerPage {
         rows.push(row_of(label("이름", None), narrow().child(field)));
         let total = read.memory_total();
         let note = total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
-        let control = memory_control(view.memory.as_ref(), read.memory(), total, None);
+        let control = memory_control("메모리", view.memory.as_ref(), read.memory(), total, None);
         rows.push(row_of(label("메모리", note), control));
         rows
     }

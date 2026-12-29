@@ -1041,6 +1041,42 @@ async fn a_change_that_still_waits_is_given_up_when_it_is_taken_back() {
     assert!(files_below(&dir.join("plugins")).is_empty());
 }
 
+/// A restart stops the server and then does what waits: where the backup that
+/// is made first takes rights, that is said before the server is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_next_start_takes_rights_for_is_said_before_the_server_is_stopped() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    world.run(ID).await;
+    let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+    world.change(vec![one]).await.unwrap();
+    assert_eq!(world.contents.waiting(ID), 1);
+    let ask = async || world.contents.ask_before_start(&world.backups, ID).await;
+    // Nothing is in the way while nothing is backed up.
+    ask().await.unwrap();
+
+    let every = |plans: &mut mcsm_core::plans::Plans| {
+        plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+        Ok(())
+    };
+    world.ctx.plans.change(ID, every).unwrap();
+    let locked = world.root.join("locked");
+    let lock = Unwritable::new(&locked);
+    let mut settings = world.ctx.store.settings();
+    settings.servers_dir = locked;
+    world.ctx.store.save_settings(&settings).unwrap();
+    let told = ask().await;
+    assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+    // Told, and not done: no backup failed, and what waits, waits.
+    assert!(world.backups.take_failed().is_empty());
+    assert_eq!(world.contents.waiting(ID), 1);
+    drop(lock);
+    ask().await.unwrap();
+    world.stop(ID).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_worlds_are_backed_up_first_if_the_server_has_automatic_backups() {
     let files = cdn(&[
@@ -1211,6 +1247,7 @@ async fn a_copy_takes_along_what_is_off_and_what_waits() {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx
@@ -2208,6 +2245,7 @@ async fn copy_job(world: &World) -> JobView {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx
@@ -2516,6 +2554,49 @@ async fn a_record_that_cannot_be_written_does_not_lose_the_change() {
     assert_eq!(names(&now), ["alpha-1.jar", "first.jar"]);
     assert_eq!(now["alpha-1.jar"], b"alpha one");
     assert_eq!(world.contents.waiting(ID), 0);
+    assert!(!world.waits_file().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_cannot_be_read_at_a_start_does_not_lose_the_way_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let files = cdn(&[("alpha-2.jar", b"alpha two"), ("first.jar", b"first")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    // So that there is a record.
+    let first = plugin(&uri, "first", "1", "first.jar", b"first");
+    world.change(vec![first]).await.unwrap();
+    let record = world.paths.state.join("content").join(format!("{ID}.json"));
+    // The replacement is done, and waits to be noted.
+    let reading = held(&record);
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha);
+    let done = world.change(vec![newer]).await.unwrap();
+    assert_eq!(done.told, Told::Now);
+    drop(reading);
+
+    // The app is started again while another program has the record to
+    // itself: nothing is noted, and what waits to be stays.
+    let alone = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&record);
+    let alone = alone.unwrap();
+    let world = world.again();
+    world.contents.failed_after(ID);
+    let _ = world.apply().await;
+    assert!(world.waits_file().exists());
+    drop(alone);
+
+    // Once it can be read it is noted, and the change is taken back.
+    assert_eq!(world.contents.failed_after(ID), Some(done.change.clone()));
+    let told = world.contents.take_back(&world.backups, ID, done.change);
+    assert_eq!(told.await.unwrap(), Told::Now);
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["alpha-1.jar", "first.jar"]);
+    assert_eq!(now["alpha-1.jar"], b"alpha one");
     assert!(!world.waits_file().exists());
 }
 

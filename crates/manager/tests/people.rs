@@ -635,6 +635,40 @@ fn a_server_that_answers_nothing_to_what_was_sent_is_said_to_be_silent(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn a_new_name_that_waits_for_the_server_to_be_off_is_said_in_one_line(cx: &mut TestAppContext) {
+    const WHEN_OFF: &str = "처음 들어오는 이름은 서버를 끈 뒤 추가할 수 있습니다";
+    let run = players(cx);
+    // Given to a typed name, whitelist and OP alike.
+    for tab in ["OP", "화이트리스트"] {
+        run.backend.set_people_new_name();
+        run.click(cx, tab);
+        run.click(
+            cx,
+            if tab == "OP" {
+                "OP 추가"
+            } else {
+                "유저 추가"
+            },
+        );
+        run.fill(cx, NAME, "Nobody");
+        run.answer(cx, "추가");
+        assert!(run.has(cx, WHEN_OFF), "{tab}");
+        assert!(!run.has(cx, "서버가 받아들이지 않았습니다"), "{tab}");
+        assert!(!run.has(cx, "되돌리기"), "{tab}");
+        run.close_dialog(cx);
+    }
+
+    // A way back that needs the name anew.
+    run.click(cx, "모두");
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    run.backend.set_people_new_name();
+    run.click(cx, "되돌리기");
+    assert!(run.has(cx, "되돌리지 못했습니다"));
+    assert!(run.has(cx, WHEN_OFF));
+}
+
+#[gpui_kit::test]
 fn the_words_of_a_server_are_shown_without_what_colors_or_hides_them(cx: &mut TestAppContext) {
     let run = players(cx);
     run.backend
@@ -1346,7 +1380,7 @@ impl Run {
 }
 
 const SWITCH: &str = "화이트리스트 사용";
-const IN_SETTINGS: &str = "허용한 사람만 접속";
+const IN_SETTINGS: &str = "화이트리스트 사용";
 const NAME: &str = "마인크래프트 이름";
 const NAME_OR_IP: &str = "이름 또는 IP";
 const REASON: &str = "이유 (안 적어도 됨)";
@@ -1370,6 +1404,89 @@ fn each_tab_has_its_own_button_to_add(cx: &mut TestAppContext) {
         run.press(cx, "escape");
         assert!(!run.open_window(cx), "{tab}");
     }
+}
+
+/// Opens the menu of `name` and gives what its entry `entry` gives, with the
+/// answer of the window where one asks.
+fn grant(run: &Run, cx: &mut TestAppContext, name: &str, entry: &str, answer: Option<&str>) {
+    run.menu(cx, name);
+    run.entry(cx, entry);
+    if let Some(answer) = answer {
+        run.answer(cx, answer);
+    }
+}
+
+const GRANTS: [(&str, Option<&str>); 3] = [
+    ("OP 주기", Some("OP 주기")),
+    ("화이트리스트에 넣기", None),
+    ("밴", Some("밴")),
+];
+
+// A name can pass to another account, and the row holds the old number.
+#[gpui_kit::test]
+fn a_row_gives_nothing_to_a_name_that_is_another_account_now(cx: &mut TestAppContext) {
+    const OTHER: &str = "이 이름은 이제 다른 계정입니다. 이름으로 다시 추가하세요";
+    let run = players(cx);
+    let now = account("someone else");
+    run.backend.set_player_found(
+        "gorani_22",
+        Found::Account(Account {
+            name: "gorani_22".to_string(),
+            ..now
+        }),
+    );
+    for (entry, answer) in GRANTS {
+        grant(&run, cx, "gorani_22", entry, answer);
+        assert!(run.has(cx, OTHER), "{entry}");
+        assert!(run.edits().is_empty(), "{entry}");
+        // The window of a question stays, that of a failure is closed.
+        match answer {
+            Some(_) => run.answer(cx, "취소"),
+            None => run.close_dialog(cx),
+        }
+    }
+}
+
+// With no answer it is as for a typed name, and with the same number all is
+// as before.
+#[gpui_kit::test]
+fn a_row_gives_by_the_number_the_name_still_has(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.set_player_found("gorani_22", Found::StartFirst);
+    for (entry, answer) in GRANTS {
+        grant(&run, cx, "gorani_22", entry, answer);
+        assert!(
+            run.has(cx, "계정 번호를 알 수 없습니다.") || answer.is_some(),
+            "{entry}"
+        );
+        assert!(run.edits().is_empty(), "{entry}");
+        match answer {
+            Some(_) => run.answer(cx, "취소"),
+            None => run.close_dialog(cx),
+        }
+    }
+    run.backend
+        .set_player_found("gorani_22", Found::Account(account("gorani_22")));
+    grant(&run, cx, "gorani_22", "OP 주기", Some("OP 주기"));
+    assert_eq!(run.edits(), [Edit::Op(account("gorani_22"))]);
+    assert!(!run.open_window(cx));
+}
+
+// Who is taken out is named by the number that stands there.
+#[gpui_kit::test]
+fn a_row_takes_away_by_its_own_number_without_asking(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend
+        .set_player_found("Mindeulle", Found::Account(account("someone else")));
+    run.menu(cx, "Mindeulle");
+    run.entry(cx, "OP 빼기");
+    assert_eq!(run.edits(), [Edit::Deop(account("Mindeulle"))]);
+    assert!(
+        run.backend
+            .calls()
+            .iter()
+            .all(|call| !matches!(call, Call::FindPlayer(..) | Call::PlayerAnew(..)))
+    );
 }
 
 #[gpui_kit::test]
@@ -1979,7 +2096,7 @@ fn the_switch_waits_while_the_server_starts_and_tells_what_was_not_taken(cx: &mu
 fn an_open_settings_page_shows_what_was_switched(cx: &mut TestAppContext) {
     let run = players(cx);
     run.open_page(cx, Page::Settings);
-    run.click(cx, "게임");
+    run.click(cx, "자주 쓰는 것");
     assert!(!run.checked(cx, IN_SETTINGS));
 
     run.open_page(cx, Page::Users);
@@ -2000,7 +2117,7 @@ fn switching_behind(cx: &mut TestAppContext) -> Run {
     run.switch(cx);
     run.answer(cx, "그냥 켜기");
     run.open_page(cx, Page::Settings);
-    run.click(cx, "게임");
+    run.click(cx, "자주 쓰는 것");
     assert!(!run.checked(cx, IN_SETTINGS), "not switched yet");
     run
 }
@@ -2048,7 +2165,7 @@ fn a_server_without_the_file_is_the_same_on_both_pages(cx: &mut TestAppContext) 
     assert!(run.checked(cx, SWITCH), "the game has it on since 26.3");
 
     run.open_page(cx, Page::Settings);
-    run.click(cx, "게임");
+    run.click(cx, "자주 쓰는 것");
     assert!(run.checked(cx, IN_SETTINGS));
     run.fill(cx, "최대 인원", "30");
     run.click(cx, "저장");

@@ -228,9 +228,14 @@ impl Run {
         self.answer(cx, "동의하고 만들기");
     }
 
-    /// Back to the form that adds a server.
+    /// Back to the modpacks of the page that adds a server, which opened from
+    /// anywhere else begins at a new server.
     fn to_form(&self, cx: &mut TestAppContext) {
         self.step(cx, |window, cx| window.click("add-server", cx));
+        // The step after a pack is chosen has no row of ways: it is there still.
+        if self.has(cx, "모드팩") {
+            self.click(cx, "모드팩");
+        }
     }
 
     fn update(&self, cx: &mut TestAppContext, button: &str) {
@@ -669,6 +674,7 @@ fn changing_the_core_of_a_pack_server_says_that_the_pack_may_not_fit(cx: &mut Te
     let run = launch(cx, DemoBackend::pack_mockup());
     run.select(cx, COBBLE);
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run.click(cx, "서버의 코어 바꾸기");
     assert!(run.shows(cx, "모드팩과 맞지 않을 수 있습니다."));
     assert!(!run.has(cx, "Forge 후원하기"));

@@ -65,6 +65,7 @@ use crate::paths::dir_name;
 use crate::{CoreCtx, Error, Result};
 
 use jars::{JARS, Jar, jar_slot, jars_in};
+pub(crate) use kept::is_kept_name;
 pub use kept::{KEPT_DIR, forget_kept_settings, kept_dir, kept_settings};
 use kept::{copy_checked, numbered, sha512_of};
 
@@ -381,6 +382,9 @@ impl Backups {
 /// the pack brought it, on or off: after a whole backup that carried nothing
 /// of what was noted, what is on the disk is the user's in doubt.
 pub(crate) fn claiming_what_is_there(mut record: Record, dir: &Path) -> Record {
+    // Nor is a folder there the one of the kept files by what was noted of
+    // another moment.
+    record.later.remove(kept::NOTED);
     let Some(mut note) = pack_of(&record) else {
         return record;
     };
@@ -1381,7 +1385,7 @@ fn exchanged(
             new: begun.folder(),
             had,
             core: &units,
-            kept: kept::kept_name(&root)?,
+            kept: kept::kept_name(&root, &this.ctx.contents.record_now(&server.config.id))?,
         };
         let laid = laying.lay()?;
         units.extend(laid.units);
@@ -1878,6 +1882,13 @@ impl Laying<'_> {
             .map(|(at, project)| (at.clone(), project.clone()))
             .collect();
         after.pack = serde_json::to_value(&note).ok();
+        // Which folder the kept files are in, from the first of them on.
+        if came
+            .iter()
+            .any(|(to, _)| to.starts_with(&format!("{}/", self.kept)))
+        {
+            kept::note_kept(&mut after, &self.kept);
+        }
         // The way back of the server is the one of the pack from now on.
         after.last_change = None;
         for (place, comes) in turns.values() {

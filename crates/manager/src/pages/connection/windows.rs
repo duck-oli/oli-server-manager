@@ -7,7 +7,7 @@ use gpui_kit::{
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, TestSupportExt as _, Window, component::input::InputEvent, div,
 };
-use mcsm_core::reach::{OwnPort, PortKey, Proto, split_domain};
+use mcsm_core::reach::{OwnPort, PortKey, Proto, firewall::Asked, split_domain};
 use mcsm_ui::{
     BtnStyle, InputState, Surface, dialog, segmented, text_input,
     tokens::{StyledText as _, color, radius, size, text},
@@ -321,10 +321,12 @@ impl ConnectionPage {
             .open(window, cx);
     }
 
-    /// Before a rule of Windows that blocks the server's Java is switched off.
+    /// Before a rule of Windows that blocks the server's Java is switched off. The
+    /// answer is about what was `asked`, whatever the page shows by then.
     pub(super) fn ask_to_switch_off(
         &mut self,
         server: &str,
+        asked: Asked,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -333,9 +335,9 @@ impl ConnectionPage {
             .text("규칙은 지우지 않고 끕니다.")
             .cancel_first()
             .action("끄고 허용하기", BtnStyle::Primary, move |_, cx| {
-                let owner = win::own_window();
+                let (owner, asked) = (win::own_window(), asked.clone());
                 model.update(cx, |model, cx| {
-                    model.allow_in_firewall(&server, true, owner, cx);
+                    model.allow_in_firewall(&server, asked, true, owner, cx);
                 });
                 true
             })

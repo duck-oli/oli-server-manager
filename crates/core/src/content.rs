@@ -194,10 +194,10 @@ pub(crate) const MAX_CARRIED: u64 = 128 << 20;
 
 /// What a whole backup holds under [`CARRIED`].
 #[derive(Serialize, Deserialize)]
-struct Carried {
+struct Carried<R = Record> {
     schema: u32,
     server: String,
-    record: Record,
+    record: R,
 }
 
 /// What a whole backup that is put back says of the contents, written down
@@ -488,6 +488,9 @@ struct Held {
 struct Memory {
     /// Read when first needed. It counts even where it cannot be written.
     record: Option<Record>,
+    /// In the place of a record that cannot be read just now: nothing of
+    /// it is kept or written.
+    blank: Record,
     /// What the files say of themselves, by id, size and time of writing.
     facts: HashMap<String, (u64, i64, Facts)>,
     newer: HashMap<(Kind, Sha512), Offer>,
@@ -678,24 +681,34 @@ impl Contents {
         exchange: &str,
         carried: Option<&[u8]>,
     ) -> crate::Result<()> {
-        let said = carried.and_then(|bytes| serde_json::from_slice::<Carried>(bytes).ok());
+        // The record as it says itself what it is: one that leaves its
+        // schema out is none of this app's.
+        let said = carried.and_then(|bytes| serde_json::from_slice::<Carried<Value>>(bytes).ok());
         let said = said.filter(|said| {
-            let record = &said.record;
-            said.schema == 1
-                && said.server == id
-                && record.schema == Record::default().schema
-                && crate::packs::claims_soundly(record)
+            let schema = said.record.get("schema").and_then(Value::as_u64);
+            said.schema == 1 && said.server == id && schema == Some(1)
         });
-        let note = Restored {
+        let record = said.and_then(|said| serde_json::from_value::<Record>(said.record).ok());
+        let mut note = Restored {
             schema: 1,
             exchange: exchange.to_string(),
-            record: said.map(|said| said.record),
+            record: record.filter(crate::packs::claims_soundly),
         };
         let file = self.restored_file(id);
         let file = file.ok_or_else(|| Error::BadName(id.to_string()))?;
+        let json = |source| Error::Json {
+            path: file.clone(),
+            source,
+        };
+        let mut bytes = serde_json::to_vec(&note).map_err(json)?;
+        // As long as it is read: one that would not be says nothing.
+        if bytes.len() as u64 > 2 * MAX_CARRIED {
+            note.record = None;
+            bytes = serde_json::to_vec(&note).map_err(json)?;
+        }
         let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
         made.map_err(|error| crate::files::handles::failed(&file, error))?;
-        write_json(&file, &note)
+        crate::store::write_atomic(&file, &bytes)
     }
 
     /// Brings what is noted of the contents of a server up to the whole
@@ -739,9 +752,10 @@ impl Contents {
             // It never got to its first file.
             (Some(_), Ok(None)) => Some(false),
             (Some(_), Ok(Some((mark, _)))) if !is_unknown(&mark) => Some(false),
-            (_, Err(Error::Io { source, .. })) if source.kind() != ErrorKind::InvalidData => {
-                return Err(failed(source));
-            }
+            // Only bytes that are there and say what nothing writes are
+            // read by no later try: all else is tried again, with the note.
+            (_, Err(Error::Io { source, .. })) if source.kind() == ErrorKind::InvalidData => None,
+            (_, Err(error)) => return Err(error),
             _ => None,
         };
         // Of a server that is listed no more nothing is noted.
@@ -751,7 +765,8 @@ impl Contents {
             // at only while it is this server's.
             let said = note.and_then(|note| note.record);
             let now = |server: &crate::model::Server| {
-                let now = self.record_now(id);
+                // What cannot be read just now is not taken for nothing.
+                let now = self.record_read(id)?;
                 Ok(crate::packs::claiming_what_is_there(now, &server.dir))
             };
             let mut record = match said.filter(|_| came == Some(true)) {
@@ -812,24 +827,76 @@ impl Contents {
         is_file_name(&name).then(|| self.state.join("content").join(name))
     }
 
-    /// The record of the server, read if it is not in memory yet. One that cannot
-    /// be read is begun anew.
+    /// The record of the server as it is written, by the one read there is
+    /// of it. One that says what nothing writes is begun anew. One that
+    /// cannot be read just now is an error, and nothing is taken for it.
+    fn load(&self, id: &str) -> crate::Result<Record> {
+        match self.record_file(id).map(|file| read_json(&file)) {
+            Some(Ok(Some(record))) => Ok(record),
+            None | Some(Ok(None)) => Ok(Record::default()),
+            Some(Err(error @ Error::Json { .. })) => {
+                let why = kind_of(&error);
+                tracing::warn!(
+                    server = id,
+                    "the record of content is begun anew, the old one is {why}"
+                );
+                Ok(Record::default())
+            }
+            Some(Err(error)) => Err(error),
+        }
+    }
+
+    /// The record of the server, read if it is not in memory yet, or the
+    /// reason why it cannot be read just now.
+    pub(crate) fn record_read(&self, id: &str) -> crate::Result<Record> {
+        let held = self.held(id);
+        let mut memory = lock(&held.memory);
+        if memory.record.is_none() {
+            memory.record = Some(self.load(id)?);
+        }
+        Ok(memory.record.clone().unwrap_or_default())
+    }
+
+    /// The record of the server, read if it is not in memory yet. While it
+    /// cannot be read, an empty one stands in for it that is not kept.
     fn record<'a>(&self, id: &str, memory: &'a mut Memory) -> &'a mut Record {
-        memory.record.get_or_insert_with(|| {
-            let read = self.record_file(id).map(|file| read_json(&file));
-            match read {
-                Some(Ok(Some(record))) => record,
-                None | Some(Ok(None)) => Record::default(),
-                Some(Err(error)) => {
+        if memory.record.is_none() {
+            match self.load(id) {
+                Ok(record) => memory.record = Some(record),
+                Err(error) => {
                     let why = kind_of(&error);
-                    tracing::warn!(
-                        server = id,
-                        "the record of content is begun anew, the old one is {why}"
-                    );
-                    Record::default()
+                    tracing::warn!(server = id, "the record of content is not read: {why}");
+                    memory.blank = Record::default();
+                    return &mut memory.blank;
                 }
             }
-        })
+        }
+        memory.record.get_or_insert_with(Record::default)
+    }
+
+    /// Takes away what the record of a server keeps under `key` beside its
+    /// own fields: written when this returns, or as it was.
+    pub(crate) fn forget_noted(&self, id: &str, key: &str) -> crate::Result<()> {
+        let held = self.held(id);
+        let was = {
+            let mut memory = lock(&held.memory);
+            if memory.record.is_none() {
+                memory.record = Some(self.load(id)?);
+            }
+            let record = memory.record.as_mut();
+            record.and_then(|record| record.later.remove(key))
+        };
+        let Some(was) = was else {
+            return Ok(());
+        };
+        let written = self.try_save(id, &held);
+        if written.is_err() {
+            let mut memory = lock(&held.memory);
+            if let Some(record) = memory.record.as_mut() {
+                record.later.insert(key.to_string(), was);
+            }
+        }
+        written.map(drop)
     }
 
     /// Writes the record as it is in memory now, and tells whether it is

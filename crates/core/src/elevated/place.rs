@@ -10,6 +10,7 @@ use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABL
 use super::wide;
 use crate::Error;
 use crate::files::handles::{Identity, id_of, open_held, open_still};
+use crate::install::private::others_may_change;
 use crate::paths::{is_device, simplified};
 
 /// A file and every folder above it, held: none of them can be renamed, deleted or
@@ -17,7 +18,23 @@ use crate::paths::{is_device, simplified};
 pub(crate) struct Held {
     /// Which file it is.
     pub(crate) id: Identity,
-    _files: Vec<File>,
+    /// The folders from the drive down, and the file.
+    files: Vec<File>,
+}
+
+impl Held {
+    /// Whether another account may change the file without being an administrator, or
+    /// put something beside it, from where a program loads its parts. Also if that
+    /// cannot be told.
+    pub(crate) fn others_may_change(&self) -> bool {
+        // Right on a drive it has no folder.
+        let [.., folder, file] = self.files.as_slice() else {
+            return true;
+        };
+        [folder, file]
+            .into_iter()
+            .any(|held| others_may_change(held).unwrap_or(true))
+    }
 }
 
 /// Why a file was not held.
@@ -56,7 +73,7 @@ pub(crate) fn hold(path: &Path) -> Result<Held, Stop> {
     }
     let id = id_of(&file).map_err(|_| Stop::Unsure)?;
     files.push(file);
-    Ok(Held { id, _files: files })
+    Ok(Held { id, files })
 }
 
 /// Where what `path` leads to really is. `None` unless both are on a drive of

@@ -857,6 +857,7 @@ impl Render for BackupPage {
                 .flex()
                 .flex_col()
                 .p(size::BACKUP_LIST_PAD)
+                .pr(size::BAR_ROOM)
                 .child(list);
             card()
                 .flex_1()

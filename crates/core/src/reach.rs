@@ -83,6 +83,10 @@ pub struct Kept {
     /// as those of web maps.
     #[serde(deserialize_with = "of_known_protocols")]
     pub(crate) opened: Vec<PortKey>,
+    /// The ports of the user's own that were taken out of the list: the firewall may
+    /// let them in still.
+    #[serde(deserialize_with = "of_known_protocols")]
+    pub(crate) taken_out: Vec<PortKey>,
     pub last: Option<Checked>,
     /// The address of the home at the last look.
     pub outside: Option<Ipv4Addr>,
@@ -125,6 +129,11 @@ impl Kept {
     pub fn opened(&self) -> &[PortKey] {
         &self.opened
     }
+
+    /// The ports of their own that the user took out of the list.
+    pub fn taken_out(&self) -> &[PortKey] {
+        &self.taken_out
+    }
 }
 
 impl fmt::Debug for Kept {
@@ -135,6 +144,7 @@ impl fmt::Debug for Kept {
             .field("extra", &self.extra.len())
             .field("closed", &self.closed)
             .field("opened", &self.opened)
+            .field("taken_out", &self.taken_out)
             .field("last", &self.last)
             .field("outside", &self.outside.is_some())
             .field("inside", &self.inside.is_some())
@@ -186,6 +196,12 @@ impl Reach {
     pub fn get(&self, id: &str) -> Kept {
         let _changing = self.lock();
         self.load(id).unwrap_or_default()
+    }
+
+    /// As [`get`](Reach::get), for whoever has to know that it cannot be read.
+    pub fn read(&self, id: &str) -> Result<Kept> {
+        let _changing = self.lock();
+        self.load(id)
     }
 
     /// Changes the record of the server and gives what it is then. `change` must

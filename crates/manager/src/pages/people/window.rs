@@ -20,7 +20,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{Act, AppModel, Held, NO_SUCH_PLAYER, no_number_fix},
+    app::{Act, AppModel, Held, NO_SUCH_PLAYER, OTHER_ACCOUNT, no_number_fix},
     messages::{explain, kind_of},
     shell::line,
 };
@@ -160,9 +160,12 @@ impl<Q: Question> Asked<Q> {
 
     /// Looks up whose the name is, and then does what `then` makes of the
     /// account and closes. The window stays where there is none to be had.
+    /// `row` is the account of the row the name was taken from: nothing is done
+    /// if the name has passed to another one since.
     pub(super) fn look_up(
         &mut self,
         name: String,
+        row: Option<Account>,
         then: impl FnOnce(Account) -> Act + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -174,7 +177,11 @@ impl<Q: Question> Asked<Q> {
         // A name of a bridge is asked of no one outside.
         let bridged = name.starts_with('.');
         let backend = self.model.read(cx).backend();
-        let found = backend.find_player(&self.server, name);
+        let number = row.as_ref().map(|who| who.uuid);
+        let found = match row {
+            Some(who) => backend.player_anew(&self.server, who),
+            None => backend.find_player(&self.server, name),
+        };
         self.search = Some(cx.spawn_in(window, async move |asked, cx| {
             let found = found.await;
             let _ = asked.update_in(cx, |asked, window, cx| {
@@ -185,6 +192,9 @@ impl<Q: Question> Asked<Q> {
                     item.id == asked.server && state.is_some_and(RunState::is_off)
                 });
                 asked.unfound = match found {
+                    Ok(Found::Account(who)) if number.is_some_and(|number| number != who.uuid) => {
+                        Some(OTHER_ACCOUNT.into())
+                    }
                     Ok(Found::Account(who)) => {
                         asked.change(then(who), cx);
                         asked.close(window, cx);

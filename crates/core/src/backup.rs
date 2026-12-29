@@ -136,6 +136,11 @@ pub trait Contents: Send {
     /// What was there and could not be taken, with `/` between the names. When
     /// the backup is put back, what is at these places now is to stay.
     fn left_out(&self) -> &[String];
+    /// Whether it says that the entry [`CARRIED`](crate::content::CARRIED) is
+    /// what the app noted of the contents, and no file of the server.
+    fn carries(&self) -> bool {
+        false
+    }
     /// Writes out the file that is `entry` of `entries`; of a folder nothing is
     /// written. [`Error::BackupDamaged`](crate::Error::BackupDamaged) if it is not
     /// what was stored, and then a part of it may have been written.

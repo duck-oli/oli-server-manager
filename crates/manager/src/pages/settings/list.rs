@@ -9,6 +9,7 @@ use gpui_kit::{
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     actions, div, list,
 };
+use mcsm_core::config::schema;
 use mcsm_ui::{
     BtnStyle, button, card,
     tokens::{StyledText as _, color, size, text},
@@ -16,9 +17,10 @@ use mcsm_ui::{
 };
 
 use super::{
-    SettingsPage,
+    PROPERTIES, SettingsPage,
     controls::Control,
-    file::{FileTab, Widget},
+    file::{FileTab, Widget, shown},
+    side::Open,
 };
 use crate::shell::line;
 
@@ -76,7 +78,20 @@ impl Item {
     }
 }
 
-/// The lines of a file's tab.
+/// The lines of the entries that were typed for and are not in the file.
+pub(super) fn missing_items(tab: &FileTab) -> Vec<Item> {
+    if tab.missing.is_empty() {
+        return Vec::new();
+    }
+    let heading = Item::Group("파일에서 없어진 항목".to_string());
+    let lines = tab.missing.iter().map(|row| Item::Missing {
+        path: tab.file.path.clone(),
+        key: row.key.clone(),
+    });
+    std::iter::once(heading).chain(lines).collect()
+}
+
+/// The lines of a whole file.
 pub(super) fn items(tab: &FileTab) -> Vec<Item> {
     if let Some(why) = &tab.unreadable {
         return vec![
@@ -87,15 +102,8 @@ pub(super) fn items(tab: &FileTab) -> Vec<Item> {
     if tab.document.is_none() {
         return Vec::new();
     }
-    let mut items = Vec::new();
     // Those that are gone come first, where they are seen.
-    if !tab.missing.is_empty() {
-        items.push(Item::Group("파일에서 없어진 항목".to_string()));
-        items.extend(tab.missing.iter().map(|row| Item::Missing {
-            path: tab.file.path.clone(),
-            key: row.key.clone(),
-        }));
-    }
+    let mut items = missing_items(tab);
     let mut group = None;
     for row in &tab.rows {
         if row.group != group {
@@ -235,12 +243,12 @@ impl SettingsPage {
                 .aria_label(said.clone())
                 .pt(size::SETTINGS_GROUP_ABOVE)
                 .pb(size::SETTINGS_GROUP_BELOW)
-                .text(text::CAPTION)
+                .text(text::BADGE)
                 .text_color(color::DIM)
                 .child(said)
                 .into_any_element(),
             Some(Item::Said(said)) => div()
-                .py(size::FORM_ROW_PAD)
+                .py(size::SETTINGS_ROW_PAD)
                 .text_color(color::DIM)
                 .child(line(("settings-said", ix), said))
                 .into_any_element(),
@@ -266,7 +274,8 @@ impl SettingsPage {
         };
         let typed = tab.text(&row);
         let format = tab.file.format;
-        let converted = tab.edits.contains_key(key).then(|| tab.converted(&row));
+        let edited = tab.edits.contains_key(key);
+        let converted = edited.then(|| tab.converted(&row));
         let (note, wrong) = match converted {
             Some(Ok((_, note))) => (note, None),
             Some(Err(wrong)) => (None, Some(wrong)),
@@ -276,52 +285,66 @@ impl SettingsPage {
         // A field says itself why its text is wrong; another control cannot.
         let field = matches!(row.widget, Widget::Number | Widget::Text | Widget::Secret);
         let below = wrong.clone().filter(|_| !field);
+        let world = (path == PROPERTIES && key == ["level-name"] && wrong.is_none())
+            .then(|| self.world_told(&typed))
+            .flatten()
+            .filter(|_| edited);
+        // Text is long, and so can be what the file has in the place of a
+        // choice: they get the whole width, under the name.
+        let wide = match row.widget {
+            Widget::Text | Widget::Secret => true,
+            Widget::Choice(field) => {
+                let was = shown(&row.value);
+                !was.is_empty() && schema::choice_label(field, &was).is_none()
+            }
+            _ => false,
+        };
         let control = self.control_of(path, &row, format, &typed, wrong, window, cx);
         let focus = self.list.control(path, key, cx).row.clone();
-        div()
+        let names = div()
+            .min_w_0()
+            // Its control is read by this name.
+            .child(div().text(text::LABEL).child(row.name.clone()))
+            .children(row.help.clone().map(|help| {
+                div()
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(line(part(&id, "help"), help))
+            }));
+        let said = |part_of: &'static str, said: String| {
+            div()
+                .text(text::CAPTION)
+                .child(line(part(&id, part_of), said))
+        };
+        let control = div()
+            .flex()
+            .flex_col()
+            .gap(size::FORM_GAP)
+            .child(control)
+            .children(note.map(|note| said("note", note).text_color(color::WAIT)))
+            .children(world.map(|world| said("world", world).text_color(color::WAIT)))
+            .children(below.map(|wrong| said("wrong", wrong).text_color(color::FAIL)));
+        let line = div()
             .id(id.clone())
             .track_focus(&focus)
             .w_full()
-            .min_h(size::FORM_ROW)
-            .py(size::FORM_ROW_PAD)
-            .flex()
-            .items_center()
-            .gap(size::FORM_ROW_GAP)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    // Its control is read by this name.
-                    .child(div().text(text::LABEL).child(row.name.clone()))
-                    .children(row.help.clone().map(|help| {
-                        div()
-                            .text(text::CAPTION)
-                            .text_color(color::DIM)
-                            .child(line(part(&id, "help"), help))
-                    })),
-            )
-            .child(
-                div()
-                    .w(size::FORM_CONTROL)
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(size::FORM_GAP)
-                    .child(control)
-                    .children(note.map(|note| {
-                        div()
-                            .text(text::CAPTION)
-                            .text_color(color::WAIT)
-                            .child(line(part(&id, "note"), note))
-                    }))
-                    .children(below.map(|wrong| {
-                        div()
-                            .text(text::CAPTION)
-                            .text_color(color::FAIL)
-                            .child(line(part(&id, "wrong"), wrong))
-                    })),
-            )
-            .into_any_element()
+            .min_h(size::SETTINGS_ROW)
+            .flex();
+        if wide {
+            line.py(size::SETTINGS_WIDE_PAD)
+                .flex_col()
+                .justify_center()
+                .gap(size::SETTINGS_WIDE_GAP)
+                .child(names)
+                .child(control.w_full())
+        } else {
+            line.py(size::SETTINGS_ROW_PAD)
+                .items_center()
+                .gap(size::SETTINGS_ROW_GAP)
+                .child(names.flex_1())
+                .child(control.w(size::SETTINGS_CONTROL).flex_none())
+        }
+        .into_any_element()
     }
 
     /// The line of an entry that is being changed in the text of its file: its
@@ -334,16 +357,16 @@ impl SettingsPage {
         let id = row_id(path, key);
         let control = self.list.control(path, key, cx);
         let (focus, main) = (control.row.clone(), control.main.clone());
-        let to = path.to_string();
+        let (to, of) = (path.to_string(), key.join("."));
         div()
             .id(id.clone())
             .track_focus(&focus)
             .w_full()
-            .min_h(size::FORM_ROW)
-            .py(size::FORM_ROW_PAD)
+            .min_h(size::SETTINGS_ROW)
+            .py(size::SETTINGS_ROW_PAD)
             .flex()
             .items_center()
-            .gap(size::FORM_ROW_GAP)
+            .gap(size::SETTINGS_ROW_GAP)
             .child(
                 div()
                     .flex_1()
@@ -361,7 +384,11 @@ impl SettingsPage {
                         .name(format!("{name} 원문 보기"))
                         .track_focus(&main)
                         .on_click(cx.listener(move |page, _, window, cx| {
-                            page.open_tab(Some(to.clone()), window, cx);
+                            let open = match to.as_str() {
+                                PROPERTIES => Open::section_of(&of),
+                                _ => Open::File(to.clone()),
+                            };
+                            page.open_at(open, window, cx);
                             if let Some(raw) = page.raws.get(&to) {
                                 raw.editor.update(cx, |editor, cx| editor.focus(window, cx));
                             }
@@ -395,11 +422,11 @@ impl SettingsPage {
             .id(id.clone())
             .track_focus(&focus)
             .w_full()
-            .min_h(size::FORM_ROW)
-            .py(size::FORM_ROW_PAD)
+            .min_h(size::SETTINGS_ROW)
+            .py(size::SETTINGS_ROW_PAD)
             .flex()
             .items_center()
-            .gap(size::FORM_ROW_GAP)
+            .gap(size::SETTINGS_ROW_GAP)
             .child(
                 div()
                     .flex_1()

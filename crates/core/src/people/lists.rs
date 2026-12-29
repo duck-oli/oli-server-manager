@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{Account, has_control, is_player_name, reason_of};
 use crate::config::{self, MAX_BYTES, Properties, read_own, rewrite_or_leave};
+use crate::files::runs_elsewhere;
 use crate::run::Supervisor;
 use crate::{APP_NAME, Error, Result};
 
@@ -493,6 +494,11 @@ impl Supervisor {
         self.change_files(id, None, |server, running| {
             if running {
                 return Err(Error::AlreadyRunning(id.to_string()));
+            }
+            // One that another program runs keeps what it read at its start, and
+            // writes its own over the files.
+            if runs_elsewhere(&server.dir) {
+                return Err(Error::RunsElsewhere(id.to_string()));
             }
             work(&server.dir)
         })

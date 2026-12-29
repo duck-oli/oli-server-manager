@@ -16,11 +16,13 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    reach::{Answer, Astray, Held, Holder, News, NotAllowed, Port, PortKey, Proto, Wall, What},
+    reach::{
+        Answer, Astray, Held, Holder, News, NotAllowed, OwnPort, Port, PortKey, Proto, Wall, What,
+    },
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, Desktop, Notification, Page, Part,
     demo::{Call, DEMO_OUTSIDE, DemoBackend},
     open_main_window,
 };
@@ -482,12 +484,14 @@ fn an_answer_that_comes_after_the_page_was_left_is_dropped(cx: &mut TestAppConte
 fn an_answer_the_site_had_already_is_asked_once_more_after_its_wait(cx: &mut TestAppContext) {
     let backend = agreed();
     let mut old = backend.finds(OAK, Answer::Closed);
-    old.checked.at = SystemTime::now() - Duration::from_secs(20);
+    // The age is read off the wall clock: one counted in hours does not change
+    // however slow the PC is.
+    old.checked.at = SystemTime::now() - Duration::from_secs(2 * 3600);
     old.checked.again_in = Some(Duration::from_secs(40));
     backend.set_finds(old);
     let run = page_of(cx, backend);
     run.click(cx, "확인");
-    assert!(run.said(cx, "20초 전 확인"));
+    assert!(run.said(cx, "2시간 전 확인"));
     assert!(run.said(cx, "40초 뒤 다시 확인"));
     assert!(run.disabled(cx, "다시 확인"));
     run.wait(cx, 1);
@@ -678,6 +682,19 @@ fn an_open_found_after_the_address_changed_is_said_without_the_address_too(
     assert!(run.said(cx, "밖에서 접속됩니다"));
     assert!(run.said(cx, "접속 주소가 바뀌었습니다"));
     assert_eq!(run.description(cx, "마인크래프트"), "25565, TCP, 열림");
+}
+
+#[gpui_kit::test]
+fn an_address_found_anew_is_not_copied_as_checked(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.found_before(OAK, Answer::Open, Duration::from_secs(60));
+    backend.change_kept(OAK, |kept| kept.moved = Some(SystemTime::now()));
+    let run = page_of(cx, backend);
+    assert!(run.said(cx, "접속 주소가 바뀌었습니다"));
+    assert_ne!(run.copied(cx), Some(DEMO_OUTSIDE.to_string()));
+    // Until it was checked.
+    run.click(cx, "다시 확인");
+    assert_eq!(run.copied(cx), Some(DEMO_OUTSIDE.to_string()));
 }
 
 // Minor 2
@@ -1155,6 +1172,138 @@ fn a_block_that_was_not_seen_is_asked_about_when_windows_tells_of_it(cx: &mut Te
     assert!(run.said(cx, "막는 규칙을 끌까요?"));
     run.answer(cx, "끄고 허용하기");
     assert_eq!(run.allows(), [false, true]);
+}
+
+fn tcp(number: u16) -> PortKey {
+    PortKey {
+        number,
+        proto: Proto::Tcp,
+    }
+}
+
+fn own_port(number: u16) -> OwnPort {
+    OwnPort {
+        name: "지도".to_string(),
+        number,
+        proto: Proto::Tcp,
+    }
+}
+
+#[gpui_kit::test]
+fn a_port_that_came_up_since_the_page_was_read_is_not_let_in(cx: &mut TestAppContext) {
+    for by_rule in [false, true] {
+        let (backend, _) = blocked(by_rule);
+        let run = page_of(cx, backend);
+        run.click(cx, "확인");
+        if by_rule {
+            run.click(cx, "허용하기");
+        }
+        run.backend.change_kept(OAK, |kept| {
+            kept.add_port(own_port(8123));
+        });
+        assert!(!run.has(cx, "지도"));
+        let press = |cx: &mut TestAppContext| match by_rule {
+            true => run.answer(cx, "끄고 허용하기"),
+            false => run.click(cx, "허용하기"),
+        };
+        press(cx);
+        // Windows was not asked, and the page shows what there is now.
+        assert!(run.allows().is_empty());
+        assert!(run.has(cx, "지도"));
+        assert!(run.said(cx, "막고 있습니다"));
+        // It can be asked again, about just that.
+        if by_rule {
+            run.click(cx, "허용하기");
+        }
+        press(cx);
+        assert_eq!(run.allows(), [by_rule]);
+        assert!(run.said(cx, "허용되어 있습니다"));
+    }
+}
+
+const LEFT_OPEN: &str = "Windows 방화벽에는 열려 있습니다";
+
+fn closes(run: &Run) -> usize {
+    run.count(|call| matches!(call, Call::Close(..)))
+}
+
+#[gpui_kit::test]
+fn a_port_that_is_not_to_be_open_can_be_closed_in_windows_too(cx: &mut TestAppContext) {
+    let backend = agreed();
+    let voice = PortKey {
+        number: 24454,
+        proto: Proto::Udp,
+    };
+    backend.set_ours(OAK, vec![tcp(25565), voice]);
+    let run = page_of(cx, backend);
+    assert!(!run.has(cx, "Simple Voice Chat 닫기"));
+    run.click(cx, "Simple Voice Chat 메뉴");
+    run.click(cx, "열지 않기");
+    let left = format!("24454, UDP, 열지 않음, {LEFT_OPEN}");
+    assert_eq!(run.description(cx, "Simple Voice Chat"), left);
+
+    // A no to Windows changes nothing.
+    run.backend.fail_allow(Error::Cancelled);
+    run.click(cx, "Simple Voice Chat 닫기");
+    assert_eq!(closes(&run), 1);
+    assert_eq!(run.description(cx, "Simple Voice Chat"), left);
+
+    run.backend.hold_allows();
+    run.click(cx, "Simple Voice Chat 닫기");
+    assert!(run.disabled(cx, "Simple Voice Chat 닫기"));
+    run.click(cx, "Simple Voice Chat 닫기");
+    assert_eq!(closes(&run), 2);
+    run.backend.release_allows();
+    cx.run_until_parked();
+    assert_eq!(
+        run.description(cx, "Simple Voice Chat"),
+        "24454, UDP, 열지 않음"
+    );
+    assert!(!run.has(cx, "Simple Voice Chat 닫기"));
+}
+
+#[gpui_kit::test]
+fn a_port_taken_out_of_the_list_is_offered_to_be_closed_at_once(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        kept.add_port(own_port(8123));
+    });
+    backend.set_ours(OAK, vec![tcp(25565), tcp(8123)]);
+    let run = page_of(cx, backend);
+    assert!(!run.has(cx, "8123 TCP"));
+    run.click(cx, "지도 메뉴");
+    run.click(cx, "빼기");
+    assert!(!run.has(cx, "지도"));
+    assert_eq!(run.description(cx, "8123 TCP"), LEFT_OPEN);
+    run.click(cx, "8123 TCP 닫기");
+    assert_eq!(closes(&run), 1);
+    assert!(!run.has(cx, "8123 TCP"));
+}
+
+#[gpui_kit::test]
+fn a_port_that_is_listened_at_is_told_of_and_not_offered_to_be_closed(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_ours(OAK, vec![tcp(8100)]);
+    backend.set_listens(OAK, vec![tcp(8100)]);
+    let run = page_of(cx, backend);
+    let left = format!("8100, TCP, 열지 않음, {LEFT_OPEN}");
+    assert_eq!(run.description(cx, "BlueMap"), left);
+    assert!(!run.has(cx, "BlueMap 닫기"));
+    // Once it is let go.
+    run.backend.set_listens(OAK, Vec::new());
+    run.click(cx, "현황");
+    run.click(cx, "연결");
+    assert!(run.has(cx, "BlueMap 닫기"));
+}
+
+#[gpui_kit::test]
+fn a_rule_that_cannot_be_taken_away_is_said(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_ours(OAK, vec![tcp(8100)]);
+    let run = page_of(cx, backend);
+    run.backend.fail_allow(Error::Firewall(NotAllowed::Managed));
+    run.click(cx, "BlueMap 닫기");
+    assert!(run.said(cx, "닫지 못했습니다"));
 }
 
 #[gpui_kit::test]
@@ -1682,6 +1831,7 @@ fn the_page_and_the_header_show_a_new_address_at_once(cx: &mut TestAppContext) {
     let backend = agreed();
     backend.found_before(OAK, Answer::Open, Duration::from_secs(60));
     let run = page_of(cx, backend);
+    assert_eq!(run.copied(cx), Some(DEMO_OUTSIDE.to_string()));
     let reads = run.backend.connection_reads();
     let new = std::net::Ipv4Addr::new(203, 0, 113, 9);
     run.backend.change_kept(OAK, |kept| {
@@ -1696,7 +1846,9 @@ fn the_page_and_the_header_show_a_new_address_at_once(cx: &mut TestAppContext) {
     run.answer(cx, "닫기");
     assert!(run.said(cx, "접속 주소가 바뀌었습니다"));
     assert!(run.said(cx, "203.0.113.9"));
-    assert_eq!(run.copied(cx).as_deref(), Some("203.0.113.9"));
+    // Nothing was asked about it from outside: the header goes back to the
+    // address at home.
+    assert_eq!(run.copied(cx).as_deref(), Some("192.168.0.12:25565"));
     assert_eq!(run.checks(), 0);
 }
 
@@ -1708,8 +1860,10 @@ const LOOK: &str = "켤 때 접속 주소 확인";
 fn the_look_at_a_start_is_on_until_its_switch_is_turned_off(cx: &mut TestAppContext) {
     let run = launch(cx, agreed());
     cx.update(|cx| {
-        run.model
-            .update(cx, |model, cx| model.open(Page::AppSettings, cx))
+        run.model.update(cx, |model, cx| {
+            model.open(Page::AppSettings, cx);
+            model.show_part(Part::Server, cx);
+        })
     });
     cx.run_until_parked();
     let on = |run: &Run, cx: &mut TestAppContext| {

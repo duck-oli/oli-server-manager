@@ -75,6 +75,15 @@ fn amounts(done: u64, total: u64) -> String {
     }
 }
 
+/// What the button of a job that did not end well says: one that failed for
+/// lack of rights asks for them.
+pub(crate) fn retry_label(job: &JobView) -> &'static str {
+    match &job.state {
+        JobState::Failed(error) if matches!(**error, Error::NeedsRights { .. }) => "권한 허용",
+        _ => "다시 시도",
+    }
+}
+
 /// What a job that goes on does.
 pub(crate) fn doing(job: &JobView) -> String {
     let what = match job.step {
@@ -370,12 +379,12 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
             .child(
                 ui_button(
                     SharedString::from(format!("retry-{id}")),
-                    "다시 시도",
+                    retry_label(job),
                     BtnStyle::Secondary,
                 )
                 .small()
                 .on_raised()
-                .name(format!("{title} 다시 시도"))
+                .name(format!("{title} {}", retry_label(job)))
                 .turns(waits, WAITS)
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.retry_job(id, cx));

@@ -651,13 +651,62 @@ fn a_java_of_this_pc_can_be_chosen(cx: &mut TestAppContext) {
     // The version asks for more than this one is.
     assert!(run.shows(cx, "Java 17입니다. 이 버전에는 Java 25가 필요합니다"));
     run.type_into(cx, "이름", "겨울 서버");
+    assert!(run.disabled(cx, "서버 만들기"));
+
+    // One that will do.
+    run.backend.set_java_major(Some(25));
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk25\bin\java.exe")]));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "필요합니다"));
     run.make(cx);
     assert_eq!(
         run.installs()[0].java,
         JavaChoice::Custom {
-            path: PathBuf::from(r"C:\jdk17\bin\java.exe")
+            path: PathBuf::from(r"C:\jdk25\bin\java.exe")
         }
     );
+}
+
+/// What keeps the button off is said also while the row of the Java is away.
+#[gpui_kit::test]
+fn a_java_that_is_too_old_is_said_beside_the_button_it_keeps_off(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_java_major(Some(17));
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk17\bin\java.exe")]));
+    cx.run_until_parked();
+    run.type_into(cx, "이름", "겨울 서버");
+
+    run.click(cx, "더 보기");
+
+    assert!(run.shows(cx, "Java 17입니다. 이 버전에는 Java 25가 필요합니다"));
+    assert!(run.disabled(cx, "서버 만들기"));
+}
+
+/// What a folder needs is only inferred: it is said, and it is the user's call.
+#[gpui_kit::test]
+fn a_folder_is_added_with_a_java_that_seems_too_old_and_is_told_so(cx: &mut TestAppContext) {
+    let demo = with_folder(Folder::Server(found()));
+    demo.set_java_major(Some(16));
+    let run = launch(cx, demo);
+    run.add_folder(cx, OLD);
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk16\bin\java.exe")]));
+    cx.run_until_parked();
+
+    assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
+
+    // Also with the row of the Java away.
+    run.click(cx, "더 보기");
+    assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
 }
 
 #[gpui_kit::test]
@@ -2416,4 +2465,87 @@ fn a_job_taller_than_its_page_has_a_scroll_bar(cx: &mut TestAppContext) {
     VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(420.)));
     cx.run_until_parked();
     assert!(thumb(&run, cx, "job-view"));
+}
+
+/// The way of adding a server that is shown as chosen.
+fn way(run: &Run, cx: &mut TestAppContext) -> &'static str {
+    let ways = ["새로 만들기", "모드팩", "서버 불러오기"];
+    run.step(cx, |window, _| {
+        ways.into_iter()
+            .find(|name| window.find_by_label(name).checked() == Some(true))
+            .expect("one of them is chosen")
+    })
+}
+
+#[gpui_kit::test]
+fn the_page_begins_at_a_new_server_when_it_is_opened_from_another(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    for tab in ["모드팩", "서버 불러오기"] {
+        run.click(cx, tab);
+        assert_eq!(way(&run, cx), tab);
+        run.click(cx, "홈");
+        run.add_page(cx);
+        assert_eq!(way(&run, cx), "새로 만들기", "after {tab}");
+    }
+    assert_eq!(run.value(cx, "이름"), "겨울 서버", "what was typed stays");
+    // Pressing the button again on the page itself takes nothing away.
+    run.click(cx, "서버 불러오기");
+    run.add_page(cx);
+    assert_eq!(way(&run, cx), "서버 불러오기");
+}
+
+/// The tabs of 서버 추가 and the step after a modpack is chosen put what they
+/// have in the same places: the row of ways, the card below it, and between two
+/// cards the room there is between cards everywhere.
+#[gpui_kit::test]
+fn the_tabs_and_their_steps_are_of_one_size(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::pack_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    let ways = bounds(&run, cx, "mode");
+    let new = bounds(&run, cx, "add-form");
+
+    run.click(cx, "서버 불러오기");
+    assert_eq!(bounds(&run, cx, "mode"), ways, "the folder tab");
+    let folder = bounds(&run, cx, "add-form");
+    assert_eq!(folder.origin, new.origin, "the card of the folder tab");
+    assert_eq!(folder.size.width, new.size.width);
+
+    run.click(cx, "모드팩");
+    assert_eq!(bounds(&run, cx, "mode"), ways, "the modpack tab");
+    let filters = bounds(&run, cx, "pack-filters");
+    assert_eq!(filters.origin, new.origin, "the card of the modpack tab");
+
+    run.click(cx, "Cobblemon 고르기");
+    let head = bounds(&run, cx, "pack-head");
+    assert_eq!(head.origin, new.origin, "the card of the chosen modpack");
+    assert_eq!(head.size.width, new.size.width);
+    let form = bounds(&run, cx, "pack-form");
+    assert_eq!(form.left(), new.left());
+    assert_eq!(form.size.width, new.size.width);
+    assert_eq!(form.top() - head.bottom(), sizes::CARD_GAP);
+}
+
+/// The job that was watched may be cleared from the downloads: the form is in
+/// front then, and the button of the rail takes nothing from it.
+#[gpui_kit::test]
+fn the_form_in_front_keeps_its_tab_once_the_watched_job_is_cleared(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    run.step(cx, |window, cx| window.click("downloads", cx));
+    run.click(cx, "끝난 항목 지우기");
+    assert!(run.backend.jobs_now().is_empty());
+    // A press elsewhere closes the list of downloads.
+    run.step(cx, |window, cx| window.click("downloads", cx));
+
+    run.click(cx, "서버 불러오기");
+    assert_eq!(way(&run, cx), "서버 불러오기", "the form is in front");
+    run.add_page(cx);
+    assert_eq!(way(&run, cx), "서버 불러오기");
 }

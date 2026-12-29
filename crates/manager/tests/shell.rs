@@ -10,8 +10,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, TestAppContext, VisualTestContext,
-    Window, px,
+    AnyWindowHandle, App, AppContext as _, Background, Context, Entity, Pixels, TestAppContext,
+    VisualTestContext, Window, point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -35,9 +35,12 @@ use mcsm_manager::{
     AppModel, Backend as _, BrokenWhy, CloseAction, Desktop, Notification, Page, Question,
     demo::{Call, DemoBackend},
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
-    open_main_window,
+    open_main_window, open_main_window_then,
 };
-use mcsm_ui::Dot;
+use mcsm_ui::{
+    Dot,
+    tokens::{color, radius, size},
+};
 
 const OAK: &str = "oak";
 const LAB: &str = "lab";
@@ -79,6 +82,33 @@ struct Run {
     backend: Rc<DemoBackend>,
     desktop: Rc<FakeDesktop>,
     model: Entity<AppModel>,
+}
+
+#[gpui_kit::test]
+fn whoever_opens_the_window_hears_of_it_once_it_is_there(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let ask = |model: &Entity<AppModel>, cx: &mut App| {
+        let (heard, of) = (heard.clone(), model.clone());
+        open_main_window_then(model, cx, move |opened, cx| {
+            let there = of.read(cx).window().is_some();
+            heard.borrow_mut().push((opened, there));
+        });
+    };
+    let model = cx.update(|cx| {
+        let desktop = Rc::new(FakeDesktop::default());
+        let model = AppModel::launch(Rc::new(DemoBackend::new()), desktop, cx);
+        ask(&model, cx);
+        // Not at once: the app is still at what asked for it.
+        assert_eq!(*heard.borrow(), []);
+        model
+    });
+    cx.run_until_parked();
+    assert_eq!(*heard.borrow(), [(true, true)]);
+    // One that is there already is brought forward.
+    cx.update(|cx| ask(&model, cx));
+    cx.run_until_parked();
+    assert_eq!(*heard.borrow(), [(true, true); 2]);
 }
 
 fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
@@ -428,6 +458,7 @@ fn every_error() -> Vec<Error> {
         Error::MissingLoader,
         Error::NoJava { major: 25 },
         Error::NotJava(path()),
+        Error::JavaTooOld { has: 17, needs: 25 },
         Error::BadName("con".into()),
         Error::NameUnkept("world/a.".into()),
         Error::NamesAlike("world/i.dat".into()),
@@ -1259,6 +1290,7 @@ fn a_server_that_is_left_running_stays_so_on_every_page(cx: &mut TestAppContext)
         assert!(run.disabled(cx, "다시 시작"), "{page}");
         assert!(run.has(cx, "강제로 끄기"), "{page}");
     }
+    run.click(cx, "서버 실행");
     assert!(run.disabled(cx, "목록에서 빼기"));
     assert!(run.disabled(cx, "휴지통으로 보내기"));
     run.click(cx, "현황");
@@ -1331,6 +1363,7 @@ fn nothing_is_done_to_a_server_that_is_not_known_yet(cx: &mut TestAppContext) {
     assert!(run.disabled(cx, "켜기"));
     assert!(run.disabled(cx, "다시 시작"));
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     assert!(run.disabled(cx, "목록에서 빼기"));
     assert!(run.disabled(cx, "휴지통으로 보내기"));
     run.set_state(cx, OAK, RunState::Stopped);
@@ -2187,4 +2220,42 @@ fn without_a_tray_icon_a_failed_download_is_told_in_the_window(cx: &mut TestAppC
         );
     });
     assert!(run.shows(cx, &explain(&Error::Offline).what));
+}
+
+/// How far the upper left corner of the ground of the page is rounded, or
+/// `None` while a menu stands beside the rail.
+fn page_corner(run: &Run, cx: &mut TestAppContext) -> Option<Pixels> {
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let at = point(size::RAIL, size::TITLE_BAR);
+        let ground = Background::from(color::MAIN);
+        // A round shape is painted in pieces, of which some are square.
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| {
+                let origin = quad.bounds.origin.map(|part| px(part.0 / scale));
+                quad.background == ground && origin == at
+            })
+            .map(|quad| px(quad.corner_radii.top_left.0 / scale))
+            .reduce(|one, other| one.max(other))
+    })
+}
+
+#[gpui_kit::test]
+fn every_page_without_a_menu_has_a_round_corner(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.break_server(LAB, BrokenWhy::Missing);
+    let run = launch(cx, backend);
+    for page in [Page::Home, Page::AddServer, Page::AppSettings] {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+        assert_eq!(page_corner(&run, cx), Some(radius::NAV), "{page:?}");
+    }
+    // A server that cannot be read has no menu either.
+    run.click(cx, "모드 실험실, 열 수 없음");
+    assert_eq!(page_corner(&run, cx), Some(radius::NAV), "a broken server");
+    // With a menu the corner is its, and the page lies against it.
+    run.click(cx, "참나무 마을, 꺼짐");
+    assert_eq!(page_corner(&run, cx), None, "the menu is there");
 }

@@ -285,6 +285,8 @@ impl PackForm {
         let mut current = self.request();
         if let Some(current) = &mut current {
             current.eula_accepted = true;
+            // Filled in as it was asked for, and nothing of the choice.
+            current.parent_dir = record.asked.parent_dir.clone();
         }
         if current.as_ref() == Some(&record.asked) {
             self.leave(cx);

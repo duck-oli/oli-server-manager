@@ -359,7 +359,8 @@ impl Backups {
         let state = &self.ctx.paths.state;
         // What a change or an undo left to be noted comes first: until then
         // what is written down may be of the change before.
-        if may_be_there(&pending_file(state, id)?) {
+        // So does what a backup that was put back said of the contents.
+        if may_be_there(&pending_file(state, id)?) || self.ctx.contents.has_restored(id) {
             return None;
         }
         let file = undo_file(state, id)?;

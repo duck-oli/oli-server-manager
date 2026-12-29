@@ -108,6 +108,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 Type: files; Name: "{app}\{#ExeName}.update-new"
 Type: files; Name: "{app}\{#ExeName}.update-new.part"
 Type: files; Name: "{app}\{#ExeName}.update-old"
+Type: files; Name: "{app}\{#ExeName}.update-undo"
 
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "구동기 켜기"; Flags: nowait postinstall skipifsilent
@@ -182,31 +183,32 @@ end;
 
 procedure ReadRegistration();
 var
-  RecordedId, Uninstaller: String;
+  Before, BeforeId, RecordedId, Uninstaller: String;
 begin
   ProgramBefore := '';
   ProgramBeforeId := '';
   OneFolder := '';
-  if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', ProgramBefore)
+  { What is read counts only once all of it was found good: a folder that only stands
+    there would pass for one that is installed, and not be checked. }
+  if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Before)
     or not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Uninstaller)
     or not RegQueryStringValue(HKCU, UninstallKey, ProgramIdValue, RecordedId)
   then
     exit;
-  ProgramBefore := RemoveBackslashUnlessRoot(ProgramBefore);
+  Before := RemoveBackslashUnlessRoot(Before);
   Uninstaller := RemoveQuotes(Uninstaller);
   { The exe can be gone, such as taken by a virus scanner: the installation is still
     there, and this puts it back. }
-  if FileExists(Uninstaller) and FileExists(ChangeFileExt(Uninstaller, '.dat')) then
-  begin
-    ProgramBeforeId := ProgramId(ProgramBefore);
-    if (ProgramBeforeId <> RecordedId)
-      or (ProgramBeforeId <> ProgramId(ExtractFileDir(Uninstaller)))
-    then
-      ProgramBeforeId := '';
-  end;
-  if ProgramBeforeId = '' then
-    ProgramBefore := ''
-  else if not RegQueryStringValue(HKCU, UninstallKey, OneFolderValue, OneFolder) then
+  if not FileExists(Uninstaller) or not FileExists(ChangeFileExt(Uninstaller, '.dat')) then
+    exit;
+  BeforeId := ProgramId(Before);
+  if (BeforeId = '') or (BeforeId <> RecordedId)
+    or (BeforeId <> ProgramId(ExtractFileDir(Uninstaller)))
+  then
+    exit;
+  ProgramBefore := Before;
+  ProgramBeforeId := BeforeId;
+  if not RegQueryStringValue(HKCU, UninstallKey, OneFolderValue, OneFolder) then
     OneFolder := '';
 end;
 
@@ -409,14 +411,15 @@ begin
   Result := (PageID = Folder.ID) and (ProgramBeforeId <> '');
 end;
 
-{ Before anything is installed: if the places cannot be taken, nothing is. }
+{ Before anything is installed: if the places cannot be taken, nothing is. Setup without
+  windows has shown no page by now, so `write` checks all that `check` does. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := SetPlaces();
   if Result = '' then
     Result := CheckProgram(ProgramDir);
   if Result = '' then
-    Result := AskPlaces('write', Chosen());
+    Result := AskPlaces('write', Quoted(ProgramBefore) + Chosen());
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

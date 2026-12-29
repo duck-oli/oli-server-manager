@@ -198,7 +198,7 @@ pub(crate) fn is_refused(at: &str) -> bool {
         || first.starts_with("BANNED-")
         // Where the files of the user's are kept that a pack took the place
         // of, under whichever number.
-        || first.starts_with("KEPT-FILES")
+        || super::update::is_kept_name(first)
         || upper.split('/').any(apps)
         || ending(last).is_some_and(|ending| ending == "BAK")
         // A server cannot start with a folder in the place of its settings.

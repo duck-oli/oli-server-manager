@@ -18,7 +18,7 @@ use mcsm_ui::{
     bar::format_file_size,
     button, card,
     tokens::{StyledText as _, color, radius, size, text as style},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 use crate::{backend::Backend, shell::line};
@@ -393,7 +393,8 @@ impl Render for Web {
             .track_scroll(&self.scroll)
             .child(way)
             .children(cards);
-        with_scrollbar(area, "web-bar", &self.scroll, Pixels::ZERO).size_full()
+        // Stretched and not sized, so that the bar can stand in the margin.
+        with_margin_scrollbar(area, "web-bar", &self.scroll).h_full()
     }
 }
 

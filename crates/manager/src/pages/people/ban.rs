@@ -122,18 +122,11 @@ pub(super) fn ask(
                 }
                 let reason = reason_typed(&asked.what.reason, cx);
                 let ip = asked.what.with_ip && there(asked, cx);
-                match asked.what.known.clone() {
-                    Some(who) => {
-                        asked.change(Act::Ban { who, reason, ip }, cx);
-                        true
-                    }
-                    None => {
-                        let name = asked.what.name.clone();
-                        let act = move |who| Act::Ban { who, reason, ip };
-                        asked.look_up(name, act, window, cx);
-                        false
-                    }
-                }
+                let (name, row) = (asked.what.name.clone(), asked.what.known.clone());
+                let act = move |who| Act::Ban { who, reason, ip };
+                asked.look_up(name, row, act, window, cx);
+                // It closes itself once the account is there.
+                false
             })
         },
     );
@@ -254,7 +247,7 @@ pub(super) fn open_add(
                             reason,
                             ip: false,
                         };
-                        asked.look_up(name, act, window, cx);
+                        asked.look_up(name, None, act, window, cx);
                         false
                     }
                     Ok(Target::Nothing) | Err(_) => false,

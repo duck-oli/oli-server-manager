@@ -30,7 +30,7 @@ use crate::model::{LaunchSpec, ServerConfig, ServerKind};
 use crate::paths::{Paths, is_file_name};
 use crate::provider::bad_answer;
 use crate::run::{base_options, launch_args};
-use crate::store::{may_remove, write_atomic_if};
+use crate::store::{Expected, may_remove, write_atomic_if};
 use crate::{CoreCtx, Error, Result};
 
 /// A `server.properties` with fewer entries than this was not listed by a
@@ -555,7 +555,7 @@ fn write_list(dir: &Path, list: &[u8]) -> Result<bool> {
             Err(Error::ChangedOnDisk(file.clone()))
         }
     };
-    match write_atomic_if(&file, list, unchanged) {
+    match write_atomic_if(&file, Expected::of(&before), list, unchanged) {
         Ok(()) => Ok(true),
         Err(Error::ChangedOnDisk(_)) => Ok(false),
         Err(error) => Err(error),
