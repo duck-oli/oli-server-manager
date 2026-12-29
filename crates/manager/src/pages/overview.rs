@@ -543,7 +543,8 @@ impl Render for OverviewPage {
         };
         // Where there is little height, the lines that say why it ended have
         // it; the curve is on the performance page.
-        let crowded = banner.is_some() && window.viewport_size().height < size::SHORT_BELOW;
+        let short = window.viewport_size().height < size::SHORT_BELOW;
+        let crowded = banner.is_some() && short;
         let curve = if crowded {
             // One that is not there cannot say that it was left.
             self.step = None;
@@ -552,14 +553,19 @@ impl Render for OverviewPage {
             Some(self.curve_card(&id, &view, cx))
         };
         let (page, of) = (cx.entity(), id.clone());
-        let banner = reveal(
-            format!("banner-{id}"),
-            banner,
-            move |(code, report, change), _, cx| {
-                page.read(cx).crash_banner(&of, code, report, change)
-            },
-        )
-        .gap(size::CARD_GAP);
+        // They change places at once: what is below would go up and back.
+        let banner = if short {
+            banner.map(|(code, report, change)| self.crash_banner(&id, code, report, change))
+        } else {
+            let banner = reveal(
+                format!("banner-{id}"),
+                banner,
+                move |(code, report, change), _, cx| {
+                    page.read(cx).crash_banner(&of, code, report, change)
+                },
+            );
+            Some(banner.gap(size::CARD_GAP).into_any_element())
+        };
         let log = self.log.view(self.model.clone(), id.clone(), window, cx);
         let command = self.command_line(window, cx);
         let busy = {
@@ -571,7 +577,7 @@ impl Render for OverviewPage {
         };
         let players = self
             .roster
-            .view(&view.state, &view.overview.players, &busy, window, cx);
+            .view(&id, &view.state, &view.overview.players, &busy, window, cx);
         let logs = {
             let model = self.model.clone();
             let id = id.clone();
@@ -587,7 +593,7 @@ impl Render for OverviewPage {
             .flex()
             .flex_col()
             .gap(size::CARD_GAP)
-            .child(banner)
+            .children(banner)
             .children(curve)
             .child(
                 div()
