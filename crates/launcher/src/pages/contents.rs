@@ -5,10 +5,10 @@
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    AnyElement, Context, Div, ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    Window, base::ElementExt as _, div, point, prelude::FluentBuilder as _,
+    AnyElement, App, Context, Div, ExternalPaths, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, base::ElementExt as _, div, point, prelude::FluentBuilder as _,
 };
 use mcsm_link::{File, Pack, Place, Source};
 use mcsm_ui::{
@@ -22,7 +22,7 @@ use mcsm_ui::{
 use crate::{
     fit::{self, Ask, Plan},
     line::with,
-    own::{List, Mine},
+    own::{At, List, Mine},
     pages::{find::section, server::name_of},
     parts::{cut, said, tile},
     shell::Shell,
@@ -31,8 +31,7 @@ use crate::{
 
 pub(crate) struct Contents {
     focus: FocusHandle,
-    /// The line the keyboard stands at.
-    cursor: usize,
+    cursor: Cursor,
     /// The list that is of.
     of: Option<(Id, Place)>,
     scroll: ScrollHandle,
@@ -48,13 +47,41 @@ impl Contents {
     pub(crate) fn new(cx: &mut Context<Shell>) -> Contents {
         Contents {
             focus: cx.focus_handle(),
-            cursor: 0,
+            cursor: Cursor::default(),
             of: None,
             scroll: ScrollHandle::new(),
             below: Rc::default(),
             lines: Lines::default(),
         }
     }
+}
+
+/// The line the keyboard stands at. What was chosen is a file, not a number: it is that
+/// wherever its line comes to stand.
+#[derive(Default)]
+struct Cursor {
+    /// Where it was seen last, from which the arrows go on once its file is gone.
+    at: usize,
+    /// `None` until a file is chosen: it is whatever stands there then.
+    file: Option<Chosen>,
+}
+
+impl Cursor {
+    /// The line it stands at now. `None` once its file is gone.
+    fn line(&self, made: &Made) -> Option<usize> {
+        match &self.file {
+            Some(file) => made.line_of(file),
+            None => made.rows.len().checked_sub(1).map(|last| self.at.min(last)),
+        }
+    }
+}
+
+/// By this the file of a line is known again.
+#[derive(Clone)]
+enum Chosen {
+    /// One the server has, by its name.
+    Server(String),
+    Mine(At),
 }
 
 /// A line of the list.
@@ -93,7 +120,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
         plan.is_some_and(|plan| plan.by_hand.iter().any(|web| web.sha512 == file.sha512))
     };
     // What the friend put in is known also before the list of the server is.
-    let mut names = HashSet::new();
+    let mut keys = HashSet::new();
     let mine = of.mine.of(place).map(|one| {
         let from = match one.project {
             Some(_) => "Modrinth",
@@ -103,9 +130,12 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
         Row {
             title: one.title.clone(),
             name: one.name.clone(),
-            key: match names.insert(&one.name) {
-                true => one.name.clone(),
-                false => format!("{}-off", one.name),
+            key: {
+                let key = format!("{}#{}", one.name, one.at.mark());
+                match keys.insert(key.clone()) {
+                    true => key,
+                    false => format!("{key}-off"),
+                }
             },
             warns: reason.is_some(),
             said: reason.unwrap_or_else(|| match &one.number {
@@ -155,6 +185,35 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
 struct Made {
     rows: Vec<Row>,
     places: Places,
+}
+
+impl Row {
+    fn file(&self) -> Chosen {
+        match &self.mine {
+            Some(one) => Chosen::Mine(one.at.clone()),
+            None => Chosen::Server(self.name.clone()),
+        }
+    }
+}
+
+impl Made {
+    fn line_of(&self, file: &Chosen) -> Option<usize> {
+        let at = match file {
+            Chosen::Server(name) => {
+                return self
+                    .rows
+                    .iter()
+                    .position(|row| row.mine.is_none() && row.name == *name);
+            }
+            Chosen::Mine(at) => at,
+        };
+        let line = |is: &dyn Fn(&At) -> bool| {
+            let mut rows = self.rows.iter();
+            rows.position(|row| row.mine.as_ref().is_some_and(|one| is(&one.at)))
+        };
+        // Turned on or off meanwhile, it is that file still.
+        line(&|one| one == at).or_else(|| line(&|one| one.is_same_file(at)))
+    }
 }
 
 /// What the lines of a list are made of. While it is the same, so are they.
@@ -338,7 +397,7 @@ impl Shell {
         let list = Some((id.clone(), place));
         if self.server.contents.of != list {
             self.server.contents.of = list;
-            self.server.contents.cursor = 0;
+            self.server.contents.cursor = Cursor::default();
             self.server.contents.scroll = ScrollHandle::new();
         }
         let name = name_of(place);
@@ -359,7 +418,16 @@ impl Shell {
                 ))
                 .into_any_element();
         }
-        self.server.contents.cursor = self.server.contents.cursor.min(count - 1);
+        let focused = self.server.contents.focus.contains_focused(window, cx);
+        let cursor = &mut self.server.contents.cursor;
+        let here = cursor.line(&made);
+        cursor.at = here.unwrap_or(cursor.at).min(count - 1);
+        // Once the keyboard is seen to stand at a line, that file is the chosen one.
+        if let Some(at) = here
+            && (focused || cursor.file.is_some())
+        {
+            cursor.file = Some(made.rows[at].file());
+        }
         let places = made.places;
         let scroll = self.server.contents.scroll.clone();
         // Until it was laid out once, what the largest window shows.
@@ -370,15 +438,15 @@ impl Shell {
         let from = -scroll.offset().y;
         let near = places.between(from - size::CONTENT_ROW, from + seen + size::CONTENT_ROW);
         // What the keyboard stands at is read also while it is not seen.
-        let cursor = self.server.contents.cursor;
-        let above = (cursor < near.start).then_some(cursor);
-        let below = (cursor >= near.end).then_some(cursor);
+        let above = here.filter(|at| *at < near.start);
+        let below = here.filter(|at| *at >= near.end);
         let of = self.shown(cx).of.get(id);
         let all_off = of.is_some_and(|of| of.mine.is_all_off(place));
         let mut lines = Vec::new();
         for at in above.into_iter().chain(near).chain(below) {
             let row = made.rows[at].clone();
-            let line = self.contents_row(id, at, count, row, all_off, window, cx);
+            let cursor = here == Some(at);
+            let line = self.contents_row(id, (at, count), cursor, row, all_off, window, cx);
             lines.push(
                 div()
                     .absolute()
@@ -433,8 +501,8 @@ impl Shell {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&scroll)
-            .on_key_down(cx.listener(move |shell, event, window, cx| {
-                shell.contents_key(event, places, window, cx);
+            .on_key_down(cx.listener(|shell, event, window, cx| {
+                shell.contents_key(event, window, cx);
             }))
             .child(all);
         let list = with_scrollbar(list, "contents-bar", &scroll, Pixels::ZERO);
@@ -451,15 +519,15 @@ impl Shell {
     fn contents_row(
         &self,
         id: &Id,
-        at: usize,
-        count: usize,
+        (at, count): (usize, usize),
+        cursor: bool,
         row: Row,
         all_off: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let list = &self.server.contents;
-        let cursor = list.cursor == at;
+        let file = row.file();
         let focused = cursor && list.focus.is_focused(window) && window.last_input_was_keyboard();
         let Row {
             title,
@@ -486,17 +554,17 @@ impl Shell {
             None => "",
         };
         let new = if is_new { "새 모드, " } else { "" };
+        let kind = match mine {
+            Some(_) => "mine",
+            None => "content",
+        };
         let toggle = on.map(|on| {
             let (id, name) = (id.clone(), name.clone());
             let launcher = self.launcher.clone();
-            let of = match mine {
-                Some(_) => "mine",
-                None => "content",
-            };
             let own = mine.as_ref().map(|one| one.at.clone());
             let place = list.of.as_ref().map(|(_, place)| *place);
             switch(
-                SharedString::from(format!("{of}-on-{key}")),
+                SharedString::from(format!("{kind}-on-{key}")),
                 format!("{title} 켜기"),
                 on,
             )
@@ -545,7 +613,8 @@ impl Shell {
             None => size::CONTENT_MENU_PAD + size::CONTENT_ROW_GAP + size::ICON_BUTTON_SMALL,
         };
         div()
-            .id(("contents-row", at))
+            // By its file, so that what has the focus in it keeps it where the line goes.
+            .id(SharedString::from(format!("{kind}-row-{key}")))
             .test_support()
             .role(Role::ListBoxOption)
             .aria_label(SharedString::from(title.clone()))
@@ -564,18 +633,20 @@ impl Shell {
             .pl(size::CONTENT_ROW_PAD_X)
             .pr(pad)
             .rounded(radius::CONTROL)
-            .on_mouse_down(
-                MouseButton::Left,
+            .on_mouse_down(MouseButton::Left, {
+                let file = file.clone();
                 cx.listener(move |shell, _, _, cx| {
-                    shell.server.contents.cursor = at;
+                    let file = Some(file.clone());
+                    shell.server.contents.cursor = Cursor { at, file };
                     cx.notify();
-                }),
-            )
+                })
+            })
             .when_some(menu_of, |this, (id, one)| {
                 this.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
-                        shell.server.contents.cursor = at;
+                        let file = Some(file.clone());
+                        shell.server.contents.cursor = Cursor { at, file };
                         shell.show_menu(&id, &one, event.position, window, cx);
                         cx.notify();
                     }),
@@ -589,7 +660,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(div().opacity(dimmed).child(cut(
-                        ("content-name", at),
+                        SharedString::from(format!("{kind}-name-{key}")),
                         title,
                         text::LABEL,
                         focused,
@@ -634,13 +705,7 @@ impl Shell {
     }
 
     /// The arrows go from line to line, and Space turns what the line is of on or off.
-    fn contents_key(
-        &mut self,
-        event: &KeyDownEvent,
-        places: Places,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn contents_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (pressed, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
         if pressed == "menu" || (pressed == "f10" && held.shift) {
             return self.menu_at_cursor(window, cx);
@@ -649,19 +714,31 @@ impl Shell {
         if held.modified() || !self.server.contents.focus.is_focused(window) {
             return;
         }
+        if pressed == "space" && !event.is_held {
+            return self.turn_at_cursor(cx);
+        }
+        let Some((made, here)) = self.lines_in_front(cx) else {
+            return;
+        };
         let list = &mut self.server.contents;
-        let last = (places.servers + places.own).saturating_sub(1);
-        list.cursor = match pressed {
-            "down" => (list.cursor + 1).min(last),
-            "up" => list.cursor.saturating_sub(1),
+        let Some(last) = made.rows.len().checked_sub(1) else {
+            return;
+        };
+        let was = list.cursor.at.min(last);
+        let at = match pressed {
+            // Of a file that is gone the line that moved up to its place is the next.
+            "down" => here.map_or(was, |at| (at + 1).min(last)),
+            "up" => here.unwrap_or(was).saturating_sub(1),
             "home" => 0,
             "end" => last,
-            "space" if !event.is_held => return self.turn_at_cursor(cx),
             _ => return,
         };
+        let file = Some(made.rows[at].file());
+        list.cursor = Cursor { at, file };
         // Into view, with the words over the first of each group.
-        let (top, seen) = (places.top(list.cursor), list.scroll.bounds().size.height);
-        let above = match list.cursor {
+        let places = made.places;
+        let (top, seen) = (places.top(at), list.scroll.bounds().size.height);
+        let above = match at {
             0 => top,
             at if at == places.servers => size::LAUNCHER_GROUP_OWN,
             _ => Pixels::ZERO,
@@ -676,15 +753,24 @@ impl Shell {
         cx.notify();
     }
 
+    /// The lines of the list in front as they are now, and which of them the keyboard
+    /// stands at.
+    fn lines_in_front(&mut self, cx: &App) -> Option<(Rc<Made>, Option<usize>)> {
+        let (id, place) = self.server.contents.of.clone()?;
+        let shown = self.shown(cx);
+        let made = self.server.contents.lines.of(shown, &id, place)?;
+        let here = self.server.contents.cursor.line(&made);
+        Some((made, here))
+    }
+
     fn turn_at_cursor(&mut self, cx: &mut Context<Self>) {
         let Some((id, place)) = self.server.contents.of.clone() else {
             return;
         };
-        let shown = self.shown(cx);
-        let Some(made) = self.server.contents.lines.of(shown, &id, place) else {
+        let Some((made, here)) = self.lines_in_front(cx) else {
             return;
         };
-        let row = made.rows.get(self.server.contents.cursor);
+        let row = here.and_then(|at| made.rows.get(at));
         if let Some((row, on)) = row.and_then(|row| Some((row, row.on?))) {
             cx.stop_propagation();
             let shown = self.shown(cx).of.get(&id);
@@ -701,14 +787,12 @@ impl Shell {
     }
 
     fn menu_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, place)) = self.server.contents.of.clone() else {
+        let Some((id, _)) = self.server.contents.of.clone() else {
             return;
         };
-        let shown = self.shown(cx);
-        let made = self.server.contents.lines.of(shown, &id, place);
-        let list = &self.server.contents;
-        let one = made.and_then(|made| made.rows.get(list.cursor)?.mine.clone());
-        if let (Some(one), Some(at)) = (one, list.below.get()) {
+        let lines = self.lines_in_front(cx);
+        let one = lines.and_then(|(made, here)| made.rows.get(here?)?.mine.clone());
+        if let (Some(one), Some(at)) = (one, self.server.contents.below.get()) {
             cx.stop_propagation();
             self.show_menu(&id, &one, at, window, cx);
         }

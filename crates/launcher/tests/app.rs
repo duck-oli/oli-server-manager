@@ -2062,6 +2062,65 @@ fn the_keyboard_opens_the_menu_of_a_file(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "빼기"), "{:?}", run.names(cx));
 }
 
+/// What the keyboard or a click chose is a file and not a place: files that come before it
+/// change nothing of what is acted on, and of one that is gone nothing is.
+#[gpui_kit::test]
+fn what_was_chosen_in_a_list_stays_the_very_file_when_the_lines_move(cx: &mut TestAppContext) {
+    for chosen_by in ["the keyboard", "a click", "a button of it"] {
+        let run = launch(cx, "mine");
+        run.resize(cx, 1100., 1400.);
+        if chosen_by == "a click" {
+            run.click_id(cx, "mine-row-AppleSkin.jar#0.0");
+        } else {
+            for _ in 0..16 {
+                run.press(cx, "tab");
+                if run.has_focus(cx, "모드 목록") {
+                    break;
+                }
+            }
+            for key in ["end", "up", "up", "up"] {
+                run.press(cx, key);
+            }
+        }
+        if chosen_by == "a button of it" {
+            for _ in 0..4 {
+                run.press(cx, "tab");
+                if run.has_focus(cx, "AppleSkin 켜기") {
+                    break;
+                }
+            }
+        }
+        // Lines come before it.
+        run.change(cx, |shown| {
+            let of = shown.of.values_mut().find(|of| !of.mine.files.is_empty());
+            let files = &mut Arc::make_mut(&mut of.unwrap().mine).files;
+            let mut early = files[0].clone();
+            early.name = "early.jar".into();
+            early.title = "early".into();
+            early.at = At::new(Place::Mod, "early.jar");
+            files.insert(0, early);
+        });
+        assert!(run.asked().is_empty(), "{chosen_by}");
+        run.press(cx, "space");
+        assert_eq!(run.asked(), ["turn mine AppleSkin.jar true"], "{chosen_by}");
+        if chosen_by == "a button of it" {
+            continue;
+        }
+        run.press(cx, "shift-f10");
+        run.click(cx, "빼기");
+        assert_eq!(run.asked(), ["take out mine AppleSkin.jar"], "{chosen_by}");
+        // It is gone: nothing else has its place for the keys.
+        run.press(cx, "space");
+        run.press(cx, "shift-f10");
+        assert!(run.asked().is_empty(), "{chosen_by}");
+        assert!(!run.shows(cx, "빼기"), "{chosen_by}");
+        // The arrows go on from where it was.
+        run.press(cx, "down");
+        run.press(cx, "shift-f10");
+        assert!(run.shows(cx, "빼기"), "{chosen_by}");
+    }
+}
+
 #[gpui_kit::test]
 fn of_a_long_list_only_what_is_seen_is_drawn(cx: &mut TestAppContext) {
     let run = launch(cx, "mine-many");
