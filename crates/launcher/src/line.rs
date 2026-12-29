@@ -253,6 +253,8 @@ pub fn waits_for(shown: &Shown) -> Option<&'static str> {
         Some("저장이 끝나면 업데이트합니다")
     } else if shown.covered {
         Some("창을 닫으면 업데이트합니다")
+    } else if shown.typed {
+        Some("입력한 내용이 저장되면 업데이트합니다")
     } else {
         None
     }

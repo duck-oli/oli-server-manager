@@ -339,6 +339,10 @@ fn an_old_launcher_is_to_be_updated() {
     let mut waits = fetched();
     waits.0.covered = true;
     waits.says(Big::Dead, "창을 닫으면 업데이트합니다", "", &["취소"]);
+    let mut waits = fetched();
+    waits.0.typed = true;
+    let text = "입력한 내용이 저장되면 업데이트합니다";
+    waits.says(Big::Dead, text, "", &["취소"]);
     let failed = old().update(Update::Failed("0.4.0".into()));
     failed
         .says(Big::Dead, "업데이트를 받지 못했습니다", "", &["다시 시도"])
