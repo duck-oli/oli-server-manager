@@ -1042,6 +1042,7 @@ impl FilesPage {
             .flex_1()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
+            .pr(size::BAR_ROOM)
             .on_drag_move::<ExternalPaths>(|_, window, cx| pointer_is_back(window, cx))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::RAIL))
             .on_drop(cx.listener(|page, dropped: &ExternalPaths, window, cx| {

@@ -1107,6 +1107,9 @@ fn mode_row(model: &Entity<AppModel>, form: &Entity<AddForm>, cx: &App) -> Div {
         .flex_none()
         .items_center()
         .justify_between()
+        // As high as the button that one of them has beside the row, so that
+        // nothing moves from tab to tab.
+        .h(size::CONTROL)
         .mb(size::CARD_GAP)
         .child(
             segmented("mode", &["새로 만들기", "모드팩", "서버 불러오기"], at)

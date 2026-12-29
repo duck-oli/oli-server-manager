@@ -19,13 +19,13 @@ use std::{
 use gpui_kit::{
     AnyElement, Bounds, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, div,
 };
 use mcsm_core::run::RunState;
 use mcsm_ui::{
     BtnStyle, IconName, button, card, toast,
     tokens::{StyledText as _, color, size, text},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 use crate::{
@@ -397,6 +397,7 @@ impl Render for ConnectionPage {
         let foot = self.foot(&connection, cx);
         let cards = div()
             .id("reach-cards")
+            .test_support()
             .size_full()
             .min_h_0()
             .flex()
@@ -407,6 +408,6 @@ impl Render for ConnectionPage {
             .child(div().flex_none().track_focus(&parts[0]).child(address))
             .child(div().flex_none().track_focus(&parts[1]).child(ports))
             .child(div().flex_none().track_focus(&parts[2]).child(foot));
-        with_scrollbar(cards, "reach-bar", &self.scroll, Pixels::ZERO).into_any_element()
+        with_margin_scrollbar(cards, "reach-bar", &self.scroll).into_any_element()
     }
 }

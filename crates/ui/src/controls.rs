@@ -1526,7 +1526,8 @@ pub struct SideList {
 /// The sections of a page, one above the other at its left: [`tabs`] stood on
 /// end, where the up and down arrows choose right away. `selected`, and what is
 /// told of a choice, count the items and no heading. It is as wide as its place
-/// and scrolls where that is not high enough.
+/// and scrolls where that is not high enough; the bar then stands in the
+/// [`size::BAR_ROOM`] after its place, which what is beside it leaves free.
 pub fn side_list(id: impl Into<ElementId>, rows: &[SideRow], selected: usize) -> SideList {
     SideList {
         id: id.into(),
@@ -1665,6 +1666,7 @@ impl RenderOnce for SideList {
 
         let scrolled = div()
             .id("side-scroll")
+            .test_support()
             .min_h_0()
             .flex()
             .flex_col()
@@ -1680,7 +1682,7 @@ impl RenderOnce for SideList {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(with_scrollbar(scrolled, "side-bar", &handle, Pixels::ZERO))
+            .child(with_margin_scrollbar(scrolled, "side-bar", &handle))
             .child(watch)
     }
 }
@@ -2053,9 +2055,10 @@ where
 
 /// `region`, which scrolls by `handle`, with a scroll bar that is there while it
 /// is longer than its place, so that one sees without scrolling that there is
-/// more. The bar lies over the right edge of `region`, whose own padding keeps
-/// what it holds out from under it. `inset` is how far above and below the bar
-/// stops short of `region`: what `region` has around its scrolled part.
+/// more. The bar lies over the right edge of `region`, which keeps
+/// [`size::BAR_ROOM`] there free of what it holds, whether there is a bar or not:
+/// nothing moves sideways when it comes. `inset` is how far above and below the
+/// bar stops short of `region`: what `region` has around its scrolled part.
 pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
     region: impl IntoElement,
     id: &'static str,
@@ -2080,6 +2083,18 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
                 .right_0()
                 .child(Scrollbar::vertical(handle).id(id).viewport_from_layout()),
         )
+}
+
+/// [`with_scrollbar`] for what fills its place from side to side, a page of
+/// cards above all: the bar stands in the margin at the right of that place, so
+/// that what is scrolled ends where it does without a bar, in line with what is
+/// above it.
+pub fn with_margin_scrollbar<H: ScrollbarHandle + Clone>(
+    region: impl Styled + IntoElement,
+    id: &'static str,
+    handle: &H,
+) -> Div {
+    with_scrollbar(region.pr(size::BAR_ROOM), id, handle, Pixels::ZERO).mr(-size::BAR_ROOM)
 }
 
 // Small parts

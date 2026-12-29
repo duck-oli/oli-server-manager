@@ -80,7 +80,7 @@ use crate::{
     },
     open::Place,
     pages::{
-        add_server::{AddForm, Listed as FolderListed},
+        add_server::{AddForm, Listed as FolderListed, Mode},
         object,
         settings::SettingsDemo,
     },
@@ -1230,6 +1230,13 @@ impl AppModel {
         }
         if page != Page::Connection {
             self.leave_reach();
+        }
+        // Opened from elsewhere, adding a server begins at a new one. What was
+        // typed stays, and a way to another of its tabs chooses that after this.
+        if page == Page::AddServer && (self.page != page || self.watching().is_some()) {
+            self.add.update(cx, |form, cx| form.set_mode(Mode::New, cx));
+            self.pack_form
+                .update(cx, |form, cx| form.set_front(false, cx));
         }
         self.page = page;
         self.watching = None;

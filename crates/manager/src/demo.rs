@@ -706,6 +706,16 @@ impl DemoBackend {
         backend
     }
 
+    /// The mockup with a newer version and every download done, one of them not
+    /// looked at: each of the two buttons at the foot of the rail has its dot.
+    pub fn arrived_mockup() -> DemoBackend {
+        let backend = DemoBackend::update_mockup();
+        let mut jobs = backend.jobs_now();
+        jobs.retain(|job| matches!(job.state, JobState::Done));
+        backend.set_jobs(jobs);
+        backend
+    }
+
     /// Java and the cache are kept here.
     pub fn set_kept(&self, kept: [KeptIn; 2]) {
         self.lock().kept = kept;

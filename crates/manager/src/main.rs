@@ -338,6 +338,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "folder" => DemoBackend::folder_mockup(),
         "saved" => DemoBackend::saved_mockup(),
         "update" => DemoBackend::update_mockup(),
+        "arrived" => DemoBackend::arrived_mockup(),
         "places" => DemoBackend::places_mockup(),
         "away" => DemoBackend::away_mockup(),
         "moving" => DemoBackend::moving_mockup(),

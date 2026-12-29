@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Pixels, Point, Render, Role, ScrollHandle, SharedString,
+    ParentElement as _, PathPromptOptions, Point, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
@@ -24,7 +24,7 @@ use mcsm_ui::{
     bar::format_size,
     button, card, radio_rows, segmented, side_list,
     tokens::{StyledText as _, color, size, text},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 mod cards;
@@ -713,7 +713,7 @@ impl Render for AppSettingsPage {
                             .child(card)
                     },
                 ));
-        let cards = with_scrollbar(cards, "app-settings-bar", &self.scroll, Pixels::ZERO);
+        let cards = with_margin_scrollbar(cards, "app-settings-bar", &self.scroll);
         let list = div()
             .flex_none()
             .w(size::SIDE_WIDTH_APP)

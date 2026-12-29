@@ -1550,10 +1550,13 @@ impl ContentPage {
         // The list shows the focus where no line can.
         let marked = !self.cursor_seen(items);
         let area = card()
+            .id("content-card")
+            .test_support()
             .relative()
             .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
+            .pr(size::BAR_ROOM)
             .child(list)
             .when(marked, |this| {
                 let mark = focus_mark(&self.focus, radius::CARD, window);

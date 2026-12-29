@@ -21,7 +21,7 @@ use mcsm_ui::{
     BtnStyle, IconName, button, card, context_menu, dialog, icon_button, keyboard_scroll,
     keyed_focus, menu_entry,
     tokens::{StyledText as _, color, motion, radius, size, text as style},
-    with_scrollbar,
+    with_margin_scrollbar, with_scrollbar,
 };
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
@@ -453,11 +453,15 @@ impl ContentPage {
         let inside = (open && count > 0).then(|| self.inside(kind, window, cx));
         Some(
             card()
+                .id("pack-part")
+                .test_support()
                 .flex()
                 .flex_col()
                 // Its list gives way in a low window, as that below it does.
                 .min_h_0()
                 .px(size::PACK_PAD_X)
+                // Where the bar of its list stands, open or not.
+                .pr(size::BAR_ROOM)
                 .py(size::PACK_PAD_Y)
                 .mb(size::CONTENT_GAP)
                 .child(row)
@@ -498,11 +502,12 @@ impl ContentPage {
             .child(rows);
         let height = (size::CONTENT_ROW * count as f32).min(size::PACK_INSIDE);
         let _ = window;
-        with_scrollbar(
-            div().size_full().child(list),
+        // The bar stands in the card's room at the right: the lines end where
+        // that of the pack does.
+        with_margin_scrollbar(
+            div().h_full().min_h_0().child(list),
             "pack-bar",
             &self.pack.scroll,
-            Pixels::ZERO,
         )
         .h(height)
         .flex_shrink(1.0)
@@ -984,15 +989,17 @@ impl ContentPage {
                             .text_color(color::DIM)
                             .child(line(*id, said.clone()))
                     }));
+                // The bar stands in the margin of the window: the lines end
+                // where the buttons below them do.
                 let list = keyboard_scroll(
-                    list,
+                    list.pr(size::BAR_ROOM),
                     "보관한 파일 목록",
                     radius::CONTROL,
                     &scroll,
                     &focus,
                     window,
                 );
-                with_scrollbar(list, "pack-kept-bar", &scroll, Pixels::ZERO)
+                with_scrollbar(list, "pack-kept-bar", &scroll, Pixels::ZERO).mr(-size::BAR_ROOM)
             })
             .cancel_label("확인")
             .cancel_style(BtnStyle::Primary)
