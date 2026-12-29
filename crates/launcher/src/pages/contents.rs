@@ -1037,6 +1037,7 @@ mod tests {
             step: Step::Preparing,
             plays: true,
             by_door: false,
+            slow: false,
         });
         let next = lines.of(&shown.clone(), &id(), Place::Mod).unwrap();
         assert!(Rc::ptr_eq(&first, &next));

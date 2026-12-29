@@ -355,7 +355,7 @@ pub struct Fitted {
 ///
 /// `plan` says what the friend agreed to: a file of the manager's own whose
 /// hash it does not name is not taken, and nothing is fetched then
-/// ([`CoreError::Changed`]). [`CoreError::DiskFull`] names how much room is
+/// ([`CoreError::Changed`]). [`crate::Error::NoRoom`] names how much room is
 /// lacking, before anything is fetched. While a file the game may not be without
 /// is still for the friend to download, all else is fetched and the folder
 /// stays as it is ([`crate::Error::ByHand`]). After any error the folder is as
@@ -674,10 +674,7 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
 /// lacking.
 fn has_room(game: &Game, folder: &Path, need: u64) -> Result<()> {
     match game.outside.free(folder) {
-        Some(free) if free < need => {
-            let need = Some(need - free);
-            Err(CoreError::DiskFull { need }.into())
-        }
+        Some(free) if free < need => Err(crate::Error::NoRoom(need - free)),
         _ => Ok(()),
     }
 }

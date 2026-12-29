@@ -16,7 +16,7 @@ use std::{
 
 use async_trait::async_trait;
 use mcsm_core::{
-    content::modrinth::{Found, Page, Query},
+    content::modrinth::{Found, Page as Results, Query},
     install::{Progress, Step as Stage},
     web_files::{self, Watching, WebFile, gone_of},
 };
@@ -35,6 +35,10 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_VIRUS_DELETED,
+    ERROR_VIRUS_INFECTED,
+};
 
 use crate::{
     Error, Result,
@@ -43,9 +47,9 @@ use crate::{
     choices::Choices,
     desk::{Desk, Moved},
     fit::{self, Ask, Plan},
-    hands::{self, Got, Hands, Look, Site, Wanted, lock, same},
+    hands::{self, Got, Hands, Look, Page, Site, Wanted, lock, same},
     line::{Act, Big, NOT_KEPT, REFUSED, first_by_hand, line, to, with},
-    logs::Ran,
+    logs::{Ran, Why},
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
@@ -104,6 +108,12 @@ const NOT_PUT: &str = "넣지 못했습니다";
 
 const PROFILE: &str = "https://www.minecraft.net/msaprofile";
 const XBOX: &str = "https://www.xbox.com/";
+const FAMILY: &str = "https://account.microsoft.com/family/";
+/// How often is tried what another program held up, and how long is waited in between.
+const HELD: u32 = 4;
+const HELD_FOR: Duration = Duration::from_secs(2);
+/// A game that is not seen by then is told to take its time.
+const SLOW: Duration = Duration::from_secs(30);
 
 /// What gets a newer launcher.
 pub trait Updates: Send + Sync + 'static {
@@ -472,7 +482,11 @@ impl Inner {
             all.map(|id| (id.clone(), choices.of(&id))).collect()
         };
         let mut new = Vec::new();
-        let failed: HashSet<Id> = lock(&self.state).last_games.keys().cloned().collect();
+        let failed: HashMap<Id, Failed> = {
+            let state = lock(&self.state);
+            let games = state.last_games.iter();
+            games.map(|(id, ran)| (id.clone(), broke(ran))).collect()
+        };
         self.change(|shown| {
             let before = bases(shown);
             shown.managers = managers.to_vec();
@@ -493,6 +507,11 @@ impl Inner {
                     && let Files::Known(known) = &mut of.files
                 {
                     known.game_bytes = None;
+                }
+                // Another may be one that can be started, also where that was not told
+                // for a moment.
+                if before.get(id) != now.get(id) {
+                    of.failed.take_if(|it| *it == Failed::LoaderTooOld);
                 }
                 // Nor is how much of another came, or had no room.
                 let last = of.sized.as_ref().map(|(one, _)| one);
@@ -524,7 +543,7 @@ impl Inner {
                         own,
                         folder,
                         // How its last game ended is told still.
-                        failed: failed.contains(&id).then_some(Failed::Crash),
+                        failed: failed.get(&id).cloned(),
                         ..Of::default()
                     };
                     shown.of.insert(id.clone(), of);
@@ -979,17 +998,31 @@ impl Inner {
             },
         };
         let site = self.site(id);
-        let plan = self.hands.plan(&site, &pack, stop).await;
+        let mut tries = 1;
+        let plan = loop {
+            match self.hands.plan(&site, &pack, stop).await {
+                Err(error) if is_held(&error) && tries < HELD => {
+                    tries += 1;
+                    sleep(HELD_FOR).await;
+                }
+                plan => break plan,
+            }
+        };
         let is_planned = plan.is_ok();
-        let is_taken = matches!(plan, Err(Error::FolderTaken));
+        let why_not = match &plan {
+            Err(Error::FolderTaken) => Some(Failed::FolderTaken),
+            Err(error) if is_held(error) => Some(Failed::Blocked),
+            _ => None,
+        };
         let asks_new = matches!(&plan, Ok(plan) if matches!(plan.ask, Ask::NewFromHost(_)));
         let mut asks_size = asks_new || plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
         let of_which = base(&card);
         let mut size = None;
         let found = self.found(id, number, |of, now| {
             of.pack = Some(pack.clone());
-            if is_taken || of.failed == Some(Failed::FolderTaken) {
-                of.failed = is_taken.then_some(Failed::FolderTaken);
+            let of_the_folder = Some(Failed::FolderTaken);
+            if why_not.is_some() || of.failed == of_the_folder {
+                of.failed = why_not;
             }
             let Ok(plan) = plan else {
                 of.files = Files::Failed;
@@ -1096,6 +1129,7 @@ impl Inner {
                 step: Step::Checking,
                 plays: then.plays,
                 by_door: false,
+                slow: false,
             });
             // Some of it may be there after this.
             shown.of.values_mut().for_each(|of| of.sized = None);
@@ -1198,7 +1232,9 @@ impl Inner {
             let session = or_stop(cancel, self.hands.session()).await?;
             session.map_err(Stop::Out)?;
         }
-        for _ in 0..=ANEW {
+        let mut held = 1;
+        let mut anew = 0;
+        while anew <= ANEW {
             let listed = self.listed(&then.id, cancel).await?;
             let done = self.work_once(then, &site, &listed, number, cancel).await;
             match done {
@@ -1206,8 +1242,20 @@ impl Inner {
                 Ok(None) => {}
                 // What went wrong was of what the server is no more.
                 Err(Stop::Failed(_)) if self.is_outdated(&then.id, &listed) => {}
+                // A virus scanner looks at what is new, and lets it go in a moment. A
+                // game that was held so has not begun.
+                Err(Stop::Failed(Failed::Blocked)) if held < HELD => {
+                    held += 1;
+                    self.has_not_begun(number);
+                    if !self.step(number, Step::Checking) {
+                        return Err(Stop::Cancelled);
+                    }
+                    or_stop(cancel, sleep(HELD_FOR)).await?;
+                    continue;
+                }
                 Err(stop) => return Err(stop),
             }
+            anew += 1;
             if !self.step(number, Step::Checking) {
                 return Err(Stop::Cancelled);
             }
@@ -1289,7 +1337,15 @@ impl Inner {
             false => Sizes::default(),
         };
         let meter = Arc::new(Meter::new(plan.bytes, sizes));
-        let fetches = meter.bytes().total > 0;
+        let comes = meter.bytes().total;
+        let fetches = comes > 0;
+        // Before the first byte, and not by one file after another.
+        if fetches
+            && let Some(free) = or_stop(cancel, self.hands.free()).await?
+            && free < comes
+        {
+            return Err(Stop::Failed(Failed::Disk(Some(comes - free))));
+        }
         self.step(number, meter.step(*plays));
         // Nobody else is asked, and nothing looked at anew, where nothing is to be done.
         let fitted = match plan.settled && !own.moved {
@@ -1438,6 +1494,7 @@ impl Inner {
                 .into_iter()
                 .chain([way.address.ip().to_string()])
                 .collect(),
+            why: None,
         };
         self.follow(game, playing, way.door, Some(number), ran);
         Ok(Some(Done::Started))
@@ -1529,6 +1586,14 @@ impl Inner {
             }
         });
         true
+    }
+
+    /// The game was not started after all: the work can be stopped again.
+    fn has_not_begun(&self, number: u64) {
+        let mut state = lock(&self.state);
+        if let Some(job) = state.job.as_mut().filter(|job| job.number == number) {
+            job.starts = false;
+        }
     }
 
     /// Notes for the downloads that all of a server is there.
@@ -1672,8 +1737,16 @@ impl Inner {
                 if let Some(ended) = ended {
                     drop(door);
                     inner.hands.game_ended().await;
+                    let mut ran = ran;
+                    if let Ended::Failed { report } = &ended {
+                        ran.report.clone_from(report);
+                        ran.why = inner.hands.why_it_failed(ran.clone()).await;
+                    }
                     inner.game_over(playing.id, ended, ran);
                     return;
+                }
+                if number.is_some() && began.elapsed() >= SLOW {
+                    inner.takes_its_time();
                 }
                 sleep(LOOK).await;
                 // One whose window was seen, or given up, is left alone until it has
@@ -1682,6 +1755,16 @@ impl Inner {
                     game.changed().await;
                 }
             }
+        });
+    }
+
+    fn takes_its_time(&self) {
+        self.shown.send_if_modified(|shown| match &mut shown.doing {
+            Some(doing) if doing.step == Step::Starting && !doing.slow => {
+                doing.slow = true;
+                true
+            }
+            _ => false,
         });
     }
 
@@ -1694,9 +1777,9 @@ impl Inner {
         });
     }
 
-    fn game_over(self: &Arc<Self>, id: Option<Id>, ended: Ended, mut ran: Ran) {
-        if let (Some(id), Ended::Failed { report }) = (&id, &ended) {
-            ran.report.clone_from(report);
+    fn game_over(self: &Arc<Self>, id: Option<Id>, ended: Ended, ran: Ran) {
+        let broke = broke(&ran);
+        if let (Some(id), Ended::Failed { .. }) = (&id, &ended) {
             // Before it is told that there is one.
             lock(&self.state).last_games.insert(id.clone(), ran);
         }
@@ -1705,7 +1788,7 @@ impl Inner {
             let shut_out = playing.is_some_and(|playing| playing.shut_out);
             if let Some(of) = id.as_ref().and_then(|id| shown.of.get_mut(id)) {
                 of.failed = match ended {
-                    Ended::Failed { .. } => Some(Failed::Crash),
+                    Ended::Failed { .. } => Some(broke),
                     Ended::Fine if shut_out => Some(Failed::ShutOut),
                     Ended::Fine => None,
                 };
@@ -1761,7 +1844,11 @@ impl Inner {
             state.signing = None;
         }
         match signed {
-            Err(out) => self.change(|shown| shown.login = Login::Out(Some(out))),
+            Err(out) => self.change(|shown| {
+                shown.login = Login::Out(Some(out));
+                // The browser is in front. What went wrong is told where one signs in.
+                notice(shown, String::new(), true, None);
+            }),
             Ok(player) => {
                 self.backend.tell_me(Some(player.clone()));
                 self.change(|shown| {
@@ -1872,8 +1959,16 @@ impl Inner {
                     }
                     if file.size == web.size && inner.hands.is_it(&file.path, web.sha512).await {
                         let came = HandStage::Came(file.path);
-                        inner.hand(&id, number, web.sha512, came);
-                        return;
+                        if !inner.hand(&id, number, web.sha512, came) {
+                            return;
+                        }
+                        // They have opened the page for just that.
+                        if inner.put_in(&id, None) {
+                            return;
+                        }
+                        // The files are being looked at just now: it is seen once more.
+                        inner.hand(&id, number, web.sha512, HandStage::Waiting);
+                        continue;
                     }
                     others.insert(file.path, stamp);
                     wrong = true;
@@ -1995,11 +2090,13 @@ impl Inner {
         true
     }
 
-    fn put_in(self: &Arc<Self>, id: &Id, file: Option<PathBuf>) {
+    /// Puts in this file or the one that came. `false` if it cannot be told now whether
+    /// one is waited for.
+    fn put_in(self: &Arc<Self>, id: &Id, file: Option<PathBuf>) -> bool {
         let (pack, came, sha512) = {
             let shown = self.shown.borrow();
             let Some(of) = shown.of.get(id) else {
-                return;
+                return false;
             };
             let came = of.hand.as_ref().and_then(|hand| hand.stage.file().cloned());
             let web = match &of.files {
@@ -2009,7 +2106,7 @@ impl Inner {
             (of.pack.clone(), came, web)
         };
         let (Some(pack), Some(file), Some(sha512)) = (pack, file.or(came.clone()), sha512) else {
-            return;
+            return false;
         };
         // Until the right one is there the other way to it stays open: a download that is
         // waited for can still come.
@@ -2059,6 +2156,7 @@ impl Inner {
                 }
             }
         });
+        true
     }
 
     // Taking servers out.
@@ -2328,10 +2426,16 @@ impl Desk for Work {
             Act::StopUpdate => self.stop_update(),
             Act::Cancel => self.cancel(),
             Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(Some(id)),
-            Act::StopSignIn | Act::OpenProfile | Act::OpenXbox => self.act_on_account(act),
+            Act::StopSignIn
+            | Act::OpenProfile
+            | Act::OpenXbox
+            | Act::OpenFamily
+            | Act::GamePass => self.act_on_account(act),
             Act::AskAgain => inner.backend.tell_me(inner.now().player),
             Act::OpenPage => inner.open_page(id),
-            Act::PutIn => inner.put_in(id, None),
+            Act::PutIn => _ = inner.put_in(id, None),
+            Act::UpdateWindows => inner.hands.open_windows(Page::Updates),
+            Act::FreeSpace => inner.hands.open_windows(Page::Storage),
             Act::OpenFolder => {
                 // The files of a loader are of all servers, and in another folder.
                 let file = match inner.now().of.get(id).and_then(|of| of.failed.clone()) {
@@ -2366,9 +2470,11 @@ impl Desk for Work {
         match act {
             Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(None),
             Act::StopSignIn => self.stop_sign_in(),
-            Act::OpenProfile | Act::OpenXbox => {
+            Act::GamePass => inner.change(|shown| shown.helped = true),
+            Act::OpenProfile | Act::OpenXbox | Act::OpenFamily => {
                 inner.hands.browse(match act {
                     Act::OpenXbox => XBOX,
+                    Act::OpenFamily => FAMILY,
                     _ => PROFILE,
                 });
                 inner.change(|shown| shown.helped = true);
@@ -2387,7 +2493,7 @@ impl Desk for Work {
     }
 
     fn put_in(&self, id: &Id, file: Option<PathBuf>) {
-        self.0.put_in(id, file);
+        let _ = self.0.put_in(id, file);
     }
 
     fn turn(&self, id: &Id, place: Place, name: &str, on: bool) {
@@ -2585,6 +2691,16 @@ impl Desk for Work {
         self.0.handle.spawn(read).await.unwrap_or_default()
     }
 
+    async fn log_to_send(&self, id: &Id) -> String {
+        let ran = lock(&self.0.state).last_games.get(id).cloned();
+        let Some(ran) = ran else {
+            return String::new();
+        };
+        let hands = self.0.hands.clone();
+        let read = async move { hands.log_to_send(ran).await };
+        self.0.handle.spawn(read).await.unwrap_or_default()
+    }
+
     fn sign_in(&self) {
         self.0.begin_sign_in(None);
     }
@@ -2619,7 +2735,7 @@ impl Desk for Work {
                 inner.tell("로그아웃하지 못했습니다");
                 inner.change(|shown| {
                     if shown.login == Login::Checking {
-                        shown.login = Login::Out(Some(Out::NoNet));
+                        shown.login = Login::Out(Some(Out::NotNow));
                     }
                 });
                 return;
@@ -2662,7 +2778,7 @@ impl Desk for Work {
 }
 
 impl Finds for Work {
-    fn search(&self, query: Query) -> Fut<mcsm_core::Result<Page>> {
+    fn search(&self, query: Query) -> Fut<mcsm_core::Result<Results>> {
         let hands = self.0.hands.clone();
         self.answer(async move { hands.search(&query).await })
     }
@@ -2760,28 +2876,16 @@ impl Work {
         if matches!(manager.reach, Reach::Away | Reach::Outdated(_)) {
             return self.look_for(id.host);
         }
-        if shown.login == Login::Out(Some(Out::NoNet)) {
+        if matches!(shown.login, Login::Out(Some(Out::NoNet | Out::NotNow))) {
             return inner.ask_the_account(Some(id));
         }
-        match shown.of.get(id).and_then(|of| of.failed.as_ref()) {
-            Some(Failed::ShutOut) if shown.playing.is_some() => {}
-            Some(Failed::ShutOut | Failed::Way) => inner.begin(Then {
-                id: id.clone(),
-                plays: true,
-                agreed: None,
-                without: false,
-                game: true,
-            }),
-            _ => {
-                inner.change(|shown| {
-                    if let Some(of) = shown.of.get_mut(id) {
-                        of.failed = None;
-                        of.files = Files::Unknown;
-                    }
-                });
-                inner.look_at(id);
+        inner.change(|shown| {
+            if let Some(of) = shown.of.get_mut(id) {
+                of.failed = None;
+                of.files = Files::Unknown;
             }
-        }
+        });
+        inner.look_at(id);
     }
 }
 
@@ -2863,6 +2967,37 @@ fn not_had(error: &NetError) -> Failed {
     }
 }
 
+/// How a game that failed is told of.
+fn broke(ran: &Ran) -> Failed {
+    match ran.why {
+        Some(Why::Graphics) => Failed::Graphics,
+        Some(Why::Memory) => Failed::Memory,
+        None => Failed::Crash,
+    }
+}
+
+/// Whether another program keeps a file from being read, written or started: access
+/// denied, in use, locked, or taken away by a virus scanner as it was opened.
+fn is_held(error: &Error) -> bool {
+    let Error::Core(mcsm_core::Error::Io { source, .. }) = error else {
+        return false;
+    };
+    let code = source
+        .raw_os_error()
+        .and_then(|code| u32::try_from(code).ok());
+    source.kind() == std::io::ErrorKind::PermissionDenied
+        || code.is_some_and(|code| {
+            [
+                ERROR_ACCESS_DENIED,
+                ERROR_SHARING_VIOLATION,
+                ERROR_LOCK_VIOLATION,
+                ERROR_VIRUS_INFECTED,
+                ERROR_VIRUS_DELETED,
+            ]
+            .contains(&code)
+        })
+}
+
 /// What the friend is told of an error. `bytes` is how far the download was.
 fn why(error: &Error, bytes: Bytes) -> Stop {
     use mcsm_core::Error as Core;
@@ -2870,7 +3005,10 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         Error::Closed | Error::Core(Core::Cancelled) => return Stop::Cancelled,
         // It is looked at once more, and the line then tells.
         Error::ByHand | Error::Core(Core::Changed { .. }) => return Stop::Ask,
-        Error::Core(Core::DiskFull { need }) => Failed::Disk(*need),
+        Error::NoRoom(lacks) => Failed::Disk(Some(*lacks)),
+        // It names the size of what did not fit, which is not what is lacking.
+        Error::Core(Core::DiskFull { .. }) => Failed::Disk(None),
+        error if is_held(error) => Failed::Blocked,
         Error::Core(
             Core::Offline | Core::HttpStatus(_) | Core::TooManyRequests | Core::Request(_),
         ) => Failed::Broken(bytes),

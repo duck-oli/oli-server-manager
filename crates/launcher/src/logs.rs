@@ -11,6 +11,24 @@ use std::{
 
 use crate::{account::Token, start::OUTPUT};
 
+/// So many lines of the report, from its beginning, and of what was printed, from its
+/// end, are passed on: a chat takes no more.
+const SENT: (usize, usize) = (60, 100);
+/// What a game prints where its picture cannot be drawn, by GLFW since 1.13 and by the
+/// LWJGL before it. The numbers are GLFW's for no OpenGL at all, and for one too old.
+const NO_PICTURE: [&str; 2] = [
+    "does not appear to support OpenGL",
+    "Pixel format not accelerated",
+];
+const GLFW: &str = "GLFW error";
+const NO_OPENGL: [&str; 4] = ["65542", "65543", "0x10006", "0x10007"];
+/// What Java prints where it gets no memory, or the game needs more than it was given.
+const NO_MEMORY: [&str; 3] = [
+    "java.lang.OutOfMemoryError",
+    "Could not reserve enough space",
+    "insufficient memory for the Java Runtime",
+];
+
 /// How much of each is shown, from its end and from its beginning.
 const MOST: u64 = 256 * 1024;
 const HIDDEN: &str = "***";
@@ -34,42 +52,96 @@ pub struct Ran {
     pub player: Option<String>,
     /// Where it was sent to, without the ports.
     pub addresses: Vec<String>,
+    /// Why it failed, once that was looked for.
+    pub why: Option<Why>,
+}
+
+/// Why a game failed, where it says so itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// The driver of the graphics card is too old for it, or there is none.
+    Graphics,
+    Memory,
+}
+
+/// Looks for it at the end of what a game that failed has printed.
+pub fn why(ran: &Ran) -> Option<Why> {
+    let printed = some_of(&ran.folder.join("logs").join(OUTPUT), true, "")?;
+    // What is in the chat is no word of the game's.
+    let lines = printed.lines().filter(|line| !line.contains(CHAT));
+    lines.rev().find_map(|line| {
+        let has = |words: &[&str]| words.iter().any(|word| line.contains(word));
+        if has(&NO_PICTURE) || (line.contains(GLFW) && has(&NO_OPENGL)) {
+            Some(Why::Graphics)
+        } else if has(&NO_MEMORY) {
+            Some(Why::Memory)
+        } else {
+            None
+        }
+    })
+}
+
+/// What of it is passed on: the beginning of the report, which says what broke, and the
+/// end of what was printed.
+pub fn to_send(ran: &Ran) -> String {
+    let (report, printed) = parts(ran, home().as_deref());
+    let report: Vec<&str> = report.lines().take(SENT.0).collect();
+    let lines: Vec<&str> = printed.lines().collect();
+    let printed = &lines[lines.len().saturating_sub(SENT.1)..];
+    whole(&report.join("\n"), &printed.join("\n"))
 }
 
 /// What is shown of a game. Without its token its report is not shown, as nobody can say
 /// that it is not in it.
 pub fn read(ran: &Ran) -> String {
-    read_under(ran, std::env::var("USERPROFILE").ok().as_deref())
+    read_under(ran, home().as_deref())
+}
+
+fn home() -> Option<String> {
+    std::env::var("USERPROFILE").ok()
+}
+
+/// The report and what was printed, one after the other.
+fn whole(report: &str, printed: &str) -> String {
+    let parts = [report.trim(), printed.trim()];
+    let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+    parts.join("\n\n")
 }
 
 /// The same for whose profile is `home`.
 fn read_under(ran: &Ran, home: Option<&str>) -> String {
+    let (report, printed) = parts(ran, home);
+    whole(&report, &printed)
+}
+
+/// The report and what was printed, without what nobody else is to know.
+fn parts(ran: &Ran, home: Option<&str>) -> (String, String) {
     let (folder, token) = (&ran.folder, ran.token.as_ref());
     let secret = token.map(Token::expose).unwrap_or_default();
-    let mut text = String::new();
-    if let (Some(report), Some(_)) = (&ran.report, token) {
-        text.push_str(&some_of(report, false, secret).unwrap_or_default());
-        text.push('\n');
-    }
-    let printed = folder.join("logs").join(OUTPUT);
-    text.push_str(&some_of(&printed, true, secret).unwrap_or_default());
-    let text = match token {
-        Some(token) => text.replace(token.expose(), HIDDEN),
-        None => text,
+    let report = match (&ran.report, token) {
+        (Some(report), Some(_)) => some_of(report, false, secret).unwrap_or_default(),
+        _ => String::new(),
     };
-    // The folder of the user can be anywhere. Before the name in it is left out, without
-    // which it is not found any more.
-    let text = match home {
-        Some(home) => without_folder(&text, home),
-        None => text,
+    let printed = some_of(&folder.join("logs").join(OUTPUT), true, secret).unwrap_or_default();
+    let without_places = |text: String| {
+        let text = match token {
+            Some(token) => text.replace(token.expose(), HIDDEN),
+            None => text,
+        };
+        // The folder of the user can be anywhere. Before the name in it is left out,
+        // without which it is not found any more.
+        let text = match home {
+            Some(home) => without_folder(&text, home),
+            None => text,
+        };
+        without_user(&text)
     };
-    let mut text = without_user(&text);
-    let joined: Vec<String> = text.lines().filter_map(joined).map(str::to_owned).collect();
-    let words = ran.addresses.iter().chain(&joined).chain(&ran.player);
-    for word in words {
-        text = without_word(&text, word);
-    }
-    text.trim().to_string()
+    let (report, printed) = (without_places(report), without_places(printed));
+    let lines = report.lines().chain(printed.lines());
+    let joined: Vec<String> = lines.filter_map(joined).map(str::to_owned).collect();
+    let words = || ran.addresses.iter().chain(&joined).chain(&ran.player);
+    let without_words = |text| words().fold(text, |text: String, word| without_word(&text, word));
+    (without_words(report), without_words(printed))
 }
 
 /// The server that a line of the game says it turns to: also of a game that was started
@@ -317,7 +389,7 @@ mod tests {
             ..Ran::default()
         };
         let shown = read(&ran);
-        assert_eq!(shown, "boom *** in C:\\Users\\***\\mods\nprinted");
+        assert_eq!(shown, "boom *** in C:\\Users\\***\\mods\n\nprinted");
         // Nobody knows any more what was the token of that game.
         ran.token = None;
         assert_eq!(read(&ran), "printed");
@@ -368,6 +440,81 @@ mod tests {
         };
         let shown = read_under(&ran, Some(home));
         assert_eq!(shown, r"at ***\mods, at C:\Users\***\x");
+    }
+
+    /// All that a chat takes: what broke, and what came right before.
+    #[test]
+    fn only_the_beginning_of_the_report_and_the_end_of_the_output_are_passed_on() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let lines = |name: &str, many: usize| {
+            let lines = (1..=many).map(|at| format!("{name} {at} SECRET-0123\n"));
+            lines.collect::<String>()
+        };
+        let report = temp.path().join("crash.txt");
+        fs::write(&report, lines("report", 300)).unwrap();
+        fs::write(temp.path().join("logs").join(OUTPUT), lines("printed", 300)).unwrap();
+        let mut ran = Ran {
+            folder: temp.path().into(),
+            report: Some(report),
+            token: Some(token()),
+            ..Ran::default()
+        };
+        let sent = to_send(&ran);
+        let sent: Vec<&str> = sent.lines().collect();
+        assert_eq!(sent.len(), 161);
+        assert_eq!((sent[0], sent[59]), ("report 1 ***", "report 60 ***"));
+        assert_eq!((sent[60], sent[61]), ("", "printed 201 ***"));
+        assert_eq!(sent[160], "printed 300 ***");
+        // One that wrote no report, and one of which there is nothing.
+        ran.report = None;
+        assert_eq!(to_send(&ran).lines().count(), 100);
+        ran.folder = temp.path().join("none");
+        assert_eq!(to_send(&ran), "");
+    }
+
+    #[test]
+    fn why_a_game_failed_is_read_from_the_end_of_what_it_printed() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let ran = Ran {
+            folder: temp.path().into(),
+            ..Ran::default()
+        };
+        assert_eq!(why(&ran), None, "it printed nothing");
+        let opengl = "GLFW error 65542: WGL: The driver does not appear to support OpenGL";
+        let init = "GLFW error during init: [0x10007]WGL: Requested OpenGL 3.2, got 1.1";
+        for (line, reason) in [
+            (opengl, Some(Why::Graphics)),
+            (init, Some(Why::Graphics)),
+            (
+                "org.lwjgl.LWJGLException: Pixel format not accelerated",
+                Some(Why::Graphics),
+            ),
+            (
+                "Exception in thread \"main\" java.lang.OutOfMemoryError: Java heap space",
+                Some(Why::Memory),
+            ),
+            (
+                "Could not reserve enough space for 4194304KB object heap",
+                Some(Why::Memory),
+            ),
+            (
+                "# There is insufficient memory for the Java Runtime Environment to continue.",
+                Some(Why::Memory),
+            ),
+            ("GLFW error 65539: Invalid window attribute", None),
+            ("[CHAT] <a> OutOfMemoryError", None),
+            ("java.lang.NoSuchMethodError: x", None),
+        ] {
+            let printed = format!("Loading 9 mods\n{line}\nat x.y(z)\n");
+            fs::write(temp.path().join("logs").join(OUTPUT), printed).unwrap();
+            assert_eq!(why(&ran), reason, "{line}");
+        }
+        // What it said long before was not its end.
+        let long = format!("{opengl}\n{}", "a line\n".repeat(60_000));
+        fs::write(temp.path().join("logs").join(OUTPUT), long).unwrap();
+        assert_eq!(why(&ran), None);
     }
 
     #[test]

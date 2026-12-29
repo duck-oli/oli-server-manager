@@ -439,6 +439,7 @@ fn doing(shown: &mut Shown, server: &str, step: Step) {
         step,
         plays: true,
         by_door: false,
+        slow: false,
     });
 }
 
@@ -1075,6 +1076,10 @@ impl Desk for Demo {
             }
         });
         Ok(())
+    }
+
+    async fn log_to_send(&self, id: &Id) -> String {
+        self.log(id).await
     }
 
     async fn log(&self, _: &Id) -> String {

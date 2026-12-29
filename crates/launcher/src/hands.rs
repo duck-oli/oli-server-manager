@@ -16,7 +16,7 @@ use mcsm_core::{
     content::{
         Chosen, Fit, Sha512, There, choose_for_player,
         icons::Icons,
-        modrinth::{Modrinth, Page, Query, Version},
+        modrinth::{Modrinth, Page as Results, Query, Version},
         sha512_of, within,
     },
     http::{Artifact, Hash, Http},
@@ -45,7 +45,7 @@ use crate::{
     fit::{self, Game, Plan},
     game::Ready,
     loaders::LoaderVersion,
-    logs::{self, Listen, Ran},
+    logs::{self, Listen, Ran, Why},
     net,
     own::{self, Change, Done, New},
     paths::{APP_ID, Paths},
@@ -205,7 +205,7 @@ pub trait Hands: Send + Sync + 'static {
         project: &Wanted,
         have: &HashMap<String, There>,
     ) -> Result<Got>;
-    async fn search(&self, query: &Query) -> mcsm_core::Result<Page>;
+    async fn search(&self, query: &Query) -> mcsm_core::Result<Results>;
     /// A picture of what was found.
     async fn picture(&self, url: &str) -> mcsm_core::Result<Vec<u8>>;
     /// The folder of downloads.
@@ -217,6 +217,13 @@ pub trait Hands: Send + Sync + 'static {
 
     /// What of a game that ended is shown to the friend.
     async fn log(&self, ran: Ran) -> String;
+    /// The part of it that is passed on.
+    async fn log_to_send(&self, ran: Ran) -> String;
+    /// Why a game failed, where it says so itself.
+    async fn why_it_failed(&self, ran: Ran) -> Option<Why>;
+    /// What can still be written where the files are fetched to. `None` if Windows
+    /// does not say.
+    async fn free(&self) -> Option<u64>;
     /// Sends the folder of the game to the Recycle Bin and forgets what was in it, unless
     /// it is another's or a game runs from it.
     async fn to_bin(&self, site: &Site) -> Result<()>;
@@ -238,7 +245,16 @@ pub trait Hands: Send + Sync + 'static {
         (Duration::ZERO, Duration::ZERO)
     }
     fn browse(&self, address: &str);
+    /// Opens a page of the settings of Windows.
+    fn open_windows(&self, page: Page);
     fn open_folder(&self, folder: &Path);
+}
+
+/// A page of the settings of Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Updates,
+    Storage,
 }
 
 /// The parts of the launcher.
@@ -779,7 +795,7 @@ impl Hands for Real {
         Ok(Got::Files(files, Box::new(folder)))
     }
 
-    async fn search(&self, query: &Query) -> mcsm_core::Result<Page> {
+    async fn search(&self, query: &Query) -> mcsm_core::Result<Results> {
         self.modrinth.search(query).await
     }
 
@@ -797,6 +813,22 @@ impl Hands for Real {
 
     async fn log(&self, ran: Ran) -> String {
         blocking(move || logs::read(&ran)).await.unwrap_or_default()
+    }
+
+    async fn log_to_send(&self, ran: Ran) -> String {
+        let read = blocking(move || logs::to_send(&ran)).await;
+        read.unwrap_or_default()
+    }
+
+    async fn why_it_failed(&self, ran: Ran) -> Option<Why> {
+        blocking(move || logs::why(&ran)).await.flatten()
+    }
+
+    async fn free(&self) -> Option<u64> {
+        let folder = self.paths.root.clone();
+        blocking(move || mcsm_core::metrics::drive_free(&folder))
+            .await
+            .flatten()
     }
 
     async fn to_bin(&self, site: &Site) -> Result<()> {
@@ -857,6 +889,16 @@ impl Hands for Real {
         if address.starts_with("https://") {
             shell("open", address);
         }
+    }
+
+    fn open_windows(&self, page: Page) {
+        shell(
+            "open",
+            match page {
+                Page::Updates => "ms-settings:windowsupdate",
+                Page::Storage => "ms-settings:storagesense",
+            },
+        );
     }
 
     fn open_folder(&self, folder: &Path) {

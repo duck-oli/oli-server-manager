@@ -27,8 +27,8 @@ use super::{Asker, Ends, Out, Token, parse};
 /// The number of the app at Microsoft. It is no secret.
 const APP: &str = "4c5e4a11-4fa6-430d-b3f2-0bc4661ca045";
 const SCOPE: &str = "XboxLive.signin offline_access";
-/// How long the user has in the browser.
-const DOOR_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long the user has in the browser. Who has no account yet makes one there.
+const DOOR_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// The longest first line of a request.
 const MAX_LINE: usize = 8 << 10;
 /// How many may stand at the door at a time. Browsers open connections ahead.
@@ -275,8 +275,8 @@ async fn serve(mut stream: TcpStream, state: Token, taken: Arc<AtomicBool>) -> O
         .and_then(|line| read(&line, &state))
         .filter(|_| !taken.swap(true, Ordering::AcqRel));
     let (status, page) = match &answer {
-        Some(Answer::Code(_)) => ("200 OK", PAGE),
-        _ => ("404 Not Found", ""),
+        Some(_) => ("200 OK", PAGE),
+        None => ("404 Not Found", ""),
     };
     let text = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\

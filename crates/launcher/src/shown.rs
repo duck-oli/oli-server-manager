@@ -95,6 +95,8 @@ pub struct Doing {
     pub plays: bool,
     /// The game was started, and goes through the launcher to the server.
     pub by_door: bool,
+    /// The game was started long ago for that, and is not seen yet.
+    pub slow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +182,8 @@ pub enum Failed {
     Disk(Option<u64>),
     /// Something is not what it should be. It can be tried again.
     Files,
+    /// Another program holds a file, such as a virus scanner.
+    Blocked,
     LoaderTooOld,
     /// This file is in the way.
     Differs(PathBuf),
@@ -192,6 +196,10 @@ pub enum Failed {
     /// The server was not reached, though its manager is there.
     Way,
     Crash,
+    /// The game ended so, as its picture could not be drawn.
+    Graphics,
+    /// The game ended so, as there was too little memory.
+    Memory,
     ShutOut,
 }
 
@@ -252,6 +260,7 @@ pub struct Of {
 pub struct Notice {
     /// Larger than that of the one before.
     pub number: u64,
+    /// Empty where only the window comes to the front, whose page tells the rest.
     pub text: String,
     /// The window comes to the front with it.
     pub front: bool,

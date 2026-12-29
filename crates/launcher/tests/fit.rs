@@ -816,10 +816,10 @@ async fn where_there_is_no_room_nothing_is_fetched() {
     let refused = world.fit(&pack).await;
 
     // How much is lacking.
-    let error = core_error(refused);
     assert!(
-        matches!(error, CoreError::DiskFull { need: Some(1000) }),
-        "{error:?}"
+        matches!(refused, Err(Error::NoRoom(1000))),
+        "{:?}",
+        refused.err()
     );
     assert!(world.asked().is_empty());
     assert!(world.files().is_empty());
@@ -1173,11 +1173,12 @@ async fn a_modpack_is_unpacked_only_where_there_is_room_for_all_of_it() {
         pack.modpack = sent_pack(&world, &bytes);
         *world.fake.free.lock().unwrap() = Some(40_000);
 
-        let error = core_error(world.fit(&pack).await);
+        let refused = world.fit(&pack).await;
 
         assert!(
-            matches!(error, CoreError::DiskFull { need: Some(60_000) }),
-            "{at}: {error:?}"
+            matches!(refused, Err(Error::NoRoom(60_000))),
+            "{at}: {:?}",
+            refused.err()
         );
         assert!(world.files().is_empty(), "{at}");
         let kept = files_below(&world.dir.path().join("cache").join("files"));

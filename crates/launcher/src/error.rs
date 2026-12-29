@@ -30,6 +30,9 @@ pub enum Error {
     BadFolder,
     #[error("the folder of the game is in that of another")]
     FolderTaken,
+    /// So many bytes are lacking on the drive, for all that is to come.
+    #[error("there is no room for what is to come")]
+    NoRoom(u64),
     /// This build of Forge can only be set up by hand, in a window of its own.
     #[error("this build of the loader cannot be set up")]
     LoaderTooOld,

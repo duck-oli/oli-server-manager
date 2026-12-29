@@ -91,6 +91,8 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     async fn add(&self, invite: Invite) -> Result<()>;
     /// What the last game said, for the friend to read and to pass on.
     async fn log(&self, id: &Id) -> String;
+    /// The part of it that is passed on. Empty where there is none.
+    async fn log_to_send(&self, id: &Id) -> String;
 
     fn sign_in(&self);
     fn stop_sign_in(&self);

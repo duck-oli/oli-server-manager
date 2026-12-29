@@ -129,10 +129,18 @@ pub enum Out {
     NotOwned,
     /// The account has the game, but no name in it yet.
     NoName,
-    /// Xbox does not let the account in, such as that of a child.
+    /// The account was never used with Xbox, as any that is new.
+    NoXbox,
+    /// It is a child's, and a parent has to allow it.
+    Child,
+    /// Xbox wants to know the age first, as in Korea.
+    Age,
+    /// Xbox does not let the account in for another reason, such as its country.
     XboxRefused,
-    /// A service cannot be reached, or has no time now. What is kept stays.
+    /// A service cannot be reached. What is kept stays.
     NoNet,
+    /// A service has no time now, or it could not be told how it stands. The same.
+    NotNow,
     /// A service said something else than it should, or the account cannot be kept.
     Broken,
 }
@@ -469,7 +477,7 @@ impl Asker {
         let status = response.status();
         if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
             tracing::warn!(step, status = status.as_u16(), "signing in: not now");
-            return Err(Out::NoNet);
+            return Err(Out::NotNow);
         }
         // Large enough from the start, as what a buffer leaves when it grows is not
         // wiped.

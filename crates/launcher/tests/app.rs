@@ -1930,6 +1930,7 @@ fn how_a_hidden_game_ended_is_told_once_nothing_else_goes_on(cx: &mut TestAppCon
                     step: Step::Checking,
                     plays: false,
                     by_door: false,
+                    slow: false,
                 });
             }
         };
@@ -1959,6 +1960,7 @@ fn what_ended_well_beside_a_game_does_not_bring_the_window_back(cx: &mut TestApp
             step: Step::Checking,
             plays: false,
             by_door: false,
+            slow: false,
         });
     });
     run.change(cx, |shown| shown.doing = None);

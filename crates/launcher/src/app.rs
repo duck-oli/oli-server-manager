@@ -25,8 +25,8 @@ use crate::{
 };
 
 const TOO_MANY: &str = "서버를 더 추가할 수 없습니다";
-const STAYS: &str = "게임하는 동안 런처가 알림 영역에 남습니다";
-const STAYS_TO_FETCH: &str = "받는 동안 런처가 알림 영역에 남습니다";
+const STAYS: &str = "게임하는 동안 런처가 시계 옆에 남습니다";
+const STAYS_TO_FETCH: &str = "받는 동안 런처가 시계 옆에 남습니다";
 
 /// What the launcher asks of the notification area.
 pub trait Desktop {
@@ -461,7 +461,8 @@ impl Launcher {
     /// The notice that was not shown yet. Of more than one the last is.
     /// With the number by which it is taken back.
     pub(crate) fn new_notice(&mut self) -> Option<(String, Option<u64>)> {
-        let last = self.shown.notices.last()?;
+        let mut notices = self.shown.notices.iter().rev();
+        let last = notices.find(|one| !one.text.is_empty())?;
         (std::mem::replace(&mut self.told, last.number) < last.number)
             .then(|| (last.text.clone(), last.back))
     }
