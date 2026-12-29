@@ -5332,6 +5332,35 @@ mod updating {
         assert_eq!(now.java, chosen);
     }
 
+    #[tokio::test]
+    async fn a_java_off_the_drives_of_this_pc_is_not_run_before_a_pack_changes_the_core() {
+        let world = World::new().await;
+        let (id, _dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        // The same file as the Java of the app's, by a way that is not of a
+        // drive of this PC.
+        let own = fake::java_exe(&world.paths);
+        let away = PathBuf::from(format!(r"\\.\{}", own.display()));
+        let chosen = JavaChoice::Custom { path: away };
+        let change = world
+            .ctx
+            .store
+            .change(&id, move |config| config.java = chosen.clone());
+        change.unwrap();
+        // The pack is for a core that runs with another Java than it is.
+        world.java_major.store(21, Ordering::SeqCst);
+        let a_mod = world.hosted("mods/a-neo.jar", &neoforge_mod("a")).await;
+        let mut index = index_of("2.0.0", vec![a_mod]);
+        index["dependencies"] = json!({ "minecraft": "1.21.4", "neoforge": "21.4.1" });
+        let two = world.file("two.mrpack", &mrpack(&index, &[]));
+
+        let can = world.backups.can_update_pack(&id, &two).await;
+
+        let CanUpdate::Yes { concerns, .. } = can else {
+            panic!("{can:?}");
+        };
+        assert_eq!(concerns, [Concern::ContentStops]);
+    }
+
     /// A version of a pack as Modrinth lists it, with its file where the test
     /// serves it, and how Modrinth tells it.
     async fn listed_version(

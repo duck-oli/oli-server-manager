@@ -46,7 +46,7 @@ use crate::install::{
 };
 use crate::java::probe;
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
-use crate::paths::is_file_name;
+use crate::paths::{is_file_name, may_look_at};
 use crate::run::{RunState, can_start_in};
 use crate::store::{MAX_CONFIG, SERVER_FILE, config_bytes, read_up_to, write_atomic};
 use crate::{Error, Result};
@@ -267,7 +267,7 @@ impl Backups {
             Err(error) => return CanChange::No(error),
         };
         if let JavaChoice::Custom { path } = &looked.java
-            && !self.java_fits(path, wish).await
+            && !self.java_fits(path, &looked.dir, wish).await
         {
             concerns.push(Concern::JavaDoesNotFit);
         }
@@ -461,6 +461,7 @@ impl Backups {
             let seen = self.seen(server, wish);
             let looked = Looked {
                 java: server.config.java.clone(),
+                dir: server.dir.clone(),
                 beside: server.dir.parent().map(Path::to_path_buf),
                 servers: self.ctx.store.settings().servers_dir,
                 seen: Seen(SeenAs::Server(Box::new(seen.clone()))),
@@ -563,7 +564,13 @@ impl Backups {
 
     /// Whether the Java of the user's own at `own` is the one that the core
     /// that is wished runs with. What cannot be told is not warned of.
-    pub(crate) async fn java_fits(&self, own: &Path, wish: &CoreWish) -> bool {
+    ///
+    /// `own` is what the `server.json` in `server_dir` names, and the folder
+    /// may be anybody's: it is run only where [`may_look_at`] allows it.
+    pub(crate) async fn java_fits(&self, own: &Path, server_dir: &Path, wish: &CoreWish) -> bool {
+        if !may_look_at(own, server_dir) {
+            return true;
+        }
         let tools = Tools::from(&self.ctx);
         let provider = (tools.providers)(wish.kind, wish.loader);
         let want = CoreWant {
@@ -598,6 +605,8 @@ impl Backups {
 /// What a look at a server found that a change of its core goes by.
 struct Looked {
     java: JavaChoice,
+    /// The server's own folder.
+    dir: PathBuf,
     /// The folder in which the new core is made ready: the one the server's
     /// own is in, so that it is on the same drive.
     beside: Option<PathBuf>,
