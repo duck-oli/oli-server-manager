@@ -69,7 +69,7 @@ impl Contents {
             // What friends get now, so none that is off.
             let sent = self.for_friends(id).await?;
             let chosen = Friends::at(self.state()).chosen(id)?;
-            let is_own = |sha512: &[u8; 64]| own.iter().any(|one| one.sha512.0 == *sha512);
+            let is_own = |sha512: &[u8; 64]| chosen.own.iter().any(|one| one.sha512.0 == *sha512);
             for file in sent.files.iter().filter(|file| file.place == Place::Mod) {
                 if let Source::Modrinth {
                     project, version, ..
