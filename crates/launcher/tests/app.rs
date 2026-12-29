@@ -11,8 +11,13 @@ use std::{
 
 use async_trait::async_trait;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _,
+    TestAppContext, VisualTestContext, Window,
     test::{ClickOptions, ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
+};
+use mcsm_core::{
+    content::modrinth::{Found, Page as Results, Query, What},
+    web_files::WebFile,
 };
 use mcsm_launcher::{
     Error,
@@ -25,6 +30,10 @@ use mcsm_launcher::{
     shown::{Consent, Files, Goto, Id, Shown, Step},
 };
 use mcsm_link::{Invite, Place, Secret, State};
+use mcsm_ui::{
+    find::{Finds, Fut},
+    web::Downloads,
+};
 use tokio::sync::watch;
 
 /// How a link that is added is answered.
@@ -41,6 +50,7 @@ struct Asked {
     demo: Demo,
     added: Mutex<Vec<Invite>>,
     asked: Mutex<Vec<String>>,
+    searched: Mutex<Vec<Query>>,
     answer: Answer,
     /// What comes of another folder.
     moved: Moved,
@@ -51,6 +61,27 @@ struct Asked {
 impl Asked {
     fn note(&self, what: impl Into<String>) {
         self.asked.lock().unwrap().push(what.into());
+    }
+}
+
+impl Finds for Asked {
+    fn search(&self, query: Query) -> Fut<mcsm_core::Result<Results>> {
+        self.searched.lock().unwrap().push(query.clone());
+        self.demo.search(query)
+    }
+
+    fn picture(&self, url: String) -> Fut<mcsm_core::Result<Vec<u8>>> {
+        self.demo.picture(url)
+    }
+}
+
+impl Downloads for Asked {
+    fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
+        self.demo.watch()
+    }
+
+    fn gone(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        self.demo.gone(files)
     }
 }
 
@@ -88,6 +119,43 @@ impl Desk for Asked {
     fn turn(&self, id: &Id, place: Place, name: &str, on: bool) {
         self.note(format!("turn {} {name} {on}", id.server));
         self.demo.turn(id, place, name, on);
+    }
+
+    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool) {
+        self.note(format!("turn mine {name} {on}"));
+        self.demo.turn_mine(id, place, name, on);
+    }
+
+    fn turn_all(&self, id: &Id, place: Place, on: bool) {
+        self.note(format!("turn all {place:?} {on}"));
+        self.demo.turn_all(id, place, on);
+    }
+
+    async fn put_mine(
+        &self,
+        id: &Id,
+        place: Place,
+        files: Vec<PathBuf>,
+    ) -> (Vec<PathBuf>, Option<u64>) {
+        let names = files.iter().filter_map(|file| file.file_name()?.to_str());
+        let names = names.collect::<Vec<_>>().join(", ");
+        self.note(format!("put mine {} {place:?} {names}", id.server));
+        self.demo.put_mine(id, place, files).await
+    }
+
+    fn put_found(&self, id: &Id, place: Place, hit: &Found) {
+        self.note(format!("put found {} {place:?} {}", id.server, hit.title));
+        self.demo.put_found(id, place, hit);
+    }
+
+    fn take_out_mine(&self, id: &Id, place: Place, name: &str) {
+        self.note(format!("take out mine {name}"));
+        self.demo.take_out_mine(id, place, name);
+    }
+
+    fn take_back(&self, number: u64) {
+        self.note("take back");
+        self.demo.take_back(number);
     }
 
     fn set_memory(&self, id: &Id, mb: Option<u32>) {
@@ -232,6 +300,7 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         demo: Demo::new(variant),
         added: Mutex::default(),
         asked: Mutex::default(),
+        searched: Mutex::default(),
         answer,
         moved,
         reads: watch::Sender::default(),
@@ -1790,4 +1859,276 @@ fn a_field_that_is_typed_in_is_filled_only_once_it_is_left(cx: &mut TestAppConte
     recommend(&run, cx, 4096, "-XX:+UseG1GC");
     run.press(cx, "tab");
     assert_eq!(typed(&run, cx), mine);
+}
+
+// The friend's own
+
+/// Files are dragged from Explorer onto what has this id, and let go there.
+fn drop_on(run: &Run, cx: &mut TestAppContext, on: &'static str, names: &[&str]) {
+    let paths = names.iter().map(|name| format!("X:/from/{name}").into());
+    let paths = ExternalPaths(paths.collect());
+    let position = run.step(cx, |window, cx| {
+        let position = window.find(on).bounds().center();
+        let entered = FileDropEvent::Entered { position, paths };
+        window.dispatch_event(entered.to_platform_input(), cx);
+        position
+    });
+    run.step(cx, |window, cx| {
+        let submit = FileDropEvent::Submit { position };
+        window.dispatch_event(submit.to_platform_input(), cx);
+    });
+}
+
+/// How something is described to who does not see it.
+fn describes(run: &Run, cx: &mut TestAppContext, text: &str) -> bool {
+    run.names(cx);
+    let tree = run.step(cx, |window, _| window.debug_a11y_tree_json().unwrap());
+    tree.contains(text)
+}
+
+#[gpui_kit::test]
+fn ones_own_stands_below_what_the_server_has_and_says_why_it_is_off(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine");
+    run.resize(cx, 1100., 1400.);
+    let names = run.names(cx);
+    let at = |name: &str| names.iter().position(|one| one == name).expect(name);
+    assert!(at("Mod Menu") < at("미니맵.jar"));
+    assert!(at("서버") < at("내가 넣은 것"));
+    for reason in [
+        "Forge용이라 쓸 수 없습니다",
+        "서버에 이미 있습니다",
+        "1.21.4용이라 켜지지 않을 수 있습니다",
+        "25.2, 직접 넣음, 켜짐",
+        "3.0.6, Modrinth, 꺼짐",
+    ] {
+        assert!(describes(&run, cx, reason), "{reason}");
+    }
+    assert!(run.disabled(cx, "옛날 지도.jar 켜기"));
+    run.click(cx, "미니맵.jar 켜기");
+    assert_eq!(run.asked(), ["turn mine 미니맵.jar false"]);
+}
+
+#[gpui_kit::test]
+fn one_switch_turns_all_of_ones_own_off_and_none_of_the_servers(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine");
+    run.resize(cx, 1100., 1400.);
+    run.click(cx, "내가 넣은 것 모두 켜기");
+    assert_eq!(run.asked(), ["turn all Mod false"]);
+    assert!(run.disabled(cx, "미니맵.jar 켜기"));
+    assert!(!run.disabled(cx, "Mod Menu 켜기"));
+    // Each says still what it is in itself.
+    assert!(describes(&run, cx, "25.2, 직접 넣음, 켜짐"));
+    run.click(cx, "내가 넣은 것 모두 켜기");
+    assert_eq!(run.asked(), ["turn all Mod true"]);
+    assert!(!run.disabled(cx, "미니맵.jar 켜기"));
+}
+
+#[gpui_kit::test]
+fn a_file_is_taken_out_by_its_menu_and_comes_back(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine");
+    run.resize(cx, 1100., 1400.);
+    run.click(cx, "AppleSkin 메뉴");
+    assert!(run.shows(cx, "Modrinth에서 보기"));
+    run.click(cx, "빼기");
+    assert_eq!(run.asked(), ["take out mine AppleSkin.jar"]);
+    assert!(run.shows(cx, "AppleSkin을 뺐습니다"));
+    assert!(!run.names(cx).iter().any(|name| name == "AppleSkin"));
+    run.click(cx, "되돌리기");
+    assert_eq!(run.asked(), ["take back"]);
+    assert!(run.names(cx).iter().any(|name| name == "AppleSkin"));
+    // One that Modrinth does not know has no page there.
+    run.click(cx, "미니맵.jar 메뉴");
+    assert!(!run.shows(cx, "Modrinth에서 보기"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_opens_the_menu_of_a_file(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine");
+    for _ in 0..16 {
+        run.press(cx, "tab");
+        if run.has_focus(cx, "모드 목록") {
+            break;
+        }
+    }
+    run.press(cx, "end");
+    run.press(cx, "shift-f10");
+    assert!(run.shows(cx, "빼기"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn of_a_long_list_only_what_is_seen_is_drawn(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine-many");
+    let lines = |names: &[String]| {
+        let own = names.iter().filter(|name| name.ends_with(" 메뉴"));
+        let servers = names.iter().filter(|name| name.starts_with("Mod "));
+        (servers.count(), own.count())
+    };
+    let (servers, own) = lines(&run.names(cx));
+    assert!(servers > 0 && servers < 60 && own == 0, "{servers} {own}");
+    for _ in 0..16 {
+        run.press(cx, "tab");
+        if run.has_focus(cx, "모드 목록") {
+            break;
+        }
+    }
+    run.press(cx, "end");
+    let (servers, own) = lines(&run.names(cx));
+    assert!(own > 3 && own < 30 && servers == 0, "{servers} {own}");
+}
+
+#[gpui_kit::test]
+fn files_that_are_let_go_over_the_list_are_put_in(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    drop_on(&run, cx, "contents-area", &["a.jar", "b.jar"]);
+    assert_eq!(run.asked(), ["put mine lab Mod a.jar, b.jar"]);
+    run.click(cx, "되돌리기");
+    assert_eq!(run.asked(), ["take back"]);
+}
+
+#[gpui_kit::test]
+fn files_are_put_in_by_the_window_for_them_too(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    run.click(cx, "리소스팩");
+    run.click_id(cx, "put-files");
+    assert!(run.shows(cx, "리소스팩 파일 넣기"));
+    run.click(cx, "파일 고르기");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.multiple && options.files && !options.directories);
+        Some(vec!["X:/from/pack.zip".into()])
+    });
+    cx.run_until_parked();
+    assert_eq!(run.asked(), ["put mine lab ResourcePack pack.zip"]);
+    run.wait(cx, 1000);
+    assert!(!run.shows(cx, "파일을 여기에 놓으세요"), "it is closed");
+    run.click_id(cx, "put-files");
+    drop_on(&run, cx, "put-zone", &["other.zip"]);
+    assert_eq!(run.asked(), ["put mine lab ResourcePack other.zip"]);
+}
+
+#[gpui_kit::test]
+fn after_an_error_the_first_button_plays_without_ones_own(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine-crash");
+    run.click(cx, "내 모드 끄고 플레이");
+    assert_eq!(run.asked(), ["act lab PlayWithout"]);
+}
+
+// Finding
+
+#[gpui_kit::test]
+fn only_what_fits_the_server_and_a_player_is_looked_for(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    run.click(cx, "모드 찾기");
+    let query = run.desk.searched.lock().unwrap().last().cloned().unwrap();
+    let What::Friends {
+        place,
+        loaders,
+        game,
+    } = query.what
+    else {
+        panic!("{:?}", query.what);
+    };
+    assert_eq!((place, &*game), (Place::Mod, "26.4.1"));
+    assert!(loaders.contains(&"fabric") && !loaders.contains(&"forge"));
+    assert!(run.shows(cx, "Xaero’s Minimap"));
+    assert!(!run.shows(cx, "모드 목록"), "in place of the list");
+}
+
+#[gpui_kit::test]
+fn finding_is_left_by_escape_and_by_its_head_back_to_its_button(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    for by_key in [true, false] {
+        run.click(cx, "모드 찾기");
+        assert!(run.shows(cx, "찾은 것"));
+        match by_key {
+            true => run.press(cx, "escape"),
+            false => run.click(cx, "목록으로"),
+        }
+        assert!(run.shows(cx, "모드 목록"));
+        assert!(run.has_focus(cx, "모드 찾기"), "{by_key}");
+    }
+}
+
+#[gpui_kit::test]
+fn what_was_found_is_put_in_and_marked(cx: &mut TestAppContext) {
+    let run = launch(cx, "find");
+    assert!(run.shows(cx, "Sodium 넣음"), "it is there");
+    run.click(cx, "Xaero’s Minimap 넣기");
+    assert_eq!(run.asked(), ["put found lab Mod Xaero’s Minimap"]);
+    assert!(run.shows(cx, "Xaero’s Minimap 넣음"));
+    run.click(cx, "되돌리기");
+    assert!(run.shows(cx, "Xaero’s Minimap 넣기"));
+}
+
+#[gpui_kit::test]
+fn while_one_is_put_in_no_other_is(cx: &mut TestAppContext) {
+    let run = launch(cx, "find-adding");
+    assert!(run.shows(cx, "Xaero’s Minimap 넣는 중"));
+    assert!(run.disabled(cx, "AppleSkin 넣음") || run.disabled(cx, "AppleSkin 넣기"));
+}
+
+#[gpui_kit::test]
+fn the_line_of_the_server_stays_over_the_finding(cx: &mut TestAppContext) {
+    let run = launch(cx, "find-down");
+    assert!(run.shows(cx, "찾은 것"));
+    run.click(cx, "취소");
+    assert!(run.asked().contains(&"cancel".to_string()) || !run.shows(cx, "취소"));
+    assert!(run.shows(cx, "찾은 것"), "and the finding goes on");
+}
+
+#[gpui_kit::test]
+fn a_search_that_fails_keeps_the_words_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let run = launch(cx, "find-fail");
+    run.click(cx, "목록으로");
+    run.click(cx, "모드 찾기");
+    // The box has the focus from the start.
+    run.input(cx, "map");
+    run.wait(cx, 1000);
+    assert!(run.shows(cx, "Modrinth에 연결할 수 없습니다"));
+    let before = run.desk.searched.lock().unwrap().len();
+    run.click(cx, "다시 시도");
+    let searched = run.desk.searched.lock().unwrap().clone();
+    assert_eq!(searched.len(), before + 1);
+    assert_eq!(searched.last().unwrap().text, "map");
+}
+
+#[gpui_kit::test]
+fn finding_ends_with_the_page_and_nothing_found_is_said(cx: &mut TestAppContext) {
+    let run = launch(cx, "find-none");
+    assert!(run.shows(cx, "맞는 것이 없습니다"));
+    run.click(cx, "참나무 마을, 꺼짐");
+    run.click(cx, "모드 실험실, 켜짐");
+    assert!(!run.shows(cx, "맞는 것이 없습니다"));
+    assert!(run.shows(cx, "리소스팩 목록"), "as it was in the other");
+}
+
+#[gpui_kit::test]
+fn what_came_from_curseforge_is_offered_once_and_again_after_it_is_taken_back(
+    cx: &mut TestAppContext,
+) {
+    let run = launch(cx, "find-came");
+    let take = "BossArena-26.4.1-3.2.jar 넣기";
+    run.click(cx, take);
+    let put = "put mine lab Mod BossArena-26.4.1-3.2.jar";
+    assert_eq!(run.asked(), [put]);
+    assert!(!run.names(cx).iter().any(|name| name == take));
+    run.click(cx, "되돌리기");
+    assert_eq!(run.asked(), ["take back"]);
+    assert!(run.names(cx).iter().any(|name| name == take));
+}
+
+#[gpui_kit::test]
+fn curseforge_opens_its_page_and_waits_for_a_file(cx: &mut TestAppContext) {
+    let run = launch(cx, "find-web");
+    assert!(!run.shows(cx, "받은 파일을 기다리는 중"));
+    run.click(cx, "CurseForge 열기");
+    let page = "https://www.curseforge.com/minecraft/search?class=mc-mods";
+    assert_eq!(cx.opened_url().as_deref(), Some(page));
+    assert!(run.shows(cx, "받은 파일을 기다리는 중"));
+}
+
+#[gpui_kit::test]
+fn nothing_can_be_found_for_a_server_nobody_tells_of(cx: &mut TestAppContext) {
+    let run = launch(cx, "away");
+    run.change(cx, |shown| shown.managers[0].servers[0].card = None);
+    assert!(run.disabled(cx, "모드 찾기"));
 }

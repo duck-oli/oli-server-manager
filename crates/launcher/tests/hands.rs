@@ -6,7 +6,7 @@ mod common;
 use std::{fs, path::PathBuf, sync::Arc};
 
 use common::*;
-use mcsm_core::{http::Http, java::JavaStore};
+use mcsm_core::{content::modrinth::Modrinth, http::Http, java::JavaStore};
 use mcsm_launcher::{
     account::{Account, Ends},
     backend::{Backend, Reach, Real as Managers},
@@ -18,7 +18,7 @@ use mcsm_launcher::{
     play::Play,
     shown::{Id, Own},
 };
-use mcsm_link::{Invite, Net, NetError, Pack, Port, Proto, State};
+use mcsm_link::{Invite, Net, NetError, Pack, Place, Port, Proto, State};
 use tokio::{net::TcpListener, time::timeout};
 
 struct World {
@@ -60,6 +60,8 @@ async fn world() -> World {
             account: Arc::new(Account::open(&paths.state, Ends::local(1))),
             friends: managers.friends(),
             http: web.http.clone(),
+            modrinth: Arc::new(Modrinth::at(web.http.clone(), "http://127.0.0.1:1".into())),
+            icons: Arc::default(),
             play: Arc::new(Play::with(&paths, Arc::new(web), Home::default())),
             paths,
             minecraft: None,
@@ -199,4 +201,78 @@ fn a_folder_is_the_same_however_it_is_written() {
     assert!(overlap(&games, &games.join("oak")));
     assert!(!overlap(&lab, &games.join("oak")));
     assert!(!overlap(&lab, &games.join("lab2")));
+}
+
+/// Modrinth and the manager of a test's own: a mod is fetched, put in and known again.
+#[tokio::test]
+async fn what_was_found_is_fetched_and_put_into_the_folder_of_its_server() {
+    use mcsm_core::content::Sha512;
+    use mcsm_launcher::{
+        hands::{Got, Wanted},
+        own::Change,
+    };
+    use sha2::Digest as _;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let mut world = world().await;
+    let server = MockServer::start().await;
+    let http = world.hands.http.clone();
+    world.hands.modrinth = Arc::new(Modrinth::at(http, format!("{}/v2", server.uri())));
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("fabric.mod.json", options).unwrap();
+    let says = br#"{"schemaVersion":1,"id":"map","version":"1"}"#;
+    std::io::Write::write_all(&mut zip, says).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let hash = Sha512(sha2::Sha512::digest(&bytes).into());
+    let version = serde_json::json!([{
+        "game_versions": ["1.21.1"], "loaders": ["fabric"], "environment": "client_only",
+        "id": "vmap0001", "project_id": "map00000", "name": "1", "version_number": "1.0",
+        "date_published": "2026-01-01T00:00:00Z", "downloads": 1, "version_type": "release",
+        "status": "listed", "dependencies": [],
+        "files": [{
+            "hashes": { "sha512": hash.hex(), "sha1": "" },
+            "url": format!("{}/map.jar", server.uri()), "filename": "map.jar",
+            "primary": true, "size": bytes.len(), "file_type": null
+        }]
+    }]);
+    for (at, answer) in [
+        (
+            "/v2/project/map00000/version",
+            ResponseTemplate::new(200).set_body_json(version),
+        ),
+        (
+            "/map.jar",
+            ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+        ),
+    ] {
+        let mock = Mock::given(method("GET")).and(path(at));
+        mock.respond_with(answer).mount(&server).await;
+    }
+    let wanted = Wanted {
+        project: "map00000".into(),
+        slug: "the-map".into(),
+        title: "The Map".into(),
+    };
+    let base = ("1.21.1".to_string(), None);
+    let none = std::collections::HashSet::new();
+    let got = world.hands.fetch(&base, Place::Mod, &wanted, &none).await;
+    let Ok(Got::Files(files, folder)) = got else {
+        panic!("it is not fetched");
+    };
+    let site = world.site(None);
+    let put = Change::Put(Place::Mod, files);
+    let done = world.hands.mine(&site, Some(base), None, put).await;
+    let done = done.unwrap();
+    assert_eq!(done.said().unwrap(), "The Map를 넣었습니다");
+    let there = world.hands.folder(&site).join("mods/map.jar");
+    assert_eq!(fs::read(there).unwrap(), bytes);
+    let project = done.list.files[0].project.as_ref().unwrap();
+    assert_eq!((&*project.id, &*project.slug), ("map00000", "the-map"));
+    drop(folder);
+    let left = fs::read_dir(&world.hands.paths.tmp).unwrap().count();
+    assert_eq!(left, 0, "nothing stays of the download");
 }

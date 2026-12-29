@@ -83,9 +83,24 @@ impl Shell {
         let (notice, asks) = self.launcher.update(cx, |launcher, _| {
             (launcher.new_notice(), launcher.take_quit_question())
         });
-        if let Some(text) = notice {
-            toast(text).show(window, cx);
+        match notice {
+            Some((text, None)) => toast(text).show(window, cx),
+            Some((text, Some(number))) => {
+                let shell = cx.entity().downgrade();
+                let back = move |_: &mut Window, cx: &mut App| {
+                    let _ = shell.update(cx, |shell, cx| shell.take_back(number, cx));
+                };
+                toast(text).action("되돌리기", back).show(window, cx);
+            }
+            None => {}
         }
+        let find = self
+            .launcher
+            .update(cx, |launcher, _| launcher.take_find_question());
+        if let Some(find) = find {
+            self.show_finding(find, window, cx);
+        }
+        self.follow_finding(window, cx);
         if asks {
             self.ask_to_quit(window, cx);
         }
@@ -234,6 +249,9 @@ impl Render for Shell {
                 if shell.downloads.open && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     shell.close_downloads(window, cx);
+                } else if event.keystroke.key == "escape" && shell.server.finding.is_some() {
+                    cx.stop_propagation();
+                    shell.close_finding(window, cx);
                 }
             }))
             .child(bar)

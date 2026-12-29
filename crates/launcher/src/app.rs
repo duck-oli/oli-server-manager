@@ -88,6 +88,15 @@ impl Tab {
     ];
 }
 
+/// How the finding is shown from the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Find {
+    Modrinth,
+    CurseForge,
+    /// And the folder of downloads is watched.
+    Watching,
+}
+
 pub struct Launcher {
     desk: Arc<dyn Desk>,
     desktop: Rc<dyn Desktop>,
@@ -106,6 +115,8 @@ pub struct Launcher {
     since: Instant,
     /// The window is to ask whether the launcher may end.
     asks_to_quit: bool,
+    /// The window is to begin to look for something, as `--demo` shows it.
+    asks_to_find: Option<Find>,
     quits: bool,
     _watching: Task<()>,
 }
@@ -137,6 +148,7 @@ impl Launcher {
             big: None,
             since: cx.background_executor().now(),
             asks_to_quit: false,
+            asks_to_find: None,
             quits: false,
             _watching: watching,
         };
@@ -260,11 +272,12 @@ impl Launcher {
 
     /// The tab that was in front, or another where that has nothing of the server.
     fn first_tab(&self, id: &Id) -> Tab {
-        let pack = self.shown.of.get(id).and_then(|of| of.pack.as_ref());
+        let of = self.shown.of.get(id);
         let has = |tab: Tab| match tab {
-            Tab::Content(place) => {
-                pack.is_some_and(|pack| pack.files.iter().any(|file| file.place == place))
-            }
+            Tab::Content(place) => of.is_some_and(|of| {
+                let mut files = of.pack.iter().flat_map(|pack| &pack.files);
+                files.any(|file| file.place == place) || of.mine.of(place).next().is_some()
+            }),
             Tab::Settings => false,
         };
         let mut all = [self.tab].into_iter().chain(Tab::ALL);
@@ -366,9 +379,11 @@ impl Launcher {
     }
 
     /// The notice that was not shown yet. Of more than one the last is.
-    pub(crate) fn new_notice(&mut self) -> Option<String> {
+    /// With the number by which it is taken back.
+    pub(crate) fn new_notice(&mut self) -> Option<(String, Option<u64>)> {
         let last = self.shown.notices.last()?;
-        (std::mem::replace(&mut self.told, last.number) < last.number).then(|| last.text.clone())
+        (std::mem::replace(&mut self.told, last.number) < last.number)
+            .then(|| (last.text.clone(), last.back))
     }
 
     /// Brings the window to the front, or opens it.
@@ -433,6 +448,14 @@ impl Launcher {
 
     pub(crate) fn take_quit_question(&mut self) -> bool {
         std::mem::take(&mut self.asks_to_quit)
+    }
+
+    pub(crate) fn ask_to_find(&mut self, find: Find) {
+        self.asks_to_find = Some(find);
+    }
+
+    pub(crate) fn take_find_question(&mut self) -> Option<Find> {
+        self.asks_to_find.take()
     }
 
     pub(crate) fn quit(&mut self, cx: &mut Context<Self>) {

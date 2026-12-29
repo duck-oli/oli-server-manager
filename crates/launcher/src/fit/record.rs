@@ -145,12 +145,12 @@ impl State {
 }
 
 /// Whether a file or folder is a link, itself.
-pub(super) fn is_link(meta: &Metadata) -> bool {
+pub(crate) fn is_link(meta: &Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// When a file was last written, as Windows counts it.
-pub(super) fn written(meta: &Metadata) -> i64 {
+pub(crate) fn written(meta: &Metadata) -> i64 {
     meta.last_write_time().try_into().unwrap_or(i64::MAX)
 }
 

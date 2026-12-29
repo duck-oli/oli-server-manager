@@ -2,7 +2,7 @@
 //! wait or to fail at any point.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -10,7 +10,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use mcsm_core::install::{Progress, Step as Stage};
+use mcsm_core::{
+    content::modrinth::{Page, Query},
+    install::{Progress, Step as Stage},
+};
 use mcsm_launcher::{
     Error, Result,
     account::{Out, Player, Session, Token},
@@ -18,17 +21,18 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Plan},
-    hands::{Came, Coming, Hands, Look, Runs, Set, Site, Way},
+    hands::{Came, Coming, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
     logs::Ran,
+    own::{Change, Done, List, Mine, New, Undo},
     paths::Paths,
     play::Sizes,
-    shown::{Id, Shown},
+    shown::{Base, Id, Shown},
     start::Ended,
     work::Work,
 };
-use mcsm_link::{Invite, Kind, NetError, Pack, Secret, ServerCard, State};
+use mcsm_link::{Invite, Kind, LoaderKind, NetError, Pack, Place, Secret, ServerCard, State};
 use tokio::{
     sync::{mpsc::UnboundedSender, watch},
     time::timeout,
@@ -221,6 +225,26 @@ pub struct Told {
     pub went: Vec<SocketAddr>,
     /// The plans that were fitted.
     pub fits: Vec<Plan>,
+    /// What the friend has of their own, for every server.
+    pub mine: List,
+    /// What they change waits for the end of a game.
+    pub waits: bool,
+    /// The loaders the games were made ready with.
+    pub loaders: Vec<Option<LoaderKind>>,
+}
+
+/// A mod of the friend's.
+pub fn my_mod(name: &str) -> Mine {
+    Mine {
+        place: Place::Mod,
+        name: name.into(),
+        title: name.into(),
+        number: None,
+        project: None,
+        on: true,
+        bad: None,
+        doubt: None,
+    }
 }
 
 pub struct Fake {
@@ -424,12 +448,14 @@ impl Hands for Fake {
     async fn ready(
         &self,
         site: &Site,
-        _: &ServerCard,
+        card: &ServerCard,
         _: &Pack,
         _: Option<LoaderVersion>,
         tx: UnboundedSender<Progress>,
         cancel: &CancellationToken,
     ) -> Result<Set> {
+        let loader = card.loader.as_ref().map(|loader| loader.kind);
+        self.told(|told| told.loaders.push(loader));
         let _ = tx.send(Progress::Step(Stage::Download));
         let bytes = |done| Progress::Bytes {
             done,
@@ -462,6 +488,93 @@ impl Hands for Fake {
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)> {
         let folder = self.earlier.lock().unwrap().clone()?;
         Some((folder, Box::new(Game(self.game.subscribe()))))
+    }
+
+    async fn mine(
+        &self,
+        _: &Site,
+        _: Option<Base>,
+        _: Option<Arc<Pack>>,
+        change: Change,
+    ) -> Result<Done> {
+        // What is only looked at is no call.
+        let call = match &change {
+            Change::Look | Change::Follow => None,
+            Change::Turn(_, name, on) => Some(format!("turn {name} {on}")),
+            Change::All(_, on) => Some(format!("all {on}")),
+            Change::Put(_, files) => {
+                let names = files.iter().map(|new| new.name.clone());
+                Some(format!("put {}", names.collect::<Vec<_>>().join(" ")))
+            }
+            Change::TakeOut(_, name) => Some(format!("out {name}")),
+            Change::Back(_) => Some("back".into()),
+        };
+        if let Some(call) = call {
+            self.pass("mine", &call).await?;
+        }
+        Ok(self.told(|told| {
+            let mut done = Done {
+                waits: told.waits,
+                ..Done::default()
+            };
+            let mine = &mut told.mine;
+            match change {
+                Change::Look | Change::Follow | Change::Back(_) => {}
+                Change::Turn(_, name, on) => {
+                    let mut files = mine.files.iter_mut();
+                    files.find(|one| one.name == name).unwrap().on = on;
+                }
+                Change::All(place, on) => {
+                    mine.all_off = if on { Vec::new() } else { vec![place] };
+                }
+                Change::Put(_, files) => {
+                    done.put = files.iter().map(|new| my_mod(&new.name)).collect();
+                    mine.files.extend(done.put.clone());
+                    done.undo = Some(Undo::default());
+                }
+                Change::TakeOut(_, name) => {
+                    mine.files.retain(|one| one.name != name);
+                    done.out = vec![name];
+                    done.undo = Some(Undo::default());
+                }
+            }
+            mine.number += 1;
+            done.list = mine.clone();
+            done
+        }))
+    }
+
+    async fn fetch(
+        &self,
+        _: &Base,
+        _: Place,
+        wanted: &Wanted,
+        have: &HashSet<String>,
+    ) -> Result<Got> {
+        self.pass("fetch", &wanted.project).await?;
+        let file = |name: &str| New {
+            file: name.into(),
+            name: format!("{name}.jar"),
+            known: None,
+            along: false,
+        };
+        Ok(match wanted.project.as_str() {
+            "nothing" => Got::Nothing,
+            "clash" => Got::Clash(have.iter().next().cloned().unwrap_or_default()),
+            name => Got::Files(vec![file(name)], Box::new(())),
+        })
+    }
+
+    async fn search(&self, _: &Query) -> mcsm_core::Result<Page> {
+        Err(mcsm_core::Error::Offline)
+    }
+
+    async fn picture(&self, _: &str) -> mcsm_core::Result<Vec<u8>> {
+        Err(mcsm_core::Error::Offline)
+    }
+
+    fn downloads(&self) -> Option<PathBuf> {
+        None
     }
 
     async fn log(&self, ran: Ran) -> String {

@@ -20,7 +20,7 @@ use mcsm_ui::{
 use crate::{
     app::{Page, Tab},
     line::{Act, Big, Line, Mark, line, so_far},
-    pages::{contents::Contents, own::Settings},
+    pages::{contents::Contents, find::Finding, own::Settings},
     parts::{chip, cut, header, state_of},
     rail::key,
     shell::{Shell, go_on_at},
@@ -34,6 +34,9 @@ pub(crate) struct Server {
     /// There is no room for the whole name.
     title_cut: bool,
     pub(crate) contents: Contents,
+    pub(crate) finding: Option<Finding>,
+    /// Of the button that opens the finding.
+    pub(crate) find: FocusHandle,
     pub(crate) settings: Settings,
 }
 
@@ -44,6 +47,8 @@ impl Server {
             title: cx.focus_handle(),
             title_cut: false,
             contents: Contents::new(cx),
+            finding: None,
+            find: cx.focus_handle(),
             settings: Settings::default(),
         }
     }
@@ -82,9 +87,18 @@ impl Shell {
         let head = self.server_head(id, now.big, window, cx);
         let line = self.server_line(id, now, cx);
         let tab = self.launcher.read(cx).tab();
-        let below = match tab {
-            Tab::Content(place) => self.contents_list(id, place, window, cx),
-            Tab::Settings => self.own_settings(id, window, cx),
+        // What is found has the place of the tabs. The line stays where it is.
+        let finding = self.finding_view(window, cx);
+        let below = match (finding, tab) {
+            (Some(finding), _) => vec![finding],
+            (None, Tab::Content(place)) => vec![
+                self.server_tabs(id, tab, cx).into_any_element(),
+                self.contents_area(id, place, window, cx),
+            ],
+            (None, Tab::Settings) => vec![
+                self.server_tabs(id, tab, cx).into_any_element(),
+                self.own_settings(id, window, cx),
+            ],
         };
         div()
             .flex_1()
@@ -93,8 +107,7 @@ impl Shell {
             .flex_col()
             .child(head)
             .child(line)
-            .child(self.server_tabs(id, tab, cx))
-            .child(below)
+            .children(below)
             .into_any_element()
     }
 
@@ -345,12 +358,14 @@ impl Shell {
     }
 
     fn server_tabs(&self, id: &Id, now: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let pack = self.shown(cx).of.get(id).and_then(|of| of.pack.as_ref());
+        let of = self.shown(cx).of.get(id);
+        let pack = of.and_then(|of| of.pack.as_ref());
         let items = Tab::ALL.map(|tab| match tab {
             Tab::Content(place) => {
                 let count = pack.map(|pack| {
                     let of_it = pack.files.iter().filter(|file| file.place == place);
-                    of_it.count() as u32
+                    let mine = of.map_or(0, |of| of.mine.of(place).count());
+                    (of_it.count() + mine) as u32
                 });
                 TabItem::new(name_of(place)).count(count)
             }
@@ -358,17 +373,27 @@ impl Shell {
         });
         let at = Tab::ALL.iter().position(|tab| *tab == now).unwrap_or(0);
         let launcher = self.launcher.clone();
+        let add = match now {
+            Tab::Content(place) => Some(self.adding_buttons(id, place, cx)),
+            Tab::Settings => None,
+        };
         div()
+            .flex()
             .flex_none()
+            .items_center()
+            .gap(size::CONTROL_GAP)
             .h(size::CONTROL)
             .mb(size::CONTENT_TABS_BELOW)
             .child(
-                tabs("server-tabs", &items, at)
-                    .name("콘텐츠와 설정")
-                    .on_select(move |at, _, cx| {
-                        launcher.update(cx, |launcher, cx| launcher.choose(Tab::ALL[at], cx));
-                    }),
+                div().flex_1().min_w_0().child(
+                    tabs("server-tabs", &items, at)
+                        .name("콘텐츠와 설정")
+                        .on_select(move |at, _, cx| {
+                            launcher.update(cx, |launcher, cx| launcher.choose(Tab::ALL[at], cx));
+                        }),
+                ),
             )
+            .children(add)
     }
 }
 

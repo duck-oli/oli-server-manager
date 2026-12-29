@@ -1954,3 +1954,174 @@ async fn a_press_on_an_old_button_elsewhere_gives_up_what_waits_for_the_sign_in(
     world.rest().await;
     assert_eq!(world.now().doing, None);
 }
+
+// The friend's own.
+
+fn found(project: &str) -> mcsm_core::content::modrinth::Found {
+    mcsm_core::content::modrinth::Found {
+        project: project.into(),
+        slug: project.into(),
+        title: project.into(),
+        author: String::new(),
+        description: String::new(),
+        categories: Vec::new(),
+        loaders: Vec::new(),
+        games: Vec::new(),
+        downloads: 0,
+        modified: std::time::SystemTime::UNIX_EPOCH,
+        icon: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mod_of_ones_own_is_told_and_taken_back_once() {
+    let world = world().await;
+    let files = vec![PathBuf::from("X:/from/map.jar")];
+    let (put, number) = world
+        .work
+        .put_mine(&id("lab"), Place::Mod, files.clone())
+        .await;
+    assert_eq!(put, files);
+    let last = world.now().notices.last().cloned().unwrap();
+    assert_eq!((&*last.text, last.back), ("map.jar을 넣었습니다", number));
+    assert!(world.now().of[&id("lab")].mine.has_mods_on());
+    world.fake.took();
+    world.work.take_back(number.unwrap() + 1);
+    world.work.take_back(number.unwrap());
+    world.work.take_back(number.unwrap());
+    world.rest().await;
+    let backs = world.fake.took();
+    assert_eq!(backs.iter().filter(|call| *call == "mine back").count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_last_change_is_taken_back() {
+    let world = world().await;
+    let files = |name: &str| vec![PathBuf::from(name)];
+    let lab = id("lab");
+    let first = world.work.put_mine(&lab, Place::Mod, files("a.jar"));
+    let first = first.await.1.unwrap();
+    world.work.take_out_mine(&id("lab"), Place::Mod, "a.jar");
+    world.rest().await;
+    let last = world.now().notices.last().cloned().unwrap();
+    assert_eq!(last.text, "a.jar을 뺐습니다");
+    assert_ne!(last.back, Some(first));
+    world.fake.took();
+    world.work.take_back(first);
+    world.rest().await;
+    assert!(!world.fake.took().contains(&"mine back".to_string()));
+    world.work.take_back(last.back.unwrap());
+    world.called("mine back").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_changed_under_a_game_is_said_to_count_from_the_next() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+    })
+    .await;
+    world.plays("lab").await;
+    world.fake.told(|told| told.waits = true);
+    world.work.turn_mine(&id("lab"), Place::Mod, "a.jar", false);
+    world.rest().await;
+    assert_eq!(world.notices(), ["다음 플레이부터 적용됩니다"]);
+    assert!(!world.now().of[&id("lab")].mine.files[0].on, "as asked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_without_a_loader_gets_fabric_for_a_mod_of_ones_own() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into(), "oak".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+    })
+    .await;
+    world.plays("lab").await;
+    world.ends(Ended::Fine).await;
+    world.work.turn_all(&id("lab"), Place::Mod, false);
+    world.rest().await;
+    world.plays("lab").await;
+    let loaders = world.fake.told(|told| told.loaders.clone());
+    assert_eq!(loaders, [Some(mcsm_link::LoaderKind::Fabric), None]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mod_that_is_turned_while_the_game_is_made_ready_makes_it_ready_anew() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+        told.mine.all_off = vec![Place::Mod];
+    })
+    .await;
+    world.fake.hold("ready");
+    world.press("lab");
+    world.called("ready lab").await;
+    world.work.turn_all(&id("lab"), Place::Mod, true);
+    world.rest().await;
+    world.fake.let_on();
+    world.called("go oli_friend").await;
+    let loaders = world.fake.told(|told| told.loaders.clone());
+    assert_eq!(loaders, [None, Some(mcsm_link::LoaderKind::Fabric)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_an_error_it_is_played_without_ones_own_mods_which_all_stay() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+    })
+    .await;
+    world.plays("lab").await;
+    world.ends(Ended::Failed { report: None }).await;
+    assert_eq!(world.line("lab").acts.first(), Some(&Act::PlayWithout));
+    world.fake.took();
+    world.work.act(&id("lab"), &Act::PlayWithout);
+    world.called("go oli_friend").await;
+    let calls = world.fake.took();
+    assert_eq!(calls[0], "mine all false");
+    let mine = &world.now().of[&id("lab")].mine;
+    assert!(mine.is_all_off(Place::Mod) && mine.files[0].on);
+    // Without one that is on there is nothing to be left out.
+    world.game(|look| look.window = true);
+    world.until(|shown| shown.plays(&id("lab"))).await;
+    world.ends(Ended::Failed { report: None }).await;
+    assert!(!world.line("lab").acts.contains(&Act::PlayWithout));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_found_is_put_in_and_what_stands_in_its_way_is_told() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into()];
+    })
+    .await;
+    let put = |project: &str| {
+        let work = &world.work;
+        work.put_found(&id("lab"), Place::Mod, &found(project));
+    };
+    world.fake.hold("fetch");
+    put("map");
+    world.called("fetch map").await;
+    let adding = world.now().of[&id("lab")].adding.clone();
+    assert_eq!(adding.as_deref(), Some("map"));
+    put("other");
+    world.fake.let_on();
+    world.called("mine put map.jar").await;
+    world.rest().await;
+    assert!(!world.fake.calls().contains(&"fetch other".to_string()));
+    assert_eq!(world.now().of[&id("lab")].adding, None);
+    assert_eq!(world.notices(), ["map.jar을 넣었습니다"]);
+
+    put("nothing");
+    world.rest().await;
+    let last = world.notices().pop().unwrap();
+    assert_eq!(last, "nothing: 이 서버에 맞는 것이 없습니다");
+    world.fake.told(|told| {
+        let refuse = || mcsm_core::Error::Offline.into();
+        told.refusals.insert("fetch", Box::new(refuse));
+    });
+    put("map");
+    world.rest().await;
+    let last = world.notices().pop().unwrap();
+    assert_eq!(last, "Modrinth에 연결할 수 없습니다");
+    assert_eq!(world.now().of[&id("lab")].adding, None);
+}

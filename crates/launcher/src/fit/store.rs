@@ -291,7 +291,7 @@ pub(super) fn take(store: &Path, from: &Path, wanted: &[(u64, Sha512)]) -> Resul
 /// Makes at `to`, where nothing is, a copy of the file at `from`, which has
 /// this hash, written when that was. It never writes into a file that is there,
 /// and what it made is not left if it is not that file.
-pub(super) fn copy_new(from: &Path, to: &Path, sha512: &Sha512) -> Result<()> {
+pub(crate) fn copy_new(from: &Path, to: &Path, sha512: &Sha512) -> Result<()> {
     if let Some(above) = to.parent() {
         std::fs::create_dir_all(above).map_err(failed(above))?;
     }

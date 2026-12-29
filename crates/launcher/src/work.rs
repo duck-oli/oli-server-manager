@@ -15,8 +15,16 @@ use std::{
 };
 
 use async_trait::async_trait;
-use mcsm_core::install::{Progress, Step as Stage};
+use mcsm_core::{
+    content::modrinth::{Found, Page, Query},
+    install::{Progress, Step as Stage},
+    web_files::{WebFile, gone_of, watch_folder},
+};
 use mcsm_link::{Invite, NetError, Pack, Place, ServerCard, State as Runs};
+use mcsm_ui::{
+    find::{Finds, Fut},
+    web::Downloads,
+};
 use tokio::{
     runtime::Handle,
     sync::{
@@ -35,9 +43,10 @@ use crate::{
     choices::Choices,
     desk::{Desk, Moved},
     fit::{self, Ask, Plan},
-    hands::{self, Hands, Look, Site, lock, same},
-    line::{Act, Big, NOT_KEPT, first_by_hand, line, to},
+    hands::{self, Got, Hands, Look, Site, Wanted, lock, same},
+    line::{Act, Big, NOT_KEPT, first_by_hand, line, to, with},
     logs::Ran,
+    own::{Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
         Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Own,
@@ -75,6 +84,8 @@ const RATE: Duration = Duration::from_secs(3);
 /// How long what is stopped at the end is waited for.
 const END: Duration = Duration::from_secs(2);
 const NOTICES: usize = 8;
+const LATER: &str = "다음 플레이부터 적용됩니다";
+const NOT_PUT: &str = "넣지 못했습니다";
 
 const PROFILE: &str = "https://www.minecraft.net/msaprofile";
 const XBOX: &str = "https://www.xbox.com/";
@@ -133,6 +144,8 @@ struct State {
     hidden: HashMap<[u8; 32], u64>,
     /// The servers whose folder is on its way to the Recycle Bin.
     to_bin: HashSet<Id>,
+    /// How the last change of the friend's own files is taken back, by its number.
+    undo: Option<(u64, Id, Undo)>,
     /// The game of each server that failed last.
     last_games: HashMap<Id, Ran>,
 }
@@ -404,8 +417,161 @@ impl Inner {
         }
     }
 
+    // What the friend has of their own.
+
+    /// Does something with it, and shows what there is then.
+    async fn change_mine(self: &Arc<Self>, id: &Id, change: Change) -> Result<Changed> {
+        let site = self.site(id);
+        let base = self.card(id).as_ref().map(base);
+        let pack = {
+            let shown = self.shown.borrow();
+            shown.of.get(id).and_then(|of| of.pack.clone())
+        };
+        let done = self.hands.mine(&site, base, pack, change).await?;
+        let mut other_game = false;
+        self.change(|shown| {
+            let Some(of) = shown.of.get_mut(id) else {
+                return;
+            };
+            // A later one may have been told of already.
+            if of.mine.number >= done.list.number {
+                return;
+            }
+            other_game = of.mine.has_mods_on() != done.list.has_mods_on();
+            of.mine = done.list.clone();
+            if other_game {
+                // It may start with another loader now.
+                of.sized = None;
+            }
+        });
+        Ok(done)
+    }
+
+    /// The same for what the friend asks for: what came of it is told.
+    async fn do_mine(self: &Arc<Self>, id: &Id, change: Change) -> Option<(Changed, Option<u64>)> {
+        if lock(&self.state).to_bin.contains(id) {
+            return None;
+        }
+        let turns = matches!(change, Change::Turn(..) | Change::All(..));
+        let failed = match change {
+            Change::TakeOut(..) => "빼지 못했습니다",
+            Change::Back(_) => "되돌리지 못했습니다",
+            Change::Put(..) => NOT_PUT,
+            _ => "바꾸지 못했습니다",
+        };
+        let replaces = matches!(change, Change::Put(..) | Change::TakeOut(..));
+        let had_mods = {
+            let shown = self.shown.borrow();
+            shown.of.get(id).is_some_and(|of| of.mine.has_mods_on())
+        };
+        let mut done = match self.change_mine(id, change).await {
+            Ok(done) => done,
+            Err(_) => {
+                tracing::warn!("what the friend has of their own is not changed");
+                self.tell(failed);
+                return None;
+            }
+        };
+        let number = {
+            let mut state = lock(&self.state);
+            if replaces {
+                // The copies of the one before are gone.
+                state.undo = None;
+            }
+            done.undo.take().filter(|_| replaces).map(|undo| {
+                state.number += 1;
+                state.undo = Some((state.number, id.clone(), undo));
+                state.number
+            })
+        };
+        let shown = self.now();
+        let later = done.waits && (shown.plays(id) || shown.does(id));
+        let mut said = done.said();
+        if later && (turns || said.is_none()) {
+            said = Some(LATER.into());
+        }
+        if let Some(text) = said {
+            self.change(|shown| {
+                notice(shown, text, false, None);
+                if let Some(last) = shown.notices.last_mut() {
+                    last.back = number;
+                }
+            });
+        }
+        if had_mods != done.list.has_mods_on() {
+            self.look_at(id);
+        }
+        Some((done, number))
+    }
+
+    async fn put_found(self: &Arc<Self>, id: &Id, place: Place, wanted: Wanted) {
+        let begun = {
+            let mut begun = None;
+            self.change(|shown| {
+                let Some((_, server)) = shown.find(id) else {
+                    return;
+                };
+                let Some(game) = server.card.as_ref().map(base) else {
+                    return;
+                };
+                let Some(of) = shown.of.get_mut(id).filter(|of| of.adding.is_none()) else {
+                    return;
+                };
+                of.adding = Some(wanted.project.clone());
+                begun = Some((game, of.projects(place)));
+            });
+            begun
+        };
+        let Some((game, have)) = begun else {
+            return;
+        };
+        let ids: HashSet<String> = have.keys().cloned().collect();
+        let got = self.hands.fetch(&game, place, &wanted, &ids).await;
+        let title = &wanted.title;
+        match got {
+            // The files are there until they are put in.
+            Ok(Got::Files(files, _folder)) => {
+                self.do_mine(id, Change::Put(place, files)).await;
+            }
+            Ok(Got::Nothing) => self.tell(format!("{title}: 이 서버에 맞는 것이 없습니다")),
+            Ok(Got::Clash(other)) => {
+                let other = have.get(&other).cloned().unwrap_or_default();
+                let other = with(&other, "과", "와");
+                self.tell(format!("{title}: {other} 함께 쓸 수 없습니다"));
+            }
+            Err(error) => {
+                use mcsm_core::Error as Core;
+                self.tell(match error {
+                    Error::Core(Core::Offline | Core::HttpStatus(_) | Core::TooManyRequests) => {
+                        "Modrinth에 연결할 수 없습니다".into()
+                    }
+                    Error::Core(Core::DiskFull { .. }) => "디스크 공간이 모자랍니다".into(),
+                    _ => format!("{title}: 넣지 못했습니다"),
+                });
+            }
+        }
+        self.change(|shown| {
+            if let Some(of) = shown.of.get_mut(id) {
+                of.adding = None;
+            }
+        });
+    }
+
+    /// Plays without the mods of the friend's, which are turned off for that.
+    async fn play_without(self: &Arc<Self>, id: &Id) {
+        let done = self.do_mine(id, Change::All(Place::Mod, false)).await;
+        if done.is_some_and(|(done, _)| !done.list.has_mods_on()) {
+            self.begin(Then {
+                id: id.clone(),
+                plays: true,
+                agreed: None,
+            });
+        }
+    }
+
     /// What is known of a server from the last time.
-    async fn remember(&self, id: &Id) {
+    async fn remember(self: &Arc<Self>, id: &Id) {
+        let _ = self.change_mine(id, Change::Look).await;
         let site = self.site(id);
         let fitted = self.hands.was_fitted(&site).await;
         let pack = self.hands.kept_pack(id).await;
@@ -532,6 +698,8 @@ impl Inner {
     }
 
     async fn look_through(self: &Arc<Self>, id: &Id, number: u64) {
+        let mine = self.change_mine(id, Change::Look).await;
+        let mine = mine.map(|done| done.list).unwrap_or_default();
         let Some(card) = self.card(id) else {
             return;
         };
@@ -586,7 +754,8 @@ impl Inner {
             return;
         }
         let cancel = self.stop.child_token();
-        let sizes = self.hands.sizes(&site, &card, &pack, &cancel).await;
+        let dressed = mine.dress(&card);
+        let sizes = self.hands.sizes(&site, &dressed, &pack, &cancel).await;
         self.found(id, number, |of, now| match (&mut of.files, sizes) {
             // It is looked at anew.
             _ if now.as_ref() != Some(&of_which) => {}
@@ -826,9 +995,12 @@ impl Inner {
 
         // The files of the game are not to be had while one runs.
         let with_game = self.shown.borrow().playing.is_none();
+        let own = or_stop(cancel, self.change_mine(id, Change::Follow)).await?;
+        let own = own.map_err(|error| why(&error, Bytes::default()))?;
+        let dressed = own.list.dress(card);
         let sizes = match with_game {
             true => {
-                let sizes = self.hands.sizes(site, card, pack, cancel);
+                let sizes = self.hands.sizes(site, &dressed, pack, cancel);
                 let sizes = or_stop(cancel, sizes).await?;
                 sizes.map_err(|error| why(&error, Bytes::default()))?
             }
@@ -854,15 +1026,19 @@ impl Inner {
         if fitted.pack_unread {
             return Err(Stop::Failed(Failed::Files));
         }
+        // What the server has by now can be what the friend has, too.
+        let own = or_stop(cancel, self.change_mine(id, Change::Follow)).await?;
+        let own = own.map_err(|error| why(&error, meter.bytes()))?;
+        let dressed = own.list.dress(card);
         if with_game {
             let wrong = |error: Error| why(&error, meter.bytes());
             let (tx, rx) = unbounded_channel();
-            let loader = self.hands.loader(card, tx, cancel);
+            let loader = self.hands.loader(&dressed, tx, cancel);
             let loader = self.hearing(number, &meter, LOADER, rx, loader).await;
             let loader = loader.map_err(wrong)?;
             meter.over(LOADER);
             let (tx, rx) = unbounded_channel();
-            let set = self.hands.ready(site, card, pack, loader, tx, cancel);
+            let set = self.hands.ready(site, &dressed, pack, loader, tx, cancel);
             let set = self.hearing(number, &meter, GAME, rx, set).await;
             let set = set.map_err(wrong)?;
             // It took its time: the server may be off by now, or another.
@@ -871,6 +1047,7 @@ impl Inner {
             };
             if *plays && now.state == Runs::On {
                 self.fetched(number, id, fetches)?;
+                let set = (set, dressed);
                 return self.play(id, site, listed, set, number, cancel).await;
             }
         }
@@ -884,7 +1061,7 @@ impl Inner {
         id: &Id,
         site: &Site,
         listed: &Listed,
-        set: hands::Set,
+        (set, dressed): (hands::Set, ServerCard),
         number: u64,
         cancel: &CancellationToken,
     ) -> Result<Option<Done>, Stop> {
@@ -892,6 +1069,15 @@ impl Inner {
         // From here until the game runs nobody changes what it reads.
         let folder = self.hands.folder(site);
         let turn = or_stop(cancel, fit::turn(&folder)).await?;
+        // A mod of the friend's that was turned meanwhile can take another loader.
+        let is_dressed = {
+            let shown = self.shown.borrow();
+            let of = shown.of.get(id);
+            of.is_some_and(|of| of.mine.dress(&listed.1).loader == dressed.loader)
+        };
+        if !is_dressed {
+            return Ok(None);
+        }
         let session = or_stop(cancel, self.hands.session()).await?;
         let session = session.map_err(Stop::Out)?;
         let Some(now) = self.unchanged(id, listed)? else {
@@ -1597,6 +1783,11 @@ impl Desk for Work {
             Act::PutIn => inner.put_in(id, None),
             Act::OpenFolder => self.open_folder(id),
             Act::Again => self.again(id),
+            Act::PlayWithout => {
+                inner.waits_only_for(id);
+                let id = id.clone();
+                inner.goes_on(|inner| async move { inner.play_without(&id).await });
+            }
             // The window sees to these.
             Act::CannotUpdate
             | Act::AddLink
@@ -1625,7 +1816,67 @@ impl Desk for Work {
         });
         self.0.look_at(id);
         if self.0.now().plays(id) {
-            self.0.tell("다음 플레이부터 적용됩니다");
+            self.0.tell(LATER);
+        }
+    }
+
+    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool) {
+        self.do_mine(id, Change::Turn(place, name.to_string(), on));
+    }
+
+    fn turn_all(&self, id: &Id, place: Place, on: bool) {
+        self.do_mine(id, Change::All(place, on));
+    }
+
+    async fn put_mine(
+        &self,
+        id: &Id,
+        place: Place,
+        files: Vec<PathBuf>,
+    ) -> (Vec<PathBuf>, Option<u64>) {
+        let (inner, id) = (self.0.clone(), id.clone());
+        let put = self.0.handle.spawn(async move {
+            let new = files.iter().map(|file| New {
+                file: file.clone(),
+                name: name_of(file),
+                known: None,
+                along: false,
+            });
+            let change = Change::Put(place, new.collect());
+            let Some((done, number)) = inner.do_mine(&id, change).await else {
+                return (Vec::new(), None);
+            };
+            let refused = |file: &PathBuf| {
+                let name = name_of(file);
+                done.refused.iter().any(|(one, _)| *one == name)
+            };
+            (
+                files.into_iter().filter(|file| !refused(file)).collect(),
+                number,
+            )
+        });
+        put.await.unwrap_or_default()
+    }
+
+    fn put_found(&self, id: &Id, place: Place, hit: &Found) {
+        let wanted = Wanted {
+            project: hit.project.clone(),
+            slug: hit.slug.clone(),
+            title: hit.title.clone(),
+        };
+        let id = id.clone();
+        self.0
+            .goes_on(|inner| async move { inner.put_found(&id, place, wanted).await });
+    }
+
+    fn take_out_mine(&self, id: &Id, place: Place, name: &str) {
+        self.do_mine(id, Change::TakeOut(place, name.to_string()));
+    }
+
+    fn take_back(&self, number: u64) {
+        let undo = lock(&self.0.state).undo.take_if(|(of, ..)| *of == number);
+        if let Some((_, id, undo)) = undo {
+            self.do_mine(&id, Change::Back(undo));
         }
     }
 
@@ -1777,7 +2028,61 @@ impl Desk for Work {
     }
 }
 
+impl Finds for Work {
+    fn search(&self, query: Query) -> Fut<mcsm_core::Result<Page>> {
+        let hands = self.0.hands.clone();
+        self.answer(async move { hands.search(&query).await })
+    }
+
+    fn picture(&self, url: String) -> Fut<mcsm_core::Result<Vec<u8>>> {
+        let hands = self.0.hands.clone();
+        self.answer(async move { hands.picture(&url).await })
+    }
+}
+
+impl Downloads for Work {
+    fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
+        let (tell, told) = watch::channel(Vec::new());
+        let hands = self.0.hands.clone();
+        self.0
+            .goes_on(|_| watch_folder(move || hands.downloads(), tell));
+        told
+    }
+
+    fn gone(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        let gone = self.0.handle.spawn_blocking(move || gone_of(files));
+        Box::pin(async move { gone.await.unwrap_or_default() })
+    }
+}
+
+/// Ends a task that nobody waits for any more.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Work {
+    /// What comes of `work`, which runs here and is waited for by the window.
+    fn answer<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = mcsm_core::Result<T>> + Send + 'static,
+    ) -> Fut<mcsm_core::Result<T>> {
+        let mut work = AbortOnDrop(self.0.handle.spawn(work));
+        Box::pin(async move {
+            let done = (&mut work.0).await;
+            done.unwrap_or(Err(mcsm_core::Error::Cancelled))
+        })
+    }
+
+    fn do_mine(&self, id: &Id, change: Change) {
+        let id = id.clone();
+        self.0
+            .goes_on(|inner| async move { _ = inner.do_mine(&id, change).await });
+    }
+
     /// Tries what the line says did not work.
     fn again(&self, id: &Id) {
         let inner = &self.0;
@@ -1818,6 +2123,11 @@ impl Work {
     }
 }
 
+fn name_of(file: &std::path::Path) -> String {
+    let name = file.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
 /// Which game each server has, as far as its manager says it now.
 fn bases(shown: &Shown) -> HashMap<Id, Base> {
     let all = shown.servers();
@@ -1853,6 +2163,7 @@ fn notice(shown: &mut Shown, text: String, front: bool, open: Option<Goto>) {
         text,
         front,
         open,
+        back: None,
     });
     if shown.notices.len() > NOTICES {
         shown.notices.remove(0);

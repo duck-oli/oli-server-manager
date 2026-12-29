@@ -349,7 +349,7 @@ fn put_aside(minecraft: &Path, way: &Path) -> Result<()> {
 
 /// Renames a file in its folder, never over something that is there, which the
 /// standard library does.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     // In its long form, so that a long way is no hindrance.
     let folder = std::fs::canonicalize(from.parent().expect("it is in a folder"))?;
     let wide = |file: &Path| -> Vec<u16> {

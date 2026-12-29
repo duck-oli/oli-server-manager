@@ -24,22 +24,22 @@ use crate::Result;
 const OTHER_NAMES: u32 = 9;
 
 /// What a folder has right in it, by the names as Windows compares them.
-pub(super) type Listing = HashMap<String, Entry>;
+pub(crate) type Listing = HashMap<String, Entry>;
 
-pub(super) struct Entry {
+pub(crate) struct Entry {
     /// As it is spelled on the disk.
-    pub(super) name: String,
-    pub(super) meta: Metadata,
+    pub(crate) name: String,
+    pub(crate) meta: Metadata,
 }
 
 impl Entry {
-    pub(super) fn is_file(&self) -> bool {
+    pub(crate) fn is_file(&self) -> bool {
         self.meta.is_file() && !is_link(&self.meta)
     }
 }
 
 /// What is in the folder `dir`, which is no link. Nothing if it is not there.
-pub(super) fn listing(dir: &Path) -> Result<Listing> {
+pub(crate) fn listing(dir: &Path) -> Result<Listing> {
     let mut found = Listing::new();
     if !plain_folder(dir)? {
         return Ok(found);
@@ -339,7 +339,9 @@ fn of_pack(
         .collect();
     // What is off there and was not turned off by the app, the friend turned
     // off: by its name, and by what it calls itself.
-    let by_app: HashSet<String> = record.turned_off.iter().map(|one| key(&one.now)).collect();
+    let mut by_app: HashSet<String> = record.turned_off.iter().map(|one| key(&one.now)).collect();
+    // Nor does a file of their own that they turned off on the page of the server.
+    by_app.extend(crate::own::off_here(game));
     let off = |entry: &&Entry| {
         let ending = entry.name.len().checked_sub(OFF.len());
         let ending = ending.and_then(|at| entry.name.get(at..));

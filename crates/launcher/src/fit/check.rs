@@ -43,7 +43,7 @@ fn place_of(file: &File) -> String {
 }
 
 /// The folder of the game that the files of a kind are in.
-pub(super) fn folder_of(place: Place) -> &'static str {
+pub(crate) fn folder_of(place: Place) -> &'static str {
     match place {
         Place::Mod => "mods",
         Place::ResourcePack => "resourcepacks",

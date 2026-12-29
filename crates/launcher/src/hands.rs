@@ -4,6 +4,7 @@
 
 use std::{
     any::Any,
+    collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -12,15 +13,20 @@ use std::{
 
 use async_trait::async_trait;
 use mcsm_core::{
-    content::{Sha512, sha512_of},
-    http::Http,
+    content::{
+        Chosen, Fit, Sha512, choose_for_player,
+        icons::Icons,
+        modrinth::{Modrinth, Page, Query, Version},
+        sha512_of, within,
+    },
+    http::{Artifact, Hash, Http},
     install::Progress,
     ping::ping,
     run::split_args,
     store::{read_up_to, write_atomic},
     web_files::{Watching, downloads_folder},
 };
-use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, ServerCard};
+use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, Place, ServerCard};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -45,9 +51,10 @@ use crate::{
     game::Ready,
     loaders::LoaderVersion,
     logs::{self, Listen, Ran},
+    own::{self, Change, Done, New},
     paths::Paths,
     play::{Play, Sizes, Wish},
-    shown::{Id, Own},
+    shown::{Base, Id, Own},
     start::{Ended, Running},
 };
 
@@ -97,6 +104,24 @@ pub trait Runs: Send {
 pub struct Came {
     pub path: PathBuf,
     pub size: u64,
+}
+
+/// A project of Modrinth's as it was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+}
+
+/// What a project of Modrinth's comes to for the game of a server.
+pub enum Got {
+    /// The files, in a folder that goes with this.
+    Files(Vec<New>, Box<dyn Any + Send>),
+    /// It has nothing that fits, or something it needs has not.
+    Nothing,
+    /// It does not go together with this project.
+    Clash(String),
 }
 
 /// Tells what came into the folder of downloads since it was made.
@@ -164,6 +189,30 @@ pub trait Hands: Send + Sync + 'static {
     /// The game that was started before the launcher was, and the folder it runs in.
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)>;
 
+    /// Does something with what the friend has of their own for a server, whose game is
+    /// `base` if that is known, and tells what they have then.
+    async fn mine(
+        &self,
+        site: &Site,
+        base: Option<Base>,
+        pack: Option<Arc<Pack>>,
+        change: Change,
+    ) -> Result<Done>;
+    /// Fetches a project of Modrinth's for the game `base`, and what it needs beside
+    /// `have`.
+    async fn fetch(
+        &self,
+        base: &Base,
+        place: Place,
+        project: &Wanted,
+        have: &HashSet<String>,
+    ) -> Result<Got>;
+    async fn search(&self, query: &Query) -> mcsm_core::Result<Page>;
+    /// A picture of what was found.
+    async fn picture(&self, url: &str) -> mcsm_core::Result<Vec<u8>>;
+    /// The folder of downloads.
+    fn downloads(&self) -> Option<PathBuf>;
+
     /// What of a game that ended is shown to the friend.
     async fn log(&self, ran: Ran) -> String;
     /// Sends the folder of the game to the Recycle Bin and forgets what was in it, unless
@@ -186,6 +235,8 @@ pub struct Real {
     pub friends: Friends,
     pub play: Arc<Play>,
     pub http: Arc<Http>,
+    pub modrinth: Arc<Modrinth>,
+    pub icons: Arc<Icons>,
     pub paths: Paths,
     /// The `.minecraft` of the official launcher, which is only read.
     pub minecraft: Option<PathBuf>,
@@ -199,11 +250,15 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 impl Real {
     pub fn new(account: Arc<Account>, friends: Friends, paths: &Paths) -> Result<Real> {
         let theirs = std::env::var_os("APPDATA").map(|it| PathBuf::from(it).join(".minecraft"));
+        let http = Arc::new(Http::new(&paths.core())?);
+        own::drop_kept(&paths.state);
         Ok(Real {
             account,
             friends,
             play: Arc::new(Play::new(paths)?),
-            http: Arc::new(Http::new(&paths.core())?),
+            modrinth: Arc::new(Modrinth::new(http.clone())),
+            icons: Arc::default(),
+            http,
             paths: paths.clone(),
             minecraft: theirs.filter(|folder| folder.is_absolute() && folder.is_dir()),
         })
@@ -227,6 +282,58 @@ impl Real {
         game.off.clone_from(&site.own.off);
         game.minecraft.clone_from(&self.minecraft);
         Ok(game)
+    }
+
+    /// Which versions of Modrinth's the files are, by their hashes. Those of which it
+    /// says nothing are left as they are.
+    async fn recognise(&self, place: Place, mut files: Vec<New>) -> Vec<New> {
+        let paths: Vec<Option<PathBuf>> = files
+            .iter()
+            .map(|new| {
+                let is_asked = new.known.is_none() && own::is_named_as(place, &new.name);
+                is_asked.then(|| new.file.clone())
+            })
+            .collect();
+        let hashes = blocking(move || {
+            let hash = |path: Option<PathBuf>| sha512_of(&path?).ok();
+            paths.into_iter().map(hash).collect::<Vec<_>>()
+        });
+        let hashes = hashes.await.unwrap_or_default();
+        let asked: Vec<Sha512> = hashes.iter().flatten().copied().collect();
+        if asked.is_empty() {
+            return files;
+        }
+        let versions = within(self.modrinth.by_hashes(&asked)).await;
+        let versions = versions.unwrap_or_default();
+        let ids: Vec<String> = versions.values().map(|one| one.project.clone()).collect();
+        if ids.is_empty() {
+            return files;
+        }
+        let projects = within(self.modrinth.projects(&ids)).await;
+        let projects = projects.unwrap_or_default();
+        for (new, sha512) in files.iter_mut().zip(hashes) {
+            let version = sha512.and_then(|sha512| versions.get(&sha512));
+            let Some(version) = version else { continue };
+            let project = projects.iter().find(|one| one.id == version.project);
+            new.known = project.map(|project| {
+                let (title, slug) = (project.title.clone(), project.slug.clone());
+                (title, slug, version.clone())
+            });
+        }
+        files
+    }
+
+    async fn download(&self, version: &Version, to: &Path) -> Result<()> {
+        let file = version.main_file().ok_or(mcsm_core::Error::NotContent)?;
+        let artifact = Artifact {
+            url: file.url.clone(),
+            file_name: file.name.clone(),
+            hash: Some(Hash::Sha512(file.sha512.hex())),
+            size: Some(file.size),
+        };
+        // It ends with who waits for it.
+        let (on, cancel) = (|_, _| {}, CancellationToken::new());
+        Ok(self.http.download(&artifact, to, &on, &cancel).await?)
     }
 
     /// Where the list of a server is kept. Its name has only the start of the number of
@@ -294,6 +401,18 @@ fn wish<'a>(
 fn options(own: &Own) -> Option<Vec<String>> {
     // What cannot be split is not taken when it is typed.
     own.jvm.as_deref().and_then(|text| split_args(text).ok())
+}
+
+/// Sends it to the Recycle Bin. It only ever goes there: what the bin does not take
+/// stays.
+fn to_bin(what: &Path) -> Result<()> {
+    match what.try_exists() {
+        Ok(false) => Ok(()),
+        _ => trash::delete(what).map_err(|_| {
+            let name = String::new();
+            mcsm_core::Error::NoRecycleBin { name }.into()
+        }),
+    }
 }
 
 struct Started {
@@ -500,19 +619,94 @@ impl Hands for Real {
         Some((folder, Box::new(Started::new(running))))
     }
 
+    async fn mine(
+        &self,
+        site: &Site,
+        base: Option<Base>,
+        pack: Option<Arc<Pack>>,
+        change: Change,
+    ) -> Result<Done> {
+        let game = self.game(site)?;
+        let change = match change {
+            Change::Put(place, files) => Change::Put(place, self.recognise(place, files).await),
+            change => change,
+        };
+        // What the friend does is not to wait for files that are being fetched.
+        let turn = match change {
+            Change::Follow => Some(fit::turn(&game.folder).await),
+            _ => fit::turn_now(&game.folder),
+        };
+        let done = blocking(move || {
+            let can_follow = turn.is_some() && !game.outside.runs(&game.folder);
+            let (base, pack) = (base.as_ref(), pack.as_deref());
+            let done = own::change(&game, base, pack, change, can_follow, &to_bin);
+            drop(turn);
+            done
+        });
+        done.await.unwrap_or(Err(Error::Closed))
+    }
+
+    async fn fetch(
+        &self,
+        base: &Base,
+        place: Place,
+        project: &Wanted,
+        have: &HashSet<String>,
+    ) -> Result<Got> {
+        let fit: Fit = own::fit_of(place, base);
+        let Wanted {
+            project,
+            slug,
+            title,
+        } = project;
+        let chosen = choose_for_player(&self.modrinth, &fit, project, title, have).await?;
+        let versions = match chosen {
+            Chosen::These(versions) => versions,
+            Chosen::Nothing => return Ok(Got::Nothing),
+            Chosen::Clash(project) => return Ok(Got::Clash(project)),
+        };
+        let mut into = tempfile::Builder::new();
+        let folder = into.prefix("own-").tempdir_in(&self.paths.tmp);
+        let folder = folder.map_err(fit::failed(&self.paths.tmp))?;
+        let mut files = Vec::new();
+        for (at, (title, version)) in versions.into_iter().enumerate() {
+            let name = version.main_file().map(|file| file.name.clone());
+            let name = name.ok_or(mcsm_core::Error::NotContent)?;
+            // Two of them can have one name.
+            let file = folder.path().join(at.to_string());
+            self.download(&version, &file).await?;
+            let slug = if at == 0 { slug } else { &version.project };
+            files.push(New {
+                file,
+                name,
+                known: Some((title, slug.clone(), version)),
+                along: at > 0,
+            });
+        }
+        Ok(Got::Files(files, Box::new(folder)))
+    }
+
+    async fn search(&self, query: &Query) -> mcsm_core::Result<Page> {
+        self.modrinth.search(query).await
+    }
+
+    async fn picture(&self, url: &str) -> mcsm_core::Result<Vec<u8>> {
+        let folder = self.paths.cache.join("icons");
+        let folder = move || Some(folder.clone());
+        self.icons
+            .icon(&self.modrinth, &self.http, folder, url)
+            .await
+    }
+
+    fn downloads(&self) -> Option<PathBuf> {
+        downloads_folder()
+    }
+
     async fn log(&self, ran: Ran) -> String {
         blocking(move || logs::read(&ran)).await.unwrap_or_default()
     }
 
     async fn to_bin(&self, site: &Site) -> Result<()> {
-        let to_bin = |folder: &Path| match folder.try_exists() {
-            Ok(false) => Ok(()),
-            // It only ever goes there: what the bin does not take stays.
-            _ => trash::delete(folder).map_err(|_| {
-                let name = String::new();
-                mcsm_core::Error::NoRecycleBin { name }.into()
-            }),
-        };
         fit::take_away(&self.game(site)?, to_bin).await
     }
 

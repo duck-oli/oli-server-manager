@@ -20,7 +20,7 @@
 //! mods off, and on again once the server has it no longer. The record says that
 //! the app did it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -65,6 +65,11 @@ static PLACES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(AT_A_TIME))
 /// from when the file has its place among those that come.
 const IDLE: Duration = Duration::from_secs(30);
 
+pub(crate) use check::folder_of;
+pub(crate) use look::{Entry, listing};
+pub(crate) use record::{is_link, written};
+pub(crate) use store::copy_new;
+
 /// The turns of the game folders, by their paths as Windows compares them.
 static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
@@ -77,12 +82,18 @@ pub struct Turn(#[expect(dead_code, reason = "kept, not read")] OwnedMutexGuard<
 
 /// Waits for the turn of the game folder.
 pub async fn turn(folder: &Path) -> Turn {
-    let one = {
-        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-        let name = key(&folder.to_string_lossy());
-        turns.entry(name).or_default().clone()
-    };
-    Turn(one.lock_owned().await)
+    Turn(turn_of(folder).lock_owned().await)
+}
+
+/// The turn of the game folder if nobody has it now.
+pub(crate) fn turn_now(folder: &Path) -> Option<Turn> {
+    turn_of(folder).try_lock_owned().ok().map(Turn)
+}
+
+fn turn_of(folder: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let name = key(&folder.to_string_lossy());
+    turns.entry(name).or_default().clone()
 }
 
 /// How far a download is: the bytes so far and all of them, if known.
@@ -325,6 +336,39 @@ pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<Fitt
     .await
 }
 
+/// What of the folder of a game is the app's. All else in it is the friend's.
+#[derive(Default)]
+pub(crate) struct Laid {
+    /// The places of the files of the server, as Windows compares names.
+    pub(crate) ours: HashSet<String>,
+    /// What the mods of the server call themselves.
+    pub(crate) ids: HashSet<String>,
+    /// The mods of the friend's that the app turned off, as the server has them: what
+    /// each was called, by the place it has now.
+    pub(crate) turned_off: HashMap<String, String>,
+}
+
+/// Reads what the app noted of the folder. Refused where that is of another game.
+pub(crate) fn laid(game: &Game) -> Result<Laid> {
+    let Some(record) = record::read(game)? else {
+        return Ok(Laid::default());
+    };
+    let mut laid = Laid::default();
+    // While an exchange is under way, or was broken off, both count: nothing of the
+    // server's is taken for the friend's.
+    let coming = record.coming.map(|coming| coming.state);
+    for state in [record.now].into_iter().chain(coming) {
+        for ours in state.ours {
+            laid.ours.insert(key(&ours.at));
+            laid.ids.extend(ours.mod_id);
+        }
+        let turned = state.turned_off.into_iter();
+        laid.turned_off
+            .extend(turned.map(|one| (key(&one.now), one.was)));
+    }
+    Ok(laid)
+}
+
 /// Whether something was fitted for this game once. Reads the disk.
 pub fn was_fitted(game: &Game) -> bool {
     record::read(game).is_ok_and(|record| record.is_some())
@@ -347,6 +391,7 @@ pub async fn take_away(
             }
             record::read(&game)?;
             to_bin(&game.folder)?;
+            crate::own::forget(&game);
             record::forget(&game)
         })
         .await
@@ -517,7 +562,7 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
 }
 
 /// A place in the folder of the game, as Windows compares names.
-fn key(at: &str) -> String {
+pub(crate) fn key(at: &str) -> String {
     mcsm_link::folded_name(at)
 }
 
@@ -528,7 +573,7 @@ fn path_of(folder: &Path, at: &str) -> PathBuf {
 }
 
 /// The error for something of the disk that could not be read or written.
-fn failed(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + use<> {
+pub(crate) fn failed(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + use<> {
     let path = path.to_path_buf();
     |source| match source.kind() {
         std::io::ErrorKind::StorageFull => CoreError::DiskFull { need: None },

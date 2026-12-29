@@ -4,13 +4,14 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
-use mcsm_link::{Loader, Pack, Place, State};
+use mcsm_link::{Loader, Pack, Place, Source, State};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     account::{Out, Player},
     backend::{Manager, Server},
     fit::{Ask, Plan},
+    own::List,
 };
 
 /// A server among all there are: ids of two managers can be the same.
@@ -205,6 +206,10 @@ pub struct Of {
     pub hand: Option<Hand>,
     /// Where its game is.
     pub folder: PathBuf,
+    /// What the friend put in.
+    pub mine: List,
+    /// The project of Modrinth's that is being put in.
+    pub adding: Option<String>,
     /// What a game takes beside the files of the server, and which one that is.
     pub sized: Option<(Base, u64)>,
 }
@@ -219,6 +224,8 @@ pub struct Notice {
     pub front: bool,
     /// The server or home that is opened with it.
     pub open: Option<Goto>,
+    /// What it tells of can be taken back once, by this number.
+    pub back: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +353,25 @@ impl Shown {
 
     pub fn does(&self, id: &Id) -> bool {
         self.doing.as_ref().is_some_and(|one| one.id == *id)
+    }
+}
+
+impl Of {
+    /// The projects of Modrinth's that the server or the friend has here, with their
+    /// titles.
+    pub fn projects(&self, place: Place) -> HashMap<String, String> {
+        let files = self.pack.iter().flat_map(|pack| &pack.files);
+        let of_server =
+            files
+                .filter(|file| file.place == place)
+                .filter_map(|file| match &file.from {
+                    Source::Modrinth { project, .. } => Some((project.clone(), file.title.clone())),
+                    _ => None,
+                });
+        let mine = self.mine.of(place);
+        let mine =
+            mine.filter_map(|one| Some((one.project.as_ref()?.id.clone(), one.title.clone())));
+        of_server.chain(mine).collect()
     }
 }
 

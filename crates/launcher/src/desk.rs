@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use mcsm_core::content::modrinth::Found;
 use mcsm_link::{Invite, Place};
+use mcsm_ui::{find::Finds, web::Downloads};
 use tokio::sync::watch;
 
 use crate::{
@@ -27,7 +29,7 @@ pub enum Moved {
 
 /// Nothing here waits, but for what is `async`, and that runs whoever awaits it.
 #[async_trait]
-pub trait Desk: Send + Sync + 'static {
+pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn shown(&self) -> watch::Receiver<Shown>;
 
     /// The page of the server is opened: its files are looked at.
@@ -44,6 +46,26 @@ pub trait Desk: Send + Sync + 'static {
     fn put_in(&self, id: &Id, file: Option<PathBuf>);
     /// Turns something on or off that the game may be without.
     fn turn(&self, id: &Id, place: Place, name: &str, on: bool);
+
+    /// Turns something of the friend's own on or off.
+    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool);
+    /// Turns all of the friend's own on or off at once. Each stays as it is in itself.
+    fn turn_all(&self, id: &Id, place: Place, on: bool);
+    /// Puts in files of the friend's own. Tells which of them were, and the number by
+    /// which that can be taken back.
+    async fn put_mine(
+        &self,
+        id: &Id,
+        place: Place,
+        files: Vec<PathBuf>,
+    ) -> (Vec<PathBuf>, Option<u64>);
+    /// Puts in what was found on Modrinth, with what it needs.
+    fn put_found(&self, id: &Id, place: Place, hit: &Found);
+    /// Sends a file of the friend's own to the Recycle Bin.
+    fn take_out_mine(&self, id: &Id, place: Place, name: &str);
+    /// Takes back what was told with this number. The second time nothing is done.
+    fn take_back(&self, number: u64);
+
     /// `None` for what the manager recommends.
     fn set_memory(&self, id: &Id, mb: Option<u32>);
     fn set_jvm(&self, id: &Id, options: Option<String>);

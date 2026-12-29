@@ -69,6 +69,8 @@ pub enum Act {
     OpenServer(Id),
     CopyLog,
     ShowLog,
+    /// Turns the mods of the friend's off, and plays.
+    PlayWithout,
 }
 
 impl Act {
@@ -91,6 +93,7 @@ impl Act {
             Act::OpenServer(_) => "서버 열기",
             Act::CopyLog => "기록 복사",
             Act::ShowLog => "기록 보기",
+            Act::PlayWithout => "내 모드 끄고 플레이",
         }
     }
 }
@@ -281,8 +284,13 @@ impl At<'_> {
     }
 
     fn what_starts(&self) -> &'static str {
+        let of = self.shown.of.get(self.id);
         let card = self.server.card.as_ref();
-        match card.and_then(|card| card.loader.as_ref()) {
+        let card = card.map(|card| match of {
+            Some(of) => of.mine.dress(card),
+            None => card.clone(),
+        });
+        match card.and_then(|card| card.loader) {
             Some(loader) => match loader.kind {
                 LoaderKind::Fabric => "Fabric",
                 LoaderKind::Quilt => "Quilt",
@@ -573,10 +581,12 @@ impl At<'_> {
         if self.state() != Some(State::On) {
             return None;
         }
-        Some(match self.shown.of.get(self.id)?.failed {
+        let of = self.shown.of.get(self.id)?;
+        let without = of.mine.has_mods_on().then_some(Act::PlayWithout);
+        Some(match of.failed {
             Some(Failed::Crash) => Line::new(Big::Play, "게임이 오류로 끝났습니다")
                 .mark(Mark::Fail)
-                .acts([Act::CopyLog, Act::ShowLog]),
+                .acts(without.into_iter().chain([Act::CopyLog, Act::ShowLog])),
             Some(Failed::Way) => Line::new(Big::Play, NO_WAY)
                 .mark(Mark::Fail)
                 .acts([Act::Again]),

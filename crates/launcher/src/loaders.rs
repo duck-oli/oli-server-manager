@@ -25,6 +25,7 @@ use mcsm_link::{Loader, LoaderKind, is_file_name, is_url_segment};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use self::lay::rename_new;
 use self::lay::{Made, lay};
 pub(crate) use self::version::{MAX_VERSION, inside, maven_path};
 use self::whole::is_whole;

@@ -2,23 +2,42 @@
 //! server and no game. What the friend asks for is shown as if it had begun, and goes no
 //! further.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
 
 use async_trait::async_trait;
 use gpui_kit::Context;
+use mcsm_core::{
+    Error as CoreError,
+    content::modrinth::{Found, Page as Results, Query},
+    web_files::WebFile,
+};
 use mcsm_link::{
     File, Invite, Kind, Loader, LoaderKind, Pack, Place, ServerCard, Source, State, Who,
+};
+use mcsm_ui::{
+    find::{Finds, Fut},
+    web::Downloads,
 };
 use tokio::sync::watch;
 
 use crate::{
     Result,
     account::{Out, Player},
-    app::{Launcher, Page, Tab},
+    app::{Find, Launcher, Page, Tab},
     backend::{Manager, Reach, Server},
     desk::{Desk, Moved},
     fit::{Ask, Plan, Web},
-    line::{Act, Big},
+    hands::lock,
+    line::{Act, Big, with},
+    own::{Bad, Doubt, List, Mine, Project},
     shown::{
         Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Playing,
         Shown, Stage, Step, Update,
@@ -31,6 +50,117 @@ const HOST: [u8; 32] = [1; 32];
 pub struct Demo {
     shown: watch::Sender<Shown>,
     variant: String,
+    number: AtomicU64,
+    /// What there was of a server before the last change, by its number.
+    before: Mutex<Option<(u64, Id, List)>>,
+    /// The folder of downloads, which has nothing new but in one variant.
+    came: watch::Sender<Vec<WebFile>>,
+}
+
+/// A file of the friend's own.
+fn mine(title: &str, number: &str, slug: Option<&str>, on: bool, bad: Option<Bad>) -> Mine {
+    Mine {
+        place: Place::Mod,
+        name: match title.ends_with(".jar") {
+            true => title.into(),
+            false => format!("{title}.jar"),
+        },
+        title: title.into(),
+        number: Some(number.into()),
+        project: slug.map(|slug| Project {
+            id: slug.into(),
+            slug: slug.into(),
+        }),
+        on,
+        bad,
+        doubt: None,
+    }
+}
+
+/// What the friend of the draft put in.
+fn my_mods() -> List {
+    let unsure = Mine {
+        doubt: Some(Doubt::Game("1.21.4".into())),
+        ..mine("Mouse Tweaks", "2.27", Some("mouse-tweaks"), true, None)
+    };
+    List {
+        number: 1,
+        files: vec![
+            mine("미니맵.jar", "25.2", None, true, None),
+            mine("인벤토리 정리.jar", "2.1", None, true, None),
+            mine("AppleSkin", "3.0.6", Some("appleskin"), false, None),
+            unsure,
+            mine(
+                "옛날 지도.jar",
+                "1.4",
+                None,
+                true,
+                Some(Bad::Loader("Forge")),
+            ),
+            mine("Sodium", "0.8.0", Some("sodium"), true, Some(Bad::Server)),
+        ],
+        all_off: Vec::new(),
+    }
+}
+
+/// What the draft finds.
+fn found() -> Vec<Found> {
+    let day = |days: u64| SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+    let one =
+        |title: &str, slug: &str, author: &str, does: &str, tags: &[&str], many, days| Found {
+            project: slug.into(),
+            slug: slug.into(),
+            title: title.into(),
+            author: author.into(),
+            description: does.into(),
+            categories: tags.iter().map(|tag| tag.to_string()).collect(),
+            loaders: vec!["fabric".into()],
+            games: vec!["26.4.1".into()],
+            downloads: many,
+            modified: day(days),
+            icon: None,
+        };
+    let map = "화면 구석에 지도를 보여줍니다";
+    let food = "음식이 채워 주는 양을 보여줍니다";
+    let moves = "인벤토리를 더 편하게 옮깁니다";
+    vec![
+        one(
+            "Xaero’s Minimap",
+            "xaeros-minimap",
+            "xaero96",
+            map,
+            &["adventure", "utility"],
+            120_000_000,
+            3,
+        ),
+        one(
+            "Sodium",
+            "sodium",
+            "jellysquid3",
+            "화면이 더 부드러워집니다",
+            &["optimization"],
+            98_000_000,
+            8,
+        ),
+        one(
+            "AppleSkin",
+            "appleskin",
+            "squeek502",
+            food,
+            &["food", "utility"],
+            74_000_000,
+            15,
+        ),
+        one(
+            "Mouse Tweaks",
+            "mouse-tweaks",
+            "YaLTeR",
+            moves,
+            &["utility"],
+            61_000_000,
+            35,
+        ),
+    ]
 }
 
 fn id(server: &str) -> Id {
@@ -420,6 +550,19 @@ pub const VARIANTS: &[&str] = &[
     "set-aside",
     "none-visible",
     "app-out",
+    "mine",
+    "mine-off",
+    "mine-only",
+    "mine-many",
+    "mine-crash",
+    "find",
+    "find-adding",
+    "find-none",
+    "find-fail",
+    "find-down",
+    "find-web",
+    "find-waiting",
+    "find-came",
 ];
 
 fn of_variant(variant: &str) -> Shown {
@@ -511,6 +654,37 @@ fn of_variant(variant: &str) -> Shown {
         "elsewhere-check" => doing(it, "oak", Step::Checking),
         "elsewhere-start" => doing(it, "oak", Step::Preparing),
         "fetched" => it.fetched = vec![id("lab")],
+        "mine" | "find" | "find-none" | "find-fail" => of(it).mine = my_mods(),
+        "find-web" | "find-waiting" | "find-came" => of(it).mine = my_mods(),
+        "mine-off" => {
+            of(it).mine = my_mods();
+            of(it).mine.all_off = vec![Place::Mod];
+        }
+        "mine-only" => {
+            of(it).mine = my_mods();
+            of(it).pack = Some(pack(Vec::new(), 4096));
+        }
+        "mine-many" => {
+            let server = |at: usize| {
+                let title = format!("Mod {at}");
+                file(&title, "1.0", 1, Place::Mod, modrinth(), at % 3 > 0)
+            };
+            let own = |at: usize| mine(&format!("내 모드 {at}.jar"), "1.0", None, at % 4 > 0, None);
+            of(it).pack = Some(pack((1..=300).map(server).collect(), 6144));
+            of(it).mine.files = (1..=200).map(own).collect();
+        }
+        "mine-crash" => {
+            of(it).mine = my_mods();
+            failed(it, Failed::Crash);
+        }
+        "find-adding" => {
+            of(it).mine = my_mods();
+            of(it).adding = Some("xaeros-minimap".into());
+        }
+        "find-down" => {
+            of(it).mine = my_mods();
+            doing(it, "lab", Step::Fetching(so_much()));
+        }
         "0" => *it = nobody(),
         "set-aside" => {
             *it = nobody();
@@ -545,6 +719,17 @@ impl Demo {
         Demo {
             shown: watch::Sender::new(of_variant(variant)),
             variant: variant.into(),
+            number: AtomicU64::new(1),
+            before: Mutex::default(),
+            came: watch::Sender::new(match variant {
+                "find-came" => vec![WebFile {
+                    path: "BossArena-26.4.1-3.2.jar".into(),
+                    name: "BossArena-26.4.1-3.2.jar".into(),
+                    size: 3 * MB,
+                    page: None,
+                }],
+                _ => Vec::new(),
+            }),
         }
     }
 
@@ -557,6 +742,11 @@ impl Demo {
             "app" | "app-out" | "updated" => launcher.open(Page::Settings, cx),
             "set" => launcher.choose(Tab::Settings, cx),
             "quit" => launcher.quit_requested(cx),
+            "find" | "find-adding" | "find-none" | "find-fail" | "find-down" => {
+                launcher.ask_to_find(Find::Modrinth);
+            }
+            "find-web" => launcher.ask_to_find(Find::CurseForge),
+            "find-waiting" | "find-came" => launcher.ask_to_find(Find::Watching),
             _ => {}
         }
     }
@@ -568,6 +758,10 @@ impl Demo {
 
     /// Tells something once.
     pub fn tell(&self, text: &str, front: bool, open: Option<Goto>) {
+        self.tell_with(text, front, open, None);
+    }
+
+    fn tell_with(&self, text: &str, front: bool, open: Option<Goto>, back: Option<u64>) {
         self.change(|shown| {
             let number = shown.notices.last().map_or(1, |last| last.number + 1);
             shown.notices.push(Notice {
@@ -575,8 +769,20 @@ impl Demo {
                 text: text.into(),
                 front,
                 open,
+                back,
             });
         });
+    }
+
+    /// Changes what the friend has of their own, tells it, and keeps how it was.
+    fn change_mine(&self, id: &Id, said: &str, change: impl FnOnce(&mut Vec<Mine>)) -> u64 {
+        let number = self.number.fetch_add(1, Ordering::SeqCst);
+        self.of(id, |of| {
+            *lock(&self.before) = Some((number, id.clone(), of.mine.clone()));
+            change(&mut of.mine.files);
+        });
+        self.tell_with(said, false, None, Some(number));
+        number
     }
 
     fn of(&self, id: &Id, change: impl FnOnce(&mut Of)) {
@@ -643,6 +849,82 @@ impl Desk for Demo {
                 of.own.off.push((place, name.into()));
             }
         });
+    }
+
+    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool) {
+        self.of(id, |of| {
+            let mut files = of.mine.files.iter_mut();
+            if let Some(one) = files.find(|one| one.place == place && one.name == name) {
+                one.on = on;
+            }
+        });
+    }
+
+    fn turn_all(&self, id: &Id, place: Place, on: bool) {
+        self.of(id, |of| {
+            of.mine.all_off.retain(|one| *one != place);
+            if !on {
+                of.mine.all_off.push(place);
+            }
+        });
+    }
+
+    async fn put_mine(
+        &self,
+        id: &Id,
+        place: Place,
+        files: Vec<PathBuf>,
+    ) -> (Vec<PathBuf>, Option<u64>) {
+        let name = |file: &PathBuf| {
+            let name = file.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        };
+        let names: Vec<String> = files.iter().map(name).collect();
+        let said = format!("{} 넣었습니다", with(&names.join(", "), "을", "를"));
+        let number = self.change_mine(id, &said, |mine| {
+            mine.extend(names.iter().map(|name| Mine {
+                place,
+                name: name.clone(),
+                number: None,
+                ..self::mine(name, "", None, true, None)
+            }));
+        });
+        (files, Some(number))
+    }
+
+    fn put_found(&self, id: &Id, place: Place, hit: &Found) {
+        let said = format!("{} 넣었습니다", with(&hit.title, "을", "를"));
+        self.change_mine(id, &said, |mine| {
+            mine.push(Mine {
+                place,
+                ..self::mine(&hit.title, "1.0", Some(&hit.slug), true, None)
+            });
+        });
+    }
+
+    fn take_out_mine(&self, id: &Id, place: Place, name: &str) {
+        let title = {
+            let shown = self.shown.borrow();
+            let mut files = shown
+                .of
+                .get(id)
+                .into_iter()
+                .flat_map(|of| of.mine.of(place));
+            files
+                .find(|one| one.name == name)
+                .map(|one| one.title.clone())
+        };
+        let said = format!("{} 뺐습니다", with(&title.unwrap_or_default(), "을", "를"));
+        self.change_mine(id, &said, |mine| {
+            mine.retain(|one| one.place != place || one.name != name);
+        });
+    }
+
+    fn take_back(&self, number: u64) {
+        let before = lock(&self.before).take_if(|(of, ..)| *of == number);
+        if let Some((_, id, list)) = before {
+            self.of(&id, |of| of.mine = list);
+        }
     }
 
     fn set_memory(&self, id: &Id, mb: Option<u32>) {
@@ -718,6 +1000,38 @@ impl Desk for Demo {
     }
 }
 
+impl Finds for Demo {
+    fn search(&self, query: Query) -> Fut<mcsm_core::Result<Results>> {
+        let text = query.text.to_lowercase();
+        let mut hits = found();
+        hits.retain(|hit| hit.title.to_lowercase().contains(&text));
+        if self.variant == "find-none" {
+            hits.clear();
+        }
+        Box::pin(future::ready(match self.variant.as_str() {
+            "find-fail" => Err(CoreError::Offline),
+            _ => Ok(Results {
+                total: hits.len() as u32,
+                hits,
+            }),
+        }))
+    }
+
+    fn picture(&self, _: String) -> Fut<mcsm_core::Result<Vec<u8>>> {
+        Box::pin(future::ready(Err(CoreError::Offline)))
+    }
+}
+
+impl Downloads for Demo {
+    fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
+        self.came.subscribe()
+    }
+
+    fn gone(&self, _: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        Box::pin(future::ready(Vec::new()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,8 +1057,12 @@ mod tests {
                 "updated",
                 "fetched",
                 "relayed",
+                "mine",
+                "mine-off",
+                "mine-only",
+                "mine-many",
             ];
-            !elsewhere.contains(variant)
+            !elsewhere.contains(variant) && !variant.starts_with("find")
         };
         let mut seen: Vec<(crate::line::Line, &str)> = Vec::new();
         for variant in VARIANTS.iter().filter(own_page) {
