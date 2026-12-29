@@ -13,8 +13,9 @@ use gpui_kit::{
 };
 use mcsm_core::{layout::Item, metrics::Overview, run::RunState};
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, focus_mark,
-    icon, icon_button, keyed_focus, newcomers, segmented, status_dot, text_input,
+    BtnStyle, Dot, IconName, InputState, MenuAt, Open, Rise as _, Side, Surface, arriving, button,
+    card, focus_mark, icon, icon_button, keyed_focus, menu_area, newcomers, segmented, status_dot,
+    text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
@@ -24,8 +25,7 @@ use crate::{
     pages::{clearing, nothing_found, settings::AskFirst},
     put_off,
     server_menu::{
-        Ended, MenuAt, NameField, Named, Open, Rename, Side, ask_delete, group_menu, menu_area,
-        name_field, server_menu,
+        Ended, NameField, Named, Rename, ask_delete, group_menu, name_field, server_menu,
     },
     shell::{kind_name, lasting, letter, line, state_word},
 };

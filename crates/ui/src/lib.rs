@@ -13,6 +13,7 @@ pub mod find;
 pub mod fonts;
 pub mod icons;
 mod lines;
+pub mod menu;
 pub mod motion;
 pub mod numbers;
 pub mod overlay;
@@ -39,6 +40,7 @@ pub use curve::{BLEND, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use lines::{Clear, clearing, line, nothing_found, pointer_is_back};
+pub use menu::{MenuArea, MenuAt, Open, Side, asks_for_menu, menu_area};
 pub use motion::{
     Glide, Reveal, Rise, arriving, arriving_in, coming_or_going, glide, mix, newcomers, reveal,
     reveal_drawn, turn, usable,
