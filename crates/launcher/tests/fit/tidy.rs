@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use mcsm_launcher::fit::{Had, fit, plan, take_away, tidy};
+use mcsm_launcher::own::{self, Change, New, Turn};
 use mcsm_launcher::paths::Paths;
 use mcsm_link::{Pack, Place};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use super::{NAME, World, hex, job, pack, sha};
+use super::{NAME, World, hex, jar, job, pack, sha};
 
 const NOT_THERE: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\games\two";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -471,4 +472,53 @@ async fn a_file_that_has_another_name_on_the_disk_is_in_use() {
     assert!(file.exists());
     run(&world, Had::default(), 31).await;
     assert!(!file.exists());
+}
+
+/// Neither what the friend put in, nor what a change is taken back by, is of the store.
+#[tokio::test]
+async fn what_the_friend_has_of_their_own_stays_and_can_be_taken_back() {
+    let world = World::new();
+    let list = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    world.fit(&list).await.unwrap();
+    let base = ("1.21.1".to_string(), None);
+    let bin = world.dir.path().join("own-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let to_bin = |file: &Path| {
+        fs::rename(file, bin.join(file.file_name().unwrap())).unwrap();
+        Ok(())
+    };
+    let does = |change| {
+        own::change(
+            &world.game(),
+            Some(&base),
+            None,
+            change,
+            Turn::Ours,
+            &to_bin,
+        )
+        .unwrap()
+    };
+    let new = |name: &str, text: &str| {
+        let file = world.dir.path().join(name);
+        fs::write(&file, jar("mine", text)).unwrap();
+        New {
+            file,
+            name: name.to_string(),
+            known: None,
+            along: false,
+        }
+    };
+    does(Change::Put(Place::Mod, vec![new("old.jar", "1")]));
+    let done = does(Change::Put(Place::Mod, vec![new("new.jar", "2")]));
+    let mods = world.folder().join("mods");
+    assert!(mods.join("new.jar").exists() && !mods.join("old.jar").exists());
+
+    run(&world, Had::default(), 400).await;
+
+    assert!(mods.join("new.jar").exists());
+    let file = store(&world).join(name(b"mod a"));
+    assert!(file.exists() && mods.join("a.jar").exists());
+    let back = does(Change::Back(done.undo.unwrap()));
+    assert!(back.refused.is_empty(), "{:?}", back.refused);
+    assert_eq!(fs::read(mods.join("old.jar")).unwrap(), jar("mine", "1"));
 }

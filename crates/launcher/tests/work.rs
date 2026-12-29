@@ -2373,3 +2373,49 @@ async fn what_was_written_is_over_with_the_work() {
     world.rest().await;
     assert_eq!(world.now().writes, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_launcher_does_not_end_under_a_change_of_ones_own_files() {
+    for change in ["put", "found", "out", "turn", "back"] {
+        let world = world_with(two(), |told| told.mine.files = vec![my_mod("a.jar")]).await;
+        let (lab, a) = (id("lab"), At::new(Place::Mod, "a.jar"));
+        world
+            .work
+            .take_out_mine(&lab, &At::new(Place::Mod, "a.jar"));
+        world.rest().await;
+        let back = world.now().notices.last().unwrap().back.unwrap();
+        world
+            .fake
+            .told(|told| told.mine.files = vec![my_mod("a.jar")]);
+        world.fake.took();
+        world.fake.hold("mine");
+        let work = &world.work;
+        let while_held = Duration::from_secs(1);
+        let files = vec![PathBuf::from("X:/from/map.jar")];
+        match change {
+            "put" => {
+                let put = work.put_mine(&lab, Place::Mod, files);
+                assert!(tokio::time::timeout(while_held, put).await.is_err());
+            }
+            "found" => work.put_found(&lab, Place::Mod, &found("map")),
+            "out" => work.take_out_mine(&lab, &a),
+            "turn" => work.turn_mine(&lab, &a, false),
+            _ => {
+                let back = work.take_back(back);
+                assert!(tokio::time::timeout(while_held, back).await.is_err());
+            }
+        }
+        world.rest().await;
+        assert!(world.now().writes > 0, "{change}");
+        let closing = world.work.close();
+        tokio::pin!(closing);
+        let early = tokio::time::timeout(Duration::from_secs(10), &mut closing).await;
+        assert!(early.is_err(), "it ends under {change}");
+        // What was fetched is there until it is put in.
+        let is_there = world.fake.told(|told| told.folder.strong_count() == 1);
+        assert_eq!(is_there, change == "found");
+        world.fake.let_on();
+        closing.await;
+        assert_eq!(world.now().writes, 0, "{change}");
+    }
+}

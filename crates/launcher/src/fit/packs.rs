@@ -1,7 +1,7 @@
-//! The resource packs of a server are switched on in the game, once: what the
-//! friend switches off there stays off, also in the next version of the pack.
-//! The list of the game holds what the friend put in too, which stays as it is
-//! written, in its order.
+//! The resource packs of a server, and those the friend put in by the launcher, are
+//! switched on in the game, once: what the friend switches off there stays off, also
+//! in the next version of the pack. The list of the game holds what the friend put in
+//! too, which stays as it is written, in its order.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ const ANYWAY: &str = "incompatibleResourcePacks";
 /// How many packs that left are remembered as switched off.
 const MAX_OFF: usize = 200;
 
-/// What was done for the packs of the server in the folder of a game.
+/// What was done for the packs in the folder of a game.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Done {
     folder: PathBuf,
@@ -40,12 +40,14 @@ struct One {
     name: String,
     /// What it is a version of, where Modrinth says so.
     project: Option<String>,
+    /// Its hash, or what else tells it from another file under its name.
     sha512: String,
     /// The launcher switched it on, and not the friend.
     added: bool,
 }
 
-/// The packs of the server that are in the folder, in the order of the list.
+/// The packs of the server that are in the folder, in the order of the list, and
+/// above them those of the friend's.
 fn there(game: &Game, pack: &Pack) -> Option<Vec<One>> {
     let wanted = check::wanted(game, pack).ok()?;
     let ours = record::read(game).ok()?.map(|record| record.now.ours);
@@ -80,7 +82,21 @@ fn there(game: &Game, pack: &Pack) -> Option<Vec<One>> {
             added: false,
         })
     });
-    Some(found.collect())
+    let mut all: Vec<One> = found.collect();
+    let own = crate::own::packs_on(game).ok()?;
+    let own = own.into_iter().map(|one| One {
+        name: one.name,
+        project: one.project,
+        sha512: one.which,
+        added: false,
+    });
+    for one in own {
+        // What the server has too is there already.
+        if !all.iter().any(|other| key(&other.name) == key(&one.name)) {
+            all.push(one);
+        }
+    }
+    Some(all)
 }
 
 /// A name without what tells one version of a file from the next.

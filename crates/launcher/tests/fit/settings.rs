@@ -8,10 +8,11 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use mcsm_launcher::fit::{after_games, before_start, fit, plan, take_away, turn};
+use mcsm_launcher::own::{Change, Done, New, Turn};
 use mcsm_link::{LoaderKind, Modpack, Pack, Place, Source};
 use tokio_util::sync::CancellationToken;
 
-use super::{Game, World, file, job, optional, pack};
+use super::{Game, World, file, job, optional, pack, zipped};
 
 const ONE: &str = "abcd1234-one";
 const TWO: &str = "abcd1234-two";
@@ -127,6 +128,62 @@ fn strings(all: &[&str]) -> Vec<String> {
 }
 
 // The resource packs.
+
+/// Does something with what the friend has of their own.
+fn own(world: &World, one: &Server, change: Change) -> Done {
+    let bin = world.dir.path().join("own-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let to_bin = |file: &std::path::Path| {
+        fs::rename(file, bin.join(file.file_name().unwrap())).unwrap();
+        Ok(())
+    };
+    let base = (one.version.to_string(), None);
+    mcsm_launcher::own::change(&one.game, Some(&base), None, change, Turn::Ours, &to_bin).unwrap()
+}
+
+fn new_pack(world: &World, name: &str) -> New {
+    let file = world.dir.path().join(name);
+    let mcmeta: &[u8] = br#"{"pack":{"pack_format":34,"description":""}}"#;
+    fs::write(&file, zipped(&[("pack.mcmeta", mcmeta), (name, b"")])).unwrap();
+    New {
+        file,
+        name: name.to_string(),
+        known: None,
+        along: false,
+    }
+}
+
+#[tokio::test]
+async fn a_pack_the_friend_puts_in_is_switched_on_once_as_those_of_the_server() {
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    let list = pack(vec![look(&world, "a.zip", b"look a")]);
+    one.start(&list).await;
+    // One that was put there without the launcher is switched on in the game.
+    fs::write(one.game.folder.join("resourcepacks/by-hand.zip"), "zip").unwrap();
+    let put = Change::Put(Place::ResourcePack, vec![new_pack(&world, "mine.zip")]);
+    let at = own(&world, &one, put).put[0].at.clone();
+    one.ready(&list).await;
+    assert_eq!(one.packs(), strings(&["file/a.zip", "file/mine.zip"]));
+
+    // Off in the launcher and on again, it comes again.
+    own(&world, &one, Change::Turn(at.clone(), false));
+    one.ready(&list).await;
+    assert_eq!(one.packs(), strings(&["file/a.zip"]));
+    let done = own(&world, &one, Change::Turn(at, true));
+    one.ready(&list).await;
+    assert_eq!(one.packs(), strings(&["file/a.zip", "file/mine.zip"]));
+
+    // Switched off in the game it stays so.
+    one.changes("resourcePacks", r#"["file/a.zip"]"#);
+    one.ready(&list).await;
+    assert_eq!(one.packs(), strings(&["file/a.zip"]));
+    let mut files = done.list.files.iter();
+    let mine = files.find(|file| file.name == "mine.zip").unwrap();
+    own(&world, &one, Change::TakeOut(mine.at.clone()));
+    one.ready(&list).await;
+    assert_eq!(one.packs(), strings(&["file/a.zip"]));
+}
 
 #[tokio::test]
 async fn a_pack_that_comes_is_switched_on_once_on_top_of_what_is_there() {

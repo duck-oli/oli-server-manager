@@ -132,6 +132,8 @@ pub struct Artifact {
 
 #[derive(Debug, Clone)]
 pub struct Http {
+    /// What the requests say they come from.
+    app: String,
     client: reqwest::Client,
     retry_delays: [Duration; 3],
     max_answer: u64,
@@ -149,8 +151,7 @@ impl Http {
     /// As [`Http::new`], for another app than the server manager: `app` is what its
     /// requests say they come from.
     pub fn named(_paths: &Paths, app: &str) -> Result<Http> {
-        let client = client()
-            .user_agent(agent(app))
+        let client = client(app)
             .redirect(Policy::custom(|attempt| {
                 if may_follow(attempt.previous(), attempt.url()) {
                     attempt.follow()
@@ -161,6 +162,7 @@ impl Http {
             .build()
             .map_err(request_error)?;
         Ok(Http {
+            app: app.to_string(),
             client,
             retry_delays: RETRY_DELAYS,
             max_answer: MAX_ANSWER,
@@ -373,10 +375,10 @@ fn agent(app: &str) -> String {
     format!("{app}/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// A client as every request of the app's is made.
-fn client() -> reqwest::ClientBuilder {
+/// A client as every request of `app` is made.
+fn client(app: &str) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .user_agent(agent(APP_ID))
+        .user_agent(agent(app))
         // An address is not told to where it sends on: its path or what it asks
         // with may be for its host alone.
         .referer(false)

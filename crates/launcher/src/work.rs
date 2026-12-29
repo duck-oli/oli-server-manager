@@ -468,6 +468,17 @@ impl Inner {
 
     /// Does something with it, and shows what there is then.
     async fn change_mine(self: &Arc<Self>, id: &Id, change: Change) -> Result<Changed> {
+        let never = CancellationToken::new();
+        self.change_mine_until(id, change, &never).await
+    }
+
+    /// The same, stopped by `cancel` only while it waits for the turn of the folder.
+    async fn change_mine_until(
+        self: &Arc<Self>,
+        id: &Id,
+        change: Change,
+        cancel: &CancellationToken,
+    ) -> Result<Changed> {
         let site = self.site(id);
         let base = self.card(id).as_ref().map(base);
         let pack = {
@@ -475,7 +486,12 @@ impl Inner {
             shown.of.get(id).and_then(|of| of.pack.clone())
         };
         let is_asked = !matches!(change, Change::Look | Change::Follow);
-        let done = self.hands.mine(&site, base, pack, change).await?;
+        // The launcher does not end under it, whoever waits for it.
+        let (hands, cancel) = (self.hands.clone(), cancel.clone());
+        let done = self
+            .to_its_end(async move { hands.mine(&site, base, pack, change, &cancel).await })
+            .await;
+        let done = done.unwrap_or(Err(Error::Closed))?;
         // What was asked for before and could not be done now.
         if let Some(said) = done.said().filter(|_| !is_asked) {
             self.tell(said);
@@ -589,8 +605,13 @@ impl Inner {
         let title = &wanted.title;
         match got {
             // The files are there until they are put in.
-            Ok(Got::Files(files, _folder)) => {
-                self.do_mine(id, Change::Put(place, files)).await;
+            Ok(Got::Files(files, folder)) => {
+                let (inner, id) = (self.clone(), id.clone());
+                let put = self.to_its_end(async move {
+                    let _folder = folder;
+                    inner.do_mine(&id, Change::Put(place, files)).await;
+                });
+                let _ = put.await;
             }
             Ok(Got::Nothing) => self.tell(format!("{title}: 이 서버에 맞는 것이 없습니다")),
             Ok(Got::Clash(other)) => {
@@ -1093,7 +1114,7 @@ impl Inner {
 
         // The files of the game are not to be had while one runs.
         let with_game = self.shown.borrow().playing.is_none();
-        let own = or_stop(cancel, self.change_mine(id, Change::Follow)).await?;
+        let own = or_stop(cancel, self.change_mine_until(id, Change::Follow, cancel)).await?;
         let own = own.map_err(|error| why(&error, Bytes::default()))?;
         let dressed = own.list.dress(card);
         let sizes = match with_game {
@@ -1125,7 +1146,7 @@ impl Inner {
             return Err(Stop::Failed(Failed::Files));
         }
         // What the server has by now can be what the friend has, too.
-        let own = or_stop(cancel, self.change_mine(id, Change::Follow)).await?;
+        let own = or_stop(cancel, self.change_mine_until(id, Change::Follow, cancel)).await?;
         let own = own.map_err(|error| why(&error, meter.bytes()))?;
         let dressed = own.list.dress(card);
         if with_game {

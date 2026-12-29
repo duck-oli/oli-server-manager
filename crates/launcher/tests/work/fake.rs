@@ -238,6 +238,8 @@ pub struct Told {
     pub waits: bool,
     /// The loaders the games were made ready with.
     pub loaders: Vec<Option<LoaderKind>>,
+    /// The folder of what was fetched, while it is there.
+    pub folder: std::sync::Weak<()>,
     /// What was done around the games: their settings, and their starts.
     pub around: Vec<String>,
     /// What the store was tidied with, and whether that was to wait then.
@@ -530,6 +532,7 @@ impl Hands for Fake {
         _: Option<Base>,
         _: Option<Arc<Pack>>,
         change: Change,
+        _: &CancellationToken,
     ) -> Result<Done> {
         // What is only looked at is no call.
         let call = match &change {
@@ -603,7 +606,11 @@ impl Hands for Fake {
         Ok(match wanted.project.as_str() {
             "nothing" => Got::Nothing,
             "clash" => Got::Clash(have.keys().next().cloned().unwrap_or_default()),
-            name => Got::Files(vec![file(name)], Box::new(())),
+            name => {
+                let folder = Arc::new(());
+                self.told(|told| told.folder = Arc::downgrade(&folder));
+                Got::Files(vec![file(name)], Box::new(folder))
+            }
         })
     }
 

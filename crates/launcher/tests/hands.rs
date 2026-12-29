@@ -32,6 +32,7 @@ use mcsm_launcher::{
 use mcsm_link::{File, Invite, Net, NetError, Pack, Place, Port, Proto, Source, State};
 use sha2::{Digest, Sha512};
 use tokio::{net::TcpListener, time::timeout};
+use tokio_util::sync::CancellationToken;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 struct World {
@@ -207,7 +208,7 @@ async fn what_the_launcher_fetches_is_asked_for_by_its_own_name() {
     paths.make().unwrap();
     let managers = Managers::open(&paths, Net::Here { host: 1 }).await.unwrap();
     let account = Arc::new(Account::open(&paths.state, Ends::local(1)));
-    let hands = Real::new(account, managers.friends(), &paths).unwrap();
+    let mut hands = Real::new(account, managers.friends(), &paths).unwrap();
     let server = MockServer::start().await;
     let answer = ResponseTemplate::new(200);
     Mock::given(method("GET"))
@@ -215,10 +216,19 @@ async fn what_the_launcher_fetches_is_asked_for_by_its_own_name() {
         .mount(&server)
         .await;
     hands.http.get(&server.uri()).await.unwrap();
+    // So are Modrinth and its pictures.
+    hands.modrinth = Arc::new(Modrinth::at(hands.http.clone(), server.uri()));
+    let some = mcsm_core::content::Sha512([1; 64]);
+    assert!(hands.modrinth.by_hashes(&[some]).await.is_err());
+    let picture = format!("{}/icon.png", server.uri());
+    assert!(hands.picture(&picture).await.is_err(), "it is none");
     let asked = server.received_requests().await.unwrap();
-    let agent = asked[0].headers.get("user-agent").unwrap();
+    assert_eq!(asked.len(), 3);
     let want = concat!("oli-launcher/", env!("CARGO_PKG_VERSION"));
-    assert_eq!(agent.to_str().unwrap(), want);
+    for one in &asked {
+        let agent = one.headers.get("user-agent").unwrap();
+        assert_eq!(agent.to_str().unwrap(), want, "{}", one.url.path());
+    }
     managers.close().await;
 }
 
@@ -392,7 +402,10 @@ async fn what_was_found_is_fetched_and_put_into_the_folder_of_its_server() {
     };
     let site = world.site(None);
     let put = Change::Put(Place::Mod, files);
-    let done = world.hands.mine(&site, Some(base), None, put).await;
+    let done = world
+        .hands
+        .mine(&site, Some(base), None, put, &CancellationToken::new())
+        .await;
     let done = done.unwrap();
     assert_eq!(done.said().unwrap(), "The Map를 넣었습니다");
     let there = world.hands.folder(&site).join("mods/map.jar");
@@ -425,7 +438,10 @@ async fn no_folder_that_ends_in_minecraft_or_in_another_servers_is_used() {
         junction(&link, to);
         let mut site = world.site(Some(link.join("empty")));
         site.others = vec![others.clone(), PathBuf::new()];
-        let looked = world.hands.mine(&site, None, None, Change::Look).await;
+        let looked = world
+            .hands
+            .mine(&site, None, None, Change::Look, &CancellationToken::new())
+            .await;
         results.push(match looked {
             Ok(done) => done.list.files.len(),
             Err(Error::FolderTaken) => 0,
@@ -477,7 +493,10 @@ async fn a_file_is_looked_at_before_anyone_is_asked_about_it() {
         Place::Mod,
         vec![new("bill.jar", b"private"), new("a.txt", b"x")],
     );
-    let done = world.hands.mine(&site, base.clone(), None, none).await;
+    let done = world
+        .hands
+        .mine(&site, base.clone(), None, none, &CancellationToken::new())
+        .await;
     assert_eq!(done.unwrap().refused.len(), 2);
     assert!(server.received_requests().await.unwrap().is_empty());
 
@@ -488,7 +507,11 @@ async fn a_file_is_looked_at_before_anyone_is_asked_about_it() {
     std::io::Write::write_all(&mut zip, says).unwrap();
     let bytes = zip.finish().unwrap().into_inner();
     let put = Change::Put(Place::Mod, vec![new("map.jar", &bytes)]);
-    let done = world.hands.mine(&site, base, None, put).await.unwrap();
+    let done = world
+        .hands
+        .mine(&site, base, None, put, &CancellationToken::new())
+        .await
+        .unwrap();
     assert!(done.refused.is_empty(), "{:?}", done.refused);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     let there = world.hands.folder(&site).join("mods/map.jar");
@@ -499,6 +522,7 @@ async fn a_file_is_looked_at_before_anyone_is_asked_about_it() {
 /// While files are fitted, or a game is about to start, nothing comes into the folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_put_in_waits_for_the_turn_of_the_folder() {
+    let never = CancellationToken::new();
     use mcsm_launcher::{
         fit,
         own::{Change, New},
@@ -518,9 +542,13 @@ async fn what_is_put_in_waits_for_the_turn_of_the_folder() {
         along: false,
     };
     let turn = fit::turn(&folder).await;
-    let put = world
-        .hands
-        .mine(&site, None, None, Change::Put(Place::Mod, vec![new]));
+    let put = world.hands.mine(
+        &site,
+        None,
+        None,
+        Change::Put(Place::Mod, vec![new]),
+        &never,
+    );
     tokio::pin!(put);
     let waits = timeout(std::time::Duration::from_secs(2), &mut put).await;
     assert!(waits.is_err() && !folder.join("mods").exists());
@@ -529,7 +557,7 @@ async fn what_is_put_in_waits_for_the_turn_of_the_folder() {
     assert!(folder.join("mods/odd.jar").exists());
     let back = world
         .hands
-        .mine(&site, None, None, Change::Back(done.undo.unwrap()));
+        .mine(&site, None, None, Change::Back(done.undo.unwrap()), &never);
     let turn = fit::turn(&folder).await;
     tokio::pin!(back);
     let waits = timeout(std::time::Duration::from_secs(1), &mut back).await;
@@ -574,10 +602,10 @@ async fn a_folder_that_became_minecraft_while_the_turn_was_waited_for_is_left_al
         left_out_needed: false,
     };
     let turn = fit::turn(&above.join("game")).await;
-    let never = tokio_util::sync::CancellationToken::new();
+    let never = CancellationToken::new();
     let all = async {
         tokio::join!(
-            world.hands.mine(&site, None, None, Change::Follow),
+            world.hands.mine(&site, None, None, Change::Follow, &never),
             world.hands.plan(&site, &pack, &never),
             world.hands.to_bin(&site),
         )
@@ -593,5 +621,44 @@ async fn a_folder_that_became_minecraft_while_the_turn_was_waited_for_is_left_al
     assert!(matches!(mine.map(drop), Err(Error::FolderTaken)));
     assert!(matches!(plan.map(drop), Err(Error::FolderTaken)));
     assert!(matches!(to_bin, Err(Error::FolderTaken)));
+    world.managers.close().await;
+}
+
+/// The settings of a game are no more written through a link than its files are.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_settings_are_written_into_a_folder_that_is_anothers() {
+    let mut world = world().await;
+    let minecraft = world.temp.path().join("minecraft");
+    let options = minecraft.join("game/options.txt");
+    fs::create_dir_all(minecraft.join("game/resourcepacks")).unwrap();
+    fs::write(&options, "version:3955\nresourcePacks:[]\n").unwrap();
+    fs::write(minecraft.join("game/resourcepacks/a.zip"), "look").unwrap();
+    world.hands.minecraft = Some(minecraft.clone());
+    let link = world.temp.path().join("link");
+    junction(&link, &minecraft);
+    let site = world.site(Some(link.join("game")));
+    let pack = Pack {
+        list: 1,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: vec![File {
+            place: Place::ResourcePack,
+            name: "a.zip".to_string(),
+            title: "a".to_string(),
+            number: None,
+            size: 4,
+            sha512: Sha512::digest("look").into(),
+            must: true,
+            from: Source::Host,
+        }],
+        left_out: 0,
+        left_out_needed: false,
+    };
+    let turn = mcsm_launcher::fit::turn(&link.join("game")).await;
+    let server = card("lab", "lab", State::On);
+    world.hands.before_start(&site, &server, &pack, &turn).await;
+    let text = fs::read_to_string(&options).unwrap();
+    assert_eq!(text, "version:3955\nresourcePacks:[]\n");
     world.managers.close().await;
 }

@@ -455,6 +455,35 @@ fn write_notes(game: &Game, notes: &Notes) -> Result<()> {
     Ok(())
 }
 
+/// A resource pack of the friend's that is on.
+pub(crate) struct PackOn {
+    /// The name of its file.
+    pub(crate) name: String,
+    /// The project of Modrinth's it is of.
+    pub(crate) project: Option<String>,
+    /// Another for each other file under that name.
+    pub(crate) which: String,
+}
+
+/// The resource packs that were put in here and are on. One that the friend laid there
+/// themselves they switch on in the game.
+pub(crate) fn packs_on(game: &Game) -> Result<Vec<PackOn>> {
+    let notes = read_notes(game);
+    let found = look(game, &fit::laid(game)?)?;
+    let on = found
+        .into_iter()
+        .filter(|one| one.place == Place::ResourcePack && one.is_on);
+    let packs = on.filter_map(|one| {
+        let note = notes.files.iter().find(|note| note.is_of(&one))?;
+        Some(PackOn {
+            project: note.project.as_ref().map(|project| project.id.clone()),
+            which: format!("{}-{}", one.stamp.size, one.stamp.written),
+            name: one.name,
+        })
+    });
+    Ok(packs.collect())
+}
+
 /// Forgets what was noted of a game whose folder went.
 pub(crate) fn forget(game: &Game) {
     let _one = lock(&WRITING);

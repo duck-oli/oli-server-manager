@@ -200,13 +200,15 @@ pub trait Hands: Send + Sync + 'static {
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)>;
 
     /// Does something with what the friend has of their own for a server, whose game is
-    /// `base` if that is known, and tells what they have then.
+    /// `base` if that is known, and tells what they have then. Stopped by `cancel` only
+    /// while it waits for the turn of the folder.
     async fn mine(
         &self,
         site: &Site,
         base: Option<Base>,
         pack: Option<Arc<Pack>>,
         change: Change,
+        cancel: &CancellationToken,
     ) -> Result<Done>;
     /// Fetches a project of Modrinth's for the game `base`, and what it needs beside
     /// `have`.
@@ -631,7 +633,7 @@ impl Hands for Real {
 
     async fn before_start(&self, site: &Site, server: &ServerCard, pack: &Pack, turn: &fit::Turn) {
         // Without the game of the server nothing is to be set, and it is told at its start.
-        let Ok(game) = self.game(site) else {
+        let Ok(game) = self.own_game(site).await else {
             return;
         };
         let loader = server.loader.as_ref().map(|loader| loader.kind);
@@ -673,6 +675,7 @@ impl Hands for Real {
         base: Option<Base>,
         pack: Option<Arc<Pack>>,
         change: Change,
+        cancel: &CancellationToken,
     ) -> Result<Done> {
         let game = self.own_game(site).await?;
         let mut refused = Vec::new();
@@ -707,7 +710,8 @@ impl Hands for Real {
         let turn = match change {
             // These come once nobody else works in the folder.
             Change::Follow | Change::Put(..) | Change::Back(_) => {
-                Some(fit::turn(&game.folder).await)
+                let turn = cancel.run_until_cancelled(fit::turn(&game.folder)).await;
+                Some(turn.ok_or(mcsm_core::Error::Cancelled)?)
             }
             // What else the friend does is not to wait for files that are being fetched.
             _ => fit::turn_now(&game.folder),

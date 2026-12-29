@@ -27,7 +27,7 @@ impl Http {
             refused: refused.clone(),
         };
         let trusted = trusted.map(str::to_string);
-        let client = client()
+        let client = client(&self.app)
             .no_proxy()
             .dns_resolver(names)
             .redirect(Policy::custom(move |attempt| {
@@ -54,7 +54,7 @@ impl Http {
     /// has whatever it is sent on to.
     pub(crate) fn only_from<'a>(&self, places: impl Iterator<Item = &'a str>) -> Result<Http> {
         let places: Vec<String> = places.map(str::to_string).collect();
-        let client = client()
+        let client = client(&self.app)
             .redirect(Policy::custom(move |attempt| {
                 let url = attempt.url().as_str();
                 let followed = attempt.previous().len() <= MAX_REDIRECTS
