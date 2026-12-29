@@ -21,7 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::files::{handles::is_link, open_plain, reach};
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
-use crate::store::{persist, persist_unchanged, stage};
+use crate::store::{Expected, persist, persist_unchanged, stage};
 use crate::{Error, Result};
 
 use properties::basic_of;
@@ -1084,8 +1084,8 @@ pub(crate) fn rewrite_or_leave<T>(
                 Err(Error::ChangedOnDisk(file.to_path_buf()))
             }
         };
-        let saved =
-            persist_unchanged(replacement, file, unchanged).map_err(|source| Error::Io {
+        let saved = persist_unchanged(replacement, file, Expected::of(&before), unchanged)
+            .map_err(|source| Error::Io {
                 path: file.to_path_buf(),
                 source,
             })?;

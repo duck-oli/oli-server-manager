@@ -40,7 +40,9 @@ use crate::config;
 use crate::http::handle;
 use crate::model::{LaunchSpec, Server};
 use crate::paths::is_file_name;
-use crate::store::{folder_key, holds_listed_server, may_remove, persist_unchanged, stage};
+use crate::store::{
+    Expected, folder_key, holds_listed_server, may_remove, persist_unchanged, stage,
+};
 use crate::{Error, Result};
 
 pub(crate) use self::guard::runs_elsewhere;
@@ -1015,7 +1017,7 @@ impl ServerFiles {
         // file.
         drop(held);
         // Compared before every try: the save may wait for another program.
-        persist_unchanged(replacement, &place.path, || {
+        persist_unchanged(replacement, &place.path, Expected::File, || {
             compare(read_bounded(&place.path))
         })
         .map_err(|error| failed(&place.path, error))??;

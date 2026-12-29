@@ -36,7 +36,7 @@ use crate::files::handles::{
 };
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
-use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic_if};
+use crate::store::{Expected, SERVER_FILE, persist, read_up_to, stage, write_atomic_if};
 use crate::{Error, Result};
 
 /// The folder among the app's records in which it is written down what is being
@@ -1543,7 +1543,7 @@ fn exchange(
             true => Ok(()),
             false => Err(Error::ChangedOnDisk(path.clone())),
         };
-        write_atomic_if(&path, &file.after, is_same)?;
+        write_atomic_if(&path, Expected::of(&file.before), &file.after, is_same)?;
     }
     Ok(())
 }
@@ -1750,7 +1750,7 @@ impl Back<'_> {
                 false => Err(Error::ChangedOnDisk(path.clone())),
             };
             let put_back = match &file.before {
-                Some(before) => write_atomic_if(&path, before, is_same),
+                Some(before) => write_atomic_if(&path, Expected::of(&now), before, is_same),
                 None => patiently(self.limit, || remove_unchanged(&path, is_same)),
             };
             tries += 1;
@@ -2889,6 +2889,42 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_may_be_deleted_but_not_marked_go_again() {
+        let place = Place::new();
+        let settings = place.root.join(PROPERTIES_FILE);
+        let begun = place.swap().new_folder(Purpose::Core).unwrap();
+        let files = vec![Rewritten {
+            name: PROPERTIES_FILE.to_string(),
+            before: None,
+            after: b"c=d".to_vec(),
+        }];
+        ended_with_files(begun, files);
+        // Everyone is kept from writing its attributes, and from no more.
+        let denied = std::process::Command::new("icacls")
+            .arg(crate::paths::simplified(settings.clone()))
+            .args(["/deny", "*S-1-1-0:(WA)"])
+            .output()
+            .unwrap();
+        assert!(denied.status.success(), "{denied:?}");
+        let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert!(!settings.exists());
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    /// Writes `files` anew, and ends the program before that is noted as done.
+    fn ended_with_files(begun: Begun<'_>, files: Vec<Rewritten>) {
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(Vec::new(), files, &free, &|step| {
+                if step == SwapStep::Tidying {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+    }
+
+    #[test]
     fn settings_that_were_not_there_go_again_and_never_with_a_later_edit() {
         // Someone writes after the last look, or has them open and writes before
         // letting go.
@@ -2901,14 +2937,7 @@ mod tests {
                 before: None,
                 after: b"c=d".to_vec(),
             }];
-            let ended = catch_unwind(AssertUnwindSafe(|| {
-                begun.run(Vec::new(), files, &free, &|step| {
-                    if step == SwapStep::Tidying {
-                        resume_unwind(Box::new(()));
-                    }
-                })
-            }));
-            assert!(ended.is_err());
+            ended_with_files(begun, files);
             assert_eq!(std::fs::read(&settings).unwrap(), b"c=d");
 
             let swap = Swap {

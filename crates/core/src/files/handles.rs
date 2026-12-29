@@ -659,8 +659,14 @@ pub(crate) fn open_to_delete(path: &Path) -> Result<File> {
     } else {
         FILE_SHARE_READ
     };
+    // Only to take the read-only mark off: who may delete a file may still not
+    // be let to change its marks.
+    let marks = match meta.file_attributes() & FILE_ATTRIBUTE_READONLY {
+        0 => 0,
+        _ => FILE_WRITE_ATTRIBUTES,
+    };
     OpenOptions::new()
-        .access_mode(GENERIC_READ | DELETE | FILE_WRITE_ATTRIBUTES)
+        .access_mode(GENERIC_READ | DELETE | marks)
         .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
