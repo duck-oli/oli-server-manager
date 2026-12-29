@@ -201,7 +201,7 @@ const PACKED: [(&str, &str); 36] = [
 fn number_of(source: &Source) -> String {
     match source {
         Source::Modrinth { version, .. } => version.number.clone(),
-        Source::File(file) => file.display().to_string(),
+        Source::File(file) | Source::Looked { file, .. } => file.display().to_string(),
     }
 }
 
@@ -269,6 +269,8 @@ fn read_of(mock: &Mock) -> Read {
         mods: mock.mods,
         bytes: mock.size_mb * MB,
         left_out: Vec::new(),
+        curseforge: false,
+        seen: None,
     })
 }
 
@@ -285,6 +287,8 @@ fn of_file() -> Read {
         mods: 24,
         bytes: 61 * MB,
         left_out: Vec::new(),
+        curseforge: false,
+        seen: None,
     })
 }
 
@@ -426,6 +430,11 @@ impl DemoBackend {
     /// Every search for packs that was asked for, in that order.
     pub fn pack_searches(&self) -> Vec<Query> {
         self.lock().packs.searches.clone()
+    }
+
+    /// Every pack that was looked at, in that order.
+    pub fn pack_looks(&self) -> Vec<Source> {
+        self.lock().packs.looks.clone()
     }
 
     /// Every server that was asked for of a pack.
@@ -619,7 +628,7 @@ impl DemoBackend {
                 Source::Modrinth { project, .. } => {
                     PACKS.iter().find(|mock| mock.project == project)
                 }
-                Source::File(_) => None,
+                Source::File(_) | Source::Looked { .. } => None,
             };
             Ok(mock.map_or_else(of_file, read_of))
         });

@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    content::{ItemId, Kind, Looked, modrinth::What},
+    content::{ItemId, Kind, Looked, Sha512, modrinth::What},
     jobs::JobState,
     model::{ArclightLoader, ServerKind},
     packs::{Inside, Pack, PackChanged, Read, Source},
@@ -308,6 +308,8 @@ fn pack(name: &str, kind: ServerKind, game: &str, mods: usize, bytes: u64) -> Pa
         mods,
         bytes,
         left_out: Vec::new(),
+        curseforge: false,
+        seen: None,
     }
 }
 
@@ -443,6 +445,55 @@ fn a_file_of_my_pc_makes_a_server_or_says_why_not(cx: &mut TestAppContext) {
     assert_eq!(
         request.source,
         Source::File(PathBuf::from("D:\\packs\\SkyVillage-Server.zip"))
+    );
+}
+
+#[gpui_kit::test]
+fn a_pack_file_that_is_another_by_then_is_looked_at_anew(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let file = PathBuf::from("D:\\packs\\SkyVillage.mrpack");
+    let looked = |mods: usize, seen: u8| {
+        let mut pack = pack("Sky Village", ServerKind::Fabric, "1.21.1", mods, 1 << 20);
+        pack.seen = Some(Sha512([seen; 64]));
+        Ok(Read::Pack(pack))
+    };
+    run.backend.set_pack_read(looked(5, 1));
+    run.pick_file(cx, "D:\\packs\\SkyVillage.mrpack");
+    run.make(cx);
+    // What is asked for is the very file that was looked at.
+    let first = run.backend.pack_requests().pop().unwrap();
+    assert_eq!(
+        first.source,
+        Source::Looked {
+            file: file.clone(),
+            sha512: Sha512([1; 64]),
+        }
+    );
+
+    // Another by the time it is made: nothing is made, and it is looked at anew.
+    run.backend.set_pack_read(looked(9, 2));
+    let job = job_of(&run.backend);
+    let changed = Error::Changed {
+        name: "SkyVillage.mrpack".to_string(),
+    };
+    run.backend.fail_job(job, changed);
+    cx.run_until_parked();
+    assert_eq!(
+        run.backend.pack_looks().last(),
+        Some(&Source::File(file.clone()))
+    );
+    assert_eq!(run.backend.pack_looks().len(), 2);
+
+    run.click(cx, "고쳐서 다시 만들기");
+    assert!(run.shows(cx, "모드 9개"));
+    run.make(cx);
+    let second = run.backend.pack_requests().pop().unwrap();
+    assert_eq!(
+        second.source,
+        Source::Looked {
+            file,
+            sha512: Sha512([2; 64]),
+        }
     );
 }
 

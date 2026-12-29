@@ -383,6 +383,8 @@ impl Gathered {
             mods,
             bytes,
             left_out: self.left_out.into_iter().collect(),
+            curseforge: false,
+            seen: None,
         })
     }
 }
@@ -495,10 +497,11 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
         .collect();
 
     let manifest = files.iter().find(|(at, _)| *at == MANIFEST);
-    if let Some((_, manifest)) = manifest
-        && !files.iter().any(|(at, _)| is_mod(at))
-        && is_of_curseforge(zip, manifest)?
-    {
+    let curseforge = match manifest {
+        Some((_, manifest)) => is_of_curseforge(zip, manifest)?,
+        None => false,
+    };
+    if curseforge && !files.iter().any(|(at, _)| is_mod(at)) {
         return Ok(Read::NoMods);
     }
 
@@ -508,6 +511,7 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
     }
     let told = tell(zip, &files)?;
     let pack = gathered.into_pack(stem, None, told.kind, told.game, told.build)?;
+    let pack = Pack { curseforge, ..pack };
     // What a server of such a kind would not load would be lost. All of a server
     // pack is inside it.
     let tabs = tabs(pack.kind);

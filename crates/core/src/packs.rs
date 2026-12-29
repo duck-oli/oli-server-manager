@@ -8,7 +8,7 @@ pub mod read;
 mod tell;
 mod update;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,9 @@ pub enum Source {
     Modrinth { project: String, version: Version },
     /// An `.mrpack` or a server pack that the user has.
     File(PathBuf),
+    /// Such a file that was looked at, with its hash then: nothing is made of
+    /// another that lies there by now, which is [`crate::Error::Changed`].
+    Looked { file: PathBuf, sha512: Sha512 },
 }
 
 /// What was read of a modpack. Every `at` is a place below the server folder, with
@@ -57,6 +60,10 @@ pub struct Pack {
     /// What the pack holds that a server does not get, sorted. A folder of what
     /// the server is started from is named once.
     pub left_out: Vec<String>,
+    /// It holds the list of a modpack of CurseForge's.
+    pub curseforge: bool,
+    /// Of a file of the user's that was looked at, its hash then.
+    pub seen: Option<Sha512>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,4 +127,8 @@ pub(crate) struct PackNote {
     /// address told: by this an update knows a mod again under another name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, String>,
+    /// The mods that came with a pack from CurseForge, by their hashes: of
+    /// this one, and of those the server had before.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub curseforge: BTreeSet<Sha512>,
 }

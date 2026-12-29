@@ -31,7 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::archive::{Zip, check_place, hold, open_file};
 use super::make::{
-    AT_ONCE, CORE, PACK_NAME, check_free, copy_in, drive_of, said_in, sha512_of as sha512_in,
+    AT_ONCE, CORE, PACK_NAME, check_free, check_looked, copy_in, curseforge_mods, drive_of,
+    said_in, sha512_of as sha512_in,
 };
 use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from};
 use super::{Pack, PackFile, PackNote, Read, Source};
@@ -512,7 +513,7 @@ async fn opened(
 
     // The file of the pack: the user's, or Modrinth's in the cache.
     let (file, cached) = match &to {
-        Source::File(file) => (file.clone(), None),
+        Source::File(file) | Source::Looked { file, .. } => (file.clone(), None),
         Source::Modrinth { version, .. } => {
             let file = version.main_file().ok_or(Error::BadPack)?;
             // Only from where Modrinth has its files.
@@ -540,12 +541,19 @@ async fn opened(
             (kept, Some((file.name.clone(), file.sha512, file.size)))
         }
     };
+    let seen = match to {
+        Source::Looked { sha512, .. } => Some(*sha512),
+        _ => None,
+    };
     // From here to the end of the unpacking it is the one open file: nobody
     // writes to it, puts another in its place or deletes it meanwhile.
     let read = blocking({
         let cancel = cancel.clone();
         move || {
             let mut held = hold(&file)?;
+            if let Some(seen) = seen {
+                check_looked(&mut held, &file, seen, &cancel)?;
+            }
             let (name, mrpack) = match cached {
                 None => {
                     let ending = file.extension();
@@ -867,6 +875,13 @@ async fn fetch(
     });
     let (hashes, said) = unpacked.await?;
     files.extend(hashes);
+    // Whether it is from CurseForge is partly on the disk.
+    let curseforge = blocking({
+        let (pack, to, files) = (pack.clone(), to.clone(), files.clone());
+        let before = looked.note.curseforge.clone();
+        move || Ok(curseforge_mods(&pack, &to, &files, before))
+    })
+    .await?;
 
     let (project, version, number) = match &to {
         Source::Modrinth { project, version } => (
@@ -874,7 +889,7 @@ async fn fetch(
             Some(version.id.clone()),
             Some(version.number.clone()),
         ),
-        Source::File(_) => (None, None, pack.version.clone()),
+        Source::File(_) | Source::Looked { .. } => (None, None, pack.version.clone()),
     };
     let note = PackNote {
         slug: looked
@@ -890,6 +905,7 @@ async fn fetch(
         of_core,
         settings: None,
         projects: BTreeMap::new(),
+        curseforge,
     };
     Ok(Fetched {
         looked,
@@ -1490,7 +1506,7 @@ impl Laying<'_> {
                 || is_refused(at)
                 || is_left_out(at)
         };
-        let turns = turns(root, had, &is_left, self.job)?;
+        let turns = turns(root, had, is_left, self.job)?;
         let is_turned = |at: &str| {
             let at = at.to_lowercase();
             let is_it = |turn: &String| {

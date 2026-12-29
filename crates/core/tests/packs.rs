@@ -2096,7 +2096,7 @@ mod making {
         assert!(matches!(
             packs::read(match &source {
                 Source::File(path) => path,
-                Source::Modrinth { .. } => unreachable!(),
+                Source::Modrinth { .. } | Source::Looked { .. } => unreachable!(),
             }),
             Ok(Read::AskKind(_))
         ));
@@ -5698,6 +5698,144 @@ mod updating {
         let changed = world.update(&id, &three).await.unwrap();
         assert_eq!(changed, PackChanged::default());
         assert_eq!(read(&dir, "spigot.yml"), "settings:\n  timeout-time: 90\n");
+    }
+
+    /// What Windows notes beside a file that was downloaded from CurseForge.
+    fn from_curseforge(source: &Source) {
+        let Source::File(file) = source else {
+            unreachable!()
+        };
+        let noted = "[ZoneTransfer]\r\nZoneId=3\r\n\
+            ReferrerUrl=https://www.curseforge.com/minecraft/modpacks/a\r\n\
+            HostUrl=https://edge.forgecdn.net/files/a.zip\r\n";
+        std::fs::write(format!("{}:Zone.Identifier", file.display()), noted).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_note_says_which_mods_came_with_a_pack_of_curseforge() {
+        let world = World::new().await;
+        let manifest: &[u8] = br#"{ "manifestType": "minecraftModpack", "files": [],
+            "minecraft": { "version": "1.21.1",
+                "modLoaders": [{ "id": "fabric-0.16.9", "primary": true }] } }"#;
+        let hashes = |of: &[&[u8]]| {
+            let mut hashes: Vec<String> = of.iter().map(|bytes| sha512(bytes).hex()).collect();
+            hashes.sort();
+            json!(hashes)
+        };
+
+        // By its own list.
+        let one = zip_of(&[
+            ("manifest.json", manifest),
+            ("mods/a.jar", b"a mod"),
+            ("config/a.toml", b"a"),
+        ]);
+        let mut wish = request(world.file("Cobble.zip", &one));
+        wish.kind = Some((ServerKind::Fabric, "1.21.1".to_string()));
+        let (id, _) = world.make_as(wish).await;
+        assert_eq!(world.noted(&id)["curseforge"], hashes(&[b"a mod"]));
+
+        // A pack that says nothing of it adds none, and those of before stay.
+        let two = zip_of(&[("mods/a.jar", &b"a two"[..]), ("mods/b.jar", b"b")]);
+        let two = world.file("Cobble 2.zip", &two);
+        world
+            .backups
+            .update_pack(&id, two, &[], true)
+            .await
+            .unwrap();
+        assert_eq!(world.noted(&id)["curseforge"], hashes(&[b"a mod"]));
+
+        // By what Windows noted of the download.
+        let three = zip_of(&[("mods/c.jar", &b"c"[..])]);
+        let three = world.file("Cobble 3.zip", &three);
+        from_curseforge(&three);
+        world
+            .backups
+            .update_pack(&id, three, &[], true)
+            .await
+            .unwrap();
+        assert_eq!(world.noted(&id)["curseforge"], hashes(&[b"a mod", b"c"]));
+
+        // One of no such origin has no such note at all.
+        let plain = mrpack(
+            &index_of("1.0.0", vec![world.hosted("mods/p.jar", b"p").await]),
+            &[],
+        );
+        let (id, _) = world.make(&plain).await;
+        assert_eq!(world.noted(&id).get("curseforge"), None);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_another_than_was_looked_at_makes_nothing() {
+        let world = World::new().await;
+        let one = of_files("1.0.0", &[("config/a.toml", b"one")]);
+        let other = of_files("1.0.1", &[("config/a.toml", b"other")]);
+        let looked = async |name: &str, pack: &[u8]| {
+            let Source::File(file) = world.file(name, pack) else {
+                unreachable!()
+            };
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let source = Source::File(file.clone());
+            let read = world.ctx.contents.look_at_pack(&source, &cancel).await;
+            let mcsm_core::packs::Read::Pack(pack) = read.unwrap() else {
+                panic!("it is a pack");
+            };
+            let sha512 = pack.seen.expect("the file was looked at");
+            (file.clone(), Source::Looked { file, sha512 })
+        };
+
+        // Another lies there by the time the server is made.
+        let (file, source) = looked("Cobble.mrpack", &one).await;
+        std::fs::write(&file, &other).unwrap();
+        let job = world
+            .ctx
+            .jobs
+            .start_pack(world.ctx.clone(), request(source.clone()));
+        let mut watch = world.ctx.jobs.watch();
+        let over = watch.wait_for(|jobs| {
+            let job = jobs.iter().find(|one| one.id == job).unwrap();
+            !matches!(job.state, JobState::Active)
+        });
+        let jobs = tokio::time::timeout(PATIENCE, over).await.unwrap().unwrap();
+        let ended = jobs.iter().find(|one| one.id == job).unwrap();
+        assert!(
+            matches!(&ended.state, JobState::Failed(error)
+                if matches!(&**error, Error::Changed { name } if name == "Cobble.mrpack")),
+            "{:?}",
+            ended.state
+        );
+        drop(jobs);
+        assert!(world.ctx.store.ids().is_empty());
+
+        // The very file makes one.
+        std::fs::write(&file, &one).unwrap();
+        let (id, dir) = world.make_of(source).await;
+
+        // The same at an update: nothing is stopped or changed.
+        let two = of_files("2.0.0", &[("config/a.toml", b"two")]);
+        let (file, source) = looked("Cobble 2.mrpack", &two).await;
+        std::fs::write(&file, &other).unwrap();
+        world.run(&id).await;
+        let told = world.backups.can_update_pack(&id, &source).await;
+        assert!(
+            matches!(told, CanUpdate::No(Error::Changed { .. })),
+            "{told:?}"
+        );
+        let refused = world
+            .backups
+            .update_pack(&id, source.clone(), &[], true)
+            .await;
+        assert!(matches!(refused, Err(Error::Changed { .. })), "{refused:?}");
+        assert!(matches!(world.state(&id), RunState::Running { .. }));
+        assert_eq!(read(&dir, "config/a.toml"), "one");
+        assert_eq!(before_pack(&world, &id).await, 0);
+        std::fs::write(&file, &two).unwrap();
+        world
+            .backups
+            .update_pack(&id, source, &[], true)
+            .await
+            .unwrap();
+        assert_eq!(read(&dir, "config/a.toml"), "two");
+        world.ends(&id).await;
     }
 
     /// Ends this process where it stands. Unlike `abort` it leaves no report

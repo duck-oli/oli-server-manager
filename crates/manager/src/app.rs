@@ -2224,7 +2224,7 @@ impl AppModel {
         for job in &self.jobs {
             if !matches!(job.state, JobState::Active) {
                 self.add.update(cx, |form, _| form.ended(job.id));
-                self.pack_form.update(cx, |form, _| form.ended(job.id));
+                self.pack_form.update(cx, |form, cx| form.ended(job, cx));
             }
         }
         for job in &made {
