@@ -640,8 +640,18 @@ pub(super) fn lay(
         .map(|(_, size)| size)
         .chain(others.iter().map(|one| one.size))
         .sum();
+    // A mod that is turned off or on is there twice until all is exchanged.
+    let turned = off.iter().chain(&on).map(|turn| {
+        let found = std::fs::symlink_metadata(path_of(root, &turn.there));
+        found.map_or(0, |found| found.len())
+    });
+    let turned: u64 = turned.sum();
     let held: u64 = inside.iter().map(|one| one.size).sum();
-    super::has_room(game, root, held.saturating_add(copied))?;
+    super::has_room(
+        game,
+        root,
+        held.saturating_add(copied).saturating_add(turned),
+    )?;
 
     let begun = record::swap(game).new_folder(Purpose::Content)?;
     let new = begun.folder().to_path_buf();
