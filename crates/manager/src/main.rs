@@ -1002,9 +1002,7 @@ fn real(
     match backend {
         Ok(backend) => {
             let told = backend.armed();
-            let first = move |model: &Entity<AppModel>, cx: &mut App| {
-                came_up(origin, in_tray, model, cx);
-            };
+            let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
             let backend = Rc::new(backend);
             run(backend, in_tray, events, heard, written.clone(), first);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1019,12 +1017,12 @@ fn real(
 
 /// Once this one has come up, see [`update::has_come_up`], the version before is
 /// told so where it waits, and goes.
-fn came_up(origin: Origin, in_tray: bool, model: &Entity<AppModel>, cx: &mut App) {
+fn came_up(origin: Origin, model: &Entity<AppModel>, cx: &mut App) {
     model.update(cx, |model, cx| model.started_as(origin, cx));
     let said = Rc::new(Cell::new(false));
     let heard = said.clone();
     let up = move |model: &AppModel| {
-        if update::has_come_up(model, in_tray) && !said.replace(true) {
+        if update::has_come_up(model) && !said.replace(true) {
             origin.say_up();
             // Also where the process that made the exchange is gone by now.
             if let Ok(exe) = std::env::current_exe() {

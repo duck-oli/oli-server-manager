@@ -272,10 +272,11 @@ fn back_args(in_tray: bool) -> &'static [&'static str] {
 }
 
 /// Whether this start of the app has come up: the servers and the settings are
-/// read, and there is a window. A start into the tray may have none for days, and
-/// has come up without.
-pub fn has_come_up(model: &AppModel, in_tray: bool) -> bool {
-    (in_tray || model.window().is_some()) && model.loaded() && model.settings().is_some()
+/// read, and there is a window. Where it began in the notification area there may
+/// be none for days, and it has come up without. That goes by how it did begin,
+/// not by what was asked for: without an icon a window is opened after all.
+pub fn has_come_up(model: &AppModel) -> bool {
+    (model.is_hidden() || model.window().is_some()) && model.loaded() && model.settings().is_some()
 }
 
 /// This version has come up well: the one before is of no more use and goes. One

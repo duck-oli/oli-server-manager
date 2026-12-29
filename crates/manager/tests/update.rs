@@ -366,11 +366,24 @@ fn a_start_into_the_tray_has_come_up_without_a_window(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    cx.update(|cx| {
-        assert!(has_come_up(model.read(cx), true));
-        // One the user started waits for its window.
-        assert!(!has_come_up(model.read(cx), false));
+    cx.update(|cx| assert!(has_come_up(model.read(cx))));
+}
+
+/// Without an icon to come back with, a start into the tray opens a window after
+/// all: until that is there, nothing has come up.
+#[gpui_kit::test]
+fn a_start_that_got_no_icon_has_come_up_only_with_its_window(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let model = cx.update(|cx| {
+        let backend = Rc::new(DemoBackend::new());
+        AppModel::launch(backend, Rc::new(Ended::default()), cx)
     });
+    cx.run_until_parked();
+    cx.update(|cx| assert!(!has_come_up(model.read(cx))));
+
+    cx.update(|cx| open_main_window(&model, cx));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(has_come_up(model.read(cx))));
 }
 
 #[gpui_kit::test]

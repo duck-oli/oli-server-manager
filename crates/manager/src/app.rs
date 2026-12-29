@@ -1669,6 +1669,11 @@ impl AppModel {
         .detach();
     }
 
+    /// Whether there is no window because the app is in the notification area.
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
     /// The app was started without a window, in the notification area.
     pub fn started_hidden(&mut self, _: &mut Context<Self>) {
         self.hidden = true;
