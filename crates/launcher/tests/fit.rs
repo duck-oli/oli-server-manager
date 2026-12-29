@@ -517,6 +517,7 @@ async fn where_nothing_changed_nothing_is_fetched_or_asked() {
         ask: Ask::Nothing,
         from_host: Vec::new(),
         lacking: false,
+        more: false,
         settled: true,
     };
     assert_eq!(planned, nothing);
@@ -967,6 +968,7 @@ async fn a_list_is_a_strangers_word() {
             ask: Ask::First,
             from_host: Vec::new(),
             lacking: false,
+            more: false,
             settled: false,
         };
         let refused = fit(&world.game(), &pack, nothing, &job()).await;
@@ -1211,13 +1213,13 @@ async fn the_plan_names_what_a_modpack_that_is_there_has_downloaded() {
     let game = world.game();
     let cancel = CancellationToken::new();
     let first = plan(&game, &pack, &cancel).await.unwrap();
-    assert_eq!(first.bytes, bytes.len() as u64);
+    assert_eq!((first.bytes, first.more), (bytes.len() as u64, true));
     // Modrinth has them only later.
     assert!(world.fit(&pack).await.is_err());
 
     let planned = plan(&game, &pack, &cancel).await.unwrap();
 
-    assert_eq!(planned.bytes, 11);
+    assert_eq!((planned.bytes, planned.more), (11, false));
     assert!(!planned.lacking);
 }
 

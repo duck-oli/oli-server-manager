@@ -861,7 +861,8 @@ impl Inner {
         let plan = self.hands.plan(&site, &pack, &self.stop).await;
         let is_planned = plan.is_ok();
         let is_taken = matches!(plan, Err(Error::FolderTaken));
-        let mut asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
+        let asks_new = matches!(&plan, Ok(plan) if matches!(plan.ask, Ask::NewFromHost(_)));
+        let mut asks_size = asks_new || plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
         let of_which = base(&card);
         let mut size = None;
         let found = self.found(id, number, |of, now| {
@@ -902,6 +903,9 @@ impl Inner {
                 known.game_bytes = Some(sizes.all());
                 of.sized = Some((of_which, sizes.all()));
             }
+            // Of a server that was played on the rest is told, as a part.
+            (Files::Known(_), Err(_))
+                if asks_new && !matches!(of.failed, Some(Failed::Broken(_) | Failed::Disk(_))) => {}
             // Nobody agrees to what cannot be told.
             _ => of.files = Files::Failed,
         });

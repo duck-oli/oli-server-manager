@@ -266,6 +266,7 @@ fn plan(ask: Ask, fetch: Vec<File>) -> Files {
             settled: false,
             ask,
             lacking: false,
+            more: false,
             fetch,
         },
     })
@@ -486,6 +487,11 @@ fn new_mod(shown: &mut Shown) {
     let of = of(shown);
     of.pack = Some(pack(files, 6144));
     of.files = plan(Ask::NewFromHost(vec![new.title.clone()]), vec![new]);
+    let Files::Known(known) = &mut of.files else {
+        unreachable!()
+    };
+    // The game itself is there.
+    known.game_bytes = Some(0);
 }
 
 fn failed(shown: &mut Shown, failed: Failed) {

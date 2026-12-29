@@ -510,6 +510,7 @@ impl Looked {
             },
             from_host: new.into_iter().map(|(_, sha512)| sha512).collect(),
             lacking: pack.left_out_needed || own.is_some_and(|own| !own.read),
+            more: own.is_none() && self.pack.as_ref().is_some_and(|it| !by_hand(&it.from)),
             settled,
         }
     }

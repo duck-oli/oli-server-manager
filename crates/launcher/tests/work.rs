@@ -871,6 +871,8 @@ async fn a_list_that_changes_under_the_page_is_looked_at_again() {
         .change("lab", |server| server.card.as_mut().unwrap().list = 2);
     world.rest().await;
     assert_eq!(world.text("lab"), "새 모드 1개");
+    // The game itself can be of another version now, and is told with it.
+    assert_eq!(world.line("lab").aside, "서버 주인이 보냄, 모두 428 MB");
 }
 
 #[tokio::test(start_paused = true)]

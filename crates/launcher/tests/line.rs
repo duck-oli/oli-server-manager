@@ -60,6 +60,7 @@ fn plan(ask: Ask) -> Plan {
         ask,
         from_host: Vec::new(),
         lacking: false,
+        more: false,
         settled: false,
     }
 }
@@ -432,7 +433,42 @@ fn new_mods_of_the_owners_are_asked_about() {
             ..plan(Ask::NewFromHost(vec!["눈싸움.jar".into()]))
         });
     });
-    new.says(GET, "새 모드 1개", "서버 주인이 보냄, 3 MB", &[]);
+    // With the game's own files, which a new version of it has.
+    new.says(GET, "새 모드 1개", "서버 주인이 보냄, 모두 431 MB", &[]);
+}
+
+/// Nobody is told a part as if it were all.
+#[test]
+fn the_size_that_is_agreed_to_is_the_whole_one_as_far_as_it_is_known() {
+    let of_pack = |ask: Ask, more, game_bytes| {
+        put().of(move |of| {
+            of.fitted = !matches!(ask, Ask::First);
+            of.files = Files::Known(Known {
+                game_bytes,
+                plan: Plan {
+                    // The archive of the pack is none of the list's files.
+                    bytes: 170 * MB,
+                    from_host: vec![[9; 64]],
+                    more,
+                    ..plan(ask)
+                },
+            });
+        })
+    };
+    let new = || Ask::NewFromHost(vec!["겨울 모드팩".into()]);
+    let said = |ask, more, game, size: &str| {
+        let (text, sent) = match ask {
+            Ask::First => ("처음 받는 서버입니다", "1개는 서버 주인이 보냄, "),
+            _ => ("새 모드 1개", "서버 주인이 보냄, "),
+        };
+        of_pack(ask, more, game).says(GET, text, &format!("{sent}{size}"), &[]);
+    };
+    said(new(), false, Some(0), "모두 170 MB");
+    said(new(), true, Some(0), "170 MB 이상");
+    said(new(), true, Some(30 * MB), "200 MB 이상");
+    said(new(), false, None, "170 MB 이상");
+    said(Ask::First, false, Some(0), "모두 170 MB");
+    said(Ask::First, true, Some(0), "170 MB 이상");
 }
 
 #[test]

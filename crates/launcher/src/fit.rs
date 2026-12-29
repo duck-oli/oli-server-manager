@@ -251,9 +251,11 @@ pub struct Plan {
     /// The files of the list that are fetched.
     pub fetch: Vec<File>,
     /// How much is fetched, with the modpack's own file and without what came
-    /// already. What that file names for a player beside is only known once it is
-    /// there, and is counted from then on.
+    /// already.
     pub bytes: u64,
+    /// More than that comes: what the file of the modpack names for a player beside is
+    /// only known once it is there, and is counted from then on.
+    pub more: bool,
     /// The names of the files of the server that go.
     pub gone: Vec<String>,
     /// What the friend has to download from a page, and is not there yet. While

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use mcsm_link::{File, LoaderKind, Source, State, Who};
+use mcsm_link::{LoaderKind, State, Who};
 use mcsm_ui::bar::format_size;
 
 use crate::{
@@ -459,9 +459,7 @@ impl At<'_> {
         if let Some(why) = &of.failed {
             // Where nothing else tells how much is to come.
             let all = match (&of.files, game) {
-                (Files::Known(known), Some(game)) if known.plan.bytes + game > 0 => {
-                    format!("모두 {}", format_size(known.plan.bytes + game))
-                }
+                (Files::Known(known), Some(_)) => whole(&known.plan, game).unwrap_or_default(),
                 _ => String::new(),
             };
             let mut line = match why {
@@ -532,10 +530,8 @@ impl At<'_> {
                     Some(_) => Some(0),
                     None => known.game_bytes,
                 };
-                let size = match game {
-                    Some(game) => format!("모두 {}", format_size(known.plan.bytes + game)),
-                    None => SIZE.to_string(),
-                };
+                let size = game.map(|_| whole(&known.plan, game).unwrap_or(format_size(0)));
+                let size = size.unwrap_or(SIZE.to_string());
                 let sent = match known.plan.from_host.len() {
                     0 => String::new(),
                     many => format!("{many}개는 서버 주인이 보냄, "),
@@ -548,11 +544,12 @@ impl At<'_> {
                 Some(Line::new(big, "처음 받는 서버입니다").aside(format!("{sent}{size}")))
             }
             Ask::NewFromHost(names) => {
-                let size = new_bytes(&known.plan);
-                let size = match size {
-                    0 => String::new(),
-                    size => format!(", {}", format_size(size)),
+                let game = match self.shown.playing {
+                    Some(_) => Some(0),
+                    None => known.game_bytes,
                 };
+                let size = whole(&known.plan, game);
+                let size = size.map(|size| format!(", {size}")).unwrap_or_default();
                 let text = format!("새 모드 {}개", names.len());
                 Some(Line::new(get, text).aside(format!("서버 주인이 보냄{size}")))
             }
@@ -631,10 +628,15 @@ pub fn first_by_hand(plan: &Plan) -> Option<&Web> {
     plan.by_hand.iter().find(|web| web.must)
 }
 
-/// How large the files of the owner's own are that are new.
-fn new_bytes(plan: &Plan) -> u64 {
-    let is_new = |file: &&File| file.from == Source::Host && plan.from_host.contains(&file.sha512);
-    plan.fetch.iter().filter(is_new).map(|file| file.size).sum()
+/// How much comes in all, with these bytes of the game itself: what is known of it, and
+/// that it is more where not all is known. `None` where nothing is known to come.
+fn whole(plan: &Plan, game: Option<u64>) -> Option<String> {
+    let known = plan.bytes + game.unwrap_or(0);
+    let size = (known > 0).then(|| format_size(known))?;
+    Some(match plan.more || game.is_none() {
+        true => format!("{size} 이상"),
+        false => format!("모두 {size}"),
+    })
 }
 
 /// The kind of a server and its version of the game, such as `Fabric 26.4.1`.

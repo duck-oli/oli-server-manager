@@ -124,6 +124,7 @@ pub fn plan(ask: Ask, bytes: u64, from_host: Vec<[u8; 64]>) -> Plan {
         ask,
         from_host,
         lacking: false,
+        more: false,
         settled: false,
     }
 }

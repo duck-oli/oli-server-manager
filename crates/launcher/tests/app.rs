@@ -897,7 +897,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "new",
-            "새 모드 1개, 서버 주인이 보냄, 3 MB",
+            "새 모드 1개, 서버 주인이 보냄, 모두 3 MB",
             "받고 플레이",
             true,
             &[],
