@@ -183,16 +183,53 @@ impl Sizes {
     }
 }
 
+/// The steps the memory of a game goes in, the least it gets, and what is left to Windows
+/// at the most.
+pub const STEP: u32 = 512;
+pub const LEAST: u32 = 1024;
+const FOR_WINDOWS: u32 = 2048;
+/// Taken where Windows does not say how much memory there is.
+const ASSUMED: u32 = 8192;
+
+/// How much a game may have of the memory of a PC.
+pub fn most(pc_mb: u32) -> u32 {
+    let pc_mb = if pc_mb == 0 { ASSUMED } else { pc_mb };
+    (pc_mb.saturating_sub(FOR_WINDOWS) / STEP * STEP).max(LEAST)
+}
+
+/// How much memory a game gets: what the friend chose, or else what its manager
+/// recommends, as far as this PC has it to give.
+pub fn memory(chosen: Option<u32>, recommended: u32, pc_mb: u32) -> u32 {
+    chosen.unwrap_or(recommended.min(most(pc_mb)))
+}
+
 fn launch(wish: &Wish<'_>, loader: Option<LoaderVersion>) -> Launch {
     Launch {
         game: wish.server.game.clone(),
         loader,
         game_dir: wish.game_dir.to_path_buf(),
         address: Some(wish.address),
-        memory_mb: wish.memory_mb.unwrap_or(wish.pack.memory_mb),
+        memory_mb: memory(wish.memory_mb, wish.pack.memory_mb, crate::win::memory_mb()),
         jvm: match wish.jvm {
             Some(own) => Options::OfFriend(own.to_vec()),
             None => Options::OfManager(wish.pack.jvm.clone()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_keeps_its_memory_unless_the_friend_chose_otherwise() {
+        assert_eq!(memory(None, 4096, 16_384), 4096);
+        assert_eq!(memory(None, 4096, 4096), 2048);
+        assert_eq!(memory(None, 8192, 8192), 6144);
+        assert_eq!(memory(None, 4096, 2048), 1024);
+        // Nobody knows how much there is.
+        assert_eq!(memory(None, 8192, 0), 6144);
+        assert_eq!(memory(Some(4096), 2048, 4096), 4096);
+        assert_eq!(most(16_384), 14_336);
     }
 }
