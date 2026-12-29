@@ -214,6 +214,7 @@ impl Work {
         inner.merge(&now);
         inner.goes_on(|inner| async move { inner.forget_the_taken_out().await });
         inner.find_running();
+        inner.goes_on(|inner| async move { inner.tidy_the_store().await });
         inner.goes_on(|inner| async move {
             while list.changed().await.is_ok() {
                 let now = list.borrow_and_update().clone();
@@ -1454,6 +1455,33 @@ impl Inner {
                 self.change(|shown| shown.of.retain(|id, _| id.host != host));
             }
         }
+    }
+
+    /// Once at the start: what no server of the friend's has any more goes from the
+    /// store, but nothing while a game is started or there.
+    async fn tidy_the_store(self: &Arc<Self>) {
+        let managers = self.backend.managers().borrow().clone();
+        let had = {
+            let choices = lock(&self.choices);
+            let kept = managers.iter().flat_map(ids);
+            let kept = kept.filter(|id| !choices.of(id).hidden);
+            let folders = choices.folders();
+            fit::Had {
+                kept: kept.map(|id| (id.host, id.server)).collect(),
+                folders: folders
+                    .map(|(id, folder)| (id.host, id.server.clone(), folder.clone()))
+                    .collect(),
+            }
+        };
+        let inner = self.clone();
+        let busy = move || {
+            let starts = lock(&inner.state)
+                .job
+                .as_ref()
+                .is_some_and(|job| job.starts);
+            starts || inner.shown.borrow().playing.is_some()
+        };
+        self.hands.tidy(had, Box::new(busy)).await;
     }
 
     /// The folders of the games of all other servers, also of those that are out of the

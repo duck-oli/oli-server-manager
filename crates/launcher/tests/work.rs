@@ -91,6 +91,42 @@ async fn the_settings_of_a_game_of_before_are_taken_too() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn at_the_start_the_store_is_tidied_by_what_the_launcher_has() {
+    let folder = PathBuf::from(r"D:\games\lab");
+    let chosen = folder.clone();
+    let choose = move |choices: &mut Choices| {
+        let of_lab = Own {
+            folder: Some(chosen),
+            ..Own::default()
+        };
+        choices.set(&id("lab"), of_lab);
+        let out = Own {
+            hidden: true,
+            ..Own::default()
+        };
+        choices.set(&id("oak"), out);
+    };
+    let world = world_after(two(), |_| {}, choose).await;
+    let lab = id("lab").host;
+    let had = fit::Had {
+        kept: vec![(lab, "lab".to_string())],
+        folders: vec![(lab, "lab".to_string(), folder)],
+    };
+    assert_eq!(world.fake.told(|told| told.tidied.clone()), [(had, false)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_store_is_not_tidied_under_a_game_of_before() {
+    let world = world_with(two(), |told| {
+        told.earlier = Some("oak".into());
+    })
+    .await;
+    let tidied = world.fake.told(|told| told.tidied.clone());
+    assert!(tidied.iter().all(|(_, busy)| *busy), "{tidied:?}");
+    assert_eq!(tidied.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_game_starts_in_the_turn_of_its_folder() {
     let world = world().await;
     let folder = world.paths.games.join("lab");

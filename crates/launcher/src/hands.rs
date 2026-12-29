@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -162,6 +162,8 @@ pub trait Hands: Send + Sync + 'static {
     /// Sets the settings of a game that is about to be started, for who has the turn of
     /// its folder: see [`fit::before_start`].
     async fn before_start(&self, _: &Site, _: &ServerCard, _: &Pack, _: &fit::Turn) {}
+    /// Takes from the store what nothing uses, see [`fit::tidy`].
+    async fn tidy(&self, _: fit::Had, _: Box<dyn Fn() -> bool + Send>) {}
     /// Takes what was changed in a game that has ended.
     async fn game_ended(&self) {}
     /// Starts the game, and has it go to this address.
@@ -499,6 +501,13 @@ impl Hands for Real {
         };
         let loader = server.loader.as_ref().map(|loader| loader.kind);
         fit::before_start(&game, turn, pack, &server.game, loader).await;
+    }
+
+    async fn tidy(&self, had: fit::Had, busy: Box<dyn Fn() -> bool + Send>) {
+        let play = self.play.clone();
+        // Also a game that the work does not know of yet.
+        let busy = move || busy() || play.running().is_some();
+        fit::tidy(&self.paths, had, busy, SystemTime::now()).await;
     }
 
     async fn game_ended(&self) {

@@ -20,10 +20,10 @@ use super::{Game, HELD, failed, key, path_of};
 use crate::Result;
 
 /// The folder of these records among those of the app.
-const RECORDS: &str = "fit";
+pub(super) const RECORDS: &str = "fit";
 const SCHEMA: u32 = 1;
 /// More than the record of any game takes.
-const MAX_RECORD: u64 = 16 << 20;
+pub(super) const MAX_RECORD: u64 = 16 << 20;
 /// How many files of a manager's own are remembered as agreed to.
 const MAX_AGREED: usize = 20_000;
 
@@ -129,6 +129,33 @@ pub(super) struct Coming {
     pub(super) sign: Option<String>,
 }
 
+impl Record {
+    /// Whose game it is of: the number of the manager and the id of its server.
+    pub(super) fn of(&self) -> (&str, &str) {
+        (&self.manager, &self.server)
+    }
+
+    /// The hashes of all that the folder has of the store, or is about to get.
+    pub(super) fn hashes(&self) -> impl Iterator<Item = &str> {
+        let coming = self.coming.iter().map(|coming| &coming.state);
+        std::iter::once(&self.now).chain(coming).flat_map(|state| {
+            let ours = state.ours.iter().map(|ours| ours.sha512.as_str());
+            let pack = state.pack.iter().map(String::as_str);
+            let brought = state.brought.iter().flat_map(|brought| {
+                let mods = brought.mods.iter().map(|one| one.sha512.as_str());
+                std::iter::once(brought.of.as_str()).chain(mods)
+            });
+            ours.chain(pack).chain(brought)
+        })
+    }
+}
+
+/// A record as it is written, if it is one.
+pub(super) fn parse(bytes: &[u8]) -> Option<Record> {
+    let record = serde_json::from_slice::<Record>(bytes).ok();
+    record.filter(|record| record.schema == SCHEMA)
+}
+
 impl State {
     /// With these files of the manager's own agreed to as well.
     pub(super) fn agreeing(&mut self, new: impl Iterator<Item = String>) {
@@ -197,9 +224,7 @@ pub(super) fn read(game: &Game) -> Result<Option<Record>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(&file)(error).into()),
     };
-    let record = serde_json::from_slice::<Record>(&bytes).ok();
-    let record = record.filter(|record| record.schema == SCHEMA);
-    let Some(record) = record else {
+    let Some(record) = parse(&bytes) else {
         tracing::warn!("the record of a game folder is not understood");
         return Ok(None);
     };

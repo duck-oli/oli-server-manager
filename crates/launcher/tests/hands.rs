@@ -3,7 +3,13 @@
 
 mod common;
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::os::windows::fs::FileTimesExt;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use common::*;
 use mcsm_core::{http::Http, java::JavaStore};
@@ -11,6 +17,7 @@ use mcsm_launcher::{
     account::{Account, Ends},
     backend::{Backend, Reach, Real as Managers},
     desk::Moved,
+    fit::Had,
     game::Home,
     hands::{Hands, Real, Site, overlap},
     loaders::Web,
@@ -18,7 +25,8 @@ use mcsm_launcher::{
     play::Play,
     shown::{Id, Own},
 };
-use mcsm_link::{Invite, Net, NetError, Pack, Port, Proto, State};
+use mcsm_link::{File, Invite, Net, NetError, Pack, Place, Port, Proto, Source, State};
+use sha2::{Digest, Sha512};
 use tokio::{net::TcpListener, time::timeout};
 
 struct World {
@@ -177,6 +185,54 @@ async fn a_list_that_is_kept_is_only_that_of_its_manager() {
     let mut other = world.id.clone();
     other.host[31] ^= 1;
     assert!(world.hands.kept_pack(&other).await.is_none());
+    world.managers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_kept_list_names_stays_in_the_store() {
+    let world = world().await;
+    let store = world.temp.path().join("oli-launcher/cache/files");
+    fs::create_dir_all(&store).unwrap();
+    let old = |bytes: &[u8]| {
+        let sha512: [u8; 64] = Sha512::digest(bytes).into();
+        let name: String = sha512.iter().map(|byte| format!("{byte:02x}")).collect();
+        let file = store.join(name);
+        fs::write(&file, bytes).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(100 * 24 * 60 * 60);
+        let times = fs::FileTimes::new().set_modified(then).set_created(then);
+        let open = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        open.set_times(times).unwrap();
+        (sha512, file)
+    };
+    let ((named, listed), (_, other)) = (old(b"mod a"), old(b"nobody's"));
+    let pack = Pack {
+        list: 7,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: vec![File {
+            place: Place::Mod,
+            name: "a.jar".to_string(),
+            title: "a".to_string(),
+            number: None,
+            size: 5,
+            sha512: named,
+            must: true,
+            from: Source::Host,
+        }],
+        left_out: 0,
+        left_out_needed: false,
+    };
+    world.hands.keep_pack(&world.id, &pack);
+    let had = Had {
+        kept: vec![(world.id.host, world.id.server.clone())],
+        folders: Vec::new(),
+    };
+
+    world.hands.tidy(had, Box::new(|| false)).await;
+
+    assert!(listed.exists());
+    assert!(!other.exists());
     world.managers.close().await;
 }
 

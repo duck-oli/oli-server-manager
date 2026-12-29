@@ -36,6 +36,8 @@ use zip::write::SimpleFileOptions;
 
 #[path = "fit/settings.rs"]
 mod settings;
+#[path = "fit/tidy.rs"]
+mod tidy;
 
 const NAME: &str = "abcd1234-one";
 /// What a child that was ended on purpose ends with.
@@ -745,7 +747,7 @@ async fn a_file_that_is_not_what_its_hash_says_is_not_used() {
         assert_eq!(world.files(), before);
     }
     // Nor is it kept for the next time.
-    let kept = files_below(&world.dir.path().join("cache"));
+    let kept = files_below(&world.dir.path().join("cache").join("files"));
     assert_eq!(kept.len(), 1, "{:?}", names(&kept));
 }
 
