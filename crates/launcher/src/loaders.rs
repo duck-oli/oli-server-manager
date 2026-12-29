@@ -242,12 +242,20 @@ enum Found {
 
 async fn find(game: &str, loader: &Loader, job: &Job) -> Result<Found> {
     let kind = loader.kind;
-    let versions = match &loader.version {
-        Some(version) => vec![version.clone()],
-        None => newest(kind, game, job).await?,
-    };
     // Their libraries are the launcher's to fetch.
     let meta = matches!(kind, LoaderKind::Fabric | LoaderKind::Quilt);
+    let versions = match &loader.version {
+        Some(version) => vec![version.clone()],
+        None => match newest(kind, game, job).await {
+            Ok(versions) => versions,
+            // One that is there needs no net.
+            Err(error) => {
+                let (right, version) = there(kind, game, job, !meta).await.ok_or(error)?;
+                *lock(&job.seen.right) = right;
+                return Ok(Found::Whole(version));
+            }
+        },
+    };
     for version in versions {
         let id = id_of(kind, game, &version);
         let whole = {
@@ -280,6 +288,40 @@ async fn find(game: &str, loader: &Loader, job: &Job) -> Result<Found> {
         Some(version) => unknown(game, version),
         None => mcsm_core::Error::NoBuild(game.to_owned()).into(),
     })
+}
+
+/// The newest version of a loader for `game` that is whole in the folder of the launcher,
+/// with its files that were read. `all` is that of [`is_whole`].
+async fn there(
+    kind: LoaderKind,
+    game: &str,
+    job: &Job,
+    all: bool,
+) -> Option<(Right, LoaderVersion)> {
+    let (minecraft, notes) = (job.minecraft.clone(), job.notes.clone());
+    let game = game.to_owned();
+    blocking(move || {
+        let id = id_of(kind, &game, "\u{0}");
+        let (before, after) = id.split_once('\u{0}')?;
+        let entries = std::fs::read_dir(minecraft.join("versions")).ok()?;
+        let mut versions: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let version = name.strip_prefix(before)?.strip_suffix(after)?;
+                is_plain(version).then(|| version.to_owned())
+            })
+            .collect();
+        versions.sort_by_cached_key(|version| Reverse(version_key(version)));
+        // What cannot be used is none, such as a NeoForge for another version of the game,
+        // which its name does not tell.
+        versions.into_iter().find_map(|version| {
+            let id = id_of(kind, &game, &version);
+            let right = is_whole(&minecraft, &notes, &id, &game, all).ok()??;
+            Some((right, LoaderVersion { id, version }))
+        })
+    })
+    .await
 }
 
 /// The versions of a loader to try for `game`, the best first: of the newest, the

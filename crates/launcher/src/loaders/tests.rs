@@ -1346,6 +1346,37 @@ async fn a_loader_that_is_whole_is_not_made_again() {
 }
 
 #[tokio::test]
+async fn without_the_list_of_its_versions_a_loader_that_is_whole_is_used() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    pc.ready("26.4.1", LoaderKind::Forge, None).await.unwrap();
+    // One of another version of the game is none for this one, and never in the way.
+    pc.put(
+        "versions/26.4.1-forge-99.0.0/26.4.1-forge-99.0.0.json",
+        &version_file(),
+    );
+    let pages = std::mem::take(&mut *pc.fake.pages.lock().unwrap());
+
+    let there = pc.ready("26.4.1", LoaderKind::Forge, None).await.unwrap();
+    assert_eq!((&*there.id, &*there.version), (ID, "68.0.2"));
+
+    // What is not whole, or not there, is told as before.
+    let offline = |refused: Result<LoaderVersion, Error>| {
+        let is_it = matches!(refused, Err(Error::Core(mcsm_core::Error::HttpStatus(404))));
+        assert!(is_it, "{refused:?}");
+    };
+    offline(pc.ready("26.4.1", LoaderKind::Quilt, None).await);
+    let lib = pc.minecraft().join(LIB);
+    std::fs::remove_file(&lib).unwrap();
+    offline(pc.ready("26.4.1", LoaderKind::Forge, None).await);
+
+    // With the list the newest there is counts, as always.
+    *pc.fake.pages.lock().unwrap() = pages;
+    let made = pc.ready("26.4.1", LoaderKind::Forge, None).await.unwrap();
+    assert_eq!(made.version, "68.0.2");
+}
+
+#[tokio::test]
 async fn an_old_forge_is_too_old_before_anything_is_fetched() {
     let mut pc = Pc::new();
     for (game, version) in [

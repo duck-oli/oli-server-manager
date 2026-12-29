@@ -275,22 +275,33 @@ impl Plan {
         // Asked for the sizes, it is not asked for again right after for the files.
         let known = job.seen.take_versions().filter(|_| how == Look::Whole);
         let manifest = match known {
-            Some(manifest) => manifest,
-            None => job.stoppable(get(job, MANIFEST)).await?,
+            Some(manifest) => Ok(manifest),
+            None => job.stoppable(get(job, MANIFEST)).await,
         };
-        let (url, sha1) = files::listed_in(&manifest, game)?;
-        if how == Look::Sizes {
-            job.seen.keep_versions(manifest);
-        }
-        let file = Wanted {
-            way: Path::new("versions")
-                .join(game)
-                .join(format!("{game}.json")),
-            url: Some(url),
-            sha1: Some(sha1),
-            size: None,
+        let way = Path::new("versions")
+            .join(game)
+            .join(format!("{game}.json"));
+        let text = match manifest {
+            Ok(manifest) => {
+                let (url, sha1) = files::listed_in(&manifest, game)?;
+                if how == Look::Sizes {
+                    job.seen.keep_versions(manifest);
+                }
+                let file = Wanted {
+                    way,
+                    url: Some(url),
+                    sha1: Some(sha1),
+                    size: None,
+                };
+                list(&file, home, job).await?
+            }
+            Err(error) => {
+                going_on(&job.cancel)?;
+                // A game that is there needs no net. Its hash was looked at when it was
+                // laid, and the files it names are looked at as always.
+                laid(&job.minecraft.join(way), game).ok_or(error)?
+            }
         };
-        let text = list(&file, home, job).await?;
         let file: VersionFile = serde_json::from_slice(&text)
             .map_err(|_| Error::BadVersion("its file cannot be read"))?;
         if file.id != *game {
@@ -520,6 +531,13 @@ fn loader_file(minecraft: &Path, id: &str, game: &str) -> Result<VersionFile> {
         return Err(Error::NoVersion);
     }
     Ok(file)
+}
+
+/// The version file of the game at `path`, if one that names this very version is there.
+fn laid(path: &Path, game: &str) -> Option<Vec<u8>> {
+    let text = read_up_to(path, MAX_VERSION).ok()?;
+    let file: VersionFile = serde_json::from_slice(&text).ok()?;
+    (file.id == game).then_some(text)
 }
 
 async fn get(job: &Job, url: &str) -> Result<Vec<u8>> {
