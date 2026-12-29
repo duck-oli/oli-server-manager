@@ -19,7 +19,8 @@ use super::{Game, key, path_of, record};
 /// The line of the packs that are on, the later the higher.
 const ON: &str = "resourcePacks";
 /// The line of those that are on although they are made for another version of
-/// the game. Without it the game drops them; one that fits it takes out itself.
+/// the game. Without it the game drops them. One that fits it takes out itself, and
+/// leaves that pack off for this one start: see [`List::twice`].
 const ANYWAY: &str = "incompatibleResourcePacks";
 
 /// How many packs that left are remembered as switched off.
@@ -197,8 +198,20 @@ impl List {
     }
 
     fn remove(&mut self, name: &str) {
-        if let Some(at) = self.position(name) {
+        while let Some(at) = self.position(name) {
             self.0.remove(at);
+        }
+    }
+
+    /// Puts the pack of this file in a second time, right after the first, by its bare
+    /// name, which the game since 1.13 reads as the same file. Of a pack that is in the
+    /// other list too and fits, the game only takes the entry out of that list, and goes
+    /// on without the pack. The bare name is not in that list, so the pack is on by it.
+    /// One that does not fit is on by the first, and the game drops the second.
+    fn twice(&mut self, name: &str) {
+        let is_bare = |(_, entry): &(String, String)| key(entry) == key(name);
+        if let Some(at) = self.position(name).filter(|_| !self.0.iter().any(is_bare)) {
+            self.0.insert(at + 1, written(name));
         }
     }
 
@@ -282,8 +295,11 @@ pub(super) fn switch(
             continue;
         };
         match on.position(name) {
-            Some(_) => drop(on.0.remove(place)),
-            None => on.0[place] = written(&entry(name)),
+            Some(_) => on.remove(&gone.name),
+            None => {
+                on.0[place] = written(&entry(name));
+                on.remove(&gone.name);
+            }
         }
         anyway.push(name, &entry(name));
     }
@@ -320,6 +336,15 @@ pub(super) fn switch(
         }
     }
 
+    if version.has_named_keys() {
+        let had = anyway_before.as_ref();
+        for one in &now {
+            let is_new = had.is_some_and(|had| had.position(&one.name).is_none());
+            if is_new && anyway.position(&one.name).is_some() {
+                on.twice(&one.name);
+            }
+        }
+    }
     if on != on_before {
         lines.set(ON, &on.line());
     }

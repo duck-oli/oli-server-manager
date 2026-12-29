@@ -90,8 +90,37 @@ impl Server {
         serde_json::from_str(&value).unwrap()
     }
 
+    /// The packs that are on, each once: a new one is there a second time by its bare
+    /// name, right after the first.
     fn packs(&self) -> Vec<String> {
-        self.list("resourcePacks")
+        let mut packs: Vec<String> = Vec::new();
+        for name in self.list("resourcePacks") {
+            if packs.last() != Some(&format!("file/{name}")) {
+                packs.push(name);
+            }
+        }
+        packs
+    }
+
+    /// The packs the game itself has on when it starts, as its code since 1.13 takes the
+    /// two lists. `fits` tells which are made for its version.
+    fn on_in_the_game(&self, fits: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut anyway = self.list("incompatibleResourcePacks");
+        let mut on: Vec<String> = Vec::new();
+        for name in self.list("resourcePacks") {
+            let id = match name.starts_with("file/") {
+                true => name.clone(),
+                false => format!("file/{name}"),
+            };
+            let listed = anyway.iter().position(|it| *it == name);
+            match (fits(&id), listed) {
+                (true, Some(at)) => drop(anyway.remove(at)),
+                (false, None) => {}
+                _ if on.contains(&id) => {}
+                _ => on.push(id),
+            }
+        }
+        on
     }
 }
 
@@ -185,6 +214,35 @@ async fn a_pack_the_friend_puts_in_is_switched_on_once_as_those_of_the_server() 
     own(&world, &one, Change::TakeOut(mine.at.clone()));
     one.ready(&list).await;
     assert_eq!(one.packs(), strings(&["file/a.zip"]));
+}
+
+/// The game takes a pack that fits it out of the list of those that do not, and goes on
+/// without it: it would be off for the first game.
+#[tokio::test]
+async fn a_pack_is_on_from_the_first_game_whether_it_is_made_for_its_version_or_not() {
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    one.writes("version:3955\nresourcePacks:[\"file/mine.zip\"]\nincompatibleResourcePacks:[]\n");
+    let a = look(&world, "a.zip", b"a");
+    let b = look(&world, "b.zip", b"b");
+    let mine = |id: &str| id == "file/mine.zip";
+
+    one.start(&pack(vec![a.clone()])).await;
+    let on = strings(&["file/mine.zip", "file/a.zip"]);
+    assert_eq!(one.on_in_the_game(|_| true), on);
+    assert_eq!(one.on_in_the_game(mine), on);
+
+    // Another one beside it, and the first one gone.
+    one.start(&pack(vec![a, b.clone()])).await;
+    let on = strings(&["file/mine.zip", "file/a.zip", "file/b.zip"]);
+    assert_eq!(one.on_in_the_game(|_| true), on);
+    assert_eq!(one.on_in_the_game(mine), on);
+    one.start(&pack(vec![b])).await;
+    let on = strings(&["file/mine.zip", "file/b.zip"]);
+    assert_eq!(one.on_in_the_game(|_| true), on);
+    assert_eq!(one.on_in_the_game(mine), on);
+    let left = one.list("resourcePacks");
+    assert!(!left.iter().any(|name| name.contains("a.zip")), "{left:?}");
 }
 
 #[tokio::test]
@@ -302,7 +360,7 @@ async fn a_pack_that_leaves_the_server_leaves_the_list_and_nothing_else_does() {
 
     // What the friend put in is written as it was, to the letter.
     let line = one.value("resourcePacks").unwrap();
-    assert_eq!(line, format!("[{mine},\"file/z.zip\"]"));
+    assert_eq!(line, format!("[{mine},\"file/z.zip\",\"z.zip\"]"));
     assert_eq!(
         one.list("incompatibleResourcePacks"),
         strings(&["file/z.zip"])
