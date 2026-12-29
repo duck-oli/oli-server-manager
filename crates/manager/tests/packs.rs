@@ -1823,3 +1823,12 @@ fn the_question_tells_of_nothing_older_where_there_is_nothing(cx: &mut TestAppCo
     assert!(!run.has(cx, EARLIER));
     assert!(!run.has(cx, "지울 파일 보기"));
 }
+
+#[gpui_kit::test]
+fn the_name_of_a_pack_that_was_found_opens_its_page_and_chooses_nothing(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon Modrinth에서 보기");
+    let page = cx.opened_url().unwrap_or_default();
+    assert!(page.starts_with("https://modrinth.com/modpack/"), "{page}");
+    assert!(!run.has(cx, "목록으로"), "nothing was chosen");
+}

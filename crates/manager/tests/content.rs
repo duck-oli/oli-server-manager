@@ -3682,3 +3682,28 @@ fn the_notice_lies_over_no_result_that_was_found(cx: &mut TestAppContext) {
         assert!(low <= notice.top(), "{part}: {low:?} {notice:?}");
     }
 }
+
+#[gpui_kit::test]
+fn the_name_of_a_result_opens_its_page_and_adds_nothing(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    // By the keyboard: from the list, the name of its line comes first.
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "tab");
+    assert!(run.focused(cx, "BlueMap Modrinth에서 보기"));
+    run.press(cx, "enter");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://modrinth.com/plugin/bluemap")
+    );
+    // And [넣기] after it.
+    run.press(cx, "tab");
+    assert!(run.focused(cx, "BlueMap 넣기"));
+
+    run.click(cx, "ViaVersion Modrinth에서 보기");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://modrinth.com/plugin/viaversion")
+    );
+    assert!(run.changes().is_empty());
+}

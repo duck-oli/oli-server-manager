@@ -114,7 +114,7 @@ impl PackView {
             added: "",
             icon: None,
         };
-        let results = cx.new(|cx| Results::new(backend, words, &PACK_CATEGORIES, cx));
+        let results = cx.new(|cx| Results::new(backend, words, &PACK_CATEGORIES, "modpack", cx));
         let name = cx.new(|cx| InputState::new(window, cx));
         let typed = cx.subscribe(
             &name,
