@@ -1574,6 +1574,32 @@ async fn asking_for_the_account_can_be_stopped() {
     world.until(|shown| shown.login == Login::In).await;
 }
 
+/// Each that was given up would have the next one wait for its answer.
+#[tokio::test(start_paused = true)]
+async fn asking_for_the_account_that_was_stopped_is_not_in_the_way_of_the_next() {
+    let world = world().await;
+    world.fake.told(|told| told.sessions.push_back(Out::NoNet));
+    world.press("lab");
+    world.until(|shown| shown.login != Login::In).await;
+    world.rest().await;
+    world.fake.hold("session");
+    let before = count(&world, "session");
+    for _ in 0..5 {
+        world.work.act(&id("lab"), &Act::Again);
+        world.rest().await;
+        world.work.act(&id("lab"), &Act::StopSignIn);
+        world.rest().await;
+    }
+    world.work.act(&id("lab"), &Act::Again);
+    world.rest().await;
+    // The first goes to its end: what it brings of the account is kept.
+    assert_eq!(count(&world, "session") - before, 1);
+    world.fake.let_on();
+    world.until(|shown| shown.login == Login::In).await;
+    world.rest().await;
+    assert_eq!(count(&world, "session") - before, 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_server_that_is_played_on_is_not_taken_out_and_that_is_told() {
     let world = world().await;
