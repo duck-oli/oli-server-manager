@@ -579,6 +579,9 @@ impl At<'_> {
                 Failed::LoaderTooOld => {
                     return Some(Line::new(Big::Dead, NOT_BY_US).mark(Mark::Fail));
                 }
+                Failed::UserName => {
+                    failed("Windows 사용자 이름 때문에 게임을 켤 수 없습니다".into())
+                }
                 Failed::Differs(file) => {
                     let name = file.file_name().unwrap_or_default().to_string_lossy();
                     let text = format!("{} 지우고 다시 플레이하세요", with(&name, "을", "를"));

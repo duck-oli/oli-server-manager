@@ -1141,6 +1141,7 @@ async fn what_goes_wrong_is_told_by_its_kind() {
             |it| *it == Failed::Differs("a.jar".into()),
         ),
         ("ready", || Error::BadFolder, |it| *it == Failed::Folder),
+        ("ready", || Error::BadHome, |it| *it == Failed::UserName),
         ("go", || Error::TooLong, |it| *it == Failed::TooLong),
         ("go", || Error::GameOpen, |it| *it == Failed::GameOpen),
         // A game that could not be noted was not started, see `start`.

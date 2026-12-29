@@ -191,6 +191,7 @@ pub async fn ready(launch: &Launch, home: &Home, job: &Job) -> Result<Ready> {
     if !launch.game_dir.is_absolute() {
         return Err(Error::BadFolder);
     }
+    can_be_told(&job.minecraft)?;
     let turn = my_turn(job).await?;
     job.tell(Progress::Step(Step::Download));
     let plan = Plan::new(launch, home, job, Look::Whole).await?;
@@ -216,7 +217,7 @@ pub async fn ready(launch: &Launch, home: &Home, job: &Job) -> Result<Ready> {
         .stoppable(async { Ok(job.outside.java(major, &on, &job.cancel).await?) })
         .await?;
     if !java.is_absolute() {
-        return Err(Error::BadFolder);
+        return Err(Error::BadHome);
     }
 
     going_on(&job.cancel)?;
@@ -419,12 +420,17 @@ impl Plan {
             ]);
         }
 
-        let told = jvm.iter().chain(values.values());
-        if told.into_iter().any(|it| args::in_code_page(it).is_none()) {
+        if args::in_code_page(&values["game_directory"]).is_none() {
             return Err(Error::BadFolder);
         }
+        // The folder of the launcher can be told, so it is the version that names it.
+        let odd = || Error::BadVersion("Java cannot be told a word of it");
+        let told = jvm.iter().chain(values.values());
+        if told.into_iter().any(|it| args::in_code_page(it).is_none()) {
+            return Err(odd());
+        }
         let jvm = if version.java >= TAKES_FILES {
-            Jvm::File(args::file_of(&jvm).ok_or(Error::BadFolder)?)
+            Jvm::File(args::file_of(&jvm).ok_or_else(odd)?)
         } else {
             Jvm::Words(jvm)
         };
@@ -505,6 +511,14 @@ fn named_way(index: &str) -> PathBuf {
 /// The same for the oldest ones, in the folder of the game.
 fn resources(game_dir: &Path) -> PathBuf {
     game_dir.join("resources")
+}
+
+/// Fails if Java cannot be told the folder of the launcher. A short name for it is no way
+/// out: Java makes the long one of it again where it loads its own libraries and those of
+/// the game.
+pub(crate) fn can_be_told(launcher: &Path) -> Result<()> {
+    let told = launcher.to_str().and_then(args::in_code_page);
+    told.map(drop).ok_or(Error::BadHome)
 }
 
 /// A path as it is told to Java.

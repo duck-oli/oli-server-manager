@@ -188,6 +188,9 @@ pub enum Failed {
     /// This file is in the way.
     Differs(PathBuf),
     Folder,
+    /// The name of the Windows user is in the folder of the launcher, and Java cannot be
+    /// told it.
+    UserName,
     /// The folder of the game is in that of another server or of the official launcher.
     FolderTaken,
     TooLong,

@@ -1460,7 +1460,13 @@ async fn a_folder_that_java_cannot_be_told_is_refused() {
     if unsafe { windows_sys::Win32::Globalization::GetACP() } == 65001 {
         return;
     }
+    // Another folder for the game would not help: all else lies in that of the launcher.
     let refused = world.ready(&world.launch("26.4.1")).await.err();
+    assert!(matches!(refused, Some(Error::BadHome)), "{refused:?}");
+    let mut world = World::with(&["26.4.1"]);
+    let mut launch = world.launch("26.4.1");
+    launch.game_dir = world.root.join("\u{1f600}");
+    let refused = world.ready(&launch).await.err();
     assert!(matches!(refused, Some(Error::BadFolder)), "{refused:?}");
     let mut world = World::with(&["26.4.1"]);
     let mut launch = world.launch("26.4.1");

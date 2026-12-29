@@ -621,8 +621,17 @@ fn what_did_not_come_goes_on_where_it_was() {
 
 #[test]
 fn each_other_reason_has_words_of_its_own() {
+    // No other folder for the game helps there.
+    let line = put().failed(Failed::UserName).line();
+    assert_eq!(
+        line.text,
+        "Windows 사용자 이름 때문에 게임을 켤 수 없습니다"
+    );
+    assert!(!line.acts.contains(&Act::ChangeFolder));
+
     let mut texts = Vec::new();
     for failed in [
+        Failed::UserName,
         Failed::Differs("a.jar".into()),
         Failed::TooLong,
         Failed::GameOpen,
@@ -632,11 +641,11 @@ fn each_other_reason_has_words_of_its_own() {
         assert!(!texts.contains(&line.text) && !line.text.is_empty());
         texts.push(line.text);
     }
-    assert_eq!(texts[0], "a.jar을 지우고 다시 플레이하세요");
-    assert_eq!(texts[2], "켜져 있는 게임을 끄고 다시 누르세요");
+    assert_eq!(texts[1], "a.jar을 지우고 다시 플레이하세요");
+    assert_eq!(texts[3], "켜져 있는 게임을 끄고 다시 누르세요");
     // Only who set the options can shorten them.
     let text = "게임에 넘길 내용이 너무 깁니다. 서버 주인에게 알려 주세요";
-    assert_eq!(texts[1], text);
+    assert_eq!(texts[2], text);
     let set = put().of(|of| of.own.jvm = Some("-Da=b".into()));
     let text = "게임에 넘길 내용이 너무 깁니다. JVM 옵션을 줄여 주세요";
     assert_eq!(set.failed(Failed::TooLong).line().text, text);
