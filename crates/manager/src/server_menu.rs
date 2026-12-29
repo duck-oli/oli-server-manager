@@ -19,10 +19,11 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, IconName, InputState, MenuEntry, Surface, close_panel, context_menu, dialog,
     menu_entry, open_panel, text_input, toast,
-    tokens::{color, radius, size},
+    tokens::{StyledText as _, color, radius, size, text},
 };
 
 use crate::{
+    address::copied_words,
     app::{AppModel, Content, Page},
     backend::ServerChanges,
     messages::{explain, explain_no_address, kind_of},
@@ -31,6 +32,8 @@ use crate::{
         Left, object,
         settings::{self, AskFirst, wrong_name},
     },
+    put_off,
+    shell::line,
 };
 
 const REMOVING: &str = "서버를 삭제하고 있습니다";
@@ -38,8 +41,6 @@ pub(crate) const CHECKING: &str = "서버가 켜져 있는지 확인하고 있�
 pub(crate) const LEFT: &str = "구동기 밖에서 켜져 있습니다";
 const STARTING: &str = "서버를 켜는 중입니다";
 const STOPPING: &str = "서버를 끄는 중입니다";
-/// What the notice says once the address is on the clipboard.
-const COPIED: &str = "복사했습니다";
 
 // Where a menu opens
 
@@ -197,7 +198,7 @@ impl RenderOnce for MenuArea {
 
 /// What an entry of the menu of a server does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Act {
+pub(crate) enum Act {
     Start,
     Stop,
     Restart,
@@ -323,20 +324,34 @@ pub fn server_menu(
     menu.open(at.at, window, cx);
 }
 
+pub(crate) fn sign(act: Act) -> IconName {
+    match act {
+        Act::Start | Act::Stop => IconName::Power,
+        Act::Restart => IconName::RotateCw,
+        Act::Address => IconName::Copy,
+        Act::Rename => IconName::Pencil,
+        Act::Copy => IconName::CopyPlus,
+        Act::Explorer => IconName::FolderOpen,
+        Act::LeaveFolder => IconName::Folder,
+        Act::NewFolder => IconName::FolderPlus,
+        Act::Delete => IconName::Trash,
+    }
+}
+
 fn entry(act: Act, on_use: impl Fn(&mut Window, &mut App) + 'static) -> MenuEntry {
-    let (id, label, icon) = match act {
-        Act::Start => ("menu-start", "켜기", IconName::Power),
-        Act::Stop => ("menu-stop", "끄기", IconName::Power),
-        Act::Restart => ("menu-restart", "다시 시작", IconName::RotateCw),
-        Act::Address => ("menu-address", "주소 복사", IconName::Globe),
-        Act::Rename => ("menu-rename", "이름 바꾸기", IconName::Pencil),
-        Act::Copy => ("menu-copy", "서버 복사", IconName::Copy),
-        Act::Explorer => ("menu-explorer", "탐색기로 열기", IconName::FolderOpen),
-        Act::LeaveFolder => ("menu-leave-folder", "폴더에서 빼기", IconName::Folder),
-        Act::NewFolder => ("menu-new-folder", "새 폴더에 넣기", IconName::FolderPlus),
-        Act::Delete => ("menu-delete", "삭제", IconName::Trash),
+    let (id, label) = match act {
+        Act::Start => ("menu-start", "켜기"),
+        Act::Stop => ("menu-stop", "끄기"),
+        Act::Restart => ("menu-restart", "다시 시작"),
+        Act::Address => ("menu-address", "주소 복사"),
+        Act::Rename => ("menu-rename", "이름 바꾸기"),
+        Act::Copy => ("menu-copy", "서버 복사"),
+        Act::Explorer => ("menu-explorer", "탐색기로 열기"),
+        Act::LeaveFolder => ("menu-leave-folder", "폴더에서 빼기"),
+        Act::NewFolder => ("menu-new-folder", "새 폴더에 넣기"),
+        Act::Delete => ("menu-delete", "삭제"),
     };
-    let entry = menu_entry(id, label, icon, on_use);
+    let entry = menu_entry(id, label, sign(act), on_use);
     match act {
         Act::Delete => entry.danger(),
         _ => entry,
@@ -359,8 +374,8 @@ fn use_entry(asked: &Asked, act: Act, window: &mut Window, cx: &mut App) {
     }
     match act {
         Act::Start => model.update(cx, |model, cx| model.press_start(id, cx)),
-        Act::Stop => model.update(cx, |model, cx| model.stop(id, cx)),
-        Act::Restart => model.update(cx, |model, cx| model.restart(id, cx)),
+        Act::Stop => put_off::stop(model, id, window, cx),
+        Act::Restart => put_off::restart(model, id, window, cx),
         Act::Address => copy_address(model, id, window, cx),
         Act::Rename => match &asked.rename {
             Rename::InRow(in_row) => in_row(window, cx),
@@ -399,8 +414,9 @@ fn copy_address(model: &Entity<AppModel>, id: &str, window: &mut Window, cx: &mu
             let _ = cx.update(|window, cx| {
                 let said = match address {
                     Ok(address) => {
+                        let words = copied_words(&address);
                         cx.write_to_clipboard(ClipboardItem::new_string(address));
-                        COPIED
+                        words
                     }
                     Err(why) => explain_no_address(why),
                 };
@@ -781,7 +797,12 @@ fn delete_window(model: &Entity<AppModel>, id: String, window: &mut Window, cx: 
     let (forgot, forgotten) = (model.clone(), id.clone());
     let model = model.clone();
     dialog(format!("'{name}'{} 삭제할까요?", object(&name)))
-        .text(folder)
+        .body(move |_, _| {
+            div()
+                .text(text::CONSOLE)
+                .text_color(color::DIM)
+                .child(line("delete-folder", folder.clone()))
+        })
         .careful_action("목록에서 빼기", BtnStyle::Secondary, move |_, cx| {
             settings::forget(&forgot, forgotten.clone(), None, cx);
             true
@@ -795,4 +816,16 @@ fn delete_window(model: &Entity<AppModel>, id: String, window: &mut Window, cx: 
             },
         )
         .open(window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_address_has_one_sign_and_a_copy_of_the_server_another() {
+        // The header of a server copies its address under the copy sign.
+        assert_eq!(sign(Act::Address), IconName::Copy);
+        assert_eq!(sign(Act::Copy), IconName::CopyPlus);
+    }
 }

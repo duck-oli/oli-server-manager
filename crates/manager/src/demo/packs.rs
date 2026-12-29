@@ -22,7 +22,7 @@ use mcsm_core::{
     install::Step,
     jobs::JobState,
     model::{LaunchSpec, ServerKind},
-    packs::{CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
+    packs::{CanUpdate, KEPT_DIR, PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
     provider::GameVersion,
     run::RunState,
     web_files::WebFile,
@@ -201,7 +201,7 @@ const PACKED: [(&str, &str); 36] = [
 fn number_of(source: &Source) -> String {
     match source {
         Source::Modrinth { version, .. } => version.number.clone(),
-        Source::File(file) => file.display().to_string(),
+        Source::File(file) | Source::Looked { file, .. } => file.display().to_string(),
     }
 }
 
@@ -271,6 +271,7 @@ fn read_of(mock: &Mock) -> Read {
         left_out: Vec::new(),
         players: None,
         curseforge: false,
+        seen: None,
     })
 }
 
@@ -289,6 +290,7 @@ fn of_file() -> Read {
         left_out: Vec::new(),
         players: None,
         curseforge: false,
+        seen: None,
     })
 }
 
@@ -432,6 +434,11 @@ impl DemoBackend {
         self.lock().packs.searches.clone()
     }
 
+    /// Every pack that was looked at, in that order.
+    pub fn pack_looks(&self) -> Vec<Source> {
+        self.lock().packs.looks.clone()
+    }
+
     /// Every server that was asked for of a pack.
     pub fn pack_requests(&self) -> Vec<PackRequest> {
         self.lock().packs.requests.clone()
@@ -446,6 +453,11 @@ impl DemoBackend {
     /// Every way back that was taken.
     pub fn pack_undos(&self) -> Vec<(String, bool)> {
         self.lock().packs.undos.clone()
+    }
+
+    /// The files that are kept of the user's own.
+    pub fn pack_kept(&self, id: &str) -> Vec<String> {
+        self.kept_of(id)
     }
 
     /// What the next look at a pack answers.
@@ -623,7 +635,7 @@ impl DemoBackend {
                 Source::Modrinth { project, .. } => {
                     PACKS.iter().find(|mock| mock.project == project)
                 }
-                Source::File(_) => None,
+                Source::File(_) | Source::Looked { .. } => None,
             };
             Ok(mock.map_or_else(of_file, read_of))
         });
@@ -778,7 +790,12 @@ impl DemoBackend {
         self.lock().packs.kept.get(id).cloned().unwrap_or_default()
     }
 
-    pub(super) fn forgot_kept(&self, id: &str) -> Result<()> {
+    pub(super) fn forgot_kept(&self, id: &str, asked: &[String]) -> Result<()> {
+        // As the core: only what was asked about goes.
+        if self.kept_of(id) != asked {
+            let name = KEPT_DIR.to_string();
+            return Err(Error::Changed { name });
+        }
         self.call(Call::ForgetKept(id.to_string()));
         self.lock().packs.kept.remove(id);
         Ok(())

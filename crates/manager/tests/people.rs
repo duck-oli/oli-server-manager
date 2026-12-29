@@ -4,6 +4,8 @@
 //! keyboard, and the same menu on the players of the overview. Nothing here
 //! touches the disk, the network or a server.
 
+mod common;
+
 use std::{
     cell::Cell,
     rc::Rc,
@@ -652,6 +654,9 @@ fn a_new_name_that_waits_for_the_server_to_be_off_is_said_in_one_line(cx: &mut T
         );
         run.fill(cx, NAME, "Nobody");
         run.answer(cx, "추가");
+        if tab == "OP" {
+            run.answer(cx, "OP 주기");
+        }
         assert!(run.has(cx, WHEN_OFF), "{tab}");
         assert!(!run.has(cx, "서버가 받아들이지 않았습니다"), "{tab}");
         assert!(!run.has(cx, "되돌리기"), "{tab}");
@@ -957,6 +962,31 @@ fn a_list_that_cannot_be_read_is_said_in_its_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_list_that_cannot_be_read_is_looked_at_again_where_that_is_said(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.set_people_unread(OAK, vec![List::Ops]);
+    run.tick(cx);
+    run.click(cx, "OP");
+    assert!(run.has(cx, "ops.json을 읽을 수 없습니다"));
+    // The file was mended meanwhile.
+    run.backend.set_people_unread(OAK, Vec::new());
+    run.click(cx, "ops.json 다시 확인");
+    assert!(!run.has(cx, "ops.json을 읽을 수 없습니다"));
+    assert!(run.has(cx, "Mindeulle"));
+}
+
+#[gpui_kit::test]
+fn a_ban_is_taken_off_where_the_lines_of_the_other_tabs_end(cx: &mut TestAppContext) {
+    let run = players(cx);
+    let right = |run: &Run, cx: &mut TestAppContext, name: &str| {
+        run.step(cx, |window, _| window.find_by_label(name).bounds().right())
+    };
+    let more = right(&run, cx, "Mindeulle 메뉴");
+    run.click(cx, "밴");
+    assert_eq!(right(&run, cx, "203.0.113.50 밴 풀기"), more);
+}
+
+#[gpui_kit::test]
 fn a_tab_with_nobody_says_so(cx: &mut TestAppContext) {
     let run = players(cx);
     run.backend.set_people(OAK, Vec::new(), Vec::new());
@@ -1029,8 +1059,20 @@ fn a_search_is_there_for_more_than_twenty(cx: &mut TestAppContext) {
         "of the tab, not of the search"
     );
 
+    // A search that finds nobody says so, in every list, with the way out of it.
     run.step(cx, |window, cx| window.input("zz", cx));
-    assert!(run.has(cx, "아무도 없습니다"));
+    for tab in ["모두", "OP", "화이트리스트", "밴"] {
+        run.click(cx, tab);
+        assert!(run.has(cx, "찾는 이름이 없습니다"), "{tab}");
+        assert!(!run.has(cx, "아무도 없습니다"), "{tab}");
+        run.step(cx, |window, _| {
+            assert!(window.try_find("found-none-clear").is_some(), "{tab}");
+        });
+    }
+    run.click(cx, "모두");
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    assert!(run.has(cx, "p01"));
+    run.step(cx, |window, cx| window.input("zz", cx));
 
     // The search of one server is not that of the next.
     run.select(cx, "lab");
@@ -1406,6 +1448,40 @@ fn each_tab_has_its_own_button_to_add(cx: &mut TestAppContext) {
     }
 }
 
+/// OP is asked about also where a name is typed, with the words the menu
+/// of a line asks in: nothing is changed before the answer.
+#[gpui_kit::test]
+fn a_typed_name_gets_op_only_after_the_question(cx: &mut TestAppContext) {
+    const TITLE: &str = "Steve에게 OP를 줄까요?";
+    let run = players(cx);
+    let found = account("Steve");
+    run.backend
+        .set_player_found("steve", Found::Account(found.clone()));
+    for (tab, button) in [("OP", "OP 추가"), ("모두", "유저 추가")] {
+        run.click(cx, tab);
+        run.click(cx, button);
+        run.fill(cx, NAME, "steve");
+        if tab == "모두" {
+            run.click(cx, "OP 주기");
+        }
+        run.answer(cx, "추가");
+        assert!(run.asks(cx, TITLE), "{tab}");
+        assert!(run.has(cx, "관리자 명령어를 쓸 수 있습니다."), "{tab}");
+        assert!(run.focused(cx, "취소"), "{tab}");
+        assert!(!run.has(cx, NAME), "the window for the name is gone: {tab}");
+        run.press(cx, "enter");
+        assert!(!run.open_window(cx), "{tab}");
+        assert!(run.edits().is_empty(), "{tab}");
+    }
+    run.click(cx, "OP");
+    run.click(cx, "OP 추가");
+    run.fill(cx, NAME, "steve");
+    run.answer(cx, "추가");
+    run.answer(cx, "OP 주기");
+    assert_eq!(run.edits(), [Edit::Op(found)]);
+    assert!(!run.open_window(cx));
+}
+
 /// Opens the menu of `name` and gives what its entry `entry` gives, with the
 /// answer of the window where one asks.
 fn grant(run: &Run, cx: &mut TestAppContext, name: &str, entry: &str, answer: Option<&str>) {
@@ -1502,6 +1578,7 @@ fn a_typed_name_is_looked_up_and_gets_what_was_chosen(cx: &mut TestAppContext) {
     run.fill(cx, NAME, " steve ");
     run.click(cx, "OP 주기");
     run.answer(cx, "추가");
+    run.answer(cx, "OP 주기");
 
     assert_eq!(run.searches("steve"), 1);
     assert_eq!(
@@ -1527,6 +1604,7 @@ fn the_tab_of_the_operators_and_that_of_the_whitelist_add_to_their_list(cx: &mut
     run.fill(cx, NAME, "Steve");
     // Enter in the field is the answer.
     run.press(cx, "enter");
+    run.answer(cx, "OP 주기");
     assert_eq!(run.edits(), [Edit::Op(account("Steve"))]);
     assert!(run.has(cx, "Steve: OP를 줬습니다"));
 
@@ -1821,7 +1899,7 @@ fn op_is_given_only_after_a_question(cx: &mut TestAppContext) {
     run.menu(cx, "gorani_22");
     run.entry(cx, "OP 주기");
     assert!(run.has(cx, "gorani_22에게 OP를 줄까요?"));
-    assert!(run.has(cx, "서버의 모든 명령어를 쓸 수 있습니다."));
+    assert!(run.has(cx, "관리자 명령어를 쓸 수 있습니다."));
     assert!(run.focused(cx, "취소"));
     // A stray Enter gives nothing.
     run.press(cx, "enter");
@@ -2317,4 +2395,25 @@ fn the_windows_are_used_with_the_keyboard(cx: &mut TestAppContext) {
     run.tab_to(cx, SWITCH);
     run.press(cx, "space");
     assert!(run.has(cx, "화이트리스트를 켤까요?"));
+}
+
+#[gpui_kit::test]
+fn the_switch_of_the_whitelist_stands_as_far_from_its_list_as_cards_do(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::users_mockup());
+    run.open_page(cx, Page::Users);
+    run.click(cx, "화이트리스트");
+    let gaps = run.step(cx, |window, _| common::card_gaps(window));
+    assert_eq!(gaps, [mcsm_ui::tokens::size::CARD_GAP]);
+}
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppContext) {
+    let run = shown(cx, DemoBackend::users_mockup());
+    run.off(cx);
+    let blue = run.step(cx, |window, _| {
+        ["켜기", "유저 추가"].map(|name| common::is_blue(window, name))
+    });
+    assert_eq!(blue, [false, true]);
 }

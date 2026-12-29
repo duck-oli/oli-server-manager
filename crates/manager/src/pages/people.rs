@@ -25,8 +25,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, Surface, TabItem, ToastId, button, card, close_toast,
-    focus_mark, tabs, text_input, toast,
+    BtnStyle, IconName, InputState, Rise as _, Surface, TabItem, ToastId, arriving_in, button,
+    card, close_toast, focus_mark, tabs, text_input, toast,
     tokens::{StyledText as _, color, motion, radius, size, text as style},
     with_scrollbar,
 };
@@ -34,6 +34,7 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, Line, Page, PeopleDemo},
     messages::{Notice, explain, kind_of},
+    pages::{clearing, nothing_found, nothing_yet},
     shell::line,
 };
 
@@ -708,17 +709,30 @@ impl PeoplePage {
             .flatten();
         let lists = self.lists_of(self.tab()).iter();
         let unread = lists.filter(|list| self.is_unread(**list)).map(|list| {
+            let page = cx.entity().downgrade();
+            let again = button(
+                ("user-unread-again", *list as usize),
+                "다시 확인",
+                BtnStyle::Secondary,
+            )
+            .name(format!("{} 다시 확인", list.file()))
+            .compact()
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| page.load(window, cx));
+            });
             card()
                 .flex()
                 .flex_none()
+                .items_center()
+                .gap(size::CONTENT_GAP)
                 .px(size::CONTENT_CARD_PAD_LEFT)
                 .py(size::CONTENT_CARD_PAD)
-                .mb(size::CONTENT_GAP)
-                .text(style::HEADING)
-                .child(line(
+                .mb(size::CARD_GAP)
+                .child(div().flex_1().min_w_0().text(style::HEADING).child(line(
                     ("user-unread", *list as usize),
                     text::unreadable(*list),
-                ))
+                )))
+                .child(again)
                 .into_any_element()
         });
         switch.into_iter().chain(unread).collect()
@@ -737,14 +751,12 @@ impl PeoplePage {
             if self.is_unknown(self.tab()) {
                 return div().into_any_element();
             }
-            return div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .py(size::CONTENT_CARD_PAD_LEFT)
-                .text_color(color::DIM)
-                .child(line("user-none", "아무도 없습니다"))
-                .into_any_element();
+            let searched = self.has_search().then(|| clearing(&self.search, cx));
+            return match searched.flatten() {
+                Some(clear) => nothing_found("user-none", "찾는 이름이 없습니다", Some(clear))
+                    .into_any_element(),
+                None => nothing_yet("user-none", "아무도 없습니다", []).into_any_element(),
+            };
         }
         // The list shows the focus where no line can.
         let marked = !self.cursor_seen(&lines);
@@ -777,10 +789,13 @@ impl PeoplePage {
         // As high as its lines, and no higher than there is room for.
         let height = size::USER_ROW * count as f32 + size::FILE_LIST_PAD * 2.;
         let area = card()
+            .id("user-card")
+            .test_support()
             .relative()
             .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
+            .pr(size::BAR_ROOM)
             .child(list)
             .when(marked, |this| {
                 let mark = focus_mark(&self.focus, radius::CARD, window);
@@ -831,14 +846,24 @@ impl Render for PeoplePage {
         if self.server.is_none() {
             return div().into_any_element();
         }
+        let (server, tab) = (self.server.clone(), self.tab().name());
+        let arrived = arriving_in("user-tab", server, tab, window, cx);
         div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
             .child(self.tab_bar(cx))
-            .children(self.head(cx))
-            .child(self.list(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .children(self.head(cx))
+                    .child(self.list(window, cx)),
+            )
             .into_any_element()
     }
 }

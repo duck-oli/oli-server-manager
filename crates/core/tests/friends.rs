@@ -993,6 +993,44 @@ async fn what_was_chosen_goes_with_a_server_that_is_removed() {
 }
 
 #[tokio::test]
+async fn what_was_chosen_waits_thirty_days_for_a_server_off_the_list() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.add(Place::Mod, "a.jar", &jar("a"));
+    world.friends.show(ID, false).unwrap();
+    world.friends.invite().unwrap();
+    let now = std::time::SystemTime::now();
+    let who = mcsm_core::people::Account {
+        name: "Alex".to_string(),
+        uuid: Default::default(),
+    };
+    world.friends.came(ID, [1; 32], &who, now).unwrap();
+    let mark = world.paths.state.join("content").join("a.unlisted");
+    let age = |days: u64| {
+        let file = File::options().write(true).open(&mark).unwrap();
+        let then = now - Duration::from_secs(days * 24 * 60 * 60);
+        file.set_modified(then).unwrap();
+    };
+
+    // As the manager does it.
+    world.store.forget(ID).unwrap();
+    world.contents.unlist(ID);
+
+    // Who waits for it does so no longer.
+    assert_eq!(world.friends.asked(ID, now).unwrap(), []);
+    age(29);
+    world.contents.expire();
+    assert!(!world.friends.shown(ID), "what was hidden is not shown");
+    assert_eq!(world.friends.own(ID).unwrap().len(), 1);
+
+    age(31);
+    world.contents.expire();
+    assert_eq!(world.friends.own(ID).unwrap(), []);
+    let kept = world.paths.state.join("friends");
+    let left: Vec<_> = fs::read_dir(&kept).into_iter().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
 async fn a_record_of_the_choices_that_cannot_be_read_hides_the_server() {
     let world = World::new(ServerKind::Fabric).await;
     world.add(Place::Mod, "a.jar", &jar("a"));
@@ -1033,6 +1071,7 @@ async fn with_changes_that_wait_on_a_running_server_the_list_is_of_what_runs() {
             page: None,
             curseforge: false,
             over: None,
+            seen: None,
         },
     ];
     let done = world

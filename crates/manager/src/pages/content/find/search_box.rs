@@ -1,11 +1,10 @@
 //! The box of a search: what is typed, and the order of what is found.
 
-use std::{rc::Rc, time::Duration};
+use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
-    component::input::InputEvent, div,
+    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Task, Window, component::input::InputEvent, div,
 };
 use mcsm_core::content::modrinth::Sort;
 use mcsm_ui::{IconName, InputState, Surface, select, text_input, tokens::size};
@@ -26,14 +25,17 @@ pub(crate) struct SearchBox {
     text: String,
     sort: Sort,
     typing: Option<Task<()>>,
-    /// What stands between the box and the order.
-    between: Option<Rc<dyn Fn() -> AnyElement>>,
     _typed: Subscription,
 }
 
 pub(crate) struct Searched;
 
 impl EventEmitter<Searched> for SearchBox {}
+
+/// The words in the box changed. Told at once, ahead of the search of them.
+pub(crate) struct Typed;
+
+impl EventEmitter<Typed> for SearchBox {}
 
 impl SearchBox {
     /// `name` stands in the empty box and is what it is read as.
@@ -47,6 +49,7 @@ impl SearchBox {
         let typed = cx.subscribe(&input, |search, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 search.later(cx);
+                cx.emit(Typed);
             }
         });
         SearchBox {
@@ -55,18 +58,22 @@ impl SearchBox {
             text: String::new(),
             sort: Sort::Relevance,
             typing: None,
-            between: None,
             _typed: typed,
         }
     }
 
-    /// Puts `between` between the box and the order.
-    pub(crate) fn set_between(&mut self, between: impl Fn() -> AnyElement + 'static) {
-        self.between = Some(Rc::new(between));
+    /// The field that is typed in.
+    pub(crate) fn input(&self) -> Entity<InputState> {
+        self.input.clone()
     }
 
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether other words stand in the box than those that are searched.
+    pub(crate) fn outdated(&self, cx: &App) -> bool {
+        self.input.read(cx).value().trim() != self.text
     }
 
     pub(crate) fn sort(&self) -> Sort {
@@ -104,7 +111,6 @@ impl Render for SearchBox {
             .child(div().flex_1().min_w_0().child(
                 text_input(&self.input, self.name.clone(), Surface::Main).icon(IconName::Search),
             ))
-            .children(self.between.as_ref().map(|between| between()))
             .child(div().flex_none().w(size::FOUND_SORT).child(
                 select("found-sort", "정렬", &orders, chosen, Surface::Main).on_select(
                     move |ix, _, cx| {

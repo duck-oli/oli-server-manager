@@ -172,7 +172,7 @@ impl Shell {
             .collect();
         let list = if lines.is_empty() {
             div()
-                .py(size::HOME_EMPTY_PAD_Y)
+                .py(size::FOUND_NONE_PAD_Y)
                 .flex()
                 .justify_center()
                 .text_color(color::DIM)

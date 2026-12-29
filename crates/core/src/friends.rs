@@ -137,6 +137,20 @@ pub struct Friends {
     folder: PathBuf,
 }
 
+/// See [`Friends::turn`]. The locks are let go in the other order.
+pub(crate) struct Turn<'a> {
+    friends: &'a Friends,
+    _writing: MutexGuard<'static, ()>,
+    _editing: MutexGuard<'static, ()>,
+}
+
+impl Turn<'_> {
+    /// Removes what was chosen of a server, with the copies of the files.
+    pub(crate) fn discard(&self, id: &str) -> Result<()> {
+        self.friends.discard(id)
+    }
+}
+
 impl Friends {
     pub fn open(paths: &Paths) -> Friends {
         Friends::at(&paths.state)
@@ -251,14 +265,24 @@ impl Friends {
     /// Removes what was chosen of a server that is removed, with the copies of
     /// the files.
     pub(crate) fn forget(&self, id: &str) -> Result<()> {
-        let _editing = editing();
-        let _writing = writing();
+        let turn = self.turn();
         // Who waits for a server that is gone waits for nothing. What cannot be
         // written is dropped after its time.
         if let Err(error) = self.forget_asked(id) {
             tracing::warn!(kind = error.kind(), "who came is not forgotten");
         }
-        self.discard(id)
+        turn.discard(id)
+    }
+
+    /// The turn to remove what was chosen of a server, for who holds the list of
+    /// the servers while they do: it has to be had before the list, which is
+    /// asked for under it.
+    pub(crate) fn turn(&self) -> Turn<'_> {
+        Turn {
+            friends: self,
+            _editing: editing(),
+            _writing: writing(),
+        }
     }
 
     /// The same for a server that did not come to be. Nothing is waited for:

@@ -69,7 +69,7 @@ const PARTS: [Part; 7] = [
     ("copy-whitelist", "화이트리스트", None, |pick| {
         &mut pick.whitelist
     }),
-    ("copy-bans", "차단 목록", None, |pick| &mut pick.bans),
+    ("copy-bans", "밴 목록", None, |pick| &mut pick.bans),
     ("copy-plans", "백업 설정과 예약", None, |pick| {
         &mut pick.plans
     }),

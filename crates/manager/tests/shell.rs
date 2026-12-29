@@ -10,8 +10,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, TestAppContext, VisualTestContext,
-    Window, px,
+    AnyWindowHandle, App, AppContext as _, Background, Context, Entity, Pixels, TestAppContext,
+    VisualTestContext, Window, point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -37,7 +37,10 @@ use mcsm_manager::{
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
     open_main_window, open_main_window_then,
 };
-use mcsm_ui::Dot;
+use mcsm_ui::{
+    Dot,
+    tokens::{color, radius, size},
+};
 
 const OAK: &str = "oak";
 const LAB: &str = "lab";
@@ -463,6 +466,7 @@ fn every_error() -> Vec<Error> {
         Error::RootFolder,
         Error::Link { name: name() },
         Error::Exists { name: name() },
+        Error::PackBlocked { name: name() },
         Error::Locked {
             name: name(),
             reason: LockReason::WorldInUse,
@@ -714,7 +718,7 @@ fn a_schedule_that_failed_for_rights_says_so_in_a_few_words() {
 #[test]
 fn a_file_that_is_no_content_says_what_to_choose() {
     let notice = explain(&Error::NotContent);
-    assert_eq!(notice.fix, "jar나 zip 파일, 데이터팩 폴더를 고르세요.");
+    assert_eq!(notice.fix, "jar나 zip 파일을 고르세요.");
 }
 
 #[test]
@@ -749,6 +753,8 @@ fn every_error_has_what_and_fix() {
         let both = format!("{} {}", notice.what, notice.fix);
         assert!(notice.what.ends_with('.'), "{both}");
         assert!(notice.fix.ends_with('.'), "{both}");
+        // The program is called the same everywhere.
+        assert!(!both.contains('앱'), "{both}");
         for leaked in ["hong-gildong", "os error", "Error", "no number", "indent"] {
             assert!(!both.contains(leaked), "{leaked} is in: {both}");
         }
@@ -2216,4 +2222,259 @@ fn without_a_tray_icon_a_failed_download_is_told_in_the_window(cx: &mut TestAppC
         );
     });
     assert!(run.shows(cx, &explain(&Error::Offline).what));
+}
+
+/// How far the upper left corner of the ground of the page is rounded, or
+/// `None` while a menu stands beside the rail.
+fn page_corner(run: &Run, cx: &mut TestAppContext) -> Option<Pixels> {
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let at = point(size::RAIL, size::TITLE_BAR);
+        let ground = Background::from(color::MAIN);
+        // A round shape is painted in pieces, of which some are square.
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| {
+                let origin = quad.bounds.origin.map(|part| px(part.0 / scale));
+                quad.background == ground && origin == at
+            })
+            .map(|quad| px(quad.corner_radii.top_left.0 / scale))
+            .reduce(|one, other| one.max(other))
+    })
+}
+
+#[gpui_kit::test]
+fn every_page_without_a_menu_has_a_round_corner(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.break_server(LAB, BrokenWhy::Missing);
+    let run = launch(cx, backend);
+    for page in [Page::Home, Page::AddServer, Page::AppSettings] {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+        assert_eq!(page_corner(&run, cx), Some(radius::NAV), "{page:?}");
+    }
+    // A server that cannot be read has no menu either.
+    run.click(cx, "모드 실험실, 열 수 없음");
+    assert_eq!(page_corner(&run, cx), Some(radius::NAV), "a broken server");
+    // With a menu the corner is its, and the page lies against it.
+    run.click(cx, "참나무 마을, 꺼짐");
+    assert_eq!(page_corner(&run, cx), None, "the menu is there");
+}
+
+#[gpui_kit::test]
+fn the_head_of_a_page_without_buttons_is_as_high_as_one_with_them(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    let heights = [Page::Home, Page::AddServer, Page::AppSettings].map(|page| {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+        run.step(cx, |window, _| {
+            window.find("page-head").bounds().size.height
+        })
+    });
+    assert_eq!(heights, [size::CONTROL; 3]);
+}
+
+// [끄기] and [다시 시작] with players on the server: the user is asked first.
+
+const ASK_STOP: &str = "'참나무 마을' 서버를 끌까요?";
+const ASK_RESTART: &str = "'참나무 마을' 서버를 다시 시작할까요?";
+const FOUR: &str = "4명이 접속해 있습니다";
+
+fn set_players(run: &Run, cx: &mut TestAppContext, online: u32) {
+    let overview = mcsm_core::metrics::Overview {
+        players: mcsm_core::ping::Players {
+            online,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    run.backend.set_overview(OAK, overview);
+    cx.run_until_parked();
+}
+
+fn answer(run: &Run, cx: &mut TestAppContext) {
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+}
+
+fn running_with(cx: &mut TestAppContext, online: u32) -> Run {
+    let run = launch(cx, three());
+    run.set_state(
+        cx,
+        OAK,
+        RunState::Running {
+            since: SystemTime::now(),
+        },
+    );
+    set_players(&run, cx, online);
+    run
+}
+
+#[gpui_kit::test]
+fn stop_of_the_head_asks_while_someone_is_on(cx: &mut TestAppContext) {
+    let run = running_with(cx, 4);
+    run.click_id(cx, "power");
+    assert!(run.has(cx, ASK_STOP));
+    assert!(run.has(cx, FOUR));
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+
+    run.click_id(cx, "dialog-cancel");
+    assert!(!run.has(cx, ASK_STOP));
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+
+    run.click_id(cx, "power");
+    answer(&run, cx);
+    assert!(!run.has(cx, ASK_STOP));
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
+}
+
+#[gpui_kit::test]
+fn restart_of_the_head_asks_too(cx: &mut TestAppContext) {
+    let run = running_with(cx, 4);
+    run.click_id(cx, "restart");
+    assert!(run.has(cx, ASK_RESTART));
+    assert!(run.has(cx, FOUR));
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
+    answer(&run, cx);
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 1);
+}
+
+#[gpui_kit::test]
+fn with_nobody_on_both_act_at_once(cx: &mut TestAppContext) {
+    let run = running_with(cx, 0);
+    run.click_id(cx, "restart");
+    assert!(!run.has(cx, ASK_RESTART));
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 1);
+    run.set_state(
+        cx,
+        OAK,
+        RunState::Running {
+            since: SystemTime::now(),
+        },
+    );
+    run.click_id(cx, "power");
+    assert!(!run.has(cx, ASK_STOP));
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_server_asks_too(cx: &mut TestAppContext) {
+    let run = running_with(cx, 4);
+    run.step(cx, |window, cx| window.right_click("server-oak", cx));
+    run.click_id(cx, "menu-stop");
+    assert!(run.has(cx, ASK_STOP));
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+    run.click_id(cx, "dialog-cancel");
+
+    run.step(cx, |window, cx| window.right_click("server-oak", cx));
+    run.click_id(cx, "menu-restart");
+    assert!(run.has(cx, ASK_RESTART));
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn home_asks_about_a_server_whose_page_is_not_shown(cx: &mut TestAppContext) {
+    let run = running_with(cx, 4);
+    run.model.update(cx, |model, cx| model.open(Page::Home, cx));
+    cx.run_until_parked();
+    run.click(cx, "참나무 마을 끄기");
+    assert!(run.has(cx, ASK_STOP));
+    assert!(run.has(cx, FOUR));
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn the_line_goes_when_the_last_one_leaves_and_a_second_press_asks_once(cx: &mut TestAppContext) {
+    let run = running_with(cx, 1);
+    // Pressed twice before the question is there.
+    run.step(cx, |window, cx| {
+        window.click("power", cx);
+        window.click("power", cx);
+    });
+    assert!(run.has(cx, "1명이 접속해 있습니다"));
+    set_players(&run, cx, 0);
+    assert!(run.has(cx, ASK_STOP));
+    assert!(!run.has(cx, "1명이 접속해 있습니다"));
+
+    answer(&run, cx);
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
+    // No second question lay behind the first.
+    assert!(!run.has(cx, ASK_STOP));
+}
+
+#[gpui_kit::test]
+fn an_answer_for_a_server_that_is_off_by_then_does_nothing(cx: &mut TestAppContext) {
+    let run = running_with(cx, 4);
+    run.click_id(cx, "restart");
+    run.set_state(cx, OAK, RunState::Stopped);
+    answer(&run, cx);
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
+}
+
+/// The server ends and is run anew.
+fn run_anew(run: &Run, cx: &mut TestAppContext) {
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, OAK, running());
+}
+
+#[gpui_kit::test]
+fn a_yes_stops_or_restarts_no_later_run_than_the_one_asked_about(cx: &mut TestAppContext) {
+    let run = running_with(cx, 4);
+    run.click_id(cx, "power");
+    run_anew(&run, cx);
+    answer(&run, cx);
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+
+    // The answer let the server go, so the next press is heard.
+    run.click_id(cx, "restart");
+    assert!(run.has(cx, ASK_RESTART));
+    run_anew(&run, cx);
+    answer(&run, cx);
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_while_who_is_on_is_looked_up_is_left_alone(cx: &mut TestAppContext) {
+    let run = running_with(cx, 0);
+    run.backend.hold_overview();
+    run.click_id(cx, "power");
+    run_anew(&run, cx);
+    run.backend.release_overview();
+    cx.run_until_parked();
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn a_second_press_while_who_is_on_is_looked_up_does_nothing(cx: &mut TestAppContext) {
+    let run = running_with(cx, 0);
+    run.backend.hold_overview();
+    run.click_id(cx, "power");
+    run.click_id(cx, "power");
+    run.click_id(cx, "restart");
+    run.backend.release_overview();
+    cx.run_until_parked();
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn a_window_opened_meanwhile_leaves_the_server_alone(cx: &mut TestAppContext) {
+    for online in [0, 4] {
+        let run = running_with(cx, online);
+        run.backend.hold_overview();
+        run.click_id(cx, "power");
+        run.step(cx, |window, cx| {
+            mcsm_ui::dialog("다른 창").cancel_first().open(window, cx)
+        });
+        run.backend.release_overview();
+        cx.run_until_parked();
+        assert!(!run.has(cx, ASK_STOP));
+        assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+
+        // Nothing is left waiting: the next press is heard.
+        run.click_id(cx, "dialog-cancel");
+        run.click_id(cx, "power");
+        assert_eq!(run.has(cx, ASK_STOP), online > 0);
+        assert_eq!(run.count(&Call::Stop(OAK.into())), usize::from(online == 0));
+    }
 }

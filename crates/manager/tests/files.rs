@@ -714,7 +714,7 @@ fn a_korean_file_that_cannot_hold_the_text_is_saved_as_utf8_if_wanted(cx: &mut T
 fn delete_shows_undo(cx: &mut TestAppContext) {
     let run = files(cx);
     run.click(cx, "휴지통으로 보내기, whitelist.json");
-    assert!(run.shows(cx, "휴지통으로 보냈습니다: whitelist.json"));
+    assert!(run.shows(cx, "whitelist.json: 휴지통으로 보냈습니다"));
     assert!(!run.has(cx, "whitelist.json"));
     assert!(!run.there("whitelist.json"));
     assert_eq!(run.recounts(), 1);
@@ -1002,7 +1002,7 @@ fn select_many(cx: &mut TestAppContext) {
 
     // What is locked is left out, and it is said which.
     run.press(cx, "delete");
-    assert!(run.shows(cx, "휴지통으로 보냈습니다: bukkit.yml 외 1개"));
+    assert!(run.shows(cx, "bukkit.yml 외 1개: 휴지통으로 보냈습니다"));
     assert!(run.shows(
         cx,
         "paper-26.4.1-90.jar, server.json은(는) 지울 수 없어 남겼습니다"
@@ -1152,6 +1152,10 @@ fn files_are_found_by_name(cx: &mut TestAppContext) {
             "paper-world-defaults.yml"
         ]
     );
+    // One cross: the one that closes the search.
+    run.step(cx, |window, _| {
+        assert!(window.try_find("clear-search").is_none());
+    });
     // Where each is, also to who only hears it.
     assert!(run.shows(cx, "config"));
     let described = run.step(cx, |window, _| {
@@ -1168,6 +1172,11 @@ fn files_are_found_by_name(cx: &mut TestAppContext) {
     run.type_text(cx, "없는 이름");
     run.later(cx, 500);
     assert!(run.shows(cx, "찾는 이름이 없습니다"));
+    // The way out of it stands with the words, and the search stays.
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    run.later(cx, 500);
+    assert!(!run.shows(cx, "찾는 이름이 없습니다"));
+    assert!(run.has(cx, "찾기 닫기"));
     run.press(cx, "escape");
     assert!(run.has(cx, "paper-global.yml"));
 }

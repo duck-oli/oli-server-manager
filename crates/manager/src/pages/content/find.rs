@@ -11,8 +11,8 @@ use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, base::Button, div,
+    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, base::Button, div,
 };
 use mcsm_core::content::{
     Edit, ItemId, Kind, fit,
@@ -25,8 +25,8 @@ use mcsm_ui::{
 };
 
 pub(crate) use filters::{Filters, Narrowed};
-pub(crate) use results::{Marks, Pressed, Results, Words};
-pub(crate) use search_box::{SearchBox, Searched};
+pub(crate) use results::{Marks, Pressed, Results, Words, modrinth_page};
+pub(crate) use search_box::{SearchBox, Searched, Typed};
 
 use super::{
     ContentPage, Said,
@@ -71,7 +71,10 @@ pub(super) struct Finding {
     /// The scroll of the card of what narrows the search.
     narrowing: ScrollHandle,
     pub(super) results: Entity<Results>,
-    /// While CurseForge is chosen, in place of the search.
+    /// Whether CurseForge is chosen, whose view is in place of the search.
+    curseforge: bool,
+    /// What CurseForge's side has going, from the first time it is chosen: it
+    /// goes on while Modrinth is looked at.
     web: Option<(Entity<Web>, Subscription)>,
     only_fit: bool,
     /// The projects that are there or wait to be, as far as was told.
@@ -80,7 +83,7 @@ pub(super) struct Finding {
     adding: Option<String>,
     /// The number of the latest question about `held`.
     asked: u64,
-    _told: [Subscription; 4],
+    _told: [Subscription; 5],
 }
 
 impl ContentPage {
@@ -95,9 +98,16 @@ impl ContentPage {
             added: "넣음",
             icon: Some(IconName::Plus),
         };
-        let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, cx));
+        let section = text::section(kind);
+        let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, section, cx));
+        let input = search.read(cx).input();
+        results.update(cx, |results, _| results.set_search_box(input));
         let told = [
-            cx.subscribe(&search, |page, _, _: &Searched, cx| page.search_anew(cx)),
+            cx.subscribe(&search, |page, _, _: &Searched, cx| {
+                page.search_anew(cx);
+                page.mark_outdated(cx);
+            }),
+            cx.subscribe(&search, |page, _, _: &Typed, cx| page.mark_outdated(cx)),
             cx.subscribe(&filters, |page, _, _: &Narrowed, cx| page.search_anew(cx)),
             cx.subscribe_in(
                 &results,
@@ -116,6 +126,7 @@ impl ContentPage {
             filters,
             narrowing: ScrollHandle::new(),
             results,
+            curseforge: false,
             web: None,
             only_fit: true,
             held: HashSet::new(),
@@ -128,8 +139,19 @@ impl ContentPage {
         cx.notify();
     }
 
-    /// Looks for more on CurseForge, or on Modrinth again. Leaving CurseForge
-    /// gives up the watching of the downloads folder.
+    /// The list cannot be chosen from while other words stand in the box.
+    fn mark_outdated(&mut self, cx: &mut Context<Self>) {
+        let Some(finding) = &self.finding else {
+            return;
+        };
+        let outdated = finding.search.read(cx).outdated(cx);
+        finding
+            .results
+            .update(cx, |results, cx| results.set_outdated(outdated, cx));
+    }
+
+    /// Looks for more on CurseForge, or on Modrinth again. What was watched
+    /// for and has come on CurseForge's side goes on until the page is left.
     pub(super) fn choose_source(
         &mut self,
         curseforge: bool,
@@ -140,10 +162,11 @@ impl ContentPage {
         let Some(finding) = &mut self.finding else {
             return;
         };
-        if curseforge == finding.web.is_some() {
+        if curseforge == finding.curseforge {
             return;
         }
-        finding.web = curseforge.then(|| {
+        finding.curseforge = curseforge;
+        if curseforge && finding.web.is_none() {
             let offer = Offer {
                 take: "넣기",
                 sign: Some(IconName::Plus),
@@ -155,8 +178,11 @@ impl ContentPage {
             let chosen = cx.subscribe_in(&web, window, |page, _, chosen: &Chosen, window, cx| {
                 page.put_own(vec![Source::Path(chosen.0.path.clone())], window, cx);
             });
-            (web, chosen)
-        });
+            finding.web = Some((web, chosen));
+        } else if let (true, Some((web, _))) = (curseforge, &finding.web) {
+            // What is gone meanwhile has no card.
+            web.update(cx, |web, cx| web.look(cx));
+        }
         cx.notify();
     }
 
@@ -406,7 +432,7 @@ impl ContentPage {
         let Some(finding) = &self.finding else {
             return false;
         };
-        if let Some((web, _)) = &finding.web {
+        if let Some((web, _)) = finding.web.as_ref().filter(|_| finding.curseforge) {
             web.update(cx, |web, cx| web.focus(window, cx));
             cx.notify();
             return true;
@@ -435,7 +461,7 @@ impl ContentPage {
         let has_fit = fit(config.kind, config.loader, &config.game, finding.kind).is_some();
         // Modrinth's count, which says nothing of CurseForge.
         let count = finding.results.read(cx).total();
-        let count = count.filter(|_| finding.web.is_none());
+        let count = count.filter(|_| !finding.curseforge);
 
         let page = cx.entity().downgrade();
         let back_id = SharedString::from("found-back");
@@ -461,7 +487,7 @@ impl ContentPage {
                 let _ = page.update(cx, |page, cx| page.close_finding(window, cx));
             });
         let page = cx.entity().downgrade();
-        let chosen = usize::from(finding.web.is_some());
+        let chosen = usize::from(finding.curseforge);
         let sources = segmented("found-source", &["Modrinth", "CurseForge"], chosen)
             .name("받는 곳")
             // It stands on the ground of the page.
@@ -492,7 +518,7 @@ impl ContentPage {
                     }))
                     .child(sources),
             );
-        if let Some((web, _)) = &finding.web {
+        if let Some((web, _)) = finding.web.as_ref().filter(|_| finding.curseforge) {
             return Some(
                 div()
                     .size_full()
@@ -501,7 +527,7 @@ impl ContentPage {
                     .flex_col()
                     .child(header)
                     // What is looked at of a file that came, with the way out.
-                    .children(self.putting_card(cx))
+                    .child(self.putting_card(cx))
                     .child(div().flex_1().min_h_0().child(web.clone()))
                     .into_any_element(),
             );
@@ -525,6 +551,7 @@ impl ContentPage {
             .flex_1()
             .min_h_0()
             .p(size::FOUND_PAD)
+            .pr(size::BAR_ROOM)
             .overflow_y_scroll()
             .track_scroll(&finding.narrowing)
             .child(
@@ -539,7 +566,9 @@ impl ContentPage {
             narrowing,
             "found-filters-bar",
             &finding.narrowing,
-            size::FOUND_PAD,
+            // The padding scrolls with the rest: an inset would draw a bar
+            // also where everything fits.
+            Pixels::ZERO,
         )
         .flex_none()
         .w(size::FOUND_FILTERS)

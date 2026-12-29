@@ -4,12 +4,18 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui_kit::{
     Anchor, AnyElement, AnyView, App, ClickEvent, Context, ElementId, EntityId, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyboardButton, MouseButton,
-    ParentElement as _, Pixels, Point, Render, RenderOnce, Role, SharedString,
+    Global, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyboardButton,
+    MouseButton, ParentElement as _, Pixels, Point, Render, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions,
     anchored,
-    base::{Button, Popover, Root, RootPlugin, Selectable, TOP_PRIORITY},
-    component::{WindowExt as _, dialog::DialogId},
+    base::{
+        Button, ElementExt as _, Popover, Root, RootPlugin, Selectable, TOP_PRIORITY,
+        TransitionState,
+    },
+    component::{
+        WindowExt as _,
+        dialog::{DialogEntrance, DialogId},
+    },
     deferred, div,
     prelude::FluentBuilder as _,
 };
@@ -17,7 +23,9 @@ use gpui_kit::{
 use crate::{
     controls::{Btn, BtnStyle, SwitchHandler, button, tip},
     icons::{IconName, icon},
+    motion::{Rise as _, coming, passing, usable, way},
     tokens::{self, StyledText as _, color, motion, radius, size, text},
+    words::whole_words,
 };
 
 pub(crate) fn init(cx: &mut App) {
@@ -28,6 +36,18 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("tab", LeaveMenu, Some(MENU_KEYS)),
         KeyBinding::new("shift-tab", LeaveMenu, Some(MENU_KEYS)),
     ]);
+}
+
+/// Every dialog holds a part of this until it is gone.
+#[derive(Default)]
+struct Opened(Rc<()>);
+
+impl Global for Opened {}
+
+/// Whether a [`dialog`] is open in any window, also one that is on its way out.
+pub fn dialog_is_open(cx: &App) -> bool {
+    cx.try_global::<Opened>()
+        .is_some_and(|opened| Rc::strong_count(&opened.0) > 1)
 }
 
 /// What a press that may answer with consent was made with.
@@ -140,9 +160,39 @@ impl<T: Selectable + IntoElement + 'static> Popup<T> {
     }
 }
 
+/// Whether a popup that has this corner at its button opens upward.
+fn opens_up(anchor: Anchor) -> bool {
+    matches!(
+        anchor,
+        Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight
+    )
+}
+
 impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (content, width, menu) = (self.content, self.width, self.menu);
+        let panel = move |window: &mut Window, cx: &mut App| {
+            div()
+                .when_some(width, |this, width| this.w(width))
+                .p(if menu {
+                    size::STEP_GAP
+                } else {
+                    size::POPUP_PAD
+                })
+                .rounded(if menu { radius::CONTROL } else { radius::CARD })
+                .bg(color::RAISED)
+                .text(text::BODY)
+                .text_color(color::TEXT)
+                .child(content(window, cx))
+                .into_any_element()
+        };
+        let from = if opens_up(self.anchor) {
+            size::OPENING
+        } else {
+            -size::OPENING
+        };
+        let passing = passing(self.id.clone(), from, Box::new(panel), window, cx);
+        let (around, trigger) = (passing.clone(), self.trigger);
         Popover::new(self.id)
             .anchor(self.anchor)
             .offset(size::POPUP_GAP)
@@ -150,21 +200,11 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
             .when_some(self.on_open_change, |this, handler| {
                 this.on_open_change(move |open, window, cx| handler(*open, window, cx))
             })
-            .trigger(self.trigger)
-            .content(move |_, window, cx| {
-                div()
-                    .when_some(width, |this, width| this.w(width))
-                    .p(if menu {
-                        size::STEP_GAP
-                    } else {
-                        size::POPUP_PAD
-                    })
-                    .rounded(if menu { radius::CONTROL } else { radius::CARD })
-                    .bg(color::RAISED)
-                    .text(text::BODY)
-                    .text_color(color::TEXT)
-                    .child(content(window, cx))
+            .trigger_with(move |open, _, _| {
+                let open = trigger.is_open() || open;
+                around.around(trigger.open(open)).into_any_element()
             })
+            .content(move |_, window, cx| passing.open(window, cx))
     }
 }
 
@@ -226,7 +266,7 @@ impl Dialog {
                 .role(Role::Label)
                 .aria_label(text.clone())
                 .text_color(color::DIM)
-                .child(text.clone())
+                .child(whole_words(text.clone()))
         })
     }
 
@@ -407,9 +447,12 @@ impl Dialog {
         // An answer may open the next dialog, so each one closes itself and
         // not whichever is on top.
         let own_id = Rc::new(Cell::new(None));
+        // It has come, or it goes.
+        let stands = Rc::new(Cell::new(false));
         let close = {
-            let own_id = own_id.clone();
+            let (own_id, stands) = (own_id.clone(), stands.clone());
             move |window: &mut Window, cx: &mut App| {
+                stands.set(true);
                 if let Some(id) = own_id.get() {
                     window.close_dialog_by_id(id, cx);
                 }
@@ -421,7 +464,18 @@ impl Dialog {
         let cancel_focus = (starts_on_cancel || actions.iter().any(|action| action.consent))
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
+        let opened = cx.default_global::<Opened>().0.clone();
         let id = window.open_dialog(cx, move |dialog, window, cx| {
+            // Kept for as long as the dialog is.
+            let _opened = &opened;
+            let part = if stands.get() {
+                1.
+            } else {
+                way(came, window, cx)
+            };
+            if part >= 1. {
+                stands.set(true);
+            }
             let confirm = actions
                 .iter()
                 .find(|action| action.style == BtnStyle::Primary && !action.consent)
@@ -508,8 +562,20 @@ impl Dialog {
                 .role(Role::Heading)
                 .aria_label(title.clone())
                 .text(text::SERVER_NAME)
-                .child(title.clone());
+                .child(whole_words(title.clone()));
             dialog
+                // One that goes would keep what is under it from the mouse until
+                // it is gone, so it goes at once: the kit has no way out for one
+                // that has no way in.
+                .entrance(if part < 1. {
+                    DialogEntrance::FadeSlide
+                } else {
+                    DialogEntrance::None
+                })
+                // Without the fade, which the kit has for all of it.
+                .when(part < 1., |dialog| {
+                    dialog.relative().top(size::ARRIVE * (1. - part))
+                })
                 .title(heading)
                 .close_button(false)
                 .overlay_closable(false)
@@ -652,8 +718,8 @@ impl ContextMenu {
             focus.focus(window, cx);
         }
         host.update(cx, |host, cx| {
-            host.menus += 1;
-            host.open = Some(Layer::Menu {
+            host.layers += 1;
+            host.show(Layer::Menu {
                 name: self.name,
                 lines: self.lines,
                 items,
@@ -675,7 +741,8 @@ pub fn open_panel(view: impl Into<AnyView>, at: Point<Pixels>, window: &mut Wind
     let view = view.into();
     host.update(cx, |host, cx| {
         host.close(window, cx);
-        host.open = Some(Layer::Panel { view, at });
+        host.layers += 1;
+        host.show(Layer::Panel { view, at });
         cx.notify();
     });
     window.refresh();
@@ -688,11 +755,16 @@ pub fn close_panel(of: EntityId, window: &mut Window, cx: &mut App) {
     };
     host.update(cx, |host, cx| {
         if matches!(&host.open, Some(Layer::Panel { view, .. }) if view.entity_id() == of) {
-            host.open = None;
-            cx.notify();
+            host.close(window, cx);
         }
     });
     window.refresh();
+}
+
+/// Whether a menu is shown.
+pub(crate) fn menu_shown(window: &Window, cx: &App) -> bool {
+    layer_host(window, cx)
+        .is_some_and(|host| matches!(host.read(cx).open, Some(Layer::Menu { .. })))
 }
 
 /// Whether a menu or a panel is shown.
@@ -722,23 +794,39 @@ enum Layer {
 #[derive(Default)]
 struct LayerHost {
     open: Option<Layer>,
-    /// How many menus have been opened.
-    menus: usize,
+    /// It has not been drawn yet.
+    is_new: bool,
+    /// How much of `open` there is.
+    seen: TransitionState<f32>,
+    /// What was taken away last, while it goes, and how much there is of it.
+    going: Option<(Layer, TransitionState<f32>)>,
+    /// How many of them have been opened.
+    layers: usize,
 }
 
 impl LayerHost {
+    fn show(&mut self, layer: Layer) {
+        // It takes the place of one that is still going.
+        self.going = None;
+        self.open = Some(layer);
+        self.is_new = true;
+        self.seen = TransitionState::default();
+    }
+
     /// Takes away what is shown. Gives back where the focus is to go, if it
     /// was in a menu.
     fn close(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
-        let open = self.open.take()?;
+        let mut open = self.open.take()?;
         cx.notify();
-        match open {
-            Layer::Menu { items, before, .. } => before.filter(|_| {
+        let back = match &mut open {
+            Layer::Menu { items, before, .. } => before.take().filter(|_| {
                 let focused = window.focused(cx);
                 items.iter().any(|item| focused.as_ref() == Some(item))
             }),
             Layer::Panel { .. } => None,
-        }
+        };
+        self.going = (!cx.reduce_motion()).then(|| (open, self.seen.clone()));
+        back
     }
 
     /// Closes the menu and gives the focus back.
@@ -783,51 +871,56 @@ impl RootPlugin for LayerHost {
     }
 }
 
-impl Render for LayerHost {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (at, content) = match &self.open {
-            None => return div().into_any_element(),
-            Some(Layer::Panel { view, at }) => (*at, view.clone().into_any_element()),
-            Some(Layer::Menu {
-                name,
-                lines,
-                items,
-                at,
-                ..
-            }) => {
-                let keyboard = window.last_input_was_keyboard();
-                let mut handles = items.iter();
-                let lines: Vec<AnyElement> = lines
-                    .iter()
-                    .map(|line| match line {
-                        None => div().flex_none().h(size::CONTEXT_SPLIT).into_any_element(),
-                        Some(entry) => {
-                            let focus = handles.next().cloned();
-                            let marked =
-                                keyboard && focus.as_ref().is_some_and(|f| f.is_focused(window));
-                            menu_item(entry.clone(), focus, marked, cx).into_any_element()
-                        }
-                    })
-                    .collect();
-                let menu = div()
-                    // Each menu has keys of its own: a press that began on an
-                    // entry of one does nothing on that of another.
-                    .id(("context-menu", self.menus))
-                    .test_support()
-                    .role(Role::Menu)
-                    .aria_label(name.clone())
-                    .occlude()
-                    .w(size::CONTEXT_MENU)
-                    .p(size::CONTEXT_PAD)
-                    .flex()
-                    .flex_col()
-                    .rounded(radius::CONTROL)
-                    .bg(color::RAISED)
-                    .text(text::LABEL)
-                    .text_color(color::TEXT)
-                    .key_context(MENU_KEYS)
-                    // Tab leaves a menu as Escape does: its entries are
-                    // reached by the arrows.
+impl LayerHost {
+    /// A menu, to be used while it is `open`. One that is going has nothing to
+    /// press and no place for the focus.
+    fn menu(
+        &self,
+        name: &SharedString,
+        lines: &[Option<MenuEntry>],
+        items: &[FocusHandle],
+        open: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let keyboard = window.last_input_was_keyboard();
+        let mut handles = items.iter().filter(|_| open);
+        let lines: Vec<AnyElement> = lines
+            .iter()
+            .map(|line| match line {
+                None => div().flex_none().h(size::CONTEXT_SPLIT).into_any_element(),
+                Some(entry) => {
+                    let focus = handles.next().cloned();
+                    let marked = keyboard && focus.as_ref().is_some_and(|f| f.is_focused(window));
+                    menu_item(entry.clone(), focus, marked, cx).into_any_element()
+                }
+            })
+            .collect();
+        // Each menu has keys of its own: a press that began on an entry of one
+        // does nothing on that of another.
+        let id = if open {
+            ("context-menu", self.layers)
+        } else {
+            ("context-menu-going", self.layers)
+        };
+        div()
+            .id(id)
+            .test_support()
+            .role(Role::Menu)
+            .aria_label(name.clone())
+            .occlude()
+            .w(size::CONTEXT_MENU)
+            .p(size::CONTEXT_PAD)
+            .flex()
+            .flex_col()
+            .rounded(radius::CONTROL)
+            .bg(color::RAISED)
+            .text(text::LABEL)
+            .text_color(color::TEXT)
+            .when(open, |this| {
+                this.key_context(MENU_KEYS)
+                    // Tab leaves a menu as Escape does: its entries are reached
+                    // by the arrows.
                     .on_action(cx.listener(|host, _: &LeaveMenu, window, cx| {
                         host.dismiss(window, cx);
                     }))
@@ -835,10 +928,32 @@ impl Render for LayerHost {
                     .on_mouse_down_out(cx.listener(|host, _, window, cx| {
                         host.dismiss(window, cx);
                     }))
-                    .children(lines);
-                (*at, menu.into_any_element())
-            }
+            })
+            .children(lines)
+            .into_any_element()
+    }
+
+    /// What `layer` is and where, `part` of the way to its place.
+    fn layer(
+        &self,
+        layer: &Layer,
+        open: bool,
+        part: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (at, content) = match layer {
+            Layer::Panel { view, at } => (*at, view.clone().into_any_element()),
+            Layer::Menu {
+                name,
+                lines,
+                items,
+                at,
+                ..
+            } => (*at, self.menu(name, lines, items, open, window, cx)),
         };
+        let content = div().risen(part, -size::OPENING).child(content);
+        let content = usable(("layer", self.layers), open, content, window, cx);
         deferred(
             anchored()
                 .position(at)
@@ -847,6 +962,28 @@ impl Render for LayerHost {
         )
         .with_priority(TOP_PRIORITY - 1)
         .into_any_element()
+    }
+}
+
+impl Render for LayerHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut layers = Vec::new();
+        if let Some((going, seen)) = self.going.take() {
+            let part = seen.sample(0., coming(false), window, cx).value;
+            if part > 0. {
+                layers.push(self.layer(&going, false, part, window, cx));
+                self.going = Some((going, seen));
+            }
+        }
+        if let Some(open) = self.open.take() {
+            if std::mem::take(&mut self.is_new) {
+                self.seen.sample(0., coming(true), window, cx);
+            }
+            let part = self.seen.sample(1., coming(true), window, cx).value;
+            layers.push(self.layer(&open, true, part, window, cx));
+            self.open = Some(open);
+        }
+        div().children(layers)
     }
 }
 
@@ -964,6 +1101,16 @@ impl Toast {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToastId(u64);
 
+/// While a notice is at the bottom of the window, what a page leaves free there
+/// so that nothing lies under it: more for one of several lines, as high as it
+/// was last laid out.
+pub fn toast_room(window: &Window, cx: &App) -> Option<Pixels> {
+    let host = Root::read(window, cx).plugin::<ToastHost>()?;
+    let host = host.read(cx);
+    host.toast.as_ref()?;
+    Some(size::TOAST_ROOM + (host.height - size::TOAST_LINE).max(Pixels::ZERO))
+}
+
 /// Takes the notice `id` away, if it is still the one that is shown.
 pub fn close_toast(id: ToastId, window: &mut Window, cx: &mut App) {
     let Some(host) = Root::read(window, cx).plugin::<ToastHost>() else {
@@ -980,8 +1127,13 @@ pub fn close_toast(id: ToastId, window: &mut Window, cx: &mut App) {
 #[derive(Default)]
 struct ToastHost {
     toast: Option<Toast>,
+    /// The one that was drawn last, which is what is seen going.
+    last: Option<Toast>,
+    seen: TransitionState<f32>,
     /// How many notices were shown.
     shown: u64,
+    /// How high the notice was laid out last.
+    height: Pixels,
     hide: Option<Task<()>>,
 }
 
@@ -999,10 +1151,17 @@ impl RootPlugin for ToastHost {
 }
 
 impl Render for ToastHost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(Toast { message, action }) = self.toast.clone() else {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let there = self.toast.is_some();
+        let target = if there { 1. } else { 0. };
+        let part = self.seen.sample(target, coming(there), window, cx).value;
+        if there || part <= 0. {
+            self.last = self.toast.clone();
+        }
+        let Some(Toast { message, action }) = self.last.clone() else {
             return div().into_any_element();
         };
+        let has_action = action.is_some();
         let action = action.map(|(label, handler)| -> Btn {
             button("toast-action", label, BtnStyle::Secondary)
                 .small()
@@ -1013,6 +1172,7 @@ impl Render for ToastHost {
                     handler(window, cx);
                 }))
         });
+        let host = cx.entity();
         let notice = div()
             .id("toast")
             .test_support()
@@ -1026,7 +1186,7 @@ impl Render for ToastHost {
             .gap(size::TOAST_GAP)
             .py(size::TOAST_PAD_Y)
             .pl(size::TOAST_PAD_X)
-            .pr(if action.is_some() {
+            .pr(if has_action {
                 size::TOAST_PAD_Y
             } else {
                 size::TOAST_PAD_X
@@ -1035,8 +1195,24 @@ impl Render for ToastHost {
             .bg(color::RAISED)
             .text(text::BODY)
             .text_color(color::TEXT)
-            .child(div().min_w_0().child(message))
-            .children(action);
+            .child(div().min_w_0().child(whole_words(message)))
+            .children(action)
+            // What makes room for it has to know how high it is.
+            .on_prepaint(move |bounds, window, cx| {
+                let height = bounds.size.height;
+                if host.read(cx).height == height {
+                    return;
+                }
+                let host = host.clone();
+                window.defer(cx, move |_, cx| {
+                    host.update(cx, |host, cx| {
+                        host.height = height;
+                        cx.notify();
+                    });
+                });
+            })
+            .risen(part, size::ARRIVE);
+        let notice = usable("notice", there, notice, window, cx);
         deferred(
             div()
                 .absolute()

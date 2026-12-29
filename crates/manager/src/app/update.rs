@@ -229,7 +229,15 @@ impl AppModel {
         if self.schedules_run() || self.backend.schedule_due(SOON) {
             return Some("예약이 끝나면 바꿉니다");
         }
-        if !self.questions.is_empty() || !self.removing.is_empty() || self.leaving.is_some() {
+        if !self.questions.is_empty()
+            || !self.removing.is_empty()
+            || self.leaving.is_some()
+            || self.changing_contents()
+            // While the prompt of Windows is open the program of the app is held,
+            // and the answer of the press would find no one.
+            || self.asking_for_rights()
+            || self.reach_any_allowing()
+        {
             return Some("하던 일이 끝나면 바꿉니다");
         }
         // Files are copied or moved, whichever page is in front by now.
@@ -240,10 +248,24 @@ impl AppModel {
             return Some("서버 추가 화면에 적던 서버를 만들거나 이름을 지우면 바꿉니다");
         }
         // These hold what the user types or does with files.
+        // Those of contents, players and connection have windows with text and
+        // choices.
         let at_work = self.window.is_some()
-            && matches!(self.page, Page::Files | Page::Settings | Page::AddServer);
+            && matches!(
+                self.page,
+                Page::Files
+                    | Page::Settings
+                    | Page::AddServer
+                    | Page::Content
+                    | Page::Users
+                    | Page::Connection
+            );
         if self.edited || at_work {
             return Some("파일, 설정, 서버 추가 화면에서 나오면 바꿉니다");
+        }
+        // Whatever is typed or chosen in a window would go with it.
+        if mcsm_ui::dialog_is_open(cx) {
+            return Some("열린 창을 닫으면 바꿉니다");
         }
         if !self.loaded || !self.written() {
             return Some("잠시 뒤 바꿉니다");

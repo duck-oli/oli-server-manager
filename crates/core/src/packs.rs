@@ -2,6 +2,7 @@
 
 mod about;
 mod archive;
+mod controls;
 mod make;
 mod players;
 pub mod read;
@@ -36,6 +37,9 @@ pub enum Source {
     Modrinth { project: String, version: Version },
     /// An `.mrpack` or a server pack that the user has.
     File(PathBuf),
+    /// Such a file that was looked at, with its hash then: nothing is made of
+    /// another that lies there by now, which is [`crate::Error::Changed`].
+    Looked { file: PathBuf, sha512: Sha512 },
 }
 
 /// What was read of a modpack. Every `at` is a place below the server folder, with
@@ -65,6 +69,8 @@ pub struct Pack {
     pub players: Option<Players>,
     /// It holds the list of a modpack of CurseForge's.
     pub curseforge: bool,
+    /// Of a file of the user's that was looked at, its hash then.
+    pub seen: Option<Sha512>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,7 +4,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -12,7 +15,8 @@ use mcsm_core::{
     Error, Result,
     content::{
         Kind, Looked, OnBytes, Own, Tab,
-        worlds::{FoundWorld, PutWorld, World},
+        facts::Facts,
+        worlds::{FolderId, FoundWorld, PutWorld, World},
     },
     core_change::Why,
     level::LevelVersion,
@@ -131,7 +135,17 @@ fn taken_for(kind: ServerKind, from: PathBuf, name: String, folder: bool) -> Res
         fits: true,
         page: None,
         curseforge: false,
+        sha512: None,
+        has_sha512: None,
+        facts: Facts::default(),
+        coming: None,
     })
+}
+
+/// Another folder than any before.
+fn folder_id() -> FolderId {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    FolderId::stand_in(LAST.fetch_add(1, Ordering::Relaxed))
 }
 
 /// A world as the demo keeps it.
@@ -140,6 +154,7 @@ fn world(name: &str, in_use: bool, days: u64) -> World {
     World {
         name: name.to_string(),
         folders: vec![name.to_string()],
+        ids: vec![folder_id()],
         in_use,
         last_played: Some(played),
         version: Some(LevelVersion {
@@ -382,6 +397,7 @@ impl DemoBackend {
                 let name = name_of(&dir);
                 (dir, name.clone(), name, true, false)
             }
+            Own::Downloaded { file, name } => (file, name.clone(), name, false, false),
             Own::Url(address) => {
                 let name = address.rsplit('/').next().unwrap_or_default().to_string();
                 (PathBuf::from("own-download"), name, address, false, true)
@@ -522,19 +538,20 @@ impl DemoBackend {
         })
     }
 
-    pub(super) fn world_trashed(&self, id: &str, name: &str) -> Fut<Result<()>> {
+    pub(super) fn world_trashed(&self, id: &str, seen: &World) -> Fut<Result<()>> {
+        let name = seen.name.as_str();
         self.call(Call::TrashWorld(id.to_string(), name.to_string()));
         let own = &mut self.lock().own;
         let result = match own.trash_error.take() {
             Some(error) => Err(error),
             None => {
                 let worlds = own.worlds.entry(id.to_string()).or_default();
-                match worlds
-                    .iter()
-                    .any(|world| world.name == name && world.in_use)
-                {
-                    true => Err(Error::WorldInUse),
-                    false => {
+                match worlds.iter().find(|world| world.name == name) {
+                    Some(there) if there.ids != seen.ids => Err(Error::Changed {
+                        name: name.to_string(),
+                    }),
+                    Some(there) if there.in_use => Err(Error::WorldInUse),
+                    _ => {
                         worlds.retain(|world| world.name != name);
                         Ok(())
                     }

@@ -5,9 +5,9 @@ use std::time::SystemTime;
 
 use gpui_kit::{
     AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Toggled, Window,
-    base::Button, div, prelude::FluentBuilder as _,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Toggled, Window, base::Button, div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_core::content::{
     From, ItemId,
@@ -16,7 +16,7 @@ use mcsm_core::content::{
 use mcsm_ui::{
     BtnStyle, dialog, focus_mark_within,
     tokens::{StyledText as _, color, radius, size, text as style},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 use super::{ContentPage, text};
@@ -196,14 +196,11 @@ impl Render for VersionList {
             .max_h(size::VERSIONS_SEEN)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .pr(size::BAR_ROOM)
             .on_key_down(cx.listener(Self::on_key))
             .children(rows);
         // The bar stands in the margin of the window: the lines end where the
         // buttons below them do.
-        with_scrollbar(list, "versions-bar", &self.scroll, Pixels::ZERO)
-            .mr(-size::BAR_ROOM)
-            .into_any_element()
+        with_margin_scrollbar(list, "versions-bar", &self.scroll).into_any_element()
     }
 }
 

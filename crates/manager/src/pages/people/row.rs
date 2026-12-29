@@ -186,8 +186,9 @@ impl PeoplePage {
                         .py(size::USER_BADGE_PAD_Y)
                         .rounded(radius::BADGE)
                         .bg(color::RAISED)
-                        .text(style::BADGE)
-                        .text_color(if *red { color::FAIL } else { color::TEXT })
+                        // Not the weight of a button: it cannot be pressed.
+                        .text(style::CAPTION)
+                        .text_color(if *red { color::FAIL } else { color::DIM })
                         .child(*label)
                 }))
         });
@@ -250,10 +251,6 @@ impl PeoplePage {
             )
             .children(badges)
             .child(trailing)
-            // Where the ⋯ is in the other tabs.
-            .when(tab == Tab::Banned, |this| {
-                this.child(div().flex_none().w(size::ICON_BUTTON_SMALL))
-            })
             .children(mark);
         Some(row.into_any_element())
     }

@@ -15,6 +15,7 @@
 
 mod apply;
 mod keep;
+pub(super) mod later;
 mod note;
 
 use std::collections::HashMap;
@@ -30,7 +31,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::choose::Put;
+use super::facts::{Facts, facts_of};
 use super::list::{self, OFF, ends_in, sha512_of, without_off};
+use super::modrinth::Version;
+use super::own::id_of;
 use super::{
     Contents, Held, ItemId, Kind, Known, OnBytes, Record, Sha512, Waiting, lock, tab, tabs,
 };
@@ -78,10 +82,6 @@ impl ChangeId {
 
 /// One thing that is asked to become of the contents of a server.
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a handful are made at a time, and each is taken apart at once"
-)]
 pub enum Edit {
     /// A version of Modrinth's is put in.
     Put(Put),
@@ -95,6 +95,9 @@ pub enum Edit {
         page: Option<String>,
         curseforge: bool,
         over: Option<ItemId>,
+        /// What `look_at` found the files to be: if either is another by
+        /// now, this is [`Error::Changed`].
+        seen: Option<Box<Seen>>,
     },
     On(ItemId),
     Off(ItemId),
@@ -102,6 +105,16 @@ pub enum Edit {
     Out(ItemId),
     /// The file that was in its place before comes back.
     Back(ItemId),
+}
+
+/// What a look found of a file of this PC, before anything was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub sha512: Sha512,
+    /// Of the file it is to take the place of.
+    pub over: Option<Sha512>,
+    /// The version of Modrinth's it is, if it is one.
+    pub version: Option<Version>,
 }
 
 /// When what was asked for is done.
@@ -118,6 +131,8 @@ pub struct Done {
     pub told: Told,
     /// With [`Told::Now`]: what was not done, as [`Applied::left`].
     pub left: Vec<Left>,
+    /// Where each of those is, as [`Applied::left_at`].
+    pub left_at: Vec<ItemId>,
 }
 
 /// What came of doing what waited.
@@ -126,6 +141,8 @@ pub struct Applied {
     pub changed: usize,
     /// What was not done and is given up.
     pub left: Vec<Left>,
+    /// Which each of those is about, by the id it has while it is on.
+    pub left_at: Vec<ItemId>,
 }
 
 /// One thing that was not done, by the name the user knows it by.
@@ -146,6 +163,8 @@ pub enum Why {
     NotHad,
     /// It does not work without something that was left.
     Needs,
+    /// It takes away what something else does not work without.
+    Needed,
     /// The drive has no Recycle Bin, and nothing is deleted for good unasked.
     NoRecycleBin,
     /// It could not be taken out.
@@ -234,6 +253,10 @@ pub(crate) struct Step {
     /// The app did it.
     #[serde(default, skip_serializing_if = "is_false")]
     done: bool,
+    /// The projects that did not work without what this turns off or takes
+    /// out, when that was asked for: the user was told of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    told: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -256,6 +279,9 @@ pub(crate) struct Thing {
     /// The number of its version, if it has one.
     #[serde(default)]
     number: Option<String>,
+    /// What a mod or plugin that comes calls itself, as its jar says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mod_id: Option<String>,
 }
 
 /// The file that was in the place of another before.
@@ -449,7 +475,28 @@ impl Contents {
             .await?;
         self.ask_for_backup(backups, id, &drafts).await?;
         self.fetch(fetches, &on, &cancel).await?;
+        let drafts = self
+            .blocking(move |contents| contents.identify(drafts))
+            .await;
         self.note_and_do(backups, id, drafts, since, false).await
+    }
+
+    /// Has each jar that comes say what it calls itself, by which two files
+    /// of one mod are told apart from two mods.
+    fn identify(&self, mut drafts: Vec<Draft>) -> Vec<Draft> {
+        let Ok(cache) = self.cache_dir() else {
+            return drafts;
+        };
+        for draft in &mut drafts {
+            let kind = draft.kind;
+            let Op::Become(thing) = &mut draft.op else {
+                continue;
+            };
+            let sha512 = thing.sha512.filter(|_| kind != Kind::DataPack);
+            let facts = sha512.and_then(|sha512| facts_of(&cache.join(sha512.hex())).ok());
+            thing.mod_id = facts.and_then(|facts| id_of(kind, &facts).map(str::to_string));
+        }
+        drafts
     }
 
     /// Takes a change back: what it put in goes, and what it took away comes
@@ -480,7 +527,7 @@ impl Contents {
             Ok::<bool, Error>(next.is_some_and(|next| next.is_underway() && next.noting.is_none()))
         });
         if begun.await? {
-            self.apply_or_give_up(backups, id, true).await?;
+            self.apply_or_give_up(backups, id, true, None).await?;
             // What was done of it is in the record before it is turned back.
             // While the record cannot be written this is refused, to be
             // tried again: nothing is told as taken back that is not.
@@ -551,6 +598,14 @@ impl Contents {
         next.map_or(0, |next| next.steps.len())
     }
 
+    /// [`Contents::waiting`], with the change that was asked for last: by it
+    /// a question about what waits knows it again.
+    pub fn waiting_as(&self, id: &str) -> (usize, Option<ChangeId>) {
+        let next = self.read_next(id, &self.held(id));
+        let change = next.map(|next| next.change);
+        (self.waiting(id), change)
+    }
+
     /// The last change of the server, if it was not on since: asked when a
     /// run of it ends without having come to be on.
     pub fn failed_after(&self, id: &str) -> Option<ChangeId> {
@@ -599,25 +654,57 @@ impl Contents {
     /// change that was begun, what is done of it is noted first, and only
     /// the rest is given up: for that the server has to be off.
     pub async fn drop_waiting(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<()> {
+        self.give_up_waiting(backups, id, None).await.map(drop)
+    }
+
+    /// [`Contents::drop_waiting`] of what the user was asked about: `asked` is
+    /// the change that [`Contents::waiting_as`] named then. `false`, and
+    /// nothing is given up, where something else waits by now.
+    pub async fn drop_waiting_of(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+        asked: Option<&ChangeId>,
+    ) -> Result<bool> {
+        self.give_up_waiting(backups, id, Some(asked.cloned()))
+            .await
+    }
+
+    async fn give_up_waiting(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+        asked: Option<Option<ChangeId>>,
+    ) -> Result<bool> {
         let held = self.held(id);
-        let (of, kept) = (id.to_string(), held.clone());
+        let (of, kept, about) = (id.to_string(), held.clone(), asked.clone());
         let underway = {
             let _changing = held.changing.lock().await;
             self.blocking(move |contents| {
                 let next = contents.read_next_anew(&of, &kept)?;
+                // What came since the question is not given up with it.
+                if let (Some(next), Some(about)) = (&next, &about)
+                    && about.as_ref() != Some(&next.change)
+                {
+                    return Ok(None);
+                }
                 let underway = next.is_some_and(|next| next.is_underway());
                 if !underway {
                     contents.write_next(&of, &kept, None)?;
                 }
-                Ok::<bool, Error>(underway)
+                Ok::<Option<bool>, Error>(Some(underway))
             })
             .await?
         };
+        let Some(underway) = underway else {
+            return Ok(false);
+        };
         if underway {
-            self.apply_or_give_up(backups, id, true).await?;
+            let about = asked.flatten();
+            self.apply_or_give_up(backups, id, true, about).await?;
         }
         self.tell();
-        Ok(())
+        Ok(true)
     }
 
     /// Keeps the contents of the server from being changed until what this
@@ -685,6 +772,14 @@ impl Contents {
             .collect()
     }
 
+    /// The steps that wait, not those that are only to be noted.
+    pub(super) fn waiting_steps(&self, id: &str) -> Vec<Step> {
+        let held = self.held(id);
+        let next = self.read_next(id, &held);
+        let next = next.filter(|next| next.noting.is_none());
+        next.map_or_else(Vec::new, |next| next.steps)
+    }
+
     /// The projects of what waits to be put in of this kind.
     pub(super) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
         let held = self.held(id);
@@ -695,6 +790,35 @@ impl Contents {
             .filter(|step| step.kind == kind)
             .filter_map(|step| step.then?.known?.project)
             .collect()
+    }
+
+    /// The title of what waits to be put in as one of these kinds and is of
+    /// the same project or calls itself the same.
+    pub(super) fn coming_as(
+        &self,
+        id: &str,
+        kinds: &[Kind],
+        facts: &Facts,
+        project: Option<&str>,
+    ) -> Option<String> {
+        let held = self.held(id);
+        let next = self.read_next(id, &held);
+        let steps = next.filter(|next| next.noting.is_none())?.steps;
+        let found = steps.into_iter().find(|step| {
+            // Not one that is only turned off or on.
+            let Some(then) = step.then.as_ref().filter(|_| !step.is_renamed()) else {
+                return false;
+            };
+            let of = then
+                .known
+                .as_ref()
+                .and_then(|known| known.project.as_deref());
+            let calls = then.mod_id.as_deref().zip(id_of(step.kind, facts));
+            kinds.contains(&step.kind)
+                && (project.is_some() && of == project
+                    || calls.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+        });
+        found.map(|step| step.title)
     }
 
     /// Removes what waits for a server that is no longer listed, and the
@@ -779,16 +903,17 @@ impl Contents {
                 .await?
         };
         self.tell();
-        let mut done = |told, more: Vec<Left>| {
-            left.extend(more);
+        let mut done = |told, applied: Applied| {
+            left.extend(applied.left);
             Done {
                 change: change.clone(),
                 told,
                 left: std::mem::take(&mut left),
+                left_at: applied.left_at,
             }
         };
         if noted.waits == 0 {
-            return Ok(done(Told::Now, Vec::new()));
+            return Ok(done(Told::Now, Applied::default()));
         }
         let (keeper, of) = (backups.clone(), id.to_string());
         let off = self.blocking(move |contents| {
@@ -798,13 +923,13 @@ impl Contents {
             contents.store.with_server(&of, off).unwrap_or(false)
         });
         if !off.await {
-            return Ok(done(Told::AtNextStart, Vec::new()));
+            return Ok(done(Told::AtNextStart, Applied::default()));
         }
         match self.apply_what_waits(backups, id).await {
-            Ok(applied) => Ok(done(Told::Now, applied.left)),
+            Ok(applied) => Ok(done(Told::Now, applied)),
             // It was started just now, and is changed before the next start.
             Err(Error::AlreadyRunning(_) | Error::RunsElsewhere(_)) => {
-                Ok(done(Told::AtNextStart, Vec::new()))
+                Ok(done(Told::AtNextStart, Applied::default()))
             }
             Err(error) => {
                 // The folder is as it was, and the user is told why: nothing
@@ -872,6 +997,7 @@ impl Contents {
                             id: None,
                             number: before.number.clone(),
                             known: before.known.clone(),
+                            mod_id: None,
                         };
                         let mut draft = found.draft(self, id, &held, &item, Op::Become(then))?;
                         (draft.kind, draft.over) = (kind, true);
@@ -899,6 +1025,7 @@ impl Contents {
                             id: None,
                             number: Some(put.version.number.clone()),
                             known: Some(Box::new(known)),
+                            mod_id: None,
                         };
                         fetches.push(Fetch::Download(
                             Artifact {
@@ -927,20 +1054,42 @@ impl Contents {
                         page,
                         curseforge,
                         over,
+                        seen,
                     } => {
                         let sha512 = sha512_of(&from).map_err(|error| failed(&from, error))?;
+                        // What goes in is the file that was looked at.
+                        if seen.as_ref().is_some_and(|seen| seen.sha512 != sha512) {
+                            return Err(Error::Changed { name });
+                        }
                         let mut known = Known::new(0, 0, sha512);
+                        let version = seen.as_ref().and_then(|seen| seen.version.as_ref());
+                        if let Some(version) = version {
+                            known.take(version);
+                        }
+                        let number = version.map(|version| version.number.clone());
                         known.page = page;
                         known.curseforge = curseforge;
                         let thing = Thing {
                             path: name.clone(),
                             sha512: Some(sha512),
                             id: None,
-                            number: None,
+                            number,
                             known: Some(Box::new(known)),
+                            mod_id: None,
                         };
                         fetches.push(Fetch::Copy(from, sha512));
-                        found.put(self, id, &held, server, kind, name, thing, over.as_ref())?
+                        let draft =
+                            found.put(self, id, &held, server, kind, name, thing, over.as_ref())?;
+                        // Nor does another give way than the one that was named.
+                        let named = seen.and_then(|seen| seen.over);
+                        let there = draft.was.as_ref().and_then(|was| was.sha512);
+                        if let Some(was) = &draft.was
+                            && named.is_some_and(|named| there != Some(named))
+                        {
+                            let name = last(&was.path).to_string();
+                            return Err(Error::Changed { name });
+                        }
+                        draft
                     }
                 };
                 drafts.push(draft);
@@ -967,11 +1116,11 @@ impl Contents {
             let mut drafts = Vec::new();
             for part in last.parts.iter().rev() {
                 let is_left = match &part.then {
-                    Some(then) => find(&root, then) == Found::Is,
-                    None => part
-                        .was
-                        .as_ref()
-                        .is_none_or(|was| find(&root, was) == Found::Missing),
+                    Some(then) => find(&root, then)? == Found::Is,
+                    None => match &part.was {
+                        Some(was) => find(&root, was)? == Found::Missing,
+                        None => true,
+                    },
                 };
                 // A folder that went is in the Recycle Bin and nowhere else.
                 let had = part.was.as_ref().is_none_or(|was| {
@@ -1053,13 +1202,41 @@ impl Contents {
                 .map_or_else(Vec::new, |before| before.steps.clone()),
         });
         (next.change, next.undo) = (change, undo);
-        let root = self.store.with_server(id, |server| resolved(&server.dir))?;
-        let look = |at: &str| bytes_at(&root, at);
+        let (root, now) = self.store.with_server(id, |server| {
+            let root = resolved(&server.dir)?;
+            Ok((root, self.there_now(id, held, server)))
+        })?;
+        // As the window showed it, when this was asked for.
+        let shown = before.as_ref().map_or(&[][..], |before| &before.steps);
+        let shown = later::after(&now, shown);
+        let gone = |at: &str| is_gone(&root, at);
         let mut touched = Vec::new();
         // The steps that this very request makes.
         let mut made = Vec::new();
         for draft in drafts {
-            touched.push(merge(&mut next.steps, draft, &look, &mut made)?);
+            touched.push(merge(&mut next.steps, draft, &gone, &mut made)?);
+        }
+        // What was asked is to have this very file there, which was chosen
+        // first. Another is there by now: that is chosen anew.
+        for at in &touched {
+            let step = &next.steps[*at];
+            if let Some(was) = step.was.as_ref().filter(|_| step.is_nothing())
+                && was.sha512.is_some()
+                && find(&root, was)? == Found::Other
+            {
+                let name = last(&was.path).to_string();
+                return Err(Error::Changed { name });
+            }
+        }
+        for at in &touched {
+            let step = &mut next.steps[*at];
+            if let Some((_, project)) = later::taken_away(step, &now) {
+                for (needer, _) in later::needers(&shown, &project) {
+                    if !step.told.iter().any(|told| told == needer) {
+                        step.told.push(needer.to_string());
+                    }
+                }
+            }
         }
         // Nothing is written down that would not be read again: all that
         // waits would be set aside with it.
@@ -1124,10 +1301,10 @@ impl Contents {
             return true;
         };
         let mut steps = before.map_or_else(Vec::new, |before| before.steps);
-        let look = |at: &str| bytes_at(&root, at);
+        let gone = |at: &str| is_gone(&root, at);
         let mut made = Vec::new();
         for draft in drafts {
-            if merge(&mut steps, draft, &look, &mut made).is_err() {
+            if merge(&mut steps, draft, &gone, &mut made).is_err() {
                 return true;
             }
         }
@@ -1215,14 +1392,10 @@ impl Contents {
     }
 }
 
-/// The bytes of the file that is at a place of the server folder `root` now,
-/// `None` if there is none, and nothing if nobody can tell.
-fn bytes_at(root: &Path, at: &str) -> Option<Option<Sha512>> {
-    let found = spot(root, at).ok()?;
-    if !found.is_there {
-        return Some(None);
-    }
-    sha512_of(&path_of(root, &found.at)).ok().map(Some)
+/// Whether nothing is at this place of the server folder `root` now. Not
+/// where nobody can tell.
+fn is_gone(root: &Path, at: &str) -> bool {
+    spot(root, at).is_ok_and(|found| !found.is_there)
 }
 
 /// What writing a change down left.
@@ -1260,22 +1433,24 @@ fn kind_at(thing: &Thing) -> Option<Kind> {
     kinds.into_iter().find(|kind| is_content(*kind, thing))
 }
 
-/// Has a step that waited already go by the file as it is by now: it may
-/// have been changed by hand since something was asked of it first. That is
-/// the file as the user chose it now, `chosen`, where the new choice names
-/// it. Where it names none, `look` gives the bytes of the file at a place,
-/// `None` if it is gone, and nothing if nobody can tell. A file that is gone
-/// makes `was` nothing.
+/// Has a step that waited already go by the file as the user chose it now,
+/// `chosen`, where the new choice names it. Where it names none, the file
+/// that was chosen first stays the one that gives way, by its place and
+/// hash: another that is there by now was not chosen by anyone. Only one
+/// that `gone` says is there no more makes `was` nothing.
 ///
 /// Never for a step that was made just now: that one keeps what the user
 /// chose, whatever lies there since.
-fn renew(step: &mut Step, chosen: Option<&Thing>, look: &dyn Fn(&str) -> Option<Option<Sha512>>) {
+fn renew(step: &mut Step, chosen: Option<&Thing>, gone: &dyn Fn(&str) -> bool) {
     let Some(had) = step.was.as_ref().and_then(|was| was.sha512) else {
         return;
     };
     let now = match chosen {
         Some(chosen) => Some(chosen.sha512),
-        None => step.was.as_ref().and_then(|was| look(&was.path)),
+        None => {
+            let gone = step.was.as_ref().is_some_and(|was| gone(&was.path));
+            gone.then_some(None)
+        }
     };
     let was_renamed = step.is_renamed();
     match now {
@@ -1383,6 +1558,7 @@ impl FoundIn {
             id,
             known: None,
             number: None,
+            mod_id: None,
         })
     }
 
@@ -1475,13 +1651,12 @@ impl FoundIn {
     }
 }
 
-/// Takes a draft into the steps, and tells where it is. Wherever it meets a
-/// step that waits for a file, that step goes by the file as `look` finds it
-/// now.
+/// Takes a draft into the steps, and tells where it is. A step that waits
+/// for a file which `gone` says is there no more goes by that.
 fn merge(
     steps: &mut Vec<Step>,
     draft: Draft,
-    look: &dyn Fn(&str) -> Option<Option<Sha512>>,
+    gone: &dyn Fn(&str) -> bool,
     made: &mut Vec<usize>,
 ) -> Result<usize> {
     let place = draft.was.as_ref().map(|was| key(&was.path));
@@ -1489,8 +1664,8 @@ fn merge(
         Op::Become(thing) => Some(key(&thing.path)),
         _ => None,
     };
-    // Two files of one project are never both put in: what waits of it
-    // already gives way, whatever this one is to take the place of.
+    // Two files of one mod or project are never both put in: what waits of
+    // it already gives way, whatever this one is to take the place of.
     if let Op::Become(thing) = &draft.op
         && let Some(waiting) = waits_of(steps, draft.kind, thing)
     {
@@ -1509,7 +1684,7 @@ fn merge(
                 renew(
                     step,
                     draft.was.as_ref().filter(|_| own == Some(waiting)),
-                    look,
+                    gone,
                 );
             }
             let mut thing = thing.clone();
@@ -1535,7 +1710,7 @@ fn merge(
             // One that this request made itself keeps the file of the
             // moment of the choice.
             if !made.contains(&at) {
-                renew(step, None, look);
+                renew(step, None, gone);
             }
             (step.kind, step.then) = (draft.kind, Some(thing.clone()));
             step.title = draft.title;
@@ -1570,6 +1745,7 @@ fn merge(
             project: None,
             begun: false,
             done: false,
+            told: Vec::new(),
         });
         steps.len() - 1
     });
@@ -1579,7 +1755,7 @@ fn merge(
     if !waited {
         made.push(at);
     } else if !made.contains(&at) {
-        renew(step, draft.was.as_ref(), look);
+        renew(step, draft.was.as_ref(), gone);
     }
     // What it would be without this: what waits, or what is there.
     let now = step.then.clone().or_else(|| step.was.clone());
@@ -1614,41 +1790,63 @@ fn merge(
     Ok(at)
 }
 
-/// The step by which a file of the project of `thing` waits to be put in, of
-/// the same kind.
+/// The step by which a file of the same project as `thing`, or one that
+/// calls itself the same, waits to be put in, of the same kind.
 fn waits_of(steps: &[Step], kind: Kind, thing: &Thing) -> Option<usize> {
-    let project_of = |thing: &Thing| thing.known.as_ref().and_then(|known| known.project.clone());
-    let project = project_of(thing)?;
     steps.iter().position(|step| {
-        let waits = step.then.as_ref().and_then(project_of);
-        step.kind == kind && waits.as_ref() == Some(&project)
+        let then = step.then.as_ref();
+        step.kind == kind && then.is_some_and(|then| is_same_mod(then, thing))
     })
 }
 
-/// What is at the place of `thing` in the folder `root`.
-fn find(root: &Path, thing: &Thing) -> Found {
-    let Ok(found) = spot(root, &thing.path) else {
-        return Found::Other;
+/// Whether a server takes the two for one: by the project of Modrinth's, or
+/// by what each calls itself.
+fn is_same_mod(a: &Thing, b: &Thing) -> bool {
+    let project = |thing: &Thing| thing.known.as_ref().and_then(|known| known.project.clone());
+    let same_project = project(a).is_some_and(|a| project(b) == Some(a));
+    let names = a.mod_id.as_ref().zip(b.mod_id.as_ref());
+    same_project || names.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// What is at the place of `thing` in the folder `root`. What cannot be
+/// looked at or read just now is an error: it may well be the very thing.
+fn find(root: &Path, thing: &Thing) -> Result<Found> {
+    let found = match spot(root, &thing.path) {
+        Ok(found) => found,
+        // A link, or a file, where a folder was.
+        Err(Error::Link { .. } | Error::Exists { .. }) => return Ok(Found::Other),
+        Err(error) => return Err(error),
     };
     if !found.is_there {
-        return Found::Missing;
+        return Ok(Found::Missing);
     }
     let path = path_of(root, &thing.path);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return Found::Other;
+    let unread = |error: std::io::Error| match error.kind() {
+        ErrorKind::NotFound => Ok(Found::Missing),
+        _ => Err(failed(&path, error)),
     };
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) => return unread(error),
+    };
+    if is_link(&meta) || meta.is_dir() != thing.sha512.is_none() {
+        return Ok(Found::Other);
+    }
     let is_it = match thing.sha512 {
         // The very folder, and not another of its name.
-        None => thing.id.is_some_and(|id| {
-            let found = locate_directory(&path);
-            meta.is_dir() && !is_link(&meta) && found.is_ok_and(|found| found.0 == id)
-        }),
-        Some(sha512) => meta.is_file() && sha512_of(&path).is_ok_and(|found| found == sha512),
+        None => match locate_directory(&path) {
+            Ok(found) => thing.id == Some(found.0),
+            Err(error) => return unread(error),
+        },
+        Some(sha512) => match sha512_of(&path) {
+            Ok(found) => found == sha512,
+            Err(error) => return unread(error),
+        },
     };
-    match is_it {
+    Ok(match is_it {
         true => Found::Is,
         false => Found::Other,
-    }
+    })
 }
 
 /// Takes along to the copy of a server what is noted of its contents and

@@ -12,7 +12,10 @@ use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
     backup::{BackupJob, Work},
-    content::modrinth::{Query, Sort, Version, What},
+    content::{
+        ChangeId,
+        modrinth::{Query, Sort, Version, What},
+    },
     core_change::Concern,
     jobs::JobState,
     packs::{CanUpdate, PackAbout, PackChanged, PackUndo, Source},
@@ -126,6 +129,8 @@ pub(super) struct PackState {
     /// The server and the version of its pack that an update is to be asked
     /// about.
     update_wanted: Option<(String, Version)>,
+    /// The server whose kept files are to be asked about anew.
+    forget_wanted: Option<String>,
     asked: u64,
     demo: Option<PackDemo>,
     /// The servers whose packs are to be asked about, in that order.
@@ -456,12 +461,21 @@ impl AppModel {
     pub(crate) fn ask_update_waits(
         &mut self,
         id: &str,
-        count: usize,
+        waits: (usize, Option<ChangeId>),
         to: Version,
         cx: &mut Context<Self>,
     ) {
         let may_stop = self.is_on(id);
-        self.ask_waits(id.to_string(), count, PackChange::Update(to), may_stop, cx);
+        self.ask_waits(id.to_string(), waits, PackChange::Update(to), may_stop, cx);
+    }
+
+    pub(crate) fn has_forget_wanted(&self, id: &str) -> bool {
+        self.packs.forget_wanted.as_deref() == Some(id)
+    }
+
+    /// Whether the kept files of this server are to be asked about anew: once.
+    pub(crate) fn take_forget_wanted(&mut self, id: &str) -> bool {
+        self.packs.forget_wanted.take_if(|of| of == id).is_some()
     }
 
     pub(crate) fn has_update_wanted(&self, id: &str) -> bool {
@@ -486,7 +500,7 @@ impl AppModel {
         may_stop: bool,
         cx: &mut Context<Self>,
     ) {
-        self.do_change(id, change, may_stop, false, cx);
+        self.do_change(id, change, may_stop, None, cx);
     }
 
     /// Gives up what waits, as the user said, and goes on. An update whose
@@ -495,6 +509,7 @@ impl AppModel {
     pub(super) fn drop_and_change(
         &mut self,
         id: &str,
+        asked: Option<ChangeId>,
         change: PackChange,
         may_stop: bool,
         cx: &mut Context<Self>,
@@ -506,20 +521,30 @@ impl AppModel {
         };
         let to = match &change {
             PackChange::Update(to) if !told(to) => to.clone(),
-            _ => return self.do_change(id, change, may_stop, true, cx),
+            _ => return self.do_change(id, change, may_stop, Some(asked), cx),
         };
         if self.quitting() || unheld(self, id).is_some() {
             return;
         }
         self.set_pack_busy(id, true, cx);
-        let dropped = self.backend.drop_content_waiting(id);
+        let dropped = self.backend.drop_content_asked(id, asked);
+        let dropped = self.holding_for_contents(dropped, cx);
+        let backend = self.backend.clone();
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
             let dropped = dropped.await;
+            // Others by now: asked anew.
+            if let Ok(false) = dropped {
+                let waits = backend.content_waits(&id).await;
+                let _ = this.update(cx, |model, cx| {
+                    model.ask_waits(id, waits, change, may_stop, cx);
+                });
+                return;
+            }
             let _ = this.update(cx, |model, cx| {
                 model.set_pack_busy(&id, false, cx);
                 match dropped {
-                    Ok(()) => {
+                    Ok(_) => {
                         model.packs.update_wanted = Some((id, to));
                         cx.notify();
                     }
@@ -535,7 +560,7 @@ impl AppModel {
         id: &str,
         change: PackChange,
         may_stop: bool,
-        drop_first: bool,
+        drop_first: Option<Option<ChangeId>>,
         cx: &mut Context<Self>,
     ) {
         if self.quitting() || unheld(self, id).is_some() {
@@ -557,21 +582,36 @@ impl AppModel {
         };
         self.set_pack_busy(id, true, cx);
         let backend = self.backend.clone();
+        let dropped = drop_first.map(|asked| {
+            let dropped = backend.drop_content_asked(id, asked);
+            self.holding_for_contents(dropped, cx)
+        });
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            if drop_first {
-                if let Err(error) = backend.drop_content_waiting(&id).await {
-                    let _ = this.update(cx, |model, cx| {
-                        model.set_pack_busy(&id, false, cx);
-                        model.pack_failed(&id, change.failed(), &error, cx);
-                    });
-                    return;
+            if let Some(dropped) = dropped {
+                match dropped.await {
+                    Ok(true) => {}
+                    // Others by now: asked anew.
+                    Ok(false) => {
+                        let waits = backend.content_waits(&id).await;
+                        let _ = this.update(cx, |model, cx| {
+                            model.ask_waits(id, waits, change, may_stop, cx);
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = this.update(cx, |model, cx| {
+                            model.set_pack_busy(&id, false, cx);
+                            model.pack_failed(&id, change.failed(), &error, cx);
+                        });
+                        return;
+                    }
                 }
             } else {
-                let count = backend.content_waiting(&id).await;
-                if count > 0 {
+                let waits = backend.content_waits(&id).await;
+                if waits.0 > 0 {
                     let _ = this.update(cx, |model, cx| {
-                        model.ask_waits(id, count, change, may_stop, cx);
+                        model.ask_waits(id, waits, change, may_stop, cx);
                     });
                     return;
                 }
@@ -616,11 +656,11 @@ impl AppModel {
                 }
             };
             if matches!(done, Err(Error::ContentWaits(_))) {
-                let count = backend.content_waiting(&id).await;
+                let waits = backend.content_waits(&id).await;
                 let _ = this.update(cx, |model, cx| {
                     // What the list of backups has of it is said by this.
                     model.claim_failed_restores(&id, &before);
-                    model.ask_waits(id, count, change, may_stop, cx);
+                    model.ask_waits(id, waits, change, may_stop, cx);
                 });
                 return;
             }
@@ -640,7 +680,7 @@ impl AppModel {
     fn ask_waits(
         &mut self,
         id: String,
-        count: usize,
+        (count, asked): (usize, Option<ChangeId>),
         change: PackChange,
         may_stop: bool,
         cx: &mut Context<Self>,
@@ -650,6 +690,7 @@ impl AppModel {
             Question::PackWaits {
                 id,
                 count,
+                asked,
                 change,
                 may_stop,
             },
@@ -788,11 +829,12 @@ impl AppModel {
     }
 
     /// Sends the kept files of the user's own to the Recycle Bin.
-    pub(crate) fn forget_kept(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.quitting() {
+    pub(crate) fn forget_kept(&mut self, id: &str, asked: Vec<String>, cx: &mut Context<Self>) {
+        // Not while the pack is changed.
+        if self.quitting() || self.server_pack(id).is_none_or(|pack| pack.busy) {
             return;
         }
-        let done = self.backend.forget_kept_files(id);
+        let done = self.backend.forget_kept_files(id, asked);
         let backend = self.backend.clone();
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
@@ -806,6 +848,8 @@ impl AppModel {
                 }
                 match done {
                     Ok(()) => model.seen_pack_changes(&id, cx),
+                    // Others are kept by now: asked anew.
+                    Err(Error::Changed { .. }) => model.packs.forget_wanted = Some(id),
                     Err(error) => {
                         model.pack_failed(&id, "휴지통으로 보내지 못했습니다", &error, cx);
                     }

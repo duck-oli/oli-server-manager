@@ -21,11 +21,14 @@ use gpui_kit::{
     base::{ElementExt as _, Selectable as _},
     canvas,
     component::WindowExt as _,
-    deferred, div, fill, outline, point, px, size as extent,
+    deferred, div, fill, outline, point,
+    prelude::FluentBuilder as _,
+    px, size as extent,
 };
 use mcsm_core::layout::{Group, Item, Layout, LayoutChange};
 use mcsm_ui::{
-    Dot, IconName, Mini, folder_face, folder_tile, icon_button, server_face, server_tile,
+    Dot, Glide, IconName, Mini, Rise as _, coming_or_going, folder_face, folder_tile, glide,
+    icon_button, mix, newcomers, rail_mark, reveal, server_face, server_tile,
     tokens::{self, color, radius, size},
 };
 
@@ -65,6 +68,8 @@ pub(crate) struct RailState {
     reached: Option<String>,
     scrolling: Option<Task<()>>,
     demo_shown: bool,
+    /// How much there is of each server, of which a new one fades in.
+    came: HashMap<String, f32>,
 }
 
 /// Where things were drawn last.
@@ -234,25 +239,45 @@ fn mini(model: &AppModel, id: &str) -> Option<Mini> {
 }
 
 impl Shell {
-    pub(crate) fn rail(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn rail(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         self.forget_what_is_gone(cx);
         let layout = self.model.read(cx).layout().clone();
         let jobs = self.model.read(cx).making();
         let jobs: Vec<_> = jobs.map(|job| format!("job-{}", job.id)).collect();
         self.rail.forget(&layout, &jobs);
+        let mark = rail_mark(self.marked(&layout, cx));
+        let servers = layout.servers().into_iter().map(str::to_string);
+        let listed = servers.chain(jobs.iter().cloned());
+        let loaded = if self.model.read(cx).loaded() {
+            "all"
+        } else {
+            ""
+        };
+        self.rail.came = newcomers("rail-came", loaded, listed, window, cx);
         let tiles: Vec<AnyElement> = layout
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::Server(id) => self.server_row(id, false, cx),
-                Item::Group(group) => Some(self.folder_block(group, cx)),
+                Item::Server(id) => self.server_row(id, false, &mark, cx),
+                Item::Group(group) => Some(self.folder_block(group, &mark, window, cx)),
             })
             .collect();
-        let made = self.made(cx);
+        let made = self.made(&mark, cx);
 
         let model = self.model.read(cx);
         let page = model.page();
         let watching = model.watching().map(|job| job.id);
+        let button = match page {
+            Page::Home => Some("home"),
+            Page::AddServer if watching.is_none() => Some("add-server"),
+            Page::AppSettings => Some("app-settings"),
+            _ => None,
+        };
+        let ground = glide("rail-ground", button).rounded(radius::SERVER);
         let to_home = self.model.clone();
         let to_add = self.model.clone();
         let to_settings = self.model.clone();
@@ -278,11 +303,13 @@ impl Shell {
             .pt(size::RAIL_PAD_TOP)
             .pb(size::RAIL_PAD_BOTTOM)
             .on_prepaint(move |bounds, _, _| drawn.borrow_mut().rail = bounds)
+            .child(ground.clone())
             .child(
                 div().flex_none().mb(size::RAIL_HOME_BELOW - spill).child(
                     icon_button("home", IconName::House, "홈")
                         .large()
                         .selected(page == Page::Home)
+                        .mark(&ground)
                         .on_click(move |_, _, cx| {
                             to_home.update(cx, |model, cx| model.open(Page::Home, cx));
                         }),
@@ -301,6 +328,8 @@ impl Shell {
                     .py(spill)
                     .overflow_y_scroll()
                     .track_scroll(&self.rail.scroll)
+                    .relative()
+                    .child(mark)
                     .children(tiles)
                     .children(made),
             )
@@ -309,6 +338,7 @@ impl Shell {
                     icon_button("add-server", IconName::Plus, "서버 추가")
                         .large()
                         .selected(page == Page::AddServer && watching.is_none())
+                        .mark(&ground)
                         .on_click(move |_, _, cx| {
                             to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
                         }),
@@ -322,6 +352,7 @@ impl Shell {
                         .large()
                         .dot(new_version.then_some(Dot::New))
                         .selected(page == Page::AppSettings)
+                        .mark(&ground)
                         .on_click(move |_, _, cx| {
                             to_settings.update(cx, |model, cx| model.press_app_settings(cx));
                         }),
@@ -332,7 +363,7 @@ impl Shell {
 
     /// The servers that are being made come after those that are listed, which
     /// is where they will be. They are not dragged.
-    fn made(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn made(&mut self, mark: &Glide, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let jobs: Vec<_> = self
             .model
             .read(cx)
@@ -361,13 +392,16 @@ impl Shell {
                     chosen,
                     format!("{title}, {doing}"),
                 )
+                .mark(mark)
                 .track_focus(&focus)
                 .on_click(move |_, _, cx| {
                     watched.update(cx, |model, cx| model.watch_job(id, cx));
                 });
                 let drawn = self.rail.drawn.clone();
+                let came = self.rail.came.get(&key).copied().unwrap_or(1.);
                 div()
                     .flex_none()
+                    .risen(came, Pixels::ZERO)
                     .on_prepaint(move |bounds, _, _| {
                         drawn.borrow_mut().rows.insert(key.clone(), bounds);
                     })
@@ -396,6 +430,7 @@ impl Shell {
         &mut self,
         id: &str,
         in_folder: bool,
+        mark: &Glide,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let focus = self.focus_of(id, cx);
@@ -420,6 +455,7 @@ impl Shell {
         .in_folder(in_folder)
         .dragged(dragged)
         .quiet(quiet)
+        .mark(mark)
         .track_focus(&focus)
         .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
             if shell.ends_a_drag(event) {
@@ -437,14 +473,39 @@ impl Shell {
         };
         let demo = demo_of_server(model, &self.model, id, menu());
         let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu()).demo(demo);
+        let came = self.rail.came.get(id).copied().unwrap_or(1.);
         Some(
             self.held_row(Held::Server(id.to_string()), area, cx)
+                .risen(came, Pixels::ZERO)
                 .into_any_element(),
         )
     }
 
+    /// The tile that has the mark: that of the server that is looked at, or of
+    /// the closed folder it is in, or of the one that is being made.
+    fn marked(&self, layout: &Layout, cx: &App) -> Option<gpui_kit::SharedString> {
+        let model = self.model.read(cx);
+        if let Some(job) = model.watching() {
+            return Some(format!("job-{}", job.id).into());
+        }
+        let chosen = model.selected().filter(|_| model.page().of_a_server())?;
+        let closed = layout.items.iter().find_map(|item| match item {
+            Item::Group(group) if !group.open && group.servers.contains(&chosen.id) => {
+                Some(group.id.clone())
+            }
+            _ => None,
+        });
+        Some(closed.unwrap_or_else(|| chosen.id.clone()).into())
+    }
+
     /// The row of a folder's tile, and of its servers if it is open.
-    fn folder_block(&mut self, group: &Group, cx: &mut Context<Self>) -> AnyElement {
+    fn folder_block(
+        &mut self,
+        group: &Group,
+        mark: &Glide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = group.id.as_str();
         let focus = self.focus_of(id, cx);
         let (dragged, quiet) = self.dragging(id);
@@ -488,6 +549,7 @@ impl Shell {
         .chosen(hides_chosen)
         .dragged(dragged)
         .quiet(quiet)
+        .mark(mark)
         .track_focus(&focus)
         .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
             if shell.ends_a_drag(event) {
@@ -508,32 +570,48 @@ impl Shell {
         let demo = demo_of_folder(model, &self.model, id);
         let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu()).demo(demo);
         let head = self.held_row(Held::Folder(id.to_string()), area, cx);
-        if !group.open {
-            return head.into_any_element();
-        }
+        let opened = format!("folder-opened-{id}");
+        let opened = coming_or_going(opened, group.open, window, cx);
         let servers: Vec<_> = group
             .servers
             .iter()
-            .filter_map(|id| self.server_row(id, true, cx))
+            .filter(|_| group.open || opened > 0.)
+            .filter_map(|id| self.server_row(id, true, mark, cx))
             .collect();
-        let (drawn, id) = (self.rail.drawn.clone(), id.to_string());
+        let inside = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(size::FOLDER_GAP)
+            .children(servers);
+        let inside = reveal(
+            format!("folder-inside-{id}"),
+            group.open.then_some(()),
+            move |(), _, _| inside,
+        )
+        .gap(size::FOLDER_GAP);
+        let (drawn, id, open) = (self.rail.drawn.clone(), id.to_string(), group.open);
         div()
             .flex()
             .flex_none()
             .flex_col()
             .items_center()
             .w(size::SERVER_TILE + size::FOLDER_PAD * 2.)
-            .pt(size::FOLDER_PAD)
+            .pt(size::FOLDER_PAD * opened)
             .px(size::FOLDER_PAD)
-            .pb(size::FOLDER_PAD_BOTTOM)
+            .pb(size::FOLDER_PAD_BOTTOM * opened)
             .gap(size::FOLDER_GAP)
             .rounded(radius::FOLDER)
-            .bg(color::RAISED)
+            .when(opened > 0., |this| {
+                this.bg(mix(color::RAIL, color::RAISED, opened))
+            })
             .on_prepaint(move |bounds, _, _| {
-                drawn.borrow_mut().folders.insert(id.clone(), bounds);
+                if open {
+                    drawn.borrow_mut().folders.insert(id.clone(), bounds);
+                }
             })
             .child(head)
-            .children(servers)
+            .child(inside)
             .into_any_element()
     }
 

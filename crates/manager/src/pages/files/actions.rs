@@ -823,10 +823,11 @@ impl FilesPage {
             self.focus.focus(window, cx);
         }
         if let Some(first) = names.first() {
-            let mut said = format!("휴지통으로 보냈습니다: {first}");
-            if names.len() > 1 {
-                said = format!("{said} 외 {}개", names.len() - 1);
-            }
+            let which = match names.len() - 1 {
+                0 => first.to_string(),
+                more => format!("{first} 외 {more}개"),
+            };
+            let mut said = format!("{which}: 휴지통으로 보냈습니다");
             if !removal.left_out.is_empty() {
                 let left = removal.left_out.join(", ");
                 said = format!("{said}. {left}은(는) 지울 수 없어 남겼습니다");
@@ -1202,7 +1203,7 @@ impl FilesPage {
                     }
                     None if !skipped.is_empty() => {
                         let left = skipped.join(", ");
-                        toast(format!("바로가기는 넣지 않았습니다: {left}")).show(window, cx);
+                        toast(format!("{left}: 바로가기라서 넣지 않았습니다")).show(window, cx);
                     }
                     None => {}
                 }

@@ -77,10 +77,34 @@ impl SchedulePage {
         self.patch(schedule_id, SchedulePatch::MoveStep { from, to }, cx);
     }
 
-    fn remove_step(&mut self, schedule_id: &str, index: usize, cx: &mut Context<Self>) {
+    fn remove_step(
+        &mut self,
+        schedule_id: &str,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_popover = None;
         self.edit = None;
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let schedules = self.model.read(cx).schedules_of(&server);
+        let before = schedules.and_then(|all| all.iter().find(|one| one.id == schedule_id));
+        let back = before.and_then(|before| {
+            Some(SchedulePatch::RestoreStep {
+                index,
+                step: before.steps.get(index)?.clone(),
+                on: before.on,
+                only_running: before.only_running,
+            })
+        });
+        let Some(back) = back else {
+            return;
+        };
         self.patch(schedule_id, SchedulePatch::RemoveStep(index), cx);
+        let of = schedule_id.to_string();
+        self.say_step_gone(server, of, index + 1, back, window, cx);
     }
 
     pub(super) fn schedule_body(
@@ -231,6 +255,10 @@ impl SchedulePage {
                 .flex()
                 .items_center()
                 .gap(size::SCHEDULE_ONLY_GAP)
+                .child(div().text(text::CAPTION).text_color(color::DIM).child(line(
+                    SharedString::from(format!("schedule-only-label-{sched_id}")),
+                    "켜져 있을 때만",
+                )))
                 .child(
                     switch(
                         SharedString::from(format!("schedule-only-running-{sched_id}")),
@@ -246,12 +274,6 @@ impl SchedulePage {
                             });
                         }
                     }),
-                )
-                .child(
-                    div()
-                        .text(text::CAPTION)
-                        .text_color(color::DIM)
-                        .child("켜져 있을 때만"),
                 );
 
             div()
@@ -304,7 +326,7 @@ impl SchedulePage {
             .items_center()
             .gap(size::SCHEDULE_ROW_GAP)
             .child(div().w(size::STEP_GRIP).flex_none())
-            .child(step_icon_box(step_icon, color::TEXT))
+            .child(step_icon_box(step_icon))
             .child(div().flex_none().text(text::LABEL).child(kind_label))
             .child(
                 div()
@@ -335,12 +357,12 @@ impl SchedulePage {
     ) -> impl IntoElement + use<> {
         let sched_id = schedule.id.clone();
         let name = schedule.name.clone();
-        let (step_icon, icon_color, kind_label) = match step {
-            Step::Say { .. } => (IconName::MessageSquare, color::TEXT, "메시지"),
-            Step::Command { .. } => (IconName::Terminal, color::TEXT, "명령어"),
-            Step::Wait { .. } => (IconName::Clock, color::WAIT, "기다리기"),
-            Step::Power { .. } => (IconName::Power, color::RUN, "전원"),
-            Step::Backup => (IconName::Archive, color::TEXT, "자동 백업"),
+        let (step_icon, kind_label) = match step {
+            Step::Say { .. } => (IconName::MessageSquare, "메시지"),
+            Step::Command { .. } => (IconName::Terminal, "명령어"),
+            Step::Wait { .. } => (IconName::Clock, "기다리기"),
+            Step::Power { .. } => (IconName::Power, "전원"),
+            Step::Backup => (IconName::Archive, "자동 백업"),
         };
 
         let row_id = SharedString::from(format!("step-row-{sched_id}-{ix}"));
@@ -396,7 +418,7 @@ impl SchedulePage {
             .small()
             .on_click(cx.listener({
                 let sched_id = sched_id.clone();
-                move |page, _, _, cx| page.remove_step(&sched_id, ix, cx)
+                move |page, _, window, cx| page.remove_step(&sched_id, ix, window, cx)
             }))
         });
 
@@ -447,7 +469,7 @@ impl SchedulePage {
                     }))
             })
             .child(grip)
-            .child(step_icon_box(step_icon, icon_color))
+            .child(step_icon_box(step_icon))
             .child(div().flex_none().text(text::LABEL).child(line(
                 SharedString::from(format!("step-kind-{sched_id}-{ix}")),
                 kind_label,
@@ -751,7 +773,8 @@ impl SchedulePage {
     }
 }
 
-fn step_icon_box(step_icon: IconName, icon_color: gpui_kit::Rgba) -> Div {
+/// Dim whatever it does: the colours of states are kept for states.
+fn step_icon_box(step_icon: IconName) -> Div {
     div()
         .size(size::STEP_ICON)
         .flex_none()
@@ -760,7 +783,7 @@ fn step_icon_box(step_icon: IconName, icon_color: gpui_kit::Rgba) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(icon(step_icon, size::ICON, icon_color))
+        .child(icon(step_icon, size::ICON, color::DIM))
 }
 
 fn value_pill(

@@ -16,7 +16,9 @@ use mcsm_core::{
     Error,
     content::{
         Edit, From, Item, ItemId, Kind, Left, Looked, Told, Why,
+        facts::Facts,
         modrinth::{Found, Query, Sort},
+        worlds::FolderId,
     },
     core_change::{CoreWish, Seen, Why as WorldWhy},
     model::ServerKind,
@@ -28,7 +30,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend},
     open_main_window,
 };
-use mcsm_ui::tokens::{color, motion};
+use mcsm_ui::tokens::{color, motion, radius};
 
 mod common;
 
@@ -330,6 +332,7 @@ fn an_update_of_a_running_server_says_that_it_comes_with_the_next_start(cx: &mut
     assert!(run.has(cx, "LuckPerms 5.5.4로 업데이트했습니다"));
 
     run.click(cx, "다시 시작해 적용");
+    run.answer(cx, "다시 시작");
     assert_eq!(run.count(&Call::Restart(OAK.into())), 1);
     assert!(!run.has(cx, "다시 시작해 적용"));
     assert!(run.shows(cx, "5.5.4"));
@@ -347,6 +350,7 @@ fn a_change_that_waits_for_a_server_that_is_off_comes_when_it_is_started(cx: &mu
     );
 
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     assert!(run.shows(cx, "바뀐 것 1개는 켜면 적용됩니다"));
     assert!(!run.has(cx, "다시 시작해 적용"));
 
@@ -415,6 +419,7 @@ fn what_is_turned_off_after_an_update_goes_for_the_new_version(cx: &mut TestAppC
     run.click(cx, "LuckPerms 켜기");
 
     run.click(cx, "다시 시작해 적용");
+    run.answer(cx, "다시 시작");
     assert!(!run.checked(cx, "LuckPerms 켜기"));
     assert!(run.shows(cx, "5.5.4"));
 }
@@ -475,6 +480,22 @@ fn what_another_needs_is_asked_about_before_it_is_turned_off(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn one_that_waits_to_be_turned_on_and_is_needed_is_asked_about(cx: &mut TestAppContext) {
+    let mut library = own("plugins/lib.jar", "Lib");
+    library.on = false;
+    library.needed_by = vec!["Needy".to_string()];
+    let backend = DemoBackend::content_mockup();
+    backend.set_content(OAK, vec![(Kind::Plugin, library)]);
+    let run = shown(cx, backend);
+    // It waits to be turned on, and is turned off again.
+    run.click(cx, "Lib 켜기");
+    assert!(!run.shows(cx, "Needy에 필요합니다."));
+    run.click(cx, "Lib 켜기");
+    assert!(run.shows(cx, "Needy에 필요합니다."));
+    assert_eq!(run.changes(), [["on Lib"]]);
+}
+
+#[gpui_kit::test]
 fn both_reasons_to_ask_stand_in_one_question(cx: &mut TestAppContext) {
     let backend = DemoBackend::content_mockup();
     let mut terrain = own("plugins/terrain.jar", "지형");
@@ -494,6 +515,7 @@ fn both_reasons_to_ask_stand_in_one_question(cx: &mut TestAppContext) {
 fn what_is_taken_out_can_be_brought_back(cx: &mut TestAppContext) {
     let run = contents(cx);
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
 
     run.click(cx, "WorldEdit 메뉴");
     run.click(cx, "빼기");
@@ -623,6 +645,7 @@ fn an_unfinished_restore_offers_nothing_about_the_contents(cx: &mut TestAppConte
     let run = contents(cx);
     run.click(cx, "LuckPerms 업데이트");
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.backend
         .fail_next_start(StartError::Other(Error::RestoreUnfinished(OAK.into())));
     run.click(cx, "켜기");
@@ -637,6 +660,7 @@ fn a_start_that_kept_what_waits_offers_to_start_without_it(cx: &mut TestAppConte
     let run = contents(cx);
     run.click(cx, "LuckPerms 업데이트");
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.backend
         .fail_next_start(StartError::Other(Error::NoRoom { need: 1, free: 0 }));
     run.click(cx, "켜기");
@@ -668,6 +692,7 @@ fn what_a_start_left_as_it_was_is_told_once(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "Vault, LuckPerms"));
     run.answer(cx, "닫기");
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.click(cx, "켜기");
     assert!(cx.read(|cx| run.model.read(cx).question().is_none()));
 }
@@ -797,6 +822,14 @@ fn a_server_of_another_kind_has_its_own_tab(cx: &mut TestAppContext) {
     assert!(run.has(cx, "플러그인"));
     assert!(run.has(cx, "데이터팩"));
     assert!(run.shows(cx, "모드가 없습니다"));
+    // Nothing there yet stands in the middle of its room, as on every page.
+    let (words, page) = run.step(cx, |window, _| {
+        (window.find("content-none").bounds(), window.viewport_size())
+    });
+    assert!(
+        (words.center().y - page.height / 2.).abs() < page.height / 5.,
+        "{words:?}"
+    );
 }
 
 /// A server that is off has `items`, and its page of contents is in front.
@@ -837,6 +870,7 @@ fn a_folder_is_not_offered_back_whatever_it_is_called(cx: &mut TestAppContext) {
 fn the_cursor_goes_to_the_neighbour_of_what_was_taken_out(cx: &mut TestAppContext) {
     let run = contents(cx);
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.tab_to(cx, "플러그인 목록");
     for _ in 0..4 {
         run.press(cx, "down");
@@ -1334,6 +1368,10 @@ fn looked(name: &str, kinds: Vec<Kind>) -> Looked {
         fits: true,
         page: None,
         curseforge: false,
+        sha512: None,
+        has_sha512: None,
+        facts: Facts::default(),
+        coming: None,
     }
 }
 
@@ -1467,18 +1505,153 @@ fn files_are_chosen_with_the_buttons_of_the_window(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_data_pack_that_is_a_folder_can_be_chosen_too(cx: &mut TestAppContext) {
+fn a_folder_is_not_taken_as_a_data_pack(cx: &mut TestAppContext) {
     let run = known_owner(cx);
     run.click(cx, "데이터팩");
     run.click(cx, "파일 넣기");
+    assert!(!run.has(cx, "폴더 고르기"));
+    run.answer(cx, "닫기");
+
     run.backend.set_folders(&["지형"]);
-    run.click(cx, "폴더 고르기");
-    cx.simulate_path_prompt_response(|options: &PathPromptOptions| {
-        assert!(options.directories && !options.files);
-        Some(vec![PathBuf::from(r"D:\받은 것\지형")])
+    drop_on(&run, cx, "데이터팩 목록", &["지형"]);
+    assert!(run.shows(cx, "지형: 모드, 플러그인, 데이터팩이 아닙니다."));
+    assert!(run.shows(cx, "jar나 zip 파일을 고르세요."));
+    assert!(run.changes().is_empty());
+    assert_eq!(run.count_of(|call| matches!(call, Call::LookAt(..))), 0);
+}
+
+/// What a jar of a plugin that calls itself `called` is taken for.
+fn plugin_called(name: &str, called: &str) -> Looked {
+    Looked {
+        title: called.to_string(),
+        facts: Facts {
+            name: Some(called.to_string()),
+            ..Facts::default()
+        },
+        ..looked(name, vec![Kind::Plugin])
+    }
+}
+
+#[gpui_kit::test]
+fn of_two_files_of_one_plugin_the_later_is_asked_about_as_one_that_replaces(
+    cx: &mut TestAppContext,
+) {
+    for replaces in [true, false] {
+        let run = known_owner(cx);
+        run.backend
+            .set_looked("v1.jar", plugin_called("v1.jar", "Vein"));
+        run.backend
+            .set_looked("v2.jar", plugin_called("v2.jar", "vein"));
+        drop_on(&run, cx, "플러그인 목록", &["v1.jar", "v2.jar"]);
+        assert!(run.shows(cx, "Vein을 바꿀까요?"));
+        run.answer(cx, if replaces { "바꾸기" } else { "취소" });
+        let put = if replaces { "put v2.jar" } else { "put v1.jar" };
+        assert_eq!(run.changes(), [[put]], "replaces: {replaces}");
+    }
+}
+
+#[gpui_kit::test]
+fn one_that_waits_to_be_put_in_is_asked_about_as_one_that_is_there(cx: &mut TestAppContext) {
+    for replaces in [true, false] {
+        let run = known_owner(cx);
+        let coming = Looked {
+            coming: Some("a.jar".to_string()),
+            ..looked("b.jar", vec![Kind::Plugin])
+        };
+        run.backend.set_looked("b.jar", coming);
+        drop_on(&run, cx, "플러그인 목록", &["b.jar"]);
+        assert!(run.shows(cx, "a.jar를 바꿀까요?"));
+        run.answer(cx, if replaces { "바꾸기" } else { "취소" });
+        assert_eq!(run.changes().len(), usize::from(replaces));
+    }
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_another_by_then_is_looked_at_anew(cx: &mut TestAppContext) {
+    // Once, and not for ever where it is another again.
+    for again in [false, true] {
+        let run = known_owner(cx);
+        let changed = || Error::Changed {
+            name: "new.jar".to_string(),
+        };
+        run.backend.fail_content_change(changed());
+        if again {
+            run.backend.fail_content_change(changed());
+        }
+        drop_on(&run, cx, "플러그인 목록", &["new.jar"]);
+        assert_eq!(run.changes(), [["put new.jar"], ["put new.jar"]]);
+        assert_eq!(run.count_of(|call| matches!(call, Call::LookAt(..))), 2);
+        assert_eq!(run.shows(cx, "넣지 못했습니다"), again, "again: {again}");
+    }
+}
+
+/// A server that is off, so that what is asked for is done or left at once.
+fn stopped(cx: &mut TestAppContext) -> Run {
+    let backend = DemoBackend::content_mockup();
+    backend.set_warned(OAK);
+    backend.set_state(OAK, RunState::Stopped);
+    shown(cx, backend)
+}
+
+/// The next change leaves these, which are told of by name.
+fn leave(run: &Run, names: &[&str]) {
+    let left = names.iter().map(|name| Left {
+        title: name.to_string(),
+        why: Why::NoRecycleBin,
     });
-    cx.run_until_parked();
-    assert_eq!(run.changes(), [["put 지형"]]);
+    let at = names
+        .iter()
+        .map(|name| ItemId::stand_in(&format!("plugins/{name}")));
+    run.backend
+        .leave_of_content_change(left.collect(), at.collect());
+}
+
+#[gpui_kit::test]
+fn what_was_left_is_not_told_as_done(cx: &mut TestAppContext) {
+    // All of it, and then one of two.
+    let run = stopped(cx);
+    leave(&run, &["new.jar"]);
+    drop_on(&run, cx, "플러그인 목록", &["new.jar"]);
+    assert!(run.shows(cx, "이 드라이브에는 휴지통이 없습니다."));
+    assert!(!run.shows(cx, "new를 넣었습니다"));
+    assert!(!run.has(cx, "되돌리기"));
+
+    let run = stopped(cx);
+    leave(&run, &["b.jar"]);
+    drop_on(&run, cx, "플러그인 목록", &["a.jar", "b.jar"]);
+    assert!(run.shows(cx, "a를 넣었습니다"));
+    assert!(run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn what_could_not_be_taken_out_is_not_told_as_taken_out(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    let at = ItemId::stand_in("plugins/worldedit-7.4.0.jar");
+    let left = Left {
+        title: "WorldEdit".to_string(),
+        why: Why::NoRecycleBin,
+    };
+    run.backend.leave_of_content_change(vec![left], vec![at]);
+    run.click(cx, "WorldEdit 메뉴");
+    run.click(cx, "빼기");
+    assert_eq!(run.changes(), [["out WorldEdit"]]);
+    assert!(!run.shows(cx, "WorldEdit를 휴지통으로 보냈습니다"));
+    assert!(!run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_came_and_was_left_stays_among_what_was_found(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, "플러그인 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar"]);
+    leave(&run, &["a.jar"]);
+    run.click(cx, "a.jar 넣기");
+    assert_eq!(run.changes(), [["put a.jar"]]);
+    run.answer(cx, "닫기");
+    assert!(run.has(cx, "a.jar 넣기"));
+    assert!(!run.has(cx, "되돌리기"));
 }
 
 #[gpui_kit::test]
@@ -1934,9 +2107,11 @@ fn the_world_in_use_has_no_delete(cx: &mut TestAppContext) {
 
     run.click(cx, "하늘섬 메뉴");
     run.click(cx, "삭제");
-    assert!(run.shows(cx, "'하늘섬' 월드를 삭제할까요?"));
+    assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보낼까요?"));
     assert_eq!(run.count_of(|call| matches!(call, Call::TrashWorld(..))), 0);
-    run.answer(cx, "삭제");
+    // It can be had back: the button is the blue one, not that of a loss.
+    assert!(run.step(cx, |window, _| common::is_blue(window, "휴지통으로 보내기")));
+    run.answer(cx, "휴지통으로 보내기");
     let trashed = Call::TrashWorld(OAK.to_string(), "하늘섬".to_string());
     assert_eq!(run.count(&trashed), 1);
     assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보냈습니다"));
@@ -2165,7 +2340,7 @@ fn the_worlds_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     // "탐색기로 열기" first, then "삭제".
     run.press(cx, "down");
     run.press(cx, "enter");
-    assert!(run.shows(cx, "'하늘섬' 월드를 삭제할까요?"));
+    assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보낼까요?"));
     run.press(cx, "escape");
     run.tab_to(cx, "하늘섬 월드로 바꾸기");
     run.press(cx, "enter");
@@ -2199,6 +2374,9 @@ fn what_is_typed_is_searched_once_after_a_moment(cx: &mut TestAppContext) {
         cx,
         "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요."
     ));
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    run.wait(cx, Duration::from_millis(300));
+    assert_eq!(run.searched().text, "");
 }
 
 #[gpui_kit::test]
@@ -3069,16 +3247,10 @@ fn it_is_no_longer_looked_when_the_page_is_left_or_after_half_an_hour(cx: &mut T
     run.click(cx, "목록으로");
     assert_eq!(run.backend.watching(), 0);
 
-    // To Modrinth.
+    // To another page, and back.
     run.click(cx, "플러그인 찾기");
     run.click(cx, "CurseForge");
     assert!(!run.shows(cx, "a.jar"), "no name is kept of what was seen");
-    run.click(cx, "CurseForge 열기");
-    run.click(cx, "Modrinth");
-    assert_eq!(run.backend.watching(), 0);
-
-    // To another page, and back.
-    run.click(cx, "CurseForge");
     run.click(cx, "CurseForge 열기");
     run.came(cx, &["a.jar"]);
     run.click(cx, "현황");
@@ -3210,4 +3382,460 @@ fn a_file_from_curseforge_is_put_in_with_the_keyboard_alone(cx: &mut TestAppCont
     assert_eq!(run.changes(), [["put a.jar"]]);
     // The button went with its card: the focus is not lost with it.
     assert!(run.focused(cx, "CurseForge 열기"));
+}
+
+/// The corners, from the upper left clockwise, of the ground that is painted
+/// behind the half of a category that is called `name`.
+fn corners(run: &Run, cx: &mut TestAppContext, name: &str) -> Option<[Pixels; 4]> {
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let half = window.find_by_label(name).bounds();
+        let taken = Background::from(color::RAISED);
+        // A round shape is painted in pieces, of which some are square.
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| {
+                let at = quad.bounds.map(|part| px(part.0 / scale));
+                quad.background == taken && at == half
+            })
+            .map(|quad| {
+                let round = quad.corner_radii.map(|part| px(part.0 / scale));
+                [
+                    round.top_left,
+                    round.top_right,
+                    round.bottom_right,
+                    round.bottom_left,
+                ]
+            })
+            .reduce(|one, other| std::array::from_fn(|at| one[at].max(other[at])))
+    })
+}
+
+/// A half of a category that has a ground of its own has the round corners of
+/// the whole piece, and none where it lies against the other half.
+#[gpui_kit::test]
+fn the_ground_of_a_half_of_a_category_has_the_corners_of_the_piece(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let (round, flat) = (radius::CHIP, px(0.));
+    assert_eq!(corners(&run, cx, "모험"), None, "none is taken");
+
+    run.click(cx, "모험");
+    assert_eq!(corners(&run, cx, "모험"), Some([round, flat, flat, round]));
+    assert_eq!(corners(&run, cx, "모험 빼고 보기"), None);
+
+    run.click(cx, "모험 빼고 보기");
+    assert_eq!(
+        corners(&run, cx, "모험 빼고 보기"),
+        Some([flat, round, round, flat])
+    );
+    assert_eq!(corners(&run, cx, "모험"), None);
+}
+
+/// The mockup with its servers off and no downloads: only the contents can be
+/// what something waits for.
+fn still(cx: &mut TestAppContext) -> Run {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_jobs(Vec::new());
+    shown(cx, backend)
+}
+
+fn held(run: &Run, cx: &mut TestAppContext) -> (Option<&'static str>, Option<&'static str>) {
+    cx.update(|cx| {
+        let model = run.model.read(cx);
+        (model.holds_update(cx), model.holds_places(cx))
+    })
+}
+
+const FOR_UPDATE: &str = "하던 일이 끝나면 바꿉니다";
+const FOR_PLACES: &str = "하던 일이 끝나면 바꿀 수 있습니다";
+
+fn overview(run: &Run, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Overview, cx))
+    });
+    cx.run_until_parked();
+}
+
+/// The yes is for the folders that were there when it was asked, also if the
+/// list has been read since.
+#[gpui_kit::test]
+fn a_world_that_became_another_while_asked_is_not_deleted(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.worlds_tab(cx);
+    run.click(cx, "하늘섬 메뉴");
+    run.click(cx, "삭제");
+    // Another world by the same name, and the page reads it.
+    let listed = || gpui_kit::block_on(run.backend.worlds(OAK)).unwrap();
+    let mut others = listed();
+    others[1].ids = vec![FolderId::stand_in(u64::MAX)];
+    let sized = others.into_iter().map(|world| (world, 1 << 20));
+    run.backend.set_worlds(OAK, sized.collect());
+    run.backend.tell_contents_changed();
+    cx.run_until_parked();
+    run.answer(cx, "휴지통으로 보내기");
+
+    assert_eq!(listed().len(), 2, "nothing is deleted");
+    assert!(run.shows(cx, "월드를 삭제하지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_change_of_the_contents_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.backend.hold_content_changes();
+    run.click(cx, "LuckPerms 업데이트");
+    // Also from another page: the change goes on.
+    overview(&run, cx);
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (None, None));
+}
+
+#[gpui_kit::test]
+fn taking_a_change_back_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.click(cx, "LuckPerms 업데이트");
+    run.backend.hold_content_changes();
+    run.click(cx, "되돌리기");
+    overview(&run, cx);
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (None, None));
+}
+
+/// As offered where a start failed, with no page of contents in front.
+#[gpui_kit::test]
+fn taking_back_after_a_failed_start_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.click(cx, "LuckPerms 업데이트");
+    overview(&run, cx);
+    run.backend.set_content_failed_after(OAK, true);
+    let change = gpui_kit::block_on(run.backend.content_failed_after(OAK)).expect("a change");
+    run.backend.hold_content_changes();
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.take_back_change(OAK, change, cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(held(&run, cx), (None, None));
+}
+
+#[gpui_kit::test]
+fn giving_up_what_waits_holds_the_update_and_the_move(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.set_jobs(Vec::new());
+    run.click(cx, "LuckPerms 업데이트");
+    run.click(cx, "끄기");
+    run.answer(cx, "끄기");
+    run.backend
+        .fail_next_start(StartError::Other(Error::NoRoom { need: 1, free: 0 }));
+    run.click(cx, "켜기");
+    run.backend.hold_content_changes();
+    run.answer(cx, "바꾸지 않고 켜기");
+    overview(&run, cx);
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
+    assert_eq!(run.count(&Call::Start(OAK.into(), false)), 1);
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(run.count(&Call::Start(OAK.into(), false)), 2);
+}
+
+/// The close of the window waits once, for the press: the window goes at once,
+/// and the app once the change is through.
+#[gpui_kit::test]
+fn the_window_closed_on_a_change_of_the_contents_waits_for_it(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.backend.hold_content_changes();
+    run.click(cx, "LuckPerms 업데이트");
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| run.model.read(cx).window()).is_none());
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn the_app_is_not_closed_on_a_change_of_the_contents(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.backend.hold_content_changes();
+    run.click(cx, "LuckPerms 업데이트");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert!(run.shows(cx, "서버의 파일을 바꾸는 중"));
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn the_cards_of_received_files_stand_as_far_apart_as_cards_do(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["ShopKeeper-4.0.jar", "Homes-2.1.jar"]);
+    let gaps = run.step(cx, |window, _| common::card_gaps(window));
+    assert!(gaps.len() >= 2, "{gaps:?}");
+    let cards = mcsm_ui::tokens::size::CARD_GAP;
+    assert!(gaps.iter().all(|gap| *gap == cards), "{gaps:?}");
+}
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    let blue = run.step(cx, |window, _| {
+        ["켜기", "플러그인 찾기"].map(|name| common::is_blue(window, name))
+    });
+    assert_eq!(blue, [false, true]);
+}
+
+#[gpui_kit::test]
+fn on_the_worlds_the_blue_button_is_the_one_that_starts_the_server(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    run.worlds_tab(cx);
+    // The tab has none of its own.
+    let blue = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            ["켜기", "월드 넣기"].map(|name| common::is_blue(window, name))
+        })
+    };
+    assert_eq!(blue(cx), [true, false]);
+    run.click(cx, "플러그인");
+    assert!(!run.step(cx, |window, _| common::is_blue(window, "켜기")));
+}
+
+#[gpui_kit::test]
+fn the_source_switch_stands_at_the_same_place_on_the_page_of_modpacks(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let place = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds())
+    };
+    let here = place(cx);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::AddServer, cx))
+    });
+    cx.run_until_parked();
+    run.click(cx, "모드팩");
+    assert_eq!(place(cx), here);
+}
+
+const LOOKING: &str = "찾는 중";
+const FETCHING: &str = "더 가져오는 중";
+
+#[gpui_kit::test]
+fn a_search_under_way_is_told_and_what_was_found_before_cannot_be_chosen(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    assert!(!run.has(cx, LOOKING));
+    run.backend.hold_content_searches();
+    run.type_into(cx, "플러그인 이름으로 찾기", "blue");
+    run.wait(cx, Duration::from_millis(400));
+    assert!(run.has(cx, LOOKING));
+    // The count of the search before is not said of this one.
+    assert!(!run.has(cx, "4개"));
+    assert!(run.disabled(cx, "BlueMap 넣기"));
+    run.click(cx, "BlueMap 넣기");
+    // Nor by the keyboard.
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "enter");
+    assert!(run.changes().is_empty());
+
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, LOOKING));
+    assert!(!run.disabled(cx, "BlueMap 넣기"));
+}
+
+#[gpui_kit::test]
+fn the_first_search_and_the_next_page_are_told_while_they_are_fetched(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let many = (0..25).map(|n| hit(&format!("P{n:02}"), None)).collect();
+    backend.set_content_results(Kind::Plugin, many);
+    backend.hold_content_searches();
+    let run = finding_with(cx, backend);
+    assert!(run.has(cx, LOOKING));
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, LOOKING) && !run.has(cx, FETCHING));
+
+    run.backend.hold_content_searches();
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "end");
+    assert_eq!(run.searched().offset, 20);
+    assert!(run.has(cx, FETCHING));
+    // What is there is of this search, and can be chosen.
+    assert!(!run.disabled(cx, "P19 넣기"));
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, FETCHING));
+}
+
+#[gpui_kit::test]
+fn the_notice_of_what_was_done_lies_over_no_line(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.resize(cx, 940., 600.);
+    let low = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().bottom())
+    };
+    let before = low(cx, "content-card");
+    run.click(cx, "모두 업데이트");
+    assert!(run.has(cx, "3개를 업데이트했습니다"));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    let card = low(cx, "content-card");
+    assert!(card <= notice.top(), "{card:?} {notice:?}");
+
+    // The room is given back with the notice.
+    run.wait(cx, motion::TOAST + Duration::from_millis(500));
+    assert!(!run.has(cx, "3개를 업데이트했습니다"));
+    assert_eq!(low(cx, "content-card"), before);
+}
+
+#[gpui_kit::test]
+fn a_notice_of_several_lines_lies_over_no_line_either(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.resize(cx, 940., 600.);
+    let low = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find("content-card").bounds().bottom()
+        })
+    };
+    let before = low(cx);
+    let long = "함께 넣은 라이브러리 이름이 아주 긴 모드, ".repeat(6);
+    run.step(cx, |window, cx| mcsm_ui::toast(long).show(window, cx));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    assert!(notice.size.height > px(60.), "{notice:?}");
+    let card = low(cx);
+    assert!(card <= notice.top(), "{card:?} {notice:?}");
+
+    run.wait(cx, motion::TOAST + Duration::from_millis(500));
+    assert_eq!(low(cx), before);
+}
+
+#[gpui_kit::test]
+fn the_notice_lies_over_no_result_that_was_found(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.resize(cx, 940., 600.);
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.shows(cx, "BlueMap를 넣었습니다"));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    for part in ["found-list", "found-filters"] {
+        let low = run.step(cx, |window, _| window.find(part).bounds().bottom());
+        assert!(low <= notice.top(), "{part}: {low:?} {notice:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_name_of_a_result_opens_its_page_and_adds_nothing(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    // By the keyboard: from the list, the name of its line comes first.
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "tab");
+    assert!(run.focused(cx, "BlueMap Modrinth에서 보기"));
+    run.press(cx, "enter");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://modrinth.com/plugin/bluemap")
+    );
+    // And [넣기] after it.
+    run.press(cx, "tab");
+    assert!(run.focused(cx, "BlueMap 넣기"));
+
+    run.click(cx, "ViaVersion Modrinth에서 보기");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://modrinth.com/plugin/viaversion")
+    );
+    assert!(run.changes().is_empty());
+}
+
+#[gpui_kit::test]
+fn nothing_found_can_be_chosen_once_other_words_stand_in_the_field(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let field = "플러그인 이름으로 찾기";
+    run.type_into(cx, field, "blue");
+    // Before the search of these words is made.
+    assert_eq!(run.searched().text, "");
+    assert!(run.disabled(cx, "BlueMap 넣기"));
+    run.click(cx, "BlueMap 넣기");
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "enter");
+    assert!(run.changes().is_empty());
+
+    // The words that were searched stand there again: none.
+    run.step(cx, |window, cx| {
+        let id = window.find_by_label(field).path().last().unwrap().clone();
+        window.click(id, cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+    assert_eq!(run.searched().text, "");
+    assert!(!run.disabled(cx, "BlueMap 넣기"));
+
+    // An answer of words that are gone by then opens nothing.
+    run.backend.hold_content_searches();
+    run.type_into(cx, field, "blue");
+    run.wait(cx, Duration::from_millis(400));
+    run.type_into(cx, field, "bluemap");
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(run.disabled(cx, "BlueMap 넣기"));
+    run.wait(cx, Duration::from_millis(400));
+    assert!(!run.disabled(cx, "BlueMap 넣기"));
+}
+
+#[gpui_kit::test]
+fn what_curseforge_has_going_stays_while_modrinth_is_looked_at(cx: &mut TestAppContext) {
+    let minutes = |m: u64| Duration::from_secs(m * 60);
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar"]);
+    run.click(cx, "Modrinth");
+    assert_eq!(run.backend.watching(), 1);
+    assert!(!run.has(cx, "a.jar 넣기"));
+    // What comes meanwhile is seen too.
+    run.came(cx, &["a.jar", "b.jar"]);
+    run.click(cx, "CurseForge");
+    assert!(run.has(cx, "a.jar 넣기") && run.has(cx, "b.jar 넣기"));
+    assert_eq!(run.backend.watches_begun(), 1);
+
+    // The time ends as before, and what came stays.
+    run.click(cx, "Modrinth");
+    run.wait(cx, minutes(30));
+    assert_eq!(run.backend.watching(), 0);
+    // A file that is deleted meanwhile is not offered on the way back.
+    run.backend.remove_download("b.jar");
+    run.click(cx, "CurseForge");
+    assert!(run.has(cx, "a.jar 넣기"));
+    assert!(!run.has(cx, "b.jar 넣기"));
+
+    // Leaving the page ends all of it, whichever side is in front.
+    run.click(cx, "CurseForge 열기");
+    run.click(cx, "Modrinth");
+    run.click(cx, "현황");
+    assert_eq!(run.backend.watching(), 0);
+    run.click(cx, "콘텐츠");
+    run.click(cx, "CurseForge");
+    assert!(!run.has(cx, "a.jar 넣기"));
 }

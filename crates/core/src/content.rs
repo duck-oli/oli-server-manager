@@ -32,7 +32,7 @@ use crate::store::{Store, read_json, write_json};
 
 #[doc(hidden)]
 pub use change::folder_id;
-pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
+pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Seen, Told, Why};
 pub(crate) use change::{Copied, copy_notes, drop_notes};
 pub use list::sha512_of;
 pub(crate) use list::{Mods, Running, written};
@@ -578,9 +578,66 @@ impl Contents {
         self.changed.subscribe()
     }
 
-    /// Drops what is noted of a server that is no longer listed.
-    pub fn forget(&self, id: &str) {
+    /// Notes that a server is taken off the list. Its folder stays, and so
+    /// does what the app noted of its contents, what waits, the files that
+    /// were kept and what the host chose of it for friends, for as long as kept
+    /// files are: the folder that is added again has them. [`Self::expire`]
+    /// drops them then. Only who came to it and waits is forgotten at once.
+    pub fn unlist(&self, id: &str) {
         let _writing = lock(&self.writing);
+        lock(&self.servers).remove(id);
+        if let Some(mark) = self.unlisted_mark(id) {
+            let made = mark.parent().map_or(Ok(()), std::fs::create_dir_all);
+            // Not empty: writing nothing over nothing keeps the time it had.
+            if let Err(error) = made.and_then(|()| std::fs::write(mark, id)) {
+                // Then what is noted stays, which loses nothing.
+                tracing::warn!(server = id, "cannot mark what is kept: {:?}", error.kind());
+            }
+        }
+        let forgotten = Friends::at(&self.state).forget_asked(id);
+        self.warn_of_friends(id, forgotten);
+        self.tell();
+    }
+
+    /// The file whose time says since when a server is off the list.
+    fn unlisted_mark(&self, id: &str) -> Option<PathBuf> {
+        let name = format!("{id}.unlisted");
+        is_file_name(&name).then(|| self.state.join("content").join(name))
+    }
+
+    /// The servers that are marked as taken off the list, each with its mark.
+    fn unlisted(&self) -> Vec<(String, PathBuf)> {
+        let entries = std::fs::read_dir(self.state.join("content"));
+        let entries = entries.into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let id = name.strip_suffix(".unlisted")?.to_string();
+                Some((id, entry.path()))
+            })
+            .collect()
+    }
+
+    /// Drops what is noted of a server that is no longer listed, as of one
+    /// that was moved to the Recycle Bin.
+    pub fn forget(&self, id: &str) {
+        let writing = lock(&self.writing);
+        self.forget_held(&writing, id);
+        // And what the host chose of it for friends.
+        let forgotten = Friends::at(&self.state).forget(id);
+        self.warn_of_friends(id, forgotten);
+    }
+
+    fn warn_of_friends(&self, id: &str, forgotten: crate::Result<()>) {
+        if let Err(error) = forgotten {
+            let why = kind_of(&error);
+            tracing::warn!(server = id, "what friends get is not forgotten: {why}");
+        }
+    }
+
+    /// [`Self::forget`] for whoever holds the turn to write, but for what the
+    /// host chose for friends: that has locks of its own.
+    fn forget_held(&self, _writing: &MutexGuard<'_, ()>, id: &str) {
         lock(&self.servers).remove(id);
         if let Some(file) = self.record_file(id)
             && let Err(error) = std::fs::remove_file(file)
@@ -596,10 +653,8 @@ impl Contents {
             let _ = std::fs::remove_file(file);
         }
         self.forget_changes(id);
-        // And what the host chose of it for friends.
-        if let Err(error) = Friends::at(&self.state).forget(id) {
-            let why = kind_of(&error);
-            tracing::warn!(server = id, "what friends get is not forgotten: {why}");
+        if let Some(mark) = self.unlisted_mark(id) {
+            let _ = std::fs::remove_file(mark);
         }
         self.tell();
     }
@@ -689,12 +744,17 @@ impl Contents {
     }
 
     /// What is noted of the contents of a server, as a whole backup that is
-    /// made now holds it.
+    /// made now holds it. `None` while that cannot be read: the empty record
+    /// that stands in for it would be put back over it.
     pub(crate) fn carried(&self, id: &str) -> Option<Vec<u8>> {
+        let record = self.record_read(id).inspect_err(|error| {
+            let why = kind_of(error);
+            tracing::warn!(server = id, "the record of content is not read: {why}");
+        });
         let said = Carried {
             schema: 1,
             server: id.to_string(),
-            record: self.record_now(id),
+            record: record.ok()?,
         };
         serde_json::to_vec(&said).ok()
     }

@@ -124,7 +124,7 @@ impl Shell {
             return div()
                 .flex()
                 .justify_center()
-                .py(size::HOME_EMPTY_PAD_Y)
+                .py(size::FOUND_NONE_PAD_Y)
                 .text_color(color::DIM)
                 .child(said(
                     "contents-none",

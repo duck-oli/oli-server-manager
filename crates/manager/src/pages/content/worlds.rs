@@ -35,6 +35,7 @@ use crate::{
     app::{WAITS, Wanted},
     messages::{Notice, explain, explain_open_entry, kind_of},
     open::Place,
+    pages::nothing_yet,
     shell::line,
 };
 
@@ -312,26 +313,37 @@ impl ContentPage {
         let Some(server) = self.server.clone() else {
             return;
         };
+        // As it is now: the yes is for these folders, whatever the list has by
+        // the time it comes.
+        let Some(world) = self.worlds.world(&name).cloned() else {
+            return;
+        };
         let page = cx.entity().downgrade();
-        dialog(format!("'{name}' 월드를 삭제할까요?"))
-            .careful_action("삭제", BtnStyle::Primary, move |window, cx| {
-                let _ = page.update(cx, |page, cx| {
-                    if page.server.as_ref() == Some(&server) {
-                        page.trash_world(name.clone(), window, cx);
-                    }
-                });
-                true
-            })
+        // It goes to the Recycle Bin: no loss, so not in the colour of one.
+        dialog(format!("'{name}' 월드를 휴지통으로 보낼까요?"))
+            .careful_action(
+                "휴지통으로 보내기",
+                BtnStyle::Primary,
+                move |window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        if page.server.as_ref() == Some(&server) {
+                            page.trash_world(world.clone(), window, cx);
+                        }
+                    });
+                    true
+                },
+            )
             .open(window, cx);
     }
 
-    fn trash_world(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn trash_world(&mut self, world: World, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
+        let name = world.name.clone();
         let trashed = self
             .model
-            .update(cx, |model, cx| model.trash_world(&server, &name, cx));
+            .update(cx, |model, cx| model.trash_world(&server, world, cx));
         cx.spawn_in(window, async move |page, cx| {
             let trashed = trashed.await;
             let _ = page.update_in(cx, |page, window, cx| {
@@ -649,14 +661,7 @@ impl ContentPage {
         };
         let count = list.len();
         if count == 0 {
-            return div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .py(size::CONTENT_CARD_PAD_LEFT)
-                .text_color(color::DIM)
-                .child(line("content-none", "월드가 없습니다"))
-                .into_any_element();
+            return nothing_yet("content-none", "월드가 없습니다", []).into_any_element();
         }
         let rows = uniform_list(
             "world-rows",
@@ -689,10 +694,13 @@ impl ContentPage {
             room > px(0.) && (top + size::CONTENT_ROW <= px(0.) || top >= room)
         };
         let area = card()
+            .id("world-card")
+            .test_support()
             .relative()
             .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
+            .pr(size::BAR_ROOM)
             .child(list)
             .when(marked, |this| {
                 let mark = focus_mark(&self.focus, radius::CARD, window);

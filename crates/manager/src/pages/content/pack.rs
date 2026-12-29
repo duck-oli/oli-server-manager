@@ -21,7 +21,7 @@ use mcsm_ui::{
     BtnStyle, IconName, button, card, context_menu, dialog, icon_button, keyboard_scroll,
     keyed_focus, menu_entry,
     tokens::{StyledText as _, color, motion, radius, size, text as style},
-    with_scrollbar,
+    with_margin_scrollbar, with_scrollbar,
 };
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
@@ -116,12 +116,24 @@ struct Kept {
     /// By the pack that was left: each file by the place it had, with the
     /// name under which it is kept.
     packs: Vec<(String, Vec<(String, String)>)>,
+    /// In the list of everything, each mod that was set aside, on a line of its
+    /// own.
+    mods: Vec<String>,
     others: Vec<(&'static str, String)>,
 }
 
 /// The pack that was left and the place the kept file `name` had.
 fn kept_place(name: &str) -> (&str, &str) {
     name.split_once('/').unwrap_or(("", name))
+}
+
+/// The line of the kept file `name` among those of every update: the pack that
+/// was left, then the place it had, so that no two lines are the same.
+fn kept_line(name: &str) -> String {
+    match kept_place(name) {
+        ("", place) => place.to_string(),
+        (left, place) => format!("{left} · {place}"),
+    }
 }
 
 /// What the last update set aside, or with `all` everything that was kept and
@@ -132,30 +144,40 @@ fn kept_window(pack: &ServerPack, all: bool) -> Kept {
         let place = place.to_ascii_lowercase();
         place.ends_with(".jar") || place.ends_with(".jar.disabled")
     };
-    let (names, others) = match &pack.changed {
-        Some(changed) if !all => {
+    let last = pack.changed.as_ref().filter(|_| !all);
+    let (names, others, mods) = match last {
+        Some(changed) => {
             let mut others = changed_lines(changed);
             others.retain(|(id, _)| *id != "pack-settings");
-            (&pack.kept_last, others)
+            (&pack.kept_last, others, Vec::new())
         }
-        _ => {
+        None => {
             let jars = pack.kept.iter().filter(|name| is_jar(name));
-            let jars: Vec<String> = jars.cloned().collect();
-            let said = format!("모드팩에도 있어 치운 내 파일: {}", file_names(&jars));
-            let others = (!jars.is_empty()).then_some(("pack-mine", said));
-            (&pack.kept, others.into_iter().collect())
+            let mods = jars.map(|name| kept_line(name)).collect();
+            (&pack.kept, Vec::new(), mods)
         }
     };
     let mut packs: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for name in names.iter().filter(|name| !is_jar(name)) {
-        let (left, place) = kept_place(name);
-        let file = (place.to_string(), name.clone());
+        // Among everything each line says for itself which update it is of.
+        let (left, place) = match last {
+            Some(_) => {
+                let (left, place) = kept_place(name);
+                (left, place.to_string())
+            }
+            None => ("", kept_line(name)),
+        };
+        let file = (place, name.clone());
         match packs.last_mut().filter(|(pack, _)| pack == left) {
             Some((_, files)) => files.push(file),
             None => packs.push((left.to_string(), vec![file])),
         }
     }
-    Kept { packs, others }
+    Kept {
+        packs,
+        mods,
+        others,
+    }
 }
 
 impl ContentPage {
@@ -284,7 +306,7 @@ impl ContentPage {
             .py(size::CONTENT_CARD_PAD)
             .pr(size::CONTENT_CARD_PAD)
             .pl(size::CONTENT_CARD_PAD_LEFT)
-            .mb(size::CONTENT_GAP)
+            .mb(size::CARD_GAP)
             .child(
                 div().flex_1().min_w_0().text(style::HEADING).children(
                     changed_lines(changed)
@@ -453,13 +475,17 @@ impl ContentPage {
         let inside = (open && count > 0).then(|| self.inside(kind, window, cx));
         Some(
             card()
+                .id("pack-part")
+                .test_support()
                 .flex()
                 .flex_col()
                 // Its list gives way in a low window, as that below it does.
                 .min_h_0()
                 .px(size::PACK_PAD_X)
+                // Where the bar of its list stands, open or not.
+                .pr(size::BAR_ROOM)
                 .py(size::PACK_PAD_Y)
-                .mb(size::CONTENT_GAP)
+                .mb(size::CARD_GAP)
                 .child(row)
                 .children(inside)
                 .into_any_element(),
@@ -498,11 +524,12 @@ impl ContentPage {
             .child(rows);
         let height = (size::CONTENT_ROW * count as f32).min(size::PACK_INSIDE);
         let _ = window;
-        with_scrollbar(
-            div().size_full().child(list),
+        // The bar stands in the card's room at the right: the lines end where
+        // that of the pack does.
+        with_margin_scrollbar(
+            div().h_full().min_h_0().child(list),
             "pack-bar",
             &self.pack.scroll,
-            Pixels::ZERO,
         )
         .h(height)
         .flex_shrink(1.0)
@@ -640,19 +667,19 @@ impl ContentPage {
         // What an earlier question was answered counts for none after it.
         self.model
             .update(cx, |model, _| model.forget_can_update(&server));
-        let waiting = self.model.read(cx).backend().content_waiting(&server);
+        let waiting = self.model.read(cx).backend().content_waits(&server);
         cx.spawn_in(window, async move |page, cx| {
-            let count = waiting.await;
+            let waits = waiting.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.pack.asking_update = false;
                 // Only over the page it was asked from.
                 if page.server.as_ref() != Some(&server) || !page.shown {
                     return;
                 }
-                match count {
+                match waits.0 {
                     0 => page.open_update(to, window, cx),
-                    count => page.model.update(cx, |model, cx| {
-                        model.ask_update_waits(&server, count, to, cx);
+                    _ => page.model.update(cx, |model, cx| {
+                        model.ask_update_waits(&server, waits, to, cx);
                     }),
                 }
             });
@@ -660,12 +687,21 @@ impl ContentPage {
         .detach();
     }
 
-    /// Asks for the update that waits to be asked about, now that what
-    /// waited for the next start was given up.
+    /// Asks what waits to be asked: for the update, now that what waited for
+    /// the next start was given up, and about the kept files, now that they
+    /// are others than were asked about.
     pub(super) fn ask_wanted_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone().filter(|_| self.shown) else {
             return;
         };
+        if self.model.read(cx).has_forget_wanted(&server)
+            && self
+                .model
+                .update(cx, |model, _| model.take_forget_wanted(&server))
+        {
+            // The files are others now: older ones are told of again.
+            self.ask_forget(server.clone(), true, window, cx);
+        }
         let wanted = self.model.read(cx).has_update_wanted(&server);
         if wanted
             && let Some(to) = self
@@ -804,10 +840,19 @@ impl ContentPage {
         let model = self.model.clone();
         dialog(title)
             .body(move |_, _| {
-                div().text_color(color::DIM).child(line(
-                    "pack-lost",
-                    "업데이트한 뒤 플레이한 내용이 사라집니다. 지금 상태는 먼저 백업합니다.",
-                ))
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .child(warning(
+                        "pack-lost",
+                        "업데이트한 뒤 플레이한 내용이 사라집니다.",
+                    ))
+                    .child(
+                        div()
+                            .text_color(color::DIM)
+                            .child(line("pack-first", "지금 상태는 먼저 백업합니다.")),
+                    )
             })
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
@@ -921,6 +966,7 @@ impl ContentPage {
         };
         let packs = Rc::new(kept.packs);
         let others = Rc::new(kept.others);
+        let mods = Rc::new(kept.mods);
         let body_model = self.model.clone();
         let of = server.clone();
         let (scroll, focus) = (ScrollHandle::new(), cx.focus_handle());
@@ -977,6 +1023,23 @@ impl ContentPage {
                         let rows: Vec<_> = rows.by_ref().take(files.len()).collect();
                         above.into_iter().chain(rows)
                     }))
+                    .children((!mods.is_empty()).then(|| {
+                        div()
+                            .flex_none()
+                            .pt(size::PACK_PAD_Y)
+                            .text_color(color::DIM)
+                            .child(line("pack-mine", "모드팩에도 있어 치운 내 파일"))
+                    }))
+                    .children(mods.iter().enumerate().map(|(ix, said)| {
+                        // Not cut off: two of them differ at the end.
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .min_h(size::PACK_KEPT_ROW)
+                            .text(style::CONSOLE)
+                            .child(line(("pack-mod", ix), said.clone()))
+                    }))
                     .children(others.iter().map(|(id, said)| {
                         div()
                             .flex_none()
@@ -984,15 +1047,17 @@ impl ContentPage {
                             .text_color(color::DIM)
                             .child(line(*id, said.clone()))
                     }));
+                // The bar stands in the margin of the window: the lines end
+                // where the buttons below them do.
                 let list = keyboard_scroll(
-                    list,
+                    list.pr(size::BAR_ROOM),
                     "보관한 파일 목록",
                     radius::CONTROL,
                     &scroll,
                     &focus,
                     window,
                 );
-                with_scrollbar(list, "pack-kept-bar", &scroll, Pixels::ZERO)
+                with_scrollbar(list, "pack-kept-bar", &scroll, Pixels::ZERO).mr(-size::BAR_ROOM)
             })
             .cancel_label("확인")
             .cancel_style(BtnStyle::Primary)
@@ -1006,7 +1071,9 @@ impl ContentPage {
                     let (page, server) = (page.clone(), server.clone());
                     // Once this window has gone.
                     window.defer(cx, move |window, cx| {
-                        let _ = page.update(cx, |page, cx| page.ask_forget(server, window, cx));
+                        let _ = page.update(cx, |page, cx| {
+                            page.ask_forget(server, !all, window, cx);
+                        });
                     });
                     true
                 },
@@ -1016,21 +1083,67 @@ impl ContentPage {
     }
 
     /// Asks before every kept file goes to the Recycle Bin, and says how many.
-    fn ask_forget(&mut self, server: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// `from_last` is asked from the files of the last update alone: that older
+    /// ones go too is then said, with the way to see them all.
+    fn ask_forget(
+        &mut self,
+        server: String,
+        from_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pack) = self.model.read(cx).server_pack(&server) else {
             return;
         };
-        let count = pack.kept.len();
+        // What is asked about is what goes: others are asked about anew.
+        let asked = pack.kept.clone();
+        let older = from_last && asked.iter().any(|name| !pack.kept_last.contains(name));
+        let count = asked.len();
+        if count == 0 {
+            return;
+        }
+        let (model, of) = (self.model.clone(), server.clone());
+        let label = move |cx: &App| {
+            // Not while the pack is changed: what it sets aside was not asked
+            // about.
+            let busy = model
+                .read(cx)
+                .server_pack(&of)
+                .is_some_and(|pack| pack.busy);
+            ("휴지통으로 보내기".into(), !busy)
+        };
         let model = self.model.clone();
-        dialog(format!("보관한 내 파일 {count}개를 휴지통으로 보낼까요?"))
-            .careful_action(
-                "휴지통으로 보내기",
-                BtnStyle::Danger,
-                move |_, cx| {
-                    model.update(cx, |model, cx| model.forget_kept(&server, cx));
-                    true
-                },
-            )
+        let mut question = dialog(format!("보관한 내 파일 {count}개를 휴지통으로 보낼까요?"));
+        if older {
+            let page = cx.entity().downgrade();
+            question = question
+                .body(|_, _| {
+                    div().text_color(color::DIM).child(line(
+                        "pack-older-kept",
+                        "이전 업데이트에서 보관한 파일도 함께 보냅니다.",
+                    ))
+                })
+                .aside(
+                    "지울 파일 보기",
+                    BtnStyle::Secondary,
+                    move |window, cx| {
+                        let page = page.clone();
+                        // Once this window has gone.
+                        window.defer(cx, move |window, cx| {
+                            let _ = page.update(cx, |page, cx| page.show_kept(true, window, cx));
+                        });
+                        true
+                    },
+                );
+        }
+        question
+            // To the Recycle Bin: no loss, so not in the colour of one.
+            .live_action(label, BtnStyle::Primary, move |_, cx| {
+                model.update(cx, |model, cx| {
+                    model.forget_kept(&server, asked.clone(), cx)
+                });
+                true
+            })
             .open(window, cx);
     }
 }

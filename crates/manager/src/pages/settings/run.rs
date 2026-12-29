@@ -25,7 +25,11 @@ use crate::{
     app::{WAITS, Wanted},
     backend::ServerChanges,
     open::Place,
-    pages::memory::{MemoryField, memory_control},
+    pages::{
+        memory::{MemoryField, memory_control},
+        path_line,
+    },
+    server_menu::{Act, sign},
     shell::line,
 };
 
@@ -400,7 +404,7 @@ impl SettingsPage {
         let copy_why = not_copyable(self.model.read(cx), &id);
         let waits = self.model.read(cx).asks_rights(&Wanted::Copy(id.clone()));
         let copy = button("copy-server", "서버 복사", BtnStyle::Secondary)
-            .icon(IconName::Copy)
+            .icon(sign(Act::Copy))
             .disabled(copy_why.is_some())
             .turns(waits, WAITS)
             .when_some(copy_why.clone(), |button, why| button.reason(why))
@@ -436,7 +440,7 @@ impl SettingsPage {
             row(
                 &rows[5],
                 "서버 폴더",
-                std::iter::once(note("server-folder", dir.display().to_string()))
+                std::iter::once(path_line("server-folder", dir.display().to_string()))
                     // Why the server cannot be copied, if it cannot.
                     .chain(copy_why.map(|why| note("copy-note", why)))
                     .collect(),

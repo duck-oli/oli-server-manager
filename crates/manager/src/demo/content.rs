@@ -5,7 +5,7 @@
 mod find;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, MutexGuard, PoisonError},
     time::SystemTime,
 };
@@ -13,7 +13,7 @@ use std::{
 use mcsm_core::{
     Error, Result,
     content::{
-        ChangeId, Done, Edit, From, Item, ItemId, Kind, Newer, Told, Waiting,
+        ChangeId, Done, Edit, From, Item, ItemId, Kind, Left, Newer, Told, Waiting,
         choose::{Choice, Clash, Put},
         modrinth::{Channel, Version},
     },
@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use tokio::sync::watch;
 
-use super::{Call, DemoBackend, Inner};
+use super::{Call, DemoBackend, Inner, ready};
 use crate::backend::{Fut, Settings};
 
 #[derive(Default)]
@@ -38,7 +38,9 @@ pub(super) struct DemoContent {
     held_settings: Option<Vec<watch::Sender<bool>>>,
     held_failed: Option<Vec<watch::Sender<bool>>>,
     /// What the next change and the next taking back answer.
-    change_error: Option<Error>,
+    change_errors: VecDeque<Error>,
+    /// What the next change is said to have left, and where each is.
+    change_left: (Vec<Left>, Vec<ItemId>),
     take_back_error: Option<Error>,
     /// What every choice is said to take along, to clash with and to miss.
     along: Vec<String>,
@@ -448,9 +450,14 @@ impl DemoBackend {
         }
     }
 
-    /// The next change does not work.
+    /// The next change does not work, after those that are told of already.
     pub fn fail_content_change(&self, error: Error) {
-        self.lock().content.change_error = Some(error);
+        self.lock().content.change_errors.push_back(error);
+    }
+
+    /// The next change that is made leaves these, which are at these places.
+    pub fn leave_of_content_change(&self, left: Vec<Left>, at: Vec<ItemId>) {
+        self.lock().content.change_left = (left, at);
     }
 
     /// The next taking back does not work.
@@ -511,6 +518,14 @@ impl DemoBackend {
         folder.map_or(0, Folder::waiting)
     }
 
+    pub(super) fn waits_of(&self, id: &str) -> (usize, Option<ChangeId>) {
+        let inner = self.lock();
+        let folder = inner.content.folders.get(id);
+        let next = folder.and_then(|folder| folder.next.as_ref());
+        let change = next.map(|next| next.change.clone());
+        (folder.map_or(0, Folder::waiting), change)
+    }
+
     pub(super) fn chosen(&self, id: &str, items: &[ItemId]) -> Fut<Result<Choice>> {
         let chosen = self.choice_of(id, items);
         let inner = self.lock();
@@ -553,6 +568,11 @@ impl DemoBackend {
         })
     }
 
+    /// As if something had changed them that was not asked for here.
+    pub fn tell_contents_changed(&self) {
+        self.lock().content.tell();
+    }
+
     pub(super) fn changed_by(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
         let gate = {
             let inner = self.lock();
@@ -569,7 +589,7 @@ impl DemoBackend {
         let (inner, id) = (self.inner.clone(), id.to_string());
         later(gate, move || {
             let content = &mut locked(&inner).content;
-            if let Some(error) = content.change_error.take() {
+            if let Some(error) = content.change_errors.pop_front() {
                 return Err(error);
             }
             let change = content.next_change();
@@ -591,10 +611,12 @@ impl DemoBackend {
                 }));
             }
             content.tell();
+            let (left, left_at) = std::mem::take(&mut content.change_left);
             Ok(Done {
                 change,
                 told: if off { Told::Now } else { Told::AtNextStart },
-                left: Vec::new(),
+                left,
+                left_at,
             })
         })
     }
@@ -665,14 +687,31 @@ fn take_back(content: &mut DemoContent, id: &str, change: &ChangeId, off: bool) 
 }
 
 impl DemoBackend {
-    pub(super) fn dropped_waiting(&self, id: &str) -> Result<()> {
+    pub(super) fn dropped_waiting(&self, id: &str) -> Fut<Result<()>> {
         self.call(Call::DropContentWaiting(id.to_string()));
-        let content = &mut self.lock().content;
-        if let Some(folder) = content.folders.get_mut(id) {
-            folder.next = None;
+        let gate = {
+            let inner = self.lock();
+            let held = inner.content.held_changes.as_ref();
+            held.map(watch::Sender::subscribe)
+        };
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        later(gate, move || {
+            let content = &mut locked(&inner).content;
+            if let Some(folder) = content.folders.get_mut(&id) {
+                folder.next = None;
+            }
+            content.tell();
+            Ok(())
+        })
+    }
+
+    pub(super) fn dropped_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
+        let waits = self.waits_of(id).1;
+        if waits.is_some() && waits != asked {
+            return ready(Ok(false));
         }
-        content.tell();
-        Ok(())
+        let dropped = self.dropped_waiting(id);
+        Box::pin(async move { dropped.await.map(|()| true) })
     }
 
     pub(super) fn settings_of(&self, id: &str, at: &ItemId) -> Fut<Result<Option<Settings>>> {

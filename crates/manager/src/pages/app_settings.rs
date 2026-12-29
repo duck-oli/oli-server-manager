@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Pixels, Point, Render, Role, ScrollHandle, SharedString,
+    ParentElement as _, PathPromptOptions, Point, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
@@ -24,7 +24,7 @@ use mcsm_ui::{
     bar::format_size,
     button, card, radio_rows, segmented, side_list,
     tokens::{StyledText as _, color, size, text},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 mod cards;
@@ -36,7 +36,7 @@ use crate::{
     backend::{Fut, ParentFolder},
     messages::{Notice, explain, kind_of},
     open::OpenError,
-    pages::{OWN_FOLDER, said_of_locked, update},
+    pages::{OWN_FOLDER, path_line, said_of_locked, update},
     shell::line,
 };
 
@@ -399,9 +399,7 @@ impl AppSettingsPage {
             ),
         };
         let kept = self.model.read(cx).kept_in(kind);
-        let dir = kept
-            .and_then(|kept| kept.chosen.as_ref())
-            .map_or_else(|| OWN_PLACE.to_string(), |dir| dir.display().to_string());
+        let chosen = kept.and_then(|kept| kept.chosen.as_ref());
         let wrong = kept.and_then(|kept| kept.wrong.as_ref());
         let wrong = wrong.map(|wrong| format!("{} {}", wrong.what, wrong.fix));
         let waits = self.model.read(cx).asks_rights(&Wanted::Place(kind));
@@ -413,7 +411,10 @@ impl AppSettingsPage {
         let under = div()
             .flex()
             .flex_col()
-            .child(line(line_id, dir))
+            .child(match chosen {
+                Some(dir) => path_line(line_id, dir.display().to_string()),
+                None => div().child(line(line_id, OWN_PLACE)),
+            })
             .when_some(wrong, |this, wrong| {
                 this.child(div().text_color(color::FAIL).child(line(wrong_id, wrong)))
             });
@@ -462,7 +463,7 @@ impl AppSettingsPage {
         let under = div()
             .flex()
             .flex_col()
-            .child(line("servers-dir", dir))
+            .child(path_line("servers-dir", dir))
             .when_some(warning, |this, (said, shade)| {
                 this.child(div().text_color(shade).child(line("folder-warning", said)))
             });
@@ -561,10 +562,11 @@ impl AppSettingsPage {
         let page = cx.entity().downgrade();
         side_list("app-parts", &rows, chosen)
             .name(LIST)
-            .on_select(move |ix, _, cx| {
+            .on_select(move |ix, window, cx| {
                 let _ = page.update(cx, |page, cx| {
                     if let Some((part, _)) = PARTS.get(ix) {
                         page.show_part(*part, cx);
+                        page.resume_limit(window, cx);
                     }
                 });
             })
@@ -713,7 +715,7 @@ impl Render for AppSettingsPage {
                             .child(card)
                     },
                 ));
-        let cards = with_scrollbar(cards, "app-settings-bar", &self.scroll, Pixels::ZERO);
+        let cards = with_margin_scrollbar(cards, "app-settings-bar", &self.scroll);
         let list = div()
             .flex_none()
             .w(size::SIDE_WIDTH_APP)
