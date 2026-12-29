@@ -76,6 +76,11 @@ pub mod color {
     pub const SELECTION: Rgba = fade(BAR, 0.4);
     pub const CLEAR: Rgba = fade(MAIN, 0.);
 
+    /// The empty part of a ring drawn in `front`, on a button.
+    pub const fn track(front: Rgba) -> Rgba {
+        fade(front, 0.3)
+    }
+
     /// Server icons, in the order the servers were made. Letters on them are
     /// `NAV`.
     pub const SERVER_TILES: [Rgba; 5] = [
@@ -302,6 +307,11 @@ pub mod size {
     /// while it waits.
     pub const SPINNER: Pixels = px(16.);
     pub const SPINNER_LINE: Pixels = px(2.);
+    /// The ring on a button that has no sign whose place it could take, and
+    /// between it and the words. It is paid for from the sides of the button,
+    /// which keeps its width.
+    pub const BUTTON_RING: Pixels = px(12.);
+    pub const BUTTON_RING_GAP: Pixels = px(4.);
 
     /// A line in the list of files, and the room in it: at its ends, between
     /// its columns, and between a name and what is said next to it.

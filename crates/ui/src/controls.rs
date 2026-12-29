@@ -297,7 +297,20 @@ impl RenderOnce for Btn {
             (size::CONTROL, size::CONTROL_PAD, radius::CONTROL)
         };
 
-        let disabled = self.disabled || self.turns.is_some();
+        // A button whose press is waited for takes no other one, and is not
+        // paled: its ring is to be seen.
+        let waits = self.turns.is_some();
+        let disabled = self.disabled || waits;
+        let hover = if waits { background } else { hover };
+        // The ring takes the place of the sign. Where there is none, it and
+        // its gap are paid for from the sides, so that the width stays.
+        let (ring_side, padding, gap) = if waits && self.icon.is_none() {
+            let paid = (size::BUTTON_RING + size::BUTTON_RING_GAP) / 2.;
+            (size::BUTTON_RING, padding - paid, size::BUTTON_RING_GAP)
+        } else {
+            (size::ICON, padding, size::CONTROL_GAP)
+        };
+        let sign = self.icon.filter(|_| !waits);
 
         Button::new(self.id)
             .track_focus(&focus)
@@ -316,7 +329,7 @@ impl RenderOnce for Btn {
             .flex_none()
             .h(height)
             .px(padding)
-            .gap(size::CONTROL_GAP)
+            .gap(gap)
             .rounded(corner)
             .bg(if self.selected { hover } else { background })
             .text(style)
@@ -324,7 +337,9 @@ impl RenderOnce for Btn {
             .whitespace_nowrap()
             .hover(move |style| style.bg(hover))
             .map(|this| {
-                if disabled {
+                if waits {
+                    this
+                } else if disabled {
                     this.opacity(tokens::DISABLED_OPACITY)
                 } else {
                     this.cursor_pointer()
@@ -335,8 +350,11 @@ impl RenderOnce for Btn {
                 this.aria_description(reason)
                     .tooltip(move |window, cx| tip(shown.clone(), window, cx))
             })
-            .children(self.turns.map(|name| turning("turning", name)))
-            .children(self.icon.map(|name| icon(name, size::ICON, front)))
+            .children(
+                self.turns
+                    .map(|name| turning("turning", name).on_button(ring_side, front)),
+            )
+            .children(sign.map(|name| icon(name, size::ICON, front)))
             .child(self.label.clone().test_text(self.label))
             .children(focus_mark(&focus, corner, window))
             .when_some(self.on_click, |this, handler| {

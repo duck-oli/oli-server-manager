@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Background, Bounds, Context, ElementId,
     InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Rgba,
     Role, ScrollDelta, Styled as _, TestAppContext, TestSupportExt as _, VisualTestContext, Window,
@@ -315,6 +315,54 @@ fn disabled_button_ignores_click(cx: &mut TestAppContext) {
     disabled.set(false);
     step(cx, window, |window, cx| window.click("save", cx));
     assert_eq!(seen.get(), 1);
+}
+
+#[gpui_kit::test]
+fn a_button_whose_press_is_waited_for_keeps_its_width_and_its_colour(cx: &mut TestAppContext) {
+    let waits = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let waits = waits.clone();
+        move |_, _| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(10.))
+                .child(
+                    button("plain", "서버 만들기", BtnStyle::Primary).turns(waits.get(), "가"),
+                )
+                .child(
+                    button("iconed", "켜기", BtnStyle::Primary)
+                        .icon(IconName::Power)
+                        .turns(waits.get(), "나"),
+                )
+        }
+    });
+    let bounds = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            ["plain", "iconed"].map(|id| window.find(id).bounds())
+        })
+    };
+    let before = bounds(cx);
+    waits.set(true);
+    let after = bounds(cx);
+    assert_eq!(after, before);
+    step(cx, window, |window, _| {
+        for (button, ring) in before.into_iter().zip(["가", "나"]) {
+            let ring = window.find_by_label(ring).bounds();
+            assert!(button.contains(&ring.origin), "{ring:?} {button:?}");
+            assert!(button.contains(&ring.bottom_right()), "{ring:?} {button:?}");
+        }
+        // Not paled as a button is that cannot be used.
+        let accent = Background::from(color::ACCENT);
+        let scale = window.scale_factor();
+        for button in before {
+            assert!(window.painted_quads().iter().any(|quad| {
+                let middle = quad.bounds.center().map(|part| px(part.0 / scale));
+                quad.background == accent && button.contains(&middle)
+            }));
+        }
+    });
 }
 
 #[gpui_kit::test]

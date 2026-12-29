@@ -4,7 +4,7 @@ use std::{f32::consts::TAU, rc::Rc, time::Instant};
 
 use gpui_kit::{
     App, Bounds, ClickEvent, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    Path, PathBuilder, Pixels, Point, RenderOnce, Role, SharedString,
+    Path, PathBuilder, Pixels, Point, RenderOnce, Rgba, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::{Button, Selectable, Transition, transition},
     canvas, div, point,
@@ -190,6 +190,7 @@ impl RenderOnce for ProgressRing {
                                 arc,
                                 size::RING + size::RING_LINE,
                                 size::RING_LINE,
+                                [color::BAR, color::OVER],
                                 window,
                             )
                         },
@@ -225,25 +226,39 @@ impl RenderOnce for ProgressRing {
 /// A small ring that turns, for a button whose work is under way. Where
 /// animations are turned off it stands still.
 pub fn spinner() -> impl IntoElement {
-    Spinner
+    Spinner::default()
 }
 
 #[derive(IntoElement)]
-struct Spinner;
+struct Spinner {
+    side: Pixels,
+    /// The filled part and what it fills.
+    colors: [Rgba; 2],
+}
+
+impl Default for Spinner {
+    fn default() -> Self {
+        Self {
+            side: size::SPINNER,
+            colors: [color::BAR, color::OVER],
+        }
+    }
+}
 
 impl RenderOnce for Spinner {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let arc = ring_arc(RingState::Unknown, window, cx);
+        let Self { side, colors } = self;
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 if let Some(arc) = arc {
-                    paint(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
+                    paint(bounds, arc, side, size::SPINNER_LINE, colors, window);
                 }
             },
         )
         .flex_none()
-        .size(size::SPINNER)
+        .size(side)
     }
 }
 
@@ -253,6 +268,7 @@ impl RenderOnce for Spinner {
 pub struct Turning {
     id: ElementId,
     name: SharedString,
+    spinner: Spinner,
 }
 
 /// `name` says what goes on.
@@ -260,6 +276,18 @@ pub fn turning(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Turni
     Turning {
         id: id.into(),
         name: name.into(),
+        spinner: Spinner::default(),
+    }
+}
+
+impl Turning {
+    /// On a button: `side` wide and in the color of its words.
+    pub(crate) fn on_button(mut self, side: Pixels, front: Rgba) -> Self {
+        self.spinner = Spinner {
+            side,
+            colors: [front, color::track(front)],
+        };
+        self
     }
 }
 
@@ -271,18 +299,25 @@ impl RenderOnce for Turning {
             .role(Role::ProgressIndicator)
             .aria_label(self.name)
             .flex_none()
-            .size(size::SPINNER)
-            .child(spinner())
+            .size(self.spinner.side)
+            .child(self.spinner)
     }
 }
 
 /// The empty ring and on it the filled part, `side` wide with the line.
-fn paint(bounds: Bounds<Pixels>, arc: RingArc, side: Pixels, line: Pixels, window: &mut Window) {
+fn paint(
+    bounds: Bounds<Pixels>,
+    arc: RingArc,
+    side: Pixels,
+    line: Pixels,
+    [filled, empty]: [Rgba; 2],
+    window: &mut Window,
+) {
     let full = RingArc {
         start: 0.,
         sweep: 1.,
     };
-    for (arc, color) in [(full, color::OVER), (arc, color::BAR)] {
+    for (arc, color) in [(full, empty), (arc, filled)] {
         if let Some(path) = arc_path(bounds.center(), arc, side, line) {
             window.paint_path(path, color);
         }
