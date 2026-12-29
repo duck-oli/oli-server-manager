@@ -113,10 +113,7 @@ async fn trial(game: &str, paths: &Paths, account: &Account) {
         minecraft: paths.minecraft.clone(),
         tmp: paths.tmp.clone(),
         notes: paths.state.join("loaders"),
-        outside: Arc::new(Web {
-            http: Arc::new(http),
-            java: Arc::new(JavaStore::new(&core)),
-        }),
+        outside: Arc::new(Web::new(Arc::new(http), Arc::new(JavaStore::new(&core)))),
         tx,
         cancel: CancellationToken::new(),
         seen: Arc::default(),

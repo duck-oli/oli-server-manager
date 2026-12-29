@@ -116,10 +116,10 @@ async fn java_finds_the_main_class_of_each_version_and_loader() {
     assert!(made.unwrap().success());
 
     let paths = mcsm_core::paths::Paths::with_roots(&root.join("home"), &root.join("local"));
-    let outside = Arc::new(Web {
-        http: Arc::new(Http::new(&paths).unwrap()),
-        java: Arc::new(JavaStore::new(&paths)),
-    });
+    let outside = Arc::new(Web::new(
+        Arc::new(Http::new(&paths).unwrap()),
+        Arc::new(JavaStore::new(&paths)),
+    ));
     let (forge, neo) = (Some(LoaderKind::Forge), Some(LoaderKind::NeoForge));
     let (fabric, quilt) = (Some(LoaderKind::Fabric), Some(LoaderKind::Quilt));
     let cases = [

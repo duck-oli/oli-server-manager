@@ -64,17 +64,15 @@ async fn world() -> World {
     let there = list.wait_for(|list| matches!(list[0].reach, Reach::There { .. }));
     timeout(LONG, there).await.unwrap().unwrap();
     let core = paths.core();
-    let web = Web {
-        http: Arc::new(Http::new(&core).unwrap()),
-        java: Arc::new(JavaStore::new(&core)),
-    };
+    let http = Arc::new(Http::new(&core).unwrap());
+    let web = Web::new(http.clone(), Arc::new(JavaStore::new(&core)));
     World {
         hands: Real {
             // Nobody is at that port.
             account: Arc::new(Account::open(&paths.state, Ends::local(1))),
             friends: managers.friends(),
-            http: web.http.clone(),
-            modrinth: Arc::new(Modrinth::at(web.http.clone(), "http://127.0.0.1:1".into())),
+            http: http.clone(),
+            modrinth: Arc::new(Modrinth::at(http.clone(), "http://127.0.0.1:1".into())),
             icons: Arc::default(),
             play: Arc::new(Play::with(&paths, Arc::new(web), Home::default())),
             paths,

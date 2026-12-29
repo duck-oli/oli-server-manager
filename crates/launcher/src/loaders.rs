@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use async_trait::async_trait;
 use mcsm_core::http::{Artifact, Fetch, Http};
 use mcsm_core::install::{Progress, Step};
-use mcsm_core::java::{JavaNeed, JavaStore, resolve};
+use mcsm_core::java::{JavaNeed, JavaStore, Prepared, resolve};
 use mcsm_core::model::{JavaChoice, JavaVendor, ServerKind};
 use mcsm_core::provider::{Build, Channel, provider, version_key};
 use mcsm_link::{Loader, LoaderKind, is_file_name, is_url_segment};
@@ -131,12 +131,35 @@ pub trait Outside: Fetch {
     async fn java_size(&self, _major: u32, _cancel: &CancellationToken) -> mcsm_core::Result<u64> {
         Ok(0)
     }
+
+    /// Looks whether that `java.exe` is there and runs, beside other work: what is to be
+    /// fetched for it, [`Outside::java`] knows then without asking. That tells what went
+    /// wrong, too.
+    async fn look_at_java(&self, _major: u32, _cancel: &CancellationToken) {}
 }
 
 /// The publishers themselves, with the Java the app keeps.
 pub struct Web {
-    pub http: Arc<Http>,
-    pub java: Arc<JavaStore>,
+    http: Arc<Http>,
+    java: Arc<JavaStore>,
+    /// The Java that was asked about last, of this major version.
+    asked: Mutex<Option<(u32, Prepared)>>,
+}
+
+impl Web {
+    pub fn new(http: Arc<Http>, java: Arc<JavaStore>) -> Web {
+        Web {
+            http,
+            java,
+            asked: Mutex::default(),
+        }
+    }
+}
+
+/// Whose Java the game of a version that needs this major one runs with.
+fn vendor_of(major: u32) -> JavaVendor {
+    let default = JavaVendor::default();
+    resolve(&JavaChoice::Auto, default, major).unwrap_or(default)
 }
 
 /// About how much making a loader ready downloads, for the friend to know before:
@@ -385,20 +408,38 @@ impl Outside for Web {
         on: OnBytes<'_>,
         cancel: &CancellationToken,
     ) -> mcsm_core::Result<PathBuf> {
-        let default = JavaVendor::default();
-        let vendor = resolve(&JavaChoice::Auto, default, major).unwrap_or(default);
-        let java = self
-            .java
-            .ensure(&self.http, vendor, major, JavaNeed::Run, on, cancel)
-            .await?;
+        let asked = lock(&self.asked).take();
+        let java = match asked.filter(|(of, _)| *of == major) {
+            Some((_, asked)) => self.java.fetch(&self.http, &asked, on, cancel).await?,
+            None => {
+                let (vendor, need) = (vendor_of(major), JavaNeed::Run);
+                let java = &self.java;
+                java.ensure(&self.http, vendor, major, need, on, cancel)
+                    .await?
+            }
+        };
         Ok(java.exe)
     }
 
     async fn java_size(&self, major: u32, cancel: &CancellationToken) -> mcsm_core::Result<u64> {
-        let default = JavaVendor::default();
-        let vendor = resolve(&JavaChoice::Auto, default, major).unwrap_or(default);
-        let need = JavaNeed::Run;
+        let (vendor, need) = (vendor_of(major), JavaNeed::Run);
         let java = self.java.prepare(&self.http, vendor, major, need, cancel);
-        Ok(java.await?.size())
+        let java = java.await?;
+        let size = java.size();
+        // One that is there is still to be looked at.
+        *lock(&self.asked) = java.downloads().then_some((major, java));
+        Ok(size)
+    }
+
+    async fn look_at_java(&self, major: u32, cancel: &CancellationToken) {
+        let is_known = |asked: &(u32, Prepared)| asked.0 == major && asked.1.downloads();
+        if lock(&self.asked).as_ref().is_some_and(is_known) {
+            return;
+        }
+        let (vendor, need) = (vendor_of(major), JavaNeed::Run);
+        let java = self
+            .java
+            .prepare_to_run(&self.http, vendor, major, need, cancel);
+        *lock(&self.asked) = java.await.ok().map(|java| (major, java));
     }
 }

@@ -13,6 +13,8 @@ pub(crate) enum Does {
     Reads,
     /// Something the launcher notes is written.
     Writes,
+    /// It is begun to look at all the files of a game.
+    Looks,
 }
 
 #[cfg(not(test))]
@@ -34,6 +36,13 @@ pub(crate) mod tests {
     pub(crate) fn count(does: Does, path: &Path) {
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
         all.push((does, path.to_path_buf()));
+    }
+
+    /// Whether that was done under `root` since [`taken`] was asked last.
+    pub(crate) fn was(root: &Path, does: Does) -> bool {
+        let all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter()
+            .any(|(one, path)| *one == does && path.starts_with(root))
     }
 
     /// How often each was done under `root` since this was asked last: walks, opens,

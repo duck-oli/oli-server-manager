@@ -1628,10 +1628,10 @@ fn a_link_in_what_an_installer_leaves_is_refused() {
 async fn the_newest_of_the_four_real_loaders_are_made_ready() {
     let root = tempfile::tempdir().unwrap();
     let paths = mcsm_core::paths::Paths::with_roots(root.path(), &root.path().join("local"));
-    let outside = Arc::new(super::Web {
-        http: Arc::new(mcsm_core::http::Http::new(&paths).unwrap()),
-        java: Arc::new(mcsm_core::java::JavaStore::new(&paths)),
-    });
+    let outside = Arc::new(super::Web::new(
+        Arc::new(mcsm_core::http::Http::new(&paths).unwrap()),
+        Arc::new(mcsm_core::java::JavaStore::new(&paths)),
+    ));
     let game = "26.4.1";
     // A jar of the game that is not Mojang's, where the user has theirs: the installers
     // are lent it, have to see that it is wrong, and it stays.
@@ -1771,10 +1771,10 @@ async fn the_real_neoforge_is_mended() {
 async fn mended(kind: LoaderKind) {
     let root = tempfile::tempdir().unwrap();
     let paths = mcsm_core::paths::Paths::with_roots(root.path(), &root.path().join("local"));
-    let outside = Arc::new(super::Web {
-        http: Arc::new(mcsm_core::http::Http::new(&paths).unwrap()),
-        java: Arc::new(mcsm_core::java::JavaStore::new(&paths)),
-    });
+    let outside = Arc::new(super::Web::new(
+        Arc::new(mcsm_core::http::Http::new(&paths).unwrap()),
+        Arc::new(mcsm_core::java::JavaStore::new(&paths)),
+    ));
     let minecraft = root.path().join(".minecraft");
     let aside = |file: &Path| {
         let mut name = file.as_os_str().to_owned();

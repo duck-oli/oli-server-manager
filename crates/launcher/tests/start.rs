@@ -10,12 +10,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use mcsm_core::http::{Artifact, Fetch, Hash};
+use mcsm_core::http::{Artifact, Fetch, Hash, Http};
 use mcsm_core::install::Progress;
+use mcsm_core::java::JavaStore;
 use mcsm_launcher::Error;
 use mcsm_launcher::account::{Player, Session};
 use mcsm_launcher::game::{Home, Launch, Need, Options, Ready, need, ready};
-use mcsm_launcher::loaders::{Job, LoaderVersion, OnBytes, Outside};
+use mcsm_launcher::loaders::{Job, LoaderVersion, OnBytes, Outside, Web};
 use mcsm_launcher::paths::Paths;
 use mcsm_launcher::play::{Play, Wish};
 use mcsm_launcher::start::{Direct, Ended, Start};
@@ -1804,10 +1805,8 @@ mod real {
     async fn fetch(game: &str) {
         let mut world = World::new();
         let paths = mcsm_core::paths::Paths::with_roots(&world.root, &world.root);
-        let web = Web {
-            http: Arc::new(Http::new(&paths).unwrap()),
-            java: Arc::new(JavaStore::new(&paths)),
-        };
+        let http = Arc::new(Http::new(&paths).unwrap());
+        let web = Web::new(http, Arc::new(JavaStore::new(&paths)));
         let mut job = world.job();
         job.outside = Arc::new(NoJava(web));
         let launch = world.launch(game);
@@ -1850,4 +1849,61 @@ mod real {
     async fn the_files_of_26_4_1_are_fetched() {
         fetch("26.4.1").await;
     }
+}
+
+#[tokio::test]
+async fn a_java_that_is_damaged_is_got_anew_before_the_game() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let page = async |at: &str, bytes: Vec<u8>| {
+        let answer = ResponseTemplate::new(200).set_body_bytes(bytes.clone());
+        let mock = Mock::given(path(at)).respond_with(answer);
+        mock.mount(&server).await;
+        json!({
+            "url": format!("{}{at}", server.uri()),
+            "sha1": sha1(&bytes),
+            "size": bytes.len(),
+        })
+    };
+    let exe = page("/java.exe", fs::read(&*JAVA).unwrap()).await;
+    let files = json!({"files": {
+        "bin": {"type": "directory"},
+        "bin/java.exe": {"type": "file", "downloads": {"raw": exe}},
+    }});
+    let files = page("/files.json", files.to_string().into_bytes()).await;
+    let version = json!({"name": "17.0.8", "released": "2023-08-01T00:00:00+00:00"});
+    let all = json!({"windows-x64": {
+        "java-runtime-gamma": [{"manifest": files, "version": version}],
+    }});
+    page("/all.json", all.to_string().into_bytes()).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    let core = paths.core();
+    let store = JavaStore::new(&core).with_sources(
+        &format!("{}/all.json", server.uri()),
+        &format!("{}/no", server.uri()),
+    );
+    let web = Web::new(Arc::new(Http::new(&core).unwrap()), Arc::new(store));
+    let there = core.java.join("mojang-17-jre/bin/java.exe");
+    fs::create_dir_all(there.parent().unwrap()).unwrap();
+    fs::write(&there, "cut short").unwrap();
+    let cancel = CancellationToken::new();
+
+    web.look_at_java(17, &cancel).await;
+    let asked = server.received_requests().await.unwrap().len();
+    assert_eq!(web.java(17, &|_, _| {}, &cancel).await.unwrap(), there);
+
+    assert!(fs::read(&there).unwrap() == fs::read(&*JAVA).unwrap());
+    // What was asked for beside the files is not asked for again.
+    let all = server.received_requests().await.unwrap();
+    let of_list = all.iter().filter(|one| one.url.path() == "/all.json");
+    assert_eq!((asked, of_list.count(), all.len()), (2, 1, 3));
+    // One that runs is asked for at nobody's.
+    web.look_at_java(17, &cancel).await;
+    web.java(17, &|_, _| {}, &cancel).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }

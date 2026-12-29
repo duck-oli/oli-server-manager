@@ -165,12 +165,18 @@ pub(crate) enum Jvm {
 pub async fn need(launch: &Launch, home: &Home, job: &Job) -> Result<Need> {
     let _turn = my_turn(job).await?;
     let plan = Plan::new(launch, home, job, Look::Sizes).await?;
-    let missing = look(&plan, home, job, Look::Sizes).await?;
-    let fetched = || missing.iter().filter(|(_, place)| *place == Place::Nowhere);
     let major = plan.version.java;
     let java = async { Ok(job.outside.java_size(major, &job.cancel).await?) };
+    // Java goes first, as its publisher takes longer than the disk.
+    let (java, missing) = tokio::join!(
+        biased;
+        job.stoppable(java),
+        look(&plan, home, job, Look::Sizes),
+    );
+    let (missing, java) = (missing?, java?);
+    let fetched = || missing.iter().filter(|(_, place)| *place == Place::Nowhere);
     Ok(Need {
-        java: job.stoppable(java).await?,
+        java,
         bytes: fetched().filter_map(|(file, _)| file.size).sum(),
         files: fetched().count(),
     })
@@ -186,13 +192,21 @@ pub async fn ready(launch: &Launch, home: &Home, job: &Job) -> Result<Ready> {
     let plan = Plan::new(launch, home, job, Look::Whole).await?;
     // Told before anything large is fetched for a folder that is of no use.
     let words = plan.words(launch, job)?;
-    let missing = look(&plan, home, job, Look::Whole).await?;
-    let missing = copy_theirs(missing, home, job, &turn).await?;
+    let major = plan.version.java;
+    let java = async {
+        job.outside.look_at_java(major, &job.cancel).await;
+        Ok(())
+    };
+    let (_, missing) = tokio::join!(
+        biased;
+        job.stoppable(java),
+        look(&plan, home, job, Look::Whole),
+    );
+    let missing = copy_theirs(missing?, home, job, &turn).await?;
     fetch(missing, job, &turn).await?;
 
     going_on(&job.cancel)?;
     job.tell(Progress::Step(Step::Java));
-    let major = plan.version.java;
     let on = |done: u64, total: Option<u64>| job.tell(Progress::Bytes { done, total });
     let java = job
         .stoppable(async { Ok(job.outside.java(major, &on, &job.cancel).await?) })
@@ -653,6 +667,7 @@ async fn look(plan: &Plan, home: &Home, job: &Job, how: Look) -> Result<Vec<(Wan
     let (files, right) = (plan.all_files(), plan.right.clone());
     let (ours, theirs) = (job.minecraft.clone(), home.theirs.clone());
     let cancel = job.cancel.clone();
+    let root = ours.clone();
     let look = move |file: &Wanted| -> Result<Option<(Wanted, Place)>> {
         going_on(&cancel)?;
         let fits = match how {
@@ -679,6 +694,7 @@ async fn look(plan: &Plan, home: &Home, job: &Job, how: Look) -> Result<Vec<(Wan
         Ok(Some((file.clone(), place)))
     };
     blocking(move || {
+        count(Does::Looks, &root);
         let next = AtomicU64::new(0);
         std::thread::scope(|scope| {
             let work = || -> Result<Vec<(Wanted, Place)>> {

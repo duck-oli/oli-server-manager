@@ -12,7 +12,8 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
 use super::{Home, MANIFEST};
-use crate::count::tests::taken;
+use crate::count::Does;
+use crate::count::tests::{taken, was};
 use crate::loaders::{OnBytes, Outside, sha1_of};
 use crate::paths::Paths;
 use crate::play::{Play, Sizes, Wish};
@@ -24,9 +25,18 @@ const ID: &str = "1.20.1-forge-47.2.0";
 struct Pages {
     pages: Mutex<HashMap<String, Vec<u8>>>,
     asked: Mutex<Vec<String>>,
+    /// The folder of the game files.
+    root: PathBuf,
+    /// What was asked about Java, and whether the files were looked at by then.
+    java: Mutex<Vec<(&'static str, bool)>>,
 }
 
 impl Pages {
+    fn java_is(&self, what: &'static str) {
+        let looked = was(&self.root, Does::Looks);
+        self.java.lock().unwrap().push((what, looked));
+    }
+
     fn page(&self, url: &str, body: &[u8]) {
         let mut pages = self.pages.lock().unwrap();
         pages.insert(url.to_owned(), body.to_vec());
@@ -75,7 +85,40 @@ impl Outside for Pages {
         _: OnBytes<'_>,
         _: &CancellationToken,
     ) -> mcsm_core::Result<PathBuf> {
+        self.java_is("java");
         Ok(PathBuf::from("C:/java.exe"))
+    }
+
+    async fn java_size(&self, _: u32, _: &CancellationToken) -> mcsm_core::Result<u64> {
+        self.java_is("size");
+        Ok(0)
+    }
+
+    async fn look_at_java(&self, _: u32, _: &CancellationToken) {
+        self.java_is("look");
+    }
+}
+
+fn pack() -> Pack {
+    Pack {
+        list: 1,
+        memory_mb: 1024,
+        jvm: Vec::new(),
+        modpack: None,
+        files: Vec::new(),
+        left_out: 0,
+        left_out_needed: false,
+    }
+}
+
+fn wish<'a>(server: &'a ServerCard, pack: &'a Pack, game_dir: &'a Path) -> Wish<'a> {
+    Wish {
+        server,
+        pack,
+        game_dir,
+        address: "127.0.0.1:25565".parse().unwrap(),
+        memory_mb: None,
+        jvm: None,
     }
 }
 
@@ -93,7 +136,10 @@ fn world() -> World {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::under(temp.path());
     paths.make().unwrap();
-    let pages = Arc::new(Pages::default());
+    let pages = Arc::new(Pages {
+        root: paths.minecraft.clone(),
+        ..Pages::default()
+    });
     let library = |at: &str| {
         let mut file = pages.file(
             &format!("https://libraries.minecraft.net/{at}"),
@@ -187,9 +233,8 @@ fn world() -> World {
 }
 
 impl World {
-    /// What the work does with them from the press to the start.
-    async fn start(&self) -> Sizes {
-        let server = ServerCard {
+    fn server(&self) -> ServerCard {
+        ServerCard {
             id: "lab".into(),
             name: "lab".into(),
             kind: Kind::Forge,
@@ -205,24 +250,14 @@ impl World {
             list: 1,
             let_in: None,
             max: 0,
-        };
-        let pack = Pack {
-            list: 1,
-            memory_mb: 1024,
-            jvm: Vec::new(),
-            modpack: None,
-            files: Vec::new(),
-            left_out: 0,
-            left_out_needed: false,
-        };
-        let wish = Wish {
-            server: &server,
-            pack: &pack,
-            game_dir: &self.temp.path().join("game"),
-            address: "127.0.0.1:25565".parse().unwrap(),
-            memory_mb: None,
-            jvm: None,
-        };
+        }
+    }
+
+    /// What the work does with them from the press to the start.
+    async fn start(&self) -> Sizes {
+        let (server, pack) = (self.server(), pack());
+        let dir = self.temp.path().join("game");
+        let wish = wish(&server, &pack, &dir);
         let cancel = CancellationToken::new();
         let sizes = self.play.need(&wish, &cancel).await.unwrap();
         let (tx, _rx) = unbounded_channel();
@@ -273,4 +308,30 @@ async fn what_broke_is_found_as_the_game_is_made_ready() {
     assert_eq!(std::fs::read(jar).unwrap(), b"the game");
     assert_eq!(std::fs::read(library).unwrap(), b"lib c");
     assert_eq!(std::fs::read(its).unwrap(), b"the game");
+}
+
+#[tokio::test]
+async fn java_is_asked_about_beside_the_look_at_the_files() {
+    let world = world();
+    world.start().await;
+    world.pages.java.lock().unwrap().clear();
+    taken(world.temp.path());
+    world.start().await;
+    // The first of the two looks was over long before the second began.
+    let asked = std::mem::take(&mut *world.pages.java.lock().unwrap());
+    let names: Vec<_> = asked.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["size", "look", "java"]);
+    assert!(!asked[0].1, "the size of Java waits for the files");
+    // And the second look alone.
+    let server = world.server();
+    let (tx, _rx) = unbounded_channel();
+    let cancel = CancellationToken::new();
+    taken(world.temp.path());
+    let loader = world.play.loader(&server, tx.clone(), &cancel).await;
+    let (pack, dir) = (pack(), world.temp.path().join("game"));
+    let wish = wish(&server, &pack, &dir);
+    let game = world.play.game(&wish, loader.unwrap(), tx, &cancel);
+    game.await.unwrap();
+    let asked = std::mem::take(&mut *world.pages.java.lock().unwrap());
+    assert_eq!(asked, [("look", false), ("java", true)]);
 }

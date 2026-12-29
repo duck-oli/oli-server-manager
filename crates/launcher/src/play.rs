@@ -48,10 +48,7 @@ pub struct Play {
 impl Play {
     /// With the real publishers, and with what the user's `.minecraft` has already.
     pub fn new(paths: &Paths, http: Arc<Http>) -> Result<Play> {
-        let web = Web {
-            http,
-            java: Arc::new(JavaStore::new(&paths.core())),
-        };
+        let web = Web::new(http, Arc::new(JavaStore::new(&paths.core())));
         let theirs = std::env::var_os("APPDATA")
             .map(|folder| PathBuf::from(folder).join(".minecraft"))
             .filter(|folder| folder.is_absolute() && folder.is_dir());
