@@ -14,7 +14,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, button, card, keyboard_scroll, progress_bar,
     tokens::{StyledText as _, color, radius, size, text},
-    with_scrollbar,
+    with_margin_scrollbar, with_scrollbar,
 };
 
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
@@ -298,6 +298,7 @@ pub(super) fn view(
                 .flex()
                 .flex_col()
                 .p(size::FIELD_PAD)
+                .pr(size::BAR_ROOM)
                 .rounded(radius::CONTROL)
                 .bg(color::MAIN)
                 .text(text::CONSOLE)
@@ -338,7 +339,7 @@ pub(super) fn view(
         .overflow_y_scroll()
         .track_scroll(&page.job_scroll)
         .child(body.child(actions));
-    with_scrollbar(view, "job-view-bar", &page.job_scroll, Pixels::ZERO)
-        .size_full()
+    with_margin_scrollbar(view, "job-view-bar", &page.job_scroll)
+        .flex_1()
         .into_any_element()
 }

@@ -1754,9 +1754,10 @@ where
 
 /// `region`, which scrolls by `handle`, with a scroll bar that is there while it
 /// is longer than its place, so that one sees without scrolling that there is
-/// more. The bar lies over the right edge of `region`, whose own padding keeps
-/// what it holds out from under it. `inset` is how far above and below the bar
-/// stops short of `region`: what `region` has around its scrolled part.
+/// more. The bar lies over the right edge of `region`, which keeps
+/// [`size::BAR_ROOM`] there free of what it holds, whether there is a bar or not:
+/// nothing moves sideways when it comes. `inset` is how far above and below the
+/// bar stops short of `region`: what `region` has around its scrolled part.
 pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
     region: impl IntoElement,
     id: &'static str,
@@ -1781,6 +1782,18 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
                 .right_0()
                 .child(Scrollbar::vertical(handle).id(id).viewport_from_layout()),
         )
+}
+
+/// [`with_scrollbar`] for what fills its place from side to side, a page of
+/// cards above all: the bar stands in the margin at the right of that place, so
+/// that what is scrolled ends where it does without a bar, in line with what is
+/// above it.
+pub fn with_margin_scrollbar<H: ScrollbarHandle + Clone>(
+    region: impl Styled + IntoElement,
+    id: &'static str,
+    handle: &H,
+) -> Div {
+    with_scrollbar(region.pr(size::BAR_ROOM), id, handle, Pixels::ZERO).mr(-size::BAR_ROOM)
 }
 
 // Small parts

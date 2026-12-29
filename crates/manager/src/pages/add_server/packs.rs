@@ -499,6 +499,7 @@ impl AddServerPage {
             .flex_1()
             .min_h_0()
             .p(size::FOUND_PAD)
+            .pr(size::BAR_ROOM)
             .overflow_y_scroll()
             .track_scroll(&view.narrowing)
             // The list below is named by it: it is not said twice.

@@ -23,7 +23,7 @@ pub use bar::{moving_bar, progress_bar, split_bar};
 pub use controls::{
     Badge, BtnStyle, Chip, Dot, SliderState, TabItem, breadcrumb, button, card, checkbox,
     choice_chips, face, icon_button, keyboard_scroll, link, nav_item, nav_menu, radio_rows,
-    segmented, slider, status_dot, switch, tabs, with_scrollbar,
+    segmented, slider, status_dot, switch, tabs, with_margin_scrollbar, with_scrollbar,
 };
 pub use controls::{focus_mark, focus_mark_within, keyed_focus, tip};
 pub use curve::{BLEND_STEPS, FULL_AT, WARN_AT};

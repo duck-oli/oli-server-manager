@@ -525,6 +525,7 @@ impl ContentPage {
             .flex_1()
             .min_h_0()
             .p(size::FOUND_PAD)
+            .pr(size::BAR_ROOM)
             .overflow_y_scroll()
             .track_scroll(&finding.narrowing)
             .child(

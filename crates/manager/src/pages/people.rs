@@ -777,10 +777,13 @@ impl PeoplePage {
         // As high as its lines, and no higher than there is room for.
         let height = size::USER_ROW * count as f32 + size::FILE_LIST_PAD * 2.;
         let area = card()
+            .id("user-card")
+            .test_support()
             .relative()
             .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
+            .pr(size::BAR_ROOM)
             .child(list)
             .when(marked, |this| {
                 let mark = focus_mark(&self.focus, radius::CARD, window);
