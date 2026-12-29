@@ -1574,6 +1574,37 @@ fn a_long_name_pushes_no_button_out_and_is_shown_whole_with_the_focus(cx: &mut T
     assert!(whole.label().unwrap().starts_with("Fabric API and a very"));
 }
 
+/// The path of the game's folder is cut at its front where it is long.
+#[gpui_kit::test]
+fn the_folder_of_the_game_is_shown_whole_with_the_focus_beside_it(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    let folder = format!(
+        r"D:\games{}\01010101-lab",
+        r"\a folder with a long name".repeat(8)
+    );
+    let folder = folder.as_str();
+    run.change(cx, |shown| {
+        // One that the friend chose is shown as it is.
+        shown.of.get_mut(&id("lab")).unwrap().own.folder = Some(folder.into());
+    });
+    run.resize(cx, 940., 600.);
+    let whole = |cx: &mut TestAppContext| run.step(cx, |window, _| window.try_find("whole-name"));
+    assert!(whole(cx).is_none());
+    for name in ["게임 폴더 열기", "게임 폴더 바꾸기"] {
+        for _ in 0..40 {
+            if run.has_focus(cx, name) {
+                break;
+            }
+            run.press(cx, "tab");
+        }
+        assert!(run.has_focus(cx, name), "{name}");
+        let shown = whole(cx).unwrap_or_else(|| panic!("not shown at {name}"));
+        assert_eq!(shown.label().as_deref(), Some(folder), "{name}");
+    }
+    run.press(cx, "tab");
+    assert!(whole(cx).is_none());
+}
+
 // Its contents
 
 #[gpui_kit::test]
