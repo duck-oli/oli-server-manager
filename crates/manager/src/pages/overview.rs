@@ -112,6 +112,9 @@ pub struct OverviewPage {
     /// How many seconds ago the curve points at.
     ago: Option<f64>,
     log: Log,
+    /// The lines were not followed when the log last looked: the console was
+    /// out of sight, and what the model has next may be far from what it had.
+    log_away: bool,
     command: Command,
     roster: Roster,
     /// The number of the latest menu of a player that was asked for.
@@ -130,6 +133,7 @@ impl OverviewPage {
             metric: Metric::Cpu,
             ago: None,
             log: Log::new(cx),
+            log_away: false,
             command: Command::new(window, cx),
             roster: Roster::new(cx),
             menu_asked: 0,
@@ -150,6 +154,7 @@ impl OverviewPage {
             // A menu that was asked for is of the server that was left.
             self.menu_asked += 1;
             self.log.clear();
+            self.log_away = false;
             self.roster.clear();
             self.command = Command::new(window, cx);
             if let Some(id) = &self.server {
@@ -168,7 +173,20 @@ impl OverviewPage {
         let typing = Typing::of(&view.state, model.busy_starting(&item.id));
         let kept = model.command_line(&item.id);
         let kept = kept.map(|kept| (kept.text().to_string(), kept.revision()));
-        self.log.sync(&view.console);
+        // While the console is out of sight the model holds no lines, and the
+        // log keeps what it knew: where the reader was, and by which numbers.
+        // The model holds the lines only of the console that is in front, and
+        // follows them only while the window is seen. Meanwhile the log keeps
+        // what it knew: where the reader was, and by which numbers.
+        let follows = model.follows_console(&item.id);
+        if model.holds_console(&item.id) {
+            if self.log_away && follows {
+                self.log.sync_back(&view.console);
+            } else {
+                self.log.sync(&view.console);
+            }
+        }
+        self.log_away = !follows;
         self.roster.keep(&view.overview.players.names, window);
         self.command.set_typing(typing, window, cx);
         self.command.take_over(kept, window, cx);

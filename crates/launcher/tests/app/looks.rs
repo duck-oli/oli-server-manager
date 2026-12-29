@@ -156,9 +156,11 @@ fn a_list_at_its_top_stays_there(cx: &mut TestAppContext) {
     let run = small(cx, "mine-many");
     let before = named(&run, cx, "내 모드 1.jar").top();
     run.change(cx, |shown| {
-        let files = &mut shown.of.get_mut(&id("lab")).unwrap().mine.files;
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        let files = &mut Arc::make_mut(&mut of.mine).files;
         let mut first = files[0].clone();
         (first.title, first.name) = ("앞.jar".into(), "앞.jar".into());
+        first.at = At::new(Place::Mod, "앞.jar");
         files.insert(0, first);
     });
     assert_eq!(named(&run, cx, "앞.jar").top(), before);
@@ -206,7 +208,8 @@ fn a_tile_has_the_colour_of_its_name(cx: &mut TestAppContext) {
 fn with_all_off_nothing_of_ones_own_looks_on(cx: &mut TestAppContext) {
     let run = launch(cx, "mine-only");
     run.change(cx, |shown| {
-        shown.of.get_mut(&id("lab")).unwrap().mine.all_off = vec![Place::Mod];
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        Arc::make_mut(&mut of.mine).all_off = vec![Place::Mod];
     });
     assert!(run.shows(cx, "내가 넣은 것, 모두 꺼짐"));
     assert!(describes(&run, cx, "25.2, 직접 넣음, 꺼짐"));

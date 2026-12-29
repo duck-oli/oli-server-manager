@@ -385,16 +385,19 @@ impl Shell {
         .detach();
     }
 
-    fn server_tabs(&self, id: &Id, now: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn server_tabs(
+        &mut self,
+        id: &Id,
+        now: Tab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let of = self.shown(cx).of.get(id);
-        let pack = of.and_then(|of| of.pack.as_ref());
+        // There is no number while the list of the server is not known.
+        let of = of.filter(|of| of.pack.is_some());
+        let counts = of.map(|of| self.server.contents.lines.counts(of));
         let items = Tab::ALL.map(|tab| match tab {
             Tab::Content(place) => {
-                let count = pack.map(|pack| {
-                    let of_it = pack.files.iter().filter(|file| file.place == place);
-                    let mine = of.map_or(0, |of| of.mine.of(place).count());
-                    (of_it.count() + mine) as u32
-                });
+                let count = counts.map(|counts| counts[place as usize] as u32);
                 TabItem::new(name_of(place)).count(count)
             }
             Tab::Settings => TabItem::new("설정"),

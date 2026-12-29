@@ -41,6 +41,7 @@ use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
 use crate::paths::{is_file_name, is_stored_name};
+use crate::run::record;
 use crate::run::{RunState, can_start_in};
 use crate::store::{Changing, MAX_CONFIG, SERVER_FILE, config_bytes};
 use crate::{Error, Result};
@@ -186,6 +187,8 @@ pub(crate) fn restore(
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
         let begun = swap.new_folder(asked.purpose())?;
+        // Nothing writes into the folder while it is looked at.
+        this.supervisor.settle_record(id);
         let prepared = prepared(this, job, &home, server, &root, begun.folder(), &asked);
         let prepared = prepared.and_then(|(units, files, held, carried)| {
             match &asked.of_core {
@@ -217,7 +220,11 @@ pub(crate) fn restore(
             SwapStep::Tidying => job.stage(Stage::Tidying),
             step => told(this, step),
         };
-        begun.run(units, files, &may_go, &on_step)
+        let done = begun.run(units, files, &may_go, &on_step);
+        if done.is_ok() && asked.what == What::Whole {
+            this.supervisor.forget_record(id);
+        }
+        done
     })
 }
 
@@ -1069,8 +1076,8 @@ fn plan(
     let in_another = |at: &String| ats.iter().any(|other| other != at && is_below(at, other));
     places.retain(|place| !in_another(&place.at));
 
-    // What no backup holds and none takes away: the links that are there now, and
-    // the files the backup went without.
+    // What no backup holds and none takes away: the links that are there now, the
+    // record of the performance, and the files the backup went without.
     let folders = places.iter().filter(|place| place.is_there);
     let folders = folders.filter(|place| {
         let found = std::fs::symlink_metadata(path_of(root, &place.at));
@@ -1078,6 +1085,9 @@ fn plan(
     });
     let folders: Vec<String> = folders.map(|place| place.at.clone()).collect();
     let mut stays = walk(root, &folders)?.links;
+    // The record of the performance is the app's, and in no backup.
+    let records = record::there(root);
+    stays.extend(records.iter().cloned());
     for place in &places {
         let found = std::fs::symlink_metadata(path_of(root, &place.at));
         if place.is_there && found.is_ok_and(|found| is_link(&found)) {
@@ -1101,7 +1111,7 @@ fn plan(
         let comes = spot(new, &place.at)?;
         let comes = comes.is_there.then_some(comes.at);
         let unit = Unit::new(place.at, place.is_there, comes.as_deref());
-        exchanged(root, new, unit, &stays, &mut units)?;
+        exchanged(root, new, unit, &stays, &records, &mut units)?;
     }
     // Only what a backup holds by now is taken away.
     let is_kept = |unit: &Unit| match kept {
@@ -1124,9 +1134,14 @@ fn exchanged(
     new: &Path,
     unit: Unit,
     stays: &[String],
+    records: &[String],
     units: &mut Vec<Unit>,
 ) -> Result<()> {
     if !unit.was_there && unit.comes.is_none() {
+        return Ok(());
+    }
+    // A record stays, whatever the backup has under its name.
+    if records.contains(&unit.at) {
         return Ok(());
     }
     if !stays.iter().any(|stay| is_below(stay, &unit.at)) {
@@ -1172,7 +1187,7 @@ fn exchanged(
     within.sort_by(|a, b| a.at.cmp(&b.at));
     within
         .into_iter()
-        .try_for_each(|unit| exchanged(root, new, unit, stays, units))
+        .try_for_each(|unit| exchanged(root, new, unit, stays, records, units))
 }
 
 #[cfg(test)]

@@ -110,7 +110,7 @@ fn pack() -> Pack {
 
 fn files(plan: Plan) -> Files {
     Files::Known(Known {
-        plan,
+        plan: Arc::new(plan),
         game_bytes: Some(428 * MB),
     })
 }
@@ -384,7 +384,7 @@ fn a_file_by_hand_is_waited_for_and_put_in() {
         let Files::Known(known) = &mut of.files else {
             unreachable!()
         };
-        known.plan.by_hand[0].must = false;
+        Arc::make_mut(&mut known.plan).by_hand[0].must = false;
     });
     optional.says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
 }
@@ -397,7 +397,7 @@ fn the_first_time_tells_what_comes() {
         let Files::Known(known) = &mut of.files else {
             unreachable!()
         };
-        known.plan.from_host = vec![[1; 64], [2; 64]];
+        Arc::make_mut(&mut known.plan).from_host = vec![[1; 64], [2; 64]];
         known.game_bytes = None;
     });
     sent.says(

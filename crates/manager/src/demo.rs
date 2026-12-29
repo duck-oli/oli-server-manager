@@ -291,8 +291,11 @@ struct Inner {
     // Layout
     layout: DemoLayout,
     overview_calls: Vec<String>,
+    console_calls: Vec<String>,
     /// The server the user was last said to see.
     seen: Option<String>,
+    /// The server whose room the user was last said to see.
+    seen_room: Option<String>,
     cards: DemoCards,
     copying: DemoCopying,
     content: content::DemoContent,
@@ -862,9 +865,25 @@ impl DemoBackend {
         self.lock().overview_calls.clone()
     }
 
+    /// Server ids passed to [`Backend::console`], in call order.
+    pub fn console_calls(&self) -> Vec<String> {
+        self.lock().console_calls.clone()
+    }
+
+    /// How many follow the console of this server.
+    pub fn console_listeners(&self, id: &str) -> usize {
+        let listeners = self.with_server_mut(id, |server| server.lines.receiver_count());
+        listeners.unwrap_or_default()
+    }
+
     /// Which server the user was last said to see.
     pub fn seen(&self) -> Option<String> {
         self.lock().seen.clone()
+    }
+
+    /// Which server's room the user was last said to see.
+    pub fn seen_room(&self) -> Option<String> {
+        self.lock().seen_room.clone()
     }
 
     fn add(&self, config: ServerConfig) {
@@ -932,6 +951,11 @@ impl DemoBackend {
             server.console.push(line.clone());
             let _ = server.lines.send(line);
         });
+    }
+
+    /// The backend keeps no line older than the one numbered `seq` any more.
+    pub fn forget_lines_before(&self, id: &str, seq: u64) {
+        self.with_server_mut(id, |server| server.console.retain(|line| line.seq >= seq));
     }
 
     pub fn jobs_now(&self) -> Vec<JobView> {
@@ -2600,7 +2624,12 @@ impl Backend for DemoBackend {
         self.lock().seen = id.map(str::to_string);
     }
 
+    fn sees_room(&self, id: Option<&str>) {
+        self.lock().seen_room = id.map(str::to_string);
+    }
+
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
+        self.lock().console_calls.push(id.to_string());
         self.with_server_mut(id, |server| {
             (server.console.clone(), server.lines.subscribe())
         })

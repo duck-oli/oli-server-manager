@@ -4,6 +4,11 @@
 //! Reading never waits and never touches the network. Each kind, and each mod
 //! loader of Arclight, is a list of its own that is renewed and saved on its
 //! own, so one publisher that cannot be reached holds up no other.
+//!
+//! A source mostly says what it said the last time. Then nobody is told and the
+//! list is not written again: only when it was asked is noted, for all lists in
+//! one small file, as the next start decides by that between a saved list and
+//! the one that comes with the app.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,9 +22,10 @@ use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::{OnceCell, watch};
 
-use crate::http::Fetch;
+use crate::http::{Fetch, hex};
 use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::Paths;
 use crate::places::Kind;
@@ -114,25 +120,67 @@ struct List {
 impl List {
     /// Takes over one version's builds, unless a later request brought those it
     /// has, or a version list without that version: the only way an answer gets
-    /// into a list.
-    fn take(&mut self, game: String, items: Arc<Vec<Build>>, order: u64, at: SystemTime) -> bool {
+    /// into a list. `None` if they are not taken, and else whether they are
+    /// other builds than it had.
+    fn take(
+        &mut self,
+        game: String,
+        items: Arc<Vec<Build>>,
+        order: u64,
+        at: SystemTime,
+    ) -> Option<bool> {
         let overtaken = self.builds.get(&game).is_some_and(|old| old.order > order);
         let dropped = self.order > order && !self.versions.iter().any(|v| v.id == game);
         if overtaken || dropped {
-            return false;
+            return None;
         }
+        let old = self.builds.get(&game);
+        let is_new = old.is_none_or(|old| old.items != items);
         let builds = Builds {
             items,
             fetched_at: at,
             order,
         };
         self.builds.insert(game, builds);
-        true
+        Some(is_new)
+    }
+
+    /// Whether both have the same versions and builds, whenever they were read.
+    fn says_the_same(&self, other: &List) -> bool {
+        let same = |(game, builds): (&String, &Builds)| {
+            let other = other.builds.get(game);
+            other.is_some_and(|other| other.items == builds.items)
+        };
+        self.versions == other.versions
+            && self.builds.len() == other.builds.len()
+            && self.builds.iter().all(same)
+    }
+
+    /// It was asked for at these times, if they are later than its own and it
+    /// holds what it said then. A date never counts for other contents: a list
+    /// that was written since, at whatever time the clock had then, has its own.
+    fn was_asked(&mut self, asked: &AskedList) {
+        if asked.of != contents_of(self) {
+            return;
+        }
+        let later = |own: &mut SystemTime, seconds: u64| {
+            if let Some(asked) = time(seconds) {
+                *own = (*own).max(asked);
+            }
+        };
+        later(&mut self.fetched_at, asked.at);
+        for (game, at) in &asked.builds {
+            if let Some(builds) = self.builds.get_mut(game) {
+                later(&mut builds.fetched_at, *at);
+            }
+        }
     }
 }
 
 /// Writes one list to disk.
 type Writer = Arc<dyn Fn(&str, &List) -> Result<()> + Send + Sync>;
+/// Writes when the lists were asked for to disk.
+type AskedWriter = Arc<dyn Fn(&Asked) -> Result<()> + Send + Sync>;
 
 pub struct Catalog {
     fetch: Arc<dyn Fetch>,
@@ -144,6 +192,10 @@ pub struct Catalog {
     keeps: Arc<AtomicBool>,
     /// Tests replace it.
     write: Writer,
+    write_asked: AskedWriter,
+    /// The lists whose file is not known to hold what they hold: changed since,
+    /// or not written when it was tried. Only these are written.
+    unsaved: Arc<Mutex<HashSet<Key>>>,
     /// Held by the one write in progress.
     saving: Arc<tokio::sync::Mutex<()>>,
     /// Held while `refresh_all` runs.
@@ -169,25 +221,44 @@ impl Catalog {
         let dir = paths.cache.join("catalog");
         let mut bundled: HashMap<String, Value> =
             serde_json::from_slice(BUNDLED).unwrap_or_default();
+        let asked = read_asked(&dir);
+        let mut unsaved = HashSet::new();
         let lists = KEYS
             .into_iter()
             .filter_map(|key| {
                 let name = name(key)?;
                 let shipped = bundled.remove(name).and_then(decode);
-                let list = match (read(&dir, name), shipped) {
+                let mut saved = read(&dir, name);
+                if let (Some(saved), Some(asked)) = (&mut saved, asked.lists.get(name)) {
+                    saved.was_asked(asked);
+                }
+                let on_disk = saved.clone();
+                let list = match (saved, shipped) {
                     (Some(saved), Some(shipped)) => merge(saved, shipped),
                     (saved, shipped) => saved.or(shipped)?,
                 };
+                // What comes with the app is in no file yet.
+                if on_disk.is_none_or(|on_disk| !on_disk.says_the_same(&list)) {
+                    unsaved.insert(key);
+                }
                 Some((key, list))
             })
             .collect();
         let keeps = Arc::new(AtomicBool::new(true));
-        let (kept, paths) = (keeps.clone(), paths.clone());
+        let (kept, present, to) = (keeps.clone(), paths.clone(), dir.clone());
         let write: Writer = Arc::new(move |name: &str, list: &List| {
             // Not made anew where the user's drive was, nor behind one who moves it.
             if kept.load(Ordering::SeqCst) {
+                present.kind_present(Kind::Cache)?;
+                write_list(&to, name, list)?;
+            }
+            Ok(())
+        });
+        let (kept, paths) = (keeps.clone(), paths.clone());
+        let write_asked: AskedWriter = Arc::new(move |asked: &Asked| {
+            if kept.load(Ordering::SeqCst) {
                 paths.kind_present(Kind::Cache)?;
-                write_list(&dir, name, list)?;
+                write_asked(&dir, asked)?;
             }
             Ok(())
         });
@@ -197,6 +268,8 @@ impl Catalog {
             requests: AtomicU64::new(0),
             keeps,
             write,
+            write_asked,
+            unsaved: Arc::new(Mutex::new(unsaved)),
             saving: Arc::default(),
             refreshing: tokio::sync::Mutex::new(()),
             changed: watch::Sender::new(0),
@@ -264,9 +337,12 @@ impl Catalog {
         let key = key(kind, loader);
         let taken = lock(&self.lists)
             .get_mut(&key)
-            .is_some_and(|list| list.take(game.to_string(), Arc::new(builds), order, at));
-        if taken {
-            self.publish(key).await;
+            .and_then(|list| list.take(game.to_string(), Arc::new(builds), order, at));
+        match taken {
+            Some(true) => self.publish(key).await,
+            // The same as before: only when it was asked is new.
+            Some(false) if !self.save_if_unsaved(key).await => self.save_asked().await,
+            _ => {}
         }
         answer
     }
@@ -282,15 +358,21 @@ impl Catalog {
         };
         let once = Once::new(self.fetch.as_ref());
         let order = next(&self.requests);
-        join_all(KEYS.map(|key| self.refresh_list(&once, key, order))).await;
+        let asked = join_all(KEYS.map(|key| self.refresh_list(&once, key, order))).await;
+        if asked.contains(&true) {
+            self.save_asked().await;
+        }
     }
 
-    /// Bumps after every update.
+    /// Bumps whenever a list holds other versions or builds than before. That it
+    /// was asked again and said the same is nothing new.
     pub fn changed(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
 
-    async fn refresh_list(&self, f: &dyn Fetch, key: Key, order: u64) {
+    /// Whether the source said what the list holds already, so that only the
+    /// time it was asked at is new and still to be saved.
+    async fn refresh_list(&self, f: &dyn Fetch, key: Key, order: u64) -> bool {
         let started = SystemTime::now();
         let known: HashSet<String> = lock(&self.lists)
             .get(&key)
@@ -302,17 +384,22 @@ impl Catalog {
                 if let Some(error) = fresh.failed.take() {
                     tracing::warn!(kind, error = error.kind(), "cannot read all build lists");
                 }
-                self.apply(key, fresh, order, started);
-                self.publish(key).await;
+                if self.apply(key, fresh, order, started) {
+                    self.publish(key).await;
+                    return false;
+                }
+                !self.save_if_unsaved(key).await
             }
             Err(error) => {
                 tracing::warn!(kind, error = error.kind(), "cannot read the version list");
+                false
             }
         }
     }
 
     /// Takes over what a refresh read that began at `at` as request `order`.
-    fn apply(&self, key: Key, fresh: Fresh, order: u64, at: SystemTime) {
+    /// Returns whether the list holds other versions or builds by that.
+    fn apply(&self, key: Key, fresh: Fresh, order: u64, at: SystemTime) -> bool {
         let mut lists = lock(&self.lists);
         let list = lists.entry(key).or_insert_with(|| List {
             versions: Vec::new(),
@@ -320,6 +407,7 @@ impl Catalog {
             order,
             builds: HashMap::new(),
         });
+        let mut is_new = false;
         let mut last: Option<Arc<Vec<Build>>> = None;
         for (game, (order, items)) in fresh.builds {
             let items = if fresh.newest_only && !items.is_empty() {
@@ -333,25 +421,43 @@ impl Catalog {
                 _ => Arc::new(items),
             };
             last = Some(items.clone());
-            list.take(game, items, order, at);
+            is_new |= list.take(game, items, order, at) == Some(true);
         }
         if list.order > order {
-            return;
+            return is_new;
         }
+        is_new |= list.versions != fresh.versions;
         list.versions = fresh.versions;
         list.fetched_at = at;
         list.order = order;
         let listed: HashSet<&str> = list.versions.iter().map(|v| v.id.as_str()).collect();
+        let before = list.builds.len();
         // What a later request brought is not for this older list to drop.
         list.builds
             .retain(|game, builds| listed.contains(game.as_str()) || builds.order > order);
+        is_new | (list.builds.len() != before)
     }
 
-    /// Tells whoever watches, then writes the list to disk on a blocking
-    /// thread. A list that cannot be written is still shown until the app
-    /// closes.
+    /// Tells whoever watches that a list holds something else, then writes it
+    /// to disk on a blocking thread. A list that cannot be written is still
+    /// shown until the app closes, and written the next time it is asked for.
     async fn publish(&self, key: Key) {
+        lock(&self.unsaved).insert(key);
         self.changed.send_modify(|count| *count += 1);
+        self.save(key).await;
+    }
+
+    /// Writes a list whose file does not hold it, as after a write that failed.
+    /// `false` if there is nothing to write.
+    async fn save_if_unsaved(&self, key: Key) -> bool {
+        let unsaved = lock(&self.unsaved).contains(&key);
+        if unsaved {
+            self.save(key).await;
+        }
+        unsaved
+    }
+
+    async fn save(&self, key: Key) {
         let Some(name) = name(key) else { return };
         // The write holds the turn, and goes on even if this call is dropped.
         // The copy is taken in turn, so what is written last was copied last.
@@ -359,10 +465,20 @@ impl Catalog {
         let Some(list) = lock(&self.lists).get(&key).cloned() else {
             return;
         };
+        // Whoever changes it from here on says so again. One that is not to
+        // be written now stays to be.
+        let unsaved = self.unsaved.clone();
+        if self.keeps.load(Ordering::SeqCst) {
+            lock(&unsaved).remove(&key);
+        }
         let write = self.write.clone();
         let written = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            write(name, &list)
+            let written = write(name, &list);
+            if written.is_err() {
+                lock(&unsaved).insert(key);
+            }
+            written
         })
         .await;
         let reason = match written {
@@ -372,6 +488,34 @@ impl Catalog {
             _ => None,
         };
         tracing::warn!(kind = name, ?reason, "cannot save a version list");
+    }
+
+    /// Writes when the lists were asked for, in turn with the lists themselves.
+    /// Of a list whose file does not hold it nothing is said: the times are
+    /// of what the list holds now.
+    async fn save_asked(&self) {
+        let turn = self.saving.clone().lock_owned().await;
+        let asked = {
+            let lists = lock(&self.lists);
+            let unsaved = lock(&self.unsaved);
+            let saved = lists.iter().filter(|(key, _)| !unsaved.contains(key));
+            Asked {
+                schema: SCHEMA,
+                lists: saved
+                    .filter_map(|(key, list)| Some((name(*key)?.to_string(), AskedList::of(list))))
+                    .collect(),
+            }
+        };
+        let write = self.write_asked.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            write(&asked)
+        })
+        .await;
+        if !matches!(written, Ok(Ok(()))) {
+            // It is known until the app closes, and written the next time.
+            tracing::warn!("cannot save when the version lists were asked for");
+        }
     }
 }
 
@@ -674,6 +818,74 @@ fn merge(saved: List, shipped: List) -> List {
     newer
 }
 
+/// When lists were asked for and said what their files hold, where that is later
+/// than the files say. Times are seconds since 1970.
+#[derive(Serialize, Deserialize, Default)]
+struct Asked {
+    schema: u32,
+    /// By the name of the list.
+    lists: BTreeMap<String, AskedList>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AskedList {
+    /// What the list held when it was asked: `contents_of` it.
+    #[serde(default)]
+    of: String,
+    at: u64,
+    /// By game version.
+    builds: BTreeMap<String, u64>,
+}
+
+/// What tells the versions and builds of one list from those of another,
+/// whenever they were read.
+fn contents_of(list: &List) -> String {
+    let mut saved = encode(list);
+    saved.fetched_at = 0;
+    saved.builds.values_mut().for_each(|(_, at)| *at = 0);
+    hex(&Sha256::digest(
+        serde_json::to_vec(&saved).unwrap_or_default(),
+    ))
+}
+
+impl AskedList {
+    fn of(list: &List) -> AskedList {
+        let builds = list.builds.iter();
+        AskedList {
+            of: contents_of(list),
+            at: seconds(list.fetched_at),
+            builds: builds
+                .map(|(game, builds)| (game.clone(), seconds(builds.fetched_at)))
+                .collect(),
+        }
+    }
+}
+
+/// Beside the lists, and named like none of them.
+const ASKED_FILE: &str = "asked.json";
+
+/// Nothing if there is none that can be used: then the files of the lists say it.
+fn read_asked(dir: &Path) -> Asked {
+    let asked = std::fs::read(dir.join(ASKED_FILE)).ok();
+    let asked: Option<Asked> = asked.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    asked
+        .filter(|asked| asked.schema == SCHEMA)
+        .unwrap_or_default()
+}
+
+fn write_asked(dir: &Path, asked: &Asked) -> Result<()> {
+    let path = dir.join(ASKED_FILE);
+    let bytes = serde_json::to_vec(asked).map_err(|source| Error::Json {
+        path: path.clone(),
+        source,
+    })?;
+    std::fs::create_dir_all(dir).map_err(|source| Error::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    write_atomic(&path, &bytes)
+}
+
 fn file(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.json"))
 }
@@ -919,6 +1131,104 @@ mod tests {
         assert_eq!(starts.recv().await.unwrap(), "2");
         release.send(()).unwrap();
         second.await.unwrap().unwrap();
+    }
+
+    /// Answers Paper's builds with the same build every time.
+    struct Same;
+
+    #[async_trait]
+    impl Fetch for Same {
+        async fn get(&self, _: &str) -> Result<Vec<u8>> {
+            Numbered::default().get("").await
+        }
+
+        async fn post_json(&self, _: &str, _: &Value) -> Result<Vec<u8>> {
+            Err(Error::Offline)
+        }
+    }
+
+    /// A catalog that counts what it writes, and whose lists cannot be written
+    /// while `fails` is set.
+    fn counted() -> (
+        tempfile::TempDir,
+        Arc<Catalog>,
+        [Arc<AtomicU64>; 2],
+        Arc<AtomicBool>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let mut catalog = Catalog::open(&paths, Arc::new(Same));
+        let counts = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+        let fails = Arc::new(AtomicBool::new(false));
+        let (lists, failing) = (counts[0].clone(), fails.clone());
+        let open = Arc::get_mut(&mut catalog).unwrap();
+        open.write = Arc::new(move |_: &str, _: &List| {
+            lists.fetch_add(1, Ordering::SeqCst);
+            match failing.load(Ordering::SeqCst) {
+                true => Err(Error::Offline),
+                false => Ok(()),
+            }
+        });
+        let times = counts[1].clone();
+        open.write_asked = Arc::new(move |_: &Asked| {
+            times.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        (dir, catalog, counts, fails)
+    }
+
+    #[tokio::test]
+    async fn builds_that_are_the_same_are_not_told_or_written_again() {
+        let (_dir, catalog, [lists, times], _) = counted();
+        let ask = || catalog.refresh_builds(ServerKind::Paper, None, GAME);
+        let written = || (lists.load(Ordering::SeqCst), times.load(Ordering::SeqCst));
+        let mut changed = catalog.changed();
+        ask().await.unwrap();
+        assert!(changed.has_changed().unwrap());
+        assert_eq!(written(), (1, 0));
+        changed.mark_unchanged();
+        let before = catalog.builds(ServerKind::Paper, None, GAME).unwrap();
+        for round in 1..=3 {
+            ask().await.unwrap();
+            assert!(!changed.has_changed().unwrap());
+            // Only when it was asked, which is known from then on.
+            assert_eq!(written(), (1, round));
+        }
+        let after = catalog.builds(ServerKind::Paper, None, GAME).unwrap();
+        assert_eq!(after.items, before.items);
+        assert!(after.fetched_at > before.fetched_at);
+    }
+
+    /// As it was when every answer was written: the next one makes up for it.
+    #[tokio::test]
+    async fn a_list_that_could_not_be_written_is_written_at_the_next_answer() {
+        let (_dir, catalog, [lists, times], fails) = counted();
+        let ask = || catalog.refresh_builds(ServerKind::Paper, None, GAME);
+        let written = || (lists.load(Ordering::SeqCst), times.load(Ordering::SeqCst));
+        fails.store(true, Ordering::SeqCst);
+        ask().await.unwrap();
+        assert_eq!(written(), (1, 0));
+        // The same answer, and nothing of it is on the disk yet: no time is
+        // noted for a list that the file does not hold.
+        ask().await.unwrap();
+        assert_eq!(written(), (2, 0));
+        fails.store(false, Ordering::SeqCst);
+        ask().await.unwrap();
+        assert_eq!(written(), (3, 0));
+        ask().await.unwrap();
+        assert_eq!(written(), (3, 1));
+
+        // Nor while its folder is being moved: it is written once that is over.
+        let mut catalog = catalog;
+        let changing = Arc::get_mut(&mut catalog).unwrap();
+        changing.fetch = Arc::new(Numbered::default());
+        catalog.keep_on_disk(false);
+        let ask = || catalog.refresh_builds(ServerKind::Paper, None, GAME);
+        ask().await.unwrap();
+        catalog.keep_on_disk(true);
+        let before = lists.load(Ordering::SeqCst);
+        ask().await.unwrap();
+        assert_eq!(lists.load(Ordering::SeqCst), before + 1);
     }
 
     fn builds(ids: &[&str], channel: Channel) -> Vec<Build> {

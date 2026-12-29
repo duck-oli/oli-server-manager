@@ -541,6 +541,35 @@ fn a_running_server_with_no_one_on_it_is_not_asked_about(cx: &mut TestAppContext
     assert_eq!(run.changes().len(), 1);
 }
 
+/// Before the first reading of a run nobody knows who is on the server: that is
+/// not taken for nobody.
+#[gpui_kit::test]
+fn a_running_server_whose_players_are_not_known_is_asked_about(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.hold_overview();
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.answer(cx, "끄고 바꾸기");
+    assert!(run.has(cx, "서버를 끄고 바꿀까요?"), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, "명이 접속해 있습니다"));
+    assert!(run.changes().is_empty());
+    // The number is said once it is known: the question is drawn again for it,
+    // and for each one who comes or goes.
+    let told = Rc::new(Cell::new(0));
+    let count = told.clone();
+    let _watch = cx.update(|cx| cx.observe(&run.model, move |_, _| count.set(count.get() + 1)));
+    run.backend.release_overview();
+    cx.run_until_parked();
+    assert_eq!(told.get(), 1);
+    assert!(run.shows(cx, "4명이 접속해 있습니다"));
+    let mut overview = mcsm_core::metrics::Overview::default();
+    overview.players.online = 5;
+    run.backend.set_overview(OAK, overview);
+    cx.run_until_parked();
+    assert_eq!(told.get(), 2);
+    assert!(run.shows(cx, "5명이 접속해 있습니다"));
+}
+
 /// Whether each change and undo that was asked for may stop the server.
 fn may_stop(run: &Run) -> Vec<bool> {
     let calls = run.backend.calls().into_iter();

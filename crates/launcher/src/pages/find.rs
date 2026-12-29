@@ -3,7 +3,7 @@
 //! manager. It has the place of the tabs and the list, so that the line of the server
 //! stays where it is.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
@@ -20,7 +20,7 @@ use mcsm_core::{
     },
     friends::loaders_for,
 };
-use mcsm_link::{LoaderKind, Place};
+use mcsm_link::{LoaderKind, Pack, Place};
 use mcsm_ui::{
     BtnStyle, IconName, Rise as _, Surface, arriving_in, button, clearing, dialog,
     find::{
@@ -37,6 +37,7 @@ use mcsm_ui::{
 use crate::{
     app::{Find, Page, Tab},
     line::AWAY,
+    own::List,
     pages::server::name_of,
     parts::said,
     shell::Shell,
@@ -55,8 +56,15 @@ pub(crate) struct Finding {
     /// The files of CurseForge that were put in last, with the number by which that is
     /// taken back.
     put: Option<(u64, Vec<PathBuf>)>,
+    /// What the results were marked by last, which is not walked through anew for each
+    /// word of progress.
+    marked: Option<Marked>,
     _told: [Subscription; 4],
 }
+
+/// The list of the server and what the friend has, what is being put in, and whether
+/// something is.
+type Marked = (Option<Arc<Pack>>, Arc<List>, Option<String>, bool);
 
 /// What Modrinth calls the pages of a kind.
 pub(crate) fn section(place: Place) -> &'static str {
@@ -235,6 +243,7 @@ impl Shell {
             curseforge: false,
             web: None,
             put: None,
+            marked: None,
             _told: told,
         });
         self.search_anew(cx);
@@ -348,21 +357,26 @@ impl Shell {
 
     /// Tells the results what there is and what is under way.
     fn mark_finding(&mut self, cx: &mut Context<Self>) {
-        let Some(finding) = &self.server.finding else {
+        let shown = self.shown(cx);
+        let Some(finding) = &mut self.server.finding else {
             return;
         };
-        let Some(of) = self.shown(cx).of.get(&finding.id) else {
+        let Some(of) = shown.of.get(&finding.id) else {
             return;
         };
         let busy = of.adding.is_some();
-        let marks = Marks {
-            held: of.projects(finding.place).into_keys().collect(),
-            adding: of.adding.clone(),
-            busy,
-        };
-        finding
-            .results
-            .update(cx, |results, cx| results.mark(marks, cx));
+        let by = (of.pack.clone(), of.mine.clone(), of.adding.clone(), busy);
+        if finding.marked.as_ref() != Some(&by) {
+            let marks = Marks {
+                held: of.projects(finding.place).into_keys().collect(),
+                adding: of.adding.clone(),
+                busy,
+            };
+            finding
+                .results
+                .update(cx, |results, cx| results.mark(marks, cx));
+        }
+        finding.marked = Some(by);
         if let Some((web, _)) = &finding.web {
             web.update(cx, |web, cx| web.mark(busy, cx));
         }

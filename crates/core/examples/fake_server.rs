@@ -8,7 +8,7 @@
 //! - `--ready-when <file>` waits for a file in the current folder before that.
 //! - `--port <n>` listens on `127.0.0.1` once it is ready.
 //! - `--answer-when <file>` answers there who is on it, once there is this file, or
-//!   with what the file holds.
+//!   with what the file holds. While it holds `wait`, whoever asks is kept waiting.
 //! - `--wrap` only starts the real server, itself without this, and waits for it.
 //! - `--silent` does not print that it is ready.
 //! - `--exit-before-ready` ends with code 0 instead of getting ready.
@@ -344,6 +344,9 @@ fn left_behind() -> ! {
 /// still loads its world.
 fn answer(listener: &TcpListener, file: &str) {
     for mut stream in listener.incoming().flatten() {
+        while std::fs::read(file).is_ok_and(|own| own == b"wait") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if let Ok(own) = std::fs::read(file) {
             let usual = br#"{"players":{"max":20,"online":0}}"#;
             let json = if own.is_empty() { &usual[..] } else { &own };

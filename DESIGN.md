@@ -69,6 +69,7 @@
 
 ## 아이콘
 
+- 앱 아이콘: 막대 두 개(서버)는 구동기와 그 설치 프로그램·트레이, 흰 세 면의 블록은 런처와 그 설치 프로그램·창·작업 표시줄·알림 영역의 것이다. 둘 다 `tools/icon.py`가 그린다.
 - Lucide 한 가지만 쓴다. 메뉴 18, 버튼 16, 선 굵기 1.75.
 - 메뉴에는 항상 아이콘과 글자를 함께 둔다. 접었을 때만 아이콘만 남고, 마우스를 올리면 이름이 나온다.
 - 정해진 짝: 현황 `layout-dashboard`, 성능 `activity`, 파일 `folder`, 다운로드 `download`, 설정 `sliders-horizontal`, 콘텐츠 `package`, 유저 `users`, 런처 `rocket`, 백업 `archive`, 되돌리기 `undo-2`, 예약 `calendar-clock`, 연결 `globe`, 앱 설정 `settings`.

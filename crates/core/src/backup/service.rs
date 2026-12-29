@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::auto::{ToMove, is_mark, list_to_move, locked};
+use super::auto::{Known, Newest, ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, in_background, part_in};
 use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
@@ -23,7 +23,7 @@ use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwri
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, TakenBack, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
-use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
+use super::{Auto, BackupInfo, Cause, Listing, Progress};
 use crate::config::{level_name, load};
 use crate::files::handles::{Identity, id_of, identity};
 use crate::files::{Recycle, RelPath, runs_elsewhere};
@@ -861,7 +861,15 @@ impl Backups {
         ran: Option<&str>,
     ) -> Result<Auto> {
         let home = self.home(id)?;
-        if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
+        // The newest backup there is, for both that ask for it: read once, where
+        // the first of them asked before, and only that one of all the lists.
+        let mut newest = match cause {
+            Cause::Every { .. } => Some(home.newest()?),
+            _ => None,
+        };
+        if let Some(newest) = &newest
+            && self.is_nobody_new(id, newest.as_ref())
+        {
             return Ok(Auto::Nobody);
         }
         self.ctx.store.with_server(id, |server| {
@@ -872,7 +880,11 @@ impl Backups {
             if worlds.folders.is_empty() {
                 return Err(Error::NoWorld);
             }
-            self.check_room(home.dir(), changed_bytes(&home, server, &worlds)?)
+            let newest = match newest.take() {
+                Some(newest) => newest,
+                None => home.newest()?,
+            };
+            self.check_room(home.dir(), changed_bytes(newest.as_ref(), server, &worlds)?)
         })?;
         let made = self.copy(
             job,
@@ -1138,17 +1150,16 @@ impl Backups {
     }
 
     /// Whether it is certain that nobody was on the server since its last automatic
-    /// backup.
-    fn is_nobody_new(&self, id: &str, home: &Home) -> Result<bool> {
-        let listing = home.auto_listing()?;
-        let Some(last) = listing.backups.first() else {
-            return Ok(false);
+    /// backup, which is `newest`.
+    fn is_nobody_new(&self, id: &str, newest: Option<&Newest>) -> bool {
+        let Some(last) = newest.map(Newest::at) else {
+            return false;
         };
         // One from later than now says that the clock was wrong.
-        let is_known = (self.since..=SystemTime::now()).contains(&last.at)
+        let is_known = (self.since..=SystemTime::now()).contains(&last)
             && self.supervisor.tells_who_is_there(id);
         let seen = self.supervisor.seen_online(id);
-        Ok(is_known && seen.is_none_or(|seen| seen < last.at))
+        is_known && seen.is_none_or(|seen| seen < last)
     }
 
     pub(crate) fn check_room(&self, dir: &Path, bytes: u64) -> Result<()> {
@@ -1165,30 +1176,37 @@ impl Backups {
     }
 
     /// Deletes what the plan, as it is now, does not keep.
+    ///
+    /// The lists are read once to decide by, by the first step that asks, and
+    /// that is handed on. Nothing is deleted by it alone: a list that is to go
+    /// is looked at once more itself, and before pieces go all lists are read
+    /// afresh. A tidying that removes nothing reads no more: see [`Known`].
     fn tidy(&self, id: &str, home: &Home) -> Result<()> {
         let plan = self.ctx.plans.get(id)?.backup;
+        let mut known = Known::default();
         // One that cannot be deleted does not keep the others.
-        let delete = |ids: Vec<String>| {
+        let delete = |ids: Vec<String>, known: &mut Known| {
             for backup in ids {
-                if let Err(error) = home.delete_auto(&backup) {
+                if let Err(error) = home.delete_auto_known(known, &backup) {
                     tracing::warn!(server = %id, kind = kind(&error), "cannot delete a backup");
                 }
             }
         };
         if let Some(days) = plan.keep_days {
-            delete(too_old(&home.weigh_readable()?, SystemTime::now(), days));
+            let all = home.weigh_readable_known(&mut known)?;
+            delete(too_old(&all, SystemTime::now(), days), &mut known);
         }
-        home.sweep()?;
+        home.sweep_known(&mut known)?;
         // The last one from before a restore stays, as with the limit of all
         // servers: the world as it was then is only in that one. While a list
         // cannot be read, deleting for the room frees nothing.
         if let Some(limit) = self.limit_of(&plan)
-            && let Some(weight) = home.weight(&HashSet::new(), None)?
+            && let Some(weight) = home.weight_known(&mut known)?
         {
             let too_much = weight.over(beside_pieces(home)?, limit);
             if !too_much.is_empty() {
-                delete(too_much);
-                home.sweep()?;
+                delete(too_much, &mut known);
+                home.sweep_known(&mut known)?;
             }
         }
         Ok(())
@@ -1801,18 +1819,11 @@ fn pieces_of(dir: &Path) -> PathBuf {
     dir.join("auto").join("pieces")
 }
 
-/// The size of the files of the worlds that are not as they were at the last backup.
-fn changed_bytes(home: &Home, server: &Server, worlds: &Worlds) -> Result<u64> {
-    let last = home.auto_listing()?.backups.into_iter().next();
-    let contents = last.and_then(|last| home.auto_contents(&last.id).ok());
-    let known: HashMap<&str, (u64, SystemTime)> = contents
-        .iter()
-        .flat_map(|contents| contents.entries())
-        .filter_map(|entry| match entry.kind {
-            EntryKind::File { size, modified } => Some((entry.path.as_str(), (size, modified))),
-            EntryKind::Dir => None,
-        })
-        .collect();
+/// The size of the files of the worlds that are not as they were at the last
+/// backup, which is `newest`.
+fn changed_bytes(newest: Option<&Newest>, server: &Server, worlds: &Worlds) -> Result<u64> {
+    let known: HashMap<&str, (u64, SystemTime)> =
+        newest.and_then(Newest::files).unwrap_or_default();
     let root = resolved(&server.dir)?;
     let files = walk(&root, &worlds.folders)?.files;
     let sizes = files.iter().map(|(path, size)| {
@@ -2556,6 +2567,53 @@ pub(crate) mod tests {
         ctx.store.add(&paths.servers.join("a"), &config).unwrap();
         let supervisor = Supervisor::new(ctx.clone());
         Backups::new(ctx, supervisor)
+    }
+
+    /// What an automatic backup of a server with four backups reads of their
+    /// lists: the newest before anything is copied, each once for the backup
+    /// itself, and each of the five there are then once to tidy.
+    #[test]
+    fn an_automatic_backup_reads_each_list_once_for_itself_and_once_to_tidy() {
+        use super::super::PieceId;
+        use super::super::auto::LISTS_READ;
+
+        const HOUR: Duration = Duration::from_secs(3600);
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server(dir.path());
+        let folder = backups.ctx.paths.servers.join("a");
+        std::fs::create_dir_all(folder.join("world")).unwrap();
+        std::fs::write(folder.join("world/level.dat"), "level").unwrap();
+        let place = dir.path().join("backups");
+        let listed = backups
+            .ctx
+            .store
+            .with_server("a", |server| Ok(server.clone()));
+        let home = Home::create(&place, &listed.unwrap()).unwrap();
+        let now = SystemTime::now();
+        for number in 1..=4u8 {
+            let piece = PieceId::of(&[number]);
+            home.make_up_piece(piece);
+            let files = vec![(format!("world/r.{number}.mca"), vec![piece])];
+            let at = now - HOUR * u32::from(5 - number);
+            home.make_up(at, u64::from(number), files);
+        }
+        drop(home);
+        let planned = backups.ctx.plans.change("a", |plans| {
+            plans.backup.dir = Some(place.clone());
+            Ok(())
+        });
+        planned.unwrap();
+        // The first look at a folder tidies it once.
+        let home = backups.home("a").unwrap();
+
+        let job = Job::unlisted(CancellationToken::new());
+        let cause = Cause::Every { minutes: 180 };
+        let before = LISTS_READ.get();
+        let made = backups.auto_now(&job, "a", cause, true).unwrap();
+        assert!(matches!(made, Auto::Made(_)));
+        assert_eq!(LISTS_READ.get() - before, 1 + 4 + 5);
+        // Within the days and the room of a plan as it is at first: all stay.
+        assert_eq!(home.auto_listing().unwrap().backups.len(), 5);
     }
 
     /// Whoever has the turn next may be another copy of the same server, which

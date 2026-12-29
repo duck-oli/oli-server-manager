@@ -9,7 +9,7 @@
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     content::modrinth::{Found, Page, Query},
     install::{Progress, Step as Stage},
-    web_files::{WebFile, gone_of, watch_folder},
+    web_files::{self, Watching, WebFile, gone_of},
 };
 use mcsm_link::{Invite, NetError, Pack, Place, ServerCard, State as Runs};
 use mcsm_ui::{
@@ -63,7 +63,7 @@ const AGAIN: Duration = Duration::from_secs(2);
 const ANEW: u32 = 5;
 /// How long one request for a list may take.
 const LIST: Duration = Duration::from_secs(30);
-/// How often a game is looked at.
+/// How often a game is looked at, at the most.
 const LOOK: Duration = Duration::from_millis(500);
 /// A game that shows no window that is seen counts as there after this.
 const NO_WINDOW: Duration = Duration::from_secs(180);
@@ -85,8 +85,8 @@ fn slept(before: (Duration, Duration), now: (Duration, Duration)) -> bool {
 /// How often is looked for a file that is downloaded by hand, how long until it is told
 /// that nothing came, and how long it is looked for at all.
 const CAME: Duration = Duration::from_secs(1);
-const NOTHING_CAME: u32 = 60;
-const LOOKED_FOR: u32 = 30 * 60;
+const NOTHING_CAME: Duration = Duration::from_secs(60);
+const LOOKED_FOR: Duration = Duration::from_secs(30 * 60);
 /// How long a manager all of whose servers were taken out is kept, as that can be taken
 /// back.
 const TAKEN_BACK: Duration = Duration::from_secs(10);
@@ -130,6 +130,13 @@ struct Inner {
     /// Held while the folder of a game is changed or sent to the Recycle Bin.
     folders: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    /// The server whose page is seen, for who rests until it is theirs.
+    seen: watch::Sender<Option<Id>>,
+    /// Where the games of servers are that are gone, of which nothing else is kept: no
+    /// other server gets one of them.
+    gone: Mutex<HashMap<Id, PathBuf>>,
+    /// The folder of downloads as it was walked through last, and when.
+    walked: tokio::sync::Mutex<Option<(Instant, Arc<web_files::Listed>)>>,
     /// Ends all that goes on by itself.
     stop: CancellationToken,
 }
@@ -157,7 +164,7 @@ struct State {
     then: Option<Then>,
     /// The number of the newest look at the files of each server, and what ends it.
     looks: HashMap<Id, (u64, CancellationToken)>,
-    /// The server whose page is open.
+    /// The server whose page is seen. For no other anything is asked or looked at.
     open: Option<Id>,
     /// What the lists and the games were when they were looked at.
     lists: HashMap<Id, Option<(u64, Base)>>,
@@ -171,8 +178,34 @@ struct State {
     to_bin: HashSet<Id>,
     /// How the last change of the friend's own files is taken back, by its number.
     undo: Option<Back>,
-    /// The game of each server that failed last.
+    /// The game of each server that failed last, until the launcher ends or a new one
+    /// of it is started.
     last_games: HashMap<Id, Ran>,
+    /// Into which server something of the friend's is on its way, by a number of its own.
+    putting: HashMap<u64, Id>,
+}
+
+/// While it lives, something of the friend's is on its way into a server, of which
+/// what is kept stays.
+struct Putting {
+    inner: Arc<Inner>,
+    number: u64,
+}
+
+impl Drop for Putting {
+    fn drop(&mut self) {
+        lock(&self.inner.state).putting.remove(&self.number);
+        // The server may have gone meanwhile.
+        self.inner.drop_gone();
+    }
+}
+
+impl State {
+    fn give_up_look(&mut self, id: &Id) {
+        if let Some((_, look)) = self.looks.remove(id) {
+            look.cancel();
+        }
+    }
 }
 
 /// What is worked with: the number of the link, what the manager says of the server, and
@@ -206,6 +239,12 @@ struct Then {
     agreed: Option<Consent>,
     /// Only without the mods of the friend's.
     without: bool,
+}
+
+/// The folder of downloads as one who waits for a file of it has it.
+struct Downloading {
+    folder: PathBuf,
+    watching: Watching,
 }
 
 /// Why work came to its end without a game.
@@ -257,6 +296,9 @@ impl Work {
             members: tokio::sync::Mutex::default(),
             folders: tokio::sync::Mutex::default(),
             state: Mutex::default(),
+            seen: watch::Sender::default(),
+            gone: Mutex::default(),
+            walked: tokio::sync::Mutex::default(),
             stop: CancellationToken::new(),
         });
         let mut list = inner.backend.managers();
@@ -425,6 +467,7 @@ impl Inner {
             all.map(|id| (id.clone(), choices.of(&id))).collect()
         };
         let mut new = Vec::new();
+        let failed: HashSet<Id> = lock(&self.state).last_games.keys().cloned().collect();
         self.change(|shown| {
             let before = bases(shown);
             shown.managers = managers.to_vec();
@@ -475,6 +518,8 @@ impl Inner {
                     let of = Of {
                         own,
                         folder,
+                        // How its last game ended is told still.
+                        failed: failed.contains(&id).then_some(Failed::Crash),
                         ..Of::default()
                     };
                     shown.of.insert(id.clone(), of);
@@ -483,8 +528,10 @@ impl Inner {
             }
         });
         for id in new {
+            lock(&self.gone).remove(&id);
             self.goes_on(|inner| async move { inner.remember(&id).await });
         }
+        self.drop_gone();
         self.welcome();
         self.follow_the_list();
         if managers.iter().any(|one| one.reach == Reach::Away) {
@@ -492,7 +539,67 @@ impl Inner {
         }
     }
 
+    /// Lets go of what is kept of servers that their manager lists no more, or whose
+    /// manager is forgotten: all but of one that is played on or worked for.
+    /// It goes by the list as it is at this moment, and no other comes until all is
+    /// let go: one that was told before may miss a server that is listed again.
+    fn drop_gone(&self) {
+        let mut state = lock(&self.state);
+        let list = self.backend.managers();
+        let managers = list.borrow();
+        let worked = state.job.as_ref().map(|job| job.id.clone());
+        let (played, done) = {
+            let shown = self.shown.borrow();
+            let played = shown.playing.as_ref().and_then(|one| one.id.clone());
+            (played, shown.doing.as_ref().map(|one| one.id.clone()))
+        };
+        let putting: HashSet<Id> = state.putting.values().cloned().collect();
+        let stays = |id: &Id| {
+            let busy = [&worked, &played, &done];
+            busy.iter().any(|one| one.as_ref() == Some(id))
+                || putting.contains(id)
+                || may_have(&managers, id)
+        };
+        state.looks.retain(|id, (_, look)| {
+            let stays = stays(id);
+            if !stays {
+                look.cancel();
+            }
+            stays
+        });
+        state.lists.retain(|id, _| stays(id));
+        state.waits.retain(|id, _| stays(id));
+        let gone: Vec<(Id, PathBuf)> = {
+            let shown = self.shown.borrow();
+            let gone = shown.of.iter().filter(|(id, _)| !stays(id));
+            gone.map(|(id, of)| (id.clone(), of.folder.clone()))
+                .collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        self.change(|shown| {
+            for (id, _) in &gone {
+                shown.of.remove(id);
+            }
+            shown.fetched.retain(&stays);
+        });
+        lock(&self.gone).extend(gone);
+    }
+
     // What the friend has of their own.
+
+    /// Keeps what is kept of the server until what is put into it is there.
+    fn putting(self: &Arc<Self>, id: &Id) -> Putting {
+        let mut state = lock(&self.state);
+        state.number += 1;
+        let number = state.number;
+        state.putting.insert(number, id.clone());
+        Putting {
+            inner: self.clone(),
+            number,
+        }
+    }
 
     /// Does something with it, and shows what there is then.
     async fn change_mine(self: &Arc<Self>, id: &Id, change: Change) -> Result<Changed> {
@@ -534,7 +641,7 @@ impl Inner {
                 return;
             }
             other_game = of.mine.has_mods_on() != done.list.has_mods_on();
-            of.mine = done.list.clone();
+            of.mine = Arc::new(done.list.clone());
             if other_game {
                 // It may start with another loader now.
                 of.sized = None;
@@ -629,6 +736,7 @@ impl Inner {
         let Some((game, have, used)) = begun else {
             return;
         };
+        let _putting = self.putting(id);
         let got = self.hands.fetch(&game, place, &wanted, &used).await;
         let title = &wanted.title;
         match got {
@@ -794,11 +902,15 @@ impl Inner {
 
     // The files.
 
-    /// Looks at what is to do for a server, for the line. An older look ends.
+    /// Looks at what is to do for a server, for the line, if its page is seen: else that
+    /// is done when it is. An older look ends.
     fn look_at(self: &Arc<Self>, id: &Id) {
         let stop = self.stop.child_token();
         let number = {
             let mut state = lock(&self.state);
+            if state.open.as_ref() != Some(id) {
+                return;
+            }
             state.number += 1;
             let look = (state.number, stop.clone());
             if let Some((_, before)) = state.looks.insert(id.clone(), look) {
@@ -808,7 +920,7 @@ impl Inner {
         };
         let id = id.clone();
         self.goes_on(|inner| async move {
-            let look = inner.look_through(&id, number);
+            let look = inner.look_through(&id, number, &stop);
             stop.run_until_cancelled(look).await;
         });
     }
@@ -831,8 +943,9 @@ impl Inner {
         true
     }
 
-    async fn look_through(self: &Arc<Self>, id: &Id, number: u64) {
-        let mine = self.change_mine(id, Change::Look).await;
+    /// `stop` ends it, also where it waits for the turn of the folder.
+    async fn look_through(self: &Arc<Self>, id: &Id, number: u64, stop: &CancellationToken) {
+        let mine = self.change_mine_until(id, Change::Look, stop).await;
         let mine = mine.map(|done| done.list).unwrap_or_default();
         let Some(card) = self.card(id) else {
             return;
@@ -857,8 +970,7 @@ impl Inner {
             },
         };
         let site = self.site(id);
-        // It is dropped with the launcher, also while it waits.
-        let plan = self.hands.plan(&site, &pack, &self.stop).await;
+        let plan = self.hands.plan(&site, &pack, stop).await;
         let is_planned = plan.is_ok();
         let is_taken = matches!(plan, Err(Error::FolderTaken));
         let asks_new = matches!(&plan, Ok(plan) if matches!(plan.ask, Ask::NewFromHost(_)));
@@ -882,6 +994,7 @@ impl Inner {
                 .as_ref()
                 .filter(|(one, _)| Some(one) == now.as_ref());
             size = sized.map(|(_, bytes)| *bytes);
+            let plan = shared(&of.files, plan);
             of.files = Files::Known(Known {
                 plan,
                 game_bytes: size,
@@ -893,9 +1006,8 @@ impl Inner {
         if !found || !is_planned || !asks_size || size.is_some() {
             return;
         }
-        let cancel = self.stop.child_token();
         let dressed = mine.dress(&card);
-        let sizes = self.hands.sizes(&site, &dressed, &pack, &cancel).await;
+        let sizes = self.hands.sizes(&site, &dressed, &pack, stop).await;
         self.found(id, number, |of, now| match (&mut of.files, sizes) {
             // It is looked at anew.
             _ if now.as_ref() != Some(&of_which) => {}
@@ -1004,10 +1116,13 @@ impl Inner {
         if state.job.as_ref().is_none_or(|job| job.number != number) {
             return false;
         }
-        self.change(|shown| {
-            if let Some(doing) = &mut shown.doing {
+        // Not by `change`, which copies all that is shown to tell whether it changed.
+        self.shown.send_if_modified(|shown| match &mut shown.doing {
+            Some(doing) if doing.step != step => {
                 doing.step = step;
+                true
             }
+            _ => false,
         });
         true
     }
@@ -1139,7 +1254,7 @@ impl Inner {
             if let Some(of) = shown.of.get_mut(id) {
                 of.pack = Some(pack.clone());
                 of.files = Files::Known(Known {
-                    plan: plan.clone(),
+                    plan: shared(&of.files, plan.clone()),
                     game_bytes: None,
                 });
             }
@@ -1176,10 +1291,11 @@ impl Inner {
                 of.fitted = true;
                 of.hand = None;
                 if let Files::Known(known) = &mut of.files {
-                    known.plan.ask = Ask::Nothing;
-                    known.plan.fetch.clear();
-                    known.plan.from_host.clear();
-                    known.plan.bytes = 0;
+                    let plan = Arc::make_mut(&mut known.plan);
+                    plan.ask = Ask::Nothing;
+                    plan.fetch.clear();
+                    plan.from_host.clear();
+                    plan.bytes = 0;
                 }
             }
         })?;
@@ -1411,6 +1527,7 @@ impl Inner {
             if state.job.as_ref().is_none_or(|job| job.number != number) {
                 drop(state);
                 // It was stopped, and only now nothing changes there any more.
+                self.drop_gone();
                 return self.look_at(&id);
             }
             if let Ok(Done::Started) = ended {
@@ -1442,6 +1559,8 @@ impl Inner {
                 }
             });
         }
+        // It may have gone while it was worked for.
+        self.drop_gone();
         self.look_at(&id);
     }
 
@@ -1509,7 +1628,8 @@ impl Inner {
                     window,
                     shut_out,
                     ended,
-                } = game.look().await;
+                    // Its window counts only until the work that started it is over.
+                } = game.look(number.is_some()).await;
                 if (window || ended.is_some() || began.elapsed() >= NO_WINDOW)
                     && let Some(number) = number.take()
                 {
@@ -1529,6 +1649,11 @@ impl Inner {
                     return;
                 }
                 sleep(LOOK).await;
+                // One whose window was seen, or given up, is left alone until it has
+                // something to say: beside a game the launcher is to cost nothing.
+                if number.is_none() {
+                    game.changed().await;
+                }
             }
         });
     }
@@ -1559,6 +1684,8 @@ impl Inner {
                 };
             }
         });
+        // It may have gone while it was played on.
+        self.drop_gone();
         if let Some(id) = id {
             self.look_at(&id);
         }
@@ -1662,24 +1789,36 @@ impl Inner {
         let id = id.clone();
         self.goes_on(|inner| async move {
             // Begun before the page is opened: what is there already is not new.
-            let hands = inner.hands.clone();
-            let coming = tokio::task::spawn_blocking(move || hands.coming()).await;
+            let begun = inner.watching().await;
+            // The window may have been closed meanwhile.
+            if lock(&inner.state).waits.get(&id) != Some(&number) {
+                return;
+            }
             inner.hands.browse(&web.page);
-            let Ok(Some(mut coming)) = coming else {
+            let Some(mut watching) = begun else {
                 inner.hand(&id, number, web.sha512, HandStage::Missing);
                 return;
             };
-            let mut others = HashSet::new();
-            for look in 1..=LOOKED_FOR {
+            // Those that did not fit or could not be read, as they were then.
+            let mut others = HashMap::new();
+            // Only the time the page was seen counts.
+            let mut time = Duration::ZERO;
+            let mut told_nothing = false;
+            loop {
                 sleep(CAME).await;
-                let looked = tokio::task::spawn_blocking(move || (coming(), coming)).await;
-                let Ok((came, again)) = looked else {
+                if !inner.until_seen(&id, number).await {
+                    return;
+                }
+                let Some((came, again)) = inner.came_since(watching).await else {
                     return;
                 };
-                coming = again;
-                let mut wrong = look == NOTHING_CAME;
+                watching = again;
+                time += CAME;
+                let mut wrong = !told_nothing && time >= NOTHING_CAME;
+                told_nothing |= wrong;
                 for file in came {
-                    if others.contains(&file.path) {
+                    let stamp = watching.watching.stamp(&file.name);
+                    if others.get(&file.path) == Some(&stamp) {
                         continue;
                     }
                     if file.size == web.size && inner.hands.is_it(&file.path, web.sha512).await {
@@ -1687,17 +1826,80 @@ impl Inner {
                         inner.hand(&id, number, web.sha512, came);
                         return;
                     }
-                    wrong |= others.insert(file.path);
+                    others.insert(file.path, stamp);
+                    wrong = true;
                 }
                 let goes_on = match wrong {
                     true => inner.hand(&id, number, web.sha512, HandStage::Missing),
                     false => lock(&inner.state).waits.get(&id) == Some(&number),
                 };
-                if !goes_on {
+                // One step more: what is found at the end is seen a second time.
+                if !goes_on || time > LOOKED_FOR {
                     return;
                 }
             }
         });
+    }
+
+    /// Rests while the page of `id` is not seen, which costs nothing. `false` if the
+    /// wait of this number is over by then.
+    async fn until_seen(&self, id: &Id, number: u64) -> bool {
+        let mut seen = self.seen.subscribe();
+        loop {
+            let here = seen.borrow_and_update().as_ref() == Some(id);
+            {
+                let state = lock(&self.state);
+                if state.waits.get(id) != Some(&number) {
+                    return false;
+                }
+            }
+            if here {
+                return true;
+            }
+            if seen.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// What the folder of downloads has now, `None` if it cannot be read. It is walked
+    /// through no more than once in a step, however many wait: who comes meanwhile takes
+    /// what was found. `now` for one who begins, to whom nothing that is there is new.
+    async fn walk(&self, folder: &Path, now: bool) -> Option<Arc<web_files::Listed>> {
+        // Held over the walk, so that who comes then waits for it.
+        let mut last = self.walked.lock().await;
+        if let Some((at, there)) = &*last
+            && !now
+            && at.elapsed() < CAME
+        {
+            return Some(there.clone());
+        }
+        let at = Instant::now();
+        let (hands, folder) = (self.hands.clone(), folder.to_path_buf());
+        let walked = tokio::task::spawn_blocking(move || hands.walk(&folder));
+        let there = Arc::new(walked.await.ok().flatten()?);
+        *last = Some((at, there.clone()));
+        Some(there)
+    }
+
+    /// Begins to watch the folder of downloads: what is there now is never new.
+    async fn watching(&self) -> Option<Downloading> {
+        let folder = self.hands.downloads()?;
+        let there = self.walk(&folder, true).await?;
+        Some(Downloading {
+            watching: Watching::among(&folder, &there),
+            folder,
+        })
+    }
+
+    /// What has come into the folder since it was begun to be watched.
+    async fn came_since(&self, mut one: Downloading) -> Option<(Vec<WebFile>, Downloading)> {
+        let there = self.walk(&one.folder, false).await;
+        let looked = tokio::task::spawn_blocking(move || {
+            let found = one.watching.new_among(there.as_deref());
+            (found, one)
+        });
+        looked.await.ok()
     }
 
     /// Writes how far a file by hand is, if it is still waited for by this number.
@@ -1742,7 +1944,9 @@ impl Inner {
         };
         let id = id.clone();
         let inner = self.clone();
+        let putting = self.putting(&id);
         self.to_its_end(async move {
+            let _putting = putting;
             let site = inner.site(&id);
             match inner.hands.take(&site, &pack, &file).await {
                 Ok(true) => {
@@ -1814,7 +2018,12 @@ impl Inner {
                 // The next link of theirs shows them all.
                 lock(&self.choices).show_all(&host);
                 self.save();
-                self.change(|shown| shown.of.retain(|id, _| id.host != host));
+                let putting: HashSet<Id> = lock(&self.state).putting.values().cloned().collect();
+                self.change(|shown| {
+                    shown
+                        .of
+                        .retain(|id, _| id.host != host || putting.contains(id));
+                });
             }
         }
     }
@@ -1847,11 +2056,15 @@ impl Inner {
     }
 
     /// The folders of the games of all other servers, also of those that are out of the
-    /// list.
+    /// list or gone.
     fn folders_of_others(&self, id: &Id) -> Vec<PathBuf> {
         let shown = self.shown.borrow();
         let others = shown.of.iter().filter(|(one, _)| *one != id);
-        others.map(|(_, of)| of.folder.clone()).collect()
+        let mut folders: Vec<PathBuf> = others.map(|(_, of)| of.folder.clone()).collect();
+        let gone = lock(&self.gone);
+        let others = gone.iter().filter(|(one, _)| *one != id);
+        folders.extend(others.map(|(_, folder)| folder.clone()));
+        folders
     }
 
     /// Whether another server has its game in this folder.
@@ -1948,10 +2161,34 @@ impl Desk for Work {
     fn look(&self, id: &Id) {
         {
             let mut state = lock(&self.0.state);
-            state.open = Some(id.clone());
+            // What the page before has asked for is asked no more.
+            if let Some(before) = state.open.replace(id.clone())
+                && before != *id
+            {
+                state.give_up_look(&before);
+            }
             state.lists.remove(id);
         }
+        self.0.seen.send_replace(Some(id.clone()));
         self.0.follow_the_list();
+    }
+
+    fn leave(&self, closed: bool) {
+        let mut state = lock(&self.0.state);
+        if closed {
+            // What is waited for is given up with the window, also what a wait does
+            // just now.
+            state.waits.clear();
+            self.0.change(|shown| {
+                for of in shown.of.values_mut() {
+                    of.hand.take_if(|hand| hand.stage == HandStage::Waiting);
+                }
+            });
+        }
+        if let Some(left) = state.open.take() {
+            state.give_up_look(&left);
+        }
+        self.0.seen.send_replace(None);
     }
 
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
@@ -2056,7 +2293,9 @@ impl Desk for Work {
         files: Vec<PathBuf>,
     ) -> (Vec<PathBuf>, Option<u64>) {
         let (inner, id) = (self.0.clone(), id.clone());
+        let putting = self.0.putting(&id);
         let put = self.0.handle.spawn(async move {
+            let _putting = putting;
             let new = files.iter().map(|file| New {
                 file: file.clone(),
                 name: name_of(file),
@@ -2102,7 +2341,9 @@ impl Desk for Work {
             return false;
         };
         let inner = self.0.clone();
+        let putting = self.0.putting(&last.id);
         let back = self.0.handle.spawn(async move {
+            let _putting = putting;
             let done = inner
                 .do_mine(&last.id, Change::Back(last.undo.clone()))
                 .await;
@@ -2283,9 +2524,30 @@ impl Finds for Work {
 impl Downloads for Work {
     fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
         let (tell, told) = watch::channel(Vec::new());
-        let hands = self.0.hands.clone();
-        self.0
-            .goes_on(|_| watch_folder(move || hands.downloads(), tell));
+        self.0.goes_on(|inner| async move {
+            let Some(mut watching) = inner.watching().await else {
+                // Not the folder: its path has the user's name.
+                tracing::info!("the downloads folder cannot be watched");
+                return;
+            };
+            loop {
+                tokio::select! {
+                    () = tell.closed() => return,
+                    () = sleep(CAME) => {}
+                }
+                let Some((found, again)) = inner.came_since(watching).await else {
+                    return;
+                };
+                watching = again;
+                tell.send_if_modified(|told| {
+                    let other = *told != found;
+                    if other {
+                        *told = found;
+                    }
+                    other
+                });
+            }
+        });
         told
     }
 
@@ -2366,9 +2628,18 @@ impl Work {
     }
 }
 
-fn name_of(file: &std::path::Path) -> String {
+fn name_of(file: &Path) -> String {
     let name = file.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
+}
+
+/// The plan of a server, as the one it has already where that says the same: what is
+/// drawn of it is then not made anew.
+fn shared(files: &Files, plan: Plan) -> Arc<Plan> {
+    match files {
+        Files::Known(known) if *known.plan == plan => known.plan.clone(),
+        _ => Arc::new(plan),
+    }
 }
 
 /// Which game each server has, as far as its manager says it now.
@@ -2389,6 +2660,15 @@ fn without_port(address: &str) -> &str {
         Some((host, port)) if port.parse::<u16>().is_ok() => host,
         _ => address,
     }
+}
+
+/// Whether the server may still be of its manager: only one that is there tells all
+/// it has.
+fn may_have(managers: &[Manager], id: &Id) -> bool {
+    managers.iter().any(|manager| {
+        let listed = manager.servers.iter().any(|one| one.id == id.server);
+        manager.host == id.host && (listed || !matches!(manager.reach, Reach::There { .. }))
+    })
 }
 
 fn ids(manager: &Manager) -> impl Iterator<Item = Id> {

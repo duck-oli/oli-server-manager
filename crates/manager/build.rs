@@ -1,10 +1,10 @@
 //! Tells the linker what every build of the app gets, however it is built. The
-//! launcher takes all of it too, and for now the same icon.
+//! launcher takes all of it too, with an icon of its own.
 
 use std::{env, fs, path::Path};
 
-// From the folder of either of the two apps.
-const ICON: &str = "../manager/assets/app.ico";
+// From the folder of the app that is built: each of the two has its own.
+const ICON: &str = "assets/app.ico";
 
 pub fn main() {
     println!("cargo::rerun-if-changed=build.rs");

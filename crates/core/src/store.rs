@@ -536,8 +536,9 @@ impl Store {
         }
     }
 
-    /// The folder of a listed server.
-    pub(crate) fn dir(&self, id: &str) -> Option<PathBuf> {
+    /// The folder of a listed server, also of one that cannot be read. Reads no
+    /// file: whoever wants one server does not have the settings of all read.
+    pub fn dir(&self, id: &str) -> Option<PathBuf> {
         let state = self.lock();
         let entry = state.entries.iter().find(|entry| entry.id == id)?;
         Some(entry.dir.clone())

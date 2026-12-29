@@ -6,7 +6,11 @@ mod common;
 #[path = "work/fake.rs"]
 mod fake;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use fake::*;
 use mcsm_launcher::{
@@ -16,7 +20,6 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Web},
-    hands::Came,
     line::{Act, Big, Line, Mark, line},
     own::{At, Why},
     paths::Paths,
@@ -25,6 +28,7 @@ use mcsm_launcher::{
     work::Work,
 };
 use mcsm_link::{Invite, Net, NetError, Place, State};
+use mcsm_ui::web::Downloads as _;
 use tokio::time::{Instant, sleep};
 
 const GET: Big = Big::Get { early: false };
@@ -389,6 +393,11 @@ async fn an_answer_belongs_to_the_server_it_was_asked_for() {
     world.called("pack lab").await;
     world.work.look(&id("oak"));
     world.fake.let_on();
+    world.rest().await;
+    // The look at lab ended with its page.
+    assert_eq!(world.line("lab").aside, "");
+    assert_eq!(world.line("oak").aside, "모두 430 MB");
+    world.work.look(&id("lab"));
     world.rest().await;
     assert_eq!(world.line("lab").aside, "모두 429 MB");
     assert_eq!(world.line("oak").aside, "모두 430 MB");
@@ -793,6 +802,8 @@ async fn by_hand() -> World {
         told.right.push("X:/right.jar".into());
     })
     .await;
+    let right = world.fake.downloads.join("right.jar");
+    world.fake.told(|told| told.right.push(right));
     world.work.look(&id("lab"));
     world.rest().await;
     world
@@ -803,11 +814,11 @@ fn stage(world: &World) -> Option<Stage> {
     hand.map(|hand| hand.stage)
 }
 
-fn came(path: &str, size: u64) -> Came {
-    Came {
-        path: path.into(),
-        size,
-    }
+/// Puts a file into the folder of downloads, and tells where it is.
+fn came(world: &World, name: &str) -> PathBuf {
+    let file = world.fake.downloads.join(name);
+    std::fs::write(&file, [0; 30]).unwrap();
+    file
 }
 
 #[tokio::test(start_paused = true)]
@@ -820,18 +831,15 @@ async fn a_file_by_hand_is_told_only_once_it_is_the_right_one() {
     world.work.look(&id("oak"));
     sleep(Duration::from_secs(5)).await;
     assert_eq!(stage(&world), Some(Stage::Waiting));
-    // Another file of the same size.
-    world
-        .fake
-        .told(|told| told.came.push(came("X:/other.jar", 30)));
+    // Its page is in front again, and another file of the same size comes.
+    world.work.look(&id("lab"));
+    came(&world, "other.jar");
     sleep(Duration::from_secs(3)).await;
     assert_eq!(stage(&world), Some(Stage::Missing));
     // It is looked for still.
-    world
-        .fake
-        .told(|told| told.came.push(came("X:/right.jar", 30)));
+    let right = came(&world, "right.jar");
     sleep(Duration::from_secs(3)).await;
-    assert_eq!(stage(&world), Some(Stage::Came("X:/right.jar".into())));
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
     assert!(world.now().of[&id("oak")].hand.is_none());
 
     world.work.act(&id("lab"), &Act::PutIn);
@@ -2144,7 +2152,7 @@ fn found(project: &str) -> mcsm_core::content::modrinth::Found {
         loaders: Vec::new(),
         games: Vec::new(),
         downloads: 0,
-        modified: std::time::SystemTime::UNIX_EPOCH,
+        modified: SystemTime::UNIX_EPOCH,
         icon: None,
     }
 }
@@ -2553,4 +2561,477 @@ async fn the_launcher_does_not_end_under_a_change_of_ones_own_files() {
         closing.await;
         assert_eq!(world.now().writes, 0, "{change}");
     }
+}
+
+/// Looks at games since the start: all of them, and those for a window.
+fn looks(world: &World) -> (u32, u32) {
+    world.fake.told(|told| told.looks)
+}
+
+#[tokio::test(start_paused = true)]
+async fn beside_a_running_game_it_is_looked_at_only_when_it_has_something_to_say() {
+    let world = world().await;
+    world.plays("lab").await;
+    world.rest().await;
+    let before = looks(&world);
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(looks(&world), before);
+    // What it says is heard as quickly as ever.
+    let said = Instant::now();
+    world.game(|look| look.shut_out = Some(true));
+    world
+        .until(|shown| shown.playing.as_ref().is_some_and(|it| it.shut_out))
+        .await;
+    assert!(said.elapsed() <= Duration::from_millis(500));
+    // However much it says, it is looked at twice a second at the most.
+    let before = looks(&world);
+    for _ in 0..500 {
+        world.game(|look| look.shut_out = None);
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(looks(&world).0 - before.0 <= 11);
+    // Its end is heard at once, and none of this looked for a window.
+    sleep(Duration::from_secs(1)).await;
+    let ended = Instant::now();
+    world.game(|look| look.ended = Some(Ended::Fine));
+    world.until(|shown| shown.playing.is_none()).await;
+    assert!(ended.elapsed() <= Duration::from_millis(500));
+    assert_eq!(looks(&world).1, before.1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_does_not_come_is_given_up_and_looked_for_no_more() {
+    let world = world().await;
+    world.press("lab");
+    world.called("go oli_friend").await;
+    world.until(|shown| shown.plays(&id("lab"))).await;
+    world.rest().await;
+    let before = looks(&world);
+    // Three minutes of looking, twice a second.
+    assert!((300..=362).contains(&before.1), "{before:?}");
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(looks(&world), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_a_game_of_before_no_window_is_looked_for() {
+    let world = world_with(two(), |told| {
+        told.earlier = Some("oak".into());
+    })
+    .await;
+    sleep(Duration::from_secs(3600)).await;
+    let (all, windows) = looks(&world);
+    assert_eq!(windows, 0);
+    assert!(all <= 2, "{all}");
+    world.ends(Ended::Fine).await;
+}
+
+/// What was asked of a manager or looked through, for the files of a server.
+fn asked_for_files(world: &World) -> Vec<String> {
+    let mut asked = world.fake.took();
+    asked.retain(|call| call.starts_with("pack ") || call.starts_with("plan "));
+    asked
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_that_was_left_asks_and_looks_at_nothing() {
+    for closed in [false, true] {
+        let world = world().await;
+        world.work.look(&id("lab"));
+        world.rest().await;
+        world.work.leave(closed);
+        asked_for_files(&world);
+        world
+            .managers
+            .change("lab", |server| server.card.as_mut().unwrap().list = 2);
+        world.rest().await;
+        world
+            .managers
+            .list
+            .send_modify(|list| list[0].reach = Reach::Away);
+        world.rest().await;
+        world
+            .managers
+            .list
+            .send_modify(|list| list[0].reach = Reach::There { relayed: false });
+        world.rest().await;
+        assert_eq!(asked_for_files(&world), Vec::<String>::new(), "{closed}");
+        // Seen again, it is looked at as it is now.
+        world.fake.told(|told| told.list = Some(2));
+        world.work.look(&id("lab"));
+        world.rest().await;
+        assert_eq!(asked_for_files(&world), ["pack lab", "plan lab"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaving_a_page_ends_the_look_at_it() {
+    let world = world().await;
+    world.fake.hold("pack");
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 2);
+    world.work.leave(false);
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn going_to_another_page_ends_what_the_one_before_asked_for() {
+    let world = world().await;
+    world.fake.hold("pack");
+    // Those of the start are of no page.
+    world.fake.told(|told| told.looked.clear());
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 2);
+    world.work.look(&id("oak"));
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 2, "of one page");
+    // Also where it waits for the folder of its game.
+    let looked = world.fake.told(|told| told.looked.clone());
+    let given_up: Vec<bool> = looked.iter().map(|one| one.is_cancelled()).collect();
+    assert_eq!(given_up, [true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_ends_behind_a_page_that_is_not_seen_is_not_looked_through() {
+    let world = world().await;
+    world.work.look(&id("lab"));
+    world.plays("lab").await;
+    world.work.leave(true);
+    world.rest().await;
+    asked_for_files(&world);
+    world.ends(Ended::Fine).await;
+    assert_eq!(asked_for_files(&world), Vec::<String>::new());
+}
+
+/// Where the lists of a server lie, which a copy would have elsewhere.
+fn lists(shown: &Shown) -> (usize, usize) {
+    let of = &shown.of[&id("lab")];
+    let Files::Known(known) = &of.files else {
+        panic!("{:?}", of.files);
+    };
+    let mine = of.mine.files.as_ptr() as usize;
+    (mine, known.plan.from_host.as_ptr() as usize)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_word_of_progress_copies_no_list() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into(), "oak".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+        let ask = Ask::NewFromHost(vec!["눈싸움.jar".into()]);
+        told.plans
+            .insert("lab".into(), plan(ask, 100 * MB, vec![[1; 64]]));
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    world.fake.hold("fit");
+    world.press("lab");
+    world.called("fit lab").await;
+    let before = world.now();
+    sleep(Duration::from_millis(250)).await;
+    let after = world.now();
+    assert_ne!(step(&before), step(&after), "something was told");
+    assert_eq!(lists(&after), lists(&before));
+}
+
+fn walks(world: &World) -> u32 {
+    world.fake.told(|told| told.walks)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_folder_of_downloads_is_walked_once_in_a_step_for_all_who_wait() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_millis(300)).await;
+    let one = world.work.watch();
+    sleep(Duration::from_millis(400)).await;
+    let two = world.work.watch();
+    sleep(Duration::from_secs(3)).await;
+    let before = walks(&world);
+    sleep(Duration::from_secs(10)).await;
+    let walked = walks(&world) - before;
+    assert!((9..=11).contains(&walked), "{walked}");
+    // And each of them hears of a file.
+    came(&world, "other.jar");
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!((one.borrow().len(), two.borrow().len()), (1, 1));
+    assert_eq!(stage(&world), Some(Stage::Missing));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_rests_while_its_page_is_not_seen() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(3)).await;
+    world.work.look(&id("oak"));
+    sleep(Duration::from_secs(2)).await;
+    let before = walks(&world);
+    sleep(Duration::from_secs(600)).await;
+    assert_eq!(walks(&world), before);
+    // What came meanwhile is found once the page is in front again.
+    let right = came(&world, "right.jar");
+    world.work.look(&id("lab"));
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_has_no_time_while_its_page_is_not_seen() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(3)).await;
+    world.work.look(&id("oak"));
+    sleep(Duration::from_secs(60 * 60)).await;
+    let right = came(&world, "right.jar");
+    world.work.look(&id("lab"));
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
+}
+
+/// One that comes at the very end has been seen once by then, which tells nothing.
+#[tokio::test(start_paused = true)]
+async fn what_is_found_at_the_end_of_a_wait_is_looked_at_once_more() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_millis(30 * 60 * 1000 - 500)).await;
+    let right = came(&world, "right.jar");
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
+    // And there it ends.
+    let before = walks(&world);
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(walks(&world), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_takes_the_place_of_a_wrong_one_is_looked_at_again() {
+    // One that was there when the wait began, and one that came and did not fit.
+    for there in [true, false] {
+        let world = by_hand().await;
+        let put = |minutes: u64| {
+            let file = came(&world, "boss.jar");
+            let written = SystemTime::now() + Duration::from_secs(60 * minutes);
+            let open = std::fs::OpenOptions::new().write(true).open(&file);
+            open.unwrap().set_modified(written).unwrap();
+            file
+        };
+        if there {
+            put(1);
+        }
+        world.work.act(&id("lab"), &Act::OpenPage);
+        sleep(Duration::from_secs(1)).await;
+        if !there {
+            put(1);
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(stage(&world), Some(Stage::Missing));
+        }
+        // Another of the same size takes its place, and is the right one.
+        let file = world.fake.downloads.join("boss.jar");
+        world.fake.told(|told| told.right.push(file));
+        let right = put(2);
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(stage(&world), Some(Stage::Came(right)), "{there}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_with_the_window() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(3)).await;
+    world.work.leave(true);
+    sleep(Duration::from_secs(2)).await;
+    let before = walks(&world);
+    assert_eq!(stage(&world), None, "nothing is waited for");
+    came(&world, "right.jar");
+    world.work.look(&id("lab"));
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(walks(&world), before);
+    assert_eq!(world.line("lab").acts, [Act::OpenPage]);
+}
+
+/// What a wait was doing when the window was closed comes to nothing.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_was_closed_says_nothing_any_more() {
+    // Before the page of the file was opened.
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    world.work.leave(true);
+    sleep(Duration::from_secs(3)).await;
+    let calls = world.fake.calls();
+    assert!(!calls.iter().any(|call| call.starts_with("browse ")));
+
+    // While a file that had come was looked at.
+    let world = by_hand().await;
+    world.fake.hold("is_it");
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(1)).await;
+    came(&world, "right.jar");
+    world.called("is_it").await;
+    world.work.leave(true);
+    world.fake.let_on();
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(stage(&world), None);
+}
+
+/// The manager lists the server no more.
+fn unlist(world: &World, server: &str) {
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].servers.retain(|one| one.id != server));
+}
+
+fn relist(managers: &Managers, one: &str) {
+    managers
+        .list
+        .send_modify(|list| list[0].servers.push(server(one, one, State::On)));
+}
+
+fn is_kept(world: &World, server: &str) -> bool {
+    world.now().of.contains_key(&id(server))
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_kept_of_a_server_that_is_gone_goes() {
+    let world = world().await;
+    // A manager that is away can tell less than it has.
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::Away);
+    unlist(&world, "oak");
+    world.rest().await;
+    assert!(is_kept(&world, "oak"));
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::There { relayed: false });
+    world.rest().await;
+    assert!(!is_kept(&world, "oak") && is_kept(&world, "lab"));
+    // One that comes back is looked through as at the start.
+    world.managers.list.send_modify(|list| {
+        list[0]
+            .servers
+            .push(server("oak", "참나무 마을", State::On))
+    });
+    world.rest().await;
+    assert!(world.now().of[&id("oak")].fitted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() {
+    let world = world().await;
+    world.plays("lab").await;
+    unlist(&world, "lab");
+    world.rest().await;
+    assert!(is_kept(&world, "lab"));
+    world.ends(Ended::Failed { report: None }).await;
+    assert!(!is_kept(&world, "lab"));
+    // Its last words stay, and are there again once it is listed again.
+    relist(&world.managers, "lab");
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(world.text("lab"), "게임이 오류로 끝났습니다");
+    assert!(!world.work.log(&id("lab")).await.is_empty());
+    // Until it is started anew.
+    world.plays("lab").await;
+    world.ends(Ended::Fine).await;
+    assert_eq!(world.work.log(&id("lab")).await, "");
+
+    world.fake.hold("fit");
+    world.press("oak");
+    world.called("fit oak").await;
+    unlist(&world, "oak");
+    world.rest().await;
+    assert!(is_kept(&world, "oak"));
+    world.fake.let_on();
+    world.rest().await;
+    assert!(!is_kept(&world, "oak"));
+}
+
+/// A server that is not listed for a while, or whose servers the friend takes out, is
+/// kept while something of theirs is on its way into it.
+#[tokio::test(start_paused = true)]
+async fn what_is_kept_stays_while_something_of_the_friends_is_put_in() {
+    for put in ["found", "files", "by hand", "taken out"] {
+        let world = by_hand().await;
+        world.fake.hold(match put {
+            "files" => "mine",
+            "by hand" => "take",
+            _ => "fetch",
+        });
+        let lab = id("lab");
+        match put {
+            "files" => {
+                let files = vec![PathBuf::from("X:/from/map.jar")];
+                let put = world.work.put_mine(&lab, Place::Mod, files);
+                let while_held = Duration::from_secs(1);
+                assert!(tokio::time::timeout(while_held, put).await.is_err());
+            }
+            "by hand" => world.work.put_in(&lab, Some("X:/right.jar".into())),
+            _ => world.work.put_found(&lab, Place::Mod, &found("map")),
+        }
+        world.rest().await;
+        if put == "taken out" {
+            world.work.take_out(&lab, None);
+            world.work.take_out(&id("oak"), None);
+            sleep(Duration::from_secs(20)).await;
+        } else {
+            unlist(&world, "lab");
+        }
+        world.rest().await;
+        assert!(is_kept(&world, "lab"), "{put}");
+        if put == "found" {
+            // Listed again, it shows that very work still, and takes no second.
+            relist(&world.managers, "lab");
+            world.rest().await;
+            world.work.put_found(&lab, Place::Mod, &found("other"));
+            world.rest().await;
+            let adding = world.now().of[&lab].adding.clone();
+            assert_eq!(adding.as_deref(), Some("map"));
+            unlist(&world, "lab");
+        }
+        world.fake.let_on();
+        world.rest().await;
+        assert!(!is_kept(&world, "lab"), "{put}");
+    }
+}
+
+/// Who lets go of what is kept goes by the list as it is then, not as it was when the
+/// work for that began.
+#[tokio::test(start_paused = true)]
+async fn what_is_listed_again_before_it_is_let_go_keeps_what_it_has() {
+    let world = world().await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    world.work.leave(false);
+    let managers = world.managers.clone();
+    // Lab is listed again while a list without it is taken in, which a new server has
+    // the launcher stop at.
+    world.fake.told(|told| {
+        told.meanwhile = Some(Box::new(move || relist(&managers, "lab")));
+    });
+    world.managers.list.send_modify(|list| {
+        list[0].servers.retain(|one| one.id != "lab");
+        list[0].servers.push(server("new", "new", State::On));
+    });
+    world.rest().await;
+    assert!(world.now().of[&id("lab")].pack.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_folder_of_a_gone_server_is_still_not_that_of_another() {
+    let world = world().await;
+    let folder = world.paths.root.join("picked");
+    let moved = world.work.set_folder(&id("oak"), folder.clone()).await;
+    assert_ne!(moved, Moved::No);
+    unlist(&world, "oak");
+    world.rest().await;
+    let moved = world.work.set_folder(&id("lab"), folder).await;
+    assert_eq!(moved, Moved::No);
 }

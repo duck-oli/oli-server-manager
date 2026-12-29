@@ -4,6 +4,7 @@
 //! `kill_orphan` do that, and what they end is the process that was meant.
 
 mod args;
+mod asks;
 mod commands;
 mod console;
 mod counter;
@@ -13,6 +14,7 @@ mod meter;
 mod net;
 mod preflight;
 mod process;
+pub(crate) mod record;
 mod slot;
 
 use std::collections::HashMap;
@@ -21,7 +23,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::join_all;
 use tokio::sync::{OwnedMutexGuard, broadcast, watch};
@@ -67,6 +69,8 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(5);
 const LATE_LIMIT: Duration = Duration::from_secs(60);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
+/// How long the last lines of a record are waited for.
+const LAST_TRY: Duration = Duration::from_secs(5);
 /// How soon it is tried again to find out what an earlier run of the app left.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// How often who waits for a server that was left looks whether that is still
@@ -192,7 +196,8 @@ pub struct Options {
     /// How often it is looked who is there, what room there is and whether a
     /// server that did not say so is ready, whatever the pace.
     pub look_interval: Duration,
-    /// How often the folder of a server that runs is counted.
+    /// How often the folder of a server that runs is counted while its room is
+    /// looked at, and how old a size may be for who comes to look.
     pub count_interval: Duration,
     /// How long the files of a running server are given to show what a command
     /// that changes its lists did.
@@ -599,8 +604,8 @@ impl Supervisor {
     /// What a server uses, its last half hour, its room and who is there, now and from
     /// now on. Watchers are told only when something is different.
     ///
-    /// The folder is counted when this is first called for a server, and while it
-    /// runs every few minutes. Until that is done its size is zero.
+    /// The folder is counted for who looks at its room ([`Self::look_at_room`]) and
+    /// after a [`Self::recount`]. Until that is done once its size is zero.
     ///
     /// As with `state`, what `borrow` gives must be let go before anything of the
     /// supervisor is called. What it changes waits for that too, such as reading
@@ -668,9 +673,55 @@ impl Supervisor {
         }
     }
 
-    /// A server was removed from the list. What was read of it goes too.
+    /// The user sees the room of this server from now on, or that of none: how large
+    /// its folder is and what is left on its drive. Only for that are a folder
+    /// counted and a drive asked, at once if what is known is old.
+    ///
+    /// Nothing is counted for one that nobody sees so, as on another page or with
+    /// the window away. What was known last stays.
+    pub fn look_at_room(&self, id: Option<&str>) {
+        if self.shared.look_at_room(id)
+            && let Some(id) = id
+        {
+            self.slot(id).meter.wake_up();
+        }
+    }
+
+    /// A server was removed from the list. What was read of it goes too, and what
+    /// it printed: whoever follows its console is told that it is over. If it is
+    /// listed again, it begins with none.
+    ///
+    /// Its state and the count of its runs stay: they are followed by its id for
+    /// as long as the app runs, and a run of a server that is listed again is
+    /// told from the ones before by its number.
     pub fn removed(&self, id: &str) {
-        self.slot(id).meter.forget();
+        let slot = self.slot(id);
+        slot.meter.forget();
+        slot.release_console();
+    }
+
+    /// Removes a server from the list by `unlist`, which may also take its folder
+    /// away. Before that the last try of its record is waited for and what waits
+    /// is given up: nothing is to write into a folder that goes.
+    pub fn removing<T>(&self, id: &str, unlist: impl FnOnce() -> Result<T>) -> Result<T> {
+        let record = self.slot(id).meter.record();
+        record.give_up(Instant::now() + LAST_TRY);
+        let done = unlist()?;
+        self.removed(id);
+        Ok(done)
+    }
+
+    /// The folder of a server is about to be looked at to be exchanged: the last
+    /// try of its record is waited for.
+    pub(crate) fn settle_record(&self, id: &str) {
+        let record = self.slot(id).meter.record();
+        record.wait_ended(Instant::now() + LAST_TRY);
+    }
+
+    /// The folder of a server has been exchanged: the lines of its record that
+    /// waited for what it was are given up.
+    pub(crate) fn forget_record(&self, id: &str) {
+        self.slot(id).meter.record().forget();
     }
 
     /// Lets the folder of a server be counted again, after something in it was
@@ -696,9 +747,11 @@ impl Supervisor {
     }
 
     /// Whether `seen_online` can be relied on for a server that runs: it says who is
-    /// there when it is asked.
+    /// there when it is asked, and has said so within the last three looks. An
+    /// older answer says nothing of who came since.
     pub(crate) fn tells_who_is_there(&self, id: &str) -> bool {
-        self.slot(id).meter.tells_who_is_there()
+        let within = 3 * self.shared.look_interval;
+        self.slot(id).meter.tells_who_is_there(within)
     }
 
     /// The number and the start time of the process of this run, `None` once it is

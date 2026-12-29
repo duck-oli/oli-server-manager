@@ -5,12 +5,13 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, FILETIME, HWND, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -49,6 +50,23 @@ impl Process {
         let process = Process(unsafe { OwnedHandle::from_raw_handle(process) });
         let same = id.started.is_some() && started_of(&process.0) == id.started;
         (same && process.ended().is_none()).then_some(process)
+    }
+
+    /// A token that is cancelled once the process has ended. A thread of its own waits
+    /// for that, which costs nothing and holds up nothing at the end of the launcher.
+    pub fn watch(&self) -> io::Result<CancellationToken> {
+        let process = self.0.try_clone()?;
+        let over = CancellationToken::new();
+        let told = over.clone();
+        std::thread::Builder::new()
+            .name("game-end".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                // SAFETY: the process is open as long as this thread has it.
+                unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+                told.cancel();
+            })?;
+        Ok(over)
     }
 
     /// The code it ended with, `None` while it runs.

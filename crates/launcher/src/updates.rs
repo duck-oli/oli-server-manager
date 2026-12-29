@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::Context;
+use gpui_kit::{BackgroundExecutor, Context};
 use mcsm_core::{
     handover::{Origin, STUCK, came_up_well},
     http::Http,
@@ -424,6 +424,23 @@ impl Inner {
     }
 }
 
+/// Rests until it is worth a look whether the launcher can end for a new version.
+/// `true` if that was the end of a game.
+async fn rest(shown: &mut watch::Receiver<Shown>, executor: &BackgroundExecutor) -> bool {
+    let game = shown.borrow().playing.is_some();
+    // Beside a game the launcher is to cost nothing: its end is what is waited for.
+    if game
+        && shown
+            .wait_for(|shown| shown.playing.is_none())
+            .await
+            .is_ok()
+    {
+        return true;
+    }
+    executor.timer(SEE).await;
+    false
+}
+
 /// What a launcher that has a window does for its updates: it puts the page of
 /// before in front, says that it is up, and ends for a new version that was fetched
 /// once nothing holds it.
@@ -450,10 +467,14 @@ pub fn attend(
     };
     let fetched = updater.clone();
     launcher.ask_for_updates(move || fetched.waits());
+    let mut shown = launcher.desk().shown();
     cx.spawn(async move |this, cx| {
         let mut quiet = 0;
         loop {
-            cx.background_executor().timer(SEE).await;
+            // What was quiet before a game counts no more after it.
+            if rest(&mut shown, cx.background_executor()).await {
+                quiet = 0;
+            }
             let left = this.update(cx, |launcher, cx| {
                 let held = !updater.waits()
                     || holds(&launcher.desk().shown().borrow())
@@ -541,4 +562,36 @@ fn say_up(cx: &mut Context<Launcher>, places: Option<Places>, origin: Origin) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+    use crate::{demo::Demo, desk::Desk as _, shown::Playing};
+
+    #[gpui_kit::test]
+    fn beside_a_game_nothing_wakes_until_it_is_over(cx: &mut TestAppContext) {
+        let demo = Demo::new("home");
+        demo.change(|shown| shown.playing = Some(Playing::default()));
+        let mut shown = demo.shown();
+        let ended = Rc::new(Cell::new(None));
+        let tell = ended.clone();
+        cx.spawn(async move |cx| {
+            let was_game = rest(&mut shown, cx.background_executor()).await;
+            tell.set(Some(was_game));
+        })
+        .detach();
+        for _ in 0..600 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert_eq!(ended.get(), None, "it is woken under the game");
+        demo.change(|shown| shown.playing = None);
+        cx.run_until_parked();
+        assert_eq!(ended.get(), Some(true));
+    }
 }

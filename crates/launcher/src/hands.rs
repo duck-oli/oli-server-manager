@@ -24,7 +24,7 @@ use mcsm_core::{
     ping::ping,
     run::split_args,
     store::{read_up_to, write_atomic},
-    web_files::{Watching, downloads_folder},
+    web_files::{Listed, downloads_folder, listed},
 };
 use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, Place, ServerCard};
 use tokio::sync::{mpsc::UnboundedSender, watch};
@@ -94,14 +94,10 @@ pub struct Look {
 /// A game that was started. It goes on when this is let go.
 #[async_trait]
 pub trait Runs: Send {
-    async fn look(&mut self) -> Look;
-}
-
-/// A file that came into the folder of downloads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Came {
-    pub path: PathBuf,
-    pub size: u64,
+    /// How it is now. Its window is looked for only if `window` asks for it.
+    async fn look(&mut self, window: bool) -> Look;
+    /// Comes back once there is something new to look at: it has ended, or said more.
+    async fn changed(&mut self);
 }
 
 /// A project of Modrinth's as it was found.
@@ -121,9 +117,6 @@ pub enum Got {
     /// It does not go together with this project.
     Clash(String),
 }
-
-/// Tells what came into the folder of downloads since it was made.
-pub type Coming = Box<dyn FnMut() -> Vec<Came> + Send>;
 
 #[async_trait]
 pub trait Hands: Send + Sync + 'static {
@@ -154,9 +147,6 @@ pub trait Hands: Send + Sync + 'static {
     async fn take(&self, site: &Site, pack: &Pack, from: &Path) -> Result<bool>;
     /// Whether the file has this hash.
     async fn is_it(&self, file: &Path, sha512: [u8; 64]) -> bool;
-    /// `None` if there is no folder of downloads.
-    fn coming(&self) -> Option<Coming>;
-
     /// What the game takes beside the files of the server.
     async fn sizes(
         &self,
@@ -220,6 +210,10 @@ pub trait Hands: Send + Sync + 'static {
     async fn picture(&self, url: &str) -> mcsm_core::Result<Vec<u8>>;
     /// The folder of downloads.
     fn downloads(&self) -> Option<PathBuf>;
+    /// What it has, see [`listed`]. `None` if it cannot be read. Waits for the disk.
+    fn walk(&self, folder: &Path) -> Option<Listed> {
+        listed(folder).ok()
+    }
 
     /// What of a game that ended is shown to the friend.
     async fn log(&self, ran: Ran) -> String;
@@ -452,7 +446,8 @@ fn to_bin(what: &Path) -> Result<()> {
     }
 }
 
-struct Started {
+/// A game that was started, as [`Runs`] looks at it.
+pub struct Started {
     running: Running,
     /// Away while it reads.
     listen: Option<Listen>,
@@ -461,7 +456,7 @@ struct Started {
 }
 
 impl Started {
-    fn new(running: Running) -> Started {
+    pub fn new(running: Running) -> Started {
         Started {
             listen: Some(Listen::to(running.folder())),
             running,
@@ -472,14 +467,23 @@ impl Started {
 
 #[async_trait]
 impl Runs for Started {
-    async fn look(&mut self) -> Look {
+    async fn changed(&mut self) {
+        self.running.changed().await;
+    }
+
+    async fn look(&mut self, window: bool) -> Look {
         let ended = match self.running.code() {
             Some(_) => Some(self.running.ended().await),
             None => None,
         };
-        self.window |= self.running.has_window();
+        // Once it was seen there is nothing to look for.
+        if window && !self.window {
+            self.window = self.running.has_window();
+        }
         let mut shut_out = None;
-        if let Some(mut listen) = self.listen.take()
+        // What it printed last is read with its end, told of or not.
+        if (self.running.take_printed() || ended.is_some())
+            && let Some(mut listen) = self.listen.take()
             && let Some((said, listen)) = blocking(move || (listen.shut_out(), listen)).await
         {
             (shut_out, self.listen) = (said, Some(listen));
@@ -577,18 +581,6 @@ impl Hands for Real {
         let file = file.to_path_buf();
         let is_it = move || sha512_of(&file).is_ok_and(|found| found == Sha512(sha512));
         blocking(is_it).await == Some(true)
-    }
-
-    fn coming(&self) -> Option<Coming> {
-        let mut watching = Watching::begin(&downloads_folder()?).ok()?;
-        Some(Box::new(move || {
-            let files = watching.new_ones().into_iter();
-            let came = files.map(|file| Came {
-                path: file.path,
-                size: file.size,
-            });
-            came.collect()
-        }))
     }
 
     async fn sizes(

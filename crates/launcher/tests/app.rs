@@ -103,6 +103,10 @@ impl Desk for Asked {
         self.note(format!("look {}", id.server));
     }
 
+    fn leave(&self, closed: bool) {
+        self.note(format!("leave {closed}"));
+    }
+
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
         self.note(format!("press {} {}", id.server, big.word()));
         self.demo.press(id, big, agreed);
@@ -430,7 +434,14 @@ impl Run {
     /// What was asked of the desk since the last time, without the looks.
     fn asked(&self) -> Vec<String> {
         let mut asked = std::mem::take(&mut *self.desk.asked.lock().unwrap());
-        asked.retain(|one| !one.starts_with("look "));
+        asked.retain(|one| !one.starts_with("look ") && !one.starts_with("leave "));
+        asked
+    }
+
+    /// Which pages the desk was told are seen, since the last time.
+    fn looked(&self) -> Vec<String> {
+        let mut asked = std::mem::take(&mut *self.desk.asked.lock().unwrap());
+        asked.retain(|one| one.starts_with("look ") || one.starts_with("leave "));
         asked
     }
 
@@ -1826,7 +1837,7 @@ fn a_press_that_began_on_another_offer_is_no_answer(cx: &mut TestAppContext) {
                 let Files::Known(known) = &mut of.files else {
                     unreachable!()
                 };
-                known.plan.from_host = vec![[9; 64]];
+                Arc::make_mut(&mut known.plan).from_host = vec![[9; 64]];
             });
             run.wait(cx, 600);
         }
@@ -2055,6 +2066,65 @@ fn the_keyboard_opens_the_menu_of_a_file(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "빼기"), "{:?}", run.names(cx));
 }
 
+/// What the keyboard or a click chose is a file and not a place: files that come before it
+/// change nothing of what is acted on, and of one that is gone nothing is.
+#[gpui_kit::test]
+fn what_was_chosen_in_a_list_stays_the_very_file_when_the_lines_move(cx: &mut TestAppContext) {
+    for chosen_by in ["the keyboard", "a click", "a button of it"] {
+        let run = launch(cx, "mine");
+        run.resize(cx, 1100., 1400.);
+        if chosen_by == "a click" {
+            run.click_id(cx, "mine-row-AppleSkin.jar#0.0");
+        } else {
+            for _ in 0..16 {
+                run.press(cx, "tab");
+                if run.has_focus(cx, "모드 목록") {
+                    break;
+                }
+            }
+            for key in ["home", "down", "down"] {
+                run.press(cx, key);
+            }
+        }
+        if chosen_by == "a button of it" {
+            for _ in 0..4 {
+                run.press(cx, "tab");
+                if run.has_focus(cx, "AppleSkin 켜기") {
+                    break;
+                }
+            }
+        }
+        // Lines come before it.
+        run.change(cx, |shown| {
+            let of = shown.of.values_mut().find(|of| !of.mine.files.is_empty());
+            let files = &mut Arc::make_mut(&mut of.unwrap().mine).files;
+            let mut early = files[0].clone();
+            early.name = "early.jar".into();
+            early.title = "early".into();
+            early.at = At::new(Place::Mod, "early.jar");
+            files.insert(0, early);
+        });
+        assert!(run.asked().is_empty(), "{chosen_by}");
+        run.press(cx, "space");
+        assert_eq!(run.asked(), ["turn mine AppleSkin.jar true"], "{chosen_by}");
+        if chosen_by == "a button of it" {
+            continue;
+        }
+        run.press(cx, "shift-f10");
+        run.click(cx, "빼기");
+        assert_eq!(run.asked(), ["take out mine AppleSkin.jar"], "{chosen_by}");
+        // It is gone: nothing else has its place for the keys.
+        run.press(cx, "space");
+        run.press(cx, "shift-f10");
+        assert!(run.asked().is_empty(), "{chosen_by}");
+        assert!(!run.shows(cx, "빼기"), "{chosen_by}");
+        // The arrows go on from where it was.
+        run.press(cx, "down");
+        run.press(cx, "shift-f10");
+        assert!(run.shows(cx, "빼기"), "{chosen_by}");
+    }
+}
+
 #[gpui_kit::test]
 fn of_a_long_list_only_what_is_seen_is_drawn(cx: &mut TestAppContext) {
     let run = launch(cx, "mine-many");
@@ -2253,7 +2323,8 @@ fn a_card_does_not_come_back_before_its_file_is_taken_out(cx: &mut TestAppContex
 fn two_files_of_one_name_are_two_lines(cx: &mut TestAppContext) {
     let run = launch(cx, "mine-only");
     run.change(cx, |shown| {
-        let files = &mut shown.of.get_mut(&id("lab")).unwrap().mine.files;
+        let mine = &mut shown.of.get_mut(&id("lab")).unwrap().mine;
+        let files = &mut Arc::make_mut(mine).files;
         files.truncate(1);
         let mut twin = files[0].clone();
         (twin.title, twin.on) = ("다른 하나".into(), false);
@@ -2263,4 +2334,50 @@ fn two_files_of_one_name_are_two_lines(cx: &mut TestAppContext) {
     for name in ["미니맵.jar 켜기", "다른 하나 켜기"] {
         assert_eq!(names.iter().filter(|one| *one == name).count(), 1, "{name}");
     }
+}
+
+fn open(run: &Run, cx: &mut TestAppContext, page: Page) {
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.open(page, cx))
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn only_a_page_that_is_seen_is_told_to_the_desk(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    open(&run, cx, Page::Server(id("oak")));
+    open(&run, cx, Page::Server(id("lab")));
+    run.looked();
+    open(&run, cx, Page::Home);
+    assert_eq!(run.looked(), ["leave false"]);
+    open(&run, cx, Page::Settings);
+    assert_eq!(run.looked(), Vec::<String>::new(), "nothing was seen");
+    open(&run, cx, Page::Server(id("oak")));
+    assert_eq!(run.looked(), ["look oak"]);
+    // To the notification area, and nothing is seen.
+    run.close(cx);
+    assert_eq!(run.looked(), ["leave true"]);
+    open(&run, cx, Page::Server(id("lab")));
+    assert_eq!(run.looked(), Vec::<String>::new(), "there is no window");
+    // And back, to the page that was left in front.
+    cx.update(|cx| run.launcher.update(cx, |launcher, cx| launcher.show(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.looked(), ["look lab"]);
+}
+
+#[gpui_kit::test]
+fn a_window_that_can_only_be_made_small_is_left_until_it_is_back(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    open(&run, cx, Page::Server(id("lab")));
+    run.looked();
+    run.corner.takes.set(false);
+    run.close(cx);
+    assert_eq!(run.corner.small.get(), 1);
+    assert_eq!(run.looked(), ["leave false"]);
+    // As Windows does with one that is small, and brought back.
+    VisualTestContext::from_window(run.window(cx), cx).deactivate_window();
+    run.activate(cx);
+    assert_eq!(run.looked(), ["look lab"]);
 }

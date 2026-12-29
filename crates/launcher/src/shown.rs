@@ -124,7 +124,9 @@ pub enum Files {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Known {
-    pub plan: Plan,
+    /// Shared, as all that is as long as a list: each word of progress copies what is
+    /// shown.
+    pub plan: Arc<Plan>,
     /// What the game itself, its loader and its Java still take. `None` until it is
     /// known.
     pub game_bytes: Option<u64>,
@@ -212,7 +214,7 @@ pub struct Of {
     /// Where its game is.
     pub folder: PathBuf,
     /// What the friend put in.
-    pub mine: List,
+    pub mine: Arc<List>,
     /// The project of Modrinth's that is being put in.
     pub adding: Option<String>,
     /// What a game takes beside the files of the server, and which one that is.

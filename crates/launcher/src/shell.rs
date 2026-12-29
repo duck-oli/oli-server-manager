@@ -61,6 +61,14 @@ impl Shell {
             cx.on_focus_out(&downloads.panel, window, |shell, _, window, cx| {
                 shell.focus_left_downloads(window, cx);
             }),
+            // A window that was made small is seen again once it is in front.
+            cx.observe_window_activation(window, |shell, window, cx| {
+                if window.is_window_active() {
+                    shell
+                        .launcher
+                        .update(cx, |launcher, _| launcher.seen_again());
+                }
+            }),
         ];
         cx.defer_in(window, |shell, window, cx| shell.follow(window, cx));
         Shell {

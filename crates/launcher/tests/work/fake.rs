@@ -24,7 +24,7 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Plan},
-    hands::{Came, Coming, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
+    hands::{Got, Hands, Look, Runs, Set, Site, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
     logs::Ran,
@@ -228,7 +228,6 @@ pub struct Told {
     pub refusals: HashMap<&'static str, Refusal>,
     pub fitted: Vec<String>,
     pub taken: Option<Option<String>>,
-    pub came: Vec<Came>,
     pub right: Vec<PathBuf>,
     pub offline: bool,
     /// Tells that the net is another.
@@ -268,6 +267,14 @@ pub struct Told {
     pub around: Vec<String>,
     /// What the store was tidied with, and whether that was to wait then.
     pub tidied: Vec<(fit::Had, bool)>,
+    /// How often a game was looked at, and for its window among that.
+    pub looks: (u32, u32),
+    /// How often the folder of downloads was walked through.
+    pub walks: u32,
+    /// What gives up each look at what the friend has of their own, as it was asked.
+    pub looked: Vec<CancellationToken>,
+    /// What happens while the launcher asks where the game of a server is.
+    pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A mod of the friend's.
@@ -292,6 +299,8 @@ pub struct Fake {
     pub game: watch::Sender<Look>,
     pub earlier: Mutex<Option<PathBuf>>,
     folders: PathBuf,
+    /// The folder of downloads.
+    pub downloads: PathBuf,
     /// The door that is open.
     pub door: Arc<()>,
     /// Held by each request for a list that is under way.
@@ -331,12 +340,19 @@ impl Fake {
 }
 
 /// The game of a test, which is as the test says.
-struct Game(watch::Receiver<Look>);
+struct Game(watch::Receiver<Look>, Arc<Mutex<Told>>);
 
 #[async_trait]
 impl Runs for Game {
-    async fn look(&mut self) -> Look {
-        self.0.borrow().clone()
+    async fn look(&mut self, window: bool) -> Look {
+        let mut told = self.1.lock().unwrap();
+        told.looks.0 += 1;
+        told.looks.1 += u32::from(window);
+        self.0.borrow_and_update().clone()
+    }
+
+    async fn changed(&mut self) {
+        let _ = self.0.changed().await;
     }
 }
 
@@ -373,6 +389,9 @@ impl Hands for Fake {
     }
 
     fn folder(&self, site: &Site) -> PathBuf {
+        if let Some(meanwhile) = self.told(|told| told.meanwhile.take()) {
+            meanwhile();
+        }
         let own = self.folders.join(&site.id.server);
         site.own.folder.clone().unwrap_or(own)
     }
@@ -455,13 +474,8 @@ impl Hands for Fake {
     }
 
     async fn is_it(&self, file: &Path, _: [u8; 64]) -> bool {
+        let _ = self.pass("is_it", "").await;
         self.told(|told| told.right.iter().any(|one| one == file))
-    }
-
-    fn coming(&self) -> Option<Coming> {
-        // What has come is what is told by then.
-        let told = self.told.clone();
-        Some(Box::new(move || told.lock().unwrap().came.clone()))
     }
 
     async fn sizes(
@@ -543,12 +557,15 @@ impl Hands for Fake {
         self.told(|told| told.around.push("go".to_string()));
         self.told(|told| told.went.push(to));
         self.pass("go", &session.player.name).await?;
-        Ok(Box::new(Game(self.game.subscribe())))
+        Ok(Box::new(Game(self.game.subscribe(), self.told.clone())))
     }
 
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)> {
         let folder = self.earlier.lock().unwrap().clone()?;
-        Some((folder, Box::new(Game(self.game.subscribe()))))
+        Some((
+            folder,
+            Box::new(Game(self.game.subscribe(), self.told.clone())),
+        ))
     }
 
     async fn mine(
@@ -557,8 +574,11 @@ impl Hands for Fake {
         _: Option<Base>,
         _: Option<Arc<Pack>>,
         change: Change,
-        _: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<Done> {
+        if matches!(change, Change::Look) {
+            self.told(|told| told.looked.push(cancel.clone()));
+        }
         // What is only looked at is no call.
         let call = match &change {
             Change::Look | Change::Follow => None,
@@ -650,7 +670,12 @@ impl Hands for Fake {
     }
 
     fn downloads(&self) -> Option<PathBuf> {
-        None
+        Some(self.downloads.clone())
+    }
+
+    fn walk(&self, folder: &Path) -> Option<mcsm_core::web_files::Listed> {
+        self.told(|told| told.walks += 1);
+        mcsm_core::web_files::listed(folder).ok()
     }
 
     async fn log(&self, ran: Ran) -> String {
@@ -701,6 +726,8 @@ impl Hands for Fake {
 /// Hands that put the games under these paths.
 pub fn hands(paths: &Paths, mut told: Told) -> Arc<Fake> {
     let earlier = told.earlier.take().map(|name| paths.games.join(name));
+    let downloads = paths.games.with_file_name("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
     Arc::new(Fake {
         told: Arc::new(Mutex::new(told)),
         held: watch::Sender::default(),
@@ -711,6 +738,7 @@ pub fn hands(paths: &Paths, mut told: Told) -> Arc<Fake> {
         }),
         earlier: Mutex::new(earlier),
         folders: paths.games.clone(),
+        downloads,
         door: Arc::default(),
         asking: Arc::default(),
     })

@@ -2293,3 +2293,177 @@ async fn a_backup_puts_no_world_where_the_server_loads_programs_from() {
     );
     assert_same(&all_in(&dir), &before);
 }
+
+/// The first line of the record of the performance.
+const RECORD: &str = "\u{FEFF}시각,CPU 평균(%),CPU 최고(%),메모리 평균(MB),메모리 최고(MB),보내기(KB/s),받기(KB/s),접속자\r\n";
+
+fn record(line: &str) -> Vec<u8> {
+    format!("{RECORD}{line}\r\n").into_bytes()
+}
+
+#[tokio::test]
+async fn the_record_of_the_performance_is_in_no_backup_and_stays() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "performance/2026-12-28.csv", &record("yesterday"));
+    write(&dir, "performance/2026-12-27.csv", b"of a plugin, then");
+    write(&dir, "performance/a-plugin.yml", b"then");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let held = |path: &str| world.held("a", Tab::Manual, &backup.id, path);
+    assert_eq!(held("performance/2026-12-28.csv"), None);
+    assert_eq!(
+        held("performance/2026-12-27.csv").as_deref(),
+        Some(&b"of a plugin, then"[..])
+    );
+    assert_eq!(
+        held("performance/a-plugin.yml").as_deref(),
+        Some(&b"then"[..])
+    );
+
+    write(&dir, "performance/2026-12-28.csv", &record("and more"));
+    write(&dir, "performance/2026-12-29.csv", &record("today"));
+    write(&dir, "performance/2026-12-27.csv", b"of a plugin, now");
+    write(&dir, "performance/a-plugin.yml", b"now");
+    write(&dir, "performance/new-of-the-plugin.yml", b"new");
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    let read = |path: &str| fs::read(dir.join(path)).ok();
+    assert_eq!(read("performance/2026-12-28.csv"), Some(record("and more")));
+    assert_eq!(read("performance/2026-12-29.csv"), Some(record("today")));
+    assert_eq!(
+        read("performance/2026-12-27.csv").as_deref(),
+        Some(&b"of a plugin, then"[..])
+    );
+    assert_eq!(
+        read("performance/a-plugin.yml").as_deref(),
+        Some(&b"then"[..])
+    );
+    assert_eq!(read("performance/new-of-the-plugin.yml"), None);
+}
+
+#[tokio::test]
+async fn a_dated_file_of_a_backup_comes_back_unless_a_record_stands_there() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "performance/2026-12-27.csv", b"theirs");
+    write(&dir, "performance/2026-12-26.csv", b"theirs too");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    // The plugin is gone, and the app has a record under one of its names.
+    fs::remove_dir_all(dir.join("performance")).unwrap();
+    write(&dir, "performance/2026-12-27.csv", &record("ours"));
+
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    let read = |path: &str| fs::read(dir.join(path)).ok();
+    assert_eq!(read("performance/2026-12-27.csv"), Some(record("ours")));
+    assert_eq!(
+        read("performance/2026-12-26.csv").as_deref(),
+        Some(&b"theirs too"[..])
+    );
+    assert!(!dir.join(".mcsm-restore").exists());
+}
+
+#[tokio::test]
+async fn a_folder_that_holds_only_the_record_is_in_no_backup_and_stays() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "performance/2026-12-28.csv", &record("yesterday"));
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let contents = world.home("a").full_contents(&backup.id).unwrap();
+    let of_it: Vec<&str> = contents
+        .entries()
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .filter(|path| path.starts_with("performance"))
+        .collect();
+    assert_eq!(of_it, Vec::<&str>::new());
+    drop(contents);
+
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    let read = fs::read(dir.join("performance/2026-12-28.csv")).unwrap();
+    assert_eq!(read, record("yesterday"));
+}
+
+#[tokio::test]
+async fn lines_that_waited_from_before_a_restore_of_the_whole_server_are_given_up() {
+    let world = World::new();
+    let dir = world.add_fake("a", "");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    // No record can be written: a file is where its folder would be.
+    write(&dir, "performance", b"in the way");
+    let supervisor = &world.place.supervisor;
+    let read = async || {
+        let mut overview = supervisor.overview("a");
+        let has_more = overview.wait_for(|now| !now.history.is_empty());
+        tokio::time::timeout(PATIENCE, has_more)
+            .await
+            .expect("it is not read")
+            .unwrap();
+    };
+    world.run("a").await;
+    supervisor
+        .send(
+            "a",
+            "echo [12:00:00] [Server thread/INFO]: x joined the game",
+        )
+        .unwrap();
+    let mut overview = supervisor.overview("a");
+    let joined = overview.wait_for(|now| now.players.online == 1);
+    tokio::time::timeout(PATIENCE, joined)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = overview.borrow().history.len();
+    let later = overview.wait_for(|now| now.history.len() > before);
+    tokio::time::timeout(PATIENCE, later)
+        .await
+        .unwrap()
+        .unwrap();
+    supervisor.stop("a").await.unwrap();
+
+    fs::remove_file(dir.join("performance")).unwrap();
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    // Nobody comes in this run.
+    world.run("a").await;
+    read().await;
+    supervisor.stop("a").await.unwrap();
+    let lines = || -> Vec<String> {
+        let Ok(files) = fs::read_dir(dir.join("performance")) else {
+            return Vec::new();
+        };
+        files
+            .filter_map(|file| fs::read_to_string(file.unwrap().path()).ok())
+            .flat_map(|text| text.lines().skip(1).map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    };
+    let start = Instant::now();
+    while lines().is_empty() {
+        assert!(start.elapsed() < PATIENCE, "nothing is written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = lines();
+    assert!(lines.iter().all(|line| !line.ends_with(",1")), "{lines:?}");
+}
