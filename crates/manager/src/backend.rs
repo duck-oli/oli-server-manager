@@ -2289,7 +2289,8 @@ impl Backend for CoreBackend {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
             open_anew(&files, &id);
-            contents.forget(&id);
+            // Its folder stays, and may be added again.
+            contents.unlist(&id);
             Ok(())
         })
     }
@@ -3638,6 +3639,9 @@ impl Joined {
         let turn = self.turn_of(id);
         let _turn = turn.lock().await;
         let mut again = Again::new();
+        // What of its contents could not be done just now waits for the next
+        // start, and is not tried over and over at this one.
+        let mut waits_on = false;
         loop {
             self.follow(id);
             self.backups.until_free(id).await;
@@ -3670,23 +3674,26 @@ impl Joined {
             // What waits to become of its mods and plugins is done first, on
             // every way to a start. Nothing but a look for one file if
             // nothing waits, and never the internet.
-            match self.ctx.contents.apply(&self.backups, id).await {
-                Ok(applied) => {
-                    let did = applied.changed > 0 || !applied.left.is_empty();
-                    if !applied.left.is_empty() {
-                        locked(&self.content_left).push((id.to_string(), applied.left));
+            if !waits_on {
+                match self.ctx.contents.apply(&self.backups, id).await {
+                    Ok(applied) => {
+                        waits_on = applied.still_waits;
+                        let did = applied.changed > 0 || !applied.left.is_empty();
+                        if !applied.left.is_empty() {
+                            locked(&self.content_left).push((id.to_string(), applied.left));
+                        }
+                        // That took a while: all is looked at once more.
+                        if did {
+                            continue;
+                        }
                     }
-                    // That took a while: all is looked at once more.
-                    if did {
+                    // A backup took the folder in between.
+                    Err(Error::Changing(_)) if again.after_changing(self.backups.busy(id)) => {
                         continue;
                     }
+                    // It is not started as half of what it is to be.
+                    Err(error) => return Err(error.into()),
                 }
-                // A backup took the folder in between.
-                Err(Error::Changing(_)) if again.after_changing(self.backups.busy(id)) => {
-                    continue;
-                }
-                // It is not started as half of what it is to be.
-                Err(error) => return Err(error.into()),
             }
             // The change that this run is a trial of.
             let contents = self.ctx.contents.clone();
@@ -5113,6 +5120,27 @@ mod tests {
     }
 
     #[test]
+    fn what_is_noted_of_the_contents_stays_off_the_list_and_goes_to_the_bin() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        let content = backend.ctx.paths.state.join("content");
+        std::fs::create_dir_all(&content).unwrap();
+        let record = content.join("a.json");
+        std::fs::write(&record, "{}").unwrap();
+        gpui_kit::block_on(backend.forget("a")).unwrap();
+        assert!(record.is_file());
+
+        // A folder that is gone is only unlisted: nothing goes to the Recycle
+        // Bin of this PC.
+        std::fs::remove_file(dir.join("server.json")).unwrap();
+        add(&backend, &dir, "a");
+        std::fs::remove_dir_all(&dir).unwrap();
+        gpui_kit::block_on(backend.trash("a")).unwrap();
+        assert!(!record.exists());
+    }
+
+    #[test]
     fn files_are_opened_anew_once_a_server_was_listed_or_unlisted() {
         for how in ["forget", "trash", "relist"] {
             let (temp, _runtime, backend) = core();
@@ -5748,6 +5776,52 @@ mod tests {
         let left = vec![("a".to_string(), vec![pack])];
         assert_eq!(backend.take_content_left(), left);
         assert_eq!(backend.take_content_left(), Vec::new());
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_done_just_now_is_tried_once_at_a_start() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        started(&backend);
+        let pack = dir.join("world/datapacks/pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("pack.mcmeta"), "{}").unwrap();
+        let id = mcsm_core::content::folder_id(&pack).unwrap();
+        let next = serde_json::json!({
+            "schema": 1, "change": "c", "steps": [{
+                "kind": "datapack", "title": "pack",
+                "was": { "path": "world/datapacks/pack", "sha512": null, "id": id },
+                "then": null,
+            }],
+        });
+        let waits = backend.ctx.paths.state.join("content/a.next.json");
+        std::fs::create_dir_all(waits.parent().unwrap()).unwrap();
+        std::fs::write(&waits, next.to_string()).unwrap();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        backend.ctx.contents.trash_with(Arc::new(move |_, _| {
+            // One that is asked for ever ends the test instead of hanging it.
+            match counted.fetch_add(1, Ordering::SeqCst) < 5 {
+                true => Err(Error::Cancelled),
+                false => Ok(()),
+            }
+        }));
+
+        let started = gpui_kit::block_on(backend.start("a", false));
+        // It has nothing to be started with, which is found after that.
+        assert!(
+            matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert!(waits.is_file() && pack.is_dir());
+        let left = Left {
+            title: "pack".to_string(),
+            why: mcsm_core::content::Why::NotTakenOut,
+        };
+        let left = vec![("a".to_string(), vec![left])];
+        assert_eq!(backend.take_content_left(), left);
     }
 
     #[test]

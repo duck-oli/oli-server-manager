@@ -136,9 +136,9 @@ pub(super) fn page_at(kind: Kind, slug: &str) -> Option<String> {
 pub(super) fn reasons(item: &Item) -> Vec<String> {
     let needed = (!item.needed_by.is_empty())
         .then(|| format!("{}에 필요합니다.", item.needed_by.join(", ")));
-    let terrain = item
-        .makes_terrain
-        .then(|| "월드가 이어지지 않을 수 있습니다.".to_string());
+    // What is off has made none of the world yet.
+    let terrain =
+        (item.makes_terrain && item.on).then(|| "월드가 이어지지 않을 수 있습니다.".to_string());
     needed.into_iter().chain(terrain).collect()
 }
 

@@ -128,6 +128,8 @@ pub struct ContentPage {
     putting: Option<put::Putting>,
     /// The number of the latest putting.
     puts: u64,
+    /// What is about to be changed was looked at twice already.
+    looked_again: bool,
     /// The window for own files, if it may be open.
     put_window: Option<(DialogId, WeakEntity<put_window::PutWindow>)>,
     /// The tabs of the server, when it was last looked.
@@ -162,6 +164,125 @@ fn taken_from(edits: &[Edit]) -> Vec<PathBuf> {
             _ => None,
         })
         .collect()
+}
+
+/// The files of this PC that a change takes, to be looked at anew.
+fn to_look_at(edits: &[Edit]) -> Vec<Source> {
+    edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::PutFile { from, name, .. } => {
+                // What was downloaded is in the cache under another name.
+                let is_its_own = from.file_name().is_some_and(|file| file == name.as_str());
+                Some(match is_its_own {
+                    true => Source::Path(from.clone()),
+                    false => Source::Downloaded {
+                        file: from.clone(),
+                        name: name.clone(),
+                    },
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether this is one of what was left.
+fn is_left(edit: &Edit, left: &[ItemId]) -> bool {
+    // What comes new is known by the name it was to have.
+    let new = |name: &str| {
+        left.iter().any(|at| {
+            let file = at.as_str().rsplit('/').next().unwrap_or_default();
+            file.eq_ignore_ascii_case(name)
+        })
+    };
+    let there = |at: &ItemId| left.contains(at);
+    match edit {
+        Edit::On(at) | Edit::Off(at) | Edit::Out(at) | Edit::Back(at) => there(at),
+        Edit::Put(put) => {
+            let name = put.version.main_file().map(|file| file.name.as_str());
+            put.over.as_ref().is_some_and(there) || name.is_some_and(new)
+        }
+        Edit::PutFile { name, over, .. } => over.as_ref().is_some_and(there) || new(name),
+    }
+}
+
+/// Of what is to be said of these edits, only what was done: what was left is
+/// told apart, with its reason.
+fn done_only(said: Said, edits: &[Edit], left: &[ItemId]) -> Said {
+    if left.is_empty() {
+        return said;
+    }
+    let puts = edits.iter().filter_map(|edit| match edit {
+        Edit::Put(put) => Some((put, is_left(edit, left))),
+        _ => None,
+    });
+    let left_of: Vec<&str> = puts
+        .clone()
+        .filter_map(|(put, gone)| gone.then_some(put.title.as_str()))
+        .collect();
+    let done = |titles: Vec<String>| {
+        let titles = titles.into_iter();
+        titles
+            .filter(|title| !left_of.contains(&title.as_str()))
+            .collect::<Vec<_>>()
+    };
+    match said {
+        Said::Added {
+            names,
+            along,
+            found: Some(project),
+        } => {
+            let mut puts = puts.clone();
+            match puts.any(|(put, gone)| gone && put.version.project == project) {
+                true => Said::Nothing,
+                false => Said::Added {
+                    names,
+                    along: done(along),
+                    found: Some(project),
+                },
+            }
+        }
+        // Of own files, whose names are in the order of the edits.
+        Said::Added {
+            names,
+            along,
+            found: None,
+        } => {
+            let names = names.into_iter().zip(edits);
+            let names: Vec<String> = names
+                .filter(|(_, edit)| !is_left(edit, left))
+                .map(|(name, _)| name)
+                .collect();
+            match names.is_empty() {
+                true => Said::Nothing,
+                false => Said::Added {
+                    names,
+                    along,
+                    found: None,
+                },
+            }
+        }
+        Said::Updated(updated, along) => {
+            let updated: Vec<(String, String)> = updated
+                .into_iter()
+                .filter(|(title, _)| !left_of.contains(&title.as_str()))
+                .collect();
+            match updated.is_empty() {
+                true => Said::Nothing,
+                false => Said::Updated(updated, done(along)),
+            }
+        }
+        Said::Changed(name, number) => {
+            let mut puts = puts.clone();
+            match puts.any(|(put, gone)| gone && put.over.is_some()) {
+                true => Said::Nothing,
+                false => Said::Changed(name, number),
+            }
+        }
+        Said::TakenOut { .. } if edits.iter().any(|edit| is_left(edit, left)) => Said::Nothing,
+        said => said,
+    }
 }
 
 /// What a change is about.
@@ -215,6 +336,7 @@ impl ContentPage {
             worlds: worlds::Worlds::default(),
             putting: None,
             puts: 0,
+            looked_again: false,
             put_window: None,
             tabs_seen: &[],
             finding: None,
@@ -513,11 +635,7 @@ impl ContentPage {
             self.change(vec![Edit::On(at)], Said::Nothing, window, cx);
             return;
         }
-        // What is off and only waits to be turned on loses nothing by this.
-        let reasons = match item.on {
-            true => text::reasons(item),
-            false => Vec::new(),
-        };
+        let reasons = text::reasons(item);
         let title = format!("{}{} 끌까요?", item.name, object(&item.name));
         self.ask(
             title,
@@ -535,7 +653,8 @@ impl ContentPage {
         let Some(item) = self.item(&at, cx) else {
             return;
         };
-        let reasons = match item.on {
+        // Also one that is off and waits to be turned on can be needed.
+        let reasons = match item.on || wished_on(item) {
             true => text::reasons(item),
             false => Vec::new(),
         };
@@ -613,7 +732,8 @@ impl ContentPage {
             close_toast(shown, window, cx);
         }
         self.busy.insert(server.clone(), about(&edits));
-        let from = taken_from(&edits);
+        let again = std::mem::take(&mut self.looked_again);
+        let asked = edits.clone();
         self.working_on(match &said {
             Said::Added { found, .. } => found.clone(),
             _ => None,
@@ -628,8 +748,25 @@ impl ContentPage {
                 page.busy.remove(&server);
                 match made {
                     Ok(done) => {
+                        // What was left is still to be had as it was.
+                        let taken: Vec<Edit> = asked
+                            .iter()
+                            .filter(|edit| !is_left(edit, &done.left_at))
+                            .cloned()
+                            .collect();
+                        let said = done_only(said, &asked, &done.left_at);
+                        let from = taken_from(&taken);
                         page.put_from_web(&from, cx);
                         page.done(server, done, said, from, window, cx);
+                    }
+                    // One of the files is another than was looked at.
+                    Err(mcsm_core::Error::Changed { .. })
+                        if !again
+                            && !to_look_at(&asked).is_empty()
+                            && page.server.as_ref() == Some(&server)
+                            && page.shown =>
+                    {
+                        page.put_these(to_look_at(&asked), true, window, cx);
                     }
                     // Pressed while Windows was asked about something else.
                     Err(mcsm_core::Error::Cancelled) => {}
