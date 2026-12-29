@@ -50,8 +50,8 @@ AppPublisher=duck-oli
 AppPublisherURL=https://github.com/duck-oli/oli-server-manager
 VersionInfoVersion={#Version}
 OutputBaseFilename={#SetupName}
-; The manager's icon for now, as the launcher's exe has it.
-SetupIconFile=..\crates\manager\assets\app.ico
+; As the launcher's exe has it.
+SetupIconFile=..\crates\launcher\assets\app.ico
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
