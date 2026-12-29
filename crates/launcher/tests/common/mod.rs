@@ -30,9 +30,11 @@ impl Door for Manage {
         *self.secret.lock().unwrap()
     }
 
-    fn servers(&self) -> watch::Receiver<Told> {
+    fn servers(&self, _: [u8; 32]) -> watch::Receiver<Told> {
         self.told.subscribe()
     }
+
+    fn me(&self, _: [u8; 32], _: &str, _: [u8; 16]) {}
 
     async fn pack(&self, _: &str) -> Option<Pack> {
         None
@@ -67,6 +69,8 @@ pub fn card(id: &str, name: &str, state: State) -> ServerCard {
         address: None,
         ports: Vec::new(),
         list: 1,
+        let_in: None,
+        max: 0,
     }
 }
 

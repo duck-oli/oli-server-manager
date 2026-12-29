@@ -425,6 +425,8 @@ pub enum Question {
     },
     /// Yes cancels the downloads and quits.
     CancelDownloads,
+    /// So many friends are on, whom the end of the app cuts off. Yes ends it.
+    Friends(usize),
     /// Servers of an earlier run that still run. Yes ends them.
     Orphans(Vec<Orphan>),
     /// The window was made small instead of closed, because there is no icon
@@ -719,6 +721,7 @@ impl AppModel {
         self.follow_address_news(cx);
         self.follow_backups(cx);
         self.follow_content(cx);
+        self.follow_link(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();
@@ -732,6 +735,19 @@ impl AppModel {
                 {
                     break;
                 }
+            }
+        })
+        .detach();
+    }
+
+    /// Tells why friends cannot come, where a link that was made cannot be read.
+    fn follow_link(&mut self, cx: &mut Context<Self>) {
+        let trouble = self.backend.link_trouble();
+        cx.spawn(async move |this, cx| {
+            if let Some(error) = trouble.await {
+                let _ = this.update(cx, |model, cx| {
+                    model.fail("초대 링크를 읽지 못했습니다", vec![explain(&error)], cx);
+                });
             }
         })
         .detach();
@@ -1473,6 +1489,11 @@ impl AppModel {
                     }
                 }
             }
+            Question::Friends(_) => {
+                if yes {
+                    self.end_as_asked(cx);
+                }
+            }
             Question::Minimized | Question::Failed { .. } => {}
             Question::BackupNeedsRights {
                 id, cause, notices, ..
@@ -1543,6 +1564,12 @@ impl AppModel {
             if matches!(action, CloseAction::HideToTray { .. }) {
                 self.close_waits();
             }
+        }
+        if matches!(action, CloseAction::Quit | CloseAction::StopThenQuit)
+            && self.asks_for_friends(cx)
+        {
+            cx.notify();
+            return;
         }
         match action {
             CloseAction::HideToTray { notify } => {
@@ -1624,6 +1651,12 @@ impl AppModel {
             cx.notify();
             return;
         }
+        if matches!(action, CloseAction::Quit | CloseAction::StopThenQuit)
+            && self.asks_for_friends(cx)
+        {
+            self.show_window(cx);
+            return;
+        }
         match action {
             CloseAction::Quit => {
                 self.intent = Intent::Quit;
@@ -1651,7 +1684,27 @@ impl AppModel {
         } else if self.active_downloads().next().is_some() {
             self.show_window(cx);
             self.ask(Question::CancelDownloads, cx);
-        } else if self.live().is_empty() {
+        } else if self.asks_for_friends(cx) {
+            self.show_window(cx);
+        } else {
+            self.end_as_asked(cx);
+        }
+    }
+
+    /// Asks before the app ends while friends are on, whom that cuts off. `false`
+    /// if nobody is.
+    fn asks_for_friends(&mut self, cx: &mut Context<Self>) -> bool {
+        let friends = *self.backend.friends().borrow();
+        let asked = |(_, question): &(u64, Question)| matches!(question, Question::Friends(_));
+        if friends > 0 && !self.questions.iter().any(asked) {
+            self.ask(Question::Friends(friends), cx);
+        }
+        friends > 0
+    }
+
+    /// Ends the app as the user asked for it, the servers first.
+    fn end_as_asked(&mut self, cx: &mut Context<Self>) {
+        if self.live().is_empty() && self.active_downloads().next().is_none() {
             self.intent = Intent::Quit;
             self.quit(cx);
         } else {
@@ -1880,7 +1933,12 @@ impl AppModel {
                     }
                 }
                 if failed.is_empty() {
-                    self.quit(cx);
+                    if self.asks_for_friends(cx) {
+                        self.intent = Intent::Run;
+                        self.show_window(cx);
+                    } else {
+                        self.quit(cx);
+                    }
                     return;
                 }
                 self.intent = Intent::Run;

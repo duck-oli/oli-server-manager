@@ -70,7 +70,11 @@ const GAME_FIRST: i32 = 1;
 pub trait Door: Send + Sync {
     /// The one in the link that holds now.
     fn secret(&self) -> Secret;
-    fn servers(&self) -> watch::Receiver<Told>;
+    /// The servers as `friend` is told of them: how they stand with each is their
+    /// own.
+    fn servers(&self, friend: [u8; 32]) -> watch::Receiver<Told>;
+    /// Who `friend` says plays on their launcher, with the number of the account.
+    fn me(&self, friend: [u8; 32], name: &str, id: [u8; 16]);
     /// `None` if there is no such server, or its list cannot be made.
     async fn pack(&self, id: &str) -> Option<Pack>;
     /// Only a file that is on a list and `Source::Host`. It may read the disk.
@@ -528,6 +532,7 @@ async fn serve(
     connection.set_max_concurrent_bi_streams(MAX_STREAMS.into());
     let datagrams = Datagrams::new(connection.clone());
     let guest = Arc::new(Guest {
+        id: seat.id,
         house: seat.house.clone(),
         address: seat.address,
         connection: connection.clone(),
@@ -562,6 +567,8 @@ async fn serve(
 
 /// A friend who is in, for the streams.
 struct Guest {
+    /// The number of the friend's end.
+    id: [u8; 32],
     house: Arc<House>,
     address: Ipv4Addr,
     connection: Connection,
@@ -596,6 +603,10 @@ impl Guest {
             Ask::Bytes { sha512, from } => self.bytes(stream, sha512, from).await,
             Ask::Game { id, port } => self.game(stream, &id, port).await,
             Ask::Udp { id, port } => self.udp(stream, &id, port).await,
+            Ask::Me { name, id } => {
+                self.me(stream, &name, id);
+                Ok(())
+            }
         };
         if let Err(NetError::Words(error)) = done {
             // It says what kind of thing is wrong, never what was in it.
@@ -603,15 +614,20 @@ impl Guest {
         }
     }
 
+    fn me(&self, mut stream: Stream, name: &str, id: [u8; 16]) {
+        self.house.door.me(self.id, name, id);
+        stream.end();
+    }
+
     async fn servers(&self, mut stream: Stream) -> NetResult<()> {
-        let told = self.house.door.servers();
+        let told = self.house.door.servers(self.id);
         self.tell(&mut stream, &told).await?;
         stream.end();
         Ok(())
     }
 
     async fn watch(&self, mut stream: Stream) -> NetResult<()> {
-        let mut told = self.house.door.servers();
+        let mut told = self.house.door.servers(self.id);
         loop {
             told.mark_unchanged();
             self.tell(&mut stream, &told).await?;
@@ -653,7 +669,7 @@ impl Guest {
         let (mut file, length) = house.on_disk(begin).await?;
         let mut left = length.checked_sub(from).ok_or(NetError::NotThere)?;
         send(&mut stream, &[1]).await?;
-        let servers = house.door.servers();
+        let servers = house.door.servers(self.id);
         let play = || house.play(&servers);
         let mut on_way = OnWay::new(&self.backlog);
         let mut piece = vec![0; PIECE];
@@ -692,7 +708,7 @@ impl Guest {
 
     async fn game(&self, stream: Stream, id: &str, port: u16) -> NetResult<()> {
         let way = self.house.way(id, port, Proto::Tcp)?;
-        let _game = Game::begin(&self.house);
+        let _game = Game::begin(&self.house, self.house.door.servers(self.id));
         stream.send.set_priority(GAME_FIRST).ok();
         let server = timeout(KNOCK, connect(&way, self.address)).await;
         let server = server.map_err(|_| NetError::NotThere)??;
@@ -798,20 +814,23 @@ fn is_online(servers: &watch::Receiver<Told>) -> bool {
 }
 
 /// Counted as long as it lives.
-struct Game<'a>(&'a House);
+struct Game<'a> {
+    house: &'a House,
+    servers: watch::Receiver<Told>,
+}
 
 impl Game<'_> {
-    fn begin(house: &House) -> Game<'_> {
+    fn begin(house: &House, servers: watch::Receiver<Told>) -> Game<'_> {
         house.games.fetch_add(1, Ordering::SeqCst);
-        Game(house)
+        Game { house, servers }
     }
 }
 
 impl Drop for Game<'_> {
     fn drop(&mut self) {
-        let last = self.0.games.fetch_sub(1, Ordering::SeqCst) == 1;
-        if last && !is_online(&self.0.door.servers()) {
-            self.0.play.fetch_add(1, Ordering::SeqCst);
+        let last = self.house.games.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last && !is_online(&self.servers) {
+            self.house.play.fetch_add(1, Ordering::SeqCst);
         }
     }
 }

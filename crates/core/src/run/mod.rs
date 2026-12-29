@@ -563,6 +563,12 @@ impl Supervisor {
         self.shared.late_limit
     }
 
+    /// Who is on a server and how many can be, as far as is known. Unlike
+    /// [`Supervisor::overview`] nothing more is looked at for this.
+    pub fn players(&self, id: &str) -> Players {
+        self.slot(id).meter.players()
+    }
+
     /// Those a running server has said in its log to be there.
     pub(crate) fn heard_there(&self, id: &str) -> Vec<String> {
         self.slot(id).meter.heard_there()

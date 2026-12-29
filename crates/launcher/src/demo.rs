@@ -52,6 +52,8 @@ fn manager(reach: Reach) -> Manager {
             address: None,
             ports: Vec::new(),
             list: 1,
+            let_in: None,
+            max: 0,
         };
         Server {
             id: card.id.clone(),

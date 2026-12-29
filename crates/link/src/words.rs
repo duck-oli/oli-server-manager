@@ -84,6 +84,11 @@ pub struct ServerCard {
     pub ports: Vec<Port>,
     /// The number of `Pack::list`, which is larger whenever that list changes.
     pub list: u64,
+    /// Whether the friend who is told can join, as who they said they are
+    /// (`Ask::Me`). `None` where that cannot be told. The server decides.
+    pub let_in: Option<bool>,
+    /// How many can be on the server at once. 0 where it is not said.
+    pub max: u32,
 }
 
 /// What a server is, as the manager names it.
@@ -231,6 +236,14 @@ pub enum Ask {
         id: String,
         port: u16,
     },
+    /// Who plays on this launcher: the name and the number of their account. Said
+    /// once on each link, and again when another logs in. What it says is nothing
+    /// that is gone by: it only says how the friend is told of each server.
+    Me {
+        name: String,
+        #[serde(serialize_with = "hex::serialize")]
+        id: [u8; 16],
+    },
 }
 
 /// The length of the body after this head, which is looked at before anything of
@@ -367,6 +380,7 @@ impl Ask {
     fn check(&self) -> Result<()> {
         match self {
             Ask::Servers | Ask::Watch => Ok(()),
+            Ask::Me { name, .. } => ensure(is_player(name), "a name of a player"),
             Ask::Pack { id } => ensure(is_id(id), "an id"),
             Ask::Bytes { from, .. } => ensure(*from <= MAX_SIZE, "a place in a file"),
             Ask::Game { id, port } | Ask::Udp { id, port } => {
@@ -464,6 +478,14 @@ fn all_apart<T: Eq + std::hash::Hash>(mut items: impl Iterator<Item = T>) -> boo
     items.all(|item| seen.insert(item))
 }
 
+/// Whether it is a name as Minecraft gives them.
+fn is_player(name: &str) -> bool {
+    (1..=16).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// Whether the id of a server can be part of the name of a folder.
 fn is_id(id: &str) -> bool {
     is_file_name(id) && is_shown(id) && !id.contains(turns)
@@ -513,25 +535,30 @@ fn is_address(address: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
 }
 
-/// A SHA-512 as 128 hex digits.
+/// Bytes as two hex digits each, as of a SHA-512.
 mod hex {
     use serde::{Deserialize, Deserializer, Serializer, de};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
-        let mut text = String::with_capacity(128);
+    pub fn serialize<S: Serializer, const N: usize>(
+        bytes: &[u8; N],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut text = String::with_capacity(2 * N);
         for byte in bytes {
             text.push_str(&format!("{byte:02x}"));
         }
         serializer.serialize_str(&text)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        deserializer: D,
+    ) -> Result<[u8; N], D::Error> {
         let text = String::deserialize(deserializer)?;
-        let no = || de::Error::custom("not a SHA-512");
-        if text.len() != 128 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let no = || de::Error::custom("not as many hex digits");
+        if text.len() != 2 * N || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(no());
         }
-        let mut bytes = [0; 64];
+        let mut bytes = [0; N];
         for (at, byte) in bytes.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).map_err(|_| no())?;
         }

@@ -8,9 +8,11 @@ impl Door for Kept {
         Secret::new([0; 32])
     }
 
-    fn servers(&self) -> watch::Receiver<Told> {
+    fn servers(&self, _: [u8; 32]) -> watch::Receiver<Told> {
         unreachable!()
     }
+
+    fn me(&self, _: [u8; 32], _: &str, _: [u8; 16]) {}
 
     async fn pack(&self, _: &str) -> Option<Pack> {
         None

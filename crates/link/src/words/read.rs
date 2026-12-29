@@ -121,6 +121,12 @@ impl Ask {
             from: u64,
         }
         #[derive(Deserialize)]
+        struct Me {
+            name: String,
+            #[serde(deserialize_with = "hex::deserialize")]
+            id: [u8; 16],
+        }
+        #[derive(Deserialize)]
         struct IdAndPort {
             id: String,
             port: u16,
@@ -144,6 +150,10 @@ impl Ask {
             "udp" => {
                 let IdAndPort { id, port } = entry(raw)?;
                 Ask::Udp { id, port }
+            }
+            "me" => {
+                let Me { name, id } = entry(raw)?;
+                Ask::Me { name, id }
             }
             _ => return Err(Error::Bad("a question that is not known")),
         };
@@ -213,6 +223,11 @@ fn card(raw: &RawValue, left_out: &mut usize) -> Result<Option<ServerCard>> {
         #[serde(borrow)]
         ports: Bounded<&'a RawValue, MAX_PORTS>,
         list: u64,
+        // A manager of before says neither.
+        #[serde(default)]
+        let_in: Option<bool>,
+        #[serde(default)]
+        max: u32,
     }
     let tags: Tags = entry(raw)?;
     let Word::Known(kind) = tags.kind else {
@@ -249,6 +264,8 @@ fn card(raw: &RawValue, left_out: &mut usize) -> Result<Option<ServerCard>> {
         address: parts.address,
         ports,
         list: parts.list,
+        let_in: parts.let_in,
+        max: parts.max,
     }))
 }
 

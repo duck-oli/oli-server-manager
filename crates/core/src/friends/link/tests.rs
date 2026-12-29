@@ -1,0 +1,302 @@
+use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
+
+use super::*;
+use crate::install::private::tests::{access_of, folder_with};
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct State {
+    _dir: tempfile::TempDir,
+    state: PathBuf,
+    friends: Friends,
+}
+
+impl State {
+    fn new() -> State {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let friends = Friends::at(&state);
+        State {
+            _dir: dir,
+            state,
+            friends,
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.state.join("friends.json")
+    }
+
+    /// The same as the app finds it when it is started again.
+    fn again(&self) -> Friends {
+        Friends::at(&self.state)
+    }
+}
+
+fn now() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+}
+
+fn player(name: &str, number: u128) -> Account {
+    Account {
+        name: name.to_string(),
+        uuid: Uuid::from_u128(number),
+    }
+}
+
+fn names(friends: &Friends, server: &str, at: SystemTime) -> Vec<String> {
+    let asked = friends.asked(server, at).unwrap();
+    asked.into_iter().map(|one| one.name).collect()
+}
+
+#[test]
+fn nothing_is_made_before_a_link_is_asked_for() {
+    let state = State::new();
+    let friends = &state.friends;
+    assert!(friends.keys().unwrap().is_none());
+    friends
+        .keep_address([1; 32], [127, 1, 0, 1].into())
+        .unwrap();
+    friends
+        .came("a", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+    friends.says([1; 32], "Steve").unwrap();
+    friends.answered("a", &["Steve".to_string()]).unwrap();
+    assert!(friends.addresses().unwrap().is_empty());
+    assert!(friends.asked("a", now()).unwrap().is_empty());
+    assert!(!state.file().exists());
+}
+
+#[test]
+fn a_link_is_made_once_and_stays() {
+    let state = State::new();
+    let first = state.friends.invite().unwrap();
+    let again = state.friends.invite().unwrap();
+    let read = state.again().keys().unwrap().unwrap();
+    for keys in [again, read] {
+        assert_eq!(keys.key, first.key);
+        assert!(keys.secret == first.secret);
+    }
+    // Made by chance, not by rule.
+    let other = State::new().friends.invite().unwrap();
+    assert_ne!(other.key, first.key);
+    assert!(other.secret != first.secret);
+    assert_ne!(first.key, *first.secret.bytes());
+}
+
+#[test]
+fn a_new_link_has_a_new_secret_and_the_same_key() {
+    let state = State::new();
+    let first = state.friends.invite().unwrap();
+    state
+        .friends
+        .keep_address([1; 32], [127, 1, 0, 1].into())
+        .unwrap();
+
+    let new = state.friends.renew().unwrap();
+
+    assert_eq!(new.key, first.key);
+    assert!(new.secret != first.secret);
+    assert!(state.again().keys().unwrap().unwrap().secret == new.secret);
+    assert_eq!(
+        state.friends.addresses().unwrap().len(),
+        1,
+        "the rest stays"
+    );
+}
+
+#[test]
+fn a_secret_that_cannot_be_saved_does_not_count() {
+    let state = State::new();
+    let first = state.friends.invite().unwrap();
+    let mut rights = std::fs::metadata(state.file()).unwrap().permissions();
+    rights.set_readonly(true);
+    std::fs::set_permissions(state.file(), rights.clone()).unwrap();
+
+    let renewed = state.friends.renew();
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    rights.set_readonly(false);
+    std::fs::set_permissions(state.file(), rights).unwrap();
+    assert!(renewed.is_err());
+    assert!(state.friends.keys().unwrap().unwrap().secret == first.secret);
+    let left: Vec<_> = std::fs::read_dir(&state.state).unwrap().collect();
+    assert_eq!(left.len(), 1, "nothing with a secret is left beside it");
+}
+
+#[test]
+fn the_record_is_for_this_user_alone() {
+    let state = State::new();
+    // As a folder is that others may read, and hands that down.
+    std::fs::create_dir_all(state.state.parent().unwrap()).unwrap();
+    folder_with(&state.state, "(A;OICI;GR;;;BU)(A;OICI;GR;;;WD)");
+    for write in [Friends::invite, Friends::renew] {
+        write(&state.friends).unwrap();
+        let access = access_of(&state.file());
+        assert!(!access.contains("BU") && !access.contains("WD"), "{access}");
+    }
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_told_and_never_written_over() {
+    let state = State::new();
+    std::fs::create_dir_all(&state.state).unwrap();
+    for broken in [
+        "not a record",
+        r#"{"schema":1,"key":"hunter2","secret":[1]}"#,
+        r#"{"schema":2,"key":[],"secret":[]}"#,
+        "",
+    ] {
+        std::fs::write(state.file(), broken).unwrap();
+        for read in [
+            state.friends.keys().map(|_| ()),
+            state.friends.invite().map(|_| ()),
+            state.friends.renew().map(|_| ()),
+            state.friends.addresses().map(|_| ()),
+            state.friends.keep_address([1; 32], [127, 1, 0, 1].into()),
+            state.friends.came("a", [1; 32], &player("Steve", 1), now()),
+        ] {
+            let error = read.expect_err(broken);
+            assert!(matches!(error, Error::Json { .. }), "{error:?}");
+            let said = format!("{error} {error:?}");
+            assert!(!said.contains("hunter2"), "{said}");
+        }
+        assert_eq!(std::fs::read_to_string(state.file()).unwrap(), broken);
+    }
+}
+
+#[test]
+fn neither_key_nor_secret_is_shown() {
+    let keys = State::new().friends.invite().unwrap();
+    assert_eq!(format!("{keys:?}"), "Keys(..)");
+}
+
+#[test]
+fn an_address_is_kept_for_the_next_time() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let at = |last| Ipv4Addr::new(127, 9, 0, last);
+    state.friends.keep_address([1; 32], at(1)).unwrap();
+    state.friends.keep_address([2; 32], at(2)).unwrap();
+    state.friends.keep_address([1; 32], at(3)).unwrap();
+
+    let kept = state.again().addresses().unwrap();
+
+    assert_eq!(kept, HashMap::from([([1; 32], at(3)), ([2; 32], at(2))]));
+}
+
+#[test]
+fn twenty_of_a_server_are_kept_and_the_latest_first() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    for n in 0..25u8 {
+        let at = now() + Duration::from_secs(n.into());
+        let who = player(&format!("p{n}"), n.into());
+        state.friends.came("a", [n; 32], &who, at).unwrap();
+    }
+    state
+        .friends
+        .came("b", [1; 32], &player("other", 99), now())
+        .unwrap();
+
+    let asked = names(&state.friends, "a", now() + DAY);
+
+    let expected: Vec<String> = (5..25).rev().map(|n| format!("p{n}")).collect();
+    assert_eq!(asked, expected);
+    assert_eq!(names(&state.again(), "b", now()), ["other"]);
+    let first = &state.friends.asked("b", now()).unwrap()[0];
+    assert_eq!((first.uuid, first.at), (Uuid::from_u128(99), now()));
+}
+
+#[test]
+fn a_launcher_waits_with_the_last_name_it_said_only() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let friends = &state.friends;
+    friends
+        .came("a", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+    friends
+        .came("b", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+    friends
+        .came("a", [2; 32], &player("Kim", 2), now())
+        .unwrap();
+
+    // Another account on the same launcher, which may be on every list.
+    friends.says([1; 32], "Alex").unwrap();
+    assert_eq!(names(friends, "a", now()), ["Kim"]);
+    assert!(names(friends, "b", now()).is_empty());
+
+    friends
+        .came("a", [1; 32], &player("Alex", 3), now())
+        .unwrap();
+    friends.came("a", [1; 32], &player("Bo", 4), now()).unwrap();
+    assert_eq!(names(friends, "a", now()), ["Bo", "Kim"]);
+    // Saying the same again takes nothing away.
+    friends.says([1; 32], "bo").unwrap();
+    assert_eq!(names(friends, "a", now()), ["Bo", "Kim"]);
+    // The same player with a launcher that was set up anew is one.
+    friends
+        .came("a", [3; 32], &player("kim", 2), now())
+        .unwrap();
+    assert_eq!(names(friends, "a", now()), ["kim", "Bo"]);
+}
+
+#[test]
+fn who_came_is_gone_after_thirty_days() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let friends = &state.friends;
+    friends
+        .came("a", [1; 32], &player("old", 1), now())
+        .unwrap();
+    friends
+        .came("a", [2; 32], &player("new", 2), now() + DAY)
+        .unwrap();
+
+    assert_eq!(names(friends, "a", now() + DAY * 30), ["new", "old"]);
+    let after = now() + DAY * 30 + Duration::from_secs(1);
+    assert_eq!(names(friends, "a", after), ["new"]);
+    assert!(names(friends, "a", now() + DAY * 40).is_empty());
+}
+
+#[test]
+fn who_is_answered_waits_no_longer() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let friends = &state.friends;
+    friends
+        .came("a", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+    friends
+        .came("a", [2; 32], &player("Alex", 2), now())
+        .unwrap();
+    friends
+        .came("b", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+
+    friends.answered("a", &["STEVE".to_string()]).unwrap();
+
+    assert_eq!(names(friends, "a", now()), ["Alex"]);
+    assert_eq!(names(friends, "b", now()), ["Steve"]);
+}
+
+#[test]
+fn nobody_waits_for_a_server_that_is_removed() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let friends = &state.friends;
+    friends
+        .came("a", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+    friends
+        .came("b", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+
+    friends.forget("a").unwrap();
+
+    assert!(names(friends, "a", now()).is_empty());
+    assert_eq!(names(friends, "b", now()), ["Steve"]);
+}

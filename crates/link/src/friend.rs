@@ -145,6 +145,7 @@ impl Way {
         let (state, states) = watch::channel(Linked::Away);
         let (servers, told) = watch::channel(None);
         let (line, lines) = watch::channel(None);
+        let me = watch::Sender::new(None);
         let stop = CancellationToken::new();
         let dialer = Dialer {
             way: self.clone(),
@@ -152,6 +153,7 @@ impl Way {
             state,
             servers,
             line,
+            me: me.subscribe(),
             stop: stop.clone(),
         };
         let mut tasks = JoinSet::new();
@@ -160,6 +162,7 @@ impl Way {
             state: states,
             servers: told,
             line: lines,
+            me,
             stop,
             tasks,
             own: None,
@@ -193,6 +196,8 @@ pub struct Friend {
     state: watch::Receiver<Linked>,
     servers: watch::Receiver<Option<Told>>,
     line: watch::Receiver<Option<Line>>,
+    /// Who plays here, for each link there is.
+    me: watch::Sender<Option<Ask>>,
     stop: CancellationToken,
     /// Ended with this.
     tasks: JoinSet<()>,
@@ -246,6 +251,14 @@ impl Friend {
         Carried::open(id, self.servers(), self.line.clone())
     }
 
+    /// Says who plays here, by the name and the number of the account: now, if the
+    /// manager is reached, and again on each link that is made anew. A name that
+    /// is none of Minecraft's is not said.
+    pub fn tell_me(&self, name: &str, id: [u8; 16]) {
+        let name = name.to_string();
+        self.me.send_replace(Some(Ask::Me { name, id }));
+    }
+
     /// Takes leave of the manager, which so knows at once.
     pub async fn close(mut self) {
         self.stop.cancel();
@@ -295,6 +308,7 @@ struct Dialer {
     state: watch::Sender<Linked>,
     servers: watch::Sender<Option<Told>>,
     line: watch::Sender<Option<Line>>,
+    me: watch::Receiver<Option<Ask>>,
     stop: CancellationToken,
 }
 
@@ -385,9 +399,27 @@ impl Dialer {
             ended = listen => ended,
             _ = path => Linked::Away,
             () = line.datagrams.run() => Linked::Away,
+            () = self.say_who(&line) => Linked::Away,
         };
         line.connection.close(CLOSED, b"");
         ended
+    }
+
+    /// Says who plays here on this link, and again when that is another. It does
+    /// not come back.
+    async fn say_who(&self, line: &Line) {
+        let mut me = self.me.clone();
+        // Also what was said before this link.
+        me.mark_changed();
+        while me.changed().await.is_ok() {
+            let said = me.borrow_and_update().clone();
+            if let Some(said) = said
+                && let Ok(mut stream) = line.ask(&said).await
+            {
+                stream.end();
+            }
+        }
+        std::future::pending().await
     }
 
     fn address(&self) -> Option<EndpointAddr> {

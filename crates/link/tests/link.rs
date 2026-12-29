@@ -11,11 +11,13 @@ use std::{
 };
 
 use common::{wrong as wrong_secret, *};
-use mcsm_link::{Ask, Door, Invite, Linked, NetError, Pack, Reachable, Secret, Told, body_length};
+use mcsm_link::{
+    Ask, Door, Invite, Key, Linked, NetError, Pack, Reachable, Secret, Told, body_length,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 
@@ -1212,4 +1214,48 @@ async fn a_real_server_answers_through_the_connection() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn who_plays_is_said_to_the_manager_and_again_on_each_new_link() {
+    let door = TestDoor::new();
+    let host = common::open(&door).await;
+    let friend = dial(2, invite(&door), &host);
+    // Also before there is a link.
+    friend.tell_me("Steve", [1; 16]);
+    let said = || door.said.lock().unwrap().clone();
+    wait("who plays was not said", || !said().is_empty()).await;
+    let id = Key::new([2; 32]).id();
+    assert_eq!(said(), [(id, "Steve".to_string(), [1; 16])]);
+
+    friend.tell_me("Alex", [2; 16]);
+    wait("another login was not said", || said().len() == 2).await;
+    assert_eq!(said()[1], (id, "Alex".to_string(), [2; 16]));
+
+    host.cut_all();
+    wait("the new link was told nothing", || said().len() == 3).await;
+    assert_eq!(said()[2], said()[1]);
+    host.close().await;
+}
+
+#[tokio::test]
+async fn each_friend_is_told_of_the_servers_in_their_own_way() {
+    let door = TestDoor::new();
+    let mut mine = card("one", vec![tcp(1)]);
+    mine.let_in = Some(true);
+    let own = watch::Sender::new(told(vec![mine.clone()]));
+    let id = Key::new([2; 32]).id();
+    door.own.lock().unwrap().insert(id, own);
+    mine.let_in = Some(false);
+    door.told.send_replace(told(vec![mine]));
+    let host = common::open(&door).await;
+
+    for (seed, let_in) in [(2, Some(true)), (3, Some(false))] {
+        let friend = common::join(seed, &door, &host).await;
+        let mut servers = friend.servers();
+        let told = timeout(LONG, servers.wait_for(Option::is_some));
+        let told = told.await.unwrap().unwrap().clone().unwrap();
+        assert_eq!(told.servers[0].let_in, let_in, "friend {seed}");
+    }
+    host.close().await;
 }

@@ -1,0 +1,290 @@
+//! The end of the app while friends are on: they are cut off by it, so it is
+//! asked about once.
+
+use std::{cell::Cell, rc::Rc};
+
+use gpui_kit::{
+    App, AppContext as _, Entity, TestAppContext, Window,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
+use mcsm_core::{
+    Error,
+    install::Step,
+    jobs::{JobState, JobView},
+    run::RunState,
+    store::CloseBehavior,
+};
+use mcsm_manager::{
+    AppModel, Backend as _, Desktop, Notification, Question,
+    demo::{Call, DemoBackend},
+    open_main_window,
+};
+
+const OAK: &str = "oak";
+const TITLE: &str = "구동기를 끝낼까요?";
+
+#[derive(Default)]
+struct FakeDesktop {
+    quits: Cell<usize>,
+}
+
+impl Desktop for FakeDesktop {
+    fn quit(&self, _: &mut App) {
+        self.quits.set(self.quits.get() + 1);
+    }
+
+    fn notify(&self, _: Notification) {}
+
+    fn set_live(&self, _: usize) {}
+
+    fn has_tray(&self) -> bool {
+        true
+    }
+
+    fn minimize(&self, _: &mut Window) {}
+}
+
+struct Run {
+    backend: Rc<DemoBackend>,
+    desktop: Rc<FakeDesktop>,
+    model: Entity<AppModel>,
+}
+
+fn one_server() -> DemoBackend {
+    DemoBackend::empty_mockup().with_server(OAK, "참나무 마을")
+}
+
+fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
+    cx.update(mcsm_ui::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let backend = Rc::new(backend);
+    let desktop = Rc::new(FakeDesktop::default());
+    let model = cx.update(|cx| {
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
+        open_main_window(&model, cx);
+        model
+    });
+    cx.run_until_parked();
+    Run {
+        backend,
+        desktop,
+        model,
+    }
+}
+
+impl Run {
+    fn quits(&self) -> usize {
+        self.desktop.quits.get()
+    }
+
+    fn has_window(&self, cx: &mut TestAppContext) -> bool {
+        cx.read(|cx| self.model.read(cx).window()).is_some()
+    }
+
+    fn step<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let window = cx.read(|cx| self.model.read(cx).window()).unwrap();
+        let result = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                f(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        result
+    }
+
+    fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.step(cx, |window, _| window.try_find_by_label(name).is_some())
+    }
+
+    fn click(&self, cx: &mut TestAppContext, name: &str) {
+        self.step(cx, |window, cx| {
+            let found = window
+                .try_find_by_label(name)
+                .unwrap_or_else(|| panic!("nothing is called {name}"));
+            let id = found.path().last().unwrap().clone();
+            window.click(id, cx);
+        });
+    }
+
+    /// The close button of the window.
+    fn close(&self, cx: &mut TestAppContext) {
+        let window = cx.read(|cx| self.model.read(cx).window()).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            self.model
+                .update(cx, |model, cx| model.close_requested(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// "완전히 끝내기" of the notification area.
+    fn quit_from_tray(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| self.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+        cx.run_until_parked();
+    }
+
+    fn question(&self, cx: &mut TestAppContext) -> Option<Question> {
+        cx.read(|cx| {
+            let question = self.model.read(cx).question();
+            question.map(|(_, question)| question.clone())
+        })
+    }
+
+    fn start(&self, cx: &mut TestAppContext) {
+        let since = std::time::SystemTime::now();
+        self.backend.set_state(OAK, RunState::Running { since });
+        cx.run_until_parked();
+    }
+
+    fn stops(&self) -> usize {
+        let calls = self.backend.calls();
+        let stop = Call::Stop(OAK.into());
+        calls.iter().filter(|call| **call == stop).count()
+    }
+
+    fn set_jobs(&self, cx: &mut TestAppContext, state: JobState) {
+        let job = JobView {
+            id: 1,
+            title: "참나무".into(),
+            step: Step::Download,
+            done: 1,
+            total: Some(2),
+            state,
+            server_id: None,
+            warnings: Vec::new(),
+        };
+        self.backend.set_jobs(vec![job]);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn closing_the_window_asks_first_and_no_leaves_the_app(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.backend.set_friends(3);
+
+    run.close(cx);
+
+    assert_eq!(run.question(cx), Some(Question::Friends(3)));
+    assert!(run.has(cx, TITLE));
+    assert!(run.has(cx, "친구 3명의 접속이 끊깁니다."));
+    assert_eq!(run.quits(), 0);
+    run.click(cx, "취소");
+    assert_eq!(run.question(cx), None);
+    assert_eq!(run.quits(), 0);
+
+    // And asked again the next time.
+    run.close(cx);
+    run.close(cx);
+    run.click(cx, "끝내기");
+    assert_eq!(run.quits(), 1);
+    assert_eq!(run.question(cx), None, "asked once");
+}
+
+#[gpui_kit::test]
+fn ending_from_the_tray_asks_before_the_servers_are_stopped(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.start(cx);
+    run.backend.set_friends(1);
+
+    run.quit_from_tray(cx);
+
+    assert_eq!(run.question(cx), Some(Question::Friends(1)));
+    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert_eq!(run.stops(), 0, "not before the answer");
+    run.click(cx, "끝내기");
+    assert_eq!(run.stops(), 1);
+}
+
+#[gpui_kit::test]
+fn a_close_that_stops_the_servers_asks_first(cx: &mut TestAppContext) {
+    let backend = one_server();
+    let mut settings = backend.settings_now();
+    settings.close = CloseBehavior::StopServers;
+    drop(backend.save_settings(settings));
+    let run = launch(cx, backend);
+    run.start(cx);
+    run.backend.set_friends(2);
+
+    run.close(cx);
+
+    assert_eq!(run.question(cx), Some(Question::Friends(2)));
+    assert_eq!(run.stops(), 0);
+    run.click(cx, "끝내기");
+    assert_eq!(run.stops(), 1);
+}
+
+#[gpui_kit::test]
+fn staying_in_the_notification_area_asks_nothing(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.start(cx);
+    run.backend.set_friends(2);
+
+    run.close(cx);
+
+    assert!(!run.has_window(cx), "it stays as before");
+    assert_eq!(run.question(cx), None);
+    assert_eq!(run.quits(), 0);
+}
+
+#[gpui_kit::test]
+fn without_friends_nothing_is_asked(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+
+    run.close(cx);
+
+    assert_eq!(run.question(cx), None);
+    assert_eq!(run.quits(), 1);
+}
+
+#[gpui_kit::test]
+fn the_question_of_the_downloads_is_the_only_one(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+    run.backend.set_friends(2);
+
+    run.quit_from_tray(cx);
+    assert_eq!(run.question(cx), Some(Question::CancelDownloads));
+    run.click(cx, "취소하고 끝내기");
+
+    assert_eq!(run.question(cx), None, "not one after another");
+}
+
+#[gpui_kit::test]
+fn an_end_that_waited_for_downloads_asks_when_it_comes(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+    run.close(cx);
+    assert!(!run.has_window(cx), "it stays for the download");
+    run.backend.set_friends(1);
+
+    run.set_jobs(cx, JobState::Done);
+
+    assert!(run.has_window(cx), "brought back to ask");
+    assert_eq!(run.question(cx), Some(Question::Friends(1)));
+    assert_eq!(run.quits(), 0);
+    run.click(cx, "취소");
+    assert_eq!(run.quits(), 0);
+    run.close(cx);
+    run.click(cx, "끝내기");
+    assert_eq!(run.quits(), 1);
+}
+
+#[gpui_kit::test]
+fn a_link_that_cannot_be_read_is_told_at_the_start(cx: &mut TestAppContext) {
+    let backend = one_server();
+    backend.set_link_trouble(Error::Json {
+        path: Default::default(),
+        source: serde_json::Error::io(std::io::ErrorKind::InvalidData.into()),
+    });
+
+    let run = launch(cx, backend);
+
+    let Some(Question::Failed { title, notices }) = run.question(cx) else {
+        panic!("nothing was told: {:?}", run.question(cx));
+    };
+    assert_eq!(title, "초대 링크를 읽지 못했습니다");
+    assert_eq!(notices.len(), 1);
+    assert!(run.has(cx, "앱이 저장해 둔 정보 파일을 읽을 수 없습니다."));
+}

@@ -22,6 +22,7 @@ use std::{
 use crate::{
     autostart, installed,
     lan::{join_address, lan_ip},
+    link::{Link, States},
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
@@ -30,6 +31,8 @@ use crate::{
     win,
 };
 use async_trait::async_trait;
+// The firewall has an `Asked` of its own.
+use mcsm_core::friends::Asked as Unlisted;
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
@@ -868,6 +871,21 @@ pub trait Backend: 'static {
     // Layout
     fn layout(&self) -> Fut<Layout>;
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
+
+    /// The link that all friends are given, made now if there was none.
+    fn invite_link(&self) -> Fut<Result<String>>;
+    /// A link in the place of the one before: who came by that one is cut off and
+    /// not let in again.
+    fn renew_link(&self) -> Fut<Result<String>>;
+    /// How many friends are on now.
+    fn friends(&self) -> watch::Receiver<usize>;
+    /// Those who came to the server and are not on its whitelist, the latest first.
+    fn asked(&self, id: &str) -> Fut<Vec<Unlisted>>;
+    /// Takes one of them off that list.
+    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<()>>;
+    /// Why friends cannot come, although a link was made. Told once, after the
+    /// start of the app is through with it.
+    fn link_trouble(&self) -> Fut<Option<Error>>;
 }
 
 /// Whether only this PC can reach the server, which listens at `ip`. A name
@@ -889,7 +907,7 @@ fn server_of(store: &Store, id: &str) -> Result<Server> {
 
 /// The ports of the server: that of the game as it listens, not as the file
 /// says now.
-fn ports_of(server: &Server, kept: &Kept, supervisor: &Supervisor) -> Vec<Port> {
+pub(crate) fn ports_of(server: &Server, kept: &Kept, supervisor: &Supervisor) -> Vec<Port> {
     let mut ports = reach::ports(&server.dir, kept);
     let listening = supervisor.listening(&server.config.id).ok();
     let listening = listening.map(|(port, _)| port).filter(|port| *port > 0);
@@ -1401,6 +1419,8 @@ pub struct CoreBackend {
     /// What goes on as long as this is there.
     tasks: Vec<JoinHandle<()>>,
     feed: Feed,
+    /// What friends come through, once a link was made.
+    link: Arc<Link>,
     /// Gives up the fetching of a new version.
     fetching: Mutex<CancellationToken>,
     /// What is to be done when the app has ended.
@@ -1482,6 +1502,17 @@ impl CoreBackend {
             });
             working.work().await;
         });
+        let states: States = {
+            let joined = joined.clone();
+            Arc::new(move |id: &str| joined.state_of(id))
+        };
+        let link = Link::new(ctx.clone(), supervisor.clone(), states, runtime.clone());
+        let (opening, ready) = (link.clone(), joined.clone());
+        // Once the folders are whole, as for the servers.
+        let door = runtime.spawn(async move {
+            ready.until_ready().await;
+            opening.start().await;
+        });
         let (awaited, looked, looking) = (joined.clone(), schedules.clone(), outlook.clone());
         let look = runtime.spawn(async move {
             awaited.until_ready().await;
@@ -1499,8 +1530,9 @@ impl CoreBackend {
             joined,
             schedules,
             outlook,
-            tasks: vec![work, look],
+            tasks: vec![work, look, door],
             feed: feed(),
+            link,
             fetching: Mutex::default(),
             armed: Arc::default(),
             #[cfg(test)]
@@ -1519,6 +1551,28 @@ impl CoreBackend {
         let gate = watch::Sender::new(true);
         *self.held.lock().unwrap() = Some(gate.subscribe());
         gate
+    }
+
+    /// Takes leave of the friends who are on, for the end of the app. Begins only
+    /// when it is waited for.
+    pub fn close_link(&self) -> Fut<()> {
+        let link = self.link.clone();
+        Box::pin(async move { link.close().await })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link_port(&self) -> u16 {
+        self.runtime.block_on(self.link.port())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stand_in(&self, id: &str, states: watch::Receiver<RunSnapshot>) {
+        self.joined.stand_in(id, states);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Store {
+        &self.ctx.store
     }
 
     /// Where it is said what is to be done when the app has ended.
@@ -3156,6 +3210,36 @@ impl Backend for CoreBackend {
     fn empty_cores(&self) -> Fut<Result<()>> {
         let cores = self.ctx.cores.clone();
         result(&self.runtime, move || cores.empty())
+    }
+
+    fn invite_link(&self) -> Fut<Result<String>> {
+        let link = self.link.clone();
+        task(&self.runtime, async move { link.invite().await })
+    }
+
+    fn renew_link(&self) -> Fut<Result<String>> {
+        let link = self.link.clone();
+        task(&self.runtime, async move { link.renew().await })
+    }
+
+    fn friends(&self) -> watch::Receiver<usize> {
+        self.link.count()
+    }
+
+    fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {
+        let (link, id) = (self.link.clone(), id.to_string());
+        blocking(&self.runtime, Vec::new, move || link.asked(&id))
+    }
+
+    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        let (link, id, name) = (self.link.clone(), id.to_string(), name.to_string());
+        result(&self.runtime, move || link.forget_asked(&id, &name))
+    }
+
+    fn link_trouble(&self) -> Fut<Option<Error>> {
+        let link = self.link.clone();
+        let trouble = self.runtime.spawn(async move { link.trouble().await });
+        Box::pin(async move { trouble.await.ok().flatten() })
     }
 }
 

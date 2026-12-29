@@ -13,6 +13,7 @@ mod eula;
 mod installed;
 pub mod installer;
 mod lan;
+mod link;
 pub mod messages;
 pub mod notices;
 mod open;

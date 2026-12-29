@@ -54,6 +54,8 @@ pub fn card(id: &str, ports: Vec<Port>) -> ServerCard {
         address: None,
         ports,
         list: 1,
+        let_in: None,
+        max: 20,
     }
 }
 
@@ -65,10 +67,17 @@ pub fn told(servers: Vec<ServerCard>) -> Told {
     }
 }
 
+/// Who a friend said plays: the friend, the name and the number.
+pub type Said = ([u8; 32], String, [u8; 16]);
+
 /// What the manager would answer.
 pub struct TestDoor {
     pub secret: Mutex<Secret>,
     pub told: watch::Sender<Told>,
+    /// What one friend is told in place of `told`.
+    pub own: Mutex<HashMap<[u8; 32], watch::Sender<Told>>>,
+    /// Who plays where, as the friends said it, in the order it came.
+    pub said: Mutex<Vec<Said>>,
     pub packs: Mutex<HashMap<String, Pack>>,
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
@@ -87,6 +96,8 @@ impl TestDoor {
         Arc::new(TestDoor {
             secret: Mutex::new(Secret::new([7; 32])),
             told: watch::Sender::new(told(vec![])),
+            own: Mutex::default(),
+            said: Mutex::default(),
             packs: Mutex::default(),
             files: Mutex::default(),
             reach: Mutex::default(),
@@ -119,8 +130,18 @@ impl Door for TestDoor {
         *self.secret.lock().unwrap()
     }
 
-    fn servers(&self) -> watch::Receiver<Told> {
-        self.told.subscribe()
+    fn servers(&self, friend: [u8; 32]) -> watch::Receiver<Told> {
+        match self.own.lock().unwrap().get(&friend) {
+            Some(own) => own.subscribe(),
+            None => self.told.subscribe(),
+        }
+    }
+
+    fn me(&self, friend: [u8; 32], name: &str, id: [u8; 16]) {
+        self.said
+            .lock()
+            .unwrap()
+            .push((friend, name.to_string(), id));
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {

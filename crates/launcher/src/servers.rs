@@ -207,6 +207,8 @@ fn is_sound(servers: &[Known]) -> bool {
         address: None,
         ports: Vec::new(),
         list: 0,
+        let_in: None,
+        max: 0,
     });
     let told = Told {
         version: VERSION,
@@ -260,6 +262,8 @@ pub(crate) mod tests {
             address: None,
             ports: Vec::new(),
             list: 1,
+            let_in: None,
+            max: 0,
         }
     }
 

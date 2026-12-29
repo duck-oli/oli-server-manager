@@ -29,6 +29,8 @@ fn card() -> ServerCard {
             },
         ],
         list: 7,
+        let_in: Some(false),
+        max: 20,
     }
 }
 
@@ -978,4 +980,56 @@ fn what_the_sender_left_out_is_told_with_the_list() {
         let read = read_pack(&json).unwrap();
         assert_eq!((read.left_out, read.left_out_needed), (4, needed));
     }
+}
+
+fn me(name: &str) -> Ask {
+    Ask::Me {
+        name: name.to_string(),
+        id: std::array::from_fn(|at| at as u8 + 1),
+    }
+}
+
+#[test]
+fn who_plays_is_said_with_a_name_of_minecraft_and_a_number() {
+    let said = me("Steve_1234567890");
+    assert_eq!(Ask::read(&body(said.frame().unwrap())), Ok(said));
+    let written = json_of(me("Alex").frame());
+    assert_eq!(written["ask"], "me");
+    assert_eq!(written["id"], "0102030405060708090a0b0c0d0e0f10");
+}
+
+#[test]
+fn a_name_that_minecraft_does_not_give_is_not_taken() {
+    let names = [
+        "",
+        "Steve Jobs",
+        "a-b",
+        "Steve.",
+        "\u{d55c}\u{ae00}",
+        "Steve\n",
+        "abcdefghijklmnopq",
+    ];
+    for name in names {
+        assert!(matches!(me(name).frame(), Err(Error::Bad(_))), "{name:?}");
+        let sent = json!({ "ask": "me", "name": name, "id": "00".repeat(16) });
+        let read = Ask::read(&serde_json::to_vec(&sent).unwrap());
+        assert!(matches!(read, Err(Error::Bad(_))), "{name:?}");
+    }
+    for id in ["", "00", &"00".repeat(17), &"0g".repeat(16)] {
+        let sent = json!({ "ask": "me", "name": "Steve", "id": id });
+        let read = Ask::read(&serde_json::to_vec(&sent).unwrap());
+        assert!(matches!(read, Err(Error::Bad(_))), "{id:?}");
+    }
+}
+
+#[test]
+fn a_manager_that_does_not_tell_who_is_let_in_is_still_read() {
+    let mut json = json_of(told().frame());
+    let server = json["servers"][0].as_object_mut().unwrap();
+    server.remove("let_in");
+    server.remove("max");
+    let told = read_told(&json).unwrap();
+    assert_eq!((told.servers[0].let_in, told.servers[0].max), (None, 0));
+    let said = told_with("/servers/0/let_in", json!(true)).unwrap();
+    assert_eq!(said.servers[0].let_in, Some(true));
 }
