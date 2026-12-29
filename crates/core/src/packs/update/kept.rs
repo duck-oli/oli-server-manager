@@ -1,47 +1,70 @@
 //! The files of the user's own that an update of a modpack takes the place
 //! of. They are kept in the folder of the server itself, in `kept-files`,
 //! under the pack that was left and at the place they had: they come with the
-//! exchange that lays the pack, and go back with it. A folder of that name
-//! that is a world is not the app's: then it is `kept-files-2`, and so on.
+//! exchange that lays the pack, and go back with it. Which folder that is
+//! is noted in the record of the contents when the first file is kept: if
+//! something else has the name by then, it is `kept-files-2`, and so on.
 
 use super::*;
-use crate::backup::world::is_below;
 
 /// The folder in a server's own in which the files of the user's are kept
 /// that a pack took the place of.
 pub const KEPT_DIR: &str = "kept-files";
 
+/// Under this the record of the contents notes which folder it is.
+const NOTED: &str = "kept_dir";
+
 /// How many kept files are named at most.
 const MAX_KEPT: usize = 10_000;
 
-/// Where the kept files of a server are, whether or not there are any.
-/// `None` if the folder that is listed is not that server's by now, or nobody
-/// can tell which folder in it is the app's.
+/// Whether the app gives such a name to the folder of the kept files:
+/// [`KEPT_DIR`] itself, or that with a number.
+pub(crate) fn is_kept_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let number = name
+        .strip_prefix(KEPT_DIR)
+        .and_then(|rest| rest.strip_prefix('-'));
+    let is_number = |number: &str| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    name == KEPT_DIR || number.is_some_and(is_number)
+}
+
+/// The folder that `record` notes as the one of the kept files.
+fn noted(record: &Record) -> Option<String> {
+    let name = record.later.get(NOTED)?.as_str()?;
+    is_kept_name(name).then(|| name.to_string())
+}
+
+/// Notes in `record` that files are kept in the folder `name`.
+pub(super) fn note_kept(record: &mut Record, name: &str) {
+    record.later.insert(NOTED.to_string(), name.into());
+}
+
+/// Where the kept files of a server are. `None` if none was ever kept, or
+/// the folder that is listed is not that server's by now.
 pub fn kept_dir(ctx: &CoreCtx, id: &str) -> Option<PathBuf> {
-    let kept = |server: &Server| Ok(server.dir.join(kept_name(&server.dir)?));
+    let name = noted(&ctx.contents.record_now(id))?;
+    let kept = |server: &Server| Ok(server.dir.join(&name));
     ctx.store.with_server(id, kept).ok()
 }
 
-/// The name of the folder in the server folder `dir` in which kept files
-/// are: the first of `kept-files`, `kept-files-2` and so on that is no world,
-/// neither by a `level.dat` in it nor by what the settings name. Fails if
-/// the settings cannot be read.
-pub(super) fn kept_name(dir: &Path) -> Result<String> {
-    let settings = config::load(dir)?;
-    let level = world_path(level_name(&settings)).unwrap_or_default();
-    let level = level.to_lowercase();
-    let is_world = |name: &String| {
-        is_below(&level, name)
-            || std::fs::symlink_metadata(dir.join(name).join("level.dat")).is_ok()
-    };
-    let names = (1u32..).map(|nth| match nth {
-        1 => KEPT_DIR.to_string(),
-        nth => format!("{KEPT_DIR}-{nth}"),
-    });
-    Ok(names
-        .into_iter()
-        .find(|name| !is_world(name))
-        .unwrap_or_default())
+/// The name of the folder in the server folder `root` in which an update
+/// keeps files: the one that `record` notes, or else the first that nothing
+/// has there, never one that is there and is not noted.
+pub(super) fn kept_name(root: &Path, record: &Record) -> Result<String> {
+    if let Some(name) = noted(record) {
+        return Ok(name);
+    }
+    let mut nth = 1u32;
+    loop {
+        let name = match nth {
+            1 => KEPT_DIR.to_string(),
+            nth => format!("{KEPT_DIR}-{nth}"),
+        };
+        if !spot(root, &name)?.is_there {
+            return Ok(name);
+        }
+        nth += 1;
+    }
 }
 
 /// The files of the user's own that updates of the modpack took the place of,
@@ -89,9 +112,13 @@ fn files_below(folder: &Path, limit: usize) -> Vec<String> {
 ///
 /// Fails, and sends nothing away, if the folder that is listed is not that
 /// server's by now: it is held as that server's until all is done.
+/// Nothing is sent away of a server of which no such folder is noted.
 pub fn forget_kept_settings(ctx: &CoreCtx, id: &str) -> Result<()> {
+    let Some(name) = noted(&ctx.contents.record_now(id)) else {
+        return Ok(());
+    };
     ctx.store.with_server(id, |server| {
-        let kept = server.dir.join(kept_name(&server.dir)?);
+        let kept = server.dir.join(&name);
         forget_kept_with(&kept, &|folder| {
             trash::delete(folder).map_err(|error| io::Error::other(error.to_string()))
         })

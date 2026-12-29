@@ -194,10 +194,10 @@ pub(crate) const MAX_CARRIED: u64 = 128 << 20;
 
 /// What a whole backup holds under [`CARRIED`].
 #[derive(Serialize, Deserialize)]
-struct Carried {
+struct Carried<R = Record> {
     schema: u32,
     server: String,
-    record: Record,
+    record: R,
 }
 
 /// What a whole backup that is put back says of the contents, written down
@@ -678,24 +678,34 @@ impl Contents {
         exchange: &str,
         carried: Option<&[u8]>,
     ) -> crate::Result<()> {
-        let said = carried.and_then(|bytes| serde_json::from_slice::<Carried>(bytes).ok());
+        // The record as it says itself what it is: one that leaves its
+        // schema out is none of this app's.
+        let said = carried.and_then(|bytes| serde_json::from_slice::<Carried<Value>>(bytes).ok());
         let said = said.filter(|said| {
-            let record = &said.record;
-            said.schema == 1
-                && said.server == id
-                && record.schema == Record::default().schema
-                && crate::packs::claims_soundly(record)
+            let schema = said.record.get("schema").and_then(Value::as_u64);
+            said.schema == 1 && said.server == id && schema == Some(1)
         });
-        let note = Restored {
+        let record = said.and_then(|said| serde_json::from_value::<Record>(said.record).ok());
+        let mut note = Restored {
             schema: 1,
             exchange: exchange.to_string(),
-            record: said.map(|said| said.record),
+            record: record.filter(crate::packs::claims_soundly),
         };
         let file = self.restored_file(id);
         let file = file.ok_or_else(|| Error::BadName(id.to_string()))?;
+        let json = |source| Error::Json {
+            path: file.clone(),
+            source,
+        };
+        let mut bytes = serde_json::to_vec(&note).map_err(json)?;
+        // As long as it is read: one that would not be says nothing.
+        if bytes.len() as u64 > 2 * MAX_CARRIED {
+            note.record = None;
+            bytes = serde_json::to_vec(&note).map_err(json)?;
+        }
         let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
         made.map_err(|error| crate::files::handles::failed(&file, error))?;
-        write_json(&file, &note)
+        crate::store::write_atomic(&file, &bytes)
     }
 
     /// Brings what is noted of the contents of a server up to the whole
@@ -739,9 +749,10 @@ impl Contents {
             // It never got to its first file.
             (Some(_), Ok(None)) => Some(false),
             (Some(_), Ok(Some((mark, _)))) if !is_unknown(&mark) => Some(false),
-            (_, Err(Error::Io { source, .. })) if source.kind() != ErrorKind::InvalidData => {
-                return Err(failed(source));
-            }
+            // Only bytes that are there and say what nothing writes are
+            // read by no later try: all else is tried again, with the note.
+            (_, Err(Error::Io { source, .. })) if source.kind() == ErrorKind::InvalidData => None,
+            (_, Err(error)) => return Err(error),
             _ => None,
         };
         // Of a server that is listed no more nothing is noted.
@@ -751,6 +762,13 @@ impl Contents {
             // at only while it is this server's.
             let said = note.and_then(|note| note.record);
             let now = |server: &crate::model::Server| {
+                // What cannot be read just now is not taken for nothing.
+                let known = lock(&self.held(id).memory).record.is_some();
+                let written = self.record_file(id).filter(|_| !known);
+                match written.map(|file| read_json::<Record>(&file)) {
+                    Some(Err(error)) if !matches!(error, Error::Json { .. }) => return Err(error),
+                    _ => {}
+                }
                 let now = self.record_now(id);
                 Ok(crate::packs::claiming_what_is_there(now, &server.dir))
             };

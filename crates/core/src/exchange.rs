@@ -1278,15 +1278,12 @@ pub(crate) fn last(at: &str) -> &str {
 
 /// Whether a place in a server folder is the app's own, in any case: its
 /// `server.json`, the `eula.txt` that only the user changes, and what it puts
-/// together there. So is the name under which a whole backup holds what the
-/// app notes of the contents: what a folder has of that name is the user's,
-/// and in no backup. None of them is exchanged, whatever for.
+/// together there. None of them is exchanged, whatever for.
 pub(crate) fn is_own(at: &str) -> bool {
     let first = at.split('/').next().unwrap_or(at);
     let begins = first.get(..OWN_PREFIX.len());
     first.eq_ignore_ascii_case(SERVER_FILE)
         || first.eq_ignore_ascii_case(EULA_FILE)
-        || first.eq_ignore_ascii_case(crate::content::CARRIED)
         || begins.is_some_and(|begins| begins.eq_ignore_ascii_case(OWN_PREFIX))
 }
 

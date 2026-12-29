@@ -575,9 +575,16 @@ fn what_the_app_writes_beside_its_files_is_not_taken_from_a_pack() {
         "config/.mcsm-part",
         "config/a.toml.bak",
         "config/deep/B.BAK",
+        "kept-files-2/a.txt",
+        "kept-files/a.txt",
         "server.properties.bak",
     ];
-    let kept = ["config/a.bak.toml", "config/bak", "server.properties"];
+    let kept = [
+        "config/a.bak.toml",
+        "config/bak",
+        "kept-files-guide.txt",
+        "server.properties",
+    ];
     let entries: Vec<(String, &[u8])> = refused
         .iter()
         .chain(&kept)
@@ -4532,10 +4539,8 @@ mod updating {
         let two = simple(&world, "2.0.0", &[]).await;
         let (id, dir) = world.make(&one).await;
         let with_one = files_in(&dir, &["mods", "config"]);
-        // A file of the user's own under the name that the backup has for
-        // what is noted: nothing ever writes, reads or removes it.
-        write(&dir, ".oli-contents.json", b"mine");
-        let mine = || assert_eq!(read(&dir, ".oli-contents.json"), "mine");
+        // Nothing of that name is ever in the folder.
+        let mine = || assert!(!dir.join(".oli-contents.json").exists());
         let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
         mine();
         // What is noted goes with the backup, inside it, and nothing is
@@ -4589,6 +4594,129 @@ mod updating {
         assert_eq!(world.noted(&id)["number"], "2.0.0");
         assert!(world.backups.undo_of_pack(&id).is_none());
         mine();
+    }
+
+    #[tokio::test]
+    async fn what_the_user_has_under_that_name_is_backed_up_and_put_back_as_any_other() {
+        let world = World::new().await;
+        let one = simple(&world, "1.0.0", &[]).await;
+        let two = simple(&world, "2.0.0", &[]).await;
+        let (id, dir) = world.make(&one).await;
+        write(&dir, ".oli-contents.json", b"mine");
+        let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
+        // Theirs is in the backup, and nothing of what is noted.
+        let file = std::fs::File::open(backup_file(&world, &earlier)).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut held = String::new();
+        let mut entry = zip.by_name(".oli-contents.json").unwrap();
+        std::io::Read::read_to_string(&mut entry, &mut held).unwrap();
+        assert_eq!(held, "mine");
+        drop(entry);
+        drop(zip);
+
+        write(&dir, ".oli-contents.json", b"changed since");
+        world.update(&id, &two).await.unwrap();
+        assert_eq!(read(&dir, ".oli-contents.json"), "changed since");
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, &earlier, What::Whole, true);
+        put_back.await.unwrap();
+        // It comes back as any file does, and the backup said nothing of
+        // the contents: the pack is still told as the newer one.
+        assert_eq!(read(&dir, ".oli-contents.json"), "mine");
+        assert_eq!(world.noted(&id)["number"], "2.0.0");
+        assert!(world.backups.undo_of_pack(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn what_came_of_a_backup_is_not_guessed_while_it_cannot_be_read() {
+        for came in [true, false] {
+            let world = World::new().await;
+            let one = simple(&world, "1.0.0", &[]).await;
+            let two = simple(&world, "2.0.0", &[]).await;
+            let (id, _) = world.make(&one).await;
+            let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
+            world.update(&id, &two).await.unwrap();
+            // The backup comes, and what it said cannot be noted yet.
+            let handle = Arc::new(Mutex::new(None));
+            let (keeps, file) = (handle.clone(), record_file(&world, &id));
+            let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+                *keeps.lock().unwrap() = Some(held(&file));
+            });
+            *world.hook.lock().unwrap() = Some(hook);
+            let put_back = world
+                .backups
+                .restore(&id, Tab::Manual, &earlier, What::Whole, true);
+            let done = put_back.await;
+            assert!(matches!(done, Err(Error::PackUnsettled(_))), "{done:?}");
+            // What came of it is written down: as it was, or as of one that
+            // was taken back. Something has that open.
+            let outcome = world
+                .paths
+                .state
+                .join("restoring")
+                .join(format!("{id}.core"));
+            let said = std::fs::read_to_string(&outcome).unwrap();
+            assert!(said.ends_with(" came"), "{said}");
+            if !came {
+                std::fs::write(&outcome, said.replace(" came", " back")).unwrap();
+            }
+            let note = world.paths.state.join("content");
+            let note = note.join(format!("{id}.restored.json"));
+            let busy = held(&outcome);
+            *handle.lock().unwrap() = None;
+
+            let start = || world.ctx.contents.apply(&world.backups, &id);
+            let refused = start().await;
+            assert!(
+                matches!(refused, Err(Error::PackUnsettled(_))),
+                "{came}: {refused:?}"
+            );
+            assert!(note.exists(), "{came}");
+            assert_eq!(world.noted(&id)["number"], "2.0.0", "{came}");
+            // Once it can be read, it is as it says.
+            drop(busy);
+            start().await.unwrap();
+            assert!(!note.exists(), "{came}");
+            let number = if came { "1.0.0" } else { "2.0.0" };
+            assert_eq!(world.noted(&id)["number"], number, "{came}");
+            assert_eq!(world.backups.undo_of_pack(&id).is_some(), !came, "{came}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_just_now_is_not_taken_for_an_empty_one() {
+        let world = World::new().await;
+        let one = simple(&world, "1.0.0", &[]).await;
+        let two = simple(&world, "2.0.0", &[]).await;
+        let (id, _) = world.make(&one).await;
+        let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
+        says(&world, &earlier, None);
+        world.update(&id, &two).await.unwrap();
+        let handle = Arc::new(Mutex::new(None));
+        let (keeps, file) = (handle.clone(), record_file(&world, &id));
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            *keeps.lock().unwrap() = Some(held(&file));
+        });
+        *world.hook.lock().unwrap() = Some(hook);
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, &earlier, What::Whole, true);
+        let done = put_back.await;
+        assert!(matches!(done, Err(Error::PackUnsettled(_))), "{done:?}");
+
+        // The app is started anew while the record is still held: it knows
+        // nothing of it, and does not take that for nothing.
+        let anew = World::open(&world.root).await;
+        let start = || anew.ctx.contents.apply(&anew.backups, &id);
+        let refused = start().await;
+        assert!(
+            matches!(refused, Err(Error::PackUnsettled(_))),
+            "{refused:?}"
+        );
+        *handle.lock().unwrap() = None;
+        start().await.unwrap();
+        assert_eq!(anew.noted(&id)["number"], "2.0.0");
     }
 
     #[tokio::test]
@@ -4659,6 +4787,8 @@ mod updating {
         let refused = world.backups.undo_pack(&id, &undo, true).await;
         assert!(is_unsettled(&refused), "{refused:?}");
         assert!(is_unsettled(&put_back(&earlier).await));
+        // Nor is a way back offered meanwhile.
+        assert!(world.backups.undo_of_pack(&id).is_none());
         contents.list(&id, Kind::Mod).await.unwrap();
         // A backup by hand holds nothing of what is noted, which is of
         // other files.
@@ -4712,6 +4842,8 @@ mod updating {
                 bad.to_string()
             })
             .collect();
+        // One that does not say which record it is, is none.
+        bad.push(json!({ "schema": 1, "server": id, "record": {} }).to_string());
         bad.push("{".to_string());
         for bad in bad {
             says(&world, &earlier, Some(bad.as_bytes()));
@@ -4776,7 +4908,7 @@ mod updating {
     }
 
     #[tokio::test]
-    async fn a_folder_that_is_a_world_or_another_servers_is_not_where_files_are_kept() {
+    async fn only_the_folder_that_is_noted_is_where_files_are_kept() {
         let world = World::new().await;
         let pack = |number: &str, a: &'static [u8]| {
             mrpack(
@@ -4785,40 +4917,37 @@ mod updating {
             )
         };
         let (id, dir) = world.make(&pack("1.0.0", b"of 1")).await;
-        // A world of that name: nothing of it is listed as kept, and what
-        // an update keeps goes beside it.
+        // Folders of the user's of those names, one of them a world:
+        // nothing of them is listed as kept, and what an update keeps goes
+        // into one that is free.
         write(&dir, "kept-files/level.dat", b"level");
-        write(&dir, "kept-files/region/r.0.0.mca", b"region");
+        write(&dir, "kept-files-2/notes.txt", b"my notes");
         assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
         write(&dir, "config/a.toml", b"mine");
         let changed = world.update(&id, &pack("2.0.0", b"of 2")).await.unwrap();
         assert_eq!(changed.settings_kept, ["config/a.toml"]);
-        assert_eq!(read(&dir, "kept-files-2/1.0.0/config/a.toml"), "mine");
+        assert_eq!(read(&dir, "kept-files-3/1.0.0/config/a.toml"), "mine");
         assert_eq!(kept_settings(&world.ctx, &id), ["1.0.0/config/a.toml"]);
         let kept = read_kept(&world.ctx, &id, "1.0.0/config/a.toml").unwrap();
         assert_eq!(kept.text, "mine");
-        let world_files = files_in(&dir, &["kept-files"]);
+        let theirs = files_in(&dir, &["kept-files", "kept-files-2"]);
         assert_eq!(
-            places(&world_files),
-            ["kept-files/level.dat", "kept-files/region/r.0.0.mca"]
+            places(&theirs),
+            ["kept-files-2/notes.txt", "kept-files/level.dat"]
         );
 
-        // The same of a folder that the settings name as the world, with
-        // or without one in it yet.
-        std::fs::remove_dir_all(dir.join("kept-files-2")).unwrap();
-        std::fs::remove_file(dir.join("kept-files/level.dat")).unwrap();
-        let mut settings = config::load(&dir).unwrap();
-        settings.set("level-name", "Kept-Files");
-        std::fs::write(dir.join("server.properties"), settings.to_bytes()).unwrap();
-        assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
-        forget_kept_settings(&world.ctx, &id).unwrap();
-        assert_eq!(read(&dir, "kept-files/region/r.0.0.mca"), "region");
+        // It stays that folder when the others are gone, and the next
+        // update keeps there again.
+        std::fs::remove_dir_all(dir.join("kept-files")).unwrap();
+        assert_eq!(kept_settings(&world.ctx, &id), ["1.0.0/config/a.toml"]);
+        write(&dir, "config/a.toml", b"mine again");
+        let changed = world.update(&id, &pack("3.0.0", b"of 3")).await.unwrap();
+        assert_eq!(changed.settings_kept, ["config/a.toml"]);
+        assert_eq!(read(&dir, "kept-files-3/2.0.0/config/a.toml"), "mine again");
+        assert!(!dir.join("kept-files").exists());
 
-        // And of a folder that is another server's by now: nothing is
-        // listed, and nothing is sent away.
-        settings.set("level-name", "world");
-        std::fs::write(dir.join("server.properties"), settings.to_bytes()).unwrap();
-        assert_eq!(kept_settings(&world.ctx, &id), ["region/r.0.0.mca"]);
+        // Of a folder that is another server's by now nothing is listed,
+        // and nothing is sent away.
         let config = std::fs::read(dir.join("server.json")).unwrap();
         let mut config: Value = serde_json::from_slice(&config).unwrap();
         config["id"] = json!("another");
@@ -4826,7 +4955,7 @@ mod updating {
         assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
         let refused = forget_kept_settings(&world.ctx, &id);
         assert!(matches!(refused, Err(Error::OtherServer(_))), "{refused:?}");
-        assert_eq!(read(&dir, "kept-files/region/r.0.0.mca"), "region");
+        assert_eq!(read(&dir, "kept-files-3/1.0.0/config/a.toml"), "mine");
     }
 
     #[tokio::test]
@@ -4834,16 +4963,24 @@ mod updating {
         let world = World::new().await;
         let (id, _) = world.make(&simple(&world, "1.0.0", &[]).await).await;
         let folder = world.paths.state.join("content").join(&id);
-        write(&folder, "old/mods/a.jar", b"kept by the app");
+        // What the app keeps there is named by its hash.
+        let kept = format!("old/{}", sha512(b"kept by the app").hex());
+        write(&folder, &kept, b"kept by the app");
+        write(&folder, "old/mine.txt", b"mine");
+        write(&folder, "old/more/mine.txt", b"mine");
         write(&folder, "mine.txt", b"mine");
 
         world.ctx.contents.forget(&id);
-        assert!(!folder.join("old").exists());
+        assert!(!folder.join(&kept).exists());
+        assert_eq!(read(&folder, "old/mine.txt"), "mine");
+        assert_eq!(read(&folder, "old/more/mine.txt"), "mine");
         assert_eq!(read(&folder, "mine.txt"), "mine");
 
-        // Without it the folder goes too.
+        // Without those the folders go too.
+        std::fs::remove_dir_all(folder.join("old/more")).unwrap();
+        std::fs::remove_file(folder.join("old/mine.txt")).unwrap();
         std::fs::remove_file(folder.join("mine.txt")).unwrap();
-        write(&folder, "old/mods/a.jar", b"kept by the app");
+        write(&folder, &kept, b"kept by the app");
         world.ctx.contents.forget(&id);
         assert!(!folder.exists());
     }

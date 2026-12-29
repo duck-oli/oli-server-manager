@@ -701,10 +701,14 @@ impl Contents {
         if let Some(file) = self.next_file(id) {
             let _ = std::fs::remove_file(file);
         }
-        // Only what the app put there: the folder it is in goes if nothing
-        // else is in it.
-        if let Some(old) = self.old_dir(id) {
-            let _ = std::fs::remove_dir_all(&old);
+        // Only the files the app put there, by the names it gives them, and
+        // through no link: either folder goes if nothing else is in it.
+        let old = self.old_dir(id);
+        if let Some(old) = old.filter(|old| keep::is_plain(old, keep::OLD_DEPTH)) {
+            for file in keep::own_files(&old, keep::Place::Kept) {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir(&old);
             let _ = old.parent().map(std::fs::remove_dir);
         }
     }
