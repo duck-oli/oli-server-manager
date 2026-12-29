@@ -11,7 +11,11 @@ draft.
                                                 --upload
 
 The page of a link, docs/pages/join, fetches the launcher's setup file from the newest
-release: once that page is out, every release needs --launcher.
+release: once that page is out, every release needs --launcher, and once the newest
+release has the launcher's files, one without it is refused.
+
+What is uploaded is asked for again, and a run that broke may be begun anew: it writes
+over its own draft, never over a published release.
 
 A draft is not seen by the apps that are out: they get the version once someone
 publishes it on GitHub. A pre-release they do not get even then, only who downloads it
@@ -27,6 +31,7 @@ take no new version any more, so keep a copy somewhere safe.
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -68,15 +73,39 @@ def version():
     return found[1] if found else sys.exit("no version in Cargo.toml")
 
 
-def check_source(tag):
+def release_of(tag, field):
+    """What GitHub says of the release of a tag, also a draft one; None if there is
+    none."""
+    said = ask("gh", "release", "view", tag, "--repo", REPO, "--json", field)
+    return None if said is None else json.loads(said)[field]
+
+
+def launcher_is_out():
+    """Whether the newest published release has the launcher's files."""
+    listed = ask("gh", "release", "list", "--repo", REPO, "--exclude-drafts",
+                 "--exclude-pre-releases", "--json", "tagName,isLatest")
+    if listed is None:
+        sys.exit("GitHub does not say what the releases are")
+    for newest in (one["tagName"] for one in json.loads(listed) if one["isLatest"]):
+        assets = release_of(newest, "assets")
+        if assets is None:
+            sys.exit(f"GitHub does not say what {newest} has")
+        return any(one["name"] in LAUNCHER_FILES for one in assets)
+    return False
+
+
+def check_source(tag, launcher):
     """What goes out is what everyone can read on GitHub."""
     if ask("git", "status", "--porcelain") != "":
         sys.exit("there are changes that are not committed")
     run("git", "fetch", "--quiet", "origin", "master")
     if ask("git", "rev-parse", "HEAD") != ask("git", "rev-parse", "origin/master"):
         sys.exit("this is not the master of GitHub")
-    if ask("gh", "release", "view", tag, "--repo", REPO, "--json", "tagName") is not None:
+    if release_of(tag, "isDraft") is False:
         sys.exit(f"{tag} is there already")
+    # The launcher's feed and the page of a link point at the newest release.
+    if not launcher and launcher_is_out():
+        sys.exit("the newest release has the launcher: give --launcher")
 
 
 def build(package):
@@ -217,10 +246,25 @@ def draft(tag, out, notes, digests, files, prerelease):
     listed = "".join(f"`{name}` SHA-256: `{digest}`\n" for name, digest in digests.items())
     told.write_text(f"{notes.read_text(encoding='utf-8-sig').rstrip()}\n\n{listed}",
                     encoding="utf-8")
+    # What a run that broke has left.
+    if release_of(tag, "isDraft"):
+        run("gh", "release", "delete", tag, "--repo", REPO, "--yes")
     run("gh", "release", "create", tag, *(str(out / name) for name in files),
         "--repo", REPO, "--target", ask("git", "rev-parse", "HEAD"), "--draft",
         *(["--prerelease"] if prerelease else []),
         "--title", tag, "--notes-file", str(told))
+
+
+def check_draft(tag, out, files):
+    """The draft has all of the files, each as long as the one here."""
+    assets = release_of(tag, "assets")
+    if assets is None:
+        sys.exit(f"GitHub does not say what the draft of {tag} has")
+    there = {one["name"]: one["size"] for one in assets}
+    missing = [name for name in files if there.get(name) != (out / name).stat().st_size]
+    if missing:
+        sys.exit(f"missing or cut short in the draft of {tag}: {', '.join(missing)}. "
+                 "Run this again.")
 
 
 def main():
@@ -240,7 +284,7 @@ def main():
     number = version()
     tag = f"v{number}"
     if notes:
-        check_source(tag)
+        check_source(tag, given.launcher)
     exe = build("mcsm-manager")
     out = ROOT / "target" / "releases" / tag
     out.mkdir(parents=True, exist_ok=True)
@@ -261,6 +305,7 @@ def main():
         print(f"SHA-256 of {name}: {digest}")
     if notes:
         draft(tag, out, notes, digests, files, given.prerelease)
+        check_draft(tag, out, files)
         print("It is a draft: publish it on GitHub to give it to everyone.")
 
 

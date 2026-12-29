@@ -8,6 +8,7 @@ The signing itself, with a key made in the test, is tried in `crates/core/tests/
 
 import contextlib
 import io
+import json
 import re
 import sys
 import tempfile
@@ -28,10 +29,47 @@ LAUNCHER_FILES = [
 ]
 
 
+class GitHub:
+    """The releases of the repository, as `gh` tells of them."""
+
+    def __init__(self, **releases):
+        # By the tag: (whether it is a draft, its files with their sizes).
+        self.releases = releases
+        self.latest = None
+        # The files that do not arrive, or arrive short.
+        self.lost, self.cut = [], []
+
+    def ask(self, *command):
+        if command[:3] == ("gh", "release", "list"):
+            return json.dumps([
+                {"tagName": tag, "isLatest": tag == self.latest}
+                for tag, (draft, _) in self.releases.items() if not draft])
+        if command[:3] == ("gh", "release", "view"):
+            tag, field = command[3], command[command.index("--json") + 1]
+            if tag not in self.releases:
+                return None
+            draft, files = self.releases[tag]
+            assets = [{"name": name, "size": size} for name, size in files.items()]
+            return json.dumps({field: {"isDraft": draft, "assets": assets}[field]})
+        raise AssertionError(command)
+
+    def run(self, command):
+        if command[:3] == ("gh", "release", "delete"):
+            assert self.releases[command[3]][0], "a published release is deleted"
+            del self.releases[command[3]]
+        if command[:3] == ("gh", "release", "create"):
+            assert command[3] not in self.releases, "one is there beside it"
+            files = [Path(name) for name in command[4:command.index("--repo")]]
+            self.releases[command[3]] = (True, {
+                file.name: file.stat().st_size - (file.name in self.cut)
+                for file in files if file.name not in self.lost})
+
+
 class Made:
     """One run of `release.py` in a folder of its own."""
 
-    def __init__(self, folder, *args):
+    def __init__(self, folder, *args, github=None):
+        self.github = github or GitHub()
         root = Path(folder)
         (root / "Cargo.toml").write_text(
             '[workspace.package]\nversion = "7.8.9"\n', encoding="utf-8")
@@ -43,6 +81,13 @@ class Made:
 
         def run(*command, env=None):
             self.commands.append(command)
+            if "sign_update" in command:
+                at = command.index("sign")
+                out = Path(command[at + 4])
+                name = "launcher-update.json" if command[at + 5:] else "update.json"
+                (out / name).write_text("{}", encoding="utf-8")
+                (out / f"{name}.sig").write_text("signed", encoding="utf-8")
+            self.github.run(command)
 
         def build(package):
             built = root / f"{package}.exe"
@@ -54,12 +99,14 @@ class Made:
             return f"digest of {setup}"
 
         def ask(*command):
+            if command[0] == "gh":
+                return self.github.ask(*command)
             return "" if command[:2] == ("git", "status") else "abc"
 
         replaced = {
             "ROOT": root, "KEY": key, "run": run, "build": build, "build_setup": build_setup,
             "inno": lambda: "iscc", "check": lambda exe: self.checked.append(exe.name),
-            "check_source": lambda tag: None, "ask": ask,
+            "ask": ask,
         }
         given = ["release.py", *(str(notes) if arg == "NOTES" else arg for arg in args)]
         with mock.patch.multiple(release, **replaced), mock.patch.object(sys, "argv", given), \
@@ -84,10 +131,53 @@ class Made:
 
 
 class Release(unittest.TestCase):
-    def made(self, *args):
+    def made(self, *args, github=None):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        return Made(folder.name, *args)
+        return Made(folder.name, *args, github=github)
+
+    def refused(self, *args, github):
+        with self.assertRaises(SystemExit) as fault:
+            self.made(*args, github=github)
+        return str(fault.exception)
+
+    def test_a_draft_without_all_of_its_files_is_a_fault_that_names_them(self):
+        for lost, cut in [(["oli-launcher.exe", "update.json"], []), ([], ["update.json.sig"])]:
+            github = GitHub()
+            github.lost, github.cut = lost, cut
+            said = self.refused("--launcher", "--upload", "NOTES", github=github)
+            for name in LAUNCHER_FILES + MANAGER_FILES:
+                # Not as a part of another name: `update.json` is in `update.json.sig`.
+                named = re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", said)
+                self.assertEqual(bool(named), name in lost + cut, f"{name}: {said}")
+
+    def test_a_run_that_broke_is_begun_anew_over_its_draft(self):
+        github = GitHub(**{"v7.8.9": (True, {"update.json": 1})})
+        self.made("--launcher", "--upload", "NOTES", github=github)
+        draft, files = github.releases["v7.8.9"]
+        self.assertTrue(draft)
+        self.assertEqual(sorted(files), sorted(MANAGER_FILES + LAUNCHER_FILES))
+
+    def test_a_published_release_is_never_written_over(self):
+        github = GitHub(**{"v7.8.9": (False, {})})
+        said = self.refused("--launcher", "--upload", "NOTES", github=github)
+        self.assertIn("v7.8.9 is there already", said)
+        self.assertEqual(github.releases, {"v7.8.9": (False, {})})
+
+    def test_once_the_launcher_is_out_it_is_in_every_release(self):
+        with_it = (False, dict.fromkeys(MANAGER_FILES + LAUNCHER_FILES, 1))
+        without = (False, dict.fromkeys(MANAGER_FILES, 1))
+        github = GitHub(**{"v7.8.8": with_it})
+        github.latest = "v7.8.8"
+        said = self.refused("--upload", "NOTES", github=github)
+        self.assertIn("--launcher", said)
+        self.assertEqual(list(github.releases), ["v7.8.8"])
+        # As long as the newest one has none of it, or there is none, it may be left out.
+        for before in [{"v7.8.7": with_it, "v7.8.8": without}, {"v7.8.8": without}, {}]:
+            github = GitHub(**before)
+            github.latest = "v7.8.8" if before else None
+            self.made("--upload", "NOTES", github=github)
+            self.assertIn("v7.8.9", github.releases)
 
     def test_without_the_launcher_it_makes_what_it_always_did(self):
         made = self.made("--upload", "NOTES")
