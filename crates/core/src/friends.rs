@@ -14,7 +14,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use mcsm_link::{File, MAX_SIZE, Place, Source, folded_name, shown_text};
+use mcsm_link::{File, LoaderKind, MAX_SIZE, Place, Source, folded_name, shown_text};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
@@ -102,11 +102,30 @@ pub enum AddedFrom {
 pub struct Defaults {
     /// The version of the mod loader. `None` follows the server.
     pub loader: Option<String>,
+    /// What that was chosen for: see [`Defaults::loader_of`]. `None` beside a
+    /// version that was saved before this was noted.
+    pub loader_for: Option<LoaderFor>,
     /// `None` for [`recommended_memory`].
     pub memory_mb: Option<u32>,
     /// Options for Java as the host typed them. Friends get those that
     /// [`mcsm_link::jvm_allowed`] lets through.
     pub jvm: String,
+}
+
+/// What a version of a mod loader was chosen for: it is one of no other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoaderFor {
+    pub kind: LoaderKind,
+    pub game: String,
+}
+
+impl Defaults {
+    /// The version that was chosen for this loader and version of the game.
+    pub fn loader_of(&self, kind: LoaderKind, game: &str) -> Option<&str> {
+        let of = self.loader_for.as_ref()?;
+        let version = self.loader.as_deref()?;
+        (of.kind == kind && of.game == game).then_some(version)
+    }
 }
 
 /// What is kept of one server.
@@ -342,6 +361,23 @@ impl Friends {
             chosen.defaults = defaults;
             Ok(())
         })
+    }
+
+    /// Settles a choice of the loader that says not what it was for: it is one
+    /// for `now` if it `fits` that, or else it is dropped.
+    pub(crate) fn settle_loader(&self, id: &str, now: LoaderFor, fits: bool) -> Result<()> {
+        let _writing = writing();
+        let mut chosen = self.chosen(id)?;
+        let defaults = &mut chosen.defaults;
+        // Chosen anew or removed meanwhile.
+        if defaults.loader.is_none() || defaults.loader_for.is_some() {
+            return Ok(());
+        }
+        match fits {
+            true => defaults.loader_for = Some(now),
+            false => defaults.loader = None,
+        }
+        self.write(id, &chosen)
     }
 
     /// The number of the list with this digest: the last one's if that had the

@@ -368,8 +368,8 @@ impl DemoBackend {
     }
 
     fn loader_of(&self, id: &str, own: &[Added]) -> Option<Loader> {
-        let kind = self.with_server_mut(id, |server| server.config.kind)?;
-        let kind = match kind {
+        let config = self.with_server_mut(id, |server| server.config.clone())?;
+        let kind = match config.kind {
             ServerKind::Fabric => LoaderKind::Fabric,
             ServerKind::Quilt => LoaderKind::Quilt,
             ServerKind::Forge => LoaderKind::Forge,
@@ -377,10 +377,11 @@ impl DemoBackend {
             _ if own.iter().any(|one| one.place == Place::Mod) => LoaderKind::Fabric,
             _ => return None,
         };
-        let chosen = self.friends_defaults(id).loader;
+        let defaults = self.friends_defaults(id);
+        let version = defaults.loader_of(kind, &config.game).unwrap_or(LOADER);
         Some(Loader {
             kind,
-            version: chosen.or_else(|| Some(LOADER.to_string())),
+            version: Some(version.to_string()),
         })
     }
 

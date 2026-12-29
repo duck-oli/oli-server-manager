@@ -131,6 +131,14 @@ impl Run {
         })
     }
 
+    /// What is chosen in the box of this name.
+    fn value(&self, cx: &mut TestAppContext, name: &str) -> String {
+        self.step(cx, |window, _| {
+            let found = window.find_by_label(name);
+            found.value().unwrap_or_default().to_string()
+        })
+    }
+
     fn page(&self, cx: &mut TestAppContext) -> Page {
         cx.read(|cx| self.model.read(cx).page())
     }
@@ -804,6 +812,41 @@ fn a_recommendation_that_cannot_be_saved_is_told_and_not_shown(cx: &mut TestAppC
 
     assert!(run.has(cx, "저장하지 못했습니다"));
     assert!(run.has(cx, "6 GB"), "what is kept");
+}
+
+#[gpui_kit::test]
+fn the_loader_of_another_core_is_that_of_the_server(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    run.click(cx, "모드 로더");
+    run.click(cx, "Fabric 2.0");
+    assert_eq!(
+        run.backend.friends_defaults(LAB).loader.as_deref(),
+        Some("2.0")
+    );
+    assert_eq!(run.value(cx, "모드 로더"), "Fabric 2.0");
+
+    // The core is changed on its own page.
+    run.click(cx, "현황");
+    run.backend.change_config(LAB, |config| {
+        config.kind = ServerKind::NeoForge;
+        config.game = "1.21.11".to_string();
+    });
+    run.model(cx, |model, cx| model.reload(cx));
+    run.click(cx, "런처");
+    assert_eq!(run.value(cx, "모드 로더"), "NeoForge 0.18.4");
+
+    // What else is recommended is changed, and the way back finds the choice.
+    run.click(cx, "추천 메모리");
+    run.click(cx, "현황");
+    run.backend.change_config(LAB, |config| {
+        config.kind = ServerKind::Fabric;
+        config.game = "26.4.1".to_string();
+    });
+    run.model(cx, |model, cx| model.reload(cx));
+    run.click(cx, "런처");
+    assert_eq!(run.value(cx, "모드 로더"), "Fabric 2.0");
+    assert!(run.has(cx, "7 GB"));
 }
 
 #[gpui_kit::test]

@@ -23,13 +23,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use super::{Added, AddedFrom, Chosen, Friends, may_be_required, order};
+use super::{Added, AddedFrom, Chosen, Friends, LoaderFor, may_be_required, order};
 use crate::content::facts::Facts;
 use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, written};
 use crate::files::handles::is_link;
 use crate::http::hex;
 use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
 use crate::packs::{PackNote, PlayersFile, PlayersNote, is_for_servers, players_dir};
+use crate::provider::neoforge_game;
 use crate::web_files::{curseforge_page, origin, search_for};
 use crate::{Error, Result};
 
@@ -313,12 +314,27 @@ impl Contents {
             // The build of Arclight is not that of its mod loader.
             Some(kind) => (
                 kind,
-                (config.kind != ServerKind::Arclight).then_some(config.build),
+                (config.kind != ServerKind::Arclight).then(|| config.build.clone()),
             ),
             None if config.kind != ServerKind::Arclight && has_mods => (LoaderKind::Fabric, None),
             None => return Ok(None),
         };
-        let version = chosen.defaults.loader.or(build);
+        let defaults = &chosen.defaults;
+        let own = match (&defaults.loader, &defaults.loader_for) {
+            (Some(version), None) => {
+                let fits = may_be_for(version, kind, &config);
+                let game = config.game.clone();
+                let settled =
+                    Friends::at(self.state()).settle_loader(id, LoaderFor { kind, game }, fits);
+                if let Err(error) = settled {
+                    let why = error.kind();
+                    tracing::warn!(server = id, "what a loader is for is not noted: {why}");
+                }
+                fits.then_some(version.as_str())
+            }
+            _ => defaults.loader_of(kind, &config.game),
+        };
+        let version = own.map(str::to_string).or(build);
         Ok(Some(Loader {
             kind,
             version: version.filter(|version| is_version(version)),
@@ -603,6 +619,22 @@ fn loader_kind(kind: ServerKind, loader: Option<ArclightLoader>) -> Option<Loade
 fn is_for(note: &PlayersNote, config: &ServerConfig) -> bool {
     let of_server = loader_kind(config.kind, config.loader);
     note.game == config.game && loader_kind(note.kind, None) == of_server
+}
+
+/// Whether a version of a loader can be one of `kind` for the game of the
+/// server, as far as its numbers tell: those of NeoForge name the game, those of
+/// Forge begin with another one for another game, and only those of Fabric and
+/// Quilt, which are for every game, begin with 0.
+fn may_be_for(version: &str, kind: LoaderKind, config: &ServerConfig) -> bool {
+    let first = |version: &str| version.split('.').next().map(str::to_string);
+    let for_all = version.starts_with("0.");
+    match kind {
+        LoaderKind::Fabric | LoaderKind::Quilt => for_all,
+        LoaderKind::NeoForge => neoforge_game(version).as_ref() == Some(&config.game),
+        // The build of Arclight says nothing of that of its loader.
+        LoaderKind::Forge if config.kind != ServerKind::Forge => !for_all,
+        LoaderKind::Forge => first(version) == first(&config.build),
+    }
 }
 
 /// `pack` with the number that `number` gives it. It is checked as it is sent

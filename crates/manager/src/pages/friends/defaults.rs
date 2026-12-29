@@ -8,7 +8,7 @@ use gpui_kit::{
     Task, Window, component::input::InputEvent, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    friends::{Defaults, options_not_sent},
+    friends::{Defaults, LoaderFor, options_not_sent},
     model::ServerKind,
 };
 use mcsm_link::{Loader, LoaderKind};
@@ -306,7 +306,8 @@ impl FriendsPage {
             .map(|builds| builds.items.into_iter().map(|build| build.id).collect())
             .unwrap_or_default();
         // What a friend gets now is in the list, also while that is not read.
-        let now = chosen.loader.clone().or_else(|| loader.version.clone());
+        let own = chosen.loader_of(loader.kind, &game).map(str::to_string);
+        let now = own.or_else(|| loader.version.clone());
         if let Some(now) = &now
             && !versions.contains(now)
         {
@@ -322,6 +323,7 @@ impl FriendsPage {
             None => (!versions.is_empty()).then_some(0),
         };
         let server = self.server_build(cx);
+        let kind = loader.kind;
         let page = cx.entity().downgrade();
         select("friends-loader", "모드 로더", &words, at, Surface::Card)
             .on_select(move |ix, _, cx| {
@@ -330,8 +332,12 @@ impl FriendsPage {
                 };
                 // That of the server is followed, and not kept.
                 let own = (server.as_ref() != Some(&version)).then_some(version);
+                let game = game.clone();
                 let _ = page.update(cx, |page, cx| {
-                    page.set_defaults(cx, |defaults| defaults.loader = own);
+                    page.set_defaults(cx, |defaults| {
+                        defaults.loader_for = own.is_some().then_some(LoaderFor { kind, game });
+                        defaults.loader = own;
+                    });
                 });
             })
             .into_any_element()
