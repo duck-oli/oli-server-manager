@@ -114,6 +114,7 @@ impl ProgressRing {
     }
 
     /// `Dot::New` when everything arrived, `Dot::Fail` when something failed.
+    /// It is not shown while there is a ring.
     pub fn dot(mut self, dot: Option<Dot>) -> Self {
         self.dot = dot;
         self
@@ -158,6 +159,8 @@ impl RenderOnce for ProgressRing {
             ..arc
         });
         let lit = arc.is_some() || self.selected;
+        // The dot would lie on the ring: it waits until that is gone.
+        let dot = self.dot.filter(|_| arc.is_none());
 
         Button::new(self.id)
             .track_focus(&focus)
@@ -198,7 +201,7 @@ impl RenderOnce for ProgressRing {
                 )
                 .group_hover(HOVER, |style| style.text_color(color::TEXT)),
             )
-            .children(self.dot.map(|dot| {
+            .children(dot.map(|dot| {
                 div()
                     .absolute()
                     .top(size::RING_DOT_INSET)

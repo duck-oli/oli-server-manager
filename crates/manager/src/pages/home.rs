@@ -6,7 +6,7 @@ use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle, Image,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, TestSupportExt as _, Window, base::Button, component::input::InputEvent,
     div, img, prelude::FluentBuilder as _,
@@ -16,7 +16,7 @@ use mcsm_ui::{
     BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, focus_mark,
     icon, icon_button, keyed_focus, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 use crate::{
@@ -904,6 +904,7 @@ impl Render for HomePage {
 
             let list = div()
                 .id("home-list")
+                .test_support()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -913,7 +914,7 @@ impl Render for HomePage {
                 .gap(size::CARD_GAP)
                 .children(items);
 
-            with_scrollbar(list, "home-scroll", &self.scroll, Pixels::ZERO)
+            with_margin_scrollbar(list, "home-scroll", &self.scroll)
                 .flex_1()
                 .min_h_0()
                 .into_any_element()

@@ -14,13 +14,13 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, Reveal, button, card, keyboard_scroll, progress_bar, reveal_drawn,
     tokens::{StyledText as _, color, radius, size, text},
-    with_scrollbar,
+    with_margin_scrollbar, with_scrollbar,
 };
 
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
 use crate::{
     app::{Page, WAITS, Wanted},
-    downloads::{can_cancel, doing},
+    downloads::{can_cancel, doing, retry_label},
     messages::{explain, explain_warning},
     pages::object,
     shell::line,
@@ -219,7 +219,7 @@ pub(super) fn view(
             let model = page.model.clone();
             let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
             actions = actions.child(
-                button("job-retry", "다시 시도", BtnStyle::Secondary)
+                button("job-retry", retry_label(job), BtnStyle::Secondary)
                     .turns(waits, WAITS)
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| model.retry_job(id, cx));
@@ -235,6 +235,8 @@ pub(super) fn view(
                 };
                 actions = actions.child(button("job-change", label, BtnStyle::Primary).on_click(
                     move |_, _, cx| {
+                        // Opened before the tab is chosen: opening begins at a new server.
+                        model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                         form.update(cx, |form, cx| form.restore(id, cx));
                         let packs = model.read(cx).pack_form().clone();
                         packs.update(cx, |packs, cx| packs.set_front(false, cx));
@@ -243,7 +245,6 @@ pub(super) fn view(
                             page.builds_open |= chose_build;
                             cx.notify();
                         });
-                        model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                     },
                 ));
             }
@@ -252,9 +253,9 @@ pub(super) fn view(
                 actions = actions.child(
                     button("job-change", "고쳐서 다시 만들기", BtnStyle::Primary).on_click(
                         move |_, _, cx| {
+                            model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                             let packs = model.read(cx).pack_form().clone();
                             packs.update(cx, |packs, cx| packs.restore(id, cx));
-                            model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                         },
                     ),
                 );
@@ -302,6 +303,7 @@ pub(super) fn view(
                 .flex()
                 .flex_col()
                 .p(size::FIELD_PAD)
+                .pr(size::BAR_ROOM)
                 .rounded(radius::CONTROL)
                 .bg(color::MAIN)
                 .text(text::CONSOLE)
@@ -342,7 +344,7 @@ pub(super) fn view(
         .overflow_y_scroll()
         .track_scroll(&page.job_scroll)
         .child(body.child(actions));
-    with_scrollbar(view, "job-view-bar", &page.job_scroll, Pixels::ZERO)
-        .size_full()
+    with_margin_scrollbar(view, "job-view-bar", &page.job_scroll)
+        .flex_1()
         .into_any_element()
 }

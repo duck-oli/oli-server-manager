@@ -1,5 +1,10 @@
 //! Managed Java, against servers on this computer that answer like Mojang and
-//! Adoptium did on 2026-12-26. No test runs or looks for a Java of this PC.
+//! Adoptium did on 2026-12-26. No test runs or looks for a Java of this PC:
+//! where one has to run, `examples/fake_server.rs` stands for it.
+
+// Only the program is wanted of it.
+#[allow(dead_code)]
+mod fake;
 
 use std::io::{Cursor, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -28,6 +33,7 @@ use zip::write::SimpleFileOptions;
 
 use JavaNeed::{Build, Run};
 use JavaVendor::{Adoptium, Mojang};
+use fake::fake_server;
 
 const ALL: &[u8] = include_bytes!("fixtures/java_mojang_all.json");
 const MANIFEST: &str = include_str!("fixtures/java_mojang_manifest.json");
@@ -204,6 +210,12 @@ impl World {
 
     fn java_exe(&self, folder: &str) -> PathBuf {
         self.paths.java.join(folder).join("bin").join("java.exe")
+    }
+
+    /// Puts a Java there that runs and does not tell its version.
+    fn broken(&self, folder: &str) {
+        write(&self.java_exe(folder), fake_server());
+        write(&self.java_exe(folder).with_file_name("no-version"), b"");
     }
 
     /// Puts a `java.exe` where an installed one would be.
@@ -1559,4 +1571,307 @@ async fn the_size_is_known_before_the_download() {
         let again = world.requests_for(".json").await + world.requests_for("/adoptium/").await;
         assert_eq!(asked, again);
     }
+}
+
+// A Java that does not run
+
+/// A Java as Adoptium packs it whose `java.exe` runs, with a file of its own.
+fn whole_zip() -> Vec<u8> {
+    zip_of(&[
+        ("jdk-25/bin/java.exe", fake_server()),
+        ("jdk-25/lib/modules", b"modules"),
+    ])
+}
+
+impl World {
+    /// What a start of a server, or the making of one, does to have its Java.
+    async fn to_run(&self) -> Result<JavaHome> {
+        self.to_run_telling(&|_, _| {}).await
+    }
+
+    async fn to_run_telling(
+        &self,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<JavaHome> {
+        let cancel = CancellationToken::new();
+        let prepared = self
+            .store
+            .prepare_to_run(&self.http, Adoptium, 25, Run, &cancel)
+            .await?;
+        self.store.fetch(&self.http, &prepared, on, &cancel).await
+    }
+
+    fn read(&self, file: &str) -> Vec<u8> {
+        let home = self.paths.java.join("adoptium-25-jre");
+        std::fs::read(home.join(file)).unwrap_or_default()
+    }
+
+    /// A Java that was got whole and has lost a file since.
+    async fn lacking_a_file(&self) {
+        self.adoptium(25, "jre", &whole_zip()).await;
+        self.to_run().await.unwrap();
+        std::fs::remove_file(self.paths.java.join("adoptium-25-jre/lib/modules")).unwrap();
+    }
+
+    /// Starts the Java as a server would. It runs until it is ended.
+    fn starts(&self) -> std::process::Child {
+        std::process::Command::new(self.java_exe("adoptium-25-jre"))
+            .current_dir(self.dir.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_java_that_does_not_run_is_got_anew_once() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    write(
+        &world.paths.java.join("adoptium-25-jre/stale"),
+        b"of the broken one",
+    );
+    world.adoptium(25, "jre", &whole_zip()).await;
+
+    let java = world.to_run().await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("adoptium-25-jre"));
+    assert!(world.read("bin/java.exe") == fake_server());
+    assert_eq!(world.read("stale"), b"");
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+    let asked = world.requests().await;
+    world.to_run().await.unwrap();
+    assert_eq!(world.requests().await, asked, "one that runs is left");
+}
+
+#[tokio::test]
+async fn a_java_with_a_file_of_its_list_missing_is_got_anew() {
+    let world = World::new().await;
+    world.lacking_a_file().await;
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.read("lib/modules"), b"modules");
+    assert_eq!(world.requests_for("/zip/").await, 2);
+}
+
+#[tokio::test]
+async fn a_java_that_runs_is_not_asked_for() {
+    let world = World::new().await;
+    // Got before lists were written: its version is all there is to ask.
+    write(&world.java_exe("adoptium-25-jre"), fake_server());
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_broken_java_stays_while_no_new_one_can_be_got() {
+    // The publisher cannot be asked.
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    let at = "/adoptium/v3/assets/latest/25/hotspot";
+    world.get(at, ResponseTemplate::new(500)).await;
+
+    let java = world.to_run().await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(world.requests_for("/adoptium/").await, 1);
+
+    // The download fails.
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    world
+        .assets(25, "jre", &world.asset("25_jre", &whole_zip()))
+        .await;
+    world.bytes("/zip/25_jre.zip", b"something else").await;
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests_for("/zip/").await, 1);
+    assert!(world.read("bin/java.exe") == fake_server());
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+}
+
+/// Something of this PC keeps any Java from running: it is not got again and
+/// again.
+#[tokio::test]
+async fn a_new_java_that_does_not_run_either_is_not_put_in_place_nor_got_again() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    write(
+        &world.paths.java.join("adoptium-25-jre/stale"),
+        b"of the old one",
+    );
+    let zip = zip_of(&[
+        ("jdk-25/bin/java.exe", fake_server()),
+        ("jdk-25/bin/no-version", b""),
+    ]);
+    world.adoptium(25, "jre", &zip).await;
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.read("stale"), b"of the old one");
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+    world.to_run().await.unwrap();
+    assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
+#[tokio::test]
+async fn a_java_a_server_runs_with_is_not_touched() {
+    let world = World::new().await;
+    world.lacking_a_file().await;
+    let mut runs = world.starts();
+
+    let java = world.to_run().await;
+
+    let left = world.read("lib/modules");
+    let asked = world.requests_for("/zip/").await;
+    runs.kill().unwrap();
+    runs.wait().unwrap();
+    assert_eq!(java.unwrap().exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!((left, asked), (Vec::new(), 1));
+    // Once none runs with it.
+    world.to_run().await.unwrap();
+    assert_eq!(world.read("lib/modules"), b"modules");
+}
+
+#[tokio::test]
+async fn a_server_that_starts_while_the_new_java_comes_keeps_the_old_one() {
+    let world = World::new().await;
+    world.lacking_a_file().await;
+    let runs = Mutex::new(None);
+
+    let java = world
+        .to_run_telling(&|_, _| {
+            runs.lock().unwrap().get_or_insert_with(|| world.starts());
+        })
+        .await;
+
+    let left = world.read("lib/modules");
+    let mut runs = runs.lock().unwrap().take().unwrap();
+    runs.kill().unwrap();
+    runs.wait().unwrap();
+    assert_eq!(java.unwrap().exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(left, b"");
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+}
+
+#[tokio::test]
+async fn two_starts_get_a_broken_java_anew_once() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    world.adoptium(25, "jre", &whole_zip()).await;
+
+    let (one, other) = tokio::join!(world.to_run(), world.to_run());
+
+    one.unwrap();
+    other.unwrap();
+    assert!(world.read("bin/java.exe") == fake_server());
+    assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
+/// A virus scanner or a busy PC says nothing about the Java: the server is
+/// started with it, as it was before.
+#[tokio::test]
+async fn a_java_that_cannot_be_started_just_now_is_not_got_anew() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    // Held as a virus scanner does: no one else may open it, not even to run it.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(world.java_exe("adoptium-25-jre"))
+        .unwrap();
+
+    let java = world.to_run().await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(world.requests().await, [""; 0]);
+    drop(held);
+}
+
+/// Windows itself says that it is no program: nothing that will pass.
+#[tokio::test]
+async fn a_java_exe_that_is_no_program_is_got_anew() {
+    // A program for another kind of PC: the field that names the kind is set to
+    // that of ARM.
+    let mut other = fake_server().to_vec();
+    let header = u32::from_le_bytes(other[0x3c..0x40].try_into().unwrap()) as usize;
+    other[header + 4..header + 6].copy_from_slice(&0xAA64u16.to_le_bytes());
+    for (name, body) in [
+        ("text", b"installed".as_slice()),
+        ("empty", b""),
+        ("of another PC", &other),
+    ] {
+        let world = World::new().await;
+        write(&world.java_exe("adoptium-25-jre"), body);
+        world.adoptium(25, "jre", &whole_zip()).await;
+
+        world.to_run().await.unwrap();
+
+        assert!(world.read("bin/java.exe") == fake_server(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_java_that_is_slow_to_answer_is_not_got_anew() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    let bin = world.paths.java.join("adoptium-25-jre/bin");
+    std::fs::remove_file(bin.join("no-version")).unwrap();
+    write(&bin.join("slow-version"), b"");
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn what_a_new_java_writes_while_it_is_asked_is_no_file_of_its_list() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    let zip = zip_of(&[
+        ("jdk-25/bin/java.exe", fake_server()),
+        ("jdk-25/bin/writes-at-version", b""),
+    ]);
+    world.adoptium(25, "jre", &zip).await;
+    world.to_run().await.unwrap();
+    let written = world.paths.java.join("adoptium-25-jre/bin/left-by-version");
+    std::fs::remove_file(written).unwrap();
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
+/// A scanner that took the exe alone leaves a server running from the rest.
+#[tokio::test]
+async fn a_java_without_its_exe_that_a_program_runs_from_is_not_deleted() {
+    let world = World::new().await;
+    world.adoptium(25, "jre", &whole_zip()).await;
+    let home = world.paths.java.join("adoptium-25-jre");
+    write(&home.join("a-file"), b"of the one in use");
+    let program = home.join("zz/run.exe");
+    write(&program, fake_server());
+    let mut runs = std::process::Command::new(&program)
+        .current_dir(world.dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let java = world.to_run().await;
+
+    let left = world.read("a-file");
+    runs.kill().unwrap();
+    runs.wait().unwrap();
+    assert!(java.is_err(), "{java:?}");
+    assert_eq!(left, b"of the one in use");
+    // Once none runs from it.
+    world.to_run().await.unwrap();
+    assert!(world.read("bin/java.exe") == fake_server());
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
 }

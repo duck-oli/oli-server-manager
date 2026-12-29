@@ -117,6 +117,31 @@ pub(super) fn same_list(access: PSECURITY_DESCRIPTOR, list: *const ACL) -> io::R
     Ok(entries(kept)? == entries(list)?)
 }
 
+/// Whether one of the folder's own entries allows `sid` to modify the folder and all
+/// that is made in it, or more than that.
+pub(super) fn has_entry(list: *const ACL, sid: PSID) -> io::Result<bool> {
+    // SAFETY: the list is valid.
+    let count = unsafe { u32::from((*list).AceCount) };
+    for index in 0..count {
+        let mut entry: *mut c_void = null_mut();
+        // SAFETY: the list has an entry at `index`, and every entry begins with
+        // this header. One that allows has a mask and then a SID.
+        unsafe {
+            check(GetAce(list, index, &mut entry))?;
+            let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+            let header = (*entry).Header;
+            if header.AceType == ALLOWS
+                && header.AceFlags == TO_FILES | TO_FOLDERS
+                && (*entry).Mask & MODIFY == MODIFY
+                && EqualSid((&raw mut (*entry).SidStart).cast(), sid) != 0
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// `old` with one entry more that allows `sid` to modify the folder and what is
 /// made in it. Every entry that was there is in it as it was, in its place. The new one comes after the folder's
 /// own entries and before those it has taken over from above. `None` if the

@@ -129,8 +129,6 @@ pub mod size {
 
     pub const WINDOW: (Pixels, Pixels) = (px(1100.), px(720.));
     pub const WINDOW_MIN: (Pixels, Pixels) = (px(940.), px(600.));
-    /// The launcher window, title bar included. It has no other size.
-    pub const LAUNCHER: (Pixels, Pixels) = (px(340.), px(490.));
 
     pub const TITLE_BAR: Pixels = px(36.);
     pub const TITLE_BAR_PAD: Pixels = px(16.);
@@ -169,7 +167,7 @@ pub mod size {
     pub const FIELD_ERROR_GAP: Pixels = px(4.);
     /// A field for a number such as a port.
     pub const NUMBER_FIELD: Pixels = px(96.);
-    pub const LAUNCHER_BUTTON: Pixels = px(50.);
+    pub const LAUNCHER_BUTTON: Pixels = px(44.);
     /// Icon buttons: in a row, next to the menu title, on the rail.
     pub const ICON_BUTTON: Pixels = px(36.);
     pub const ICON_BUTTON_SMALL: Pixels = px(30.);
@@ -247,6 +245,19 @@ pub mod size {
     pub const TAB_GAP: Pixels = px(4.);
     pub const TAB_BADGE_GAP: Pixels = px(7.);
 
+    /// The list at the left of the settings pages: how wide it is on a server's
+    /// page and on the app's, a line of it, the room at the sides of a line,
+    /// between two, and above and below a small heading.
+    pub const SIDE_WIDTH: Pixels = px(168.);
+    pub const SIDE_WIDTH_APP: Pixels = px(200.);
+    pub const SIDE_ROW: Pixels = px(34.);
+    pub const SIDE_PAD_X: Pixels = px(12.);
+    pub const SIDE_GAP: Pixels = px(2.);
+    pub const SIDE_HEADING_ABOVE: Pixels = px(16.);
+    pub const SIDE_HEADING_BELOW: Pixels = px(4.);
+    /// Between that list and what stands beside it.
+    pub const SIDE_BESIDE: Pixels = px(16.);
+
     pub const CHECKBOX: Pixels = px(18.);
     pub const CHECK_ICON: Pixels = px(12.);
     pub const CHECK_GAP: Pixels = px(8.);
@@ -314,14 +325,26 @@ pub mod size {
     pub const EDITOR_PAD_X: Pixels = px(6.);
     pub const EDITOR_PAD_Y: Pixels = px(8.);
 
-    /// The settings pages: the search next to the tabs, the room between the
-    /// two, a group's name above its first line and under it, lines of a long
-    /// list that are laid out above and below the seen ones, and the line that
-    /// says where its file is.
-    pub const SETTINGS_SEARCH: Pixels = px(190.);
-    pub const SETTINGS_TABS_GAP: Pixels = px(12.);
-    pub const SETTINGS_TABS_BELOW: Pixels = px(12.);
-    pub const SETTINGS_GROUP_ABOVE: Pixels = px(14.);
+    /// The settings pages: between the list at the left and the rest, and under
+    /// the search above that list.
+    pub const SETTINGS_SIDE_GAP: Pixels = px(16.);
+    pub const SETTINGS_SEARCH_BELOW: Pixels = px(10.);
+    /// A line of the game settings or of the start of a server: the least
+    /// height, above and below, and between the name and its control. One with
+    /// its field below the name has more room, and less between the two.
+    pub const SETTINGS_ROW: Pixels = px(56.);
+    pub const SETTINGS_ROW_PAD: Pixels = px(6.);
+    pub const SETTINGS_ROW_GAP: Pixels = px(18.);
+    pub const SETTINGS_WIDE_PAD: Pixels = px(10.);
+    pub const SETTINGS_WIDE_GAP: Pixels = px(8.);
+    /// A control at the right of its line, a list of long words, and a number.
+    pub const SETTINGS_CONTROL: Pixels = px(176.);
+    pub const SETTINGS_CHOICE_WIDE: Pixels = px(220.);
+    pub const SETTINGS_NUMBER: Pixels = px(110.);
+    /// A group's name above its first line and under it, lines of a long list
+    /// that are laid out above and below the seen ones, and the line that says
+    /// where its file is.
+    pub const SETTINGS_GROUP_ABOVE: Pixels = px(12.);
     pub const SETTINGS_GROUP_BELOW: Pixels = px(2.);
     pub const SETTINGS_OVERDRAW: Pixels = px(300.);
     pub const SETTINGS_NOTE_ABOVE: Pixels = px(12.);
@@ -329,6 +352,11 @@ pub mod size {
     /// its title.
     pub const APP_CARD_PAD_Y: Pixels = px(16.);
     pub const APP_TITLE_BELOW: Pixels = px(10.);
+    /// A card of settings one under another on that page: a line of it, the room
+    /// above and below what a line holds, and above and below the lines.
+    pub const APP_ROW: Pixels = px(56.);
+    pub const APP_ROW_PAD: Pixels = px(6.);
+    pub const APP_ROWS_PAD_Y: Pixels = px(4.);
 
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);
@@ -597,8 +625,10 @@ pub mod size {
     pub const FOUND_CARD: Pixels = px(112.);
     pub const FOUND_DESCRIPTION_BELOW: Pixels = px(8.);
     pub const FOUND_BETWEEN: Pixels = px(10.);
-    /// Beside lines, where a scroll bar lies.
-    pub const BAR_ROOM: Pixels = px(12.);
+    /// What a scroll bar takes at the right of what it scrolls: its thumb, 4
+    /// from the edge and 8 wide when pointed at, and 4 clear of what is beside
+    /// it.
+    pub const BAR_ROOM: Pixels = px(16.);
     pub const FOUND_HEADING_ABOVE: Pixels = px(16.);
     pub const FOUND_TAG_GAP: Pixels = px(6.);
     pub const FOUND_TAG_PAD: Pixels = px(9.);
@@ -727,8 +757,6 @@ pub mod text {
         }
     }
 
-    /// The server name in the launcher.
-    pub const LAUNCHER_NAME: TextStyle = style(32., 40., 700.);
     pub const TITLE: TextStyle = style(24., 31., 700.);
     pub const NUMBER: TextStyle = style(20., 30., 600.);
     /// The server name above the menu.

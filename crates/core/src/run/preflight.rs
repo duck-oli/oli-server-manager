@@ -193,7 +193,12 @@ pub(super) fn next_listening(dir: &Path) -> Result<(u16, Option<IpAddr>)> {
 
 /// The port the settings in `dir` name, or the usual one where they cannot be read.
 pub(crate) fn listed_port(dir: &Path) -> u16 {
-    load(dir).map_or(DEFAULT_PORT, |settings| port(&settings))
+    named_port(dir).unwrap_or(DEFAULT_PORT)
+}
+
+/// `listed_port` for whoever has to know that the settings were read.
+pub(crate) fn named_port(dir: &Path) -> Result<u16> {
+    Ok(port(&load(dir)?))
 }
 
 fn port(settings: &Properties) -> u16 {

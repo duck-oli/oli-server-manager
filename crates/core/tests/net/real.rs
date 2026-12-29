@@ -133,14 +133,18 @@ async fn what_still_runs_keeps_its_folders_and_its_java() {
     let server = world.add("a", "");
     world.run("a").await;
     world.do_not_end();
+    let mut state = world.supervisor.state("a");
     let folders = [world.dir.path().to_path_buf(), javas.root.clone()];
     let exe = super::world::java_exe(&world.paths);
     let teardown = std::panic::catch_unwind(AssertUnwindSafe(|| drop(world)));
     drop(javas);
     let kept = folders.each_ref().map(|folder| folder.exists());
 
-    // It is over for this one now.
-    let _ = std::fs::write(server.join("end-of-test"), "");
+    // It is over for this one now, and for whoever watches it: until then its
+    // files are still written.
+    std::fs::write(server.join("end-of-test"), "").unwrap();
+    let over = tokio::time::timeout(PATIENCE, state.wait_for(|now| now.state.is_off()));
+    drop(over.await.expect("it still runs").unwrap());
     let start = Instant::now();
     while exe.exists() && std::fs::remove_file(&exe).is_err() && start.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(10));

@@ -57,7 +57,7 @@ impl SettingsPage {
                     move |page, _, _, cx| {
                         page.tabs.retain(|tab| tab.file.path != dropped);
                         page.raws.remove(&dropped);
-                        page.open = None;
+                        page.settle();
                         page.failures.clear();
                         page.changed(cx);
                     },

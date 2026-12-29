@@ -76,8 +76,7 @@ pub(crate) fn part_of(path: &str, worlds: &[String], core: &dyn Fn(&str) -> bool
         path.rsplit('/').next().unwrap_or(path),
     );
     let is_top = |names: &[&str]| names.iter().any(|name| top.eq_ignore_ascii_case(name));
-    let is_carried = path.eq_ignore_ascii_case(crate::content::CARRIED);
-    if is_scratch(name) || starts_with(top, OWN_PREFIX) || is_carried {
+    if is_scratch(name) || starts_with(top, OWN_PREFIX) {
         return Part::Never;
     }
     if top != path {
@@ -252,8 +251,6 @@ mod tests {
                     "server.json",
                     ".mcsm-restore/world/level.dat",
                     ".mcsm-aside",
-                    // What a whole backup carries of what is noted.
-                    ".oli-contents.json",
                     ".tmpAb12Cd",
                     "plugins/a/.tmpAb12Cd",
                     "logs/latest.log.bak",

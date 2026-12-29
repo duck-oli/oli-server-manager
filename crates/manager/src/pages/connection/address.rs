@@ -26,6 +26,9 @@ const SAID: Duration = Duration::from_secs(2);
 
 const NO_STATUS: &str = "서버 상태 응답이 꺼져 있어 접속이 되어도 확인할 수 없습니다";
 
+/// While Windows asks the user.
+pub(super) const ASKED: &str = "Windows의 확인을 기다리는 중";
+
 /// What a line of the card says of one thing that may be in the way.
 enum Found {
     Fine,
@@ -334,19 +337,19 @@ impl ConnectionPage {
         const NAME: &str = "Windows 방화벽";
         let connection = now.connection;
         let (found, said) = match connection.wall {
-            _ if !connection.java => (Found::Unsure, "Java를 찾을 수 없습니다"),
+            _ if connection.asked.is_none() => (Found::Unsure, "Java를 찾을 수 없습니다"),
             None => (Found::Unsure, "확인하는 중"),
             Some(Wall::Open) => (Found::Fine, "허용되어 있습니다"),
             Some(Wall::Blocked { .. }) => (Found::Wrong, "막고 있습니다"),
             Some(Wall::Unknown) => (Found::Unsure, "알 수 없습니다"),
         };
         let by_rule = connection.wall == Some(Wall::Blocked { by_rule: true });
-        let offers = matches!(connection.wall, Some(Wall::Blocked { .. } | Wall::Unknown))
-            && connection.java;
+        let offers = matches!(connection.wall, Some(Wall::Blocked { .. } | Wall::Unknown));
+        let asked = connection.asked.clone();
         let model = self.model.read(cx);
         let allowing = model.reach_allowing(server);
         let any = model.reach_any_allowing();
-        let action = (offers || allowing).then(|| {
+        let action = asked.filter(|_| offers || allowing).map(|asked| {
             let id = server.to_string();
             let label = match allowing {
                 true => "허용하는 중",
@@ -356,12 +359,13 @@ impl ConnectionPage {
                 .compact()
                 .disabled(any)
                 .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                    let asked = asked.clone();
                     if by_rule {
-                        page.ask_to_switch_off(&id, window, cx);
+                        page.ask_to_switch_off(&id, asked, window, cx);
                     } else {
                         let owner = win::own_window();
                         page.model.update(cx, |model, cx| {
-                            model.allow_in_firewall(&id, false, owner, cx);
+                            model.allow_in_firewall(&id, asked, false, owner, cx);
                         });
                     }
                 }));
@@ -370,9 +374,7 @@ impl ConnectionPage {
                 .flex_none()
                 .items_center()
                 .gap(size::CHIP_GAP)
-                .children(
-                    allowing.then(|| turning("reach-turning", "Windows의 확인을 기다리는 중")),
-                )
+                .children(allowing.then(|| turning("reach-turning", ASKED)))
                 .child(allow)
                 .into_any_element()
         });

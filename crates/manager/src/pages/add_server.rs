@@ -79,6 +79,15 @@ const FOLDER_CHANGED: &str = "그 사이에 폴더가 바뀌어 다시 살펴봤
 const NO_PICKER: &str = "고르는 창을 열지 못했습니다. 다시 눌러 보세요.";
 const OLD_JAVA_8: &str =
     "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
+
+/// What is said of a Java of this PC that is too old for the server.
+fn said_too_old((has, needs): (u32, u32)) -> String {
+    format!(
+        "Java {has}입니다. 이 버전에는 Java {needs}{} 필요합니다",
+        subject(needs)
+    )
+}
+
 /// A list that is older says when it was read.
 const OLD_LIST: Duration = Duration::from_secs(24 * 3600);
 /// Not fewer than the rows the form can have, with those that are not there.
@@ -631,7 +640,7 @@ impl AddServerPage {
         let form = self.form.read(cx);
         let total = form.memory_total();
         let note = total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
-        let control = memory_control(self.memory.as_ref(), form.memory(), total, None);
+        let control = memory_control("메모리", self.memory.as_ref(), form.memory(), total, None);
         row_of(label("메모리", note), control)
     }
 
@@ -750,16 +759,7 @@ impl AddServerPage {
             JavaChoice::Custom { path } => Some(path.display().to_string()),
             _ => None,
         };
-        let too_old = java
-            .major
-            .zip(needed)
-            .filter(|(has, needs)| custom.is_some() && has < needs)
-            .map(|(has, needs)| {
-                format!(
-                    "Java {has}입니다. 이 버전에는 Java {needs}{} 필요합니다",
-                    subject(needs)
-                )
-            });
+        let too_old = form.java_too_old().map(said_too_old);
         let error = form.java_error().cloned();
         let checking = form.java_checking();
 
@@ -1037,20 +1037,31 @@ impl AddServerPage {
         let warns = |id: &'static str, said: Option<SharedString>| {
             reveal((id, mode), said, move |said, _, _| warning(id, said))
         };
-        let fails = |id: &'static str, why: Option<&Notice>| {
-            let said = why.map(|why| format!("{} {}", why.what, why.fix).into());
-            reveal((id, mode), said, move |said, _, _| {
+        let fails = |id: &'static str, said: Option<String>| {
+            reveal((id, mode), said.map(Into::into), move |said, _, _| {
                 caption(id, said).text_color(color::FAIL)
             })
         };
         let no_picker = form.picker_error().then(|| NO_PICKER.into());
         let changed = form.folder_changed && form.mode == Mode::Existing;
+        // Said here while the row of the Java is away. For a new server it is
+        // also what keeps the button off.
+        let away = form.java_too_old().filter(|_| !self.more && with_more);
+        let too_old = away.map(|too_old| said_too_old(too_old).into());
+        // What kept the last press from doing anything, unless it is said of
+        // the chosen folder already.
+        let noted = (form.mode == Mode::New)
+            .then(|| self.parent_note(cx))
+            .flatten();
+        let refused = form.refused(form.mode);
+        let refused = refused.map(|why| format!("{} {}", why.what, why.fix));
+        let refused = refused.filter(|said| noted.as_deref() != Some(said.as_str()));
         let mut notes = vec![
             warns("no-picker", no_picker),
             warns("folder-changed", changed.then(|| FOLDER_CHANGED.into())),
             warns("parent-mark", parent_note.flatten()),
-            // What kept the last press from doing anything.
-            fails("rights-refused", form.refused(form.mode)),
+            warns("java-too-old", too_old),
+            fails("rights-refused", refused),
         ];
         // What is run is the folder's own, whoever made it.
         let added = match form.folder.as_ref().map(|chosen| &chosen.look) {
@@ -1088,7 +1099,8 @@ impl AddServerPage {
                 Some(Look::Looking | Look::Failed(_)) | None => None,
             },
         };
-        notes.push(fails("action-failed", relist_failed.as_ref()));
+        let relist_failed = relist_failed.map(|why| format!("{} {}", why.what, why.fix));
+        notes.push(fails("action-failed", relist_failed));
         Some(
             div()
                 .flex()
@@ -1279,6 +1291,9 @@ fn mode_row(model: &Entity<AppModel>, form: &Entity<AddForm>, cx: &App) -> Div {
         .flex_none()
         .items_center()
         .justify_between()
+        // As high as the button that one of them has beside the row, so that
+        // nothing moves from tab to tab.
+        .h(size::CONTROL)
         .mb(size::CARD_GAP)
         .child(
             segmented("mode", &["새로 만들기", "모드팩", "서버 불러오기"], at)

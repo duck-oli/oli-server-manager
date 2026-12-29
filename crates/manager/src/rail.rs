@@ -354,7 +354,7 @@ impl Shell {
                         .selected(page == Page::AppSettings)
                         .mark(&ground)
                         .on_click(move |_, _, cx| {
-                            to_settings.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+                            to_settings.update(cx, |model, cx| model.press_app_settings(cx));
                         }),
                 ),
             )

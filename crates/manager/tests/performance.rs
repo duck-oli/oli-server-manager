@@ -96,6 +96,11 @@ impl Run {
         result
     }
 
+    /// By its place in the menu: a section of the settings is called "성능" too.
+    fn to_performance(&self, cx: &mut TestAppContext) {
+        self.step(cx, |window, cx| window.click(("nav", 1usize), cx));
+    }
+
     fn click(&self, cx: &mut TestAppContext, name: &str) {
         self.step(cx, |window, cx| {
             let found = window
@@ -411,7 +416,7 @@ fn network_unsupported(cx: &mut TestAppContext) {
     assert_eq!(run.page(cx), Page::Settings);
 
     // Nothing yet.
-    run.click(cx, "성능");
+    run.to_performance(cx);
     let mut overview = run.overview(cx, OAK);
     overview.net = NetState::Waiting;
     run.set_overview(cx, OAK, overview);
@@ -615,7 +620,7 @@ fn each_reason_is_told_in_its_own_words(cx: &mut TestAppContext) {
         ),
     ];
     for (why, text, button) in cases {
-        run.click(cx, "성능");
+        run.to_performance(cx);
         let mut overview = run.overview(cx, OAK);
         overview.net = NetState::Unsupported(why);
         run.set_overview(cx, OAK, overview);

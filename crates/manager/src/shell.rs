@@ -376,6 +376,7 @@ impl Shell {
                 notices
                     .iter()
                     .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .filter(|line| !line.is_empty())
                     .collect(),
                 "닫기",
                 Some(("권한 허용", BtnStyle::Primary)),
@@ -740,6 +741,10 @@ impl Shell {
                             power.update(cx, |model, cx| model.stop(&power_id, cx));
                         })
                 };
+                let restart_waits = self
+                    .model
+                    .read(cx)
+                    .asks_rights(&Wanted::Restart(restart_id.clone()));
                 div()
                     .flex()
                     .flex_none()
@@ -749,6 +754,7 @@ impl Shell {
                             button("restart", "다시 시작", BtnStyle::Secondary)
                                 .icon(IconName::RotateCw)
                                 .disabled(!running || starting)
+                                .turns(restart_waits, WAITS)
                                 .on_click(move |_, _, cx| {
                                     restart.update(cx, |model, cx| model.restart(&restart_id, cx));
                                 }),
@@ -799,7 +805,14 @@ impl Shell {
         })
     }
 
-    fn main(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The page. `bare` while no menu stands between it and the rail: its own
+    /// corner is then the round one.
+    fn main(
+        &self,
+        bare: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let model = self.model.read(cx);
         let page = model.page();
         // Another server is another page, too, and so is one that is made.
@@ -834,7 +847,7 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(color::MAIN)
-            .when(page == Page::Home, |this| this.rounded_tl(radius::NAV))
+            .when(bare, |this| this.rounded_tl(radius::NAV))
             .pt(size::PAGE_PAD_TOP)
             .px(size::PAGE_PAD_X)
             .pb(size::PAGE_PAD_BOTTOM);
@@ -987,7 +1000,7 @@ impl Render for Shell {
         } else {
             let rail = self.rail(window, cx);
             let menu = self.menu(cx);
-            let main = self.main(window, cx);
+            let main = self.main(menu.is_none(), window, cx);
             div()
                 .size_full()
                 .flex()

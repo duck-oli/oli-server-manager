@@ -1531,6 +1531,7 @@ fn settings_that_are_not_saved_are_asked_about_before_deleting(cx: &mut TestAppC
             .update(cx, |model, cx| model.open(Page::Settings, cx));
     });
     cx.run_until_parked();
+    run.click(cx, "서버 실행");
     run.tab_to(cx, "서버 이름");
     run.retype(cx, "새 이름");
     let unsaved = "저장하지 않은 항목이 1개 있습니다. 저장할까요?";
@@ -2481,6 +2482,7 @@ fn a_server_with_a_backup_at_work_is_not_deleted(cx: &mut TestAppContext) {
             .update(cx, |model, cx| model.open(Page::Settings, cx));
     });
     cx.run_until_parked();
+    run.click(cx, "서버 실행");
     for button in ["목록에서 빼기", "휴지통으로 보내기"] {
         assert!(run.disabled(cx, button), "{button}");
     }
@@ -2502,6 +2504,7 @@ fn the_window_of_deleting_does_not_open_for_one_that_has_started(cx: &mut TestAp
             .update(cx, |model, cx| model.open(Page::Settings, cx));
     });
     cx.run_until_parked();
+    run.click(cx, "서버 실행");
     run.tab_to(cx, "서버 이름");
     run.retype(cx, "새 이름");
 
@@ -2562,6 +2565,7 @@ fn the_window_of_deleting_does_not_open_while_the_app_ends(cx: &mut TestAppConte
             .update(cx, |model, cx| model.open(Page::Settings, cx));
     });
     cx.run_until_parked();
+    run.click(cx, "서버 실행");
     run.tab_to(cx, "서버 이름");
     run.retype(cx, "새 이름");
 

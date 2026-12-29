@@ -113,6 +113,8 @@ fn caption(id: &'static str, said: impl Into<SharedString>) -> Div {
 /// The slider with its value, or that the PC's memory is not known yet, and a
 /// warning when more than half of it is given.
 pub fn memory_control(
+    // The name of the line it is in.
+    name: &'static str,
     field: Option<&MemoryField>,
     memory: Option<u32>,
     total: Option<u32>,
@@ -129,7 +131,7 @@ pub fn memory_control(
         .gap(size::FORM_GAP)
         .child(match (field, memory) {
             (Some(field), Some(memory)) => {
-                let bar = slider(&field.state, "메모리");
+                let bar = slider(&field.state, name);
                 let bar = match focus {
                     Some(focus) => bar.track_focus(focus),
                     None => bar,

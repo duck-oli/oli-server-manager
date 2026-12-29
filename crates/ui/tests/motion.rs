@@ -18,8 +18,9 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, Rise as _, Surface, TabItem, arriving, arriving_in, button, context_menu,
-    dialog, glide, menu_entry, newcomers, popover, reveal, segmented, select, tabs, toast,
+    BtnStyle, IconName, Rise as _, SideItem, SideRow, Surface, TabItem, arriving, arriving_in,
+    button, context_menu, dialog, glide, menu_entry, newcomers, popover, reveal, segmented, select,
+    side_list, tabs, toast,
     tokens::{color, motion, size as sizes},
 };
 
@@ -861,4 +862,40 @@ fn what_was_ended_by_turning_animations_off_does_not_go_on(cx: &mut TestAppConte
         stage.step(cx, |window, _| window.refresh());
         assert_eq!(seen.get(), (1., 1.));
     }
+}
+
+#[gpui_kit::test]
+fn the_mark_of_the_list_at_the_side_glides_and_can_be_overtaken(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(0));
+    let stage = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let to = chosen.clone();
+            let rows = [
+                SideRow::Item(SideItem::new("실행")),
+                SideRow::Heading("게임".into()),
+                SideRow::Item(SideItem::new("월드")),
+                SideRow::Item(SideItem::new("접속")),
+            ];
+            div()
+                .w(px(200.))
+                .child(side_list("side", &rows, chosen.get()).on_select(move |ix, _, _| to.set(ix)))
+        }
+    });
+    let place = |cx: &mut TestAppContext, name: &'static str| {
+        stage.step(cx, |window, _| window.find_by_label(name).bounds())
+    };
+    let [first, second, third] = ["실행", "월드", "접속"].map(|name| place(cx, name));
+    assert_eq!(stage.painted(cx, color::RAISED), first);
+    assert!(!stage.moves(cx));
+    stage.press_at(cx, third.center());
+    assert_eq!(chosen.get(), 2, "it is chosen at once");
+    stage.wait(cx, Duration::from_millis(30));
+    let between = stage.painted(cx, color::RAISED);
+    assert!(between.top() > first.top() && between.top() < third.top());
+    stage.press_at(cx, second.center());
+    assert_eq!(stage.painted(cx, color::RAISED), between);
+    stage.wait(cx, motion::MOVE);
+    assert_eq!(stage.painted(cx, color::RAISED), second);
+    assert!(!stage.moves(cx));
 }

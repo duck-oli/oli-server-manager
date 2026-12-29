@@ -1258,6 +1258,10 @@ fn a_port_is_added_once_and_only_one_that_was_added_can_be_removed() {
     kept.remove_port(key);
     assert_eq!(kept.extra, vec![own(8100, Proto::Udp)]);
     assert!(kept.closed().is_empty());
+    // The firewall may let it in still, as long as it is not one of them again.
+    assert_eq!(kept.taken_out(), [key]);
+    assert!(kept.add_port(own(8100, Proto::Tcp)));
+    assert!(kept.taken_out().is_empty());
 }
 
 #[test]
@@ -1637,6 +1641,37 @@ async fn a_new_address_at_a_start_is_kept_and_told_once() {
     assert_eq!(starts.look("a").await, []);
     // Only ipify was asked, never the site that says whether it can be reached.
     assert_eq!(starts.asked().await, ["/", "/"]);
+}
+
+// The site was never asked about the new address: the router may not lead there.
+#[tokio::test]
+async fn an_address_found_anew_at_a_start_is_not_confirmed_until_it_is_checked() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    let confirmed = || starts.reach.get("a").confirmed(25565, Some(LAN));
+    assert_eq!(confirmed(), Some(OLD.to_string()));
+    starts.look("a").await;
+    assert_eq!(confirmed(), None);
+    starts.change("a", |kept| {
+        kept.note(
+            &Found {
+                at_home: Some(NEW),
+                port: 25565,
+                checked: Checked {
+                    at: SystemTime::now(),
+                    java: Answer::Open,
+                    bedrock: None,
+                    again_in: None,
+                },
+                astray: None,
+                domain: None,
+                shut_here: false,
+                repeat: false,
+            },
+            Some(LAN),
+        );
+    });
+    assert_eq!(confirmed(), Some(NEW.to_string()));
 }
 
 #[tokio::test]

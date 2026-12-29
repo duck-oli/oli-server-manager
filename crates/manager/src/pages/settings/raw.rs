@@ -106,6 +106,11 @@ pub(super) struct Raw {
 }
 
 impl Raw {
+    /// Whether a try to save found it not in the right shape.
+    pub(super) fn wrong(&self) -> bool {
+        self.wrong.is_some()
+    }
+
     pub(super) fn dirty(&self, cx: &gpui_kit::App) -> bool {
         self.editor.read(cx).value() != self.shown.as_str()
     }
@@ -260,7 +265,11 @@ impl SettingsPage {
             }
             return;
         }
-        if self.open.as_ref() != Some(&path) {
+        if self.open_path() != Some(path.as_str()) {
+            return;
+        }
+        // Asked in another selection: it is not wanted in this one.
+        if matches!(asked.to, Wanted::Open { .. }) && self.picked != asked.picked {
             return;
         }
         // The text that was to be read over is closed.
@@ -312,6 +321,8 @@ impl SettingsPage {
                     let lost = tab.take(document);
                     self.note(lost);
                 }
+                // What was open may hold nothing any more.
+                self.settle();
                 self.changed(cx);
             }
         }

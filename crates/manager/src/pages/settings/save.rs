@@ -188,7 +188,7 @@ async fn save_text(
                         .get(path)
                         .is_some_and(|raw| raw.texts(cx).1 == text.edited);
                 let why = if as_sent {
-                    page.open = Some(path.clone());
+                    page.open = page.open_of(path);
                     format!("{}.", page.wrong_line(path, source.line, window, cx))
                 } else {
                     format!("{}번째 줄의 형식이 맞지 않습니다.", source.line)
@@ -197,7 +197,7 @@ async fn save_text(
             }
             Err(error) => {
                 if there && matches!(error, Error::ChangedOnDisk(_)) {
-                    page.open = Some(path.clone());
+                    page.open = page.open_of(path);
                     page.conflict(path);
                 }
                 page.failed(of, &text.label, &error, cx);
@@ -257,7 +257,7 @@ impl SettingsPage {
     }
 
     fn failed_because(&mut self, of: &Of, label: &str, why: &str, cx: &mut Context<Self>) {
-        let said = format!("'{label}' 탭을 저장하지 못했습니다. {why}");
+        let said = format!("'{label}' 설정을 저장하지 못했습니다. {why}");
         self.say_failed(of, said, cx);
     }
 
@@ -300,15 +300,10 @@ impl SettingsPage {
             return;
         }
         if self.invalid(cx) {
-            // The field that is wrong can be on a tab that is not open.
-            let tab = self
-                .tabs
-                .iter()
-                .find(|tab| !tab.gone && tab.wrong())
-                .map_or("서버 실행", |tab| tab.label.as_str());
-            self.failures = vec![format!(
-                "'{tab}' 탭에 잘못 적은 항목이 있어 저장하지 않았습니다"
-            )];
+            // The field that is wrong can be in what is not open: the list
+            // marks where.
+            let said = "잘못 적은 항목이 있어 저장하지 않았습니다. 왼쪽의 빨간 점을 확인하세요.";
+            self.failures = vec![said.to_string()];
             cx.notify();
             done(left, false, window, cx);
             return;
@@ -389,7 +384,7 @@ impl SettingsPage {
                         tracing::warn!(kind = kind_of(&error), "cannot save a server's settings");
                         let notice = explain(&error);
                         let said = format!(
-                            "'서버 실행' 탭을 저장하지 못했습니다. {} {}",
+                            "'서버 실행' 설정을 저장하지 못했습니다. {} {}",
                             notice.what, notice.fix
                         );
                         page.say_failed(&of, said, cx);

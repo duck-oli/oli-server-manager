@@ -28,7 +28,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend},
     open_main_window,
 };
-use mcsm_ui::tokens::{color, motion};
+use mcsm_ui::tokens::{color, motion, radius};
 
 mod common;
 
@@ -3210,4 +3210,52 @@ fn a_file_from_curseforge_is_put_in_with_the_keyboard_alone(cx: &mut TestAppCont
     assert_eq!(run.changes(), [["put a.jar"]]);
     // The button went with its card: the focus is not lost with it.
     assert!(run.focused(cx, "CurseForge 열기"));
+}
+
+/// The corners, from the upper left clockwise, of the ground that is painted
+/// behind the half of a category that is called `name`.
+fn corners(run: &Run, cx: &mut TestAppContext, name: &str) -> Option<[Pixels; 4]> {
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let half = window.find_by_label(name).bounds();
+        let taken = Background::from(color::RAISED);
+        // A round shape is painted in pieces, of which some are square.
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| {
+                let at = quad.bounds.map(|part| px(part.0 / scale));
+                quad.background == taken && at == half
+            })
+            .map(|quad| {
+                let round = quad.corner_radii.map(|part| px(part.0 / scale));
+                [
+                    round.top_left,
+                    round.top_right,
+                    round.bottom_right,
+                    round.bottom_left,
+                ]
+            })
+            .reduce(|one, other| std::array::from_fn(|at| one[at].max(other[at])))
+    })
+}
+
+/// A half of a category that has a ground of its own has the round corners of
+/// the whole piece, and none where it lies against the other half.
+#[gpui_kit::test]
+fn the_ground_of_a_half_of_a_category_has_the_corners_of_the_piece(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let (round, flat) = (radius::CHIP, px(0.));
+    assert_eq!(corners(&run, cx, "모험"), None, "none is taken");
+
+    run.click(cx, "모험");
+    assert_eq!(corners(&run, cx, "모험"), Some([round, flat, flat, round]));
+    assert_eq!(corners(&run, cx, "모험 빼고 보기"), None);
+
+    run.click(cx, "모험 빼고 보기");
+    assert_eq!(
+        corners(&run, cx, "모험 빼고 보기"),
+        Some([flat, round, round, flat])
+    );
+    assert_eq!(corners(&run, cx, "모험"), None);
 }

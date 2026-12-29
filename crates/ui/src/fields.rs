@@ -53,7 +53,8 @@ pub struct Field {
     invalid: Option<SharedString>,
     disabled: bool,
     read_only: bool,
-    narrow: bool,
+    /// The width of a short field, and whether it stands at the right end.
+    short: Option<(Pixels, bool)>,
 }
 
 fn field(
@@ -72,7 +73,7 @@ fn field(
         invalid: None,
         disabled: false,
         read_only: false,
-        narrow: false,
+        short: None,
     }
 }
 
@@ -117,7 +118,13 @@ impl Field {
     /// For a number such as a port: the field is short, what is wrong with it
     /// still takes the room there is.
     pub fn narrow(mut self) -> Self {
-        self.narrow = true;
+        self.short = Some((size::NUMBER_FIELD, false));
+        self
+    }
+
+    /// The same, as wide as `width` and at the right end of the room.
+    pub fn short_at_end(mut self, width: Pixels) -> Self {
+        self.short = Some((width, true));
         self
     }
 
@@ -172,13 +179,13 @@ impl RenderOnce for Field {
             .flex()
             .flex_col()
             .gap(size::FIELD_ERROR_GAP)
-            .child(if self.narrow {
-                div()
-                    .w(size::NUMBER_FIELD)
+            .child(match self.short {
+                Some((width, at_end)) => div()
+                    .w(width)
+                    .when(at_end, |this| this.ml_auto())
                     .child(control)
-                    .into_any_element()
-            } else {
-                control
+                    .into_any_element(),
+                None => control,
             })
             .child(
                 reveal(
