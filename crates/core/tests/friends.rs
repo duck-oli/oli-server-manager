@@ -1905,6 +1905,87 @@ async fn a_list_does_not_wait_for_the_file_of_an_old_pack() {
     assert_eq!(file_asked(&world).await, 1);
 }
 
+/// Two servers of one pack fetch its file once, and one of another pack waits for
+/// neither of them.
+#[tokio::test]
+async fn the_file_of_an_old_pack_is_fetched_once_and_waits_for_no_other() {
+    let world = World::new(ServerKind::Fabric).await;
+    let file = |name: &str| {
+        let index = json!({
+            "formatVersion": 1, "game": "minecraft", "versionId": "1.2", "name": name,
+            "files": [],
+            "dependencies": { "minecraft": "26.4.1", "fabric-loader": "0.17.2" },
+        });
+        zipped(&[("modrinth.index.json", &index.to_string())])
+    };
+    let mut versions = Vec::new();
+    for (name, wait) in [("slow", 3), ("quick", 0)] {
+        let (bytes, at) = (file(name), format!("/data/{name}.mrpack"));
+        versions.push(json!({
+            "id": name, "project_id": "PROJECT", "version_number": "1.2",
+            "version_type": "release", "date_published": "2026-12-01T12:00:00Z",
+            "game_versions": ["1.21.11", "26.4.1"], "loaders": ["fabric"],
+            "dependencies": [],
+            "files": [{
+                "filename": "Cobble.mrpack", "primary": true,
+                "url": format!("{}{at}", world.modrinth.uri()),
+                "hashes": { "sha512": hex(&bytes) }, "size": bytes.len(),
+            }],
+        }));
+        let answer = ResponseTemplate::new(200).set_body_bytes(bytes);
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(answer.set_delay(Duration::from_secs(wait)))
+            .expect(1)
+            .mount(&world.modrinth)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/v2/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(versions))
+        .mount(&world.modrinth)
+        .await;
+    let records = world.paths.state.join("content");
+    fs::create_dir_all(&records).unwrap();
+    let servers = [(ID, "slow"), ("b", "slow"), ("c", "quick")];
+    for (id, version) in servers {
+        if id != ID {
+            let config = ServerConfig {
+                kind: ServerKind::Fabric,
+                ..fake::config(id, "")
+            };
+            world
+                .store
+                .add(&world.dir.path().join(id), &config)
+                .unwrap();
+        }
+        let pack = json!({
+            "project": "PROJECT", "slug": null, "name": "Cobble", "version": version,
+            "number": "1.2", "files": {},
+        });
+        let record = json!({ "schema": 1, "files": {}, "pack": pack });
+        fs::write(records.join(format!("{id}.json")), record.to_string()).unwrap();
+    }
+    let is_noted = |id: &str| {
+        let record = fs::read(records.join(format!("{id}.json"))).unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        !record["pack"]["players"].is_null()
+    };
+
+    let mut changed = world.contents.changed();
+    for (id, _) in servers {
+        assert_eq!(world.contents.for_friends(id).await.unwrap().left_out, 1);
+    }
+    let told = changed.wait_for(|_| is_noted("c"));
+    tokio::time::timeout(PATIENCE, told).await.unwrap().unwrap();
+    assert!(
+        !is_noted(ID) && !is_noted("b"),
+        "it waited for another pack"
+    );
+    let told = changed.wait_for(|_| is_noted(ID) && is_noted("b"));
+    tokio::time::timeout(PATIENCE, told).await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn the_file_of_an_old_pack_that_failed_is_asked_for_again_later() {
     let (world, bytes) = with_an_unclear_pack(ServerKind::Fabric, "1.21.11", 2).await;

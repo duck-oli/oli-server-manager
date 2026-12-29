@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -457,7 +457,7 @@ impl Contents {
         let contents = self.me.upgrade().expect("the contents are held");
         let (id, version, file) = (id.to_string(), version.clone(), file.clone());
         tokio::spawn(async move {
-            let told = contents.pack_says(version).await;
+            let told = contents.pack_says(version, file.sha512).await;
             let wait = match told {
                 Ok(Some((game, kind))) => {
                     let players = PlayersNote::of_modrinth(&game, kind, &file);
@@ -478,9 +478,23 @@ impl Contents {
 
     /// The game and the kind of server a modpack of Modrinth's is for, by its own
     /// file, which is downloaded for it. `None` if that does not tell.
-    async fn pack_says(self: &Arc<Self>, version: Version) -> Result<Option<(String, ServerKind)>> {
-        // One after another: a second server of the same pack finds it in the cache.
-        let _turn = self.reading_packs.lock().await;
+    async fn pack_says(
+        self: &Arc<Self>,
+        version: Version,
+        sha512: Sha512,
+    ) -> Result<Option<(String, ServerKind)>> {
+        // One after another for one file: the second finds it in the cache.
+        let turn = {
+            let mut turns = lock(&self.reading_packs);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            let turn = turns.get(&sha512).and_then(Weak::upgrade);
+            turn.unwrap_or_else(|| {
+                let turn = Arc::default();
+                turns.insert(sha512, Arc::downgrade(&turn));
+                turn
+            })
+        };
+        let _turn = turn.lock().await;
         let source = Source::Modrinth {
             project: version.project.clone(),
             version,
