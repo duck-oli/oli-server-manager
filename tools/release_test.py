@@ -38,6 +38,8 @@ class GitHub:
         self.latest = None
         # The files that do not arrive, or arrive short.
         self.lost, self.cut = [], []
+        # All that was run, and each exe that was built.
+        self.ran = []
 
     def ask(self, *command):
         if command[:3] == ("gh", "release", "list"):
@@ -54,9 +56,8 @@ class GitHub:
         raise AssertionError(command)
 
     def run(self, command):
-        if command[:3] == ("gh", "release", "delete"):
-            assert self.releases[command[3]][0], "a published release is deleted"
-            del self.releases[command[3]]
+        self.ran.append(command)
+        assert command[:3] != ("gh", "release", "delete"), "it deletes"
         if command[:3] == ("gh", "release", "create"):
             assert command[3] not in self.releases, "one is there beside it"
             files = [Path(name) for name in command[4:command.index("--repo")]]
@@ -90,6 +91,7 @@ class Made:
             self.github.run(command)
 
         def build(package):
+            self.github.ran.append(("build", package))
             built = root / f"{package}.exe"
             built.write_bytes(package.encode())
             return built
@@ -146,23 +148,25 @@ class Release(unittest.TestCase):
             github = GitHub()
             github.lost, github.cut = lost, cut
             said = self.refused("--launcher", "--upload", "NOTES", github=github)
+            # The next run would stop at this draft.
+            self.assertIn("gh release delete v7.8.9 ", said)
             for name in LAUNCHER_FILES + MANAGER_FILES:
                 # Not as a part of another name: `update.json` is in `update.json.sig`.
                 named = re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", said)
                 self.assertEqual(bool(named), name in lost + cut, f"{name}: {said}")
 
-    def test_a_run_that_broke_is_begun_anew_over_its_draft(self):
-        github = GitHub(**{"v7.8.9": (True, {"update.json": 1})})
-        self.made("--launcher", "--upload", "NOTES", github=github)
-        draft, files = github.releases["v7.8.9"]
-        self.assertTrue(draft)
-        self.assertEqual(sorted(files), sorted(MANAGER_FILES + LAUNCHER_FILES))
-
-    def test_a_published_release_is_never_written_over(self):
-        github = GitHub(**{"v7.8.9": (False, {})})
-        said = self.refused("--launcher", "--upload", "NOTES", github=github)
-        self.assertIn("v7.8.9 is there already", said)
-        self.assertEqual(github.releases, {"v7.8.9": (False, {})})
+    def test_what_is_there_of_the_tag_stops_it_before_anything_is_made(self):
+        removal = "gh release delete v7.8.9 --repo duck-oli/oli-server-manager"
+        for draft, word in [(True, "draft"), (False, "release")]:
+            github = GitHub(**{"v7.8.9": (draft, {"update.json": 1})})
+            said = self.refused("--launcher", "--upload", "NOTES", github=github)
+            self.assertIn(f"a {word} of v7.8.9 is there already", said)
+            # A draft is for who knows whose it is to remove; a release is not.
+            self.assertEqual(removal in said, draft, said)
+            made = [one for one in github.ran
+                    if one[0] == "build" or one[:2] in [("cargo", "run"), ("gh", "release")]]
+            self.assertEqual(made, [], said)
+            self.assertEqual(github.releases, {"v7.8.9": (draft, {"update.json": 1})})
 
     def test_once_the_launcher_is_out_it_is_in_every_release(self):
         with_it = (False, dict.fromkeys(MANAGER_FILES + LAUNCHER_FILES, 1))

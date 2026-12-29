@@ -14,8 +14,9 @@ The page of a link, docs/pages/join, fetches the launcher's setup file from the 
 release: once that page is out, every release needs --launcher, and once the newest
 release has the launcher's files, one without it is refused.
 
-What is uploaded is asked for again, and a run that broke may be begun anew: it writes
-over its own draft, never over a published release.
+What is uploaded is asked for again. Nothing is deleted on GitHub: while a draft or a
+release of the version is there, nothing is built or uploaded. What a run that broke
+has left is removed by hand.
 
 A draft is not seen by the apps that are out: they get the version once someone
 publishes it on GitHub. A pre-release they do not get even then, only who downloads it
@@ -80,6 +81,10 @@ def release_of(tag, field):
     return None if said is None else json.loads(said)[field]
 
 
+def removal(tag):
+    return f"gh release delete {tag} --repo {REPO}"
+
+
 def launcher_is_out():
     """Whether the newest published release has the launcher's files."""
     listed = ask("gh", "release", "list", "--repo", REPO, "--exclude-drafts",
@@ -101,8 +106,12 @@ def check_source(tag, launcher):
     run("git", "fetch", "--quiet", "origin", "master")
     if ask("git", "rev-parse", "HEAD") != ask("git", "rev-parse", "origin/master"):
         sys.exit("this is not the master of GitHub")
-    if release_of(tag, "isDraft") is False:
-        sys.exit(f"{tag} is there already")
+    draft = release_of(tag, "isDraft")
+    if draft:
+        sys.exit(f"a draft of {tag} is there already. If it is to be made anew, remove it "
+                 f"by hand first:\n    {removal(tag)}")
+    if draft is not None:
+        sys.exit(f"a release of {tag} is there already")
     # The launcher's feed and the page of a link point at the newest release.
     if not launcher and launcher_is_out():
         sys.exit("the newest release has the launcher: give --launcher")
@@ -246,9 +255,6 @@ def draft(tag, out, notes, digests, files, prerelease):
     listed = "".join(f"`{name}` SHA-256: `{digest}`\n" for name, digest in digests.items())
     told.write_text(f"{notes.read_text(encoding='utf-8-sig').rstrip()}\n\n{listed}",
                     encoding="utf-8")
-    # What a run that broke has left.
-    if release_of(tag, "isDraft"):
-        run("gh", "release", "delete", tag, "--repo", REPO, "--yes")
     run("gh", "release", "create", tag, *(str(out / name) for name in files),
         "--repo", REPO, "--target", ask("git", "rev-parse", "HEAD"), "--draft",
         *(["--prerelease"] if prerelease else []),
@@ -264,7 +270,7 @@ def check_draft(tag, out, files):
     missing = [name for name in files if there.get(name) != (out / name).stat().st_size]
     if missing:
         sys.exit(f"missing or cut short in the draft of {tag}: {', '.join(missing)}. "
-                 "Run this again.")
+                 f"Remove the draft by hand and run this again:\n    {removal(tag)}")
 
 
 def main():
