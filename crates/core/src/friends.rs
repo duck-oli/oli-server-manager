@@ -209,17 +209,27 @@ impl Friends {
     /// Takes back a [`Self::put_over`]: `added` goes and what it replaced is
     /// there again.
     pub fn unput(&self, id: &str, added: &Added, replaced: &[Added]) -> Result<()> {
+        self.unput_all(id, &[(added, replaced)])
+    }
+
+    /// Takes back several puts, the latest first, as one change: where the copy
+    /// of one that is to be brought back is gone, nothing is changed.
+    pub fn unput_all(&self, id: &str, puts: &[(&Added, &[Added])]) -> Result<()> {
         let _editing = editing();
-        for old in replaced {
-            self.still_there(id, old)?;
-        }
         self.change(id, |chosen| {
-            // Only the very file that was added: one put since stays.
-            chosen
-                .own
-                .retain(|one| (one.place, one.sha512) != (added.place, added.sha512));
-            for old in replaced {
-                put_among(chosen, old.clone());
+            let before = chosen.own.clone();
+            for (added, replaced) in puts.iter().rev() {
+                // Only the very file that was added: one put since stays.
+                chosen
+                    .own
+                    .retain(|one| (one.place, one.sha512) != (added.place, added.sha512));
+                for old in *replaced {
+                    put_among(chosen, old.clone());
+                }
+            }
+            let back = chosen.own.iter().filter(|one| !before.contains(one));
+            for one in back {
+                self.still_there(id, one)?;
             }
             Ok(())
         })

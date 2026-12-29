@@ -71,6 +71,9 @@ pub(super) struct FriendsState {
     saving: bool,
     /// How often something was pressed or saved.
     changes: u64,
+    /// How often an exchange of the link began: what was asked for of the old
+    /// one before is not given out after.
+    exchanges: u64,
     /// A new link is being made.
     renewing: bool,
     /// One was made, which the page has yet to say.
@@ -162,8 +165,14 @@ impl AppModel {
     /// Asks whether to make a new link, which cuts off who came by this one.
     pub(crate) fn ask_new_link(&mut self, cx: &mut Context<Self>) {
         if !self.new_link_pending() {
+            self.friends.exchanges += 1;
             self.ask(Question::NewLink, cx);
         }
+    }
+
+    /// Changes each time an exchange of the link begins.
+    pub(crate) fn link_exchanges(&self) -> u64 {
+        self.friends.exchanges
     }
 
     /// Makes it and puts it on the clipboard.

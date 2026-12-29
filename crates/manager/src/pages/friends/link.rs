@@ -27,15 +27,22 @@ impl FriendsPage {
         let made = backend.invite_link();
         let shown = backend.shown_to_friends();
         let here = self.choices().is_some_and(|choices| choices.shown);
+        let exchanges = self.model.read(cx).link_exchanges();
         cx.spawn_in(window, async move |page, cx| {
             let made = made.await;
             let shown = shown.await;
-            let _ = page.update_in(cx, |page, window, cx| match made {
-                Ok(link) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(link));
-                    page.say(text::copied(here, shown), None, window, cx);
+            let _ = page.update_in(cx, |page, window, cx| {
+                // An exchange has begun since: this is the link of before it.
+                if page.model.read(cx).link_exchanges() != exchanges {
+                    return;
                 }
-                Err(error) => page.failed("복사하지 못했습니다", &error, cx),
+                match made {
+                    Ok(link) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(link));
+                        page.say(text::copied(here, shown), None, window, cx);
+                    }
+                    Err(error) => page.failed("복사하지 못했습니다", &error, cx),
+                }
             });
         })
         .detach();

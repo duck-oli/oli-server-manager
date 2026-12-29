@@ -724,6 +724,9 @@ async fn why_a_chosen_file_is_not_sent_is_told() {
     let mine = fabric("menu", "My Menu", "client");
     let fresh = zipped(&[("pack.mcmeta", "{}")]);
     world.add(Place::Mod, "menu-mine.jar", &mine);
+    // Another mod, under the name of one of the server's.
+    let other = fabric("other", "Other", "client");
+    world.add(Place::Mod, "menu.jar", &other);
     world.add(Place::Mod, "shared.jar", &shared);
     world.add(Place::ResourcePack, "fresh.zip", &fresh);
     world.add(
@@ -744,6 +747,7 @@ async fn why_a_chosen_file_is_not_sent_is_told() {
         unsent,
         [
             (Place::Mod, sha512(&mine), NotSent::OnServer),
+            (Place::Mod, sha512(&other), NotSent::NameTaken),
             (Place::Mod, sha512(&shared), NotSent::OnServer),
             (Place::ResourcePack, sha512(&fresh), NotSent::Gone),
         ]
@@ -1599,6 +1603,48 @@ async fn a_list_has_no_more_files_than_one_may() {
 
     assert_eq!(pack.files.len(), mcsm_link::MAX_FILES);
     assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+}
+
+#[tokio::test]
+async fn a_chosen_file_that_is_one_too_many_is_told() {
+    let world = World::new(ServerKind::Fabric).await;
+    let mine = fabric("own", "Own", "client");
+    world.add(Place::Mod, "own.jar", &mine);
+    world
+        .friends
+        .must(ID, Place::Mod, "own.jar", false)
+        .unwrap();
+    let files = (0..mcsm_link::MAX_FILES).map(|at| for_players(at, 1, false));
+    note_players(&world, files.collect());
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert_eq!(pack.files.len(), mcsm_link::MAX_FILES);
+    let unsent: Vec<_> = unsent.into_iter().map(|one| one.why).collect();
+    assert_eq!(unsent, [NotSent::TooMany]);
+}
+
+#[tokio::test]
+async fn a_chosen_file_that_no_longer_fits_the_list_is_told() {
+    let world = World::new(ServerKind::Fabric).await;
+    // Long enough a name that it is larger than what is left over.
+    let name = format!("{}.jar", "z".repeat(120));
+    world.add(
+        Place::Mod,
+        &name,
+        &fabric("own", &"z".repeat(120), "client"),
+    );
+    // Longer together than one message may be, the last ones short, so that
+    // next to nothing is left over.
+    let long = (0..3000).map(|at| for_players(at, 1500, false));
+    let short = (3000..3040).map(|at| for_players(at, 1, false));
+    note_players(&world, long.chain(short).collect());
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert!(!names(&pack).contains(&name.as_str()));
+    let unsent: Vec<_> = unsent.into_iter().map(|one| one.why).collect();
+    assert_eq!(unsent, [NotSent::TooLarge]);
 }
 
 #[tokio::test]

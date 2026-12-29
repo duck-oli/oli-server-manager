@@ -87,6 +87,9 @@ impl Row {
         said.push(match self.unsent {
             Some(NotSent::OnServer) => "서버에 이미 있습니다".to_string(),
             Some(NotSent::Gone) => "파일이 없습니다".to_string(),
+            Some(NotSent::NameTaken) => "같은 이름의 파일이 서버에 있습니다".to_string(),
+            Some(NotSent::TooLarge) => "너무 커서 보내지 못합니다".to_string(),
+            Some(NotSent::TooMany) => "파일이 너무 많아 보내지 못합니다".to_string(),
             None => self.from.words().to_string(),
         });
         if self.next_start {

@@ -15,6 +15,8 @@ use gpui_kit::{
 };
 use mcsm_core::{
     friends::{Asked, InTheWay, NotSent},
+    install::Step,
+    jobs::{JobState, JobView},
     model::ServerKind,
     people::{Account, Found, lists::Edit},
     run::RunState,
@@ -898,4 +900,134 @@ fn nobody_is_not_said_below_those_who_came(cx: &mut TestAppContext) {
     }
     run.click(cx, "oli_friend 지우기");
     assert!(run.has(cx, "아무도 없습니다"));
+}
+
+#[gpui_kit::test]
+fn a_copy_that_an_exchange_overtakes_writes_nothing(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.hold_friends_count();
+    run.click(cx, "초대 링크 복사");
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+
+    run.backend.release_friends_count();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+
+    assert_eq!(run.copied(cx), "");
+    assert!(!run.has(cx, "초대 링크를 복사했습니다. 서버 1개가 보입니다"));
+}
+
+#[gpui_kit::test]
+fn the_end_asks_with_the_friends_there_are_when_it_asks(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.set_friends(3);
+    cx.run_until_parked();
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+    run.backend.hold_friends_writes();
+    run.click(cx, "새로 만들기");
+
+    run.backend.set_friends(1);
+    run.let_writes_through(cx);
+
+    assert!(run.has(cx, "구동기를 끝낼까요?"));
+    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert!(!run.has(cx, "친구 3명의 접속이 끊깁니다."));
+}
+
+#[gpui_kit::test]
+fn the_question_of_the_downloads_waits_behind_a_new_link(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.set_jobs(vec![JobView {
+        id: 1,
+        title: "참나무".into(),
+        step: Step::Download,
+        done: 1,
+        total: Some(2),
+        state: JobState::Active,
+        server_id: None,
+        warnings: Vec::new(),
+    }]);
+    cx.run_until_parked();
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+    run.backend.hold_friends_writes();
+    run.click(cx, "새로 만들기");
+
+    let cancel = "받는 중인 파일을 취소하고 끝낼까요?";
+    assert!(!run.has(cx, cancel));
+    run.let_writes_through(cx);
+    assert!(run.has(cx, cancel));
+}
+
+#[gpui_kit::test]
+fn what_is_left_out_says_its_own_reason_and_no_origin(cx: &mut TestAppContext) {
+    let backend = draft();
+    let own = ["a", "b", "c"].map(|name| {
+        let file = format!("{name}.jar");
+        demo_added(Place::Mod, &file, name, "1.0", 1, true)
+    });
+    backend.set_own_for_friends(LAB, own.to_vec());
+    backend.set_friends_unsent(LAB, "a.jar", NotSent::NameTaken);
+    backend.set_friends_unsent(LAB, "b.jar", NotSent::TooLarge);
+    backend.set_friends_unsent(LAB, "c.jar", NotSent::TooMany);
+    let run = on_the_page(cx, backend);
+
+    let mut said = |name| run.description(cx, name);
+    assert_eq!(said("a"), "1.0, 같은 이름의 파일이 서버에 있습니다");
+    assert_eq!(said("b"), "1.0, 너무 커서 보내지 못합니다");
+    assert_eq!(said("c"), "1.0, 파일이 너무 많아 보내지 못합니다");
+}
+
+#[gpui_kit::test]
+fn an_older_answer_on_what_is_sent_does_not_count(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    let before = run.description(cx, "모드");
+    run.backend.set_server_files(
+        LAB,
+        vec![demo_server_file("a.jar", "A", "1", 1, "web")],
+        &[],
+    );
+    // The server starts, and the page reads anew.
+    run.backend.hold_friends_lists();
+    let since = SystemTime::now();
+    run.backend.set_state(LAB, RunState::Running { since });
+    cx.run_until_parked();
+    run.click(cx, "친구에게 보이기");
+
+    // The older answer comes, and the one after it waits.
+    run.backend.release_friends_lists();
+    run.backend.hold_friends_lists();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+
+    assert_eq!(run.description(cx, "모드"), before);
+    run.backend.release_friends_lists();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    assert_ne!(run.description(cx, "모드"), before);
+}
+
+#[gpui_kit::test]
+fn the_options_that_are_not_sent_stand_in_one_line(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    let long = "-javaagent:".to_string() + &"a".repeat(90) + ".jar";
+
+    run.type_in(cx, "추천 JVM 옵션", &format!("{long} -XX:+UseZGC -Xss1M"));
+
+    let said = format!("{long}, -Xss1M은 보내지 않습니다");
+    assert!(run.has(cx, &said), "{said}");
+    run.step(cx, |window, cx| {
+        let line = window.find("friends-jvm-unsent").bounds();
+        assert!(line.size.height < gpui_kit::px(30.), "{line:?}");
+        window.hover("friends-jvm-unsent", cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
 }

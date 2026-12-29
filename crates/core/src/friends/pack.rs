@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use super::{AddedFrom, Chosen, Friends, may_be_required, order};
+use super::{Added, AddedFrom, Chosen, Friends, may_be_required, order};
 use crate::content::facts::Facts;
 use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, written};
 use crate::files::handles::is_link;
@@ -177,6 +177,12 @@ pub enum NotSent {
     OnServer,
     /// The copy that was kept is not there as it was added.
     Gone,
+    /// Another file of the server has its name.
+    NameTaken,
+    /// It, or the list with it, is larger than may be sent.
+    TooLarge,
+    /// The list has as many files as one may.
+    TooMany,
 }
 
 /// A file that was chosen for friends and is not on their list.
@@ -205,7 +211,10 @@ impl Gathered {
     fn add(&mut self, entry: Entry, demands: bool) -> Option<NotSent> {
         if !entry.file.is_sendable() {
             self.missing.one(entry.file.must);
-            return Some(NotSent::Gone);
+            return Some(match entry.file.size > MAX_SIZE {
+                true => NotSent::TooLarge,
+                false => NotSent::Gone,
+            });
         }
         let file = &entry.file;
         let same = self
@@ -230,7 +239,7 @@ impl Gathered {
         match taken {
             true => {
                 self.missing.one(file.must);
-                Some(NotSent::OnServer)
+                Some(NotSent::NameTaken)
             }
             false => {
                 self.entries.push(entry);
@@ -363,7 +372,7 @@ impl Contents {
             }
         }
         gathered.end_part();
-        let unsent = self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
+        let mut unsent = self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
         gathered.end_part();
         let (for_players, only_in_pack) = of_players(&server, players);
         for entry in for_players {
@@ -417,11 +426,25 @@ impl Contents {
             mut missing,
             ..
         } = gathered;
-        for entry in fitting(&pack, entries, &mut missing) {
+        let (fit, dropped) = fitting(&pack, entries, &mut missing);
+        for entry in fit {
             if let Some(one) = entry.given {
                 given.insert(entry.file.sha512, one);
             }
             pack.files.push(entry.file);
+        }
+        // Also one that stood for the very file of the server, which is dropped.
+        for (file, why) in dropped {
+            let is = |one: &&Added| one.place == file.place && one.sha512.0 == file.sha512;
+            for added in chosen.own.iter().filter(is) {
+                unsent.retain(|one| (one.place, &one.name) != (added.place, &added.name));
+                unsent.push(Unsent {
+                    place: added.place,
+                    name: added.name.clone(),
+                    sha512: file.sha512,
+                    why,
+                });
+            }
         }
 
         let mods = pack.files.iter().filter(|file| file.place == Place::Mod);
@@ -595,13 +618,19 @@ fn lacks_pack(note: &PackNote, given: bool) -> bool {
 }
 
 /// Those of `entries` that fit into `pack` as it is sent, those the game may
-/// not be without first; the rest is `missing`. In the order they are listed.
-fn fitting(pack: &Pack, mut entries: Vec<Entry>, missing: &mut Missing) -> Vec<Entry> {
+/// not be without first; the rest is `missing`, and is given with why. In the
+/// order they are listed.
+fn fitting(
+    pack: &Pack,
+    mut entries: Vec<Entry>,
+    missing: &mut Missing,
+) -> (Vec<Entry>, Vec<(mcsm_link::File, NotSent)>) {
     let listed = |one: &Entry| (order(one.file.place), folded_name(&one.file.name));
     entries.sort_by_cached_key(|one| (!one.file.must, listed(one)));
     let length = |value: serde_json::Result<Vec<u8>>| value.map_or(MAX_FRAME, |it| it.len());
     let mut used = length(serde_json::to_vec(pack));
     let mut fit = Vec::with_capacity(entries.len().min(MAX_FILES));
+    let mut dropped = Vec::new();
     for entry in entries {
         // With the comma before it.
         let size = length(serde_json::to_vec(&entry.file)).saturating_add(1);
@@ -610,11 +639,18 @@ fn fitting(pack: &Pack, mut entries: Vec<Entry>, missing: &mut Missing) -> Vec<E
                 used += size;
                 fit.push(entry);
             }
-            false => missing.one(entry.file.must),
+            false => {
+                missing.one(entry.file.must);
+                let why = match fit.len() < MAX_FILES {
+                    true => NotSent::TooLarge,
+                    false => NotSent::TooMany,
+                };
+                dropped.push((entry.file, why));
+            }
         }
     }
     fit.sort_by_cached_key(listed);
-    fit
+    (fit, dropped)
 }
 
 /// What is noted of a server's pack that tells of its mods.

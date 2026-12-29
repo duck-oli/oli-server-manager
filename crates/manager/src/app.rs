@@ -824,7 +824,8 @@ impl AppModel {
     pub fn question(&self) -> Option<(u64, &Question)> {
         let (number, question) = self.questions.front()?;
         // The end of the app is not asked about while a new link is made.
-        if matches!(question, Question::Friends(_)) && self.friends.renewing() {
+        let at_the_end = matches!(question, Question::Friends(_) | Question::CancelDownloads);
+        if at_the_end && self.friends.renewing() {
             return None;
         }
         Some((*number, question))

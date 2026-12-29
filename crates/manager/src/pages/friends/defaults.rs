@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Subscription, Task, Window, component::input::InputEvent, div,
-    prelude::FluentBuilder as _,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, component::input::InputEvent, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
     friends::{Defaults, options_not_sent},
@@ -17,7 +17,7 @@ use mcsm_link::{Loader, LoaderKind};
 use mcsm_ui::{
     InputState, SliderState, Surface, card,
     controls::SliderEvent,
-    reveal, select, slider, text_input,
+    reveal, select, slider, text_input, tip,
     tokens::{StyledText as _, color, size, text as style},
 };
 
@@ -265,27 +265,28 @@ impl FriendsPage {
         };
         let memory = self.defaults.set.0;
         let refused = options_not_sent(&chosen.jvm);
-        let refused: Vec<String> = refused.into_iter().map(str::to_string).collect();
-        let not_sent = reveal(
-            "friends-jvm-not-sent",
-            (!refused.is_empty()).then_some(refused),
-            |refused, _, _| {
-                let said = refused.into_iter().enumerate().map(|(ix, option)| {
-                    let words = format!("{option}은 보내지 않습니다");
+        let refused =
+            (!refused.is_empty()).then(|| format!("{}은 보내지 않습니다", refused.join(", ")));
+        // One line, cut at its end, and whole under the mouse.
+        let not_sent = reveal("friends-jvm-not-sent", refused, |words, _, _| {
+            let words = SharedString::from(words);
+            let whole = words.clone();
+            div()
+                .flex()
+                .justify_end()
+                .min_w_0()
+                .pb(size::CONTROL_GAP)
+                .text(style::CAPTION)
+                .text_color(color::WAIT)
+                .child(
                     div()
+                        .id("friends-jvm-unsent-tip")
+                        .min_w_0()
                         .truncate()
-                        .child(line(("friends-jvm-unsent", ix), words))
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .pb(size::CONTROL_GAP)
-                    .text(style::CAPTION)
-                    .text_color(color::WAIT)
-                    .children(said)
-            },
-        );
+                        .tooltip(move |window, cx| tip(whole.clone(), window, cx))
+                        .child(line("friends-jvm-unsent", words)),
+                )
+        });
         card()
             .flex()
             .flex_col()

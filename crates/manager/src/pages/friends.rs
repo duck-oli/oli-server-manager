@@ -204,11 +204,7 @@ impl FriendsPage {
                 explain(&error)
             });
             let _ = page.update_in(cx, |page, window, cx| {
-                // One that a press has overtaken is not shown: it is read anew
-                // once that is saved.
-                let model = page.model.read(cx);
-                let older = model.friends_saving() || model.friends_changes() != changes;
-                if page.asked == asked && !older {
+                if page.asked == asked && !page.overtaken(changes, cx) {
                     page.choices = Some(choices);
                     page.fill_defaults(window, cx);
                     cx.notify();
@@ -223,7 +219,9 @@ impl FriendsPage {
                     return;
                 }
                 page.reading = false;
-                page.sent = Some(sent);
+                if !page.overtaken(changes, cx) {
+                    page.sent = Some(sent);
+                }
                 page.fill_defaults(window, cx);
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
@@ -232,6 +230,13 @@ impl FriendsPage {
             });
         })
         .detach();
+    }
+
+    /// Whether a press has overtaken a reading that was asked for at `changes`:
+    /// it is not shown, and is read anew once that is saved.
+    fn overtaken(&self, changes: u64, cx: &Context<Self>) -> bool {
+        let model = self.model.read(cx);
+        model.friends_saving() || model.friends_changes() != changes
     }
 
     fn tab(&self) -> Tab {

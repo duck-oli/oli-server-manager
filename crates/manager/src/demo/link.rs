@@ -47,6 +47,7 @@ struct Kept {
     /// How often what friends get was asked for.
     listed: usize,
     held_lists: Option<watch::Sender<bool>>,
+    held_count: Option<watch::Sender<bool>>,
     /// Writes that wait to be let through, with the gate of each.
     held_writes: Option<Vec<(Write, watch::Sender<bool>)>>,
     /// Readings of the choices that wait, the oldest first, from when this is
@@ -313,6 +314,17 @@ impl DemoBackend {
         }
     }
 
+    /// How many servers friends see is not answered until it is let go.
+    pub fn hold_friends_count(&self) {
+        self.friends.kept().held_count = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_friends_count(&self) {
+        if let Some(held) = self.friends.kept().held_count.take() {
+            held.send_replace(false);
+        }
+    }
+
     /// Writes of what is chosen, and of a new link, wait to be let through.
     pub fn hold_friends_writes(&self) {
         self.friends.kept().held_writes = Some(Vec::new());
@@ -468,7 +480,13 @@ impl DemoBackend {
     pub(super) fn shown_count(&self) -> Fut<usize> {
         let ids = self.server_ids();
         let count = ids.iter().filter(|id| self.friends_shown(id)).count();
-        ready(count)
+        let gate = self
+            .friends
+            .kept()
+            .held_count
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, count)
     }
 
     pub(super) fn show(&self, id: &str, shown: bool) -> Fut<Result<()>> {

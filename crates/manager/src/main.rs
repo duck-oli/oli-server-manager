@@ -73,7 +73,7 @@
 //! `-open`, `-off`, `-curse`, `-wait`, `-proxy`, `-voice`, `-none` and
 //! `-loading` how it looks then, `-copied` what is said of a copied link,
 //! `-friends` with three friends on, `-quit` the question before the app ends
-//! then and `-unsent` two chosen files and an option that are not sent. `--demo launcher-asked` is the page of players with two who came to be
+//! then and `-unsent` two chosen files and some options that are not sent. `--demo launcher-asked` is the page of players with two who came to be
 //! let in.
 //!
 //! `--demo core` shows the line of the core in a server's settings with a change
@@ -857,7 +857,10 @@ fn launcher_demo(variant: &str) -> DemoBackend {
             demo.set_friends_unsent("lab", "sodium.jar", NotSent::Gone);
             demo.set_friends_unsent("lab", "modmenu.jar", NotSent::OnServer);
             let mut defaults = demo.friends_defaults("lab");
-            defaults.jvm = "-XX:+UseZGC -javaagent:agent.jar".to_string();
+            defaults.jvm =
+                "-XX:+UseZGC -javaagent:agent.jar -Xss1M -Xbootclasspath/a:extra-loader.jar \
+                            -agentlib:hprof=heap=sites"
+                    .to_string();
             drop(demo.set_friends_defaults("lab", defaults));
         }
         "launcher-friends" | "launcher-quit" => demo.set_friends(3),
