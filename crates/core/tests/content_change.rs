@@ -2490,6 +2490,49 @@ async fn a_record_that_cannot_be_written_does_not_lose_the_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_cannot_be_read_at_a_start_does_not_lose_the_way_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let files = cdn(&[("alpha-2.jar", b"alpha two"), ("first.jar", b"first")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    // So that there is a record.
+    let first = plugin(&uri, "first", "1", "first.jar", b"first");
+    world.change(vec![first]).await.unwrap();
+    let record = world.paths.state.join("content").join(format!("{ID}.json"));
+    // The replacement is done, and waits to be noted.
+    let reading = held(&record);
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha);
+    let done = world.change(vec![newer]).await.unwrap();
+    assert_eq!(done.told, Told::Now);
+    drop(reading);
+
+    // The app is started again while another program has the record to
+    // itself: nothing is noted, and what waits to be stays.
+    let alone = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&record);
+    let alone = alone.unwrap();
+    let world = world.again();
+    world.contents.failed_after(ID);
+    let _ = world.apply().await;
+    assert!(world.waits_file().exists());
+    drop(alone);
+
+    // Once it can be read it is noted, and the change is taken back.
+    assert_eq!(world.contents.failed_after(ID), Some(done.change.clone()));
+    let told = world.contents.take_back(&world.backups, ID, done.change);
+    assert_eq!(told.await.unwrap(), Told::Now);
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["alpha-1.jar", "first.jar"]);
+    assert_eq!(now["alpha-1.jar"], b"alpha one");
+    assert!(!world.waits_file().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_plan_that_cannot_be_read_is_no_plan_without_backups() {
     let files = cdn(&[("one.jar", b"one"), ("two.jar", b"two")]).await;
     let uri = files.uri();
