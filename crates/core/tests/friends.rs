@@ -1807,50 +1807,139 @@ async fn an_old_pack_is_checked_by_the_game_and_loader_of_its_own_version() {
     }
 }
 
-/// Its version names several, and the server has another of them by now.
-#[tokio::test]
-async fn an_old_pack_whose_version_names_several_is_for_what_its_own_file_says() {
-    let noted = json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" });
+const PACK_NOTED: &str = "/data/Cobble.mrpack";
+
+/// A server with a pack of an earlier version of the app. The version of the pack
+/// names several games and loaders, and is asked about this often. With it, the
+/// file of the pack, which is for Fabric and the game 26.4.1.
+async fn with_an_unclear_pack(kind: ServerKind, game: &str, asked: u64) -> (World, Vec<u8>) {
     let index = json!({
         "formatVersion": 1, "game": "minecraft", "versionId": "1.2", "name": "Cobble",
         "files": [],
         "dependencies": { "minecraft": "26.4.1", "fabric-loader": "0.17.2" },
     });
     let bytes = zipped(&[("modrinth.index.json", &index.to_string())]);
+    let world = World::new(ServerKind::Fabric).await;
+    let at = format!("{}{PACK_NOTED}", world.modrinth.uri());
+    let (games, loaders) = (["1.21.11", "26.4.1"], ["fabric", "quilt"]);
+    has_a_pack_for(&world, &games, &loaders, &at, &bytes, asked).await;
+    let noted = json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" });
+    note_pack(&world, noted);
+    change_core(&world, kind, game, "1");
+    (world, bytes)
+}
+
+async fn gives_the_file(world: &World, answer: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(PACK_NOTED))
+        .respond_with(answer)
+        .mount(&world.modrinth)
+        .await;
+}
+
+/// How often the file of the pack was asked for.
+async fn file_asked(world: &World) -> usize {
+    let requests = world.modrinth.received_requests().await.unwrap();
+    let of_file = requests.iter().filter(|one| one.url.path() == PACK_NOTED);
+    of_file.count()
+}
+
+/// What is noted of the side of the players.
+fn players_noted(world: &World) -> Value {
+    let record = world.paths.state.join("content").join("a.json");
+    let record: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    record["pack"]["players"].clone()
+}
+
+/// The server has another of those its version names by now.
+#[tokio::test]
+async fn an_old_pack_whose_version_names_several_is_for_what_its_own_file_says() {
     for (kind, game) in [
         (ServerKind::Fabric, "1.21.11"),
         (ServerKind::Quilt, "26.4.1"),
     ] {
-        let world = World::new(ServerKind::Fabric).await;
-        let at = format!("{}/data/Cobble.mrpack", world.modrinth.uri());
-        let (games, loaders) = (["1.21.11", "26.4.1"], ["fabric", "quilt"]);
-        has_a_pack_for(&world, &games, &loaders, &at, &bytes, 2).await;
-        note_pack(&world, noted.clone());
-        change_core(&world, kind, game, "1");
+        let (world, bytes) = with_an_unclear_pack(kind, game, 1).await;
+        gives_the_file(&world, ResponseTemplate::new(200).set_body_bytes(bytes)).await;
+        let mut changed = world.contents.changed();
 
-        let players = || {
-            let record = world.paths.state.join("content").join("a.json");
-            let record: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
-            record["pack"]["players"].clone()
-        };
+        world.pack().await;
+        let told = changed.wait_for(|_| !players_noted(&world).is_null());
+        tokio::time::timeout(PATIENCE, told).await.unwrap().unwrap();
 
-        // While its file cannot be had nothing is noted.
-        assert_eq!(world.pack().await.left_out, 1, "{kind:?} {game}");
-        assert_eq!(players(), Value::Null, "{kind:?} {game}");
-        Mock::given(method("GET"))
-            .and(path("/data/Cobble.mrpack"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
-            .expect(1)
-            .mount(&world.modrinth)
-            .await;
         // It is kept for the core it is for, and nothing is missing until then.
-        assert_eq!(pack_of(&world.again()).await.left_out, 0, "{kind:?} {game}");
-        let noted = players();
+        assert_eq!(world.pack().await.left_out, 0, "{kind:?} {game}");
+        let noted = players_noted(&world);
         assert_eq!(
             (&noted["game"], &noted["kind"]),
             (&json!("26.4.1"), &json!("fabric"))
         );
     }
+}
+
+/// A friend who asks waits for no download, and the file is asked for once however
+/// many ask. The list is another one when it has come, which is told.
+#[tokio::test]
+async fn a_list_does_not_wait_for_the_file_of_an_old_pack() {
+    let (world, bytes) = with_an_unclear_pack(ServerKind::Fabric, "1.21.11", 1).await;
+    let slow = ResponseTemplate::new(200).set_body_bytes(bytes);
+    gives_the_file(&world, slow.set_delay(Duration::from_secs(5))).await;
+    let mut changed = world.contents.changed();
+
+    let lists = async {
+        let first = world.pack().await;
+        assert_eq!(world.pack().await, first);
+        assert_eq!(world.pack().await, first);
+        first
+    };
+    let first = tokio::time::timeout(Duration::from_secs(4), lists).await;
+    let first = first.expect("a list waits for the file");
+    // It is said to be missing, and does not keep a friend from playing.
+    assert_eq!((first.left_out, first.left_out_needed), (1, false));
+    assert_eq!(players_noted(&world), Value::Null);
+
+    let told = changed.wait_for(|_| !players_noted(&world).is_null());
+    tokio::time::timeout(PATIENCE, told).await.unwrap().unwrap();
+    let then = world.pack().await;
+    assert_eq!(then.left_out, 0);
+    assert!(then.list > first.list, "a launcher takes the new one");
+    assert_eq!(file_asked(&world).await, 1);
+}
+
+#[tokio::test]
+async fn the_file_of_an_old_pack_that_failed_is_asked_for_again_later() {
+    let (world, bytes) = with_an_unclear_pack(ServerKind::Fabric, "1.21.11", 2).await;
+    let fails = Mock::given(method("GET"))
+        .and(path(PACK_NOTED))
+        .respond_with(ResponseTemplate::new(404))
+        .mount_as_scoped(&world.modrinth)
+        .await;
+    let mut changed = world.contents.changed();
+    world.pack().await;
+    let failed = async {
+        while file_asked(&world).await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    tokio::time::timeout(PATIENCE, failed).await.unwrap();
+    let asked = file_asked(&world).await;
+
+    for _ in 0..3 {
+        assert_eq!(world.pack().await.left_out, 1);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(file_asked(&world).await, asked, "not at each request");
+    assert_eq!(players_noted(&world), Value::Null);
+
+    drop(fails);
+    gives_the_file(&world, ResponseTemplate::new(200).set_body_bytes(bytes)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6 * 60)).await;
+    tokio::time::resume();
+    world.pack().await;
+    let told = changed.wait_for(|_| !players_noted(&world).is_null());
+    tokio::time::timeout(PATIENCE, told).await.unwrap().unwrap();
+    assert_eq!(world.pack().await.left_out, 0);
 }
 
 #[tokio::test]
