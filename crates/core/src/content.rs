@@ -603,7 +603,12 @@ impl Contents {
     /// Drops what is noted of a server that is no longer listed, as of one
     /// that was moved to the Recycle Bin.
     pub fn forget(&self, id: &str) {
-        let _writing = lock(&self.writing);
+        let writing = lock(&self.writing);
+        self.forget_held(&writing, id);
+    }
+
+    /// [`Self::forget`] for whoever holds the turn to write.
+    fn forget_held(&self, _writing: &MutexGuard<'_, ()>, id: &str) {
         lock(&self.servers).remove(id);
         if let Some(file) = self.record_file(id)
             && let Err(error) = std::fs::remove_file(file)
