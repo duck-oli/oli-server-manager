@@ -537,7 +537,7 @@ impl AddServerPage {
             .child(
                 reveal(
                     "builds-list",
-                    open.then(|| (options, ids, selected)),
+                    open.then_some((options, ids, selected)),
                     move |(options, ids, selected), _, _| {
                         select("builds", "빌드", &options, selected, Surface::Card).on_select(
                             move |ix, _, cx| {
