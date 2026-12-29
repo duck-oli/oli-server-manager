@@ -925,6 +925,30 @@ pub fn save_raw(
     )
 }
 
+/// What `server.properties` says of who may come in and of what an operator may
+/// do.
+const ACCESS: [&str; 4] = [
+    "white-list",
+    "enforce-whitelist",
+    "online-mode",
+    "op-permission-level",
+];
+
+/// Whether [`save`] with these would change what says who may come in.
+pub(crate) fn changes_access(f: &ConfigFile, changes: &[Change]) -> bool {
+    let is_of = |(path, _): &Change| matches!(&path[..], [key] if ACCESS.contains(&key.as_str()));
+    is_server_properties(f) && changes.iter().any(is_of)
+}
+
+/// The same of [`save_raw`].
+pub(crate) fn text_changes_access(f: &ConfigFile, original: &str, edited: &str) -> bool {
+    if !is_server_properties(f) {
+        return false;
+    }
+    let [before, after] = [original, edited].map(|text| Properties::parse(text.as_bytes()));
+    ACCESS.iter().any(|key| before.get(key) != after.get(key))
+}
+
 fn is_server_properties(f: &ConfigFile) -> bool {
     f.format == Format::Properties && f.path == SERVER_PROPERTIES
 }

@@ -336,6 +336,9 @@ pub enum Changed {
     /// The server did not take it. `said` are the first lines its console had,
     /// and none where nothing was sent to it.
     NotTaken { said: Vec<String>, sent: bool },
+    /// The server did not take a name it has never had. It can be added while
+    /// the server is off.
+    NewName,
 }
 
 /// What the page of the connection shows of a server, read anew each time.
@@ -430,6 +433,9 @@ pub trait Backend: 'static {
     fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>>;
     /// Whom a name stands for on the server.
     fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>>;
+    /// Whom the name of `who`, a row of the players, stands for now: see
+    /// [`Names::anew`].
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>>;
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
@@ -1203,6 +1209,7 @@ fn changed(told: live::Told) -> Changed {
     match told {
         live::Told::Done(back) => Changed::Done(way_back(back, true)),
         live::Told::NotTaken { said, sent } => Changed::NotTaken { said, sent },
+        live::Told::NewName => Changed::NewName,
     }
 }
 
@@ -1756,6 +1763,18 @@ impl Backend for CoreBackend {
         })
     }
 
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        let names = Names::new(self.ctx.http.clone());
+        task(&self.runtime, async move {
+            let dir = tokio::task::spawn_blocking(move || {
+                listed_dir(&store, &id).ok_or(Error::UnknownServer(id))
+            });
+            let dir = dir.await.unwrap_or_else(|_| Err(broke_off()))?;
+            names.anew(&dir, &who).await
+        })
+    }
+
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.supervisor.state(id)
     }
@@ -2078,7 +2097,10 @@ impl Backend for CoreBackend {
         changes: Vec<Change>,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| config::save(dir, &file, &changes))
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config(&id, &file, &changes)
+        })
     }
 
     fn save_config_raw(
@@ -2089,8 +2111,9 @@ impl Backend for CoreBackend {
         edited: String,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| {
-            config::save_raw(dir, &file, &original, &edited)
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config_raw(&id, &file, &original, &edited)
         })
     }
 

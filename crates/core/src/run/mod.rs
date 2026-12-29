@@ -27,6 +27,8 @@ use futures_util::future::join_all;
 use tokio::sync::{OwnedMutexGuard, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{self, Change, ConfigFile, Document};
+use crate::files::runs_elsewhere;
 use crate::install::{Log4jFix, log4j_fix, write_log4j_file};
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
@@ -359,6 +361,43 @@ impl Supervisor {
                 return Err(Error::RunSince(id.to_string()));
             }
             work(server, running)
+        })
+    }
+
+    /// [`config::save`] for the listed server `id`. What says who may come in is
+    /// not written while its world is open elsewhere.
+    pub fn save_config(&self, id: &str, f: &ConfigFile, changes: &[Change]) -> Result<Document> {
+        let of_access = config::changes_access(f, changes);
+        self.write_settings(id, of_access, |dir| config::save(dir, f, changes))
+    }
+
+    /// [`config::save_raw`] in the same way.
+    pub fn save_config_raw(
+        &self,
+        id: &str,
+        f: &ConfigFile,
+        original: &str,
+        edited: &str,
+    ) -> Result<Document> {
+        let of_access = config::text_changes_access(f, original, edited);
+        self.write_settings(id, of_access, |dir| {
+            config::save_raw(dir, f, original, edited)
+        })
+    }
+
+    fn write_settings<T>(
+        &self,
+        id: &str,
+        of_access: bool,
+        work: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        self.ctx.store.with_server_to_write(id, |server| {
+            // One that another program runs keeps what it read at its start, and
+            // writes its own over the files.
+            if of_access && !self.in_use(server) && runs_elsewhere(&server.dir) {
+                return Err(Error::RunsElsewhere(id.to_string()));
+            }
+            work(&server.dir)
         })
     }
 

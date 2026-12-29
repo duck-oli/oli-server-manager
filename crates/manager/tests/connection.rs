@@ -680,6 +680,19 @@ fn an_open_found_after_the_address_changed_is_said_without_the_address_too(
     assert_eq!(run.description(cx, "마인크래프트"), "25565, TCP, 열림");
 }
 
+#[gpui_kit::test]
+fn an_address_found_anew_is_not_copied_as_checked(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.found_before(OAK, Answer::Open, Duration::from_secs(60));
+    backend.change_kept(OAK, |kept| kept.moved = Some(SystemTime::now()));
+    let run = page_of(cx, backend);
+    assert!(run.said(cx, "접속 주소가 바뀌었습니다"));
+    assert_ne!(run.copied(cx), Some(DEMO_OUTSIDE.to_string()));
+    // Until it was checked.
+    run.click(cx, "다시 확인");
+    assert_eq!(run.copied(cx), Some(DEMO_OUTSIDE.to_string()));
+}
+
 // Minor 2
 #[gpui_kit::test]
 fn the_button_of_the_header_follows_an_address_at_home_that_changes(cx: &mut TestAppContext) {
@@ -1682,6 +1695,7 @@ fn the_page_and_the_header_show_a_new_address_at_once(cx: &mut TestAppContext) {
     let backend = agreed();
     backend.found_before(OAK, Answer::Open, Duration::from_secs(60));
     let run = page_of(cx, backend);
+    assert_eq!(run.copied(cx), Some(DEMO_OUTSIDE.to_string()));
     let reads = run.backend.connection_reads();
     let new = std::net::Ipv4Addr::new(203, 0, 113, 9);
     run.backend.change_kept(OAK, |kept| {
@@ -1696,7 +1710,9 @@ fn the_page_and_the_header_show_a_new_address_at_once(cx: &mut TestAppContext) {
     run.answer(cx, "닫기");
     assert!(run.said(cx, "접속 주소가 바뀌었습니다"));
     assert!(run.said(cx, "203.0.113.9"));
-    assert_eq!(run.copied(cx).as_deref(), Some("203.0.113.9"));
+    // Nothing was asked about it from outside: the header goes back to the
+    // address at home.
+    assert_eq!(run.copied(cx).as_deref(), Some("192.168.0.12:25565"));
     assert_eq!(run.checks(), 0);
 }
 

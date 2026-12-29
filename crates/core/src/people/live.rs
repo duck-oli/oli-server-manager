@@ -23,16 +23,23 @@ use super::lists::{
     self, Back, Edit, List, Step, Undo, Whom, Written, check, given_reason, holds, is_so, op_level,
     player, time_of, whom_of, written,
 };
+use super::who::is_new_to_the_game;
 use super::{Account, has_control, is_player_name, reason_of};
+use crate::files::runs_elsewhere;
 use crate::model::ServerKind;
 use crate::ping::Players;
-use crate::run::{ConsoleLine, Level, RunSnapshot, RunState, Supervisor};
+use crate::run::{ConsoleLine, Level, RunSnapshot, RunState, Supervisor, message_of};
 use crate::{Error, Result};
 
 /// How often the files are looked at while a command is waited for.
 const POLL: Duration = Duration::from_millis(100);
 /// How often a server is asked who is there while a kick is waited for.
 const ASK_EVERY: Duration = Duration::from_millis(500);
+/// How long an Arclight is given to answer `list` before it is taken not to.
+const PREFIX_WAIT: Duration = Duration::from_secs(2);
+/// How long another answer is looked for after one has come: a server that goes
+/// on again after it hung answers both askings at once.
+const SECOND_WAIT: Duration = Duration::from_millis(500);
 /// How many lines of the console are told where a command was not taken.
 const MOST_SAID: usize = 5;
 /// The longest name `kick` looks for.
@@ -50,6 +57,10 @@ pub enum Told {
     /// first lines the console had after the command, for the screen only. A
     /// server can say nothing to one that was sent: `sent` tells whether any was.
     NotTaken { said: Vec<String>, sent: bool },
+    /// It is not, for a name a server without accounts has never had: for such
+    /// a one the game took another number, which was taken back, or none at
+    /// all. It can be added while the server is off.
+    NewName,
 }
 
 impl Told {
@@ -70,11 +81,10 @@ impl Told {
     }
 }
 
-/// The command that asks a server of this kind for a change that passed
-/// [`check`].
-pub(crate) fn command_of(kind: ServerKind, edit: &Edit) -> String {
+/// The command of the game that asks for a change that passed [`check`].
+fn command_of(edit: &Edit) -> String {
     let named = |verb: &str, who: &Account| format!("{verb} {}", who.name);
-    let command = match edit {
+    match edit {
         Edit::Op(who) => named("op", who),
         Edit::Deop(who) => named("deop", who),
         Edit::Allow(who) => named("whitelist add", who),
@@ -85,8 +95,7 @@ pub(crate) fn command_of(kind: ServerKind, edit: &Edit) -> String {
         Edit::Pardon(who) => named("pardon", who),
         Edit::BanIp { ip, reason } => because(format!("ban-ip {ip}"), reason.as_deref()),
         Edit::PardonIp(ip) => format!("pardon-ip {ip}"),
-    };
-    as_typed(kind, command)
+    }
 }
 
 /// A command with the reason after it, if there is one. The game puts names in
@@ -112,6 +121,15 @@ fn as_typed(kind: ServerKind, command: String) -> String {
         | ServerKind::NeoForge
         | ServerKind::Quilt => command,
     }
+}
+
+/// Whether this is what `list` answers, in the words of the game or of a plugin.
+/// What someone writes has their name before it.
+fn is_list_answer(line: &ConsoleLine) -> bool {
+    let message = message_of(&line.text);
+    line.level != Level::Input
+        && message.starts_with("There are ")
+        && message.contains("players online")
 }
 
 /// Whether a command would be about that one and nothing else: a name the game
@@ -329,7 +347,13 @@ fn is_still(server_dir: &Path, whom: &Whom, entry: &str) -> bool {
 }
 
 /// The watches of a server that are on, each under a number of its own.
-pub(crate) type Watched = HashMap<u64, Watch>;
+#[derive(Default)]
+pub(crate) struct Watched {
+    watches: HashMap<u64, Watch>,
+    /// Of an Arclight: the run that was asked, and whether it takes
+    /// `minecraft:` before a command.
+    prefix: Option<(u64, bool)>,
+}
 
 pub(crate) struct Watch {
     list: List,
@@ -359,6 +383,8 @@ struct Asking<'a> {
     /// The console from the first command on.
     lines: Option<broadcast::Receiver<ConsoleLine>>,
     said: Vec<String>,
+    /// Whether this one has asked about the prefix, which it does once.
+    has_asked: bool,
     /// What is still to be watched when this is answered.
     late: Option<Late>,
     turn: OwnedMutexGuard<Watched>,
@@ -369,16 +395,76 @@ impl Asking<'_> {
         self.state.borrow().run != Some(self.run)
     }
 
-    fn send(&mut self, command: &str) -> Result<()> {
+    /// Finds out, once for each run, whether an Arclight takes `minecraft:`
+    /// before a command: some drop such a command without a word. To be done
+    /// before what is to be sent is looked at, as it takes a while.
+    ///
+    /// Where neither asking is answered nothing is known: the prefix is used as
+    /// elsewhere, and the next one to need it asks again.
+    async fn find_prefix(&mut self) -> Result<()> {
+        let is_known = matches!(self.turn.prefix, Some((run, _)) if run == self.run);
+        if self.kind != ServerKind::Arclight || is_known || self.has_asked {
+            return Ok(());
+        }
+        self.has_asked = true;
+        let mut lines = self.supervisor.console(self.id).1;
+        let send = |command| {
+            self.supervisor
+                .send_while_running(self.id, self.run, command)
+        };
+        send("minecraft:list")?;
+        let takes = if self.answers(&mut lines, 1).await > 0 {
+            true
+        } else {
+            send("list")?;
+            // One that only hung answers the first as well.
+            match self.answers(&mut lines, 2).await {
+                0 => return Ok(()),
+                answers => answers > 1,
+            }
+        };
+        self.turn.prefix = Some((self.run, takes));
+        Ok(())
+    }
+
+    /// How many answers to `list` come within a while, up to `most`.
+    async fn answers(&self, lines: &mut broadcast::Receiver<ConsoleLine>, most: usize) -> usize {
+        let mut end = Instant::now() + PREFIX_WAIT;
+        let mut answers = 0;
+        loop {
+            loop {
+                match lines.try_recv() {
+                    Ok(line) if is_list_answer(&line) => {
+                        answers += 1;
+                        end = Instant::now() + SECOND_WAIT;
+                    }
+                    Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                    Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                }
+            }
+            if answers >= most || self.is_over() || Instant::now() >= end {
+                return answers;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Types a command of the game, as this server takes it.
+    fn send(&mut self, command: String) -> Result<()> {
+        let is_bare = self.turn.prefix == Some((self.run, false));
+        let command = match is_bare {
+            true => command,
+            false => as_typed(self.kind, command),
+        };
         if self.lines.is_none() {
             self.lines = Some(self.supervisor.console(self.id).1);
         }
         self.supervisor
-            .send_while_running(self.id, self.run, command)
+            .send_while_running(self.id, self.run, &command)
     }
 
     fn tell_command(&mut self, edit: &Edit) -> Result<()> {
-        self.send(&command_of(self.kind, edit))
+        self.send(command_of(edit))
     }
 
     /// Takes in what the console has printed by now.
@@ -442,12 +528,15 @@ impl Asking<'_> {
         if is_malformed(edit) {
             return Ok(Told::not_sent());
         }
+        if is_sendable(edit) {
+            self.find_prefix().await?;
+        }
         let whom = whom_of(edit);
         // Who is asked for now is no stranger to the watches of that name.
         if let Edit::Op(who) | Edit::Allow(who) = edit
             && let Some((whom, _)) = &whom
         {
-            for watch in self.turn.values_mut() {
+            for watch in self.turn.watches.values_mut() {
                 if watch.list == whom.list() && watch.name.eq_ignore_ascii_case(&who.name) {
                     watch.spared.push(who.uuid);
                 }
@@ -505,7 +594,7 @@ impl Asking<'_> {
                 Err(_) if has_sent => return Ok(self.not_taken()),
                 told => told?,
             };
-            if matches!(told, Told::NotTaken { .. }) {
+            if matches!(told, Told::NotTaken { .. } | Told::NewName) {
                 return Ok(told.after(has_sent));
             }
             has_sent |= told != Told::Done(None);
@@ -523,6 +612,14 @@ impl Asking<'_> {
             Whom::Player(_, who) => others(before, who),
             Whom::Address(_) => Vec::new(),
         };
+        // Paper takes a name as it is typed.
+        let is_new = match whom {
+            Whom::Player(_, who) => {
+                !matches!(self.kind, ServerKind::Paper | ServerKind::Purpur)
+                    && is_new_to_the_game(&self.dir, who)
+            }
+            Whom::Address(_) => false,
+        };
         self.tell_command(edit)?;
         let dir = self.dir.clone();
         let look = |_| {
@@ -537,6 +634,8 @@ impl Asking<'_> {
             (!others.is_empty()).then_some(Came::Others(others))
         };
         let came = self.watch(look).await;
+        // Another number, taken back; or nothing, of which the server spoke.
+        let mut was_another = came.is_none() && !self.said.is_empty() && !self.is_over();
         // What it did not give in time, or could not be taken back.
         let is_open = match came {
             Some(Came::Asked(entry)) => {
@@ -545,7 +644,8 @@ impl Asking<'_> {
             }
             Some(Came::Others(others)) => {
                 let backs = removals(whom.list(), others);
-                !self.take_back(backs).await
+                was_another = self.take_back(backs).await;
+                !was_another
             }
             None => true,
         };
@@ -559,7 +659,10 @@ impl Asking<'_> {
                 old,
             });
         }
-        Ok(self.not_taken())
+        Ok(match is_new && was_another {
+            true => Told::NewName,
+            false => self.not_taken(),
+        })
     }
 
     async fn tell_removal(&mut self, edit: &Edit, whom: &Whom, before: &[Written]) -> Result<Told> {
@@ -611,6 +714,7 @@ impl Asking<'_> {
             }
             // It may stop or have ended by now, which the look below finds out.
             if is_sendable(&back) {
+                let _ = self.find_prefix().await;
                 let _ = self.tell_command(&back);
                 self.watch(|_| gone().then_some(())).await;
             }
@@ -619,7 +723,7 @@ impl Asking<'_> {
             if !gone() && self.is_over() {
                 let seen = Some((true, Some(self.run)));
                 let _ = self.supervisor.change_files(self.id, seen, |server, _| {
-                    match is_it(&server.dir) {
+                    match is_it(&server.dir) && !runs_elsewhere(&server.dir) {
                         true => lists::edit(&server.dir, &back, SystemTime::now()),
                         false => Ok(None),
                     }
@@ -650,7 +754,7 @@ fn removals(list: List, others: Vec<Account>) -> Vec<(Edit, Option<String>)> {
 /// to another number, and takes itself off the watches when it ends.
 async fn see_to_late(supervisor: Arc<Supervisor>, id: String, run: u64, watch: u64, late: Late) {
     look_out(&supervisor, &id, run, watch, late).await;
-    supervisor.turn(&id).await.remove(&watch);
+    supervisor.turn(&id).await.watches.remove(&watch);
 }
 
 /// As long as the run lasts, or has ended and no other has begun, and no longer
@@ -677,7 +781,8 @@ async fn look_out(supervisor: &Arc<Supervisor>, id: &str, run: u64, watch: u64, 
                 let Ok(turn) = tokio::time::timeout(left, supervisor.turn(id)).await else {
                     return;
                 };
-                let Some(spared) = turn.get(&watch).map(|watch| watch.spared.clone()) else {
+                let Some(spared) = turn.watches.get(&watch).map(|watch| watch.spared.clone())
+                else {
                     return;
                 };
                 // Much can have happened while waiting.
@@ -773,6 +878,7 @@ impl Supervisor {
             kind,
             lines: None,
             said: Vec::new(),
+            has_asked: false,
             late: None,
             turn,
         })
@@ -783,7 +889,7 @@ impl Supervisor {
         static WATCHES: AtomicU64 = AtomicU64::new(0);
         if let Some(late) = asking.late.take() {
             let watch = WATCHES.fetch_add(1, Ordering::Relaxed);
-            asking.turn.insert(
+            asking.turn.watches.insert(
                 watch,
                 Watch {
                     list: late.list,
@@ -858,6 +964,7 @@ impl Supervisor {
         if !is_player_name(name) || name.len() > LONGEST_KICKED {
             return Ok(Told::not_sent());
         }
+        asking.find_prefix().await?;
         let mut there = self.overview(id).borrow().players.names.clone();
         if !there.iter().any(|other| other == name)
             && let Some(answer) = self.answer_of(id).await
@@ -876,7 +983,7 @@ impl Supervisor {
         let is_heard = |names: Vec<String>| names.iter().any(|other| other == name);
         let was_heard = is_heard(self.heard_there(id));
         let kick = because(format!("kick {name}"), reason.as_deref());
-        asking.send(&as_typed(asking.kind, kick))?;
+        asking.send(kick)?;
         let end = Instant::now() + self.command_limit();
         let mut next_ask = Instant::now();
         loop {
@@ -924,6 +1031,7 @@ impl Supervisor {
         reason: Option<String>,
     ) -> Result<Told> {
         let mut asking = self.asking(id).await?;
+        asking.find_prefix().await?;
         let there = self.overview(id).borrow().players.names.clone();
         let mut alike = there
             .iter()
@@ -945,7 +1053,7 @@ impl Supervisor {
         let old = others(&banned_before, who);
         // The address first: a ban sends them away, and then nothing tells theirs.
         let address = because(format!("ban-ip {}", who.name), reason.as_deref());
-        asking.send(&as_typed(asking.kind, address))?;
+        asking.send(address)?;
         // From here on both files are looked at to the end, whatever comes of
         // the second command.
         let is_sent = !is_banned && asking.tell_command(&ban).is_ok();
@@ -1071,7 +1179,8 @@ mod tests {
         ] {
             for kind in kinds {
                 for (edit, command) in &rows {
-                    assert_eq!(command_of(*kind, edit), format!("{prefix}{command}"));
+                    let typed = as_typed(*kind, command_of(edit));
+                    assert_eq!(typed, format!("{prefix}{command}"));
                 }
             }
         }

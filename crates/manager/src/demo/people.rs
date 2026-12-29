@@ -38,7 +38,7 @@ pub(super) struct DemoPeople {
     change_error: Option<Error>,
     /// What the next change says instead of being made, and whether anything
     /// was sent.
-    not_taken: Option<(Vec<String>, bool)>,
+    not_taken: Option<Changed>,
     without_way_back: bool,
     found: HashMap<String, Found>,
     /// Once the searches for players are held, what holds them.
@@ -251,8 +251,8 @@ fn change(inner: &mut Inner, id: &str, edit: &Edit, trees: &files::Shared) -> Re
     if let Some(error) = inner.people.change_error.take() {
         return Err(error);
     }
-    if let Some((said, sent)) = inner.people.not_taken.take() {
-        return Ok(Changed::NotTaken { said, sent });
+    if let Some(not_taken) = inner.people.not_taken.take() {
+        return Ok(not_taken);
     }
     let without = inner.people.without_way_back;
     if let Edit::WhitelistOn(on) = edit {
@@ -331,8 +331,8 @@ impl DemoBackend {
             if let Some(error) = inner.people.change_error.take() {
                 return Err(error);
             }
-            if let Some((said, sent)) = inner.people.not_taken.take() {
-                return Ok(Changed::NotTaken { said, sent });
+            if let Some(not_taken) = inner.people.not_taken.take() {
+                return Ok(not_taken);
             }
             let server = inner.servers.iter_mut().find(|s| s.config.id == id);
             if let Some(server) = server {
@@ -354,6 +354,18 @@ impl DemoBackend {
                 uuid: offline_uuid(name),
             })
         });
+        self.once_searched(found)
+    }
+
+    /// The name of a row has its number still, unless the test said otherwise.
+    pub(super) fn player_of_row(&self, id: &str, who: Account) -> Fut<Result<Found>> {
+        self.call(Call::PlayerAnew(id.to_string(), who.name.clone()));
+        let found = self.lock().people.found.get(&who.name).cloned();
+        self.once_searched(found.unwrap_or(Found::Account(who)))
+    }
+
+    /// `found`, once the searches are not held.
+    fn once_searched(&self, found: Found) -> Fut<Result<Found>> {
         let gate = self
             .lock()
             .people
@@ -446,12 +458,19 @@ impl DemoBackend {
     pub fn set_people_not_taken(&self, said: &[&str]) {
         let said: Vec<String> = said.iter().map(|line| line.to_string()).collect();
         let sent = !said.is_empty();
-        self.lock().people.not_taken = Some((said, sent));
+        self.lock().people.not_taken = Some(Changed::NotTaken { said, sent });
     }
 
     /// The next change of the lists or kick is sent, and nothing is answered.
     pub fn set_people_unanswered(&self) {
-        self.lock().people.not_taken = Some((Vec::new(), true));
+        let said = Vec::new();
+        self.lock().people.not_taken = Some(Changed::NotTaken { said, sent: true });
+    }
+
+    /// The next change of the lists is of a name that only a server that is off
+    /// takes.
+    pub fn set_people_new_name(&self) {
+        self.lock().people.not_taken = Some(Changed::NewName);
     }
 
     /// Changes from now on cannot be taken back.

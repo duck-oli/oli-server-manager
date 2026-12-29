@@ -186,9 +186,10 @@ impl Kept {
     /// The address, only where the last check found friends to get in by it and
     /// this PC is still where the router sends them. `lan` is its address now.
     pub fn confirmed(&self, server_port: u16, lan: Option<Ipv4Addr>) -> Option<String> {
-        let open = self
-            .checked(server_port)
-            .is_some_and(|checked| checked.java == Answer::Open);
+        // An address that a start found anew was never asked about.
+        let open = self.checked(server_port).is_some_and(|checked| {
+            checked.java == Answer::Open && self.moved.is_none_or(|since| checked.at >= since)
+        });
         let there = open && !self.moved_at_home(lan);
         there.then(|| self.address(server_port)).flatten()
     }
