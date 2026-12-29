@@ -1006,3 +1006,32 @@ fn the_mouse_chooses_again_what_escape_left(cx: &mut TestAppContext) {
     run.move_to(cx, point(px(0.), px(0.)));
     run.says(cx, "cpu-note", "최근 10분");
 }
+
+#[gpui_kit::test]
+fn no_page_draws_again_while_nothing_moves(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::stopped_mockup());
+    cx.update(|cx| cx.set_reduce_motion(false));
+    for page in [
+        Page::Users,
+        Page::Files,
+        Page::Content,
+        Page::Settings,
+        Page::Backup,
+        Page::Schedule,
+        Page::Connection,
+        Page::AddServer,
+        Page::AppSettings,
+        Page::Home,
+        Page::Overview,
+        Page::Performance,
+    ] {
+        run.model.update(cx, |model, cx| model.open(page, cx));
+        assert!(run.asks_for_frames(cx), "{page:?} arrives");
+        // Twice, for what begins only once the page has been drawn.
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            run.step(cx, |_, _| ());
+        }
+        assert!(!run.asks_for_frames(cx), "{page:?} at rest");
+    }
+}

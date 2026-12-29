@@ -814,7 +814,7 @@ fn keep_moving(moves: Moves, model: &Entity<AppModel>, cx: &mut App) {
                     }
                     Moves::Folder => {
                         let change = LayoutChange::Open {
-                            group: "group-mods".to_string(),
+                            group: "group-past".to_string(),
                             open: !on,
                         };
                         model.change_layout(change, cx);
