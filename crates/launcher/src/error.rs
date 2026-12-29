@@ -48,6 +48,10 @@ pub enum Error {
     /// What the publisher of a loader gave is not what such a thing is.
     #[error("the loader is not what it should be: {0}")]
     BadLoader(&'static str),
+    /// A file the game may not be without is to be downloaded from a page by the
+    /// friend first. All else is fetched, and the folder of the game is as it was.
+    #[error("a file is to be downloaded by hand first")]
+    ByHand,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

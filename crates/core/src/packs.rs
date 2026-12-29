@@ -23,7 +23,7 @@ pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use players::{Players, PlayersFile};
 pub(crate) use players::{PlayersNote, is_for_servers, players_dir};
-pub use read::read;
+pub use read::{ForPlayers, for_players, read, unpack_for_players};
 pub use update::{
     CanUpdate, KEPT_DIR, PackChanged, PackUndo, forget_kept_settings, kept_dir, kept_settings,
 };

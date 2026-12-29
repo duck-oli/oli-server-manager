@@ -1341,7 +1341,7 @@ pub(super) fn seconds(time: SystemTime) -> i64 {
 }
 
 /// The SHA-512 of a file that is no link, as long as nobody writes to it.
-pub(crate) fn sha512_of(file: &Path) -> io::Result<Sha512> {
+pub fn sha512_of(file: &Path) -> io::Result<Sha512> {
     let opened = open_plain(file)?;
     let meta = opened.metadata()?;
     sha512_as(&opened, &opened, meta.len(), written(&meta))

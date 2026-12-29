@@ -34,7 +34,8 @@ use crate::store::{Store, read_json, write_json};
 pub use change::folder_id;
 pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
 pub(crate) use change::{Copied, copy_notes, drop_notes};
-pub(crate) use list::{Mods, Running, sha512_of, written};
+pub use list::sha512_of;
+pub(crate) use list::{Mods, Running, written};
 
 use change::{Before, Next};
 pub use own::{Looked, Own};

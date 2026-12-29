@@ -14,8 +14,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{
-    Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, list, open, put,
-    read_entry,
+    Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, extract_new, list,
+    open, put, read_entry,
 };
 use super::players::is_for_servers;
 use super::tell::tell;
@@ -518,6 +518,146 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
     gathered.into_pack(name, version, kind, game, Some(build))
 }
 
+/// What is laid over a player's game, in this order.
+const PLAYERS_LAYERS: [&str; 2] = ["overrides/", "client-overrides/"];
+
+/// What the file of an `.mrpack` has for a player's game beside the mods the
+/// server runs, which the list for friends names: what it holds itself, and
+/// what its list has Modrinth give. Every `at` is a place below the game's
+/// folder, as those of a [`Pack`] are below a server's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForPlayers {
+    /// What is downloaded, from Modrinth alone.
+    pub downloads: Vec<PackFile>,
+    /// What the file of the pack holds itself.
+    pub inside: Vec<Inside>,
+}
+
+/// Reads what the `.mrpack` in `file`, whatever it is called, has for a player's
+/// game. What only a server takes is left out, as where friends are sent a copy
+/// of the pack, and so is every mod a server may run: of those a player gets the
+/// ones the server has.
+///
+/// [`Error::BadPack`] for one that is damaged, is no `.mrpack`, or holds a name
+/// that leads out of the folder.
+pub fn for_players(file: &Path) -> Result<ForPlayers> {
+    let zip = &mut open(file)?;
+    let listed = list(zip)?;
+    let index = listed.iter().find(|one| !one.folder && one.name == INDEX);
+    let index = index.ok_or(Error::BadPack)?;
+    let bytes = read_entry(zip, index.index, index.size, MAX_INDEX)?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let index: Index = serde_json::from_slice(bytes).map_err(|_| Error::BadPack)?;
+    if index.format_version != 1 || index.game != "minecraft" || index.files.len() > MAX_ENTRIES {
+        return Err(Error::BadPack);
+    }
+    let mut names = Names::default();
+    let mut downloads: BTreeMap<String, PackFile> = BTreeMap::new();
+    let mut inside: BTreeMap<String, Inside> = BTreeMap::new();
+    for file in index.files {
+        check_place(&file.path)?;
+        names.add(&file.path, true)?;
+        let (server, client) = file
+            .env
+            .map_or((None, None), |env| (env.server, env.client));
+        let of_server = server.as_deref() != Some("unsupported");
+        if client.as_deref() == Some("unsupported")
+            || is_for_servers(&file.path)
+            || (of_server && is_mod(&file.path))
+        {
+            continue;
+        }
+        let urls = file.downloads.iter().filter_map(|url| allowed(url));
+        let url = urls.into_iter().find(|url| url.starts_with(MODRINTH_FILES));
+        let sha512 = file.hashes.sha512.as_deref().and_then(Sha512::from_hex);
+        // What nobody can be given is not there for the game, as with a pack
+        // that never named it.
+        let (Some(url), Some(sha512), true) = (url, sha512, file.file_size <= MAX_FILE) else {
+            continue;
+        };
+        let download = PackFile {
+            at: file.path.clone(),
+            url,
+            sha512,
+            size: file.file_size,
+        };
+        if downloads.insert(file.path, download).is_some() {
+            return Err(Error::BadPack);
+        }
+    }
+    for layer in PLAYERS_LAYERS {
+        for entry in listed.iter().filter(|one| !one.folder) {
+            let Some(at) = entry.name.strip_prefix(layer) else {
+                continue;
+            };
+            check_place(at)?;
+            names.add(at, true)?;
+            if is_for_servers(at) {
+                continue;
+            }
+            downloads.remove(at);
+            let file = Inside {
+                at: at.to_string(),
+                entry: entry.index,
+                size: entry.size,
+            };
+            inside.insert(at.to_string(), file);
+        }
+    }
+    let sizes = downloads.values().map(|file| file.size);
+    let sizes = sizes.chain(inside.values().map(|file| file.size));
+    if sizes.fold(0u64, u64::saturating_add) > MAX_TOTAL
+        || downloads.len() + inside.len() > MAX_ENTRIES
+    {
+        return Err(Error::BadPack);
+    }
+    Ok(ForPlayers {
+        downloads: downloads.into_values().collect(),
+        inside: inside.into_values().collect(),
+    })
+}
+
+/// Writes those of `inside`, which [`for_players`] read of the pack in `file`,
+/// below `into`: a folder of the app's own making, in which nothing is at their
+/// places. Each is made as a new file: where one is there already nothing is
+/// written into it, and that is [`Error::Exists`]. A call that does not succeed
+/// leaves what it has written.
+pub fn unpack_for_players(
+    file: &Path,
+    inside: &[Inside],
+    into: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let zip = &mut open(file)?;
+    for one in inside {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        check_place(&one.at)?;
+        // The file need not be the one that was read.
+        let entry = zip.by_index_raw(one.entry).map_err(|_| Error::BadPack)?;
+        let name = entry.name().map_err(|_| Error::BadPack)?;
+        let below = name.strip_suffix(&*one.at);
+        let same = below.is_some_and(|above| PLAYERS_LAYERS.contains(&above));
+        if !same || entry.size() != one.size || is_for_servers(&one.at) {
+            return Err(Error::BadPack);
+        }
+        drop(name);
+        drop(entry);
+        extract_new(
+            zip,
+            one.entry,
+            one.size,
+            &into.join(&one.at),
+            &mut |_| match cancel.is_cancelled() {
+                true => Err(Error::Cancelled),
+                false => Ok(()),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// A server pack: a zip of a server folder, or of what is put into one.
 fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
     // What macOS puts beside the files.
@@ -659,6 +799,15 @@ mod tests {
         files: Value,
         entries: &[(&str, &[u8])],
     ) -> (tempfile::TempDir, PathBuf, Pack) {
+        let (folder, path) = written(files, entries);
+        let Ok(Read::Pack(pack)) = read(&path) else {
+            panic!("not read");
+        };
+        (folder, path, pack)
+    }
+
+    /// An `.mrpack` in a file, whose list names these files.
+    fn written(files: Value, entries: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
         let index = json!({
             "formatVersion": 1,
             "game": "minecraft",
@@ -676,10 +825,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("a.mrpack");
         std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
-        let Ok(Read::Pack(pack)) = read(&path) else {
-            panic!("not read");
-        };
-        (folder, path, pack)
+        (folder, path)
     }
 
     /// Unpacks, and tells what was said of how far it was.
@@ -876,5 +1022,105 @@ mod tests {
 
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         assert!(into.join("a").exists() && !into.join("b").exists());
+    }
+
+    fn listed(path: &str, url: &str, env: Value) -> Value {
+        json!({
+            "path": path,
+            "hashes": { "sha512": "a".repeat(128) },
+            "env": env,
+            "downloads": [url],
+            "fileSize": 3,
+        })
+    }
+
+    #[test]
+    fn a_player_gets_what_the_pack_holds_for_a_game_and_no_mod_a_server_may_run() {
+        let modrinth = "https://cdn.modrinth.com/data/p/versions/v/";
+        let both = json!({ "client": "required", "server": "required" });
+        let players = json!({ "client": "required", "server": "unsupported" });
+        let servers = json!({ "client": "unsupported", "server": "required" });
+        let files = json!([
+            listed(
+                "mods/both.jar",
+                &format!("{modrinth}both.jar"),
+                both.clone()
+            ),
+            listed(
+                "mods/mine.jar",
+                &format!("{modrinth}mine.jar"),
+                players.clone()
+            ),
+            listed("mods/theirs.jar", &format!("{modrinth}theirs.jar"), servers),
+            listed(
+                "resourcepacks/look.zip",
+                &format!("{modrinth}look.zip"),
+                both
+            ),
+            listed("mods/far.jar", "https://github.com/a/b/far.jar", players),
+        ]);
+        let (_folder, path) = written(
+            files,
+            &[
+                ("overrides/config/a.toml", b"all"),
+                ("overrides/server.properties", b"motd=x"),
+                ("overrides/plugins/p.jar", b"p"),
+                ("client-overrides/config/a.toml", b"players"),
+                ("client-overrides/options.txt", b"lang:ko_kr"),
+                ("server-overrides/config/b.toml", b"servers"),
+            ],
+        );
+
+        let read = for_players(&path).unwrap();
+
+        let downloads: Vec<&str> = read.downloads.iter().map(|one| &*one.at).collect();
+        assert_eq!(downloads, ["mods/mine.jar", "resourcepacks/look.zip"]);
+        let inside: Vec<&str> = read.inside.iter().map(|one| &*one.at).collect();
+        assert_eq!(inside, ["config/a.toml", "options.txt"]);
+        let into = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        unpack_for_players(&path, &read.inside, into.path(), &cancel).unwrap();
+        let text = |at: &str| std::fs::read_to_string(into.path().join(at)).unwrap();
+        assert_eq!(text("config/a.toml"), "players");
+        assert_eq!(text("options.txt"), "lang:ko_kr");
+        assert!(!into.path().join("server.properties").exists());
+    }
+
+    #[test]
+    fn what_is_unpacked_for_a_player_is_never_written_into_a_file_that_is_there() {
+        let (_folder, path) = written(json!([]), &[("overrides/config/a.toml", b"new")]);
+        let read = for_players(&path).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let there = into.path().join("config/a.toml");
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::write(&there, "as it was").unwrap();
+        let cancel = CancellationToken::new();
+
+        let refused = unpack_for_players(&path, &read.inside, into.path(), &cancel);
+
+        assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "as it was");
+    }
+
+    #[test]
+    fn a_pack_for_players_that_leads_out_of_the_folder_is_refused() {
+        let (_folder, path, _) = saved(&[("overrides/config/a.toml", b"a")]);
+        let cancel = CancellationToken::new();
+        let into = tempfile::tempdir().unwrap();
+        // Another entry than the one that was read.
+        let other = [Inside {
+            at: "config/b.toml".to_string(),
+            entry: 1,
+            size: 1,
+        }];
+        let refused = unpack_for_players(&path, &other, into.path(), &cancel);
+        assert!(matches!(refused, Err(Error::BadPack)), "{refused:?}");
+        // No list, so no `.mrpack`.
+        let plain = into.path().join("plain");
+        let mut zip = ZipWriter::new(std::fs::File::create(&plain).unwrap());
+        zip.start_file("overrides/a", SimpleFileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+        assert!(matches!(for_players(&plain), Err(Error::BadPack)));
     }
 }

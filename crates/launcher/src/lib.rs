@@ -5,6 +5,7 @@ pub mod app;
 pub mod backend;
 pub mod demo;
 pub mod error;
+pub mod fit;
 pub mod game;
 pub mod loaders;
 pub mod one;

@@ -1,0 +1,494 @@
+//! Fitting the files of a server into the folder of its game: the mods, resource
+//! packs and shaders the manager lists, and what the modpack of the server has
+//! for a player.
+//!
+//! What the manager says is a stranger's word. Every name, size and address of a
+//! list is looked at again before anything is asked for, a file is used only
+//! once it has the SHA-512 the list names, and nothing is laid through a link or
+//! out of the folder of the game.
+//!
+//! What is fetched is kept in a store by its hash, which the servers share: a
+//! file that is there is not fetched again, and one the manager was sending when
+//! it broke off goes on where it stopped. Only when all is there is the folder
+//! changed, at once, as the server manager changes the contents of a server
+//! ([`mcsm_core::exchange`]): whenever the launcher ends, the folder is as it was
+//! or as it was to be, and the next [`plan`] or [`fit`] sees to that first.
+//!
+//! What the app laid it knows by a record of its own. All else in the folder is
+//! the friend's, and is neither moved nor changed nor deleted, but for one thing:
+//! a mod of theirs that the server has too is turned off, as the manager turns
+//! mods off, and on again once the server has it no longer. The record says that
+//! the app did it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mcsm_core::Error as CoreError;
+use mcsm_core::content::Sha512;
+use mcsm_core::http::{Artifact, Http};
+use mcsm_link::{File, Friend, Pack, Place, Source, is_file_name};
+use tokio::io::AsyncRead;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use self::check::Wanted;
+use crate::Result;
+use crate::paths::Paths;
+
+mod check;
+mod lay;
+mod look;
+mod options;
+mod record;
+mod store;
+
+/// The most that the files of one list are together.
+pub const MAX_BYTES: u64 = 20 << 30;
+/// How the name of a mod ends that is off, as in the server manager.
+const OFF: &str = ".disabled";
+/// How long it is tried again to move what something holds.
+const HELD: Duration = Duration::from_secs(2);
+/// The folder of the store among what was fetched.
+const STORE: &str = "files";
+
+/// How many files come at a time in the whole launcher, from Modrinth and the
+/// managers together. A manager sends no more of its own at a time, so none
+/// that has its place here waits for one there.
+const AT_A_TIME: usize = 4;
+static PLACES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(AT_A_TIME));
+/// How long the manager may send nothing of a file before that counts as gone,
+/// from when the file has its place among those that come.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// The turns of the game folders, by their paths as Windows compares them.
+static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// The turn of one game folder: while it is kept, nobody else plans or fits
+/// there, and whoever starts a game from the folder takes it first and keeps it
+/// until the game runs. So a game never starts in the middle of a fit, and no
+/// fit begins under a game that is about to start.
+pub struct Turn(#[expect(dead_code, reason = "kept, not read")] OwnedMutexGuard<()>);
+
+/// Waits for the turn of the game folder.
+pub async fn turn(folder: &Path) -> Turn {
+    let one = {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        let name = key(&folder.to_string_lossy());
+        turns.entry(name).or_default().clone()
+    };
+    Turn(one.lock_owned().await)
+}
+
+/// How far a download is: the bytes so far and all of them, if known.
+pub type OnBytes<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
+
+/// What is outside of the folders of the launcher, so that tests can fake it.
+#[async_trait]
+pub trait Outside: Send + Sync {
+    /// The bytes of a listed file from this one on, as the manager sends them:
+    /// who reads them checks their length and their hash.
+    async fn sent_by_manager(
+        &self,
+        sha512: [u8; 64],
+        from: u64,
+    ) -> mcsm_core::Result<Box<dyn AsyncRead + Send + Unpin>>;
+
+    /// Puts a file of Modrinth's at `dest`.
+    async fn download(
+        &self,
+        file: &Artifact,
+        dest: &Path,
+        on: OnBytes<'_>,
+        cancel: &CancellationToken,
+    ) -> mcsm_core::Result<()>;
+
+    /// Whether a game runs from this folder.
+    fn runs(&self, folder: &Path) -> bool;
+
+    /// What can still be written to the drive of this folder. `None` if Windows
+    /// does not say.
+    fn free(&self, folder: &Path) -> Option<u64>;
+}
+
+/// The manager of a link and Modrinth itself.
+pub struct Real {
+    pub friend: Arc<Friend>,
+    pub http: Arc<Http>,
+    /// Whether a game runs from a folder, as who starts the games knows.
+    pub runs: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+}
+
+#[async_trait]
+impl Outside for Real {
+    async fn sent_by_manager(
+        &self,
+        sha512: [u8; 64],
+        from: u64,
+    ) -> mcsm_core::Result<Box<dyn AsyncRead + Send + Unpin>> {
+        // Why it is not there is told by how the manager is reached.
+        let coming = self.friend.bytes(sha512, from).await;
+        Ok(Box::new(coming.map_err(|_| CoreError::Offline)?))
+    }
+
+    async fn download(
+        &self,
+        file: &Artifact,
+        dest: &Path,
+        on: OnBytes<'_>,
+        cancel: &CancellationToken,
+    ) -> mcsm_core::Result<()> {
+        self.http.download(file, dest, on, cancel).await
+    }
+
+    fn runs(&self, folder: &Path) -> bool {
+        (self.runs)(folder)
+    }
+
+    fn free(&self, folder: &Path) -> Option<u64> {
+        mcsm_core::metrics::drive_free(folder)
+    }
+}
+
+/// The game of one server on this PC.
+#[derive(Clone)]
+pub struct Game {
+    /// Its folder: `games\<8 characters of the manager>-<id of the server>`.
+    pub folder: PathBuf,
+    /// The last name of that, by which the records of the app know it.
+    pub name: String,
+    /// The number of the manager, all of it, and the id of its server: a folder
+    /// is one game's only.
+    pub manager: [u8; 32],
+    pub server: String,
+    /// Where the app keeps its records.
+    pub state: PathBuf,
+    /// Where what was fetched is kept by its hash, for all servers.
+    pub store: PathBuf,
+    pub outside: Arc<dyn Outside>,
+    /// What the friend turned off of what the game may be without, by the names
+    /// of the list.
+    pub off: Vec<(Place, String)>,
+    /// The `.minecraft` of the official launcher, of which only `options.txt`
+    /// is read.
+    pub minecraft: Option<PathBuf>,
+}
+
+impl Game {
+    /// The game of the server `id` of a manager, in the folders of the launcher.
+    /// Nothing is turned off, and no `.minecraft` is known.
+    pub fn of(
+        paths: &Paths,
+        manager: &[u8; 32],
+        id: &str,
+        outside: Arc<dyn Outside>,
+    ) -> Result<Game> {
+        let start: String = manager[..4].iter().map(|b| format!("{b:02x}")).collect();
+        let name = format!("{start}-{id}");
+        // The id comes from the manager.
+        if !is_file_name(id) || !is_file_name(&name) {
+            return Err(CoreError::BadName(id.to_string()).into());
+        }
+        Ok(Game {
+            folder: paths.games.join(&name),
+            name,
+            manager: *manager,
+            server: id.to_string(),
+            state: paths.state.clone(),
+            store: paths.cache.join(STORE),
+            outside,
+            off: Vec::new(),
+            minecraft: None,
+        })
+    }
+}
+
+/// What a fit works with.
+#[derive(Clone)]
+pub struct Job {
+    /// The bytes that were fetched, and all that are to be. Told from several
+    /// files at a time.
+    pub on: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    pub cancel: CancellationToken,
+}
+
+/// What is to do before the game has what the server has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The files of the list that are fetched.
+    pub fetch: Vec<File>,
+    /// How much is fetched, with the modpack's own file and without what came
+    /// already. What that file names for a player beside is only known once it is
+    /// there, and is not counted.
+    pub bytes: u64,
+    /// The names of the files of the server that go.
+    pub gone: Vec<String>,
+    /// What the friend has to download from a page, and is not there yet. While
+    /// one of them is one the game may not be without, [`fit`] fetches the rest
+    /// and leaves the folder as it is.
+    pub by_hand: Vec<Web>,
+    pub ask: Ask,
+    /// The hashes of the files of the manager's own, and of its modpack, that
+    /// would be laid and that the friend has not agreed to yet, also those the
+    /// store has already. [`fit`] lays no other.
+    pub from_host: Vec<[u8; 64]>,
+    /// Something the game may not be without is not on the list, or the file of
+    /// the modpack is none that is read, so the game may not get onto the
+    /// server.
+    pub lacking: bool,
+}
+
+/// What the friend is asked before [`fit`]: calling it with the plan says that
+/// they agreed, to the very bytes that [`Plan::from_host`] names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    Nothing,
+    /// Nothing was fitted for this server yet.
+    First,
+    /// The manager sends files of its own that were not there before: their
+    /// names, and the title of its modpack.
+    NewFromHost(Vec<String>),
+}
+
+/// A file that is downloaded from a page of CurseForge's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Web {
+    pub title: String,
+    pub page: String,
+    pub sha512: [u8; 64],
+    pub size: u64,
+    /// Whether the game may not be without it.
+    pub must: bool,
+}
+
+/// Looks at what the folder of the game has and tells what is to do. A fit that
+/// was broken off is brought to its end or taken back first, unless a game runs
+/// from the folder. Nothing else is written, and nothing is asked of anyone. It
+/// waits for the turn of the folder, and for no other folder's.
+pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
+    let wanted = check::wanted(game, pack)?;
+    let (game, pack) = (game.clone(), pack.clone());
+    to_its_end(async move {
+        let _turn = turn(&game.folder).await;
+        let runs = game.outside.runs(&game.folder);
+        blocking(move || {
+            // Nothing is moved under a game that runs.
+            if !runs {
+                record::settle(&game)?;
+            }
+            let looked = look::look(&game, &wanted)?;
+            Ok(looked.plan(&game.store, &pack))
+        })
+        .await
+    })
+    .await
+}
+
+/// Fetches what is lacking and then changes the folder of the game at once. While
+/// a game runs from the folder nothing is done ([`CoreError::AlreadyRunning`]).
+///
+/// `plan` says what the friend agreed to: a file of the manager's own whose
+/// hash it does not name is not taken, and nothing is fetched then
+/// ([`CoreError::Changed`]). [`CoreError::DiskFull`] names how much room is
+/// lacking, before anything is fetched. While a file the game may not be without
+/// is still for the friend to download, all else is fetched and the folder
+/// stays as it is ([`crate::Error::ByHand`]). After any error the folder is as
+/// it was, and what was fetched stays for the next time.
+///
+/// It has the turn of the folder from its first look to its end, and goes on to
+/// that end also when nobody waits for it any more: only `job.cancel` stops it.
+pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<()> {
+    let wanted = check::wanted(game, pack)?;
+    let (game, job) = (game.clone(), job.clone());
+    to_its_end(async move {
+        let waited = job.cancel.run_until_cancelled(turn(&game.folder)).await;
+        let Some(_turn) = waited else {
+            return Err(CoreError::Cancelled.into());
+        };
+        fitted(&game, wanted, plan, &job).await
+    })
+    .await
+}
+
+/// The work of [`fit`], for whoever has the turn of the folder.
+async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<()> {
+    if game.outside.runs(&game.folder) {
+        return Err(CoreError::AlreadyRunning(game.name.clone()).into());
+    }
+    let looked = {
+        let (game, wanted) = (game.clone(), wanted.clone());
+        blocking(move || {
+            record::settle(&game)?;
+            let looked = look::look(&game, &wanted)?;
+            let fetches = looked.fetches(&game.store);
+            let waits = looked.waits_by_hand(&game.store);
+            Ok((looked, fetches, waits))
+        })
+    };
+    let (looked, fetches, waits_by_hand) = looked.await?;
+    looked.agreed(&plan)?;
+
+    let told = Arc::new(Told::default());
+    fetch_all(game, job, &told, fetches).await?;
+    // What the modpack has for a player, now that its file is there.
+    let own = match looked.pack.clone() {
+        Some(modpack) => {
+            let (game, wanted, cancel) = (game.clone(), wanted.clone(), job.cancel.clone());
+            let new = looked.pack_is_new;
+            blocking(move || lay::own(&game, &wanted, &modpack, new, &cancel)).await?
+        }
+        None => None,
+    };
+    if let Some(own) = &own {
+        fetch_all(game, job, &told, own.fetches(&game.store)).await?;
+    }
+    let total = told.total.load(Ordering::SeqCst);
+    if total > 0 {
+        (job.on)(total, total);
+    }
+    // The game is not left with a part of what it may not be without.
+    if waits_by_hand {
+        return Err(crate::Error::ByHand);
+    }
+    let (game, cancel) = (game.clone(), job.cancel.clone());
+    let agreed = plan.from_host;
+    blocking(move || lay::lay(&game, &wanted, own, &agreed, &cancel)).await
+}
+
+/// Takes a file the friend downloaded into the store, if it is one that the list
+/// has them download from a page: `false` for any other. The file itself stays
+/// where it is.
+pub async fn take(game: &Game, pack: &Pack, from: &Path) -> Result<bool> {
+    check::wanted(game, pack)?;
+    let by_hand = |from: &Source| matches!(from, Source::Web { .. });
+    let files = pack.files.iter().filter(|file| by_hand(&file.from));
+    let pack_file = pack.modpack.iter().filter(|pack| by_hand(&pack.from));
+    let mut wanted: Vec<(u64, Sha512)> =
+        files.map(|file| (file.size, Sha512(file.sha512))).collect();
+    wanted.extend(pack_file.map(|pack| (pack.size, Sha512(pack.sha512))));
+    let (store, from) = (game.store.clone(), from.to_path_buf());
+    blocking(move || store::take(&store, &from, &wanted)).await
+}
+
+/// `work` as a task of its own, which goes on to its end with all it holds
+/// also when whoever asked for it is gone.
+async fn to_its_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let done = tokio::spawn(work).await;
+    done.unwrap_or_else(|_| Err(crate::Error::Closed))
+}
+
+/// Work that reads and writes the disk.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|_| Err(crate::Error::Closed))
+}
+
+/// One file that is fetched into the store.
+#[derive(Debug, Clone)]
+struct Fetch {
+    /// For what is told of it.
+    name: String,
+    sha512: Sha512,
+    size: u64,
+    /// How much of it the manager sent already.
+    part: u64,
+    from: Source,
+}
+
+/// How far the fetching of a fit is.
+#[derive(Default)]
+struct Told {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+/// Fetches these into the store, a few at a time. After the first that fails
+/// no other is begun, and those that are on their way come to their end: what
+/// came stays.
+async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let need: u64 = files.iter().map(|file| file.size - file.part).sum();
+    told.total.fetch_add(need, Ordering::SeqCst);
+    let store = game.store.clone();
+    blocking(move || store::make(&store)).await?;
+    let free = game.outside.free(&game.store);
+    if let Some(free) = free.filter(|free| *free < need) {
+        let need = Some(need - free);
+        return Err(CoreError::DiskFull { need }.into());
+    }
+    let stopped = Arc::new(AtomicBool::new(false));
+    let mut tasks = JoinSet::new();
+    for file in files {
+        let (game, job, told) = (game.clone(), job.clone(), told.clone());
+        let stopped = stopped.clone();
+        tasks.spawn(async move {
+            let place = job.cancel.run_until_cancelled(PLACES.acquire()).await;
+            let Some(Ok(_place)) = place else {
+                return Err(CoreError::Cancelled.into());
+            };
+            // Another one failed.
+            if stopped.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let lacking = file.size - file.part;
+            let before = AtomicU64::new(0);
+            let on = |so_far: u64| {
+                // A download that is begun anew counts from nothing again.
+                let so_far = so_far.min(lacking);
+                let before = before.swap(so_far, Ordering::SeqCst);
+                let done = match so_far >= before {
+                    true => {
+                        told.done.fetch_add(so_far - before, Ordering::SeqCst) + so_far - before
+                    }
+                    false => {
+                        told.done.fetch_sub(before - so_far, Ordering::SeqCst) + so_far - before
+                    }
+                };
+                (job.on)(done, told.total.load(Ordering::SeqCst));
+            };
+            store::fetch(&game, &file, &on, &job.cancel).await?;
+            on(lacking);
+            Ok(())
+        });
+    }
+    let mut failed = None;
+    while let Some(done) = tasks.join_next().await {
+        let done = done.unwrap_or(Err(crate::Error::Closed));
+        if let (Err(error), None) = (done, &failed) {
+            stopped.store(true, Ordering::SeqCst);
+            failed = Some(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// A place in the folder of the game, as Windows compares names.
+fn key(at: &str) -> String {
+    mcsm_link::folded_name(at)
+}
+
+/// Where the place `at` of a folder is on the disk.
+fn path_of(folder: &Path, at: &str) -> PathBuf {
+    at.split('/')
+        .fold(folder.to_path_buf(), |path, name| path.join(name))
+}
+
+/// The error for something of the disk that could not be read or written.
+fn failed(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + use<> {
+    let path = path.to_path_buf();
+    |source| match source.kind() {
+        std::io::ErrorKind::StorageFull => CoreError::DiskFull { need: None },
+        _ => CoreError::Io { path, source },
+    }
+}
