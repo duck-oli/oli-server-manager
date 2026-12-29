@@ -1151,6 +1151,55 @@ async fn what_is_there_is_not_fetched_again_and_what_broke_is() {
 }
 
 #[tokio::test]
+async fn a_game_that_is_all_there_starts_without_the_list_of_the_versions() {
+    let mut world = World::with(&["26.4.1", "1.20.1"]);
+    let launch = world.launch("26.4.1");
+    world.ready(&launch).await.unwrap();
+    // Mojang's list cannot be had, and nothing else either.
+    let pages = std::mem::take(&mut *world.fake.pages.lock().unwrap());
+    world.fake.asked();
+
+    let need = world.need(&launch).await.unwrap();
+    assert_eq!((need.bytes, need.files), (0, 0));
+    let args = world.args(&launch).await;
+    assert!(args.contains("--quickPlayMultiplayer"), "{args}");
+    assert_eq!(world.fake.asked(), [MANIFEST, MANIFEST]);
+
+    // A version that never came is told as before, and so is a file that is none, or of
+    // another version.
+    let offline = |refused: Option<Error>| {
+        let is_it = matches!(
+            refused,
+            Some(Error::Core(mcsm_core::Error::HttpStatus(404)))
+        );
+        assert!(is_it, "{refused:?}");
+    };
+    offline(world.ready(&world.launch("1.20.1")).await.err());
+    let file = world.minecraft().join("versions/26.4.1/26.4.1.json");
+    let right = fs::read(&file).unwrap();
+    for text in ["{", &vanilla("1.20.1").to_string()] {
+        fs::write(&file, text).unwrap();
+        offline(world.ready(&launch).await.err());
+    }
+    fs::write(&file, right).unwrap();
+
+    // What it names is looked at as always.
+    let jar = world.minecraft().join("versions/26.4.1/26.4.1.jar");
+    fs::write(&jar, "x").unwrap();
+    offline(world.ready(&launch).await.err());
+
+    // Whoever stops is not taken for one without the net.
+    *world.fake.pages.lock().unwrap() = pages;
+    world.ready(&launch).await.unwrap();
+    world.cancel.cancel();
+    let stopped = world.ready(&launch).await.err();
+    assert!(
+        matches!(stopped, Some(Error::Core(mcsm_core::Error::Cancelled))),
+        "{stopped:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_file_with_another_hash_is_not_put_in_place() {
     let log4j = "org/apache/logging/log4j/log4j-core/2.8.1/log4j-core-2.8.1.jar";
     let index = vanilla("26.4.1")["assetIndex"]["url"].clone();
