@@ -37,6 +37,9 @@ use mcsm_ui::{
 };
 use tokio::sync::watch;
 
+#[path = "app/motion.rs"]
+mod motion;
+
 /// How a link that is added is answered.
 #[derive(Clone, Copy)]
 enum Answer {

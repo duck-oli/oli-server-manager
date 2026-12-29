@@ -4,15 +4,15 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, FocusHandle, InteractiveElement as _,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Pixels, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
 use mcsm_link::Place;
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, TabItem, button, card, dialog, focus_mark, icon, keyboard_scroll,
-    progress_bar, spinner, status_dot, tabs, toast,
+    BtnStyle, Dot, IconName, Rise as _, TabItem, arriving_in, button, card, dialog, focus_mark,
+    icon, keyboard_scroll, progress_bar, spinner, status_dot, tabs, toast,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -80,6 +80,7 @@ impl Shell {
     pub(crate) fn server_page(
         &mut self,
         id: &Id,
+        arrived: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -89,25 +90,35 @@ impl Shell {
         let tab = self.launcher.read(cx).tab();
         // What is found has the place of the tabs. The line stays where it is.
         let finding = self.finding_view(window, cx);
-        let below = match (finding, tab) {
-            (Some(finding), _) => vec![finding],
-            (None, Tab::Content(place)) => vec![
-                self.server_tabs(id, tab, cx).into_any_element(),
-                self.contents_area(id, place, window, cx),
-            ],
-            (None, Tab::Settings) => vec![
-                self.server_tabs(id, tab, cx).into_any_element(),
-                self.own_settings(id, window, cx),
-            ],
+        let found = arriving_in("server-finds", id.clone(), finding.is_some(), window, cx);
+        let below = match finding {
+            Some(finding) => vec![finding],
+            None => {
+                let came = arriving_in("server-tab", id.clone(), tab, window, cx);
+                let shown = match tab {
+                    Tab::Content(place) => self.contents_area(id, place, window, cx),
+                    Tab::Settings => self.own_settings(id, window, cx),
+                };
+                vec![
+                    self.server_tabs(id, tab, cx).into_any_element(),
+                    rest()
+                        .risen(came, size::ARRIVE)
+                        .child(shown)
+                        .into_any_element(),
+                ]
+            }
         };
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
+        let below = rest().risen(found, size::ARRIVE).children(below);
+        rest()
             .child(head)
-            .child(line)
-            .children(below)
+            .child(
+                // Each server has its own, so that nothing glides from one to another.
+                rest()
+                    .id(SharedString::from(format!("page-{}", key(id))))
+                    .risen(arrived, size::ARRIVE)
+                    .child(line)
+                    .child(below),
+            )
             .into_any_element()
     }
 
@@ -395,6 +406,11 @@ impl Shell {
             )
             .children(add)
     }
+}
+
+/// A column that takes the height that is left.
+fn rest() -> Div {
+    div().flex_1().min_h_0().flex().flex_col()
 }
 
 /// What the last game said, to be read.

@@ -9,9 +9,9 @@ use gpui_kit::{
 };
 use mcsm_link::Who;
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, button, card,
+    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card,
     fields::InputEvent,
-    focus_mark, icon, keyed_focus, segmented, status_dot, text_input,
+    focus_mark, icon, keyed_focus, newcomers, reveal_drawn, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -132,12 +132,17 @@ fn rows(shown: &Shown) -> Vec<Row> {
 }
 
 impl Shell {
-    pub(crate) fn home_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn home_page(
+        &mut self,
+        arrived: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let shown = self.shown(cx);
         let rows = rows(shown);
         if rows.is_empty() {
             let (text, offers) = no_server(shown);
-            return self.no_server_page(text, offers, cx);
+            return self.no_server_page(text, offers, arrived, cx);
         }
         let there = shown
             .managers
@@ -165,10 +170,18 @@ impl Shell {
             (!only_on || row.dot == Some(Dot::Run))
                 && folded(&format!("{} {}", row.name, row.kind)).contains(&wanted)
         };
+        let filtered = arriving("home-filtered", only_on, window, cx);
+        let rows: Vec<Row> = rows.into_iter().filter(fits).collect();
+        // What the choice above or the words that are typed bring in stands at once.
+        let of = format!("{only_on}-{wanted}");
+        let ids = rows.iter().map(|row| row.id.clone());
+        let came = newcomers("home-came", of, ids, window, cx);
         let lines: Vec<AnyElement> = rows
             .into_iter()
-            .filter(fits)
-            .map(|row| self.home_row(row, window, cx))
+            .map(|row| {
+                let part = came.get(&row.id).copied().unwrap_or(1.);
+                self.home_row(row, part, window, cx)
+            })
             .collect();
         let list = if lines.is_empty() {
             div()
@@ -200,8 +213,27 @@ impl Shell {
             .flex()
             .flex_col()
             .child(head)
-            .when(many, |this| this.child(self.home_search(cx)))
-            .child(list)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .child(reveal_drawn(
+                        "home-search",
+                        many.then(|| self.home_search(cx)),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .risen(filtered, size::ARRIVE)
+                            .child(list),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -209,6 +241,7 @@ impl Shell {
         &self,
         text: &'static str,
         offers: bool,
+        arrived: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -218,6 +251,7 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap(size::DIALOG_PAD)
+            .risen(arrived, size::ARRIVE)
             .child(div().text(text::SERVER_NAME).child(said("empty", text)))
             .when(offers, |this| {
                 this.child(
@@ -271,7 +305,13 @@ impl Shell {
             )
     }
 
-    fn home_row(&self, row: Row, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn home_row(
+        &self,
+        row: Row,
+        came: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let of = key(&row.id);
         let part = |what: &str| SharedString::from(format!("home-{what}-{of}"));
         let open_id = part("open");
@@ -382,6 +422,7 @@ impl Shell {
             .pr(size::HOME_ROW_GAP)
             .rounded(radius::CONTROL)
             .hover(|row| row.bg(color::RAIL))
+            .risen(came, Pixels::ZERO)
             .child(opens)
             .child(acts)
             .into_any_element()

@@ -4,11 +4,14 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    base::Selectable as _, div,
+    Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window, base::Selectable as _, div,
 };
-use mcsm_ui::{Dot, IconName, icon_button, server_tile, tokens::size};
+use mcsm_ui::{
+    Dot, IconName, Rise as _, glide, icon_button, newcomers, rail_mark, server_tile,
+    tokens::{radius, size},
+};
 
 use crate::{
     app::Page,
@@ -61,14 +64,33 @@ impl Shell {
             .focus
             .retain(|id, _| tiles.iter().any(|tile| tile.id == *id));
         self.bring_into_view(&tiles, &page, window);
+        let ids = tiles.iter().map(|tile| tile.id.clone());
+        let came = newcomers("rail-came", "servers", ids, window, cx);
+        let tile_id = |id: &Id| SharedString::from(format!("server-{}", key(id)));
+        let mark = rail_mark(match &page {
+            Page::Server(id) => Some(tile_id(id)),
+            _ => None,
+        })
+        // As round as a mark of this width can be, which a tile's own is by itself.
+        .rounded_right(size::RAIL_MARK.0 / 2.);
+        let ground = glide(
+            "rail-ground",
+            match page {
+                Page::Home => Some("home"),
+                Page::Settings => Some("settings"),
+                Page::Server(_) => None,
+            },
+        )
+        .rounded(radius::SERVER);
         let tiles: Vec<_> = tiles
             .into_iter()
             .map(|tile| {
                 let focus = self.rail.focus.entry(tile.id.clone());
                 let focus = focus.or_insert_with(|| cx.focus_handle()).clone();
                 let to = tile.id.clone();
-                server_tile(
-                    SharedString::from(format!("server-{}", key(&tile.id))),
+                let part = came.get(&tile.id).copied().unwrap_or(1.);
+                let shown = server_tile(
+                    tile_id(&tile.id),
                     first_letter(&tile.name),
                     tile.ground,
                     tile.dot.unwrap_or(Dot::Off),
@@ -76,15 +98,18 @@ impl Shell {
                     SharedString::from(format!("{}, {}", tile.name, tile.word)),
                 )
                 .unknown(tile.dot.is_none())
+                .mark(&mark)
                 .track_focus(&focus)
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.open(Page::Server(to.clone()), cx);
-                }))
+                }));
+                div().flex_none().risen(part, Pixels::ZERO).child(shown)
             })
             .collect();
         // The dot past the lower corner of a tile is not to be cut off.
         let spill = size::SERVER_DOT_PAST + size::SERVER_DOT_RING;
         div()
+            .relative()
             .w(size::RAIL)
             .h_full()
             .flex_none()
@@ -93,11 +118,13 @@ impl Shell {
             .items_center()
             .pt(size::RAIL_PAD_TOP)
             .pb(size::RAIL_PAD_BOTTOM)
+            .child(ground.clone())
             .child(
                 div().flex_none().mb(size::RAIL_HOME_BELOW - spill).child(
                     icon_button("home", IconName::House, "홈")
                         .large()
                         .selected(page == Page::Home)
+                        .mark(&ground)
                         .on_click(cx.listener(|shell, _, _, cx| shell.open(Page::Home, cx))),
                 ),
             )
@@ -114,6 +141,8 @@ impl Shell {
                     .py(spill)
                     .overflow_y_scroll()
                     .track_scroll(&self.rail.scroll)
+                    .relative()
+                    .child(mark)
                     .children(tiles),
             )
             .child(
@@ -130,6 +159,7 @@ impl Shell {
                     icon_button("settings", IconName::Settings, "설정")
                         .large()
                         .selected(page == Page::Settings)
+                        .mark(&ground)
                         .on_click(cx.listener(|shell, _, _, cx| shell.open(Page::Settings, cx))),
                 ),
             )
@@ -148,7 +178,8 @@ impl Shell {
         if now != self.rail.seen {
             let at = tiles.iter().find(|tile| Some(&tile.id) == now.as_ref());
             if let Some(tile) = at {
-                self.rail.scroll.scroll_to_item(tile.number);
+                // The mark of the chosen one comes before them.
+                self.rail.scroll.scroll_to_item(tile.number + 1);
             }
             self.rail.seen = now;
         }

@@ -1,15 +1,19 @@
 //! The button of the downloads in the rail, and the list it opens: what is fetched, what
 //! did not come to its end, and what came since the list was open last.
 
+use std::collections::HashSet;
+
 use gpui_kit::{
     AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, Role, SharedString,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::Selectable as _, div, prelude::FluentBuilder as _,
 };
 use mcsm_ui::{
-    Dot, IconName, RingState, icon_button, progress_bar, progress_ring,
+    Dot, IconName, RingState, Rise as _, coming_or_going, icon_button, newcomers, progress_bar,
+    progress_ring, reveal,
     tokens::{self, StyledText as _, color, radius, size, text},
+    usable,
 };
 
 use crate::{
@@ -26,6 +30,8 @@ pub(crate) struct Downloads {
     cancel: FocusHandle,
     /// What had the focus before.
     before: Option<FocusHandle>,
+    /// What had come when the list was closed, which it shows while it goes.
+    seen: Vec<Id>,
 }
 
 impl Downloads {
@@ -35,6 +41,7 @@ impl Downloads {
             panel: cx.focus_handle(),
             cancel: cx.focus_handle(),
             before: None,
+            seen: Vec::new(),
         }
     }
 }
@@ -126,6 +133,7 @@ impl Shell {
     fn shut_downloads(&mut self, cx: &mut Context<Self>) -> bool {
         let was_open = std::mem::take(&mut self.downloads.open);
         if was_open {
+            self.downloads.seen = self.shown(cx).fetched.clone();
             // What came was there to be seen.
             self.launcher.read(cx).desk().saw_fetched();
             cx.notify();
@@ -155,12 +163,19 @@ impl Shell {
     }
 
     /// The list, and behind it what closes it on a click elsewhere.
-    pub(crate) fn downloads_list(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if !self.downloads.open {
+    pub(crate) fn downloads_list(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let open = self.downloads.open;
+        let there = coming_or_going("downloads-part", open, window, cx);
+        if !open && there <= 0. {
             return Vec::new();
         }
         let shown = self.shown(cx);
-        let mut entries: Vec<AnyElement> = Vec::new();
+        // Each with its bar, which closes when nothing is fetched any more.
+        let mut entries = Vec::new();
         if let Some((id, bytes)) = fetching(shown) {
             let name = shown.name(id).to_string();
             let cancel = icon_button("cancel-download", IconName::X, &format!("{name} 받기 취소"))
@@ -174,25 +189,47 @@ impl Shell {
                 0 => "받는 중".to_string(),
                 _ => format!("받는 중, {}", so_far(bytes)),
             };
-            let bar = progress_bar(part(bytes), format!("{name} {how_far}").into())
-                .id("download-bar")
-                .on_raised();
-            entries.push(
-                div()
-                    .child(entry(&key(id), &name, &how_far, false).child(cancel))
-                    .child(div().mt(size::DOWNLOAD_BAR_ABOVE).child(bar))
-                    .into_any_element(),
-            );
+            let bar = (part(bytes), format!("{name} {how_far}"));
+            let line = entry(&key(id), &name, &how_far, false).child(cancel);
+            entries.push((id.clone(), line, Some(bar)));
         }
         for (id, why) in failed(shown) {
-            entries.push(entry(&key(&id), shown.name(&id), why, true).into_any_element());
+            let line = entry(&key(&id), shown.name(&id), why, true);
+            entries.push((id, line, None));
         }
-        for id in &shown.fetched {
+        let fetched = match open {
+            true => &shown.fetched,
+            false => &self.downloads.seen,
+        };
+        for id in fetched {
             let name = shown.name(id);
             if !name.is_empty() {
-                entries.push(entry(&key(id), name, "다운로드 완료", false).into_any_element());
+                let line = entry(&key(id), name, "다운로드 완료", false);
+                entries.push((id.clone(), line, None));
             }
         }
+        let ids = entries.iter().map(|(id, ..)| id.clone());
+        let came = newcomers("download-came", "downloads", ids, window, cx);
+        let mut barred = HashSet::new();
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(id, line, bar)| {
+                // One that was fetched before and is fetched again has two lines.
+                let bar = barred.insert(id.clone()).then(|| {
+                    let name = SharedString::from(format!("download-bar-{}", key(&id)));
+                    reveal(name, bar, |(part, name), _, _| {
+                        let bar = progress_bar(part, name.into())
+                            .id("download-bar")
+                            .on_raised();
+                        div().mt(size::DOWNLOAD_BAR_ABOVE).child(bar)
+                    })
+                });
+                div()
+                    .py(size::DOWNLOAD_PAD)
+                    .risen(came.get(&id).copied().unwrap_or(1.), Pixels::ZERO)
+                    .child(div().flex().flex_col().child(line).children(bar))
+            })
+            .collect();
         let backdrop = div()
             .absolute()
             .top(size::TITLE_BAR)
@@ -212,8 +249,9 @@ impl Shell {
             .test_support()
             .role(Role::Dialog)
             .aria_label("받는 파일 목록")
-            .track_focus(&self.downloads.panel)
-            .tab_group()
+            .when(open, |this| {
+                this.track_focus(&self.downloads.panel).tab_group()
+            })
             .absolute()
             .left(size::DOWNLOADS_LEFT)
             .bottom(size::DOWNLOADS_BOTTOM)
@@ -224,6 +262,11 @@ impl Shell {
             .rounded(radius::CARD)
             .bg(color::RAISED)
             .occlude()
+            // It is held by its lower edge, which is what comes up.
+            .when(there < 1., |this| {
+                this.bottom(size::DOWNLOADS_BOTTOM - size::OPENING * (1. - there))
+                    .opacity(there)
+            })
             .child(
                 div()
                     .mb(size::DOWNLOADS_TITLE_BELOW)
@@ -245,14 +288,14 @@ impl Shell {
                                 .child(said("no-downloads", "받는 것이 없습니다")),
                         )
                     })
-                    .children(
-                        entries
-                            .into_iter()
-                            .map(|entry| div().py(size::DOWNLOAD_PAD).child(entry)),
-                    ),
-            )
-            .into_any_element();
-        vec![backdrop, panel]
+                    .children(entries),
+            );
+        let panel = usable("downloads", open, panel, window, cx).into_any_element();
+        // What it was over can be pressed as soon as it goes.
+        match open {
+            true => vec![backdrop, panel],
+            false => vec![panel],
+        }
     }
 }
 
