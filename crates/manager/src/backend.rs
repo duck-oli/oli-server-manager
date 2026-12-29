@@ -1734,16 +1734,16 @@ impl CoreBackend {
         Ok(CoreBackend::new(ctx_of(paths)?, runtime))
     }
 
-    /// The same, as it is once the launcher is released.
+    /// The same, as it was before the launcher was released.
     #[cfg(test)]
-    pub(crate) fn open_released(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
+    pub(crate) fn open_unreleased(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
         let options = backup::service::Options::default();
-        Ok(CoreBackend::with(ctx_of(paths)?, runtime, options, true))
+        Ok(CoreBackend::with(ctx_of(paths)?, runtime, options, false))
     }
 
     /// The same, with these options for the backups.
     #[cfg(test)]
-    pub(crate) fn open_released_with(
+    pub(crate) fn open_with(
         paths: &Paths,
         runtime: Handle,
         options: backup::service::Options,
@@ -7235,7 +7235,10 @@ mod tests {
         };
         until("the run is noted", || last().is_some());
         assert_eq!(last(), Some(mcsm_core::plans::RunResult::SkippedOff));
-        assert!(backend.running_schedules().borrow().is_empty());
+        // It is noted a moment before it is over.
+        until("the run is over", || {
+            backend.running_schedules().borrow().is_empty()
+        });
         backend.stop_schedule("a", &id);
         assert!(gpui_kit::block_on(backend.recovered()).is_empty());
         // No run of the server has ended, so there is nothing to wait for.
