@@ -123,14 +123,10 @@ pub fn arriving<K: PartialEq + Clone + 'static>(
         what: what.clone(),
         since: None,
     });
-    let now = cx.background_executor().now();
+    // Without animations it is over at once, also if they are turned on now.
+    let now = (!cx.reduce_motion()).then(|| cx.background_executor().now());
     if state.read(cx).what != what {
-        state.update(cx, |state, _| {
-            *state = Arrived {
-                what,
-                since: Some(now),
-            }
-        });
+        state.update(cx, |state, _| *state = Arrived { what, since: now });
     }
     let since = state.read(cx).since;
     since.map_or(1., |since| way(since, window, cx))
@@ -154,7 +150,7 @@ pub fn newcomers<K: Eq + Hash + Clone + 'static>(
     cx: &mut App,
 ) -> HashMap<K, f32> {
     let of = of.into();
-    let now = cx.background_executor().now();
+    let now = (!cx.reduce_motion()).then(|| cx.background_executor().now());
     let first = Cell::new(false);
     let listed = window.use_keyed_state((id.into(), "listed"), cx, |_, _| {
         first.set(true);
@@ -168,7 +164,7 @@ pub fn newcomers<K: Eq + Hash + Clone + 'static>(
         let mut since: HashMap<K, Option<Instant>> = HashMap::new();
         for key in keys {
             let came = listed.since.get(&key).copied();
-            let came = came.unwrap_or((!stands).then_some(now));
+            let came = came.unwrap_or(now.filter(|_| !stands));
             since.insert(key, came);
         }
         (listed.of, listed.since) = (of, since.clone());
@@ -257,7 +253,10 @@ impl<T: Clone + 'static> RenderOnce for Reveal<T> {
             (kept.last.clone(), kept.height.clone(), kept.leaving.clone())
         });
         let Some(last) = last else {
-            return gpui_kit::Empty.into_any_element();
+            // Out of the column, so that it has no gap, but inside of its
+            // padding: what is not laid out at all counts as being at the
+            // corner of the column, which would then scroll by its padding.
+            return div().absolute().into_any_element();
         };
         let content = (self.build)(last, window, cx);
         // The same elements in the same places from its first frame to its
@@ -549,9 +548,16 @@ impl Element for Glide {
             position: Position::Absolute,
             ..Style::default()
         };
-        style.inset.top = px(0.).into();
-        style.inset.left = px(0.).into();
-        style.size = extent(relative(1.).into(), relative(1.).into());
+        // Elsewhere it has no size: over the padding of a list it would count
+        // as something to scroll to.
+        style.size = match self.clipped {
+            true => extent(relative(1.).into(), relative(1.).into()),
+            false => extent(px(0.).into(), px(0.).into()),
+        };
+        if self.clipped {
+            style.inset.top = px(0.).into();
+            style.inset.left = px(0.).into();
+        }
         (window.request_layout(style, None, cx), ())
     }
 

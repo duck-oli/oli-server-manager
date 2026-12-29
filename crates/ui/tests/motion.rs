@@ -10,14 +10,14 @@ use std::{
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, InputEvent as _,
     InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, Rgba, Styled as _, TestAppContext,
-    TestSupportExt as _, Window,
+    ParentElement as _, Pixels, Point, Render, Rgba, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, TestAppContext, TestSupportExt as _, Window,
     base::Root,
     div, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, Rise as _, Surface, TabItem, arriving, button, context_menu, dialog,
+    BtnStyle, IconName, Rise as _, Surface, TabItem, arriving, button, context_menu, dialog, glide,
     menu_entry, newcomers, popover, reveal, segmented, select, tabs, toast,
     tokens::{color, motion, size as sizes},
 };
@@ -607,4 +607,29 @@ fn only_a_line_that_is_new_in_a_list_fades_in(cx: &mut TestAppContext) {
     *list.borrow_mut() = ("b", vec![7, 8]);
     stage.step(cx, |window, _| window.refresh());
     assert_eq!(*seen.borrow(), [1., 1.]);
+}
+
+#[gpui_kit::test]
+fn a_closed_part_and_a_mark_give_a_list_nothing_to_scroll_to(cx: &mut TestAppContext) {
+    let scroll = ScrollHandle::new();
+    let of_list = scroll.clone();
+    let stage = open(cx, move |_, _| {
+        let mark = glide("mark", Some("one"));
+        div().h(px(400.)).flex().flex_col().child(
+            div()
+                .id("list")
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(18.))
+                .relative()
+                .overflow_y_scroll()
+                .track_scroll(&of_list)
+                .child(mark.clone())
+                .child(mark.on(true, div().h(px(50.))))
+                .child(reveal("closed", None::<()>, |(), _, _| div().h(px(50.)))),
+        )
+    });
+    let max = stage.step(cx, |_, _| scroll.max_offset());
+    assert_eq!(max, point(px(0.), px(0.)));
 }
