@@ -2618,6 +2618,34 @@ async fn a_wait_rests_while_its_page_is_not_seen() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_wait_has_no_time_while_its_page_is_not_seen() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(3)).await;
+    world.work.look(&id("oak"));
+    sleep(Duration::from_secs(60 * 60)).await;
+    let right = came(&world, "right.jar");
+    world.work.look(&id("lab"));
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
+}
+
+/// One that comes at the very end has been seen once by then, which tells nothing.
+#[tokio::test(start_paused = true)]
+async fn what_is_found_at_the_end_of_a_wait_is_looked_at_once_more() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_millis(30 * 60 * 1000 - 500)).await;
+    let right = came(&world, "right.jar");
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
+    // And there it ends.
+    let before = walks(&world);
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(walks(&world), before);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_wait_ends_with_the_window() {
     let world = by_hand().await;
     world.work.act(&id("lab"), &Act::OpenPage);

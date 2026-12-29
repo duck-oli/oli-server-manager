@@ -1706,7 +1706,8 @@ impl Inner {
                 return;
             };
             let mut others = HashSet::new();
-            let began = Instant::now();
+            // Only the time the page was seen counts.
+            let mut time = Duration::ZERO;
             let mut told_nothing = false;
             loop {
                 sleep(CAME).await;
@@ -1717,7 +1718,7 @@ impl Inner {
                     return;
                 };
                 watching = again;
-                let time = began.elapsed();
+                time += CAME;
                 let mut wrong = !told_nothing && time >= NOTHING_CAME;
                 told_nothing |= wrong;
                 for file in came {
@@ -1735,7 +1736,8 @@ impl Inner {
                     true => inner.hand(&id, number, web.sha512, HandStage::Missing),
                     false => lock(&inner.state).waits.get(&id) == Some(&number),
                 };
-                if !goes_on || time >= LOOKED_FOR {
+                // One step more: what is found at the end is seen a second time.
+                if !goes_on || time > LOOKED_FOR {
                     return;
                 }
             }
