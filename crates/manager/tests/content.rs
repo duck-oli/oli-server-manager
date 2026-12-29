@@ -3649,3 +3649,36 @@ fn the_first_search_and_the_next_page_are_told_while_they_are_fetched(cx: &mut T
     cx.run_until_parked();
     assert!(!run.has(cx, FETCHING));
 }
+
+#[gpui_kit::test]
+fn the_notice_of_what_was_done_lies_over_no_line(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.resize(cx, 940., 600.);
+    let low = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().bottom())
+    };
+    let before = low(cx, "content-card");
+    run.click(cx, "모두 업데이트");
+    assert!(run.has(cx, "3개를 업데이트했습니다"));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    let card = low(cx, "content-card");
+    assert!(card <= notice.top(), "{card:?} {notice:?}");
+
+    // The room is given back with the notice.
+    run.wait(cx, motion::TOAST + Duration::from_millis(500));
+    assert!(!run.has(cx, "3개를 업데이트했습니다"));
+    assert_eq!(low(cx, "content-card"), before);
+}
+
+#[gpui_kit::test]
+fn the_notice_lies_over_no_result_that_was_found(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.resize(cx, 940., 600.);
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.shows(cx, "BlueMap를 넣었습니다"));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    for part in ["found-list", "found-filters"] {
+        let low = run.step(cx, |window, _| window.find(part).bounds().bottom());
+        assert!(low <= notice.top(), "{part}: {low:?} {notice:?}");
+    }
+}
