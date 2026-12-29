@@ -2,9 +2,9 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AccessibleAction, AnyElement, AnyView, App, ClickEvent, Div, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, Orientation, ParentElement, Pixels,
-    RenderOnce, Rgba, Role, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled,
-    TestSupportExt as _, Toggled, Window,
+    InteractiveElement, IntoElement, KeyDownEvent, Orientation, ParentElement, Pixels, RenderOnce,
+    Rgba, Role, ScrollHandle, SharedString, Size, StatefulInteractiveElement, StyleRefinement,
+    Styled, TestSupportExt as _, Toggled, Window,
     base::{
         Button, Checkbox, CheckboxState, Selectable, Slider, SliderIndicator, SliderThumb,
         SliderTrack, Switch, TestTextExt as _, Transition, transition,
@@ -41,6 +41,25 @@ pub(crate) type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 /// Group of a control whose icon changes with the control under the mouse.
 pub(crate) const HOVER: &str = "control";
+
+/// For a choice, which has a look of its own under the mouse only while it is
+/// not the `chosen` one. Do not give it [`InteractiveElement::hover`] only then:
+/// GPUI notes whether the mouse is on an element only while the element has a
+/// hover style, and takes the colour of words from that note. A style that is
+/// taken away and given again finds the note as it was before, so the words stay
+/// bright until the mouse moves. So this gives one always, which does nothing
+/// while chosen.
+pub trait HoverUnless: InteractiveElement + Sized {
+    fn hover_unless(
+        self,
+        chosen: bool,
+        style: impl FnOnce(StyleRefinement) -> StyleRefinement,
+    ) -> Self {
+        self.hover(|plain| if chosen { plain } else { style(plain) })
+    }
+}
+
+impl<E: InteractiveElement> HoverUnless for E {}
 
 /// The focus handle of the control `id`, the same from frame to frame.
 pub fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle {
@@ -837,14 +856,11 @@ impl RenderOnce for NavItem {
             .cursor_pointer()
             .text(text::LABEL)
             .text_color(front)
-            .map(|this| {
-                if !self.selected {
-                    this.hover(|style| style.bg(color::RAIL).text_color(color::TEXT))
-                } else if mark.is_none() {
-                    this.bg(color::RAISED)
-                } else {
-                    this
-                }
+            .when(self.selected && mark.is_none(), |this| {
+                this.bg(color::RAISED)
+            })
+            .hover_unless(self.selected, |style| {
+                style.bg(color::RAIL).text_color(color::TEXT)
             })
             .child(
                 icon(self.icon, size::NAV_ICON, front)
@@ -1177,9 +1193,7 @@ impl RenderOnce for Segmented {
                     .whitespace_nowrap()
                     .text(text::LABEL)
                     .text_color(mix(color::DIM, color::TEXT, lit))
-                    .when(!selected, |this| {
-                        this.hover(|style| style.text_color(color::TEXT))
-                    })
+                    .hover_unless(selected, |style| style.text_color(color::TEXT))
                     .child(label.clone().test_text(label))
                     .children(place.mark(ix, radius::BADGE, window));
                 mark.on(selected, option)
@@ -1545,9 +1559,7 @@ impl RenderOnce for TabRow {
                     .whitespace_nowrap()
                     .text(text::LABEL)
                     .text_color(mix(color::DIM, color::TEXT, lit))
-                    .when(!is_selected, |this| {
-                        this.hover(|style| style.text_color(color::TEXT))
-                    })
+                    .hover_unless(is_selected, |style| style.text_color(color::TEXT))
                     .child(item.label.clone().test_text(item.label))
                     .children(badge);
                 mark.on(is_selected, marked_inside(tab, size::TAB_PAD))
@@ -1767,13 +1779,13 @@ impl RenderOnce for SideList {
                         .rounded(radius::CONTROL)
                         .cursor_pointer()
                         .text(text::LABEL)
-                        .map(|this| {
-                            if place.current == Some(ix) {
-                                this.text_color(color::TEXT)
-                            } else {
-                                this.text_color(color::DIM)
-                                    .hover(|style| style.bg(color::CARD).text_color(color::TEXT))
-                            }
+                        .text_color(if place.current == Some(ix) {
+                            color::TEXT
+                        } else {
+                            color::DIM
+                        })
+                        .hover_unless(place.current == Some(ix), |style| {
+                            style.bg(color::CARD).text_color(color::TEXT)
                         })
                         .child(
                             div()
@@ -2049,9 +2061,7 @@ impl RenderOnce for Chips {
                     // They wrap onto more lines, so nothing glides over them.
                     .bg(mix(color::MAIN, color::RAISED, lit))
                     .text_color(mix(color::DIM, color::TEXT, lit))
-                    .when(!selected, |this| {
-                        this.hover(|style| style.text_color(color::TEXT))
-                    })
+                    .hover_unless(selected, |style| style.text_color(color::TEXT))
                     .child(chip.label.clone().test_text(chip.label))
                     .children(place.mark(ix, radius::CHIP, window))
                     .into_any_element()
