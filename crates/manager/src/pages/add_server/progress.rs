@@ -1,9 +1,9 @@
 //! A server that is being made or added, and what became of it.
 
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    Window, div,
+    AnyElement, Context, Div, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window, div,
 };
 use mcsm_core::{
     Error,
@@ -12,7 +12,8 @@ use mcsm_core::{
     model::ServerKind,
 };
 use mcsm_ui::{
-    BtnStyle, Reveal, button, card, keyboard_scroll, progress_bar, reveal_drawn,
+    BtnStyle, Reveal, button, card, keyboard_scroll, moving_bar, progress_bar, reveal,
+    reveal_drawn,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar, with_scrollbar,
 };
@@ -160,10 +161,43 @@ fn warnings(job: &JobView) -> impl Iterator<Item = Div> {
     })
 }
 
+/// The box of the last lines an installer printed.
+fn output_box(
+    said: Vec<String>,
+    scroll: &ScrollHandle,
+    focus: &FocusHandle,
+    window: &mut Window,
+) -> impl IntoElement + use<> {
+    let lines = div()
+        .id("job-lines")
+        .test_support()
+        .max_h(size::OUTPUT_LINES)
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .flex()
+        .flex_col()
+        .p(size::FIELD_PAD)
+        .pr(size::BAR_ROOM)
+        .rounded(radius::CONTROL)
+        .bg(color::MAIN)
+        .text(text::CONSOLE)
+        .text_color(color::DIM)
+        .children(
+            said.is_empty()
+                .then(|| div().child(line("job-no-lines", "아직 설치 기록이 없습니다"))),
+        )
+        .children(said.into_iter().enumerate().map(|(ix, text_)| {
+            let id = SharedString::from(format!("job-line-{ix}"));
+            div().flex_none().child(line(id, text_))
+        }));
+    let lines = keyboard_scroll(lines, "설치 기록", radius::CONTROL, scroll, focus, window);
+    with_scrollbar(lines, "job-lines-bar", scroll, Pixels::ZERO)
+}
+
 pub(super) fn view(
     page: &mut AddServerPage,
     job: &JobView,
-    window: &mut Window,
+    _: &mut Window,
     cx: &mut Context<AddServerPage>,
 ) -> AnyElement {
     let copy = page.model.read(cx).is_copy(job.id);
@@ -206,14 +240,19 @@ pub(super) fn view(
     match &job.state {
         JobState::Active => {
             body = body.child(value("job-doing", doing(job)).text_color(color::DIM));
-            if let Some(total) = job.total.filter(|total| *total > 0) {
-                let done = job.done as f32 / total as f32;
-                let name = match job.step {
-                    Step::Copy => format!("{title} 복사하는 중"),
-                    _ => format!("{title} 받는 중"),
-                };
-                body = body.child(progress_bar(done, name.into()).id("job-bar"));
-            }
+            let bar = match job.total.filter(|total| *total > 0) {
+                Some(total) => {
+                    let done = job.done as f32 / total as f32;
+                    let name = match job.step {
+                        Step::Copy => format!("{title} 복사하는 중"),
+                        _ => format!("{title} 받는 중"),
+                    };
+                    progress_bar(done, name.into())
+                }
+                // How much there is to do is not known.
+                None => moving_bar(format!("{title} 진행").into()),
+            };
+            body = body.child(bar.id("job-bar"));
             if spigot && matches!(job.step, Step::Java | Step::Download | Step::Setup) {
                 body = body.child(caption("job-slow", SPIGOT_TAKES_LONG));
             }
@@ -331,8 +370,8 @@ pub(super) fn view(
                     }),
             ),
         );
-        if open {
-            // Only while it is shown, and on this thread: the lock is short.
+        // Only while it is shown, and on this thread: the lock is short.
+        let shown = open.then(|| {
             let output = page.model.read(cx).backend().job_output(job.id);
             // A new line brings the box to its end.
             if page.output_last.as_ref() != output.last() {
@@ -340,44 +379,20 @@ pub(super) fn view(
                 page.output_scroll.scroll_to_bottom();
             }
             let first = output.len().saturating_sub(OUTPUT_LINES);
-            let lines = div()
-                .id("job-lines")
-                .test_support()
-                .max_h(size::OUTPUT_LINES)
-                .overflow_y_scroll()
-                .track_scroll(&page.output_scroll)
-                .flex()
-                .flex_col()
-                .p(size::FIELD_PAD)
-                .pr(size::BAR_ROOM)
-                .rounded(radius::CONTROL)
-                .bg(color::MAIN)
-                .text(text::CONSOLE)
-                .text_color(color::DIM)
-                .children(
-                    output
-                        .is_empty()
-                        .then(|| div().child(line("job-no-lines", "아직 설치 기록이 없습니다"))),
-                )
-                .children(output[first..].iter().enumerate().map(|(ix, text_)| {
-                    let id = SharedString::from(format!("job-line-{ix}"));
-                    div().flex_none().child(line(id, plain_line(text_)))
-                }));
-            let lines = keyboard_scroll(
-                lines,
-                "설치 기록",
-                radius::CONTROL,
-                &page.output_scroll,
-                &page.output_focus,
-                window,
-            );
-            body = body.child(with_scrollbar(
-                lines,
-                "job-lines-bar",
-                &page.output_scroll,
-                Pixels::ZERO,
-            ));
-        }
+            let lines: Vec<String> = output[first..]
+                .iter()
+                .map(|line| plain_line(line))
+                .collect();
+            (lines, page.output_scroll.clone(), page.output_focus.clone())
+        });
+        body = body.child(
+            reveal(
+                format!("job-record-{}", job.id),
+                shown,
+                |(said, scroll, focus), window, _| output_box(said, &scroll, &focus, window),
+            )
+            .gap(size::DIALOG_GAP),
+        );
     }
 
     let view = div()

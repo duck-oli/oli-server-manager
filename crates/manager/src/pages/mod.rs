@@ -219,6 +219,11 @@ impl Pages {
         self.content.read(cx).on_worlds(cx)
     }
 
+    /// Whether the page of backups has a blue button of its own.
+    pub(crate) fn backup_has_blue(&self, cx: &App) -> bool {
+        self.backup.read(cx).has_blue(cx)
+    }
+
     pub fn title(page: Page) -> &'static str {
         match page {
             Page::Overview => overview::TITLE,

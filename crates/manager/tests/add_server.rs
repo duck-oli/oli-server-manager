@@ -2857,3 +2857,74 @@ fn an_old_java_of_mojang_is_said_below_a_card_that_scrolls(cx: &mut TestAppConte
     cx.run_until_parked();
     assert_eq!(said(cx), 2);
 }
+
+fn has_id(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
+    run.step(cx, |window, _| window.try_find(id).is_some())
+}
+
+#[gpui_kit::test]
+fn the_record_of_an_installer_opens_and_does_not_jump(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    // So small that the card is as high as what is in it.
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(420.)));
+    cx.run_until_parked();
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    // Below the record, at the foot of the card.
+    let foot = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find_by_label("만들기 취소").bounds().top()
+        })
+    };
+    let closed = foot(cx);
+    run.click(cx, "설치 기록 보기");
+    let open = foot(cx);
+    assert!(open > closed);
+    run.click(cx, "설치 기록 접기");
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let passes = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        run.step(cx, |window, _| window.refresh());
+    };
+    passes(cx, 300);
+    run.click(cx, "설치 기록 보기");
+    passes(cx, 40);
+    let between = foot(cx);
+    assert!(between > closed && between < open, "{between:?}");
+    passes(cx, 300);
+    assert_eq!(foot(cx), open);
+
+    run.click(cx, "설치 기록 접기");
+    passes(cx, 40);
+    assert!(has_id(&run, cx, "job-lines"), "it is seen going");
+    passes(cx, 200);
+    assert!(!has_id(&run, cx, "job-lines"));
+    assert_eq!(foot(cx), closed);
+}
+
+#[gpui_kit::test]
+fn a_job_of_unknown_length_has_a_moving_bar(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let mut job = run.backend.jobs_now()[0].clone();
+    job.total = None;
+    run.backend.set_jobs(vec![job.clone()]);
+    cx.run_until_parked();
+    assert!(run.has(cx, "겨울 서버 진행"));
+    assert!(has_id(&run, cx, "moving-piece"));
+
+    job.total = Some(4);
+    run.backend.set_jobs(vec![job]);
+    cx.run_until_parked();
+    assert!(!has_id(&run, cx, "moving-piece"));
+}
