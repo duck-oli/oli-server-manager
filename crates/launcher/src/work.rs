@@ -1732,6 +1732,18 @@ impl Inner {
     /// Writes how far a file by hand is, if it is still waited for by this number. What
     /// came of another file takes nothing from one that is there.
     fn hand(&self, id: &Id, number: u64, sha512: [u8; 64], stage: HandStage) -> bool {
+        self.hand_without(None, id, number, sha512, stage)
+    }
+
+    /// The same, where `gone` was looked for and is not there any more.
+    fn hand_without(
+        &self,
+        gone: Option<&PathBuf>,
+        id: &Id,
+        number: u64,
+        sha512: [u8; 64],
+        stage: HandStage,
+    ) -> bool {
         let state = lock(&self.state);
         if state.waits.get(id) != Some(&number) {
             return false;
@@ -1739,7 +1751,9 @@ impl Inner {
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 let has = of.hand.as_ref().filter(|hand| hand.sha512 == sha512);
-                let has = has.and_then(|hand| hand.stage.file());
+                let has = has
+                    .and_then(|hand| hand.stage.file())
+                    .filter(|has| Some(*has) != gone);
                 let stays = has.is_some_and(|has| match &stage {
                     HandStage::Wrong | HandStage::Missing => true,
                     HandStage::NotStored(file) => file != has,
@@ -1783,12 +1797,18 @@ impl Inner {
             let site = inner.site(&id);
             match inner.hands.take(&site, &pack, &file).await {
                 Ok(true) => {
-                    lock(&inner.state).waits.remove(&id);
-                    inner.change(|shown| {
-                        if let Some(of) = shown.of.get_mut(&id) {
-                            of.hand = None;
+                    {
+                        let mut state = lock(&inner.state);
+                        // The page can have been opened anew, for another file as well.
+                        if state.waits.get(&id) == Some(&number) {
+                            state.waits.remove(&id);
+                            inner.change(|shown| {
+                                if let Some(of) = shown.of.get_mut(&id) {
+                                    of.hand = None;
+                                }
+                            });
                         }
-                    });
+                    }
                     inner.look_at(&id);
                 }
                 failed => {
@@ -1799,20 +1819,13 @@ impl Inner {
                         Ok(_) => came.as_ref() == Some(&file),
                         _ => false,
                     };
-                    if is_gone {
-                        inner.change(|shown| {
-                            if let Some(of) = shown.of.get_mut(&id) {
-                                let it = |hand: &mut Hand| hand.stage.file() == Some(&file);
-                                of.hand.take_if(it);
-                            }
-                        });
-                    }
+                    let gone = is_gone.then_some(&file);
                     let stage = match failed {
                         _ if is_gone => HandStage::Missing,
                         Ok(_) => HandStage::Wrong,
-                        Err(_) => HandStage::NotStored(file),
+                        Err(_) => HandStage::NotStored(file.clone()),
                     };
-                    inner.hand(&id, number, sha512, stage);
+                    inner.hand_without(gone, &id, number, sha512, stage);
                 }
             }
         });

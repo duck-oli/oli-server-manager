@@ -560,9 +560,13 @@ fn a_game_a_fitting_and_a_sign_in_hold_the_update() {
     };
     let asking = Shown {
         login: Login::Asking,
+        ..idle.clone()
+    };
+    let checking = Shown {
+        login: Login::Checking,
         ..idle
     };
-    for held in [game, files, asking] {
+    for held in [game, files, asking, checking] {
         assert!(holds(&held), "{held:?}");
     }
 }
@@ -651,11 +655,12 @@ fn it_ends_for_the_new_version_only_once_nothing_holds_it(cx: &mut TestAppContex
             launcher.open(Page::Server(server.clone()), cx);
         });
     });
-    let holds: [fn(&mut Shown); 4] = [
+    let holds: [fn(&mut Shown); 5] = [
         |shown| shown.writes = 1,
         |shown| shown.playing = Some(playing()),
         |shown| shown.doing = Some(doing()),
         |shown| shown.login = Login::Asking,
+        |shown| shown.login = Login::Checking,
     ];
     for hold in holds {
         window.demo.change(|shown| {

@@ -228,7 +228,7 @@ pub fn waits_for(shown: &Shown) -> Option<&'static str> {
         Some("게임이 끝나면 업데이트합니다")
     } else if shown.doing.is_some() {
         Some("받은 뒤 업데이트합니다")
-    } else if shown.login == Login::Asking {
+    } else if matches!(shown.login, Login::Asking | Login::Checking) {
         Some("로그인이 끝나면 업데이트합니다")
     } else if shown.writes > 0 {
         Some("저장이 끝나면 업데이트합니다")
