@@ -1771,35 +1771,61 @@ async fn an_arclight_that_is_silent_to_the_prefix_is_told_without_it_in_every_wa
         asked.elapsed()
     );
     world.log(NOBODY_THERE);
-    assert_eq!(world.sent(3).await[2], "op Steve");
+    // One answer alone could be the late one to the first: both are asked again.
+    assert_eq!(world.sent(4).await[2..], ["minecraft:list", "list"]);
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(5).await[4], "op Steve");
     steve_is_op(&world);
     let back = done(op).await;
 
     let undone = world.tell_undo(&back);
-    assert_eq!(world.sent(4).await[3], "deop Steve");
+    assert_eq!(world.sent(6).await[5], "deop Steve");
     world.write(OPS, "[]");
     answer(undone).await;
 
     // Given to another number, which is taken back.
     let op = world.tell(Edit::Op(steve()));
-    assert_eq!(world.sent(5).await[4], "op Steve");
+    assert_eq!(world.sent(7).await[6], "op Steve");
     world.write(OPS, &listed(OTHER, r#","level":4"#));
-    assert_eq!(world.sent(6).await[5], "deop Steve");
+    assert_eq!(world.sent(8).await[7], "deop Steve");
     world.write(OPS, "[]");
     answer(op).await;
 
     world.log("Steve joined the game");
     world.there(&["Steve"]).await;
     let gone = world.kick("Steve", None);
-    assert_eq!(world.sent(7).await[6], "kick Steve");
+    assert_eq!(world.sent(9).await[8], "kick Steve");
     world.log("Steve left the game");
     assert_eq!(answer(gone).await, Told::Done(None));
 
     let banned = world.ban_with_ip(steve(), None);
-    assert_eq!(world.sent(9).await[7..], ["ban-ip Steve", "ban Steve"]);
+    assert_eq!(world.sent(11).await[9..], ["ban-ip Steve", "ban Steve"]);
     world.write(BANNED, &listed(STEVE, ""));
     world.write(BANNED_IPS, r#"[{"ip": "10.0.0.7"}]"#);
     done(banned).await;
+}
+
+// The answer to the first question comes just after its time, and that to the
+// second not soon after it.
+#[tokio::test]
+async fn one_late_answer_does_not_make_an_arclight_one_of_bare_commands() {
+    let world = arclight().await;
+    let op = world.tell(Edit::Op(steve()));
+    assert_eq!(world.sent(2).await, ["minecraft:list", "list"]);
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(3).await[2], "minecraft:list");
+    // It has caught up and answers the prefix: nothing is kept of either.
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(4).await[3], "minecraft:op Steve");
+    steve_is_op(&world);
+    done(op).await;
+
+    let allow = world.tell(Edit::Allow(steve()));
+    assert_eq!(world.sent(5).await[4], "minecraft:list");
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(6).await[5], "minecraft:whitelist add Steve");
+    world.write(WHITELIST, &listed(STEVE, ""));
+    done(allow).await;
 }
 
 #[tokio::test]

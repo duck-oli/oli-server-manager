@@ -399,32 +399,45 @@ impl Asking<'_> {
     /// before a command: some drop such a command without a word. To be done
     /// before what is to be sent is looked at, as it takes a while.
     ///
-    /// Where neither asking is answered nothing is known: the prefix is used as
-    /// elsewhere, and the next one to need it asks again.
+    /// Where nothing sure comes of it, the prefix is used as elsewhere, and the
+    /// next one to need it asks again.
     async fn find_prefix(&mut self) -> Result<()> {
         let is_known = matches!(self.turn.prefix, Some((run, _)) if run == self.run);
         if self.kind != ServerKind::Arclight || is_known || self.has_asked {
             return Ok(());
         }
         self.has_asked = true;
+        let takes = match self.ask_both().await? {
+            None => true,
+            Some(0) => return Ok(()),
+            // One answer alone can be the late one to the first question: that
+            // only the bare command is taken has to come out twice.
+            Some(1) => match self.ask_both().await? {
+                Some(1) => false,
+                _ => return Ok(()),
+            },
+            // One that only hung answers both.
+            Some(_) => true,
+        };
+        self.turn.prefix = Some((self.run, takes));
+        Ok(())
+    }
+
+    /// Asks `list` with the prefix, and without it if that is not answered in
+    /// its time. `None` if it was; else how many answers came after the second
+    /// question, which do not tell which one they are to.
+    async fn ask_both(&self) -> Result<Option<usize>> {
         let mut lines = self.supervisor.console(self.id).1;
         let send = |command| {
             self.supervisor
                 .send_while_running(self.id, self.run, command)
         };
         send("minecraft:list")?;
-        let takes = if self.answers(&mut lines, 1).await > 0 {
-            true
-        } else {
-            send("list")?;
-            // One that only hung answers the first as well.
-            match self.answers(&mut lines, 2).await {
-                0 => return Ok(()),
-                answers => answers > 1,
-            }
-        };
-        self.turn.prefix = Some((self.run, takes));
-        Ok(())
+        if self.answers(&mut lines, 1).await > 0 {
+            return Ok(None);
+        }
+        send("list")?;
+        Ok(Some(self.answers(&mut lines, 2).await))
     }
 
     /// How many answers to `list` come within a while, up to `most`.
