@@ -1,7 +1,7 @@
 //! The console of a server: the last lines it printed, and what they say.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use tokio::sync::broadcast;
@@ -29,7 +29,8 @@ pub(super) struct Console {
 }
 
 struct Kept {
-    lines: VecDeque<ConsoleLine>,
+    /// Shared, so that whoever reads them all takes no text under the lock.
+    lines: VecDeque<Arc<ConsoleLine>>,
     next: u64,
     /// Of the last line the server printed.
     level: Level,
@@ -49,6 +50,15 @@ impl Console {
 
     /// The lines there are, and the ones that follow them.
     pub(super) fn read(&self) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
+        let (lines, new) = self.held();
+        // The texts are copied once the lock is let go of: a server prints on
+        // meanwhile.
+        let lines = lines.iter().map(|line| ConsoleLine::clone(line)).collect();
+        (lines, new)
+    }
+
+    /// The lines themselves, and the ones that follow them.
+    fn held(&self) -> (Vec<Arc<ConsoleLine>>, broadcast::Receiver<ConsoleLine>) {
         // Under the lock, so that no line is missing or there twice.
         let kept = self.lock();
         let lines = kept.lines.iter().cloned().collect();
@@ -86,7 +96,7 @@ impl Console {
         if kept.lines.len() == MAX_LINES {
             kept.lines.pop_front();
         }
-        kept.lines.push_back(line.clone());
+        kept.lines.push_back(Arc::new(line.clone()));
         // Never waits, and no one may be listening.
         let _ = self.listeners.send(line);
     }
@@ -94,5 +104,37 @@ impl Console {
     fn lock(&self) -> MutexGuard<'_, Kept> {
         // Whole whatever a panic interrupts.
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_all_lines_copies_no_text_under_the_lock() {
+        let console = Console::new();
+        for n in 0..MAX_LINES + 10 {
+            console.printed(format!("line {n}"));
+        }
+        let (held, _) = console.held();
+        let kept = console.lock();
+        assert_eq!(held.len(), MAX_LINES);
+        // What the lock gave out is what is kept, not a copy of it.
+        let same = held.iter().zip(&kept.lines);
+        assert!(same.clone().all(|(held, kept)| Arc::ptr_eq(held, kept)));
+        drop(kept);
+
+        let (lines, mut new) = console.read();
+        assert_eq!(lines.first().map(|line| line.seq), Some(11));
+        assert_eq!(
+            lines.last().map(|line| line.text.as_str()),
+            Some("line 5009")
+        );
+        console.printed("next".to_string());
+        assert_eq!(
+            new.try_recv().map(|line| line.seq).ok(),
+            Some(MAX_LINES as u64 + 11)
+        );
     }
 }
