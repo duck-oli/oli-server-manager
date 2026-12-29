@@ -2959,6 +2959,8 @@ async fn an_answer_after_the_end_does_not_count() {
     let (world, ended) = World::held_with(Step::Ended, options).await;
     let port = free_port();
     let dir = world.add_with("a", "--silent", port);
+    // The drive is asked at each look, for who looks at the room.
+    world.supervisor.look_at_room(Some("a"));
     world.start("a").await.unwrap();
     pid(&dir).await;
     let mut answering = Answering::held_at(port);
@@ -3281,6 +3283,7 @@ async fn a_slow_pace_leaves_the_drive_at_its_own() {
     world.add_with("a", "", 0);
     let seen = world.supervisor.overview("a");
     world.supervisor.look_at(Some("a"));
+    world.supervisor.look_at_room(Some("a"));
     world.run("a").await;
     until_counted(&drives, 20).await;
     // What the server uses was read once, to begin from.
@@ -3713,6 +3716,53 @@ async fn watchers_are_told_of_changes_only() {
     world.free_mb.store(5, Ordering::SeqCst);
     let told = tokio::time::timeout(PATIENCE, overview.changed()).await;
     told.unwrap().unwrap();
+}
+
+/// The room of a drive is asked for the one server whose room is looked at, and for
+/// no other, however many run on it.
+#[tokio::test]
+async fn a_drive_is_asked_only_for_the_server_whose_room_is_looked_at() {
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let asks = asked.clone();
+    let world = World::with(Options {
+        free_disk: Arc::new(move |dir| {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            asks.lock().unwrap().push(name);
+            Some(7)
+        }),
+        ..quick()
+    })
+    .await;
+    let mut seen = Vec::new();
+    for id in ["a", "b", "c"] {
+        world.add_with(id, "", 0);
+        world.run(id).await;
+        seen.push(world.supervisor.overview(id));
+    }
+    // Seen on another page, and in the tray.
+    world.supervisor.look_at(Some("a"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    world.supervisor.look_at(None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*asked.lock().unwrap(), [""; 0]);
+    assert_eq!(seen[1].borrow().space.drive_free, None);
+
+    world.supervisor.look_at_room(Some("b"));
+    world.seen("b", |now| now.space.drive_free == Some(7)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    world.supervisor.look_at_room(None);
+    // What is under way ends.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let so_far = asked.lock().unwrap().clone();
+    assert!(
+        so_far.len() > 3 && so_far.iter().all(|of| of == "b"),
+        "{so_far:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(asked.lock().unwrap().len(), so_far.len());
+    // What was known last stays.
+    assert_eq!(seen[1].borrow().space.drive_free, Some(7));
+    assert_eq!(seen[0].borrow().space.drive_free, None);
 }
 
 #[tokio::test]

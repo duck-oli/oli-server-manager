@@ -3,7 +3,9 @@
 //!
 //! Each server that runs or is looked at has a thread of its own for that, so that
 //! one that does not answer, or whose drive hangs, holds up no other. It ends when
-//! there is no more need for it, or with the supervisor.
+//! there is no more need for it, or with the supervisor. What it asks a server or
+//! a drive, which can take long, it has asked by the few threads all servers
+//! share ([`Asks`]).
 //!
 //! The thread keeps two times. What a process uses is read at the pace the user
 //! chose if they look at that server, and else at one of its own. All else, which
@@ -15,9 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
+use super::asks::Asks;
 use super::counter::count;
 use super::log::LogEvent;
 use super::preflight::AtStart;
@@ -672,18 +674,21 @@ fn keep_looking(slot: &Arc<Slot>) {
         // they come, if what is known is old, and then at its own pace.
         let shows = shared.shows_room(&slot.id);
         let opened = shows.is_some() && std::mem::replace(&mut shown, shows) != shows;
-        let counts = shows.is_some() && (opened || looks);
-        if counts && meter.is_count_due(shared.count_interval, opened) {
-            count(slot);
+        if shows.is_some() && (opened || looks) {
+            if meter.is_count_due(shared.count_interval, opened) {
+                count(slot);
+            }
+            // Nor is the drive asked for anyone else: one server is looked at so,
+            // which is one question for a drive however many servers are on it.
+            if let Some(dir) = dir {
+                ask_drive(slot, dir);
+            }
         }
         if looks {
             looked = Some(Instant::now());
             known = process.cloned();
 
             meter.has_memory(memory.unwrap_or_else(|| (shared.free_memory_mb)()));
-            if let Some(dir) = dir {
-                ask_drive(slot, dir);
-            }
 
             if is_other {
                 asking = Arc::default();
@@ -694,7 +699,7 @@ fn keep_looking(slot: &Arc<Slot>) {
                 // One that is slow to answer does not hold up what is read of it.
                 let (of, process, address) = (slot.clone(), process.clone(), *address);
                 let is_asking = asking.clone();
-                let asks = spawn(format!("ask {}", slot.id), move || {
+                let asks = shared.asks.ask(move || {
                     ask_who_is_there(&of, &process, address);
                     is_asking.store(false, Ordering::SeqCst);
                 });
@@ -722,7 +727,7 @@ fn ask_drive(slot: &Arc<Slot>, dir: PathBuf) {
         return;
     }
     let of = slot.clone();
-    let asks = spawn(format!("drive of {}", slot.id), move || {
+    let asks = slot.shared.asks.ask(move || {
         let free = (of.shared.free_disk)(&dir);
         of.meter.asking_drive.store(false, Ordering::SeqCst);
         of.meter.has_drive(free);
@@ -734,7 +739,7 @@ fn ask_drive(slot: &Arc<Slot>, dir: PathBuf) {
 
 fn ask_who_is_there(slot: &Slot, process: &Arc<Process>, address: SocketAddr) {
     let listened = slot.starts_at(process, address);
-    let Some(answer) = while_there(process, || ask(&mut None, address)) else {
+    let Some(answer) = while_there(process, || ask(&slot.shared.asks, address)) else {
         return;
     };
     slot.meter.answered(process, answer.clone().flatten());
@@ -793,16 +798,11 @@ impl Look {
     }
 }
 
-/// Asks the server that listens at `address` who is there, in this thread. `None` if
-/// it does not answer, and in it if the answer does not say who.
-pub(super) fn ask(runtime: &mut Option<Runtime>, address: SocketAddr) -> Option<Option<Players>> {
-    if runtime.is_none() {
-        let mut builder = tokio::runtime::Builder::new_current_thread();
-        *runtime = builder.enable_all().build().ok();
-    }
+/// Asks the server that listens at `address` who is there, and waits for it in this
+/// thread. `None` if it does not answer, and in it if the answer does not say who.
+pub(super) fn ask(asks: &Asks, address: SocketAddr) -> Option<Option<Players>> {
     // Why there is no answer does not matter, and it says nothing of the server.
-    let answer = ping::answer(reachable(address));
-    runtime.as_ref()?.block_on(answer).ok()
+    asks.wait_for(ping::answer(reachable(address)))?.ok()
 }
 
 /// Where someone on this PC reaches a server that listens at `address`.

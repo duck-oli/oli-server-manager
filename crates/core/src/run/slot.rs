@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+use super::asks::Asks;
 use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
 use super::counter::Counter;
@@ -81,6 +82,8 @@ pub(super) struct Shared {
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
     pub(super) counter: Counter,
+    /// Where servers and drives are asked.
+    pub(super) asks: Asks,
     pub(super) ends: Ends,
     /// Whether the supervisor is gone, and nothing is to be looked at any more.
     pub(super) over: AtomicBool,
@@ -113,6 +116,7 @@ impl Shared {
             on_step: options.on_step,
             store,
             counter: Counter::default(),
+            asks: Asks::default(),
             ends,
             over: AtomicBool::new(false),
             claims: Mutex::default(),
@@ -644,7 +648,6 @@ impl Slot {
     fn keep_time(&self, process: &Arc<Process>, address: Option<SocketAddr>) {
         let mut next_look = Instant::now();
         let mut next_write = Instant::now() + RECORD_POLL;
-        let mut runtime = None;
         let mut phase = self.lock();
         while let Phase::Live(live) = &*phase
             && Arc::ptr_eq(&live.process, process)
@@ -676,7 +679,7 @@ impl Slot {
                         let listens = self.starts_at(process, address);
                         if listens {
                             let answered =
-                                self.meter.answers() && ask(&mut runtime, address).is_some();
+                                self.meter.answers() && ask(&self.shared.asks, address).is_some();
                             self.look_if_ready(process, address, answered);
                         }
                         next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };
