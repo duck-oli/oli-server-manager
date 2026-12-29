@@ -3247,16 +3247,10 @@ fn it_is_no_longer_looked_when_the_page_is_left_or_after_half_an_hour(cx: &mut T
     run.click(cx, "목록으로");
     assert_eq!(run.backend.watching(), 0);
 
-    // To Modrinth.
+    // To another page, and back.
     run.click(cx, "플러그인 찾기");
     run.click(cx, "CurseForge");
     assert!(!run.shows(cx, "a.jar"), "no name is kept of what was seen");
-    run.click(cx, "CurseForge 열기");
-    run.click(cx, "Modrinth");
-    assert_eq!(run.backend.watching(), 0);
-
-    // To another page, and back.
-    run.click(cx, "CurseForge");
     run.click(cx, "CurseForge 열기");
     run.came(cx, &["a.jar"]);
     run.click(cx, "현황");
@@ -3613,6 +3607,23 @@ fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn on_the_worlds_the_blue_button_is_the_one_that_starts_the_server(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    run.worlds_tab(cx);
+    // The tab has none of its own.
+    let blue = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            ["켜기", "월드 넣기"].map(|name| common::is_blue(window, name))
+        })
+    };
+    assert_eq!(blue(cx), [true, false]);
+    run.click(cx, "플러그인");
+    assert!(!run.step(cx, |window, _| common::is_blue(window, "켜기")));
+}
+
+#[gpui_kit::test]
 fn the_source_switch_stands_at_the_same_place_on_the_page_of_modpacks(cx: &mut TestAppContext) {
     let run = finding(cx);
     let place = |cx: &mut TestAppContext| {
@@ -3735,4 +3746,75 @@ fn the_name_of_a_result_opens_its_page_and_adds_nothing(cx: &mut TestAppContext)
         Some("https://modrinth.com/plugin/viaversion")
     );
     assert!(run.changes().is_empty());
+}
+
+#[gpui_kit::test]
+fn nothing_found_can_be_chosen_once_other_words_stand_in_the_field(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let field = "플러그인 이름으로 찾기";
+    run.type_into(cx, field, "blue");
+    // Before the search of these words is made.
+    assert_eq!(run.searched().text, "");
+    assert!(run.disabled(cx, "BlueMap 넣기"));
+    run.click(cx, "BlueMap 넣기");
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "enter");
+    assert!(run.changes().is_empty());
+
+    // The words that were searched stand there again: none.
+    run.step(cx, |window, cx| {
+        let id = window.find_by_label(field).path().last().unwrap().clone();
+        window.click(id, cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+    assert_eq!(run.searched().text, "");
+    assert!(!run.disabled(cx, "BlueMap 넣기"));
+
+    // An answer of words that are gone by then opens nothing.
+    run.backend.hold_content_searches();
+    run.type_into(cx, field, "blue");
+    run.wait(cx, Duration::from_millis(400));
+    run.type_into(cx, field, "bluemap");
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(run.disabled(cx, "BlueMap 넣기"));
+    run.wait(cx, Duration::from_millis(400));
+    assert!(!run.disabled(cx, "BlueMap 넣기"));
+}
+
+#[gpui_kit::test]
+fn what_curseforge_has_going_stays_while_modrinth_is_looked_at(cx: &mut TestAppContext) {
+    let minutes = |m: u64| Duration::from_secs(m * 60);
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar"]);
+    run.click(cx, "Modrinth");
+    assert_eq!(run.backend.watching(), 1);
+    assert!(!run.has(cx, "a.jar 넣기"));
+    // What comes meanwhile is seen too.
+    run.came(cx, &["a.jar", "b.jar"]);
+    run.click(cx, "CurseForge");
+    assert!(run.has(cx, "a.jar 넣기") && run.has(cx, "b.jar 넣기"));
+    assert_eq!(run.backend.watches_begun(), 1);
+
+    // The time ends as before, and what came stays.
+    run.click(cx, "Modrinth");
+    run.wait(cx, minutes(30));
+    assert_eq!(run.backend.watching(), 0);
+    // A file that is deleted meanwhile is not offered on the way back.
+    run.backend.remove_download("b.jar");
+    run.click(cx, "CurseForge");
+    assert!(run.has(cx, "a.jar 넣기"));
+    assert!(!run.has(cx, "b.jar 넣기"));
+
+    // Leaving the page ends all of it, whichever side is in front.
+    run.click(cx, "CurseForge 열기");
+    run.click(cx, "Modrinth");
+    run.click(cx, "현황");
+    assert_eq!(run.backend.watching(), 0);
+    run.click(cx, "콘텐츠");
+    run.click(cx, "CurseForge");
+    assert!(!run.has(cx, "a.jar 넣기"));
 }

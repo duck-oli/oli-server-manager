@@ -445,7 +445,7 @@ impl ContentPage {
         self.tab(cx).and_then(text::kind_of_tab)
     }
 
-    fn on_worlds(&self, cx: &App) -> bool {
+    pub(super) fn on_worlds(&self, cx: &App) -> bool {
         self.shown && self.tab(cx) == Some(Tab::Worlds)
     }
 
