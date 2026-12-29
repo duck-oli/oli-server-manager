@@ -35,7 +35,7 @@ const MARKUP = HTML.replace(SCRIPT, '').replace(STYLE, '');
 const hashOf = (letters) => new URL(EXAMPLES.page + letters).hash;
 
 /** The page as it is opened with `hash`. */
-function open(hash, { userAgent = PC, maxTouchPoints = 0 } = {}) {
+function open(hash, { userAgent = PC, maxTouchPoints = 0, clipboard = 'takes' } = {}) {
   const elements = {};
   for (const [, before, id, after, text] of MARKUP.matchAll(/<\w+([^<>]*?) id="([^"]+)"([^<>]*)>([^<]*)/g)) {
     const attributes = before + after;
@@ -61,6 +61,7 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0 } = {}) {
   const listen = (name, listener) => (listeners[name] ??= []).push(listener);
   const log = (...said) => page.logged.push(said);
   const document = {
+    body: { className: '' },
     title: /<title>([^<]*)<\/title>/.exec(HTML)[1],
     getElementById: (id) => elements[id] ?? null,
     get visibilityState() {
@@ -82,12 +83,17 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0 } = {}) {
     navigator: {
       userAgent,
       maxTouchPoints,
-      clipboard: {
-        writeText: (text) => {
-          page.copied.push(text);
-          return Promise.resolve();
-        },
-      },
+      // None where the browser has no way to it.
+      clipboard:
+        clipboard === 'none'
+          ? undefined
+          : {
+              writeText: (text) => {
+                if (clipboard === 'refuses') return Promise.reject(new Error('NotAllowedError'));
+                page.copied.push(text);
+                return Promise.resolve();
+              },
+            },
     },
     console: { log, info: log, warn: log, error: log, debug: log },
     addEventListener: listen,
@@ -119,10 +125,14 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0 } = {}) {
     copy: page.shows('copy'),
     blue: ['get', 'open', 'copy'].filter((id) => page.shows(id) && elements[id].className === 'main'),
   });
+  page.body = document.body;
   page.written = () => [document.title, ...Object.values(elements).flatMap((one) => [one.textContent, one.className])];
   page.fire('DOMContentLoaded');
   return page;
 }
+
+/** All that a press set going has been done. */
+const settled = () => new Promise((done) => setImmediate(done));
 
 const GOOD = EXAMPLES.good[1];
 const INVITED = '마인크래프트 서버에 초대받았습니다';
@@ -191,7 +201,7 @@ test('what stands after # is written nowhere but into the address of the launche
   }
   page.wait(2500);
   page.click('copy');
-  await Promise.resolve();
+  await settled();
   nowhere();
   assert.deepEqual(page.went, [SETUP, EXAMPLES.scheme + GOOD]);
 });
@@ -222,7 +232,7 @@ test('the link can be copied where the page is still in front 2.5 s after [열�
   page.wait(1);
   assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['open'] });
   page.click('copy');
-  await Promise.resolve();
+  await settled();
   // The link as the manager writes it, which the [+] of the launcher takes.
   assert.deepEqual(page.copied, [EXAMPLES.page + GOOD]);
   assert.equal(page.elements.copy.textContent, '복사했습니다');
@@ -237,6 +247,53 @@ test('where the launcher or a question of the browser took the front, nothing is
   page.wait(2500);
   assert.equal(page.says().words, ALLOW);
   assert.equal(page.says().copy, false);
+});
+
+test('back in front after [열기], however late, the page offers the link to copy', () => {
+  const page = open(hashOf(GOOD));
+  // Nothing was asked for yet.
+  page.fire('focus');
+  assert.equal(page.says().words, '');
+  page.click('open');
+  page.inFront = false;
+  page.fire('visibilitychange');
+  page.wait(1000);
+  page.inFront = true;
+  page.fire('focus');
+  assert.equal(page.says().words, ALLOW, 'a launcher may still be starting');
+  page.inFront = false;
+  page.wait(60_000);
+  assert.equal(page.says().words, ALLOW);
+  for (const event of ['focus', 'visibilitychange']) {
+    page.fire(event);
+    assert.equal(page.says().words, ALLOW, `${event} while another has the front`);
+  }
+  page.inFront = true;
+  page.fire('focus');
+  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['open'] });
+});
+
+test('coming back to the page says nothing once [받기] was pressed after', () => {
+  const page = open(hashOf(GOOD));
+  page.click('open');
+  page.inFront = false;
+  page.wait(2500);
+  page.click('get');
+  page.inFront = true;
+  page.fire('focus');
+  assert.equal(page.says().words, '설치가 끝나면 [열기]를 누르세요');
+});
+
+test('a copy that is refused says so', async () => {
+  for (const clipboard of ['refuses', 'none']) {
+    const page = open(hashOf(GOOD), { userAgent: PHONES[0][0], clipboard });
+    page.click('copy');
+    await settled();
+    assert.equal(page.elements.copy.textContent, '복사하지 못했습니다.', clipboard);
+    assert.deepEqual(page.logged, []);
+    page.wait(2000);
+    assert.equal(page.elements.copy.textContent, '링크 복사');
+  }
 });
 
 test('only the last press is waited for', () => {
@@ -258,11 +315,18 @@ test('a phone is told to open it on a PC, and can copy the link', async () => {
   for (const [userAgent, maxTouchPoints] of PHONES) {
     const page = open(hashOf(GOOD), { userAgent, maxTouchPoints });
     assert.deepEqual(page.says(), { title: 'PC에서 열어 주세요', words: '', steps: false, copy: true, blue: ['copy'] }, userAgent);
+    assert.equal(page.body.className, 'narrow');
     page.click('copy');
-    await Promise.resolve();
+    await settled();
     assert.deepEqual(page.copied, [EXAMPLES.page + GOOD]);
     assert.deepEqual(page.went, []);
   }
+});
+
+test('only a phone has the narrow page of the draft', () => {
+  assert.match(STYLE, /\.narrow main,\.narrow footer\{max-width:360px;margin:0 auto\}/);
+  for (const hash of [hashOf(GOOD), '#no']) assert.equal(open(hash).body.className, '');
+  assert.equal(open('#no', { userAgent: PHONES[0][0] }).body.className, '');
 });
 
 test('another link put into the same tab is the one that is opened', () => {

@@ -8,9 +8,12 @@
 ; launcher. `oli-launcher:` is registered for this user, by which the page of a link
 ; opens the launcher, and goes with it.
 ;
-; The removal asks what goes with the launcher. Without windows all of it stays. To try
-; it out beside the real one, give another /DAppId, /DAppName and /DSetupName. Such a
-; one leaves `oli-launcher:` alone, but its removal asks about the same folder.
+; The removal asks what goes with the launcher. Without windows all of it stays.
+;
+; To try it out beside the real one, give another /DAppId. Such a trial setup has a
+; name and a program folder of its own, leaves `oli-launcher:` alone, starts nothing
+; at its end, and its removal takes the program only: the launcher's folder is the real
+; one's, which it never touches.
 
 #ifndef Version
   #error Give the version: /DVersion=0.1.0
@@ -29,6 +32,10 @@
 #endif
 #ifndef AppName
   #define AppName "oli launcher"
+#endif
+#ifdef TryOut
+  ; Whatever was given: the program folder and the shortcuts go by this name.
+  #define AppName AppName + " trial"
 #endif
 #ifndef SetupName
   #define SetupName "oli-launcher-setup"
@@ -98,11 +105,17 @@ Root: HKCU; Subkey: "Software\Classes\oli-launcher\shell\open\command"; ValueTyp
 #endif
 
 [Run]
+#ifndef TryOut
 Filename: "{app}\{#ExeName}"; Description: "런처 켜기"; Flags: nowait postinstall skipifsilent
+#endif
 
+; All of it is the removal's questions about the launcher's folder.
+#ifndef TryOut
 [Code]
 var
   RemoveDownloads, RemoveRecords, RemoveGames: Boolean;
+  { Something that was chosen is still there. }
+  Left: Boolean;
 
 { Removing }
 
@@ -227,17 +240,26 @@ begin
   Result := ExpandConstant('{localappdata}\oli-launcher');
 end;
 
-{ Removes one folder of the launcher's. }
+{ Removes one folder of the launcher's. What is held or linked stays. }
 procedure Gone(Name: String);
+var
+  Path: String;
 begin
+  Path := Data() + '\' + Name;
   if not IsLink(Data()) then
-    Clear(Data() + '\' + Name);
+    Clear(Path);
+  if FileExists(Path) or DirExists(Path) then
+    Left := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep <> usPostUninstall then
     exit;
+  { Nothing chosen, as in a silent removal: the folder stays as it is, also an empty one. }
+  if not (RemoveDownloads or RemoveRecords or RemoveGames) then
+    exit;
+  Left := False;
   if RemoveDownloads then Gone('minecraft');
   if RemoveDownloads then Gone('java');
   if RemoveDownloads then Gone('cache');
@@ -248,4 +270,7 @@ begin
   { Only if nothing is left in it. }
   if not IsLink(Data()) then
     RemoveDir(Data());
+  if Left then
+    SuppressibleMsgBox('일부를 지우지 못했습니다.' + #13#10 + '%LOCALAPPDATA%\oli-launcher', mbInformation, MB_OK, IDOK);
 end;
+#endif

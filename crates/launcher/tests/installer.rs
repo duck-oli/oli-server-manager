@@ -21,6 +21,79 @@ fn section<'a>(script: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// What the preprocessor leaves of the script for the real setup, or for a trial
+/// one. Only `TryOut` tells the two apart; the other blocks are taken as they stand.
+fn seen(script: &str, trial: bool) -> String {
+    let mut open = Vec::new();
+    let mut left = String::new();
+    for line in script.lines() {
+        let word = line.trim_start();
+        if let Some(name) = word.strip_prefix("#ifdef ") {
+            open.push(name != "TryOut" || trial);
+        } else if let Some(name) = word.strip_prefix("#ifndef ") {
+            open.push(name != "TryOut" || !trial);
+        } else if word.starts_with("#endif") {
+            open.pop();
+        } else if open.iter().all(|&kept| kept) {
+            left.push_str(line);
+            left.push('\n');
+        }
+    }
+    left
+}
+
+#[test]
+fn a_trial_setup_stands_beside_the_real_one_and_leaves_its_data_alone() {
+    let script = script();
+    let (real, trial) = (seen(&script, false), seen(&script, true));
+    // A name of its own, whatever was given: its program folder and shortcuts go by it.
+    let own = r#"#define AppName AppName + " trial""#;
+    let named = |script: &str| script.lines().any(|line| line.trim() == own);
+    assert!(named(&trial) && !named(&real));
+    let folder = r"DefaultDirName={autopf}\{#AppName}";
+    assert!(section(&trial, "Setup").contains(&folder));
+    // It takes no links, starts nothing, and its removal has no code to run.
+    for name in ["Registry", "Run", "Code"] {
+        assert!(!section(&real, name).is_empty(), "{name}");
+        let left = section(&trial, name);
+        assert!(left.is_empty(), "{name}: {left:#?}");
+    }
+}
+
+#[test]
+fn what_was_chosen_and_is_still_there_is_said_once_at_the_end() {
+    let script = script();
+    let code = section(&script, "Code");
+    let words: Vec<usize> = (0..code.len())
+        .filter(|&at| code[at].contains("일부를 지우지 못했습니다."))
+        .collect();
+    let [said] = words[..] else {
+        panic!("{words:?}");
+    };
+    let folder = r"+ #13#10 + '%LOCALAPPDATA%\oli-launcher'";
+    assert!(code[said].contains(folder), "{}", code[said]);
+    assert_eq!(code[said - 1], "if Left then");
+    let last = code.iter().rposition(|line| line.contains(" then Gone('"));
+    assert!(last.unwrap() < said);
+    // Whatever of a chosen folder is still there counts.
+    let check = "if FileExists(Path) or DirExists(Path) then";
+    let at = code.iter().position(|line| *line == check).unwrap();
+    assert_eq!(code[at + 1], "Left := True;");
+}
+
+#[test]
+fn where_nothing_is_chosen_the_data_folder_stays_as_it_is() {
+    let script = script();
+    let code = section(&script, "Code");
+    let guard = "if not (RemoveDownloads or RemoveRecords or RemoveGames) then";
+    let at = code.iter().position(|line| *line == guard).unwrap();
+    assert_eq!(code[at + 1], "exit;");
+    let first = code
+        .iter()
+        .position(|line| line.contains(" then Gone('") || line.contains("RemoveDir(Data())"));
+    assert!(at < first.unwrap());
+}
+
 #[test]
 fn setup_waits_for_a_launcher_that_runs_and_asks_for_no_rights() {
     let script = script();
