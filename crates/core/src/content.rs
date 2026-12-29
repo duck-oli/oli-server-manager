@@ -472,6 +472,8 @@ pub struct Contents {
     /// Held while a record is written or removed, so that a late write does not
     /// put an older one in the place of a newer.
     writing: Mutex<()>,
+    /// Held while the file of an old modpack is had to read what it is for.
+    reading_packs: tokio::sync::Mutex<()>,
     changed: watch::Sender<u64>,
 }
 
@@ -566,6 +568,7 @@ impl Contents {
             icons: Arc::default(),
             servers: Mutex::default(),
             writing: Mutex::default(),
+            reading_packs: tokio::sync::Mutex::default(),
             changed: watch::Sender::new(0),
         })
     }
