@@ -38,10 +38,10 @@ use mcsm_ui::{
     close_toast, context_menu,
     controls::Btn,
     dialog, focus_mark, icon_button, keyed_focus, layer_open, menu_entry, reveal, switch,
-    tabs as tab_row, toast,
+    tabs as tab_row, toast, toast_up,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
-    toast_up, turning, with_scrollbar,
+    turning, with_scrollbar,
 };
 
 use crate::{

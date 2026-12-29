@@ -8,11 +8,11 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Task, TestSupportExt as _, UniformListScrollHandle, Window, base::Button, div, img,
-    prelude::FluentBuilder as _, uniform_list,
+    AnyElement, App, Context, EventEmitter, FocusHandle, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Task, TestSupportExt as _, UniformListScrollHandle, Window, base::Button,
+    div, img, prelude::FluentBuilder as _, uniform_list,
 };
 use mcsm_core::{
     Error,
@@ -623,12 +623,12 @@ impl Results {
 impl Results {
     /// Says that more is being fetched, or that another search is under way.
     fn asked_line(&self) -> impl IntoElement + use<> {
-        let words = self.asking.then(|| {
-            match self.renewing || self.hits.is_empty() {
+        let words = self
+            .asking
+            .then(|| match self.renewing || self.hits.is_empty() {
                 true => "찾는 중",
                 false => "더 가져오는 중",
-            }
-        });
+            });
         reveal("found-asking", words, |words, _, _| {
             div()
                 .flex()

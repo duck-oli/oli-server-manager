@@ -1078,9 +1078,10 @@ impl ContentPage {
             let page = cx.entity().downgrade();
             question = question
                 .body(|_, _| {
-                    div()
-                        .text_color(color::DIM)
-                        .child(line("pack-older-kept", "이전 업데이트에서 보관한 파일도 함께 보냅니다."))
+                    div().text_color(color::DIM).child(line(
+                        "pack-older-kept",
+                        "이전 업데이트에서 보관한 파일도 함께 보냅니다.",
+                    ))
                 })
                 .aside(
                     "지울 파일 보기",

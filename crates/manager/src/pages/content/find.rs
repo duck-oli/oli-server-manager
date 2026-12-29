@@ -96,8 +96,7 @@ impl ContentPage {
             icon: Some(IconName::Plus),
         };
         let section = text::section(kind);
-        let results =
-            cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, section, cx));
+        let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, section, cx));
         let told = [
             cx.subscribe(&search, |page, _, _: &Searched, cx| page.search_anew(cx)),
             cx.subscribe(&filters, |page, _, _: &Narrowed, cx| page.search_anew(cx)),

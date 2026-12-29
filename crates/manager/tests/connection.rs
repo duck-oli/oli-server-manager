@@ -1364,13 +1364,8 @@ fn the_button_that_closes_stands_at_the_right_end_and_moves_no_number(cx: &mut T
 #[gpui_kit::test]
 fn the_buttons_of_the_three_cards_end_at_one_edge(cx: &mut TestAppContext) {
     let run = page_of(cx, agreed());
-    let ends = [
-        "주소 메뉴",
-        "포트 추가",
-        "BlueMap 메뉴",
-        "공유기 설정 열기",
-    ]
-    .map(|name| place(&run, cx, name).right());
+    let ends = ["주소 메뉴", "포트 추가", "BlueMap 메뉴", "공유기 설정 열기"]
+        .map(|name| place(&run, cx, name).right());
     assert_eq!(ends, [ends[0]; 4]);
 }
 
@@ -2000,9 +1995,15 @@ fn one_button_is_blue_and_that_is_the_one_that_starts_a_server_that_is_off(
             names.map(|name| common::is_blue(window, name))
         })
     };
-    assert_eq!(blue(&run, cx, ["끄기", "복사", "다시 확인"]), [false, true, false]);
+    assert_eq!(
+        blue(&run, cx, ["끄기", "복사", "다시 확인"]),
+        [false, true, false]
+    );
     run.set_state(cx, RunState::Stopped);
-    assert_eq!(blue(&run, cx, ["켜기", "복사", "다시 확인"]), [true, false, false]);
+    assert_eq!(
+        blue(&run, cx, ["켜기", "복사", "다시 확인"]),
+        [true, false, false]
+    );
 }
 
 #[gpui_kit::test]
@@ -2040,7 +2041,10 @@ fn a_long_table_of_ports_scrolls_and_the_steps_and_buttons_stay(cx: &mut TestApp
             )
         });
         assert!(close.bottom() <= px(height), "{height}: {close:?}");
-        assert!(last_step.bottom() <= close.top(), "{height}: {last_step:?} {close:?}");
+        assert!(
+            last_step.bottom() <= close.top(),
+            "{height}: {last_step:?} {close:?}"
+        );
         assert!(table.bottom() <= last_step.top(), "{height}: {table:?}");
         // Some rows are seen, and the rest is reached by scrolling.
         assert!(table.size.height >= px(72.), "{height}: {table:?}");

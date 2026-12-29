@@ -519,7 +519,10 @@ fn an_address_that_leads_in_from_outside_is_said_to_be_one(cx: &mut TestAppConte
         let run = launch(cx, backend);
         run.click(cx, "주소 복사");
         assert_eq!(run.clipboard(cx).as_deref(), Some(address));
-        assert!(run.has(cx, "밖에서 접속하는 주소를 복사했습니다"), "{address}");
+        assert!(
+            run.has(cx, "밖에서 접속하는 주소를 복사했습니다"),
+            "{address}"
+        );
     }
 }
 

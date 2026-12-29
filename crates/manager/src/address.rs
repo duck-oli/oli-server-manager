@@ -44,9 +44,8 @@ pub(crate) struct CopyAddress {
 impl RenderOnce for CopyAddress {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // The notice of the last copy, and of which server.
-        let said = window.use_keyed_state("copied-address", cx, |_, _| {
-            None::<(SharedString, ToastId)>
-        });
+        let said =
+            window.use_keyed_state("copied-address", cx, |_, _| None::<(SharedString, ToastId)>);
         let of_another = said
             .read(cx)
             .as_ref()
