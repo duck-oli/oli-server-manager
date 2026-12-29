@@ -3611,7 +3611,8 @@ impl Backend for DemoBackend {
 
     fn back_up_auto(&self, id: &str, cause: Cause) -> Fut<Result<Auto>> {
         self.call(Call::BackUpAuto(id.to_string(), cause.clone()));
-        if let Some(refused) = self.refused_for_rights() {
+        let failed = self.lock().rights.auto_backup_fails.take();
+        if let Some(refused) = failed.or_else(|| self.refused_for_rights()) {
             return ready(Err(refused));
         }
         self.backed(id, |overview, number| {

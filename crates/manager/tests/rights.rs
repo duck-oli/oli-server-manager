@@ -1798,3 +1798,91 @@ fn choose_backup_folder(run: &Run, cx: &mut TestAppContext, dir: &str) {
     });
     cx.run_until_parked();
 }
+
+/// A backup that is owed, as its folder is never given.
+fn owed(cx: &mut TestAppContext) -> Run {
+    let run = after_a_failed_backup(cx);
+    run.backend.never_give(r"D:\backups", Never::System);
+    run.answer(cx, ALLOW);
+    run.backend.give_every_folder();
+    run
+}
+
+/// The job of an automatic backup that failed with `error`, as the core lists
+/// it.
+fn list_failed_backup(run: &Run, cx: &mut TestAppContext, id: u64, error: Error) {
+    let mut failed = failed_backup(id, r"D:\other");
+    failed.state = JobState::Failed(Arc::new(error));
+    run.backend.set_backup_jobs(vec![failed]);
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_backup_that_is_given_up_stays_owed(cx: &mut TestAppContext) {
+    let run = owed(cx);
+    run.backend.fail_next_auto_backup(Error::Cancelled);
+    choose_backup_folder(&run, cx, r"D:\other");
+    assert_eq!(backed_up_again(&run).len(), 1);
+    assert!(run.shows(cx, WINDOWS_FOLDER), "{:?}", run.names(cx));
+
+    choose_backup_folder(&run, cx, r"D:\third");
+
+    assert_eq!(backed_up_again(&run), [cause_of_seven(), cause_of_seven()]);
+    assert!(!run.shows(cx, "백업하지 못했습니다"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_backup_that_failed_stays_owed_with_why(cx: &mut TestAppContext) {
+    let run = owed(cx);
+    let full = || Error::DiskFull { need: None };
+    run.backend.fail_next_auto_backup(full());
+    choose_backup_folder(&run, cx, r"D:\other");
+    list_failed_backup(&run, cx, 8, full());
+    // The words are of what went wrong now, not of the folder that was left.
+    assert!(!run.shows(cx, WINDOWS_FOLDER), "{:?}", run.names(cx));
+    assert!(run.shows(cx, "'참나무 마을'을 백업하지 못했습니다"));
+
+    choose_backup_folder(&run, cx, r"D:\third");
+
+    assert_eq!(backed_up_again(&run).len(), 2);
+    assert!(!run.shows(cx, "백업하지 못했습니다"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_backup_that_was_owed_is_not_made_again_after_the_button(cx: &mut TestAppContext) {
+    let run = owed(cx);
+    let needs = || Error::NeedsRights {
+        folder: r"D:\other".into(),
+        what: Use::Backups,
+    };
+    run.backend.fail_next_auto_backup(needs());
+    choose_backup_folder(&run, cx, r"D:\other");
+    list_failed_backup(&run, cx, 8, needs());
+    run.answer(cx, ALLOW);
+
+    choose_backup_folder(&run, cx, r"D:\third");
+
+    assert_eq!(backed_up_again(&run).len(), 2);
+}
+
+// A folder that is listed again
+
+#[gpui_kit::test]
+fn a_folder_listed_after_its_way_was_left_does_not_take_the_screen(cx: &mut TestAppContext) {
+    for way_taken in ["모드팩", "새로 만들기"] {
+        let run = brought_in(cx, Folder::Saved(saved_config()));
+        run.backend.hold_rights();
+        run.click(cx, "다시 추가");
+        way(&run, cx, way_taken);
+
+        run.backend.release_rights();
+        cx.run_until_parked();
+
+        let listed = cx.read(|cx| {
+            let model = run.model.read(cx);
+            model.servers().iter().any(|item| item.name == "옛 마을")
+        });
+        assert!(listed, "{way_taken}");
+        assert_eq!(run.page(cx), Page::AddServer, "{way_taken}");
+    }
+}

@@ -47,6 +47,8 @@ pub(super) struct DemoRights {
     pub(super) causes: HashMap<u64, Cause>,
     /// The run each restart was asked for, oldest first.
     pub(super) restart_runs: Vec<Option<u64>>,
+    /// How the next automatic backup ends, if not well.
+    pub(super) auto_backup_fails: Option<Error>,
 }
 
 impl DemoBackend {
@@ -66,6 +68,12 @@ impl DemoBackend {
         let mut inner = self.lock();
         inner.rights.needed = None;
         inner.rights.never = None;
+    }
+
+    /// The next automatic backup that is asked for ends with `error`. The core
+    /// lists its job besides, which [`Self::set_backup_jobs`] stands in for.
+    pub fn fail_next_auto_backup(&self, error: Error) {
+        self.lock().rights.auto_backup_fails = Some(error);
     }
 
     /// The run each restart was asked for, oldest first.
