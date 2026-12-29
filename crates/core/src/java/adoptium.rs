@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
 use super::{MAX_ENTRIES, MAX_UNPACKED, Places, Stage, file_error, onward, relative};
-use crate::http::{Artifact, Hash, Http};
+use crate::http::{Artifact, Hash, Http, put_on_disk};
 use crate::provider::{bad_answer, checksum, file_name};
 use crate::{Error, Result};
 
@@ -73,10 +73,12 @@ pub(super) async fn install(
     let _stop_when_dropped = stop.clone().drop_guard();
     let url = package.url.clone();
     let home = stage.home.clone();
+    let settle = http.settle.0.clone();
     // The stage goes along, so that its folder is removed only once nothing
     // writes to it.
     let unpacking = tokio::task::spawn_blocking(move || {
-        unpack(&zip, &stage.home, &url, MAX_UNPACKED, &stop).map(|()| stage)
+        let unpacked = unpack(&zip, &stage.home, &url, MAX_UNPACKED, &stop, &*settle);
+        unpacked.map(|()| stage)
     });
     unpacking
         .await
@@ -85,7 +87,14 @@ pub(super) async fn install(
 
 /// Unpacks `zip` into `into`, without the one folder everything in it is in.
 /// `url` is where the zip came from.
-fn unpack(zip: &Path, into: &Path, url: &str, limit: u64, stop: &CancellationToken) -> Result<()> {
+fn unpack(
+    zip: &Path,
+    into: &Path,
+    url: &str,
+    limit: u64,
+    stop: &CancellationToken,
+    settle: &dyn Fn(&File) -> io::Result<()>,
+) -> Result<()> {
     let broken = |error: zip::result::ZipError| bad_answer(url, error);
     let file = File::open(zip).map_err(|source| file_error(zip, source))?;
     let mut archive = ZipArchive::new(file).map_err(broken)?;
@@ -167,6 +176,9 @@ fn unpack(zip: &Path, into: &Path, url: &str, limit: u64, stop: &CancellationTok
             left = left.checked_sub(read as u64).ok_or_else(too_large)?;
             file.write_all(&buffer[..read]).map_err(failed)?;
         }
+        // Before the folder gets its name: a Java is taken for installed once
+        // its `java.exe` is there.
+        put_on_disk(settle, &file).map_err(failed)?;
     }
     Ok(())
 }
@@ -174,11 +186,54 @@ fn unpack(zip: &Path, into: &Path, url: &str, limit: u64, stop: &CancellationTok
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Mutex;
 
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
     use super::*;
+
+    fn unpack_of(zip: &Path, into: &Path, limit: u64) -> Result<()> {
+        let stop = CancellationToken::new();
+        unpack(zip, into, "url", limit, &stop, &File::sync_all)
+    }
+
+    /// Its Java is taken for installed once `java.exe` is there, so its bytes
+    /// have to be there before it has its name.
+    #[test]
+    fn each_file_of_a_java_is_on_the_disk_once_it_is_unpacked() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("java.zip");
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, size) in [("jdk/bin/java.exe", 100_000), ("jdk/release", 7)] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(&vec![1; size]).unwrap();
+        }
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        let unpack_with = |name: &str, settle: &dyn Fn(&File) -> io::Result<()>| {
+            let into = temp.path().join(name);
+            std::fs::create_dir(&into).unwrap();
+            let stop = CancellationToken::new();
+            unpack(&path, &into, "url", 1 << 20, &stop, settle)
+        };
+
+        // How much of each was there when it was put on the disk.
+        let sizes = Mutex::new(Vec::new());
+        let noted = |file: &File| {
+            sizes.lock().unwrap().push(file.metadata()?.len());
+            Ok(())
+        };
+        unpack_with("out", &noted).unwrap();
+        assert_eq!(*sizes.lock().unwrap(), [100_000, 7]);
+
+        let refused = |_: &File| Err(io::ErrorKind::PermissionDenied.into());
+        let result = unpack_with("refused", &refused);
+        assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+
+        // A drive that does not know the call keeps the Java as it did.
+        let unknown = |_: &File| Err(io::Error::from_raw_os_error(1));
+        unpack_with("unknown", &unknown).unwrap();
+    }
 
     #[test]
     fn a_zip_with_two_entries_for_one_file_writes_nothing() {
@@ -192,7 +247,7 @@ mod tests {
         let into = temp.path().join("out");
         std::fs::create_dir(&into).unwrap();
 
-        let result = unpack(&path, &into, "url", 1000, &CancellationToken::new());
+        let result = unpack_of(&path, &into, 1000);
 
         assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
         assert_eq!(std::fs::read_dir(into).unwrap().count(), 0);
@@ -211,7 +266,7 @@ mod tests {
         let into = temp.path().join("out");
         std::fs::create_dir(&into).unwrap();
 
-        let result = unpack(&path, &into, "url", 1000, &CancellationToken::new());
+        let result = unpack_of(&path, &into, 1000);
 
         assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
         assert_eq!(std::fs::read_dir(into).unwrap().count(), 0);
@@ -230,7 +285,7 @@ mod tests {
         let unpack_to = |limit| {
             let into = temp.path().join(format!("out-{limit}"));
             std::fs::create_dir(&into).unwrap();
-            let result = unpack(&path, &into, "url", limit, &CancellationToken::new());
+            let result = unpack_of(&path, &into, limit);
             (result, std::fs::read_dir(into).unwrap().count())
         };
 

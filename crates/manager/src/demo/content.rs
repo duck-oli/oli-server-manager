@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use tokio::sync::watch;
 
-use super::{Call, DemoBackend, Inner};
+use super::{Call, DemoBackend, Inner, ready};
 use crate::backend::{Fut, Settings};
 
 #[derive(Default)]
@@ -561,6 +561,11 @@ impl DemoBackend {
         })
     }
 
+    /// As if something had changed them that was not asked for here.
+    pub fn tell_contents_changed(&self) {
+        self.lock().content.tell();
+    }
+
     pub(super) fn changed_by(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
         let gate = {
             let inner = self.lock();
@@ -673,22 +678,31 @@ fn take_back(content: &mut DemoContent, id: &str, change: &ChangeId, off: bool) 
 }
 
 impl DemoBackend {
-    pub(super) fn dropped_waiting(&self, id: &str) -> Result<()> {
+    pub(super) fn dropped_waiting(&self, id: &str) -> Fut<Result<()>> {
         self.call(Call::DropContentWaiting(id.to_string()));
-        let content = &mut self.lock().content;
-        if let Some(folder) = content.folders.get_mut(id) {
-            folder.next = None;
-        }
-        content.tell();
-        Ok(())
+        let gate = {
+            let inner = self.lock();
+            let held = inner.content.held_changes.as_ref();
+            held.map(watch::Sender::subscribe)
+        };
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        later(gate, move || {
+            let content = &mut locked(&inner).content;
+            if let Some(folder) = content.folders.get_mut(&id) {
+                folder.next = None;
+            }
+            content.tell();
+            Ok(())
+        })
     }
 
-    pub(super) fn dropped_asked(&self, id: &str, asked: Option<ChangeId>) -> Result<bool> {
+    pub(super) fn dropped_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
         let waits = self.waits_of(id).1;
         if waits.is_some() && waits != asked {
-            return Ok(false);
+            return ready(Ok(false));
         }
-        self.dropped_waiting(id).map(|()| true)
+        let dropped = self.dropped_waiting(id);
+        Box::pin(async move { dropped.await.map(|()| true) })
     }
 
     pub(super) fn settings_of(&self, id: &str, at: &ItemId) -> Fut<Result<Option<Settings>>> {

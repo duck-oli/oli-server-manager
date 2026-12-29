@@ -238,7 +238,15 @@ fn what_the_user_is_at_is_waited_for(cx: &mut TestAppContext) {
     let run = launch(cx, with_update());
     run.click(cx, DOT);
     run.click(cx, "업데이트");
-    for page in [Page::Files, Page::Settings, Page::AddServer] {
+    for page in [
+        Page::Files,
+        Page::Settings,
+        Page::AddServer,
+        // Their windows hold what is typed and chosen.
+        Page::Content,
+        Page::Users,
+        Page::Connection,
+    ] {
         run.open(cx, page);
         run.pass(cx, LONG);
         assert!(!run.left(), "{page:?}");

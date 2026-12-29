@@ -658,9 +658,8 @@ impl ContentPage {
         cx: &mut Context<Self>,
         work: impl Fn() -> Fut<mcsm_core::Result<T>> + 'static,
     ) -> Task<(mcsm_core::Result<T>, Press)> {
-        let wanted = Wanted::Content(server.to_string());
         self.model
-            .update(cx, |model, cx| model.with_rights(wanted, work, cx))
+            .update(cx, |model, cx| model.change_contents(server, work, cx))
     }
 
     /// Tells what did not work, by the name of its server if another one is in
