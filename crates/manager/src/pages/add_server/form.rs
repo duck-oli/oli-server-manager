@@ -579,7 +579,8 @@ impl AddForm {
     }
 
     /// The version the chosen Java of this PC says and the one the server needs,
-    /// if it is too old for that: the server could not be started.
+    /// if it is too old for that. No new server is made then. What a folder needs
+    /// is only inferred, so there it is said and no more.
     pub fn java_too_old(&self) -> Option<(u32, u32)> {
         let java = self.java();
         let own = matches!(java.choice, JavaChoice::Custom { .. });
@@ -630,7 +631,6 @@ impl AddForm {
             && self.name_error().is_none()
             && self.memory().is_some()
             && !self.java_checking()
-            && self.java_too_old().is_none()
     }
 
     /// The build row, parent row and Create button use the same reading.

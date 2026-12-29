@@ -1642,8 +1642,9 @@ async fn java_comes_from_the_jar_or_the_version() {
     assert_eq!(added.config.java_major, 17);
 }
 
+/// What a folder needs is only inferred, and it may have run so for years.
 #[tokio::test]
-async fn a_java_of_the_users_own_that_is_too_old_adds_no_server() {
+async fn a_java_of_the_users_own_that_seems_too_old_is_added_all_the_same() {
     let world = World::new().await;
     let own = world.root().join("own.exe");
     // It says that it is Java 25.
@@ -1652,23 +1653,17 @@ async fn a_java_of_the_users_own_that_is_too_old_adds_no_server() {
     let mut req = request(&dir, jar_launch("server.jar"));
     req.java = JavaChoice::Custom { path: own };
 
-    let (result, _) = world.import(req).await;
+    let (result, _) = world.import(req.clone()).await;
 
-    assert!(
-        matches!(result, Err(Error::JavaTooOld { has: 25, needs: 26 })),
-        "{result:?}"
-    );
-    assert_eq!(world.listed(), []);
-    for written in ["server.json", "eula.txt"] {
-        assert!(!dir.join(written).exists(), "{written}");
-    }
+    let added = result.unwrap();
+    assert_eq!((added.config.java, added.config.java_major), (req.java, 26));
 }
 
 #[tokio::test]
 async fn adding_a_server_asks_for_java_anew_when_the_one_there_does_not_run() {
     let world = World::new().await;
-    let java = world.paths.java.join("mojang-25-jre/bin/java.exe");
-    std::fs::write(java, "no program").unwrap();
+    let list = world.paths.java.join("mojang-25-jre/mcsm-files");
+    std::fs::write(list, "lib/gone\n").unwrap();
     let (_dir, req) = paper_folder(&world, "a");
 
     // No publisher has it here.

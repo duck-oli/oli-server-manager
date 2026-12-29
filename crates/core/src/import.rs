@@ -337,10 +337,7 @@ impl Import<'_> {
         let default = store.settings().java_vendor;
         let Some(vendor) = resolve(&self.req.java, default, major) else {
             if let JavaChoice::Custom { path } = &self.req.java {
-                let has = probe(path).await?;
-                if has < major {
-                    return Err(Error::JavaTooOld { has, needs: major });
-                }
+                probe(path).await?;
             }
             return Ok(());
         };

@@ -687,8 +687,9 @@ fn a_java_that_is_too_old_is_said_beside_the_button_it_keeps_off(cx: &mut TestAp
     assert!(run.disabled(cx, "서버 만들기"));
 }
 
+/// What a folder needs is only inferred: it is said, and it is the user's call.
 #[gpui_kit::test]
-fn a_folder_is_not_added_with_a_java_that_is_too_old_for_it(cx: &mut TestAppContext) {
+fn a_folder_is_added_with_a_java_that_seems_too_old_and_is_told_so(cx: &mut TestAppContext) {
     let demo = with_folder(Folder::Server(found()));
     demo.set_java_major(Some(16));
     let run = launch(cx, demo);
@@ -700,7 +701,7 @@ fn a_folder_is_not_added_with_a_java_that_is_too_old_for_it(cx: &mut TestAppCont
     cx.run_until_parked();
 
     assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
-    assert!(run.disabled(cx, "이 폴더의 서버 추가"));
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
 }
 
 #[gpui_kit::test]

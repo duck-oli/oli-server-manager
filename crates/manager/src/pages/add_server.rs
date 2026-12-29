@@ -880,7 +880,9 @@ impl AddServerPage {
         }
         notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
         // It keeps the button off, also while the row that says so is away.
-        let away = form.java_too_old().filter(|_| !self.more && with_more);
+        let away = form
+            .java_too_old()
+            .filter(|_| !self.more && form.mode == Mode::New);
         notes.extend(away.map(|too_old| warning("java-too-old", said_too_old(too_old))));
         // What kept the last press from doing anything.
         notes.extend(form.refused(form.mode).map(|why| {
