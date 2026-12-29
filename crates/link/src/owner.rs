@@ -2,7 +2,7 @@
 
 use std::{
     ffi::OsString,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -44,43 +44,86 @@ pub(crate) fn of(port: Port) -> Result<Option<Owner>, Unknown> {
     find(listed(port.proto, AF_INET, false), port.number)
 }
 
-/// Whether the program that has the port `from` of this PC, and came from there to a
-/// port of the launcher, runs as the Windows user the launcher runs as. Another
-/// account of the PC gets into 127.0.0.1 as well, and would go on to the friend's
-/// server with what this user was let in for. `false` also where Windows does not
-/// tell whose the port is.
-pub(crate) fn is_ours(from: SocketAddr, proto: Proto) -> bool {
-    // A program that speaks both families, as Java does, is listed with the new one.
-    let listed = |family| listed(proto, family, true);
-    same_user(from, listed(AF_INET), listed(AF_INET6), user_of)
+/// Whether the program that came from its port `from` of this PC to the port `to` of
+/// the launcher runs as the Windows user the launcher runs as. Another account of
+/// the PC gets into 127.0.0.1 as well, and would go on to the friend's server with
+/// what this user was let in for. `false` also where Windows does not tell whose
+/// the port is.
+///
+/// Only a socket that can be the one counts: for TCP the one connection between
+/// these two, for UDP one of the family the datagram came by. A socket of somebody
+/// else that only has the same number must not keep the user's game out.
+pub(crate) fn is_ours(from: SocketAddr, to: SocketAddr, proto: Proto) -> bool {
+    let owners = match proto {
+        // A program that speaks both families, as Java does, is listed with the new
+        // one.
+        Proto::Tcp => connected(from, to, connections(AF_INET), connections(AF_INET6)),
+        Proto::Udp => {
+            let listed = |family| listed(proto, family, false);
+            senders(from, listed(AF_INET), listed(AF_INET6))
+        }
+    };
+    same_user(owners, user_of)
 }
 
 /// The SID of the user of a process, as bytes. `None` if Windows does not tell.
 type UserOf = fn(u32) -> Option<Vec<u8>>;
 
-fn same_user(from: SocketAddr, old: Listed, new: Listed, user_of: UserOf) -> bool {
-    let (Some(old), Some(new)) = (old, new) else {
+/// A TCP connection of this PC, from the side of the process `pid`.
+#[derive(Debug, Clone, Copy)]
+struct Connection {
+    from: SocketAddr,
+    to: SocketAddr,
+    /// It is there and not yet over: also one of which one side has said all.
+    stands: bool,
+    pid: u32,
+}
+
+/// `None` if Windows does not tell.
+type Connections = Option<Vec<Connection>>;
+
+/// An address as it is compared: Windows writes an old one that a socket for both
+/// families has as a new one.
+fn plain(at: SocketAddr) -> SocketAddr {
+    SocketAddr::new(at.ip().to_canonical(), at.port())
+}
+
+/// The processes that can have the connection from `from` to `to`. `None` if
+/// Windows does not tell of one of the families.
+fn connected(
+    from: SocketAddr,
+    to: SocketAddr,
+    old: Connections,
+    new: Connections,
+) -> Option<Vec<u32>> {
+    let (from, to) = (plain(from), plain(to));
+    let both = old?.into_iter().chain(new?);
+    let its = both.filter(|one| one.stands && plain(one.from) == from && plain(one.to) == to);
+    Some(its.map(|one| one.pid).collect())
+}
+
+/// The processes that can have sent a datagram that came from `from`: those with
+/// a socket of the family it came by, at that address or at every one. Windows
+/// lists a socket for both families, as Java has, with the old ones too, and one
+/// of the new family alone cannot send from an old address. `None` if Windows does
+/// not tell of that family.
+fn senders(from: SocketAddr, old: Listed, new: Listed) -> Option<Vec<u32>> {
+    let from = plain(from);
+    let of_family = if from.is_ipv4() { old } else { new };
+    let there = |ip: IpAddr| ip.is_unspecified() || ip == from.ip();
+    let its = of_family?.into_iter();
+    let its = its.filter(|(at, _)| at.port() == from.port() && there(at.ip()));
+    Some(its.map(|(_, pid)| pid).collect())
+}
+
+/// Whether all of `owners` run as the user of this process, and there is one.
+fn same_user(owners: Option<Vec<u32>>, user_of: UserOf) -> bool {
+    let (Some(owners), Some(own)) = (owners, user_of(std::process::id())) else {
         return false;
     };
-    let there = |ip: IpAddr| match ip {
-        IpAddr::V4(ip) => ip.is_unspecified() || IpAddr::V4(ip) == from.ip(),
-        IpAddr::V6(ip) => {
-            let mapped = ip.to_ipv4_mapped().map(IpAddr::V4);
-            ip.is_unspecified() || ip == Ipv6Addr::LOCALHOST || mapped == Some(from.ip())
-        }
-    };
-    let owners = old.into_iter().chain(new);
-    let mut owners = owners.filter(|(at, _)| at.port() == from.port() && there(at.ip()));
-    let Some(own) = user_of(std::process::id()) else {
-        return false;
-    };
-    // Each that could be it: where two have the number, both are to be the user's.
-    let mut any = false;
-    let all = owners.all(|(_, pid)| {
-        any = true;
-        pid == std::process::id() || user_of(pid).as_ref() == Some(&own)
-    });
-    any && all
+    // Each that could be it: where two have it, both are to be the user's.
+    let ours = |pid: &u32| *pid == std::process::id() || user_of(*pid).as_ref() == Some(&own);
+    !owners.is_empty() && owners.iter().all(ours)
 }
 
 /// The SID of the user that the process `pid` runs as.
@@ -167,7 +210,61 @@ fn rows<const N: usize>(
     address: usize,
     port: usize,
 ) -> Listed {
-    let new = family == AF_INET6;
+    let owner = |row: [u32; N]| (at(family, &row[address..], row[port]), row[N - 1]);
+    Some(
+        table::<N>(proto, family, connected)?
+            .into_iter()
+            .map(owner)
+            .collect(),
+    )
+}
+
+/// An address of a row: the numbers of the IP, and the port, which is in the byte
+/// order of the network, in the lower half.
+fn at(family: u16, ip: &[u32], port: u32) -> SocketAddr {
+    let ip = if family == AF_INET6 {
+        let mut bytes = [0; 16];
+        for (bytes, number) in bytes.chunks_mut(4).zip(ip) {
+            bytes.copy_from_slice(&number.to_ne_bytes());
+        }
+        IpAddr::from(bytes)
+    } else {
+        IpAddr::from(ip[0].to_ne_bytes())
+    };
+    SocketAddr::new(ip, u16::from_be(port as u16))
+}
+
+/// The TCP connections of a family, each with both of its ends.
+fn connections(family: u16) -> Connections {
+    const TCP4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
+    const TCP6: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
+    // `MIB_TCP_STATE`: from established to waiting for the other side to close.
+    let stands = |state: u32| (5..=8).contains(&state);
+    // The old rows begin with the state; the new ones have it before the process,
+    // and a number for the network card after each address.
+    Some(if family == AF_INET6 {
+        let rows = table::<TCP6>(Proto::Tcp, family, true)?;
+        let one = |row: [u32; TCP6]| Connection {
+            from: at(family, &row[0..], row[5]),
+            to: at(family, &row[6..], row[11]),
+            stands: stands(row[12]),
+            pid: row[13],
+        };
+        rows.into_iter().map(one).collect()
+    } else {
+        let rows = table::<TCP4>(Proto::Tcp, family, true)?;
+        let one = |row: [u32; TCP4]| Connection {
+            from: at(family, &row[1..], row[2]),
+            to: at(family, &row[3..], row[4]),
+            stands: stands(row[0]),
+            pid: row[5],
+        };
+        rows.into_iter().map(one).collect()
+    })
+}
+
+/// The rows of a table of Windows, which are made of numbers of four bytes.
+fn table<const N: usize>(proto: Proto, family: u16, connected: bool) -> Option<Vec<[u32; N]>> {
     let mut table: Vec<u32> = vec![0; 4096];
     // It can grow between two calls.
     for _ in 0..10 {
@@ -191,22 +288,7 @@ fn rows<const N: usize>(
             NO_ERROR => {
                 // The number of rows comes first.
                 let (all, _) = table[1..].as_chunks::<N>();
-                let all = all.iter().take(table[0] as usize);
-                // The port is in the byte order of the network, in the lower half.
-                let owner = |row: &[u32; N]| {
-                    let ip = if new {
-                        let mut ip = [0; 16];
-                        for (bytes, number) in ip.chunks_mut(4).zip(&row[address..]) {
-                            bytes.copy_from_slice(&number.to_ne_bytes());
-                        }
-                        IpAddr::from(ip)
-                    } else {
-                        IpAddr::from(row[address].to_ne_bytes())
-                    };
-                    let port = u16::from_be(row[port] as u16);
-                    (SocketAddr::new(ip, port), row[N - 1])
-                };
-                return Some(all.map(owner).collect());
+                return Some(all.iter().take(table[0] as usize).copied().collect());
             }
             ERROR_INSUFFICIENT_BUFFER => table.resize(size as usize / 4 + 256, 0),
             _ => break,
@@ -274,6 +356,8 @@ impl Owner {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     #[test]
@@ -315,46 +399,125 @@ mod tests {
         assert_eq!(any(&[], 1, |_| none()), Err(Unknown));
     }
 
+    /// The process 7 is another account's, 8 is this user's, and of 9 nothing is told.
+    const USER_OF: UserOf = |pid| match pid {
+        7 => Some(vec![1, 1, 7]),
+        9 => None,
+        _ => Some(vec![1, 1, 8]),
+    };
+
+    fn at(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
     #[test]
     fn only_a_program_of_the_same_user_is_let_in() {
-        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
-        let from = at("127.0.0.1:5");
         let me = std::process::id();
-        // The process 7 is another account's, 8 is this user's, and of 9 nothing is told.
-        let user_of: UserOf = |pid| match pid {
-            7 => Some(vec![1, 1, 7]),
-            9 => None,
-            _ => Some(vec![1, 1, 8]),
-        };
-        let let_in = |old: &[(&str, u32)], new: &[(&str, u32)]| {
-            let rows = |rows: &[(&str, u32)]| {
-                Some(rows.iter().map(|(text, pid)| (at(text), *pid)).collect())
+        let let_in = |owners: &[u32]| same_user(Some(owners.to_vec()), USER_OF);
+        assert!(let_in(&[me]));
+        assert!(let_in(&[8]));
+        assert!(let_in(&[8, me]));
+        // It could be either.
+        assert!(!let_in(&[8, 7]));
+        assert!(!let_in(&[7]));
+        assert!(!let_in(&[9]));
+        // Nobody has it, or Windows does not tell.
+        assert!(!let_in(&[]));
+        assert!(!same_user(None, USER_OF));
+    }
+
+    #[test]
+    fn only_the_connection_between_the_two_counts_for_tcp() {
+        let (from, to) = (at("127.0.0.1:5"), at("127.0.0.1:25565"));
+        const STANDS: bool = true;
+        let found = |old: &[(&str, &str, bool, u32)], new: &[(&str, &str, bool, u32)]| {
+            let rows = |rows: &[(&str, &str, bool, u32)]| {
+                let one = |(from, to, stands, pid): &(&str, &str, bool, u32)| Connection {
+                    from: at(from),
+                    to: at(to),
+                    stands: *stands,
+                    pid: *pid,
+                };
+                Some(rows.iter().map(one).collect())
             };
-            same_user(from, rows(old), rows(new), user_of)
+            connected(from, to, rows(old), rows(new)).unwrap()
         };
-        assert!(let_in(&[("127.0.0.1:5", me)], &[]));
-        assert!(let_in(&[("0.0.0.0:5", 8)], &[]));
+        assert_eq!(
+            found(&[("127.0.0.1:5", "127.0.0.1:25565", STANDS, 8)], &[]),
+            [8]
+        );
         // As Java has its sockets.
-        assert!(let_in(&[], &[("[::]:5", 8)]));
-        assert!(let_in(&[], &[("[::ffff:127.0.0.1]:5", 8)]));
-        // Another port, or another address of this PC, is not what came.
-        assert!(let_in(&[("127.0.0.1:6", 7), ("127.0.0.2:5", 7), ("0.0.0.0:5", 8)], &[]));
-        for (old, new) in [
-            (&[("127.0.0.1:5", 7)][..], &[][..]),
-            (&[("0.0.0.0:5", 7)], &[]),
-            (&[], &[("[::]:5", 7)]),
-            (&[], &[("[::1]:5", 7)]),
-            (&[("127.0.0.1:5", 9)], &[]),
-            // It could be either.
-            (&[("0.0.0.0:5", 8)], &[("[::]:5", 7)]),
-            // Nobody has it.
-            (&[], &[]),
-        ] {
-            assert!(!let_in(old, new), "{old:?} {new:?}");
-        }
+        let java = (
+            "[::ffff:127.0.0.1]:5",
+            "[::ffff:127.0.0.1]:25565",
+            STANDS,
+            8,
+        );
+        assert_eq!(found(&[], &[java]), [8]);
+        // What only shares the port it came from is another connection: one of the
+        // new family, one to another port or address, the launcher's own end of it,
+        // and one that is over.
+        let others = [
+            ("127.0.0.1:5", "127.0.0.1:80", STANDS, 7),
+            ("127.0.0.1:5", "127.0.0.2:25565", STANDS, 7),
+            ("127.0.0.2:5", "127.0.0.1:25565", STANDS, 7),
+            ("127.0.0.1:25565", "127.0.0.1:5", STANDS, 7),
+            ("127.0.0.1:5", "127.0.0.1:25565", !STANDS, 7),
+        ];
+        let new = [
+            ("[::1]:5", "[::1]:25565", STANDS, 7),
+            ("[::1]:5", "[::1]:80", STANDS, 7),
+        ];
+        assert_eq!(found(&others, &new), [0u32; 0]);
+        let mut all = others.to_vec();
+        all.push(("127.0.0.1:5", "127.0.0.1:25565", STANDS, 8));
+        assert_eq!(found(&all, &new), [8]);
         // Windows does not tell.
-        assert!(!same_user(from, None, Some(vec![(from, me)]), user_of));
-        assert!(!same_user(from, Some(vec![(from, me)]), None, user_of));
+        assert_eq!(connected(from, to, None, Some(vec![])), None);
+        assert_eq!(connected(from, to, Some(vec![]), None), None);
+    }
+
+    #[test]
+    fn only_a_socket_that_can_have_sent_it_counts_for_udp() {
+        let rows = |rows: &[(&str, u32)]| -> Listed {
+            Some(rows.iter().map(|(text, pid)| (at(text), *pid)).collect())
+        };
+        let sent = |from: &str, old: &[(&str, u32)], new: &[(&str, u32)]| {
+            senders(at(from), rows(old), rows(new)).unwrap()
+        };
+        let old = "127.0.0.1:5";
+        assert_eq!(sent(old, &[("127.0.0.1:5", 8)], &[]), [8]);
+        // A socket for both families, as Java has, is listed with the old ones too.
+        assert_eq!(sent(old, &[("0.0.0.0:5", 8)], &[("[::]:5", 8)]), [8]);
+        // One of the new family alone cannot send from an old address.
+        assert_eq!(sent(old, &[("127.0.0.1:5", 8)], &[("[::1]:5", 7)]), [8]);
+        assert_eq!(sent(old, &[("0.0.0.0:5", 8)], &[("[::]:5", 7)]), [8]);
+        assert_eq!(sent(old, &[], &[("[::]:5", 7), ("[::1]:5", 7)]), [0u32; 0]);
+        // Another port, or another address of this PC, is not what came.
+        assert_eq!(
+            sent(old, &[("127.0.0.1:6", 7), ("127.0.0.2:5", 7)], &[]),
+            [0u32; 0]
+        );
+        // Two that could be it are both told.
+        assert_eq!(
+            sent(old, &[("127.0.0.1:5", 8), ("0.0.0.0:5", 7)], &[]),
+            [8, 7]
+        );
+        // And the other way round for what came by the new family.
+        let new = "[::1]:5";
+        assert_eq!(
+            sent(
+                new,
+                &[("127.0.0.1:5", 7), ("0.0.0.0:5", 7)],
+                &[("[::1]:5", 8)]
+            ),
+            [8]
+        );
+        assert_eq!(sent(new, &[], &[("[::]:5", 8), ("[::2]:5", 7)]), [8]);
+        // Windows does not tell of the family it came by.
+        assert_eq!(senders(at(old), None, rows(&[])), None);
+        assert_eq!(senders(at(new), rows(&[]), None), None);
+        assert_eq!(senders(at(old), rows(&[]), None), Some(vec![]));
     }
 
     #[test]
@@ -368,8 +531,10 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let to = listener.local_addr().unwrap();
         let plain = std::net::TcpStream::connect(to).unwrap();
-        let (_, from) = listener.accept().unwrap();
-        assert!(is_ours(from, Proto::Tcp));
+        let (kept, from) = listener.accept().unwrap();
+        assert!(is_ours(from, to, Proto::Tcp));
+        // Not to another port.
+        assert!(!is_ours(from, SocketAddr::new(to.ip(), 1), Proto::Tcp));
         // To such a socket the old addresses are written as new ones.
         let mapped = |at: SocketAddr| match at.ip() {
             IpAddr::V4(ip) => SocketAddr::from((ip.to_ipv6_mapped(), at.port())).into(),
@@ -377,12 +542,15 @@ mod tests {
         };
         let game = both(socket2::Type::STREAM);
         game.connect(&mapped(to)).unwrap();
-        let (_, from) = listener.accept().unwrap();
-        assert!(is_ours(from, Proto::Tcp), "{from}");
-        // Nobody has the port any more.
+        let (_kept, from) = listener.accept().unwrap();
+        assert!(is_ours(from, to, Proto::Tcp), "{from}");
+        // One side has said all: the connection is still there.
         let gone = plain.local_addr().unwrap();
-        drop((plain, listener));
-        assert!(!is_ours(gone, Proto::Tcp));
+        drop(plain);
+        assert!(is_ours(gone, to, Proto::Tcp));
+        // It is over, and nobody has the port any more.
+        drop((kept, listener));
+        assert!(!is_ours(gone, to, Proto::Tcp));
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = socket.local_addr().unwrap();
@@ -390,8 +558,16 @@ mod tests {
         voice.bind(&at_any()).unwrap();
         voice.send_to(b"x", &mapped(to)).unwrap();
         let (_, from) = socket.recv_from(&mut [0; 1]).unwrap();
-        assert!(is_ours(from, Proto::Udp), "{from}");
-        assert!(is_ours(to, Proto::Udp));
+        assert!(is_ours(from, to, Proto::Udp), "{from}");
+        assert!(is_ours(to, from, Proto::Udp));
+        // A socket of the new family alone with the same number changes nothing.
+        let other = both(socket2::Type::DGRAM);
+        other.set_only_v6(true).unwrap();
+        let same = SocketAddr::from((Ipv6Addr::LOCALHOST, to.port()));
+        if other.bind(&same.into()).is_ok() {
+            assert!(is_ours(to, from, Proto::Udp));
+            assert!(is_ours(same, from, Proto::Udp));
+        }
         assert_eq!(user_of(std::process::id()).unwrap().len() % 4, 0);
         // The process that is none.
         assert_eq!(user_of(0), None);

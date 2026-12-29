@@ -96,9 +96,13 @@ def tree(package, own="", kit="assets"):
 class Made:
     """One run of `release.py` in a folder of its own."""
 
-    def __init__(self, folder, *args, github=None, changed="", ahead=False, trees=None):
+    def __init__(self, folder, *args, github=None, changed="", ahead=False, trees=None,
+                 named=None):
         self.github = github or GitHub()
         self.trees = trees or {}
+        # With it cargo itself is stood in for and the build is the tool's own: the
+        # exes that the build names in its messages, or what it says instead.
+        self.named = named
         root = Path(folder)
         self.root = root
         (root / "Cargo.toml").write_text(
@@ -112,7 +116,7 @@ class Made:
         key.write_bytes(b"not read by anyone here")
         notes = root / "notes-in.md"
         notes.write_text("what is new", encoding="utf-8")
-        self.commands, self.checked, self.compiled = [], [], []
+        self.commands, self.checked, self.compiled, self.asked = [], [], [], []
 
         def run(*command, env=None):
             self.commands.append(command)
@@ -135,10 +139,15 @@ class Made:
             (out / setup).write_bytes(script.encode())
             return f"digest of {setup}"
 
-        def ask(*command):
+        def ask(*command, env=None, shown=False):
             if command[0] == "gh":
                 return self.github.ask(*command)
+            if command[:2] == ("cargo", "build"):
+                self.commands.append(command)
+                self.github.ran.append(("build", command[command.index("--package") + 1]))
+                return self.named(root, command) if callable(self.named) else self.named
             if command[:2] == ("cargo", "tree"):
+                self.asked.append(command)
                 package = command[command.index("--package") + 1]
                 return self.trees.get(package, tree(package))
             if command[:2] == ("git", "status"):
@@ -152,6 +161,8 @@ class Made:
             "inno": lambda: "iscc", "check": lambda exe: self.checked.append(exe.name),
             "ask": ask,
         }
+        if self.named is not None:
+            del replaced["build"]
         given = ["release.py", *(str(notes) if arg == "NOTES" else arg for arg in args)]
         with mock.patch.multiple(release, **replaced), mock.patch.object(sys, "argv", given), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -235,6 +246,56 @@ class Release(unittest.TestCase):
         # Cargo does not say.
         said = self.refused(trees={"mcsm-manager": "abc"})
         self.assertIn("mcsm-manager", said)
+
+    def test_what_is_looked_at_is_what_is_built_and_what_is_built_is_signed(self):
+        target = "x86_64-pc-windows-msvc"
+
+        def named(root, command):
+            """As cargo builds with a target: below a folder of that name. An exe of
+            an earlier build lies where one without a target would be."""
+            folder = Path(command[command.index("--target-dir") + 1])
+            old = folder / "release" / "mcsm-manager.exe"
+            new = folder / command[command.index("--target") + 1] / "release" / old.name
+            for exe, content in [(old, b"of an earlier build"), (new, b"of this build")]:
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_bytes(content)
+            return "\n".join(json.dumps(said) for said in [
+                {"reason": "compiler-artifact", "target": {"name": "other", "kind": ["lib"]},
+                 "executable": None},
+                {"reason": "compiler-artifact",
+                 "target": {"name": "mcsm-manager", "kind": ["bin"]}, "executable": str(new)},
+                {"reason": "build-finished", "success": True},
+            ])
+
+        made = self.made(named=named)
+        out = made.root / "target" / "releases" / "v7.8.9"
+        self.assertEqual((out / "oli-server-manager.exe").read_bytes(), b"of this build")
+        self.assertEqual(made.signed(), [("oli-server-manager.exe", "7.8.9", ())])
+        # Both are told the same of what it is: the parts, for which Windows.
+        [looked] = [one for one in made.asked if one[:2] == ("cargo", "tree")]
+        [built] = [one for one in made.commands if one[:2] == ("cargo", "build")]
+        same = ["--locked", "--package", "mcsm-manager", "--target", target]
+        for command in (looked, built):
+            at = command.index("--locked")
+            self.assertEqual(list(command[at:at + len(same)]), same, command)
+        self.assertIn("--message-format=json", built)
+
+    def test_an_exe_that_the_build_does_not_name_is_not_signed(self):
+        other = json.dumps({"reason": "compiler-artifact", "executable": "a.exe",
+                            "target": {"name": "mcsm-launcher", "kind": ["bin"]}})
+        mine = other.replace("mcsm-launcher", "mcsm-manager")
+        for said in ["", "not what cargo says", other, f"{mine}\n{mine}", None]:
+            github = GitHub()
+            # Also with one lying where a build without a target puts it.
+            def named(root, command, said=said):
+                old = root / "target" / "release-only" / "release" / "mcsm-manager.exe"
+                old.parent.mkdir(parents=True, exist_ok=True)
+                old.write_bytes(b"of an earlier build")
+                return said
+            told = self.refused("--upload", "NOTES", github=github, named=named)
+            self.assertIn("mcsm-manager", told)
+            self.assertEqual([one for one in github.ran if "sign_update" in one], [])
+            self.assertEqual(github.releases, {})
 
     def test_without_the_launcher_it_makes_the_manager_alone(self):
         made = self.made("--upload", "NOTES")
@@ -336,7 +397,8 @@ class Release(unittest.TestCase):
             self.assertEqual(found and found[1], f"https://github.com/{repo}/releases")
 
     def test_the_launcher_of_this_repository_has_a_version_of_its_own(self):
-        self.assertEqual(release.version(release.LAUNCHER), "1.0.0")
+        launcher = (release.ROOT / release.LAUNCHER.cargo).read_text(encoding="utf-8")
+        self.assertIn(f'\nversion = "{release.version(release.LAUNCHER)}"\n', launcher)
         workspace = (release.ROOT / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn(f'version = "{release.version(release.MANAGER)}"', workspace)
 
