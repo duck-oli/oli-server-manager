@@ -20,7 +20,9 @@
 [릴리스](https://github.com/duck-oli/oli-launcher/releases)에서 `oli-launcher-setup.exe`를 받아 켭니다. 관리자 권한은 필요 없습니다.
 
 - 설치 파일에 인증서 서명이 없어 Windows가 막을 수 있습니다. 릴리스에 적힌 SHA-256과 같은지 보려면 PowerShell에서 `Get-FileHash oli-launcher-setup.exe`를 입력합니다. 같으면 [추가 정보], [실행]을 누릅니다.
-- 폴더는 묻지 않고 `%LOCALAPPDATA%\Programs\oli launcher`에 설치합니다.
+- 설치할 폴더를 고르는 화면이 하나 나옵니다. 그대로 [설치]를 눌러도 됩니다. 기본 폴더는 `%LOCALAPPDATA%\oli-launcher`입니다.
+- 런처, 게임 파일, Java, 게임 폴더가 모두 고른 폴더에 들어갑니다. 쓸 수 없는 폴더(네트워크 드라이브, USB 드라이브, OneDrive 폴더, Windows 폴더 등)를 고르면 까닭을 알려 줍니다. `Program Files`처럼 권한이 필요한 폴더는 Windows가 한 번 묻습니다.
+- 바탕 화면 바로가기는 처음에 골라져 있습니다. 시작 메뉴에는 항상 만듭니다.
 - `oli-launcher:` 주소를 이 Windows 사용자에게 등록합니다. 초대 링크의 웹 페이지에서 [열기]를 누르면 이 주소로 런처가 켜집니다.
 
 ## 쓰기
@@ -36,25 +38,29 @@
 
 | 무엇 | 어디 |
 |---|---|
-| 런처 | `%LOCALAPPDATA%\Programs\oli launcher` |
+| 런처 | `<설치한 폴더>\app` |
 | 로그인 | `%LOCALAPPDATA%\oli-launcher\state\account`. 다시 로그인할 때 쓰는 값, 닉네임, UUID를 이 Windows 사용자만 풀 수 있게 암호화해 둡니다. [로그아웃]을 누르면 지웁니다 |
 | 서버 목록과 초대 링크, 고른 설정 | `%LOCALAPPDATA%\oli-launcher\state` |
-| 게임 폴더(월드, 설정, 내 모드) | `%LOCALAPPDATA%\oli-launcher\games`에 서버마다 하나. 서버의 설정 탭에서 바꿀 수 있습니다 |
-| 게임 파일 | `%LOCALAPPDATA%\oli-launcher\minecraft` |
-| Java | `%LOCALAPPDATA%\oli-launcher\java` |
-| 받은 파일과 임시 파일 | `%LOCALAPPDATA%\oli-launcher\cache`, `tmp` |
+| 게임 폴더(월드, 설정, 내 모드) | `<설치한 폴더>\games`에 서버마다 하나. 서버의 설정 탭에서 바꿀 수 있습니다 |
+| 게임 파일 | `<설치한 폴더>\minecraft` |
+| Java | `<설치한 폴더>\java` |
+| 받은 파일과 임시 파일 | `<설치한 폴더>\cache`, `tmp` |
 | 런처의 기록 | `%LOCALAPPDATA%\oli-launcher\log` |
 
-- `%LOCALAPPDATA%\oli-launcher` 폴더는 관리자가 아닌 다른 Windows 계정이 들어오지 못하게 만듭니다.
+- 설치한 폴더는 런처 설정의 "설치 위치"에서 [열기]로 엽니다. 기본 폴더로 설치하면 위의 것이 모두 `%LOCALAPPDATA%\oli-launcher`에 있습니다.
+- Windows 사용자 이름에 이 PC가 다루지 못하는 글자가 있으면 Java가 그 아래의 파일을 읽지 못하므로, 기본 폴더가 `C:\ProgramData\oli-launcher-<사용자마다 다른 이름>`이 됩니다.
+- `%LOCALAPPDATA%\oli-launcher` 폴더는 관리자가 아닌 다른 Windows 계정이 들어오지 못하게 만듭니다. 다른 곳에 설치한 폴더는 다른 계정이 바꾸지 못하게 만듭니다.
 - 원래 쓰던 `.minecraft`는 읽기만 합니다. 이미 있는 게임 파일은 베껴 오고, 새 게임 폴더에는 `options.txt`의 조작키, 언어, 소리, 화면 설정을 가져옵니다(모드팩이 설정을 담아 온 서버에는 언어와 소리만).
 
 ## 제거하기
 
 런처를 끝내고 Windows 설정의 "설치된 앱"에서 "oli launcher"를 제거합니다. 함께 지울 것을 고를 수 있습니다.
 
-- **게임 파일과 Java:** 처음에 골라져 있습니다.
+- **받은 게임 파일:** 게임 파일과 Java입니다. 처음에 골라져 있습니다.
 - **설정, 서버 목록, 로그인:** 처음에는 골라져 있지 않습니다.
 - **게임 폴더(월드, 설정, 내 모드):** 처음에는 골라져 있지 않습니다. 다른 곳으로 바꾼 게임 폴더는 지우지 않습니다.
+
+설치한 폴더에 있던 다른 파일은 지우지 않습니다.
 
 ## 인터넷으로 묻는 것
 

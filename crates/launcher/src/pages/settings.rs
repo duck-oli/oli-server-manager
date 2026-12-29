@@ -1,4 +1,4 @@
-//! The settings of the launcher: the account and the version.
+//! The settings of the launcher: the account, its folder and the version.
 
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div,
@@ -7,7 +7,7 @@ use gpui_kit::{
 use mcsm_core::update::LAUNCHER_RELEASES;
 use mcsm_link::Who;
 use mcsm_ui::{
-    BtnStyle, Rise as _, button, card, progress_bar, reveal, spinner,
+    BtnStyle, IconName, Rise as _, button, card, progress_bar, reveal, spinner,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -18,7 +18,7 @@ use crate::{
         Act, Big, FETCHES_UPDATE, Mark, NOT_UPDATED, SET_UP_ANEW, SOON_BACK, of_account, so_far,
         waits_for, with,
     },
-    parts::{caption, header, said, setting},
+    parts::{caption, cut, header, said, setting},
     shell::Shell,
     shown::{Bytes, Login, Update},
 };
@@ -40,6 +40,7 @@ impl Shell {
             .px(size::FORM_PAD_X)
             .py(size::APP_ROWS_PAD_Y)
             .child(row(self.account_row(cx)))
+            .children(self.place_row(cx).map(row))
             .child(row(self.version_row(cx)));
         div()
             .flex()
@@ -117,6 +118,26 @@ impl Shell {
         let who =
             caption(said("account-name", who)).when(fails, |this| this.text_color(color::FAIL));
         setting(said("account", "계정"), [who], Some(beside(controls)))
+    }
+
+    /// The one folder of the launcher. None where there is none to show.
+    fn place_row(&self, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let place = self.shown(cx).place.clone();
+        if place.as_os_str().is_empty() {
+            return None;
+        }
+        let open = button("open-place", "열기", BtnStyle::Secondary)
+            .icon(IconName::FolderOpen)
+            .name("설치 위치 열기")
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.launcher.read(cx).desk().open_place();
+            }));
+        // As the folder of a game is shown: its end is what tells it apart.
+        let place = super::own::shown_place(&place);
+        let path = div()
+            .text_color(color::DIM)
+            .child(cut("place-path", place, text::CONSOLE, false).at_its_front());
+        Some(setting(said("place", "설치 위치"), [path], Some(open)))
     }
 
     fn version_row(&self, cx: &mut Context<Self>) -> gpui_kit::Div {

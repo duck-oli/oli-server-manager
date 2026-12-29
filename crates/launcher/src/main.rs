@@ -1,5 +1,9 @@
 //! Starts the launcher.
 //!
+//! Its setup asks it about the folder with `--setup`, see `setup.rs`, and where that
+//! takes an administrator the launcher is started once more to give it, which is in the
+//! core. Neither opens a window, or anything the launcher keeps.
+//!
 //! Its one argument is a link, `oli-launcher:...` or the page's address, which
 //! adds the servers of a manager. `--demo` shows the states of the draft and
 //! touches no disk, no network, no account and no server: `--demo first` is a server
@@ -11,7 +15,7 @@
 use std::{panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{AppContext as _, Context, QuitMode};
-use mcsm_core::{handover, http::Http, installed::note_version, logfile::LogFile};
+use mcsm_core::{elevated, handover, http::Http, installed::note_version, logfile::LogFile};
 use mcsm_launcher::{
     Error,
     account::{Account, Ends},
@@ -23,6 +27,7 @@ use mcsm_launcher::{
     hands,
     one::{self, Heard, Instance, Start},
     paths::{APP_ID, APP_NAME, Paths},
+    setup,
     tray::{Tray, TrayEvent},
     updates::{self, Came, Updater},
     win,
@@ -49,7 +54,13 @@ fn main() {
     // from beside the exe. `build.rs` sees to those loaded before.
     // SAFETY: takes a flag only. It cannot fail on a Windows the app runs on.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    // Before anything else, so that the run with rights starts this very file.
+    elevated::note_app();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let asked = elevated::answer(args.iter().cloned());
+    if let Some(code) = asked.or_else(|| setup::answer(args.iter().cloned())) {
+        std::process::exit(code);
+    }
     // How a version of the launcher started this one, if one did.
     let came = Came::of(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
     match one::read_args(args) {

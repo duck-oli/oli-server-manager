@@ -202,7 +202,7 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 
 ### 친구가 쓰는 런처
 
-런처(oli launcher)의 설치 파일과 새 버전은 [duck-oli/oli-launcher의 릴리스](https://github.com/duck-oli/oli-launcher/releases)에 올립니다. 런처의 버전은 1.0.0이고 구동기의 버전과 상관없습니다.
+런처(oli launcher)의 설치 파일과 새 버전은 [duck-oli/oli-launcher의 릴리스](https://github.com/duck-oli/oli-launcher/releases)에 올립니다. 런처의 버전은 1.0.0이고 구동기의 버전과 상관없습니다. 설치할 때 폴더 하나를 고르며(기본은 `%LOCALAPPDATA%\oli-launcher`), 런처와 게임 파일, Java, 게임 폴더가 그 폴더에 들어갑니다. 로그인과 서버 목록은 언제나 `%LOCALAPPDATA%\oli-launcher`에 둡니다.
 
 런처는 다음에 연결합니다.
 

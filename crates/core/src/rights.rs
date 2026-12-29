@@ -374,7 +374,7 @@ pub(crate) fn is_right_among_programs(paths: &Paths, folder: &Path) -> bool {
 ///
 /// Where the rights are those of another account than the one that is logged on,
 /// the folder would be for the wrong one: `Error::RightsNotTaken`.
-pub(crate) fn check_elevated(paths: &Paths, folder: &Path) -> Result<()> {
+pub fn check_elevated(paths: &Paths, folder: &Path) -> Result<()> {
     let elevation = elevation(paths);
     let empty = || match std::fs::read_dir(folder) {
         Ok(mut entries) => entries.next().is_none(),
@@ -663,11 +663,25 @@ pub fn make_private(folder: &Path) -> Result<()> {
 /// is on a drive that keeps no rights, and for what others get into and is not the
 /// user's. None of those is changed. Nothing for what is not there.
 pub fn keep_closed(path: &Path) -> Result<()> {
-    keep_closed_on(path, private::keeps_rights)
+    keep_on(path, 0, private::keeps_rights)
+}
+
+/// [`keep_closed`] for a folder that holds nothing secret, such as programs: other
+/// accounts may read it where they can, and must not change it. One that an
+/// administrator gave the user among the programs is such a one.
+pub fn keep_ours(path: &Path) -> Result<()> {
+    keep_on(path, private::READING, private::keeps_rights)
 }
 
 /// [`keep_closed`], on the drive that `keeps` tells of: the tests have their own.
+#[cfg(test)]
 fn keep_closed_on(path: &Path, keeps: fn(&File) -> std::io::Result<bool>) -> Result<()> {
+    keep_on(path, 0, keeps)
+}
+
+/// Holds what is at `path` to this: no link, and other accounts do no more with it
+/// than `most`.
+fn keep_on(path: &Path, most: u32, keeps: fn(&File) -> std::io::Result<bool>) -> Result<()> {
     let failed = |source| Error::Io {
         path: path.to_path_buf(),
         source,
@@ -678,7 +692,7 @@ fn keep_closed_on(path: &Path, keeps: fn(&File) -> std::io::Result<bool>) -> Res
         Err(error) => return Err(failed(error)),
     };
     let user = private::User::current().map_err(failed)?;
-    let closed = |open: &File| is_closed(path, open, &user, keeps);
+    let closed = |open: &File| is_closed(path, open, &user, most, keeps);
     if closed(&open)? {
         return Ok(());
     }
@@ -712,13 +726,14 @@ fn open_to_look(path: &Path, more: u32) -> std::io::Result<File> {
         .open(path)
 }
 
-/// Whether nobody else gets in. What can never be closed is refused at once: a
-/// link, a file with a second name, by which it is reached from elsewhere and
-/// changed with this one, and what is on a drive that keeps no rights.
+/// Whether nobody else does more with it than `most`. What can never be closed is
+/// refused at once: a link, a file with a second name, by which it is reached from
+/// elsewhere and changed with this one, and what is on a drive that keeps no rights.
 fn is_closed(
     path: &Path,
     open: &File,
     user: &private::User,
+    most: u32,
     keeps: fn(&File) -> std::io::Result<bool>,
 ) -> Result<bool> {
     let failed = |source| Error::Io {
@@ -731,7 +746,7 @@ fn is_closed(
         return Err(Error::UnsafeFolder(path.to_path_buf()));
     }
     let access = private::Descriptor::of(open).map_err(failed)?;
-    Ok(access.lets_others(0, user))
+    Ok(access.lets_others(most, user))
 }
 
 /// Who the user of this process is, as a security descriptor writes it.
@@ -1463,6 +1478,38 @@ mod tests {
         keep_closed(&folder).unwrap();
         keep_closed(&file).unwrap();
         assert_eq!(access_of(&file), access);
+    }
+
+    /// What others may read is theirs to read, and what they may change is closed.
+    #[test]
+    fn what_others_only_read_stays_and_what_they_change_is_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("own");
+        make_private(&folder).unwrap();
+        let_in(&folder, "*S-1-5-32-545:(OI)(CI)RX");
+        let read = access_of(&folder);
+        assert!(others(&read));
+        keep_ours(&folder).unwrap();
+        assert_eq!(access_of(&folder), read);
+        let_in(&folder, "*S-1-1-0:(OI)(CI)M");
+        keep_ours(&folder).unwrap();
+        assert!(is_as_new(&folder), "{}", access_of(&folder));
+        // A link is none of the app's, whoever may read it.
+        let link = temp.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &folder])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(matches!(keep_ours(&link), Err(Error::UnsafeFolder(_))));
+        // What others change and is not the user's is never taken over.
+        let theirs = std::env::var_os("PUBLIC").unwrap();
+        let before = access_of(Path::new(&theirs));
+        let kept = keep_ours(Path::new(&theirs));
+        assert!(matches!(kept, Err(Error::UnsafeFolder(_))), "{kept:?}");
+        assert_eq!(access_of(Path::new(&theirs)), before);
+        keep_ours(&temp.path().join("nothing")).unwrap();
     }
 
     #[test]

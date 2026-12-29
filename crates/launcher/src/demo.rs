@@ -327,6 +327,7 @@ fn ready() -> Shown {
         }),
         login: Login::In,
         update: Update::Newest,
+        place: PathBuf::from(r"%LOCALAPPDATA%\oli-launcher"),
         of: [
             (id("lab"), of(lab_files(), 6144, "01010101-lab")),
             (id("oak"), of(oak_files(), 4096, "01010101-oak")),
@@ -801,6 +802,7 @@ fn nobody() -> Shown {
     Shown {
         memory_mb: 16384,
         update: Update::Newest,
+        place: PathBuf::from(r"%LOCALAPPDATA%\oli-launcher"),
         ..Shown::default()
     }
 }

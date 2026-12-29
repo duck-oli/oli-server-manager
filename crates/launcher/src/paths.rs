@@ -1,5 +1,7 @@
-//! Where the launcher keeps things: `%LOCALAPPDATA%\oli-launcher`. Every part takes
-//! a [`Paths`], so that tests and `--demo` never come near that folder.
+//! Where the launcher keeps things. What it knows of the friend is in
+//! `%LOCALAPPDATA%\oli-launcher`, and all that is large in the one folder its setup was
+//! given, which is the same one unless the friend chose another. Every part takes a
+//! [`Paths`], so that tests and `--demo` never come near those folders.
 
 use std::{
     io::ErrorKind,
@@ -15,8 +17,11 @@ pub const APP_NAME: &str = "oli launcher";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
-    /// The folder of the app, with all that follows in it.
+    /// The folder of what the launcher keeps of the friend: `state` and `log`.
     pub root: PathBuf,
+    /// The one folder of the setup, with all that is large in it. `root` for a launcher
+    /// that was not installed.
+    pub place: PathBuf,
     /// The list of the managers, and the key of this PC.
     pub state: PathBuf,
     /// The folders of the games, one for each server.
@@ -33,25 +38,39 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Those of the signed-in user.
+    /// Those of the signed-in user. The one folder is what the launcher's own entry
+    /// of the setup says, which no other account writes.
     pub fn detect() -> Result<Paths> {
         let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty());
         let local = local.ok_or(mcsm_core::Error::MissingEnv("LOCALAPPDATA"))?;
-        Ok(Paths::under(Path::new(&local)))
+        let exe = std::env::current_exe().ok();
+        let one = exe.and_then(|exe| mcsm_core::installed::one_folder(&exe));
+        Ok(Paths::placed(Path::new(&local), one.as_deref()))
     }
 
     /// Those under a folder that stands for `%LOCALAPPDATA%`.
     pub fn under(local: &Path) -> Paths {
+        Paths::placed(local, None)
+    }
+
+    /// [`Paths::under`], with all that is large in the one folder `one`.
+    pub fn placed(local: &Path, one: Option<&Path>) -> Paths {
         let root = local.join(APP_ID);
+        // As Windows compares names, and without a stroke at the end.
+        let names = |path: &Path| path.to_string_lossy().to_lowercase();
+        let place: Option<PathBuf> = one.map(|one| one.components().collect());
+        let place = place.filter(|one| names(one) != names(&root));
+        let place = place.unwrap_or_else(|| root.clone());
         Paths {
             state: root.join("state"),
-            games: root.join("games"),
-            minecraft: root.join("minecraft"),
-            java: root.join("java"),
-            cache: root.join("cache"),
-            tmp: root.join("tmp"),
             log: root.join("log"),
+            games: place.join("games"),
+            minecraft: place.join("minecraft"),
+            java: place.join("java"),
+            cache: place.join("cache"),
+            tmp: place.join("tmp"),
             root,
+            place,
         }
     }
 
@@ -59,43 +78,49 @@ impl Paths {
     /// account of the PC gets into it: the secrets of the managers are in it. One
     /// that is there already is held to the same, as `rights::keep_closed` says,
     /// which also refuses a drive that keeps no rights.
+    ///
+    /// The one folder, where it is another, holds programs and nothing secret: no
+    /// other account changes it, and who may read it, may, see `rights::keep_ours`.
     pub fn make(&self) -> Result<()> {
         self.make_with(mcsm_core::rights::keep_closed)
     }
 
+    /// Makes the one folder alone, as the setup does before the program is put there.
+    pub fn make_place(&self) -> Result<()> {
+        if self.is_apart() {
+            own(&self.place, &mcsm_core::rights::keep_ours)
+        } else {
+            own(&self.root, &mcsm_core::rights::keep_closed)
+        }
+    }
+
+    /// Whether the one folder is another than that of what the launcher keeps.
+    fn is_apart(&self) -> bool {
+        self.place != self.root
+    }
+
     fn make_with(&self, keep_closed: impl Fn(&Path) -> mcsm_core::Result<()>) -> Result<()> {
-        let failed = |path: &Path| {
-            let path = path.to_path_buf();
-            move |source| mcsm_core::Error::Io { path, source }
-        };
-        if let Some(above) = self.root.parent() {
-            std::fs::create_dir_all(above).map_err(failed(above))?;
+        own(&self.root, &keep_closed)?;
+        for folder in [&self.state, &self.log] {
+            inner(folder, &keep_closed)?;
         }
-        match mcsm_core::rights::make_private(&self.root) {
-            // Or as it was made before, or by the user.
-            Ok(()) | Err(mcsm_core::Error::Exists { .. }) => {}
-            Err(error) => return Err(error.into()),
-        }
-        // Also a new one: a drive that keeps no rights has not closed it.
-        keep(&self.root, &keep_closed)?;
-        let folders = [
-            &self.state,
+        let large = [
             &self.games,
             &self.minecraft,
             &self.java,
             &self.cache,
             &self.tmp,
-            &self.log,
         ];
-        for folder in folders {
-            match std::fs::create_dir(folder) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(failed(folder)(error).into()),
-            }
-            keep(folder, &keep_closed)?;
+        if !self.is_apart() {
+            return large
+                .into_iter()
+                .try_for_each(|folder| inner(folder, &keep_closed));
         }
-        Ok(())
+        let keep_ours = mcsm_core::rights::keep_ours;
+        own(&self.place, &keep_ours)?;
+        large
+            .into_iter()
+            .try_for_each(|folder| inner(folder, &keep_ours))
     }
 
     /// What the parts of the core take, with the folders of the launcher in place of
@@ -111,8 +136,41 @@ impl Paths {
         core.logs = self.log.clone();
         core.state = self.state.clone();
         core.own = vec![self.root.clone()];
+        if self.is_apart() {
+            core.own.push(self.place.clone());
+        }
         core
     }
+}
+
+fn failed(path: &Path) -> impl FnOnce(std::io::Error) -> mcsm_core::Error + use<> {
+    let path = path.to_path_buf();
+    move |source| mcsm_core::Error::Io { path, source }
+}
+
+/// Makes a folder of the launcher's own with what leads to it, so that no other
+/// account gets into a new one, and holds it to what `kept` says.
+fn own(folder: &Path, kept: &impl Fn(&Path) -> mcsm_core::Result<()>) -> Result<()> {
+    if let Some(above) = folder.parent() {
+        std::fs::create_dir_all(above).map_err(failed(above))?;
+    }
+    match mcsm_core::rights::make_private(folder) {
+        // Or as it was made before, or by the user.
+        Ok(()) | Err(mcsm_core::Error::Exists { .. }) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Also a new one: a drive that keeps no rights has not closed it.
+    keep(folder, kept)
+}
+
+/// Makes a folder in one of the launcher's own, and holds it to the same.
+fn inner(folder: &Path, kept: &impl Fn(&Path) -> mcsm_core::Result<()>) -> Result<()> {
+    match std::fs::create_dir(folder) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(failed(folder)(error).into()),
+    }
+    keep(folder, kept)
 }
 
 /// Holds a folder to what a new one is.
@@ -164,6 +222,74 @@ mod tests {
             .chain(&core.own)
         {
             assert!(folder.starts_with(&paths.root), "{folder:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_large_is_in_the_one_folder_and_the_rest_stays() {
+        let local = Path::new(r"X:\local");
+        let paths = Paths::placed(local, Some(Path::new(r"D:\games\oli")));
+        assert_eq!(paths.root, Path::new(r"X:\local\oli-launcher"));
+        assert_eq!(paths.place, Path::new(r"D:\games\oli"));
+        for (folder, name) in [(&paths.state, "state"), (&paths.log, "log")] {
+            assert_eq!(folder, &paths.root.join(name));
+        }
+        for (folder, name) in [
+            (&paths.games, "games"),
+            (&paths.minecraft, "minecraft"),
+            (&paths.java, "java"),
+            (&paths.cache, "cache"),
+            (&paths.tmp, "tmp"),
+        ] {
+            assert_eq!(folder, &paths.place.join(name));
+        }
+        // The folder of the core is nowhere else, and both are the launcher's own.
+        let core = paths.core();
+        assert_eq!(core.own, [paths.root.clone(), paths.place.clone()]);
+        assert_eq!((&core.java, &core.cache), (&paths.java, &paths.cache));
+        assert_eq!((&core.state, &core.logs), (&paths.state, &paths.log));
+        // The usual one, however it is written, is the folder of before.
+        let usual = Paths::placed(local, Some(Path::new(r"x:\LOCAL\Oli-Launcher\")));
+        assert_eq!(usual, Paths::under(local));
+    }
+
+    /// Lets the users of the PC read `path`.
+    fn readable_by_users(path: &Path) {
+        let done = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX", "/Q"])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    /// The one folder holds programs and nothing secret: who may read it, may, as in
+    /// a folder among the programs, and nobody else changes it.
+    #[test]
+    fn the_one_folder_is_made_and_nobody_else_changes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let one = temp.path().join("one");
+        let paths = Paths::placed(&temp.path().join("local"), Some(&one));
+        paths.make().unwrap();
+        for folder in [&paths.state, &paths.log, &paths.games, &paths.minecraft] {
+            assert!(folder.is_dir(), "{folder:?}");
+        }
+        assert!(paths.java.starts_with(&one) && paths.java.is_dir());
+        let (owner, access, user) = owner_and_access(&one);
+        assert_eq!(owner, user);
+        assert!(access.starts_with("D:P"), "{access}");
+        readable_by_users(&one);
+        readable_by_users(&paths.root);
+        let read = owner_and_access(&one).1;
+        paths.make().unwrap();
+        assert_eq!(owner_and_access(&one).1, read);
+        assert!(!owner_and_access(&paths.root).1.contains(";;;BU)"));
+        open_to_all(&one);
+        open_to_all(&paths.java);
+        paths.make().unwrap();
+        for folder in [&one, &paths.java] {
+            let (_, access, _) = owner_and_access(folder);
+            assert!(!access.contains(";;;WD)"), "{folder:?}: {access}");
         }
     }
 

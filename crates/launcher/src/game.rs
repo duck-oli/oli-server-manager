@@ -39,9 +39,12 @@ mod files;
 #[cfg(test)]
 mod trial;
 
-pub(crate) use args::fill;
+pub(crate) use args::{fill, in_code_page};
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+/// Where Java keeps what is temporary, among the files of the game, if the user's own
+/// Temp is of no use to it: see `args::away_from_temp`.
+const TMP: &str = "tmp";
 /// The first Java that reads its arguments from a file.
 const TAKES_FILES: u32 = 9;
 /// How many files are fetched, and how many looked through, at the same time.
@@ -369,6 +372,10 @@ impl Plan {
                 (name == "path").then_some(path.as_str())
             }));
         }
+        // Before what is chosen here, which counts where both say the same.
+        let (natives, tmp) = (at(&natives_way(&self.id))?, at(Path::new(TMP))?);
+        let away = args::away_from_temp(&std::env::temp_dir(), &jvm, &natives, &tmp);
+        jvm.extend(away);
         let (wanted, may_come): (_, fn(&str) -> bool) = match &launch.jvm {
             Options::OfManager(wanted) => (wanted, mcsm_link::jvm_allowed),
             Options::OfFriend(wanted) => (wanted, |_| true),
@@ -425,6 +432,11 @@ impl Plan {
         std::fs::create_dir_all(game_dir).map_err(failed(game_dir))?;
         let natives = minecraft.join(natives_way(&self.id));
         std::fs::create_dir_all(&natives).map_err(failed(&natives))?;
+        // Java makes no folder for what is temporary.
+        if args::is_lacking(&std::env::temp_dir()) {
+            let tmp = minecraft.join(TMP);
+            std::fs::create_dir_all(&tmp).map_err(failed(&tmp))?;
+        }
         for library in &self.version.natives {
             going_on(cancel)?;
             library.unpack(minecraft, &natives)?;
