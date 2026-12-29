@@ -953,7 +953,6 @@ fn tokens_hold_the_dimensions_of_design_md() {
     };
     let one = |value: gpui_kit::Pixels| f32::from(value).to_string();
     for text in [
-        format!("고정 {}", pair(sizes::LAUNCHER)),
         format!(
             "기본 {}, 최소 {}",
             pair(sizes::WINDOW),
@@ -983,7 +982,7 @@ fn tokens_hold_the_dimensions_of_design_md() {
             pair((sizes::CHECKBOX, sizes::CHECKBOX)),
             one(radius::BADGE)
         ),
-        format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
+        format!("런처의 큰 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
     ] {
         assert!(design.contains(&text), "DESIGN.md does not say {text:?}");
     }

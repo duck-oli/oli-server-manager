@@ -129,8 +129,6 @@ pub mod size {
 
     pub const WINDOW: (Pixels, Pixels) = (px(1100.), px(720.));
     pub const WINDOW_MIN: (Pixels, Pixels) = (px(940.), px(600.));
-    /// The launcher window, title bar included. It has no other size.
-    pub const LAUNCHER: (Pixels, Pixels) = (px(340.), px(490.));
 
     pub const TITLE_BAR: Pixels = px(36.);
     pub const TITLE_BAR_PAD: Pixels = px(16.);
@@ -169,7 +167,7 @@ pub mod size {
     pub const FIELD_ERROR_GAP: Pixels = px(4.);
     /// A field for a number such as a port.
     pub const NUMBER_FIELD: Pixels = px(96.);
-    pub const LAUNCHER_BUTTON: Pixels = px(50.);
+    pub const LAUNCHER_BUTTON: Pixels = px(44.);
     /// Icon buttons: in a row, next to the menu title, on the rail.
     pub const ICON_BUTTON: Pixels = px(36.);
     pub const ICON_BUTTON_SMALL: Pixels = px(30.);
@@ -717,8 +715,6 @@ pub mod text {
         }
     }
 
-    /// The server name in the launcher.
-    pub const LAUNCHER_NAME: TextStyle = style(32., 40., 700.);
     pub const TITLE: TextStyle = style(24., 31., 700.);
     pub const NUMBER: TextStyle = style(20., 30., 600.);
     /// The server name above the menu.
