@@ -9,7 +9,7 @@ mod settings;
 pub(crate) mod text;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
@@ -35,13 +35,14 @@ use mcsm_ui::{
     BtnStyle, IconName, Rise as _, TabItem, arriving_in, button, card, context_menu, icon_button,
     keyed_focus, menu_entry, moving_bar, newcomers, progress_bar, tabs,
     tokens::{StyledText as _, color, radius, size, text as text_style},
-    with_scrollbar,
+    turning, with_scrollbar,
 };
 
 use crate::{
     app::{AppModel, BackupDemo, WAITS, Wanted},
     downloads,
     messages::Notice,
+    pages::nothing_yet,
     shell::line,
 };
 
@@ -80,8 +81,8 @@ pub struct BackupPage {
     settings: bool,
     limit: LimitField,
     /// The folder of the backups that was last asked about, and whether
-    /// OneDrive has a hand in it.
-    folder: Option<(PathBuf, bool)>,
+    /// OneDrive has a hand in it; `None` before the first answer.
+    folder: Option<(PathBuf, Option<bool>)>,
     /// Counts what was asked of the backend before a dialog or a change: only
     /// the answer to the last counts.
     asked: u64,
@@ -172,6 +173,16 @@ impl BackupPage {
         self.close_stale_question(window, cx);
         self.sync_settings(window, cx);
         cx.notify();
+    }
+
+    /// Whether the page has a blue button of its own: it has none in the
+    /// settings, and none before the backups are there.
+    pub(crate) fn has_blue(&self, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        !self.settings
+            && self.server.as_deref().is_some_and(|server| {
+                model.backups_error(server).is_none() && model.backups_of(server).is_some()
+            })
     }
 
     /// Whether this backup is one of those there are of the server.
@@ -763,6 +774,69 @@ impl BackupPage {
     }
 }
 
+/// What the place of the card above the list keeps: the card of the work in hand
+/// takes the place of that of what there is, and back.
+#[derive(Default)]
+struct TopCard {
+    of_job: bool,
+    /// The height it goes from, and that it was drawn with last.
+    from: Pixels,
+    drawn: Rc<Cell<Pixels>>,
+    /// That of the card in it.
+    full: Rc<Cell<Pixels>>,
+}
+
+/// `card`, whose place opens or closes to its height as it takes that of
+/// another one. `of_job` tells which of the two it is.
+fn top_card(
+    card: Div,
+    server: &str,
+    of_job: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    let part = arriving_in("backup-top", server.to_string(), of_job, window, cx);
+    let kept = window.use_keyed_state("backup-top-card", cx, |_, _| TopCard {
+        of_job,
+        ..TopCard::default()
+    });
+    let (from, drawn, full) = kept.update(cx, |kept, _| {
+        if kept.of_job != of_job {
+            (kept.of_job, kept.from) = (of_job, kept.drawn.get());
+        }
+        (kept.from, kept.drawn.clone(), kept.full.clone())
+    });
+    let height = full.clone();
+    let inside = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .on_prepaint(move |bounds, _, _| full.set(bounds.size.height))
+        .risen(part, Pixels::ZERO)
+        .child(card);
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .when(part < 1., |this| {
+            this.h(from + (height.get() - from) * part)
+                .overflow_hidden()
+        })
+        .on_prepaint(move |bounds, _, _| drawn.set(bounds.size.height))
+        .child(inside)
+}
+
+/// Where the page waits for the backups to be read.
+fn waiting() -> AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(turning("backup-reading", "백업을 불러오는 중"))
+        .into_any_element()
+}
+
 /// Takes the room that is left of the page.
 fn column() -> Div {
     div().flex_1().min_h_0().flex().flex_col()
@@ -853,7 +927,7 @@ impl Render for BackupPage {
         }
 
         let Some(overview) = overview else {
-            return div().into_any_element();
+            return waiting();
         };
 
         if active_job.is_none() && is_empty(&overview) {
@@ -942,10 +1016,11 @@ impl Render for BackupPage {
             );
 
         let now = SystemTime::now();
-        let top_card = match &active_job {
+        let card_above = match &active_job {
             Some(job) => self.job_card(job),
             None => self.summary_card(&server, &overview, next_auto, backup_dir.as_ref(), now),
         };
+        let above = top_card(card_above, &server, active_job.is_some(), window, cx);
 
         let items = match self.tab {
             Tab::Auto => &overview.auto.backups,
@@ -956,11 +1031,8 @@ impl Render for BackupPage {
         let ids = items.iter().map(|info| info.id.clone());
         let came = newcomers("backup-came", shown, ids, window, cx);
         let list_card: AnyElement = if items.is_empty() {
-            card()
-                .p(size::DIALOG_PAD)
-                .text_color(color::DIM)
-                .child(line("backup-tab-empty", "아직 백업이 없습니다"))
-                .into_any_element()
+            // [지금 백업] is above already.
+            nothing_yet("backup-tab-empty", "아직 백업이 없습니다", []).into_any_element()
         } else {
             let shared = self.shared_minutes_of(&server, now, cx);
             let rows: Vec<AnyElement> = items
@@ -1021,7 +1093,7 @@ impl Render for BackupPage {
             .flex_col()
             .risen(place, size::ARRIVE)
             .child(tab_bar)
-            .child(top_card)
+            .child(above)
             .child(
                 div()
                     .flex_1()

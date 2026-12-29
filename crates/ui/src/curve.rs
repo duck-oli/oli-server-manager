@@ -443,14 +443,14 @@ mod tests {
         let drawn = columns(&points, 0., 4.);
         assert_eq!(drawn.len(), 75 + 2);
         assert!(drawn.is_sorted_by(|a, b| a.0 < b.0));
-        let (peaks, calm): (Vec<&(f64, f32)>, Vec<&(f64, f32)>) =
-            drawn[1..76].iter().partition(|of| of.1 > 30.);
+        type Drawn = Vec<(f64, f32)>;
+        let (peaks, calm): (Drawn, Drawn) = drawn[1..76].iter().partition(|of| of.1 > 30.);
         assert!(
             calm.iter().all(|of| (of.1 - 25.).abs() < 1.),
             "{calm:?} is to be calm"
         );
         // At the time it was read.
-        assert_eq!(peaks, [&points[401]]);
+        assert_eq!(peaks, [points[401]]);
         // The ends are true values.
         assert_eq!((drawn[0], drawn[76]), (points[0], points[600]));
         // Half a second later the ones between are the same.

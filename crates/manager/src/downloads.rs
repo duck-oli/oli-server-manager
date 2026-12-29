@@ -3,12 +3,16 @@
 //! is done with the backups is there too while it goes on, whatever page is in
 //! front.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AnyElement, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, base::Button, base::Selectable as _, div,
+    ParentElement as _, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
+    base::Button,
+    base::Selectable as _,
+    component::scroll::{Scrollbar, ScrollbarAxis},
+    div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
@@ -18,8 +22,8 @@ use mcsm_core::{
     jobs::{self, JobState, JobView, Ring},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, RingState, button as ui_button, coming_or_going, focus_mark, icon,
-    icon_button, keyed_focus, progress_bar, progress_ring,
+    BtnStyle, IconName, RingState, Rise as _, button as ui_button, coming_or_going, focus_mark,
+    icon, icon_button, keyed_focus, newcomers, progress_bar, progress_ring,
     tokens::{self, StyledText as _, color, radius, size, text},
     usable,
 };
@@ -432,9 +436,35 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
     let backups = backups
         .iter()
         .filter(|job| matches!(job.state, JobState::Active));
-    let mut entries: Vec<_> = backups.map(|job| backup_entry(shell, job, cx)).collect();
-    entries.extend(puts.iter().map(|put| world_entry(shell, put, cx)));
-    entries.extend(jobs.iter().map(|job| entry(shell, job, window, cx)));
+    let mut entries: Vec<(SharedString, AnyElement)> = backups
+        .map(|job| {
+            let key = format!("backup-{}", job.id);
+            (key.into(), backup_entry(shell, job, cx))
+        })
+        .collect();
+    entries.extend(puts.iter().map(|put| {
+        let key = format!("world-{}", put.id);
+        (key.into(), world_entry(shell, put, cx))
+    }));
+    entries.extend(jobs.iter().map(|job| {
+        let key = format!("job-{}", job.id);
+        (key.into(), entry(shell, job, window, cx))
+    }));
+    // A line that comes into the open list fades in.
+    let keys = entries.iter().map(|(key, _)| key.clone());
+    let came = newcomers("download-came", "downloads", keys, window, cx);
+    let entries: Vec<_> = entries
+        .into_iter()
+        .map(|(key, entry)| {
+            let part = came.get(&key).copied().unwrap_or(1.);
+            div().flex_none().risen(part, Pixels::ZERO).child(entry)
+        })
+        .collect();
+    // Tab brings what it reaches into view: the list itself has no bar.
+    let scroll = window
+        .use_keyed_state("download-scroll", cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
     // A list that scrolls cuts at its edges, and the mark of the focus reaches
     // past a row: the list gets that much room and gives it back.
     let spill = size::FOCUS_LINE + size::FOCUS_GAP;
@@ -497,23 +527,30 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
                 }),
         )
         .child(
-            div()
-                .id("download-entries")
+            Scrollbar::bind_scroll_parent(div(), Rc::new(scroll.clone()), ScrollbarAxis::Vertical)
                 .flex()
                 .flex_col()
-                .max_h(size::DOWNLOADS_MAX)
-                .px(spill)
-                .mx(-spill)
-                .overflow_y_scroll()
-                .when(entries.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .py(size::DOWNLOAD_PAD)
-                            .opacity(tokens::POPUP_CAPTION_OPACITY)
-                            .child(line("no-downloads", "받는 파일이 없습니다")),
-                    )
-                })
-                .children(entries),
+                .child(
+                    div()
+                        .id("download-entries")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .max_h(size::DOWNLOADS_MAX)
+                        .px(spill)
+                        .mx(-spill)
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .when(entries.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .py(size::DOWNLOAD_PAD)
+                                    .opacity(tokens::POPUP_CAPTION_OPACITY)
+                                    .child(line("no-downloads", "받는 파일이 없습니다")),
+                            )
+                        })
+                        .children(entries),
+                ),
         );
     let panel = usable("downloads", open, panel, window, cx).into_any_element();
     // What it was over can be pressed as soon as it goes.

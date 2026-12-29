@@ -697,9 +697,15 @@ impl Shell {
         };
 
         // One button is blue: on these pages it is the page's own.
+        let plans =
+            |id: &str| model.schedules_error(id).is_none() && model.schedules_of(id).is_some();
         let start = match model.page() {
             Page::Content if self.pages.on_worlds(cx) => BtnStyle::Primary,
             Page::Users | Page::Content => BtnStyle::Secondary,
+            Page::Backup if self.pages.backup_has_blue(cx) => BtnStyle::Secondary,
+            Page::Schedule if server.as_ref().is_some_and(|(id, _)| plans(id)) => {
+                BtnStyle::Secondary
+            }
             _ => BtnStyle::Primary,
         };
 
