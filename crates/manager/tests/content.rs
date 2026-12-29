@@ -3565,3 +3565,16 @@ fn the_app_is_not_closed_on_a_change_of_the_contents(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(run.desktop.quits.get(), 1);
 }
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    let blue = run.step(cx, |window, _| {
+        ["켜기", "플러그인 찾기"].map(|name| common::is_blue(window, name))
+    });
+    assert_eq!(blue, [false, true]);
+}

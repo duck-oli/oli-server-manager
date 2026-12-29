@@ -692,6 +692,12 @@ impl Shell {
             })
         };
 
+        // One button is blue: on these pages it is the page's own.
+        let start = match model.page() {
+            Page::Users | Page::Content => BtnStyle::Secondary,
+            _ => BtnStyle::Primary,
+        };
+
         let actions = if is_home {
             let to_add = self.model.clone();
             Some(
@@ -719,7 +725,7 @@ impl Shell {
                     .read(cx)
                     .asks_rights(&Wanted::Start(power_id.clone()));
                 let power_button = if idle {
-                    button("power", "켜기", BtnStyle::Primary)
+                    button("power", "켜기", start)
                         .icon(IconName::Power)
                         .disabled(state == RunState::Unknown)
                         .turns(waits, WAITS)

@@ -27,6 +27,8 @@ use mcsm_manager::{
     open_main_window,
 };
 
+mod common;
+
 const OAK: &str = "oak";
 
 #[derive(Default)]
@@ -1905,4 +1907,22 @@ fn the_look_at_a_start_is_on_until_its_switch_is_turned_off(cx: &mut TestAppCont
     cx.run_until_parked();
     run.wait(cx, 30);
     assert_eq!(run.checks(), 0);
+}
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn one_button_is_blue_and_that_is_the_one_that_starts_a_server_that_is_off(
+    cx: &mut TestAppContext,
+) {
+    let run = page_of(cx, agreed());
+    run.click(cx, "확인");
+    let blue = |run: &Run, cx: &mut TestAppContext, names: [&'static str; 3]| {
+        run.step(cx, |window, _| {
+            names.map(|name| common::is_blue(window, name))
+        })
+    };
+    assert_eq!(blue(&run, cx, ["끄기", "복사", "다시 확인"]), [false, true, false]);
+    run.set_state(cx, RunState::Stopped);
+    assert_eq!(blue(&run, cx, ["켜기", "복사", "다시 확인"]), [true, false, false]);
 }

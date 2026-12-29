@@ -29,6 +29,8 @@ use mcsm_manager::{
     open_main_window,
 };
 
+mod common;
+
 const OAK: &str = "oak";
 
 #[derive(Default)]
@@ -2317,4 +2319,16 @@ fn the_windows_are_used_with_the_keyboard(cx: &mut TestAppContext) {
     run.tab_to(cx, SWITCH);
     run.press(cx, "space");
     assert!(run.has(cx, "화이트리스트를 켤까요?"));
+}
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppContext) {
+    let run = shown(cx, DemoBackend::users_mockup());
+    run.off(cx);
+    let blue = run.step(cx, |window, _| {
+        ["켜기", "유저 추가"].map(|name| common::is_blue(window, name))
+    });
+    assert_eq!(blue, [false, true]);
 }

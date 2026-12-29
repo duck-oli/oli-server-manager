@@ -7,7 +7,7 @@ use gpui_kit::{
     AnyElement, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement as _, SharedString,
     Styled as _, Window, base::ElementExt as _, div, prelude::FluentBuilder as _,
 };
-use mcsm_core::reach::Wall;
+use mcsm_core::{reach::Wall, run::RunState};
 use mcsm_ui::{
     BtnStyle, IconName, button, card, icon, icon_button, keyed_focus, menu_entry, reveal,
     reveal_drawn, status_dot,
@@ -97,6 +97,10 @@ impl ConnectionPage {
         let address = now.connection.kept.address(port);
         let known = address.is_some();
         let bad = headline == Headline::Closed;
+        // While the header offers to start the server, that is the blue button.
+        let starts = now
+            .state
+            .is_some_and(|state| state.is_off() || *state == RunState::Unknown);
 
         let big = match &address {
             Some(address) => div()
@@ -115,7 +119,7 @@ impl ConnectionPage {
                 true => ("복사했습니다", IconName::Check),
                 false => ("복사", IconName::Copy),
             };
-            let style = match bad {
+            let style = match bad || starts {
                 true => BtnStyle::Secondary,
                 false => BtnStyle::Primary,
             };
@@ -128,7 +132,7 @@ impl ConnectionPage {
             Some(_) => "다시 확인",
             None => "확인",
         };
-        let style = match known && !bad {
+        let style = match known && !bad || starts {
             true => BtnStyle::Secondary,
             false => BtnStyle::Primary,
         };
