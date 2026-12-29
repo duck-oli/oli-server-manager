@@ -31,6 +31,8 @@ const MAX_ADDRESSES: usize = 4096;
 const MAX_ASKED: usize = 20;
 /// How long they wait.
 const WAITS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The same that is said again sooner than this writes nothing.
+const AGAIN: u64 = 24 * 60 * 60;
 
 /// Held while the record is read and written. Nothing else is waited for under it.
 static LINKING: Mutex<()> = Mutex::new(());
@@ -80,13 +82,71 @@ impl Record {
         }
     }
 
-    /// Drops those who have waited long enough.
-    fn sweep(&mut self, now: SystemTime) {
+    /// Drops those who have waited long enough. Each of these says whether it
+    /// changed anything.
+    fn sweep(&mut self, now: SystemTime) -> bool {
         let oldest = seconds(now).saturating_sub(WAITS.as_secs());
-        for askers in self.asked.values_mut() {
-            askers.retain(|one| one.at >= oldest);
+        self.drop_askers(|_, one| one.at < oldest)
+    }
+
+    fn drop_askers(&mut self, gone: impl Fn(&str, &Asker) -> bool) -> bool {
+        let mut dropped = false;
+        for (server, askers) in &mut self.asked {
+            let before = askers.len();
+            askers.retain(|one| !gone(server, one));
+            dropped |= askers.len() != before;
         }
         self.asked.retain(|_, askers| !askers.is_empty());
+        dropped
+    }
+
+    fn address(&mut self, friend: [u8; 32], address: Ipv4Addr) -> bool {
+        let kept = &mut self.addresses;
+        match kept.iter().position(|(other, _)| *other == friend) {
+            Some(at) if kept[at].1 == address => false,
+            Some(at) => {
+                kept[at].1 = address;
+                true
+            }
+            None if kept.len() >= MAX_ADDRESSES => false,
+            None => {
+                kept.push((friend, address));
+                true
+            }
+        }
+    }
+
+    fn came(&mut self, server: &str, launcher: [u8; 32], who: &Account, now: SystemTime) -> bool {
+        let askers = self.asked.entry(server.to_string()).or_default();
+        let (uuid, at) = (who.uuid.into_bytes(), seconds(now));
+        if askers.iter().any(|one| {
+            (one.launcher, &one.name, one.uuid) == (launcher, &who.name, uuid)
+                && at.saturating_sub(one.at) < AGAIN
+        }) {
+            return false;
+        }
+        // One launcher waits once, and so does one player.
+        askers.retain(|one| one.launcher != launcher && !same_name(&one.name, &who.name));
+        askers.push(Asker {
+            launcher,
+            name: who.name.clone(),
+            uuid,
+            at,
+        });
+        askers.drain(..askers.len().saturating_sub(MAX_ASKED));
+        true
+    }
+
+    /// The launcher says that it is `name`: what it came as before is dropped, on
+    /// every server.
+    fn says(&mut self, launcher: [u8; 32], name: &str) -> bool {
+        self.drop_askers(|_, one| one.launcher == launcher && !same_name(&one.name, name))
+    }
+
+    fn answered(&mut self, server: &str, names: &[String]) -> bool {
+        self.drop_askers(|of, one| {
+            of == server && names.iter().any(|name| same_name(name, &one.name))
+        })
     }
 }
 
@@ -163,9 +223,60 @@ impl fmt::Debug for Keys {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub name: String,
-    /// The number of the account, as their launcher told it.
-    pub uuid: Uuid,
+    /// The number of the account, as their launcher claims it. Anybody with the
+    /// link can claim any: it is never what is put on a list. To add one, the
+    /// number is looked up by the name, as the page of the players does.
+    pub claimed: Uuid,
     pub at: SystemTime,
+}
+
+/// What was found of friends and is to be written down together. Of what takes
+/// each other's place only the last is kept.
+#[derive(Default)]
+pub struct Noted {
+    addresses: HashMap<[u8; 32], Ipv4Addr>,
+    says: HashMap<[u8; 32], String>,
+    came: HashMap<(String, [u8; 32]), (Account, SystemTime)>,
+    /// The server and the name.
+    answered: Vec<(String, String)>,
+}
+
+impl Noted {
+    pub fn is_empty(&self) -> bool {
+        self.addresses.is_empty()
+            && self.says.is_empty()
+            && self.came.is_empty()
+            && self.answered.is_empty()
+    }
+
+    pub fn address(&mut self, friend: [u8; 32], address: Ipv4Addr) {
+        self.addresses.insert(friend, address);
+    }
+
+    /// The launcher says that it is `name`, see [`Friends::says`].
+    pub fn says(&mut self, launcher: [u8; 32], name: &str) {
+        self.came
+            .retain(|(_, of), (who, _)| *of != launcher || same_name(&who.name, name));
+        self.says.insert(launcher, name.to_string());
+    }
+
+    /// See [`Friends::came`].
+    pub fn came(&mut self, server: &str, launcher: [u8; 32], who: &Account, at: SystemTime) {
+        self.answered
+            .retain(|(of, name)| of != server || !same_name(name, &who.name));
+        let key = (server.to_string(), launcher);
+        self.came.insert(key, (who.clone(), at));
+    }
+
+    /// See [`Friends::answered`].
+    pub fn answered(&mut self, server: &str, name: &str) {
+        self.came
+            .retain(|(of, _), (who, _)| of != server || !same_name(&who.name, name));
+        let one = (server.to_string(), name.to_string());
+        if !self.answered.contains(&one) {
+            self.answered.push(one);
+        }
+    }
 }
 
 impl Friends {
@@ -194,6 +305,7 @@ impl Friends {
         let record = match read(&file)? {
             Some(mut record) => {
                 record.secret = by_chance()?;
+                record.sweep(SystemTime::now());
                 record
             }
             None => Record::new()?,
@@ -211,22 +323,37 @@ impl Friends {
         }))
     }
 
-    pub fn keep_address(&self, friend: [u8; 32], address: Ipv4Addr) -> Result<()> {
-        self.note(|record| {
-            let kept = &mut record.addresses;
-            match kept.iter().position(|(other, _)| *other == friend) {
-                Some(at) if kept[at].1 == address => false,
-                Some(at) => {
-                    kept[at].1 = address;
-                    true
-                }
-                None if kept.len() >= MAX_ADDRESSES => false,
-                None => {
-                    kept.push((friend, address));
-                    true
-                }
+    /// Drops from the file what has waited too long. Whatever else is written
+    /// does so too.
+    pub fn tidy(&self, now: SystemTime) -> Result<()> {
+        self.note(now, |_| false)
+    }
+
+    /// Writes down at once what was found together.
+    pub fn write_down(&self, noted: &Noted, now: SystemTime) -> Result<()> {
+        self.note(now, |record| {
+            let mut changed = false;
+            for (launcher, name) in &noted.says {
+                changed |= record.says(*launcher, name);
             }
+            let mut came: Vec<_> = noted.came.iter().collect();
+            // In the order they came, the latest last.
+            came.sort_by_key(|&((_, launcher), &(_, at))| (at, *launcher));
+            for ((server, launcher), (who, at)) in came {
+                changed |= record.came(server, *launcher, who, *at);
+            }
+            for (server, name) in &noted.answered {
+                changed |= record.answered(server, std::slice::from_ref(name));
+            }
+            for (friend, address) in &noted.addresses {
+                changed |= record.address(*friend, *address);
+            }
+            changed
         })
+    }
+
+    pub fn keep_address(&self, friend: [u8; 32], address: Ipv4Addr) -> Result<()> {
+        self.note(SystemTime::now(), |record| record.address(friend, address))
     }
 
     /// Those who came to `server` and were not on its whitelist, the latest first.
@@ -239,7 +366,7 @@ impl Friends {
         let askers = record.asked.remove(server).unwrap_or_default();
         let asked = askers.into_iter().rev().map(|one| Asked {
             name: one.name,
-            uuid: Uuid::from_bytes(one.uuid),
+            claimed: Uuid::from_bytes(one.uuid),
             at: UNIX_EPOCH + Duration::from_secs(one.at),
         });
         Ok(asked.collect())
@@ -254,62 +381,37 @@ impl Friends {
         who: &Account,
         now: SystemTime,
     ) -> Result<()> {
-        self.note(|record| {
-            record.sweep(now);
-            let askers = record.asked.entry(server.to_string()).or_default();
-            // One launcher waits once, and so does one player.
-            askers.retain(|one| one.launcher != launcher && !same_name(&one.name, &who.name));
-            askers.push(Asker {
-                launcher,
-                name: who.name.clone(),
-                uuid: who.uuid.into_bytes(),
-                at: seconds(now),
-            });
-            askers.drain(..askers.len().saturating_sub(MAX_ASKED));
-            true
-        })
+        self.note(now, |record| record.came(server, launcher, who, now))
     }
 
     /// The launcher says that it is `name`: what it came as before is dropped, on
     /// every server.
     pub fn says(&self, launcher: [u8; 32], name: &str) -> Result<()> {
-        self.drop_askers(|_, one| one.launcher == launcher && !same_name(&one.name, name))
+        self.note(SystemTime::now(), |record| record.says(launcher, name))
     }
 
     /// Those of these names wait no longer: they were put on the list, or taken away.
     pub fn answered(&self, server: &str, names: &[String]) -> Result<()> {
-        self.drop_askers(|of, one| {
-            of == server && names.iter().any(|name| same_name(name, &one.name))
-        })
+        self.note(SystemTime::now(), |record| record.answered(server, names))
     }
 
     /// Drops who came to a server that is removed.
     pub(super) fn forget_asked(&self, server: &str) -> Result<()> {
-        self.drop_askers(|of, _| of == server)
-    }
-
-    fn drop_askers(&self, gone: impl Fn(&str, &Asker) -> bool) -> Result<()> {
-        self.note(|record| {
-            let mut dropped = false;
-            for (server, askers) in &mut record.asked {
-                let before = askers.len();
-                askers.retain(|one| !gone(server, one));
-                dropped |= askers.len() != before;
-            }
-            record.asked.retain(|_, askers| !askers.is_empty());
-            dropped
+        self.note(SystemTime::now(), |record| {
+            record.drop_askers(|of, _| of == server)
         })
     }
 
     /// Changes the record where there is one: no link is made by this. `change`
     /// says whether it did anything.
-    fn note(&self, change: impl FnOnce(&mut Record) -> bool) -> Result<()> {
+    fn note(&self, now: SystemTime, change: impl FnOnce(&mut Record) -> bool) -> Result<()> {
         let _linking = linking();
         let file = self.link_file();
-        if let Some(mut record) = read(&file)?
-            && change(&mut record)
-        {
-            write(&file, &record)?;
+        if let Some(mut record) = read(&file)? {
+            let swept = record.sweep(now);
+            if change(&mut record) || swept {
+                write(&file, &record)?;
+            }
         }
         Ok(())
     }

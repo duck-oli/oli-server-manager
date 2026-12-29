@@ -15,8 +15,8 @@ use serde_json::value::RawValue;
 
 use super::{
     Ask, Error, File, Kind, Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_MEMORY_MB, MAX_OPTIONS,
-    MAX_PORTS, MAX_SERVERS, MIN_MEMORY_MB, Modpack, Pack, Place, Port, Proto, Result, ServerCard,
-    Source, State, Told, VERSION, hex, outdated, unturned,
+    MAX_PORTS, MAX_SERVERS, MIN_MEMORY_MB, Modpack, Pack, Place, Player, Port, Proto, Result,
+    ServerCard, Source, State, Told, VERSION, hex, outdated, unturned,
 };
 use crate::jvm;
 use crate::names::is_short_name;
@@ -122,10 +122,11 @@ impl Ask {
         }
         #[derive(Deserialize)]
         struct Me {
-            name: String,
-            #[serde(deserialize_with = "hex::deserialize")]
-            id: [u8; 16],
+            name: Option<String>,
+            id: Option<Number>,
         }
+        #[derive(Deserialize)]
+        struct Number(#[serde(deserialize_with = "hex::deserialize")] [u8; 16]);
         #[derive(Deserialize)]
         struct IdAndPort {
             id: String,
@@ -153,7 +154,12 @@ impl Ask {
             }
             "me" => {
                 let Me { name, id } = entry(raw)?;
-                Ask::Me { name, id }
+                let who = match (name, id) {
+                    (Some(name), Some(Number(id))) => Some(Player { name, id }),
+                    (None, None) => None,
+                    _ => return Err(Error::Bad("a name and a number of a player")),
+                };
+                Ask::Me { who }
             }
             _ => return Err(Error::Bad("a question that is not known")),
         };

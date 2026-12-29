@@ -240,10 +240,18 @@ pub enum Ask {
     /// once on each link, and again when another logs in. What it says is nothing
     /// that is gone by: it only says how the friend is told of each server.
     Me {
-        name: String,
-        #[serde(serialize_with = "hex::serialize")]
-        id: [u8; 16],
+        /// Nothing where nobody is signed in there, any more.
+        #[serde(flatten)]
+        who: Option<Player>,
     },
+}
+
+/// Who plays on a launcher: the name and the number of their account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Player {
+    pub name: String,
+    #[serde(serialize_with = "hex::serialize")]
+    pub id: [u8; 16],
 }
 
 /// The length of the body after this head, which is looked at before anything of
@@ -380,7 +388,10 @@ impl Ask {
     fn check(&self) -> Result<()> {
         match self {
             Ask::Servers | Ask::Watch => Ok(()),
-            Ask::Me { name, .. } => ensure(is_player(name), "a name of a player"),
+            Ask::Me { who } => ensure(
+                who.as_ref().is_none_or(|who| is_player(&who.name)),
+                "a name of a player",
+            ),
             Ask::Pack { id } => ensure(is_id(id), "an id"),
             Ask::Bytes { from, .. } => ensure(*from <= MAX_SIZE, "a place in a file"),
             Ask::Game { id, port } | Ask::Udp { id, port } => {

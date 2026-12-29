@@ -6,13 +6,13 @@ use std::{
     collections::HashSet,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use common::{wrong as wrong_secret, *};
 use mcsm_link::{
-    Ask, Door, Invite, Key, Linked, NetError, Pack, Reachable, Secret, Told, body_length,
+    Ask, Door, Invite, Key, Linked, NetError, Pack, Player, Reachable, Secret, Told, body_length,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1221,20 +1221,89 @@ async fn who_plays_is_said_to_the_manager_and_again_on_each_new_link() {
     let door = TestDoor::new();
     let host = common::open(&door).await;
     let friend = dial(2, invite(&door), &host);
+    let player = |name: &str, number| {
+        let name = name.to_string();
+        Some(Player {
+            name,
+            id: [number; 16],
+        })
+    };
     // Also before there is a link.
-    friend.tell_me("Steve", [1; 16]);
+    friend.tell_me(player("Steve", 1));
     let said = || door.said.lock().unwrap().clone();
     wait("who plays was not said", || !said().is_empty()).await;
     let id = Key::new([2; 32]).id();
-    assert_eq!(said(), [(id, "Steve".to_string(), [1; 16])]);
+    let (who, first, steve) = said()[0].clone();
+    assert_eq!((who, steve), (id, player("Steve", 1)));
+    // It is said on the connection whose servers are told.
+    assert!(door.watched.lock().unwrap().contains(&first));
 
-    friend.tell_me("Alex", [2; 16]);
+    friend.tell_me(player("Alex", 2));
     wait("another login was not said", || said().len() == 2).await;
-    assert_eq!(said()[1], (id, "Alex".to_string(), [2; 16]));
+    assert_eq!(said()[1], (id, first, player("Alex", 2)));
 
     host.cut_all();
     wait("the new link was told nothing", || said().len() == 3).await;
-    assert_eq!(said()[2], said()[1]);
+    let (_, second, alex) = said()[2].clone();
+    assert_eq!(alex, player("Alex", 2));
+    assert!(second > first, "{second} after {first}");
+
+    friend.tell_me(None);
+    wait("that nobody is there was not said", || said().len() == 4).await;
+    assert_eq!(said()[3], (id, second, None));
+    host.close().await;
+}
+
+/// The door names the ports of a server, and is asked again as each stream is
+/// opened whether what goes there still gets to the server.
+#[tokio::test]
+async fn nothing_is_carried_to_a_port_that_is_another_programs() {
+    let (port, mut comes) = echo().await;
+    let (voice, mut voices) = echo_udp().await;
+    let door = TestDoor::with(vec![tcp(port), udp(voice)]);
+    door.elsewhere.store(true, Ordering::SeqCst);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let id = || "one".to_string();
+    let game = Ask::Game { id: id(), port }.frame().unwrap();
+    let mut datagrams = Ask::Udp {
+        id: id(),
+        port: voice,
+    }
+    .frame()
+    .unwrap();
+    datagrams.extend(voice.to_be_bytes());
+
+    let (mut send, mut recv) = stranger.say(&game).await;
+    send.write_all(b"in").await.ok();
+    let read = timeout(LONG, recv.read(&mut [0; 1])).await.unwrap();
+    assert!(read.is_err(), "the game was carried: {read:?}");
+    let (_send, mut recv) = stranger.say(&datagrams).await;
+    let read = timeout(LONG, recv.read(&mut [0; 1])).await.unwrap();
+    assert!(read.is_err(), "the datagrams were carried: {read:?}");
+    assert!(comes.try_recv().is_err() && voices.try_recv().is_err());
+    host.close().await;
+}
+
+/// A server that is hidden meanwhile, or a file that is another by now.
+#[tokio::test]
+async fn a_file_that_is_no_longer_given_is_not_sent_to_its_end() {
+    let door = TestDoor::new();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("mod"), noise(8 << 20)).unwrap();
+    door.list([5; 64], folder.path().join("mod"));
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let mut coming = friend.bytes([5; 64], 0).await.unwrap();
+    coming.read_exact(&mut [0; 4096]).await.unwrap();
+
+    door.files.lock().unwrap().clear();
+    // It is looked at once a second.
+    sleep(Duration::from_secs(3)).await;
+
+    let mut rest = vec![];
+    let ended = timeout(LONG, coming.read_to_end(&mut rest)).await.unwrap();
+    assert!(ended.is_err(), "{} bytes more came", rest.len());
     host.close().await;
 }
 

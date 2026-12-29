@@ -26,7 +26,7 @@ use crate::{
     invite::Invite,
     net::{ALPN, CLOSED, FILE_READ, Key, Net, NetError, NetResult, Side, Stream},
     udp::Datagrams,
-    words::{self, Ask, MAX_FRAME, Pack, Told, Who},
+    words::{self, Ask, MAX_FRAME, Pack, Player, Told, Who},
 };
 
 /// How long an attempt may take, up to the first list of servers, where there was a
@@ -251,12 +251,11 @@ impl Friend {
         Carried::open(id, self.servers(), self.line.clone())
     }
 
-    /// Says who plays here, by the name and the number of the account: now, if the
+    /// Says who plays here, or with `None` that nobody is signed in: now, if the
     /// manager is reached, and again on each link that is made anew. A name that
     /// is none of Minecraft's is not said.
-    pub fn tell_me(&self, name: &str, id: [u8; 16]) {
-        let name = name.to_string();
-        self.me.send_replace(Some(Ask::Me { name, id }));
+    pub fn tell_me(&self, who: Option<Player>) {
+        self.me.send_replace(Some(Ask::Me { who }));
     }
 
     /// Takes leave of the manager, which so knows at once.

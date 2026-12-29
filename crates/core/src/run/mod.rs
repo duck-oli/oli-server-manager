@@ -36,6 +36,7 @@ use crate::model::{JAVA_OWN_MB, JavaChoice, Server, ServerKind};
 use crate::net_agent::{NetAgent, NoNet};
 use crate::people::live::Watched;
 use crate::ping::{self, Players};
+use crate::reach::Proto;
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
@@ -52,6 +53,7 @@ pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
 pub use preflight::Problem;
+pub use process::listens_alone;
 pub(crate) use process::{Process, Records, listeners, program_name, program_path, udp_sockets};
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
@@ -716,6 +718,34 @@ impl Supervisor {
             .next()
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
         next_listening(&server.dir)
+    }
+
+    /// Whether what comes to `address` gets to the process of the run `run` of
+    /// the server and to no other program, see [`listens_alone`]. `run` is
+    /// `None` for a server that was left by an earlier run of the app. `false`
+    /// where that cannot be told.
+    ///
+    /// Asks Windows: not for a thread that draws.
+    pub fn holds_port(
+        &self,
+        id: &str,
+        run: Option<u64>,
+        address: SocketAddr,
+        proto: Proto,
+    ) -> bool {
+        let pid = match run {
+            Some(run) => {
+                let process = self.slot(id).process_of(run).ok().flatten();
+                process.map(|(pid, _)| pid)
+            }
+            None => {
+                let left = self.shared.records.alive().unwrap_or_default();
+                let mut left = left.into_iter();
+                let record = left.find(|record| record.server_id == id);
+                record.map(|record| record.pid)
+            }
+        };
+        pid.is_some_and(|pid| listens_alone(pid, address, proto))
     }
 
     /// The ids of the servers that have a process, sorted.

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
@@ -34,8 +35,14 @@ impl State {
     }
 }
 
+/// One moment for all of a test run, to the second. Close to the clock, by which
+/// what is too old goes whenever anything is written.
 fn now() -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    static NOW: LazyLock<u64> = LazyLock::new(|| {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        since.unwrap().as_secs()
+    });
+    UNIX_EPOCH + Duration::from_secs(*NOW)
 }
 
 fn player(name: &str, number: u128) -> Account {
@@ -63,6 +70,7 @@ fn nothing_is_made_before_a_link_is_asked_for() {
         .unwrap();
     friends.says([1; 32], "Steve").unwrap();
     friends.answered("a", &["Steve".to_string()]).unwrap();
+    friends.tidy(now()).unwrap();
     assert!(friends.addresses().unwrap().is_empty());
     assert!(friends.asked("a", now()).unwrap().is_empty());
     assert!(!state.file().exists());
@@ -206,7 +214,7 @@ fn twenty_of_a_server_are_kept_and_the_latest_first() {
     assert_eq!(asked, expected);
     assert_eq!(names(&state.again(), "b", now()), ["other"]);
     let first = &state.friends.asked("b", now()).unwrap()[0];
-    assert_eq!((first.uuid, first.at), (Uuid::from_u128(99), now()));
+    assert_eq!((first.claimed, first.at), (Uuid::from_u128(99), now()));
 }
 
 #[test]
@@ -260,6 +268,74 @@ fn who_came_is_gone_after_thirty_days() {
     let after = now() + DAY * 30 + Duration::from_secs(1);
     assert_eq!(names(friends, "a", after), ["new"]);
     assert!(names(friends, "a", now() + DAY * 40).is_empty());
+}
+
+#[test]
+fn who_waited_too_long_goes_from_the_file() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let friends = &state.friends;
+    let written = || std::fs::read_to_string(state.file()).unwrap();
+    // Written down as of then.
+    let came = |name: &str, at| {
+        friends.came("a", [9; 32], &player(name, 9), at).unwrap();
+        assert!(written().contains(name), "{name}");
+    };
+    let long_ago = now() - DAY * 31;
+
+    // At the start.
+    came("first", long_ago);
+    friends.tidy(now()).unwrap();
+    assert!(!written().contains("first"));
+    // And whenever something else is written.
+    came("second", long_ago);
+    friends
+        .keep_address([1; 32], [127, 1, 0, 1].into())
+        .unwrap();
+    assert!(!written().contains("second"));
+    came("third", long_ago);
+    friends.renew().unwrap();
+    assert!(!written().contains("third"));
+}
+
+#[test]
+fn what_is_said_again_soon_writes_nothing() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let friends = &state.friends;
+    let steve = player("Steve", 1);
+    friends.came("a", [1; 32], &steve, now() - DAY).unwrap();
+    let written = std::fs::read(state.file()).unwrap();
+
+    let soon = now() - DAY + Duration::from_secs(3600);
+    friends.came("a", [1; 32], &steve, soon).unwrap();
+    friends.says([1; 32], "Steve").unwrap();
+    assert!(std::fs::read(state.file()).unwrap() == written);
+
+    // A day later it counts as having come again.
+    friends.came("a", [1; 32], &steve, now()).unwrap();
+    assert_eq!(friends.asked("a", now()).unwrap()[0].at, now());
+}
+
+#[test]
+fn what_came_together_is_written_in_the_order_it_was_said() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let after = |seconds| now() + Duration::from_secs(seconds);
+    let mut noted = Noted::default();
+    noted.address([1; 32], [127, 1, 0, 1].into());
+    noted.came("a", [1; 32], &player("Steve", 1), now());
+    noted.came("a", [2; 32], &player("Kim", 2), after(1));
+    noted.came("a", [3; 32], &player("Bo", 3), after(2));
+    // Another login on the first, and Kim put on the list.
+    noted.says([1; 32], "Alex");
+    noted.came("a", [1; 32], &player("Alex", 4), after(3));
+    noted.answered("a", "kim");
+
+    state.friends.write_down(&noted, after(4)).unwrap();
+
+    assert_eq!(names(&state.friends, "a", after(5)), ["Alex", "Bo"]);
+    assert_eq!(state.friends.addresses().unwrap().len(), 1);
 }
 
 #[test]

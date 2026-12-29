@@ -3,9 +3,11 @@
 
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant, SystemTime},
 };
 
 use mcsm_core::{
@@ -13,10 +15,11 @@ use mcsm_core::{
     friends::Friends,
     model::ServerConfig,
     paths::Paths,
+    people::Account,
     run::{RunSnapshot, RunState},
 };
 use mcsm_link::{
-    Friend, Invite, Key, Kind, Linked, Net, NetError, Port, Proto, ServerCard, State, Told,
+    Friend, Invite, Key, Kind, Linked, Net, NetError, Player, Port, Proto, ServerCard, State, Told,
 };
 use tokio::{runtime::Runtime, sync::watch, time::timeout};
 use uuid::Uuid;
@@ -143,6 +146,111 @@ fn card<'a>(told: &'a Told, id: &str) -> Option<&'a ServerCard> {
     told.servers.iter().find(|card| card.id == id)
 }
 
+fn player(name: &str, number: Uuid) -> Option<Player> {
+    Some(Player {
+        name: name.to_string(),
+        id: number.into_bytes(),
+    })
+}
+
+/// A server of the test on this PC, which sends back what it is sent, and tells
+/// of each connection.
+fn echo() -> (u16, mpsc::Receiver<()>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (came, comes) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in server.incoming().flatten() {
+            came.send(()).ok();
+            std::thread::spawn(move || {
+                let mut back = stream.try_clone().unwrap();
+                let mut from = stream;
+                std::io::copy(&mut from, &mut back).ok();
+            });
+        }
+    });
+    (port, comes)
+}
+
+/// Sends through the port that is carried here and takes what comes back.
+fn ask(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(b"hello")?;
+    stream.read_exact(&mut [0; 5])
+}
+
+/// Whether a stream that is open ends now, without anything more.
+fn ends(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match stream.read(&mut [0; 1]) {
+        Ok(read) => read == 0,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+fn running() -> RunSnapshot {
+    RunSnapshot {
+        state: RunState::Running {
+            since: std::time::SystemTime::now(),
+        },
+        run: Some(1),
+        last_run: Some(1),
+        killed: false,
+        asked: false,
+    }
+}
+
+/// A friend who has the game port of the server `a` of the test, which runs
+/// as the process `pid`.
+struct Playing {
+    world: World,
+    states: watch::Sender<RunSnapshot>,
+    friend: Friend,
+    carried: mcsm_link::Carried,
+    came: mpsc::Receiver<()>,
+}
+
+impl Playing {
+    fn new(pid: u32) -> Playing {
+        let (port, came) = echo();
+        let world = World::new();
+        world.add("a", "vanilla", &format!("server-port={port}\n"));
+        let states = watch::Sender::new(running());
+        world.backend.stand_in("a", states.subscribe());
+        world.backend.stand_in_process("a", pid);
+        let invite = world.invite();
+        let friend = world.join(2, &invite);
+        world.told(&friend, |told| {
+            card(told, "a").is_some_and(|a| a.state == State::On)
+        });
+        let carried = world.block(friend.carry("a")).unwrap();
+        Playing {
+            world,
+            states,
+            friend,
+            carried,
+            came,
+        }
+    }
+
+    /// A new connection of the game, if it gets through.
+    fn connect(&self) -> std::io::Result<TcpStream> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.carried.port()))?;
+        ask(&mut stream)?;
+        Ok(stream)
+    }
+
+    fn close(self) {
+        drop(self.carried);
+        self.world.block(self.friend.close());
+    }
+}
+
 fn let_in(told: &Told, id: &str) -> Option<bool> {
     card(told, id).and_then(|card| card.let_in)
 }
@@ -232,7 +340,7 @@ fn each_friend_is_told_whether_they_can_join_and_who_cannot_is_noted() {
         told.servers.len() == 2 && told.servers.iter().all(|card| card.let_in.is_none())
     });
 
-    friend.tell_me("Steve", STEVE.into_bytes());
+    friend.tell_me(player("Steve", STEVE));
 
     world.told(&friend, |told| {
         let_in(told, "a") == Some(false) && let_in(told, "b") == Some(true)
@@ -241,7 +349,7 @@ fn each_friend_is_told_whether_they_can_join_and_who_cannot_is_noted() {
     assert!(world.asked("b").is_empty());
 
     // Another login on the same launcher: only the last one waits.
-    friend.tell_me("Alex", ALEX.into_bytes());
+    friend.tell_me(player("Alex", ALEX));
     until("the last name only", || world.asked("a") == ["Alex"]);
 
     // Put on the list: they are told anew, and wait no longer.
@@ -257,7 +365,7 @@ fn each_friend_is_told_whether_they_can_join_and_who_cannot_is_noted() {
     });
 
     // [지우기]: not noted again until they come again.
-    friend.tell_me("Steve", STEVE.into_bytes());
+    friend.tell_me(player("Steve", STEVE));
     until("they are noted", || world.asked("a") == ["Steve"]);
     world
         .block(world.backend.forget_asked("a", "Steve"))
@@ -269,61 +377,156 @@ fn each_friend_is_told_whether_they_can_join_and_who_cannot_is_noted() {
 
 #[test]
 fn a_game_is_carried_only_to_a_server_that_runs() {
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = server.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in server.incoming().flatten() {
-            std::thread::spawn(move || {
-                let mut back = stream.try_clone().unwrap();
-                let mut from = stream;
-                std::io::copy(&mut from, &mut back).ok();
-            });
-        }
-    });
+    let playing = Playing::new(std::process::id());
+    let mut game = playing.connect().unwrap();
+
+    playing.states.send_replace(RunSnapshot::STOPPED);
+
+    assert!(ends(&mut game), "the open one goes on");
+    assert!(playing.connect().is_err(), "it does not run");
+    playing.close();
+}
+
+#[test]
+fn a_port_that_another_program_has_carries_nothing() {
+    // What runs the server is not what listens at its port: the test does.
+    let mut other = Command::new("cmd")
+        .args(["/c", "pause"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let playing = Playing::new(other.id());
+
+    let carried = playing.connect();
+
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(carried.is_err(), "another program was reached");
+    assert!(playing.came.try_recv().is_err(), "it was even connected to");
+    playing.close();
+}
+
+#[test]
+fn a_server_that_is_hidden_takes_no_new_game_and_loses_the_open_one() {
+    let playing = Playing::new(std::process::id());
+    let mut game = playing.connect().unwrap();
+
+    Friends::open(&playing.world.paths)
+        .show("a", false)
+        .unwrap();
+
+    // At once: not only when the servers are looked at again.
+    assert!(playing.connect().is_err(), "a new game was carried");
+    assert!(ends(&mut game), "the open one goes on");
+    playing.close();
+}
+
+#[test]
+fn a_list_that_was_begun_before_the_server_was_hidden_is_not_sent() {
     let world = World::new();
-    world.add("a", "vanilla", &format!("server-port={port}\n"));
-    let states = watch::Sender::new(RunSnapshot::STOPPED);
-    world.backend.stand_in("a", states.subscribe());
+    world.add("a", "fabric", "");
     let invite = world.invite();
     let friend = world.join(2, &invite);
-    world.told(&friend, |told| {
-        card(told, "a").is_some_and(|a| !a.ports.is_empty())
-    });
-    let carried = world.block(friend.carry("a")).unwrap();
-    let ask = |stream: &mut TcpStream| -> std::io::Result<()> {
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.write_all(b"hello")?;
-        stream.read_exact(&mut [0; 5])
-    };
-    let connect = || TcpStream::connect(("127.0.0.1", carried.port())).unwrap();
-    assert!(ask(&mut connect()).is_err(), "it does not run");
+    world.told(&friend, |told| card(told, "a").is_some());
+    let friends = Friends::open(&world.paths);
+    world
+        .backend
+        .link()
+        .after_next_list(move || friends.show("a", false).unwrap());
 
-    states.send_replace(RunSnapshot {
-        state: RunState::Running {
-            since: std::time::SystemTime::now(),
-        },
-        run: Some(1),
-        last_run: Some(1),
-        killed: false,
-        asked: false,
-    });
-    world.told(&friend, |told| {
-        card(told, "a").is_some_and(|a| a.state == State::On)
-    });
-    let mut game = connect();
-    ask(&mut game).unwrap();
+    let pack = world.block(friend.pack("a"));
 
-    states.send_replace(RunSnapshot::STOPPED);
-    game.set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let ended = game.read(&mut [0; 1]);
-    let waited = matches!(&ended, Err(error) if matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    ));
-    assert!(!waited && !matches!(ended, Ok(1..)), "{ended:?}");
-    drop(carried);
+    assert!(matches!(pack, Err(NetError::NotThere)), "{pack:?}");
     world.block(friend.close());
+}
+
+#[test]
+fn a_new_connection_begins_without_a_name() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=false\n");
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    friend.tell_me(player("Steve", STEVE));
+    world.told(&friend, |told| let_in(told, "a") == Some(true));
+    // Nobody is signed in there any more.
+    friend.tell_me(None);
+    world.told(&friend, |told| {
+        card(told, "a").is_some() && let_in(told, "a").is_none()
+    });
+    friend.tell_me(player("Steve", STEVE));
+    world.told(&friend, |told| let_in(told, "a") == Some(true));
+    world.block(friend.close());
+
+    // The same launcher again, which says nothing of who plays.
+    let again = world.join(2, &invite);
+
+    let told = world.told(&again, |told| card(told, "a").is_some());
+    assert_eq!(let_in(&told, "a"), None);
+    world.block(again.close());
+}
+
+#[test]
+fn what_is_noted_goes_to_the_record_through_one_writer() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+
+    for n in 0..200u8 {
+        door.keep_address([n; 32], Ipv4Addr::new(127, 9, 0, n + 1));
+    }
+
+    let friends = Friends::open(&world.paths);
+    until("all addresses are kept", || {
+        friends.addresses().unwrap().len() == 200
+    });
+    let writes = link.writes();
+    assert!((1..=5).contains(&writes), "written {writes} times");
+}
+
+#[test]
+fn what_is_too_old_is_gone_from_the_record_once_the_app_starts() {
+    let world = World::new();
+    world.invite();
+    world.block(world.backend.close_link());
+    let World {
+        temp,
+        paths,
+        runtime,
+        backend,
+    } = world;
+    drop(backend);
+    drop(runtime);
+    let long_ago = SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+    let who = Account {
+        name: "Longago".to_string(),
+        uuid: STEVE,
+    };
+    let friends = Friends::open(&paths);
+    friends.came("a", [1; 32], &who, long_ago).unwrap();
+    let written = || std::fs::read_to_string(paths.state.join("friends.json")).unwrap();
+    assert!(written().contains("Longago"));
+
+    let world = World::in_folder(temp);
+
+    assert!(world.block(world.backend.link_trouble()).is_none());
+    assert!(!written().contains("Longago"));
+}
+
+#[test]
+fn leaving_is_given_two_seconds_for_all_of_it() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    // As while the link is being opened or made anew.
+    let _held = world.runtime.block_on(link.hold());
+    let began = Instant::now();
+
+    world.block(world.backend.close_link());
+
+    let waited = began.elapsed();
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
 }
 
 #[test]

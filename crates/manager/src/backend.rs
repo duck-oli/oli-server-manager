@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     io::{ErrorKind, Read as _},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -22,7 +22,7 @@ use std::{
 use crate::{
     autostart, installed,
     lan::{join_address, lan_ip},
-    link::{Link, States},
+    link::{Holds, Link, States},
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
@@ -70,7 +70,7 @@ use mcsm_core::{
     provider::{Build, GameVersion},
     reach::{
         self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
-        OwnPort, Port, PortKey, ServerSays, Started, Wall,
+        OwnPort, Port, PortKey, Proto, ServerSays, Started, Wall,
         firewall::{self, Asked},
     },
     rights::{self, Need, Use},
@@ -880,6 +880,10 @@ pub trait Backend: 'static {
     /// How many friends are on now.
     fn friends(&self) -> watch::Receiver<usize>;
     /// Those who came to the server and are not on its whitelist, the latest first.
+    ///
+    /// Name and number are what their launcher says, and anybody with the link
+    /// can say any: `claimed` is never what is put on a list. [화이트리스트에 추가]
+    /// looks the number up by the name, as the page of the players does.
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>>;
     /// Takes one of them off that list.
     fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<()>>;
@@ -1469,6 +1473,8 @@ impl CoreBackend {
             #[cfg(test)]
             stand_ins: Mutex::default(),
             #[cfg(test)]
+            processes: Mutex::default(),
+            #[cfg(test)]
             stops_begun: AtomicU64::new(0),
         });
         let store = ctx.store.clone();
@@ -1506,7 +1512,12 @@ impl CoreBackend {
             let joined = joined.clone();
             Arc::new(move |id: &str| joined.state_of(id))
         };
-        let link = Link::new(ctx.clone(), supervisor.clone(), states, runtime.clone());
+        let holds: Holds = {
+            let joined = joined.clone();
+            Arc::new(move |id: &str, run, at, proto| joined.holds_port(id, run, at, proto))
+        };
+        let (on, at) = (supervisor.clone(), runtime.clone());
+        let link = Link::new(ctx.clone(), on, states, holds, at);
         let (opening, ready) = (link.clone(), joined.clone());
         // Once the folders are whole, as for the servers.
         let door = runtime.spawn(async move {
@@ -1568,6 +1579,16 @@ impl CoreBackend {
     #[cfg(test)]
     pub(crate) fn stand_in(&self, id: &str, states: watch::Receiver<RunSnapshot>) {
         self.joined.stand_in(id, states);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stand_in_process(&self, id: &str, pid: u32) {
+        locked(&self.joined.processes).insert(id.to_string(), pid);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link(&self) -> Arc<Link> {
+        self.link.clone()
     }
 
     #[cfg(test)]
@@ -3506,6 +3527,9 @@ struct Joined {
     /// What a test says of the state of a server, in place of what runs it.
     #[cfg(test)]
     stand_ins: Mutex<HashMap<String, watch::Receiver<RunSnapshot>>>,
+    /// The number of a process that a test says runs a server.
+    #[cfg(test)]
+    processes: Mutex<HashMap<String, u32>>,
     /// How often all servers were told to stop.
     #[cfg(test)]
     stops_begun: AtomicU64,
@@ -3599,6 +3623,15 @@ impl Joined {
     #[cfg(test)]
     fn stand_in(&self, id: &str, states: watch::Receiver<RunSnapshot>) {
         locked(&self.stand_ins).insert(id.to_string(), states);
+    }
+
+    /// [`Supervisor::holds_port`], with the process that a test stands in.
+    fn holds_port(&self, id: &str, run: Option<u64>, at: SocketAddr, proto: Proto) -> bool {
+        #[cfg(test)]
+        if let Some(&pid) = locked(&self.processes).get(id) {
+            return mcsm_core::run::listens_alone(pid, at, proto);
+        }
+        self.supervisor.holds_port(id, run, at, proto)
     }
 
     async fn until_ready(&self) {

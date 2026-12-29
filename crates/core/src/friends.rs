@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
 
-pub use link::{Asked, Keys};
+pub use link::{Asked, Keys, Noted};
 pub use pack::recommended_memory;
 pub(crate) use pack::{Listing, calls_server_only};
 

@@ -7,7 +7,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime},
 };
@@ -16,17 +16,16 @@ use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
     config::Properties,
-    friends::{Asked, Friends, Keys},
+    friends::{Asked, Friends, Keys, Noted},
     model::{Server, ServerKind},
-    paths::Paths,
     people::{Account, Gate, Standing},
     reach::{self, Kept, Proto, ServerSays},
     run::{RunSnapshot, RunState, Supervisor},
     store::{Listed, read_up_to},
 };
 use mcsm_link::{
-    Door, Host, Invite, Key, Kind, MAX_PORTS, MAX_SERVERS, Net, Pack, Port, Reachable, Secret,
-    ServerCard, State, Told, VERSION, shown_text,
+    Door, Host, Invite, Key, Kind, MAX_PORTS, MAX_SERVERS, Net, Pack, Player, Port, Reachable,
+    Secret, ServerCard, State, Told, VERSION, shown_text,
 };
 use tokio::{
     runtime::Handle,
@@ -61,6 +60,13 @@ const MAX_PLAYERS: u32 = 20;
 /// The states of a server, as the backend has them.
 pub(crate) type States = Arc<dyn Fn(&str) -> watch::Receiver<RunSnapshot> + Send + Sync>;
 
+/// Whether what comes to an address of this PC gets to the run of a server and
+/// to nothing else, see [`Supervisor::holds_port`].
+pub(crate) type Holds = Arc<dyn Fn(&str, Option<u64>, SocketAddr, Proto) -> bool + Send + Sync>;
+
+#[cfg(test)]
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// Friends come over the internet. Tests keep to this PC, with no relay and
 /// nobody looked up.
 fn net() -> Net {
@@ -89,12 +95,49 @@ struct Core {
     ctx: CoreCtx,
     supervisor: Arc<Supervisor>,
     states: States,
+    holds: Holds,
     runtime: Handle,
+    /// What waits to be written down of friends.
+    notes: Arc<Notes>,
+    /// What a test has done once the next list that a friend asked for is made.
+    #[cfg(test)]
+    listed: Arc<Mutex<Option<Hook>>>,
+    /// How often something of friends was written to their record.
+    #[cfg(test)]
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// What is to be written down of friends, put together until the one writer
+/// takes it: however much comes, one task writes it.
+#[derive(Default)]
+struct Notes {
+    waiting: Mutex<Noted>,
+    /// Held while it is written, so that it is written in the order it came.
+    writing: Mutex<()>,
+    wake: Notify,
 }
 
 impl Core {
     fn friends(&self) -> Friends {
         Friends::open(&self.ctx.paths)
+    }
+
+    fn write_later(&self, add: impl FnOnce(&mut Noted)) {
+        add(&mut locked(&self.notes.waiting));
+        self.notes.wake.notify_one();
+    }
+
+    /// Writes down what waits. Writes to the disk.
+    fn write_noted(&self) {
+        let _one = locked(&self.notes.writing);
+        let noted = std::mem::take(&mut *locked(&self.notes.waiting));
+        if noted.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        note(self.friends().write_down(&noted, SystemTime::now()));
     }
 
     /// Runs what reads or writes the disk.
@@ -132,6 +175,7 @@ impl Link {
         ctx: CoreCtx,
         supervisor: Arc<Supervisor>,
         states: States,
+        holds: Holds,
         runtime: Handle,
     ) -> Arc<Link> {
         Arc::new(Link {
@@ -139,7 +183,13 @@ impl Link {
                 ctx,
                 supervisor,
                 states,
+                holds,
                 runtime,
+                notes: Default::default(),
+                #[cfg(test)]
+                listed: Default::default(),
+                #[cfg(test)]
+                writes: Default::default(),
             },
             count: Arc::new(watch::Sender::new(0)),
             open: Default::default(),
@@ -169,7 +219,15 @@ impl Link {
     async fn open_as_kept(&self) -> Result<()> {
         // Held from the reading on: a link made anew meanwhile is not undone.
         let mut open = self.open.lock().await;
-        match self.core.blocking(|core| core.friends().keys()).await? {
+        let kept = self.core.blocking(|core| {
+            let keys = core.friends().keys()?;
+            // What has waited too long goes from the file also where nobody comes.
+            if keys.is_some() {
+                note(core.friends().tidy(SystemTime::now()));
+            }
+            Ok(keys)
+        });
+        match kept.await? {
             Some(keys) => self.ensure_open(&mut open, keys).await,
             None => Ok(()),
         }
@@ -215,13 +273,14 @@ impl Link {
     /// Those who came to the server and still are not on its whitelist. Reads the
     /// disk.
     pub(crate) fn asked(&self, id: &str) -> Vec<Asked> {
+        self.core.write_noted();
         let friends = self.core.friends();
         let Ok(mut asked) = friends.asked(id, SystemTime::now()) else {
             return Vec::new();
         };
         // Put on the list since, also while they are not on.
         if let Some(gate) = gate_of(&self.core.ctx, id) {
-            let lets = |one: &Asked| gate.standing(&one.name, one.uuid) == Standing::Let;
+            let lets = |one: &Asked| gate.standing(&one.name, one.claimed) == Standing::Let;
             let answered: Vec<String> = asked
                 .iter()
                 .filter(|one| lets(one))
@@ -236,16 +295,28 @@ impl Link {
     }
 
     pub(crate) fn forget_asked(&self, id: &str, name: &str) -> Result<()> {
+        // What waits is written first, so that it does not put them back.
+        self.core.write_noted();
         self.core.friends().answered(id, &[name.to_string()])
     }
 
     /// Takes leave of the friends, so that they know at once.
     pub(crate) async fn close(&self) {
-        let open = self.open.lock().await.take();
-        if let Some(Open { host, .. }) = open {
-            let _ = timeout(LEAVE, host.close()).await;
-            self.count.send_replace(0);
-        }
+        // From the first try on, also while the link is opened or made anew.
+        let leave = async {
+            let open = self.open.lock().await.take();
+            let Some(Open { host, .. }) = open else {
+                return;
+            };
+            host.close().await;
+            let written = self.core.blocking(|core| {
+                core.write_noted();
+                Ok(())
+            });
+            note(written.await);
+        };
+        let _ = timeout(LEAVE, leave).await;
+        self.count.send_replace(0);
     }
 
     /// The port the door listens on, 0 while it is shut.
@@ -253,6 +324,28 @@ impl Link {
     pub(crate) async fn port(&self) -> u16 {
         let open = self.open.lock().await;
         open.as_ref().map_or(0, |open| open.host.port())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_next_list(&self, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.core.listed) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> usize {
+        self.core.writes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// What holds up whoever opens or closes the link, as long as it is kept.
+    #[cfg(test)]
+    pub(crate) async fn hold(&self) -> impl Drop + '_ {
+        self.open.lock().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn door(&self) -> Arc<dyn Door> {
+        let open = self.open.lock().await;
+        open.as_ref().expect("the link is open").door.clone()
     }
 
     async fn ensure_open(&self, open: &mut Option<Open>, keys: Keys) -> Result<()> {
@@ -284,6 +377,7 @@ impl Link {
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         let (on, count) = (host.friends(), self.count.clone());
         tasks.spawn_on(counted(on, count, door.clone()), &core.runtime);
+        tasks.spawn_on(writer(core.clone()), &core.runtime);
         *open = Some(Open {
             host,
             door,
@@ -305,6 +399,19 @@ fn link_of(keys: Keys) -> String {
 fn note(written: Result<()>) {
     if let Err(error) = written {
         tracing::warn!(kind = error.kind(), "cannot note something of the friends");
+    }
+}
+
+/// Writes down what is noted of friends, what comes meanwhile together.
+async fn writer(core: Core) {
+    loop {
+        core.notes.wake.notified().await;
+        sleep(BETWEEN).await;
+        let written = core.blocking(|core| {
+            core.write_noted();
+            Ok(())
+        });
+        note(written.await);
     }
 }
 
@@ -385,6 +492,8 @@ struct Served {
 
 /// A friend who has been told something.
 struct Guest {
+    /// The number of the connection that all of this is of.
+    connection: u64,
     told: watch::Sender<Told>,
     /// Who they say plays on their launcher.
     me: Option<Account>,
@@ -432,14 +541,21 @@ impl Seen {
         (told, stood)
     }
 
-    fn guest(&mut self, friend: [u8; 32]) -> &mut Guest {
-        if !self.guests.contains_key(&friend) {
+    /// The friend as they are on this connection, which begins without a name.
+    /// `None` for one that a later connection has taken the place of.
+    fn guest(&mut self, friend: [u8; 32], connection: u64) -> Option<&mut Guest> {
+        let known = self.guests.get(&friend).map(|guest| guest.connection);
+        if known.is_some_and(|known| known > connection) {
+            return None;
+        }
+        if known != Some(connection) {
             if self.guests.len() >= GUESTS {
                 self.guests
                     .retain(|_, guest| guest.told.receiver_count() > 0);
             }
             let (told, _) = self.told(None);
             let guest = Guest {
+                connection,
                 told: watch::Sender::new(told),
                 me: None,
                 said: false,
@@ -447,7 +563,7 @@ impl Seen {
             };
             self.guests.insert(friend, guest);
         }
-        self.guests.get_mut(&friend).expect("it was just put in")
+        self.guests.get_mut(&friend)
     }
 }
 
@@ -544,14 +660,19 @@ impl ServerDoor {
             }
             seen.guests = guests;
         }
-        let now = SystemTime::now();
-        for came in came {
-            note(match came {
-                Came::Says(friend, name) => friends.says(friend, &name),
-                Came::Refused(id, friend, who) => friends.came(&id, friend, &who, now),
-                Came::Let(id, name) => friends.answered(&id, &[name]),
-            });
+        if came.is_empty() {
+            return;
         }
+        let now = SystemTime::now();
+        self.core.write_later(|noted| {
+            for came in came {
+                match came {
+                    Came::Says(friend, name) => noted.says(friend, &name),
+                    Came::Refused(id, friend, who) => noted.came(&id, friend, &who, now),
+                    Came::Let(id, name) => noted.answered(&id, &name),
+                }
+            }
+        });
     }
 
     /// One server as it is told. `None` for one that no friend could be told of.
@@ -600,8 +721,15 @@ impl ServerDoor {
         }
         let way = runs.then(|| {
             // One that was left by an earlier run has no number of a run.
-            let run = run.unwrap_or(0);
-            (run, Reachable::new(run, ip, ports.clone()))
+            let number = run.unwrap_or(0);
+            let at = Reachable::new(number, ip, Vec::new()).at();
+            // Only what the server's own process has. Asked again at each look,
+            // so that what is open ends when that is another.
+            let held = ports.iter().filter(|port| {
+                let address = SocketAddr::new(at, port.number);
+                (self.core.holds)(id, run, address, proto_of(port.proto))
+            });
+            (number, Reachable::new(number, ip, held.cloned().collect()))
         });
         let players = match runs {
             true => self.core.supervisor.players(id),
@@ -663,6 +791,15 @@ impl ServerDoor {
     fn serves(core: &Core, id: &str) -> bool {
         core.ctx.store.ids().iter().any(|listed| listed == id) && core.friends().shown(id)
     }
+
+    /// [`Self::serves`], by what is saved now.
+    async fn serves_now(&self, id: &str) -> bool {
+        let id = id.to_string();
+        let serves = self
+            .core
+            .blocking(move |core| Ok(ServerDoor::serves(&core, &id)));
+        serves.await.unwrap_or(false)
+    }
 }
 
 #[async_trait]
@@ -671,40 +808,71 @@ impl Door for ServerDoor {
         *locked(&self.secret)
     }
 
-    fn servers(&self, friend: [u8; 32]) -> watch::Receiver<Told> {
+    fn servers(&self, friend: [u8; 32], connection: u64) -> watch::Receiver<Told> {
         let mut seen = locked(&self.seen);
-        seen.guest(friend).told.subscribe()
+        if let Some(guest) = seen.guest(friend, connection) {
+            return guest.told.subscribe();
+        }
+        // Of a connection that is being cut off: told once, and no more.
+        watch::channel(seen.told(None).0).1
     }
 
-    fn me(&self, friend: [u8; 32], name: &str, id: [u8; 16]) {
-        let mut seen = locked(&self.seen);
-        let guest = seen.guest(friend);
-        guest.me = Some(Account {
-            name: name.to_string(),
-            uuid: Uuid::from_bytes(id),
+    fn me(&self, friend: [u8; 32], connection: u64, who: Option<&Player>) {
+        let me = who.map(|who| Account {
+            name: who.name.clone(),
+            uuid: Uuid::from_bytes(who.id),
         });
-        guest.said = true;
+        let mut seen = locked(&self.seen);
+        let Some(guest) = seen.guest(friend, connection) else {
+            return;
+        };
+        // The same again changes nothing.
+        if guest.me == me {
+            return;
+        }
+        guest.said = me.is_some();
+        guest.me = me;
         drop(seen);
         self.changed.notify_one();
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {
-        let asked = id.to_string();
-        let shown = self
-            .core
-            .blocking(move |core| Ok(ServerDoor::serves(&core, &asked)));
-        if !shown.await.unwrap_or(false) {
+        if !self.serves_now(id).await {
             return None;
         }
         let pack = self.list(id).await;
+        #[cfg(test)]
+        if let Some(hook) = locked(&self.core.listed).take() {
+            hook();
+        }
         if pack.is_none() {
             locked(&self.seen).refused.insert(id.to_string());
         }
-        pack
+        // Making it takes a while: not of a server that was hidden meanwhile.
+        self.serves_now(id).await.then_some(pack).flatten()
     }
 
     fn bytes(&self, sha512: [u8; 64]) -> Option<File> {
         self.core.ctx.contents.friends_bytes(sha512)
+    }
+
+    async fn reaches(&self, id: &str, run: u64, at: IpAddr, port: Port) -> bool {
+        // As it is now, not as the last look found it.
+        let now = {
+            let states = (self.core.states)(id);
+            let now = states.borrow();
+            if !runs(&now.state) || now.run.unwrap_or(0) != run {
+                return false;
+            }
+            now.run
+        };
+        let id = id.to_string();
+        let address = SocketAddr::new(at, port.number);
+        let reaches = self.core.blocking(move |core| {
+            let holds = || (core.holds)(&id, now, address, proto_of(port.proto));
+            Ok(ServerDoor::serves(&core, &id) && holds())
+        });
+        reaches.await.unwrap_or(false)
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {
@@ -725,11 +893,9 @@ impl Door for ServerDoor {
 
     fn keep_address(&self, friend: [u8; 32], address: Ipv4Addr) {
         locked(&self.addresses).insert(friend, address);
-        let paths: Paths = self.core.ctx.paths.clone();
         // Nothing waits for the disk here.
-        self.core.runtime.spawn_blocking(move || {
-            note(Friends::open(&paths).keep_address(friend, address));
-        });
+        self.core
+            .write_later(|noted| noted.address(friend, address));
     }
 }
 
@@ -769,6 +935,13 @@ fn gate_of(ctx: &CoreCtx, id: &str) -> Option<Gate> {
             }
             _ => None,
         })
+}
+
+fn proto_of(proto: mcsm_link::Proto) -> Proto {
+    match proto {
+        mcsm_link::Proto::Tcp => Proto::Tcp,
+        mcsm_link::Proto::Udp => Proto::Udp,
+    }
 }
 
 fn kind(kind: ServerKind) -> Kind {

@@ -34,6 +34,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
 use crate::paths::simplified;
+use crate::reach::Proto;
 use crate::store::{find_related, read_json, write_json};
 use crate::{Error, Result};
 
@@ -221,6 +222,35 @@ fn serves(listener: IpAddr, wanted: IpAddr) -> bool {
     // Windows lists one that listens for both families, as Java does, for each of
     // them. So one that is listed as `::` only does not serve IPv4.
     listener == wanted || (listener.is_unspecified() && listener.is_ipv4() == wanted.is_ipv4())
+}
+
+/// Whether what comes to `address` over `proto` gets to the process `pid`, or to
+/// one it started, and no other program is there too. `false` where that cannot
+/// be told.
+///
+/// Asks Windows: not for a thread that draws.
+pub fn listens_alone(pid: u32, address: SocketAddr, proto: Proto) -> bool {
+    let Ok(Some(process)) = Process::open(pid, false) else {
+        return false;
+    };
+    let bound = match proto {
+        Proto::Tcp => listeners(),
+        Proto::Udp => udp_sockets(),
+    };
+    // While `process` is open its number is nobody else's.
+    let ours = |other| other == pid || process.is_above(other);
+    !process.has_ended() && alone(address, &bound, ours)
+}
+
+/// [`listens_alone`], with what Windows said is bound, and whose processes are
+/// the server's.
+fn alone(address: SocketAddr, bound: &[(SocketAddr, u32)], ours: impl Fn(u32) -> bool) -> bool {
+    // All that could get it: Windows is not relied on to pick the one of ours.
+    let mut there = bound
+        .iter()
+        .filter(|(at, _)| at.port() == address.port() && serves(at.ip(), address.ip()))
+        .peekable();
+    there.peek().is_some() && there.all(|&(_, pid)| ours(pid))
 }
 
 /// The number of the process that started each, which may be gone.
@@ -708,6 +738,50 @@ mod tests {
                 assert_eq!(process.listens_at(address), serves, "{address}, {both}");
             }
         }
+    }
+
+    #[test]
+    fn a_port_is_a_servers_only_if_no_other_program_is_there_too() {
+        let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let is_alone = |bound: &[(&str, u32)]| {
+            let bound: Vec<_> = bound.iter().map(|&(ip, pid)| (at(ip), pid)).collect();
+            alone(at("127.0.0.1:7000"), &bound, |pid| pid == 1 || pid == 2)
+        };
+        assert!(is_alone(&[("127.0.0.1:7000", 1)]));
+        let each = [("0.0.0.0:7000", 1), ("[::]:7000", 1), ("127.0.0.1:7001", 9)];
+        assert!(is_alone(&each));
+        // One it started counts as it does.
+        assert!(is_alone(&[("0.0.0.0:7000", 2)]));
+        // Nothing there, or only where that address does not lead.
+        assert!(!is_alone(&[]));
+        assert!(!is_alone(&[("127.0.0.2:7000", 1), ("[::]:7000", 1)]));
+        // Another program, alone or beside it.
+        assert!(!is_alone(&[("127.0.0.1:7000", 9)]));
+        assert!(!is_alone(&[("0.0.0.0:7000", 1), ("127.0.0.1:7000", 9)]));
+    }
+
+    #[test]
+    fn a_port_is_asked_of_with_the_number_of_a_process() {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (tcp, udp) = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+        let me = std::process::id();
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(listens_alone(me, holder.local_addr().unwrap(), Proto::Tcp));
+        assert!(listens_alone(me, udp, Proto::Udp));
+        // Nothing listens for TCP where only packets are taken.
+        assert!(!listens_alone(me, udp, Proto::Tcp) || tcp.port() == udp.port());
+        // Another program, which did not start this one.
+        let mut other = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let held = listens_alone(other.id(), holder.local_addr().unwrap(), Proto::Tcp);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(!held);
     }
 
     #[test]

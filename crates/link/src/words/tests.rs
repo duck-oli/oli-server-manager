@@ -983,9 +983,29 @@ fn what_the_sender_left_out_is_told_with_the_list() {
 }
 
 fn me(name: &str) -> Ask {
-    Ask::Me {
+    let who = Player {
         name: name.to_string(),
         id: std::array::from_fn(|at| at as u8 + 1),
+    };
+    Ask::Me { who: Some(who) }
+}
+
+#[test]
+fn a_launcher_that_nobody_is_signed_in_to_says_so() {
+    let nobody = Ask::Me { who: None };
+    assert_eq!(json_of(nobody.frame()), json!({ "ask": "me" }));
+    assert_eq!(Ask::read(&body(nobody.frame().unwrap())), Ok(nobody));
+    let read = |sent: serde_json::Value| Ask::read(&serde_json::to_vec(&sent).unwrap());
+    // The form that names somebody is as it was.
+    let id = "0102030405060708090a0b0c0d0e0f10";
+    let old = json!({ "ask": "me", "name": "Alex", "id": id });
+    assert_eq!(read(old), Ok(me("Alex")));
+    // One of the two alone says nothing.
+    for half in [
+        json!({ "ask": "me", "name": "Alex" }),
+        json!({ "ask": "me", "id": id }),
+    ] {
+        assert!(matches!(read(half), Err(Error::Bad(_))));
     }
 }
 

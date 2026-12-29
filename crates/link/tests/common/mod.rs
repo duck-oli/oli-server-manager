@@ -5,11 +5,11 @@
 use std::{
     collections::HashMap,
     fs,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -20,8 +20,8 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use mcsm_link::{
-    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Port, Proto, Reachable, Secret,
-    ServerCard, State, Told, VERSION,
+    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Player, Port, Proto, Reachable,
+    Secret, ServerCard, State, Told, VERSION,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -67,8 +67,8 @@ pub fn told(servers: Vec<ServerCard>) -> Told {
     }
 }
 
-/// Who a friend said plays: the friend, the name and the number.
-pub type Said = ([u8; 32], String, [u8; 16]);
+/// What a friend said of who plays: the friend, the connection and who.
+pub type Said = ([u8; 32], u64, Option<Player>);
 
 /// What the manager would answer.
 pub struct TestDoor {
@@ -78,6 +78,10 @@ pub struct TestDoor {
     pub own: Mutex<HashMap<[u8; 32], watch::Sender<Told>>>,
     /// Who plays where, as the friends said it, in the order it came.
     pub said: Mutex<Vec<Said>>,
+    /// The connections the servers were asked for.
+    pub watched: Mutex<Vec<u64>>,
+    /// Whether another program has the ports.
+    pub elsewhere: AtomicBool,
     pub packs: Mutex<HashMap<String, Pack>>,
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
@@ -98,6 +102,8 @@ impl TestDoor {
             told: watch::Sender::new(told(vec![])),
             own: Mutex::default(),
             said: Mutex::default(),
+            watched: Mutex::default(),
+            elsewhere: AtomicBool::new(false),
             packs: Mutex::default(),
             files: Mutex::default(),
             reach: Mutex::default(),
@@ -130,18 +136,21 @@ impl Door for TestDoor {
         *self.secret.lock().unwrap()
     }
 
-    fn servers(&self, friend: [u8; 32]) -> watch::Receiver<Told> {
+    fn servers(&self, friend: [u8; 32], connection: u64) -> watch::Receiver<Told> {
+        self.watched.lock().unwrap().push(connection);
         match self.own.lock().unwrap().get(&friend) {
             Some(own) => own.subscribe(),
             None => self.told.subscribe(),
         }
     }
 
-    fn me(&self, friend: [u8; 32], name: &str, id: [u8; 16]) {
-        self.said
-            .lock()
-            .unwrap()
-            .push((friend, name.to_string(), id));
+    fn me(&self, friend: [u8; 32], connection: u64, who: Option<&Player>) {
+        let said = (friend, connection, who.cloned());
+        self.said.lock().unwrap().push(said);
+    }
+
+    async fn reaches(&self, _: &str, _: u64, _: IpAddr, _: Port) -> bool {
+        !self.elsewhere.load(Ordering::SeqCst)
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {

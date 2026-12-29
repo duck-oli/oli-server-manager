@@ -36,7 +36,7 @@ use crate::{
     owner,
     pace::{Backlog, OnWay, Pace},
     udp::Datagrams,
-    words::{Ask, Pack, Port, Proto, Told},
+    words::{Ask, Pack, Player, Port, Proto, Told},
 };
 
 /// How many friends are in at once.
@@ -64,17 +64,19 @@ const LOOK: Duration = Duration::from_secs(1);
 /// The game goes before the files within a connection.
 const GAME_FIRST: i32 = 1;
 
-/// What the manager answers, of the servers that friends may see. All but `pack`
-/// and `bytes` are called where nothing may wait.
+/// What the manager answers, of the servers that friends may see. All but `pack`,
+/// `reaches` and `bytes` are called where nothing may wait.
 #[async_trait]
 pub trait Door: Send + Sync {
     /// The one in the link that holds now.
     fn secret(&self) -> Secret;
-    /// The servers as `friend` is told of them: how they stand with each is their
-    /// own.
-    fn servers(&self, friend: [u8; 32]) -> watch::Receiver<Told>;
-    /// Who `friend` says plays on their launcher, with the number of the account.
-    fn me(&self, friend: [u8; 32], name: &str, id: [u8; 16]);
+    /// The servers as `friend` is told of them on this connection: how they stand
+    /// with each is their own. `connection` is larger for each that is let in
+    /// later, and each begins with nobody said to play.
+    fn servers(&self, friend: [u8; 32], connection: u64) -> watch::Receiver<Told>;
+    /// Who `friend` says on this connection plays on their launcher, or that
+    /// nobody does.
+    fn me(&self, friend: [u8; 32], connection: u64, who: Option<&Player>);
     /// `None` if there is no such server, or its list cannot be made.
     async fn pack(&self, id: &str) -> Option<Pack>;
     /// Only a file that is on a list and `Source::Host`. It may read the disk.
@@ -82,6 +84,10 @@ pub trait Door: Send + Sync {
     /// The game and the extra ports that are on. `None` for a server that does not
     /// run. Asked anew for each connection, and once a second for each that is open.
     fn ports(&self, id: &str) -> Option<Reachable>;
+    /// Whether what is carried to `port` at `at` gets to the run `run` of the
+    /// server and to no other program. Asked as each stream is opened, after
+    /// `ports`; it may ask Windows.
+    async fn reaches(&self, id: &str, run: u64, at: IpAddr, port: Port) -> bool;
     /// The address of each friend, as they were kept. Asked once, by `Host::open`.
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr>;
     /// To be stored for the next `addresses`, so that a ban by address still meets
@@ -115,6 +121,11 @@ impl Reachable {
     /// not, a ban by address would shut all of them out.
     pub fn bans_by_address(&self) -> bool {
         is_apart(self.at)
+    }
+
+    /// The address of this PC that what is carried goes to.
+    pub fn at(&self) -> IpAddr {
+        self.at
     }
 }
 
@@ -220,6 +231,8 @@ struct House {
     disk: TaskTracker,
     count: watch::Sender<usize>,
     rooms: Mutex<Rooms>,
+    /// How many were let in.
+    let_in: AtomicU64,
 }
 
 struct Rooms {
@@ -254,6 +267,7 @@ impl House {
                 friends: HashMap::new(),
                 addresses,
             }),
+            let_in: AtomicU64::new(0),
         }
     }
 
@@ -293,11 +307,10 @@ impl House {
     fn seat(
         self: &Arc<Self>,
         id: [u8; 32],
-        number: u64,
         secret: Secret,
         cut: &CancellationToken,
     ) -> Option<Seat> {
-        let (address, new) = {
+        let (address, new, number) = {
             let mut rooms = self.rooms.lock().unwrap();
             // Under the lock that `cut_all` takes after the secret was changed: so
             // one with the old secret is not let in, or is among those cut off.
@@ -313,6 +326,8 @@ impl House {
             // the same number can have it, and with it a ban. That takes 4096 friends.
             let stays = rooms.addresses.len() < MAX_KEPT;
             rooms.addresses.insert(id, address);
+            // Under the lock: the later of two has the larger number.
+            let number = self.let_in.fetch_add(1, Ordering::SeqCst) + 1;
             let before = rooms.friends.get(&id);
             let passing = before.map_or(!known && !stays, |friend| friend.passing);
             let friend = Friend {
@@ -325,7 +340,7 @@ impl House {
                 before.cut.cancel();
             }
             self.count.send_replace(rooms.friends.len());
-            (address, !known && stays)
+            (address, !known && stays, number)
         };
         if new {
             self.door.keep_address(id, address);
@@ -500,7 +515,7 @@ async fn connection(house: Arc<House>, incoming: Incoming, number: u64, cut: Can
         return;
     };
     let id = *connection.remote_id().as_bytes();
-    let Some(seat) = house.seat(id, number, secret, &cut) else {
+    let Some(seat) = house.seat(id, secret, &cut) else {
         return;
     };
     tracing::info!(friends = *house.count.borrow(), "a friend is connected");
@@ -533,6 +548,7 @@ async fn serve(
     let datagrams = Datagrams::new(connection.clone());
     let guest = Arc::new(Guest {
         id: seat.id,
+        connection_number: seat.number,
         house: seat.house.clone(),
         address: seat.address,
         connection: connection.clone(),
@@ -569,6 +585,8 @@ async fn serve(
 struct Guest {
     /// The number of the friend's end.
     id: [u8; 32],
+    /// The number of this connection among those that were let in.
+    connection_number: u64,
     house: Arc<House>,
     address: Ipv4Addr,
     connection: Connection,
@@ -603,8 +621,8 @@ impl Guest {
             Ask::Bytes { sha512, from } => self.bytes(stream, sha512, from).await,
             Ask::Game { id, port } => self.game(stream, &id, port).await,
             Ask::Udp { id, port } => self.udp(stream, &id, port).await,
-            Ask::Me { name, id } => {
-                self.me(stream, &name, id);
+            Ask::Me { who } => {
+                self.me(stream, who.as_ref());
                 Ok(())
             }
         };
@@ -614,20 +632,32 @@ impl Guest {
         }
     }
 
-    fn me(&self, mut stream: Stream, name: &str, id: [u8; 16]) {
-        self.house.door.me(self.id, name, id);
+    fn me(&self, mut stream: Stream, who: Option<&Player>) {
+        self.house.door.me(self.id, self.connection_number, who);
         stream.end();
     }
 
+    /// The servers as they are told on this connection.
+    fn told(&self) -> watch::Receiver<Told> {
+        self.house.door.servers(self.id, self.connection_number)
+    }
+
+    /// Asks the door whether what goes this way still gets to the server.
+    async fn reaches(&self, way: &Way) -> NetResult<()> {
+        let door = &self.house.door;
+        let reaches = door.reaches(&way.id, way.run, way.at, way.port);
+        reaches.await.then_some(()).ok_or(NetError::NotThere)
+    }
+
     async fn servers(&self, mut stream: Stream) -> NetResult<()> {
-        let told = self.house.door.servers(self.id);
+        let told = self.told();
         self.tell(&mut stream, &told).await?;
         stream.end();
         Ok(())
     }
 
     async fn watch(&self, mut stream: Stream) -> NetResult<()> {
-        let mut told = self.house.door.servers(self.id);
+        let mut told = self.told();
         loop {
             told.mark_unchanged();
             self.tell(&mut stream, &told).await?;
@@ -666,10 +696,37 @@ impl Guest {
             file.seek(SeekFrom::Start(from))?;
             Ok((file, length))
         };
-        let (mut file, length) = house.on_disk(begin).await?;
-        let mut left = length.checked_sub(from).ok_or(NetError::NotThere)?;
-        send(&mut stream, &[1]).await?;
-        let servers = house.door.servers(self.id);
+        let (file, length) = house.on_disk(begin).await?;
+        let left = length.checked_sub(from).ok_or(NetError::NotThere)?;
+        let taken_back = async {
+            loop {
+                sleep(LOOK).await;
+                // Asked anew: what is hidden meanwhile is not sent on.
+                if house.look_for(sha512).await.is_none() {
+                    break;
+                }
+            }
+        };
+        let sent = tokio::select! {
+            biased;
+            sent = self.send_file(&mut stream, file, left) => Some(sent),
+            () = taken_back => None,
+        };
+        sent.unwrap_or_else(|| {
+            stream.send.reset(0u8.into()).ok();
+            Err(NetError::NotThere)
+        })
+    }
+
+    async fn send_file(
+        &self,
+        stream: &mut Stream,
+        mut file: fs::File,
+        mut left: u64,
+    ) -> NetResult<()> {
+        let house = &self.house;
+        send(stream, &[1]).await?;
+        let servers = self.told();
         let play = || house.play(&servers);
         let mut on_way = OnWay::new(&self.backlog);
         let mut piece = vec![0; PIECE];
@@ -708,7 +765,8 @@ impl Guest {
 
     async fn game(&self, stream: Stream, id: &str, port: u16) -> NetResult<()> {
         let way = self.house.way(id, port, Proto::Tcp)?;
-        let _game = Game::begin(&self.house, self.house.door.servers(self.id));
+        self.reaches(&way).await?;
+        let _game = Game::begin(&self.house, self.told());
         stream.send.set_priority(GAME_FIRST).ok();
         let server = timeout(KNOCK, connect(&way, self.address)).await;
         let server = server.map_err(|_| NetError::NotThere)??;
@@ -730,6 +788,7 @@ impl Guest {
             .map_err(|_| NetError::Away)?;
         let number = u16::from_be_bytes(number);
         let way = self.house.way(id, port, Proto::Udp)?;
+        self.reaches(&way).await?;
         let mut flow = self.datagrams.open(number).ok_or(NetError::NotThere)?;
         let socket = UdpSocket::bind((source(way.at, self.address), 0)).await?;
         socket.connect((way.at, port)).await?;
