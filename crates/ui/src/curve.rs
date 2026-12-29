@@ -29,41 +29,31 @@ pub(crate) fn runs(v: impl IntoIterator<Item = (Option<f32>, bool)>) -> Vec<Rang
     runs
 }
 
-/// What is drawn at one time: the line goes through `mean`, and what it is the mean of
-/// lies between the other two.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Column {
-    pub at: f64,
-    pub mean: f32,
-    pub low: f32,
-    pub high: f32,
-}
+/// How far above the mean of a column its highest value has to be to be a peak that is
+/// drawn, in percent of the height.
+const PEAK: f32 = 10.;
 
-/// Values with their times as they are drawn, where a column of the curve is `column`
-/// seconds wide. Where there are three or more to a column, one of them stands for
-/// all: a line through each would only look thick. Elsewhere every value is its own.
-/// So are the first and the last of all. The columns stand still in time, so that a
-/// curve that moves on keeps its shape.
+/// Values, in percent of the height, with their times as the line goes through them,
+/// where a column of the curve is `column` seconds wide. Where there are three or more
+/// to a column, their mean stands for all: a line through each would only look thick.
+/// If one of them is a clear peak, that is drawn instead, at its own time. Elsewhere
+/// every value is its own. So are the first and the last of all. The columns stand
+/// still in time, so that a curve that moves on keeps its shape.
 ///
 /// Those before `left` are not seen, and are no part of a column: they stay as they
 /// are, to lead the line in.
-pub(crate) fn columns(points: &[(f64, f32)], left: f64, column: f64) -> Vec<Column> {
-    let own = |&(at, value): &(f64, f32)| Column {
-        at,
-        mean: value,
-        low: value,
-        high: value,
-    };
+pub(crate) fn columns(points: &[(f64, f32)], left: f64, column: f64) -> Vec<(f64, f32)> {
     if points.len() < 3 || column <= 0. || !column.is_finite() {
-        return points.iter().map(own).collect();
+        return points.to_vec();
     }
     let of = |at: f64| (at / column).floor();
     let (first, last) = (points[0], points[points.len() - 1]);
     let before = points.partition_point(|point| point.0 < left);
-    let mut columns: Vec<Column> = points[..before.max(1)].iter().map(own).collect();
+    let mut drawn = points[..before.max(1)].to_vec();
     if before == points.len() {
-        return columns;
+        return drawn;
     }
+    let inner = |point: &(f64, f32)| *point != first && *point != last;
     for group in points[before..].chunk_by(|a, b| of(a.0) == of(b.0)) {
         let count = group.len();
         // How far they are apart, and not how many there are: that changes from
@@ -73,20 +63,22 @@ pub(crate) fn columns(points: &[(f64, f32)], left: f64, column: f64) -> Vec<Colu
             let sum = group.iter().fold((0., 0.), |(at, sum), point| {
                 (at + point.0, sum + f64::from(point.1))
             });
-            let values = || group.iter().map(|point| point.1);
-            columns.push(Column {
-                at: sum.0 / count as f64,
-                mean: narrow(sum.1 / count as f64),
-                low: values().fold(f32::MAX, f32::min),
-                high: values().fold(f32::MIN, f32::max),
-            });
+            let mean = narrow(sum.1 / count as f64);
+            let highest = group
+                .iter()
+                .copied()
+                .fold(group[0], |a, b| if b.1 > a.1 { b } else { a });
+            if highest.1 - mean > PEAK {
+                drawn.extend(Some(highest).filter(inner));
+            } else {
+                drawn.push((sum.0 / count as f64, mean));
+            }
         } else {
-            let inner = |point: &&(f64, f32)| **point != first && **point != last;
-            columns.extend(group.iter().filter(inner).map(own));
+            drawn.extend(group.iter().copied().filter(inner));
         }
     }
-    columns.push(own(&last));
-    columns
+    drawn.push(last);
+    drawn
 }
 
 /// Back from the wider numbers that the math below needs: products and
@@ -436,11 +428,13 @@ mod tests {
 
     /// Five minutes at half a second, two readings to a pixel and eight to a column.
     #[test]
-    fn close_values_become_their_mean_and_their_peaks_stay() {
+    fn close_values_become_a_calm_line_that_keeps_its_peaks() {
         let points: Vec<(f64, f32)> = (0..=600)
             .map(|ix| {
                 let value = match ix {
                     401 => 97.,
+                    // Hardly over the rest.
+                    301 => 33.,
                     _ => 20. + (ix % 2) as f32 * 10.,
                 };
                 (3000. + f64::from(ix) / 2., value)
@@ -448,18 +442,17 @@ mod tests {
             .collect();
         let drawn = columns(&points, 0., 4.);
         assert_eq!(drawn.len(), 75 + 2);
-        assert!(drawn.is_sorted_by(|a, b| a.at < b.at));
-        // The line is calm, and the band has all.
-        for column in &drawn[1..76] {
-            assert!((column.mean - 25.).abs() < 10., "{column:?}");
-            assert_eq!(column.low, 20.);
-        }
-        let peaks = drawn.iter().filter(|column| column.high == 97.);
-        assert_eq!(peaks.count(), 1);
+        assert!(drawn.is_sorted_by(|a, b| a.0 < b.0));
+        let (peaks, calm): (Vec<&(f64, f32)>, Vec<&(f64, f32)>) =
+            drawn[1..76].iter().partition(|of| of.1 > 30.);
+        assert!(
+            calm.iter().all(|of| (of.1 - 25.).abs() < 1.),
+            "{calm:?} is to be calm"
+        );
+        // At the time it was read.
+        assert_eq!(peaks, [&points[401]]);
         // The ends are true values.
-        let ends = (drawn[0], drawn[drawn.len() - 1]);
-        assert_eq!((ends.0.at, ends.0.mean), points[0]);
-        assert_eq!((ends.1.at, ends.1.mean), points[600]);
+        assert_eq!((drawn[0], drawn[76]), (points[0], points[600]));
         // Half a second later the ones between are the same.
         let later = columns(&points[1..], 0., 4.);
         assert_eq!(later[2..], drawn[2..]);
@@ -472,9 +465,7 @@ mod tests {
                 .map(|ix| (f64::from(ix) * apart, ix as f32))
                 .collect();
             for column in [4., 0., f64::INFINITY, f64::NAN] {
-                let drawn = columns(&points, 0., column);
-                let drawn = drawn.iter().map(|column| (column.at, column.mean));
-                assert!(drawn.eq(points.iter().copied()), "{apart} in {column}");
+                assert_eq!(columns(&points, 0., column), points, "{apart} in {column}");
             }
         }
     }
