@@ -20,8 +20,8 @@ use mcsm_core::{
     run::RunSnapshot,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, Surface, ToastId, breadcrumb, button, card, close_toast,
-    focus_mark, icon_button, text_input, toast,
+    BtnStyle, IconName, InputState, Rise as _, Surface, ToastId, arriving_in, breadcrumb, button,
+    card, close_toast, focus_mark, icon_button, reveal, text_input, toast,
     tokens::{color, radius, size},
     with_scrollbar,
 };
@@ -928,14 +928,17 @@ impl FilesPage {
             .gap(size::CONTROL_GAP)
             .mb(size::FILE_BAR_BELOW)
             .child(at)
-            .when(self.importing, |this| {
-                this.child(
+            .child(reveal(
+                // Of each server its own, so that none closes on another.
+                format!("importing-{}", self.server.as_deref().unwrap_or_default()),
+                self.importing.then_some(()),
+                |(), _, _| {
                     div()
                         .flex_none()
                         .text_color(color::DIM)
-                        .child(line("importing", "파일을 넣는 중")),
-                )
-            })
+                        .child(line("importing", "파일을 넣는 중"))
+                },
+            ))
             .child(find)
             .child(
                 button("new-folder", "새 폴더", BtnStyle::Secondary)
@@ -1134,10 +1137,22 @@ impl Render for FilesPage {
         if self.server.is_none() {
             return div().into_any_element();
         }
-        match (&self.open, &self.mine) {
+        // The editor and a kept file come up, and the folders behind them. From
+        // folder to folder the list changes at once, as long lists do.
+        let shown = (self.open.is_some(), self.mine.is_some());
+        let arrived = arriving_in("files-view", self.server.clone(), shown, window, cx);
+        let view = match (&self.open, &self.mine) {
             (Some(_), _) => self.editor_view(cx),
             (None, Some(mine)) => self.kept_view(mine, cx),
             (None, None) => self.list_view(window, cx),
-        }
+        };
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .risen(arrived, size::ARRIVE)
+            .child(view)
+            .into_any_element()
     }
 }

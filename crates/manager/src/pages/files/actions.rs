@@ -15,9 +15,8 @@ use std::{
 
 use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, FocusHandle, InteractiveElement as _,
-    ParentElement as _, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    component::input::InputEvent, div,
+    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, component::input::InputEvent, div,
 };
 use mcsm_core::{
     Error, Result,

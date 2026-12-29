@@ -2303,3 +2303,60 @@ fn the_taken_name_with_the_keyboard_is_in_sight(cx: &mut TestAppContext) {
     }
     assert_eq!(reached, 13);
 }
+
+#[gpui_kit::test]
+fn the_editor_comes_up_and_so_does_the_folder_behind_it(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let top = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().top())
+    };
+    let listed = top(cx, "file-card");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(top(cx, "file-card"), listed, "what is there does not move");
+    // The list of another folder, and the line to type a name in, are there at
+    // once and in their place.
+    run.click(cx, "config");
+    assert_eq!(top(cx, "file-card"), listed);
+    run.click(cx, "이름으로 찾기");
+    assert_eq!(top(cx, "file-card"), listed);
+    run.click(cx, "찾기 닫기");
+    run.click(cx, "참나무 마을");
+
+    run.click(cx, "server.properties");
+    let first = top(cx, "editor-card");
+    run.later(cx, 300);
+    assert_eq!(
+        first,
+        top(cx, "editor-card") + mcsm_ui::tokens::size::ARRIVE
+    );
+    run.click(cx, "파일 닫기");
+    assert_eq!(top(cx, "file-card"), listed + mcsm_ui::tokens::size::ARRIVE);
+    run.later(cx, 300);
+    assert_eq!(top(cx, "file-card"), listed);
+}
+
+#[gpui_kit::test]
+fn the_word_of_files_going_in_comes_little_by_little(cx: &mut TestAppContext) {
+    let run = files(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let paths = ExternalPaths(vec![PathBuf::from(r"D:\받은 것\new.txt")].into());
+    let position = run.step(cx, |window, cx| {
+        let position = window.find_by_label("파일 목록").bounds().center();
+        let entered = FileDropEvent::Entered { position, paths };
+        window.dispatch_event(entered.to_platform_input(), cx);
+        position
+    });
+    // Before the folder has answered: the word is there, the buttons stay.
+    let (word, buttons) = run.step(cx, |window, cx| {
+        let before = window.find_by_label("새 폴더").bounds();
+        let submit = FileDropEvent::Submit { position };
+        window.dispatch_event(submit.to_platform_input(), cx);
+        window.render_frame(cx);
+        let word = window.find("importing").bounds().top();
+        (word, (before, window.find_by_label("새 폴더").bounds()))
+    });
+    assert_eq!(buttons.0, buttons.1);
+    let stands = run.step(cx, |window, _| window.find_by_label("새 폴더").bounds());
+    // Half of its own height below, where it opens from.
+    assert!(word >= stands.center().y - px(1.), "{word:?} {stands:?}");
+}
