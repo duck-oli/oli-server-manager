@@ -109,8 +109,10 @@ impl Desk for Asked {
         self.note(format!("open folder {}", id.server));
     }
 
-    fn take_out(&self, id: &Id, bin: bool) {
-        self.note(format!("take out {} {bin}", id.server));
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) {
+        let folder = bin.as_ref().and_then(|folder| folder.file_name());
+        let folder = folder.map_or("alone".into(), |name| name.to_string_lossy());
+        self.note(format!("take out {} {folder}", id.server));
         self.demo.take_out(id, bin);
     }
 
@@ -1263,7 +1265,7 @@ fn a_server_that_is_taken_out_can_be_put_back(cx: &mut TestAppContext) {
     run.click_id(cx, "take-out");
     run.wait(cx, 600);
     run.click(cx, "빼기");
-    assert_eq!(run.asked(), ["take out lab false"]);
+    assert_eq!(run.asked(), ["take out lab alone"]);
     assert_eq!(run.page(cx), Page::Home);
     assert!(run.shows(cx, "모드 실험실을 뺐습니다"));
     run.click(cx, "되돌리기");
@@ -1278,8 +1280,12 @@ fn a_server_goes_with_its_folder_only_by_a_button_that_says_so(cx: &mut TestAppC
     run.click_id(cx, "take-out");
     run.click(cx, "게임 폴더도 휴지통으로 보내기");
     run.wait(cx, 600);
+    // The one it was asked about, also if it is another by now.
+    run.change(cx, |shown| {
+        shown.of.get_mut(&id("lab")).unwrap().folder = "X:/new".into();
+    });
     run.click(cx, "서버 빼고 폴더 보내기");
-    assert_eq!(run.asked(), ["take out lab true"]);
+    assert_eq!(run.asked(), ["take out lab 01010101-lab"]);
     assert!(run.shows(cx, "게임 폴더를 휴지통으로 보냈습니다"));
     assert!(!run.shows(cx, "되돌리기"));
 }

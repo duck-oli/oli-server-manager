@@ -391,6 +391,8 @@ impl Shell {
 
     fn ask_to_take_out(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.shown(cx).name(id).to_string();
+        // The one that is asked about, whichever it is once it is answered.
+        let folder = self.shown(cx).of.get(id).map(|of| of.folder.clone());
         let bin = cx.new(|_| false);
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
@@ -423,7 +425,7 @@ impl Shell {
                     if busy(launcher.read(cx).shown(), &id).is_some() {
                         return true;
                     }
-                    desk.take_out(&id, bin);
+                    desk.take_out(&id, folder.clone().filter(|_| bin));
                     // Of the folder the desk tells itself, once it is gone. It does not
                     // come back with the server, so neither is offered.
                     if !bin {

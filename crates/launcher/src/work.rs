@@ -359,6 +359,18 @@ impl Inner {
                 {
                     known.game_bytes = None;
                 }
+                // Nor is how much of another came, or had no room.
+                let last = of.sized.as_ref().map(|(one, _)| one);
+                let last = last.or(before.get(id));
+                if let (Some(last), Some(now)) = (last, now.get(id))
+                    && last != now
+                {
+                    match &mut of.failed {
+                        Some(Failed::Broken(bytes)) => *bytes = Bytes::default(),
+                        Some(Failed::Disk(need)) => *need = None,
+                        _ => {}
+                    }
+                }
                 let mut managers = managers.iter().filter(|one| one.host == id.host);
                 if of.failed == Some(Failed::Away)
                     && managers.any(|one| matches!(one.reach, Reach::There { .. }))
@@ -545,7 +557,7 @@ impl Inner {
         let site = self.site(id);
         let plan = self.hands.plan(&site, &pack).await;
         let is_planned = plan.is_ok();
-        let asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
+        let mut asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
         let of_which = base(&card);
         let mut size = None;
         let found = self.found(id, number, |of, now| {
@@ -555,6 +567,8 @@ impl Inner {
                 return;
             };
             of.fitted |= plan.ask != Ask::First;
+            // The game itself can be still to come.
+            asks_size |= matches!(of.failed, Some(Failed::Broken(_) | Failed::Disk(_)));
             let sized = of
                 .sized
                 .as_ref()
@@ -715,6 +729,11 @@ impl Inner {
     async fn listed(&self, id: &Id, cancel: &CancellationToken) -> Result<Listed, Stop> {
         for _ in 0..TRIES {
             let link = self.shown.borrow().link(id);
+            // It is gone for a moment where the link was changed.
+            if let Err(Stop::Failed(_)) = self.card_now(id) {
+                or_stop(cancel, sleep(AGAIN)).await?;
+                continue;
+            }
             let pack = or_stop(cancel, self.pack_of(id)).await?;
             let pack = pack.map_err(|error| Stop::Failed(not_had(&error)))?;
             let card = self.card_now(id)?;
@@ -723,6 +742,7 @@ impl Inner {
             }
             or_stop(cancel, sleep(AGAIN)).await?;
         }
+        self.card_now(id)?;
         Err(Stop::Failed(Failed::Files))
     }
 
@@ -755,10 +775,12 @@ impl Inner {
         Err(Stop::Failed(Failed::Files))
     }
 
-    /// Whether the server is another than was worked with, and no game was started yet.
+    /// Whether the server is another than was worked with, or nothing is said of it now, and
+    /// no game was started yet.
     fn is_outdated(&self, id: &Id, listed: &Listed) -> bool {
         let starts = lock(&self.state).job.as_ref().is_some_and(|job| job.starts);
-        !starts && matches!(self.unchanged(id, listed), Ok(None))
+        let now = self.unchanged(id, listed);
+        !starts && matches!(now, Ok(None) | Err(Stop::Failed(_)))
     }
 
     /// All of it with one list and one version of the game. `None` if the server has
@@ -879,7 +901,7 @@ impl Inner {
             return Ok(Some(Done::Fetched));
         }
         let way = or_stop(cancel, self.hands.way(id, &now)).await?;
-        let way = way.map_err(|error| Stop::Failed(not_had(&error)))?;
+        let way = way.map_err(|_| Stop::Failed(Failed::Away))?;
         // That can take seconds, too.
         match self.unchanged(id, listed)? {
             Some(last) if last.state != Runs::On => return Ok(Some(Done::Fetched)),
@@ -1043,6 +1065,11 @@ impl Inner {
                         shown.helped = false;
                     }
                     Err(Stop::Failed(failed)) => {
+                        let manager = shown.find(&id).map(|(manager, _)| manager.reach);
+                        let failed = match (failed, manager) {
+                            (Failed::Away, Some(Reach::There { .. })) => Failed::Way,
+                            (failed, _) => failed,
+                        };
                         if let Some(of) = shown.of.get_mut(&id) {
                             of.failed = Some(failed);
                         }
@@ -1236,11 +1263,12 @@ impl Inner {
     /// Asks once more whether the account is let in, where it could not be told. What was
     /// to be done goes on only if it is of the server `of`, where the friend asks.
     fn ask_the_account(self: &Arc<Self>, of: &Id) {
-        let then = lock(&self.state).then.take().filter(|then| then.id == *of);
         self.change(|shown| shown.login = Login::In);
-        if let Some(then) = then {
-            return self.begin(then);
+        let mut state = lock(&self.state);
+        if let Some(then) = state.then.take().filter(|then| then.id == *of) {
+            return self.begin_in(state, then);
         }
+        drop(state);
         self.goes_on(|inner| async move {
             if let Err(out) = inner.hands.session().await {
                 inner.change(|shown| shown.login = Login::Out(Some(out)));
@@ -1528,11 +1556,11 @@ impl Desk for Work {
     }
 
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
+        self.0.waits_only_for(id);
         let shown = self.0.now();
         if !big.can_be_pressed() || line(&shown, id).big != big {
             return;
         }
-        self.0.waits_only_for(id);
         match big {
             Big::SignIn => self.0.begin_sign_in(Some(id)),
             // Nobody has agreed to what was not on the screen.
@@ -1641,15 +1669,11 @@ impl Desk for Work {
         self.0.hands.open_folder(&folder);
     }
 
-    fn take_out(&self, id: &Id, bin: bool) {
-        if !bin {
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) {
+        let Some(folder) = bin else {
             if !self.0.is_busy(id) {
                 self.0.hide(id, true);
             }
-            return;
-        }
-        let folder = self.0.shown.borrow().of.get(id).map(|of| of.folder.clone());
-        let Some(folder) = folder else {
             return;
         };
         {
@@ -1776,7 +1800,7 @@ impl Work {
         }
         match shown.of.get(id).and_then(|of| of.failed.as_ref()) {
             Some(Failed::ShutOut) if shown.playing.is_some() => {}
-            Some(Failed::ShutOut) => inner.begin(Then {
+            Some(Failed::ShutOut | Failed::Way) => inner.begin(Then {
                 id: id.clone(),
                 plays: true,
                 agreed: None,
