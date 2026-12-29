@@ -2520,3 +2520,55 @@ fn the_start_says_that_it_reads_while_it_does(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!run.has(cx, "불러오는 중"));
 }
+
+#[gpui_kit::test]
+fn a_server_that_cannot_be_read_comes_up_as_any_other_does(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.break_server(LAB, BrokenWhy::Missing);
+    let run = launch(cx, backend);
+    let top = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find("broken-what").bounds().top())
+    };
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.click(cx, "모드 실험실, 열 수 없음");
+    let first = top(cx);
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+    assert_eq!(first, top(cx) + mcsm_ui::tokens::size::ARRIVE);
+}
+
+#[gpui_kit::test]
+fn the_words_of_a_server_left_running_close_above_the_page(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.leave_running(OAK, SystemTime::now());
+    let run = launch(cx, backend);
+    run.click(cx, "그대로 두기");
+    run.click(cx, "파일");
+    let top =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("file-card").bounds().top());
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+        run.step(cx, |_, _| ());
+    };
+    let under_words = top(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    wait(cx);
+    assert_eq!(top(cx), under_words, "what is there stands");
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(top(cx), under_words, "it closes from where it is");
+    wait(cx);
+    assert!(top(cx) < under_words);
+}
+
+#[gpui_kit::test]
+fn a_page_without_a_server_comes_up_too(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    let top =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("empty").bounds().top());
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.model
+        .update(cx, |model, cx| model.open(Page::Performance, cx));
+    cx.run_until_parked();
+    let first = top(cx);
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+    assert_eq!(first, top(cx) + mcsm_ui::tokens::size::ARRIVE);
+}
