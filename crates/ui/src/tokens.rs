@@ -418,6 +418,9 @@ pub mod size {
 
     /// Around the lines of the console, from the card's edges. Part of it is
     /// outside the lines' own box, where the focus mark goes.
+    /// Between the time of a line of the console and what it says: two letters
+    /// of the console.
+    pub const CONSOLE_TIME_GAP: Pixels = px(13.);
     pub const CONSOLE_PAD_X: Pixels = px(18.);
     pub const CONSOLE_PAD_Y: Pixels = px(14.);
     pub const CONSOLE_FOCUS_ROOM: Pixels = px(4.);
@@ -692,10 +695,10 @@ pub mod size {
     pub const BACKUP_ROW_PAD_X: Pixels = px(10.);
     pub const BACKUP_ROW_GAP: Pixels = px(14.);
     pub const BACKUP_SIZE_COL: Pixels = px(76.);
-    pub const BACKUP_ACTIONS_COL: Pixels = px(98.);
-    pub const BACKUP_ACTIONS_GAP: Pixels = px(2.);
     /// Above and below the rows of the settings of the backups.
     pub const BACKUP_SETTINGS_PAD: Pixels = px(4.);
+    /// How high the list of what a limit deletes is at most, in its question.
+    pub const BACKUP_DOOMED_LIST: Pixels = px(236.);
 
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);

@@ -709,17 +709,30 @@ impl PeoplePage {
             .flatten();
         let lists = self.lists_of(self.tab()).iter();
         let unread = lists.filter(|list| self.is_unread(**list)).map(|list| {
+            let page = cx.entity().downgrade();
+            let again = button(
+                ("user-unread-again", *list as usize),
+                "다시 확인",
+                BtnStyle::Secondary,
+            )
+            .name(format!("{} 다시 확인", list.file()))
+            .compact()
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| page.load(window, cx));
+            });
             card()
                 .flex()
                 .flex_none()
+                .items_center()
+                .gap(size::CONTENT_GAP)
                 .px(size::CONTENT_CARD_PAD_LEFT)
                 .py(size::CONTENT_CARD_PAD)
                 .mb(size::CARD_GAP)
-                .text(style::HEADING)
-                .child(line(
+                .child(div().flex_1().min_w_0().text(style::HEADING).child(line(
                     ("user-unread", *list as usize),
                     text::unreadable(*list),
-                ))
+                )))
+                .child(again)
                 .into_any_element()
         });
         switch.into_iter().chain(unread).collect()

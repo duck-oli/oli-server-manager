@@ -1146,6 +1146,34 @@ async fn would_delete_tells_what_a_lower_limit_takes() {
     assert_eq!(world.listing("a").await.backups.len(), 1);
 }
 
+/// Which of them, the oldest first, and of which server.
+#[tokio::test]
+async fn would_delete_which_names_what_a_lower_limit_takes() {
+    let world = World::with(|options| options.gigabyte = 1000);
+    let dir = world.add_off("a");
+    world.change_plan("a", |plan| plan.limit_gb = None);
+    for number in 0..6 {
+        fs::write(dir.join("world/region"), noise(10 + number, 20_000)).unwrap();
+        world.make("a", EVERY).await;
+    }
+    let plan = BackupPlan {
+        limit_gb: Some(70),
+        ..world.plan("a")
+    };
+    let doomed = world.backups.would_delete_which("a", &plan).await.unwrap();
+    assert!(!doomed.is_empty());
+    assert!(doomed.iter().all(|one| one.server == "a"));
+    assert!(doomed.windows(2).all(|two| two[0].at <= two[1].at));
+    world.backups.set_plan("a", plan, false).await.unwrap();
+    world.make("a", EVERY).await;
+    let left = world.listing("a").await;
+    let left = world.ids(&left);
+    assert!(
+        doomed.iter().all(|one| !left.contains(&one.id.as_str())),
+        "{left:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_limit_leaves_the_last_one_from_before_a_restore() {
     let world = World::with(|options| options.gigabyte = 1000);

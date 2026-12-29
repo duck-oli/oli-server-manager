@@ -17,7 +17,7 @@ use std::{
 
 use mcsm_core::{
     Error, Result,
-    backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade},
+    backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade, keep::Doomed},
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     content::{
@@ -347,8 +347,8 @@ struct DemoBackups {
     starts_with_windows: bool,
     /// Holds back the word that the end of a run is seen to.
     held_settling: Option<watch::Sender<bool>>,
-    /// How many automatic backups any new plan is said to delete.
-    plan_deletes: usize,
+    /// The automatic backups any new plan is said to delete.
+    plan_deletes: Vec<Doomed>,
     /// The game versions that are said to be newer than the server's.
     newer_games: Vec<String>,
     /// How many links a whole backup is said to have gone without.
@@ -374,10 +374,10 @@ struct DemoCards {
     /// Holds back whether Windows starts the app.
     held_autostart: Option<watch::Sender<bool>>,
     autostart_unreadable: bool,
-    /// What the backups of all servers take, and how many of them go with a
-    /// limit of all.
+    /// What the backups of all servers take, and which of them go with a limit
+    /// of all.
     total_bytes: u64,
-    total_deletes: usize,
+    total_deletes: Vec<Doomed>,
     /// Whether the answers to how many go are held back, and what holds each.
     holds_deletes: bool,
     held_deletes: VecDeque<watch::Sender<bool>>,
@@ -508,9 +508,14 @@ impl DemoBackend {
         self.backups_changed.send_modify(|changes| *changes += 1);
     }
 
-    /// What is asked from now on is answered with `count`.
+    /// What is asked from now on is answered with `count` backups.
     pub fn set_total_backup_deletes(&self, count: usize) {
-        self.lock().cards.total_deletes = count;
+        self.set_total_backup_doomed(made_doomed(&["oak"], count));
+    }
+
+    /// What is asked from now on is answered with these.
+    pub fn set_total_backup_doomed(&self, doomed: Vec<Doomed>) {
+        self.lock().cards.total_deletes = doomed;
     }
 
     /// Asked from now on, how many go is not answered until it is let go.
@@ -545,7 +550,7 @@ impl DemoBackend {
         let demo = DemoBackend::total_mockup();
         demo.settings_lock().backups_limit_gb = None;
         demo.set_total_backup_bytes(130 * GIB);
-        demo.set_total_backup_deletes(12);
+        demo.set_total_backup_doomed(made_doomed(&["oak", "lab"], 12));
         demo
     }
 }
@@ -1770,7 +1775,12 @@ impl DemoBackend {
 
     /// How many automatic backups any new plan is said to delete.
     pub fn set_plan_deletes(&self, count: usize) {
-        self.lock().backups.plan_deletes = count;
+        self.set_plan_doomed(made_doomed(&["oak"], count));
+    }
+
+    /// The automatic backups any new plan is said to delete.
+    pub fn set_plan_doomed(&self, doomed: Vec<Doomed>) {
+        self.lock().backups.plan_deletes = doomed;
     }
 
     /// The game versions whose backups are said to be from a later one.
@@ -3749,12 +3759,12 @@ impl Backend for DemoBackend {
         self.held(self.backed(id, |_, _| ()))
     }
 
-    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {
+    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<Vec<Doomed>>> {
         self.call(Call::BackupPlanDeletes(id.to_string(), plan));
         let mut inner = self.lock();
         let answer = match inner.backups.error.take() {
             Some(error) => Err(error),
-            None => Ok(inner.backups.plan_deletes),
+            None => Ok(inner.backups.plan_deletes.clone()),
         };
         drop(inner);
         self.held(ready(answer))
@@ -3898,7 +3908,7 @@ impl Backend for DemoBackend {
         ready(Ok(self.lock().cards.total_bytes))
     }
 
-    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>> {
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<Vec<Doomed>>> {
         self.call(Call::TotalBackupDeletes(limit_gb));
         let mut inner = self.lock();
         let gate = inner.cards.holds_deletes.then(|| {
@@ -3907,8 +3917,21 @@ impl Backend for DemoBackend {
             inner.cards.held_deletes.push_back(gate);
             held
         });
-        past(gate, Ok(inner.cards.total_deletes))
+        past(gate, Ok(inner.cards.total_deletes.clone()))
     }
+}
+
+/// `count` backups that a limit is said to delete, the oldest first: of the
+/// servers in turn, one every seven hours up to now.
+fn made_doomed(servers: &[&str], count: usize) -> Vec<Doomed> {
+    let now = SystemTime::now();
+    let of = servers.iter().cycle().take(count).enumerate();
+    of.map(|(ix, server)| Doomed {
+        server: server.to_string(),
+        id: format!("gone-{ix}"),
+        at: now - Duration::from_secs((count - ix) as u64 * 7 * 3600),
+    })
+    .collect()
 }
 
 /// A backup as the demo makes one: of nothing.

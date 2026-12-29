@@ -18,12 +18,12 @@ use gpui_kit::{
     base::Button, component::input::InputEvent, div,
 };
 use mcsm_core::{
-    plans::{AUTO_BACKUP, RunResult, Schedule, Step},
+    plans::{AUTO_BACKUP, Power, RunResult, Schedule, Step},
     schedule::Running,
 };
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, button, card, dialog, focus_mark, icon,
-    icon_button, keyed_focus, popover, status_dot, switch, text_input,
+    BtnStyle, Dot, IconName, InputState, Surface, ToastId, button, card, close_toast, dialog,
+    focus_mark, icon, icon_button, keyed_focus, popover, status_dot, switch, text_input, toast,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_margin_scrollbar,
 };
@@ -34,6 +34,7 @@ use crate::{
         schedule::{ScheduleDemo, SchedulePatch},
     },
     pages::object,
+    put_off::{self, PutOff},
     shell::line,
 };
 
@@ -92,6 +93,15 @@ impl InlineEdit {
     }
 }
 
+/// The notice of a step that was taken out, as the page keeps it.
+struct Notified {
+    server: String,
+    id: ToastId,
+    /// How many changes of the server had been begun then. After another one
+    /// the place the step came from may be another: there is no way back.
+    begun: u64,
+}
+
 pub struct SchedulePage {
     model: Entity<AppModel>,
     /// The server whose schedules are shown.
@@ -110,6 +120,8 @@ pub struct SchedulePage {
     seen_dropped: u64,
     /// Whether the initial `--demo schedule-*` state has been applied.
     demo_applied: bool,
+    /// The notice of the step that was taken out last.
+    toast: Option<Notified>,
     scroll: ScrollHandle,
     _tick: Task<()>,
 }
@@ -147,6 +159,7 @@ impl SchedulePage {
             seen_added: 0,
             seen_dropped: 0,
             demo_applied: false,
+            toast: None,
             scroll: ScrollHandle::new(),
             _tick: tick,
         };
@@ -174,10 +187,20 @@ impl SchedulePage {
             self.seen_added = seq;
             self.expanded.insert(sched_id.to_string());
         }
+        // The way back goes with a further change, over another server, and
+        // where the step turned out not to be gone at all.
+        let mut is_past = self.toast.as_ref().is_some_and(|toast| {
+            self.server.as_ref() != Some(&toast.server)
+                || model.schedules_begun(&toast.server) != toast.begun
+        });
         if let Some((number, server, dropped)) = model.dropped_schedule()
             && number != self.seen_dropped
         {
             self.seen_dropped = number;
+            is_past |= self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.server == server);
             // What is typed or chosen there was begun on steps that are not
             // shown any more: it is closed without saving, so that it lands
             // on no other step.
@@ -218,7 +241,38 @@ impl SchedulePage {
                 }
             }
         }
+        if is_past && let Some(toast) = self.toast.take() {
+            close_toast(toast.id, window, cx);
+        }
         cx.notify();
+    }
+
+    /// Says that the step was taken out, with the way back: `back` is the change
+    /// that undoes it.
+    fn say_step_gone(
+        &mut self,
+        server: String,
+        schedule_id: String,
+        number: usize,
+        back: SchedulePatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let begun = self.model.read(cx).schedules_begun(&server);
+        let page = cx.entity().downgrade();
+        let of = server.clone();
+        let shown = toast(format!("{number}단계를 지웠습니다"))
+            .action("되돌리기", move |_, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    let still = page.server.as_ref() == Some(&of)
+                        && page.model.read(cx).schedules_begun(&of) == begun;
+                    if still {
+                        page.patch(&schedule_id, back.clone(), cx);
+                    }
+                });
+            })
+            .show_numbered(window, cx);
+        self.toast = shown.map(|id| Notified { server, id, begun });
     }
 
     /// Opens the templates dialog (`#add`).
@@ -372,12 +426,48 @@ impl SchedulePage {
         }
     }
 
-    fn run_now(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
+    /// Runs a schedule now. One that turns the server off or starts it again
+    /// is asked about while someone is on; by its own time it never asks.
+    fn run_now(&mut self, schedule_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
-        self.model
-            .update(cx, |model, cx| model.run_schedule(&server, schedule_id, cx));
+        let schedules = self.model.read(cx).schedules_of(&server);
+        let found = schedules.and_then(|all| all.iter().find(|one| one.id == schedule_id));
+        let Some(schedule) = found else {
+            return;
+        };
+        let puts_off = schedule.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::Power {
+                    action: Power::Stop | Power::Restart
+                }
+            )
+        });
+        let asked = PutOff {
+            title: format!(
+                "{}{} 지금 실행할까요?",
+                schedule.name,
+                object(&schedule.name)
+            ),
+            yes: "지금 실행".into(),
+            more: None,
+        };
+        let (model, id) = (self.model.clone(), schedule_id.to_string());
+        if !puts_off {
+            model.update(cx, |model, cx| model.run_schedule(&server, &id, cx));
+            return;
+        }
+        let of = server.clone();
+        put_off::ask_if_anyone(&self.model, &server, asked, window, cx, move |_, cx| {
+            model.update(cx, |model, cx| {
+                // Its own time can have come while this was asked.
+                if model.running_schedule(&of, &id).is_none() {
+                    model.run_schedule(&of, &id, cx);
+                }
+            });
+        });
     }
 
     fn stop_run(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
@@ -626,7 +716,7 @@ impl SchedulePage {
             .disabled(schedule.steps.is_empty())
             .on_click(cx.listener({
                 let sched_id = sched_id.clone();
-                move |page, _, _, cx| page.run_now(&sched_id, cx)
+                move |page, _, window, cx| page.run_now(&sched_id, window, cx)
             }))
             .into_any_element()
         };

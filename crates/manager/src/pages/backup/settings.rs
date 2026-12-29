@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    backup::{Overview, Work},
+    backup::{Doomed, Overview, Work},
     jobs::JobState,
     plans::{AUTO_BACKUP, BackupPlan, Plans, When},
 };
@@ -22,7 +22,10 @@ use mcsm_ui::{
     tokens::{StyledText as _, color, radius, size, text},
 };
 
-use super::BackupPage;
+use super::{
+    BackupPage,
+    doomed::{DoomedView, SHRINK},
+};
 use crate::{
     app::{AppModel, WAITS, Wanted},
     messages::{Notice, explain, kind_of},
@@ -169,8 +172,11 @@ impl BackupPage {
                     return;
                 }
                 match count {
-                    Ok(0) => page.save(&server, change, cx),
-                    Ok(count) => page.ask_delete(server, change, count, window, cx),
+                    Ok(doomed) if doomed.is_empty() => page.save(&server, change, cx),
+                    Ok(doomed) => {
+                        let see = cx.new(DoomedView::new);
+                        page.ask_delete(server, change, see, doomed, false, window, cx);
+                    }
                     Err(error) => {
                         tracing::warn!(server = %server, kind = kind_of(&error), "cannot count what goes");
                         page.put_back(window, cx);
@@ -189,19 +195,31 @@ impl BackupPage {
         });
     }
 
+    /// Asks before a change that deletes `doomed`. `changed`: the answer
+    /// before was for something else.
+    #[allow(clippy::too_many_arguments)]
     fn ask_delete(
         &mut self,
         server: String,
         change: Change,
-        count: usize,
+        see: Entity<DoomedView>,
+        doomed: Vec<Doomed>,
+        changed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        see.update(cx, |see, cx| see.show(&doomed, None, changed, cx));
         let (page, back) = (cx.entity().downgrade(), cx.entity().downgrade());
         let of = server.clone();
-        let asked = dialog(format!("자동 백업 {count}개가 지워집니다. 바꿀까요?"))
-            .careful_action("바꾸기", BtnStyle::Primary, move |_, cx| {
-                let _ = page.update(cx, |page, cx| page.save(&server, change, cx));
+        let title = format!("자동 백업 {}개가 지워집니다. 바꿀까요?", doomed.len());
+        let body = see.clone();
+        let asked = dialog(title)
+            .body(move |_, _| body.clone())
+            .careful_action(SHRINK, BtnStyle::Danger, move |window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    let (server, see) = (server.clone(), see.clone());
+                    page.agreed(server, change, see, doomed.clone(), window, cx);
+                });
                 true
             })
             .on_cancel(move |window, cx| {
@@ -209,6 +227,52 @@ impl BackupPage {
             })
             .open(window, cx);
         self.asks(asked, &of, None);
+    }
+
+    /// The user agreed that `shown` go. What would go is looked at again first:
+    /// if it is something else by now, they are asked again.
+    fn agreed(
+        &mut self,
+        server: String,
+        change: Change,
+        see: Entity<DoomedView>,
+        shown: Vec<Doomed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut plan) = self.plan_without_folder(&server, cx) else {
+            return;
+        };
+        change.apply(&mut plan);
+        let asked = self.next_question();
+        let count = self
+            .model
+            .read(cx)
+            .backend()
+            .backup_plan_deletes(&server, plan);
+        cx.spawn_in(window, async move |page, cx| {
+            let now = count.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                // A later choice overtook this one.
+                if page.asked != asked {
+                    return;
+                }
+                let front = page.server.as_deref() == Some(server.as_str());
+                match now {
+                    Ok(now) if now.is_empty() || now == shown => page.save(&server, change, cx),
+                    Ok(now) if front => {
+                        page.ask_delete(server, change, see, now, true, window, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(server = %server, kind = kind_of(&error), "cannot count what goes");
+                        page.put_back(window, cx);
+                        page.tell_unchanged(&error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Has the field say what the plan says again.

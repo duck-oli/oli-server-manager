@@ -540,6 +540,7 @@ fn running_now_and_stopping(cx: &mut TestAppContext) {
     assert!(!run.has(cx, "매일 다시 시작, 멈추기"));
 
     run.click(cx, "매일 다시 시작, 바로 실행");
+    run.click(cx, "지금 실행");
     assert!(
         run.backend
             .calls()
@@ -698,6 +699,208 @@ fn a_change_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
     assert!(!saved.on && !saved.only_running);
 }
 
+// The looks of 1.0
+
+#[gpui_kit::test]
+fn a_deleted_step_can_be_taken_back(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let before = steps_of(&run, 0);
+
+    run.click(cx, "매일 다시 시작, 2단계 지우기");
+    assert_eq!(steps_of(&run, 0).len(), 2);
+    assert!(run.has(cx, "2단계를 지웠습니다"));
+    run.click(cx, "되돌리기");
+    assert_eq!(steps_of(&run, 0), before, "as it was, in its place");
+    assert!(!run.has(cx, "2단계를 지웠습니다"));
+}
+
+/// What went off with a step comes back with it.
+#[gpui_kit::test]
+fn what_a_deleted_step_switched_off_comes_back(cx: &mut TestAppContext) {
+    let backend = DemoBackend::mockup();
+    let mut plans = backend.plans_now(OAK);
+    plans.schedules[0].steps = vec![Step::Backup];
+    backend.set_plans(OAK, plans);
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+
+    // The only step: without one nothing can be on.
+    run.click(cx, "매일 다시 시작, 1단계 지우기");
+    assert!(!run.backend.plans_now(OAK).schedules[0].on);
+    run.click(cx, "되돌리기");
+    assert!(run.backend.plans_now(OAK).schedules[0].on);
+    assert_eq!(steps_of(&run, 0), [Step::Backup]);
+
+    // Before a step that starts the server, which runs also while it is off.
+    let mut plans = run.backend.plans_now(OAK);
+    plans.schedules[0].steps = vec![
+        Step::Backup,
+        Step::Power {
+            action: Power::Start,
+        },
+    ];
+    plans.schedules[0].only_running = true;
+    run.backend.set_plans(OAK, plans);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.load_schedules(OAK, cx))
+    });
+    cx.run_until_parked();
+    run.click(cx, "매일 다시 시작, 1단계 지우기");
+    assert!(!run.backend.plans_now(OAK).schedules[0].only_running);
+    run.click(cx, "되돌리기");
+    let saved = &run.backend.plans_now(OAK).schedules[0];
+    assert!(saved.only_running);
+    assert_eq!(saved.steps[0], Step::Backup);
+}
+
+/// The place a step would go back to is another one after a further change,
+/// and another server is not the one it was taken from.
+#[gpui_kit::test]
+fn a_further_change_takes_the_way_back_away(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+
+    run.click(cx, "매일 다시 시작, 2단계 지우기");
+    run.click(cx, "매일 다시 시작, 켜져 있을 때만");
+    assert!(!run.has(cx, "되돌리기"));
+
+    run.click(cx, "매일 다시 시작, 1단계 지우기");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select(LAB, cx)));
+    cx.run_until_parked();
+    assert!(!run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_step_that_could_not_be_deleted_has_no_way_back(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let before = steps_of(&run, 0);
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.click(cx, "매일 다시 시작, 2단계 지우기");
+    assert_eq!(steps_of(&run, 0), before);
+    assert!(!run.has(cx, "2단계를 지웠습니다"));
+}
+
+/// The name stands at the left of its switch, as everywhere else.
+#[gpui_kit::test]
+fn only_while_on_is_named_before_its_switch(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let (name, switch) = run.step(cx, |window, _| {
+        let name = window.find_by_label("켜져 있을 때만").bounds();
+        let switch = window.find_by_label("매일 다시 시작, 켜져 있을 때만");
+        (name, switch.bounds())
+    });
+    assert!(name.right() <= switch.left(), "{name:?} {switch:?}");
+}
+
+// [바로 실행] of a schedule that turns the server off, or starts it again,
+// while someone is on it: the user is asked first.
+
+const RUN_NOW: &str = "매일 다시 시작, 바로 실행";
+const ASK_RUN: &str = "매일 다시 시작을 지금 실행할까요?";
+const FOUR_ON: &str = "4명이 접속해 있습니다";
+
+fn ran_the_restart() -> Call {
+    Call::RunSchedule(OAK.into(), "daily-restart".into())
+}
+
+fn set_players(run: &Run, cx: &mut TestAppContext, online: u32) {
+    let overview = mcsm_core::metrics::Overview {
+        players: mcsm_core::ping::Players {
+            online,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    run.backend.set_overview(OAK, overview);
+    cx.run_until_parked();
+}
+
+fn set_first_steps(run: &Run, cx: &mut TestAppContext, steps: Vec<Step>) {
+    let mut plans = run.backend.plans_now(OAK);
+    plans.schedules[0].steps = steps;
+    run.backend.set_plans(OAK, plans);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.load_schedules(OAK, cx))
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn running_now_asks_when_that_puts_players_off(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+
+    run.click(cx, RUN_NOW);
+    assert!(run.has(cx, ASK_RUN));
+    assert!(run.shows(cx, FOUR_ON));
+    assert_eq!(count(&run, &ran_the_restart()), 0);
+    run.click(cx, "취소");
+    assert!(!run.has(cx, ASK_RUN));
+    assert_eq!(count(&run, &ran_the_restart()), 0);
+
+    run.click(cx, RUN_NOW);
+    run.click(cx, "지금 실행");
+    assert!(!run.has(cx, ASK_RUN));
+    assert_eq!(count(&run, &ran_the_restart()), 1);
+}
+
+/// Turning off puts them off as starting again does; nothing else does.
+#[gpui_kit::test]
+fn running_now_asks_only_for_a_step_that_turns_the_server_off(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    let power = |action| vec![Step::Backup, Step::Power { action }];
+
+    set_first_steps(&run, cx, power(Power::Stop));
+    run.click(cx, RUN_NOW);
+    assert!(run.has(cx, ASK_RUN));
+    run.click(cx, "취소");
+
+    set_first_steps(&run, cx, power(Power::Start));
+    run.click(cx, RUN_NOW);
+    assert!(!run.has(cx, ASK_RUN));
+    assert_eq!(count(&run, &ran_the_restart()), 1);
+}
+
+#[gpui_kit::test]
+fn running_now_is_at_once_with_nobody_on(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    set_players(&run, cx, 0);
+    run.click(cx, RUN_NOW);
+    assert!(!run.has(cx, ASK_RUN));
+    assert_eq!(count(&run, &ran_the_restart()), 1);
+}
+
+/// Its own time can come while the question stands: it runs once.
+#[gpui_kit::test]
+fn a_schedule_that_began_while_asked_is_not_run_again(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, RUN_NOW);
+    run.backend.set_running_schedules(vec![Running {
+        server_id: OAK.into(),
+        schedule_id: "daily-restart".into(),
+        step: 0,
+        doing: Step::Wait { seconds: 300 },
+        until: None,
+    }]);
+    cx.run_until_parked();
+    run.click(cx, "지금 실행");
+    assert_eq!(count(&run, &ran_the_restart()), 0);
+}
+
 fn steps_of(run: &Run, schedule: usize) -> Vec<Step> {
     run.backend.plans_now(OAK).schedules[schedule].steps.clone()
 }
@@ -811,6 +1014,7 @@ fn running_now_waits_for_what_is_being_saved(cx: &mut TestAppContext) {
     run.click(cx, "매일 다시 시작, 2단계 기다리기: 5분");
     run.click(cx, "10초");
     run.click(cx, "매일 다시 시작, 바로 실행");
+    run.click(cx, "지금 실행");
     assert_eq!(count(&run, &ran), 0, "not with the steps of before");
     run.backend.stop_holding_schedule_saves();
     cx.run_until_parked();
@@ -823,6 +1027,7 @@ fn running_now_waits_for_what_is_being_saved(cx: &mut TestAppContext) {
     run.backend.hold_schedule_saves();
     run.click(cx, "매일 다시 시작, 켜져 있을 때만");
     run.click(cx, "매일 다시 시작, 바로 실행");
+    run.click(cx, "지금 실행");
     run.backend
         .fail_next_schedule_change(Error::DiskFull { need: None });
     run.backend.stop_holding_schedule_saves();
@@ -909,6 +1114,7 @@ fn a_run_that_ends_during_a_save_is_read_after_it(cx: &mut TestAppContext) {
         let run = launch(cx, DemoBackend::mockup());
         run.open_schedules(cx);
         run.click(cx, "매일 다시 시작, 바로 실행");
+        run.click(cx, "지금 실행");
         run.backend.hold_schedule_saves();
         run.click(cx, "자동 백업");
 
@@ -1214,6 +1420,9 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
 
     // Run now and stop via keyboard.
     run.tab_to(cx, "매일 다시 시작, 바로 실행");
+    run.press(cx, "enter");
+    // Players are on: it is asked, and the keyboard starts at [취소].
+    run.press(cx, "tab");
     run.press(cx, "enter");
     assert!(run.has(cx, "매일 다시 시작, 멈추기"));
     run.tab_to(cx, "매일 다시 시작, 멈추기");

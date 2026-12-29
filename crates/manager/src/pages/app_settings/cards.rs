@@ -8,7 +8,7 @@ use gpui_kit::{
     component::{WindowExt as _, dialog::DialogId, input::InputEvent},
     div,
 };
-use mcsm_core::store::AppSettings;
+use mcsm_core::{backup::Doomed, store::AppSettings};
 use mcsm_ui::{
     BtnStyle, InputState, Surface, dialog, switch, text_input,
     tokens::{StyledText as _, color, size},
@@ -18,7 +18,10 @@ use super::{AppSettingsPage, setting_row};
 use crate::{
     app::{AppModel, Part},
     messages::{explain, kind_of},
-    pages::backup::text::format_backup_size,
+    pages::backup::{
+        doomed::{DoomedView, SHRINK},
+        text::format_backup_size,
+    },
     shell::line,
 };
 
@@ -30,7 +33,6 @@ const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작�
 
 const LIMIT: &str = "모든 서버의 백업 용량 제한";
 const LIMIT_GB: &str = "모든 서버의 백업 용량 제한, GB";
-const SHRINK: &str = "지우고 줄이기";
 /// The most that can be chosen as the limit of all backups, and the first choice.
 const MOST_GB: u32 = 100_000;
 const FIRST_GB: u32 = 100;
@@ -66,8 +68,11 @@ pub(super) struct Limit {
 /// A limit that is asked about.
 struct Wanted {
     gb: u32,
-    /// The question, once it is on the screen.
+    /// The question, while it is on the screen.
     question: Option<DialogId>,
+    /// What the question says goes with it, and the view of that.
+    shown: Vec<Doomed>,
+    see: Entity<DoomedView>,
 }
 
 /// What the backups of all servers take.
@@ -307,7 +312,12 @@ impl AppSettingsPage {
     }
 
     fn ask_about(&mut self, gb: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.limit.wanted = Some(Wanted { gb, question: None });
+        self.limit.wanted = Some(Wanted {
+            gb,
+            question: None,
+            shown: Vec::new(),
+            see: cx.new(DoomedView::new),
+        });
         let number = self.limit.chosen;
         let goes = self.model.read(cx).backend().total_backup_deletes(gb);
         cx.spawn_in(window, async move |page, cx| {
@@ -319,12 +329,12 @@ impl AppSettingsPage {
         .detach();
     }
 
-    /// How many go with the limit that was asked about is known.
+    /// What goes with the limit that was asked about is known.
     fn counted(
         &mut self,
         number: u64,
         gb: u32,
-        goes: mcsm_core::Result<usize>,
+        goes: mcsm_core::Result<Vec<Doomed>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -332,39 +342,116 @@ impl AppSettingsPage {
             return;
         }
         match goes {
-            Ok(0) => {
+            Ok(goes) if goes.is_empty() => {
                 self.limit.wanted = None;
                 self.keep_limit(Some(gb), cx);
             }
             // Asked where it was chosen, or not at all.
-            Ok(count) if self.front && self.part == Part::Backup => {
-                let question = ask_to_shrink(cx.entity().downgrade(), number, count, window, cx);
-                if let Some(wanted) = &mut self.limit.wanted {
-                    wanted.question = Some(question);
-                }
+            Ok(goes) if self.front && self.part == Part::Backup => {
+                self.ask_to_shrink(number, goes, false, window, cx);
             }
             Ok(_) => self.limit.wanted = None,
-            Err(error) => {
-                self.limit.wanted = None;
-                tracing::warn!(kind = kind_of(&error), "cannot tell what goes with a limit");
-                self.model.update(cx, |model, cx| {
-                    model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
-                });
-            }
+            Err(error) => self.cannot_count(&error, cx),
         }
         self.fill_limit(window, cx);
         cx.notify();
     }
 
-    /// The user answered the question with that number.
+    fn cannot_count(&mut self, error: &mcsm_core::Error, cx: &mut Context<Self>) {
+        self.limit.wanted = None;
+        tracing::warn!(kind = kind_of(error), "cannot tell what goes with a limit");
+        let notice = explain(error);
+        self.model.update(cx, |model, cx| {
+            model.fail("설정을 저장하지 못했습니다", vec![notice], cx);
+        });
+    }
+
+    /// Asks before the limit that is wanted, which deletes `goes`, is kept.
+    /// `changed`: the answer before was for something else.
+    fn ask_to_shrink(
+        &mut self,
+        number: u64,
+        goes: Vec<Doomed>,
+        changed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.model.read(cx);
+        let servers: Vec<(String, String)> = model
+            .servers()
+            .iter()
+            .map(|item| (item.id.clone(), model.name_of(&item.id)))
+            .collect();
+        let Some(wanted) = &mut self.limit.wanted else {
+            return;
+        };
+        wanted
+            .see
+            .update(cx, |see, cx| see.show(&goes, Some(&servers), changed, cx));
+        let title = format!("자동 백업 {}개가 지워집니다", goes.len());
+        wanted.shown = goes;
+        let see = wanted.see.clone();
+        let page = cx.entity().downgrade();
+        wanted.question = Some(question(title, see, page, number, window, cx));
+    }
+
+    /// The user answered the question with that number. What goes with a yes is
+    /// looked at again first.
     fn answer(&mut self, number: u64, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.limit.chosen != number {
             return;
         }
-        if let Some(wanted) = self.limit.wanted.take()
-            && keep
-        {
-            self.keep_limit(Some(wanted.gb), cx);
+        if !keep {
+            self.limit.wanted = None;
+            self.fill_limit(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(wanted) = &mut self.limit.wanted else {
+            return;
+        };
+        // It closes itself.
+        wanted.question = None;
+        let now = self
+            .model
+            .read(cx)
+            .backend()
+            .total_backup_deletes(wanted.gb);
+        cx.spawn_in(window, async move |page, cx| {
+            let now = now.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                page.agreed(number, now, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// What goes by now with the limit the user agreed to is known: if it is
+    /// something else than they saw, they are asked again.
+    fn agreed(
+        &mut self,
+        number: u64,
+        now: mcsm_core::Result<Vec<Doomed>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.limit.chosen != number {
+            return;
+        }
+        let Some(wanted) = &self.limit.wanted else {
+            return;
+        };
+        match now {
+            Ok(now) if now.is_empty() || now == wanted.shown => {
+                let gb = wanted.gb;
+                self.limit.wanted = None;
+                self.keep_limit(Some(gb), cx);
+            }
+            Ok(now) if self.front && self.part == Part::Backup => {
+                self.ask_to_shrink(number, now, true, window, cx);
+            }
+            Ok(_) => self.limit.wanted = None,
+            Err(error) => self.cannot_count(&error, cx),
         }
         self.fill_limit(window, cx);
         cx.notify();
@@ -386,7 +473,7 @@ impl AppSettingsPage {
             // Over the limit, it matters whether something can still go.
             let stuck = match kept {
                 Some(gb) if is_over(bytes, gb) => {
-                    matches!(backend.total_backup_deletes(gb).await, Ok(0))
+                    matches!(backend.total_backup_deletes(gb).await, Ok(doomed) if doomed.is_empty())
                 }
                 _ => false,
             };
@@ -485,16 +572,18 @@ impl AppSettingsPage {
     }
 }
 
-/// Asks before a limit that deletes `count` backups is kept.
-fn ask_to_shrink(
+/// The question about a limit that deletes something.
+fn question(
+    title: String,
+    see: Entity<DoomedView>,
     page: WeakEntity<AppSettingsPage>,
     number: u64,
-    count: usize,
     window: &mut Window,
     cx: &mut App,
 ) -> DialogId {
     let (yes, no) = (page.clone(), page);
-    dialog(format!("자동 백업 {count}개가 지워집니다"))
+    dialog(title)
+        .body(move |_, _| see.clone())
         .on_cancel(move |window, cx| {
             let _ = no.update(cx, |page, cx| page.answer(number, false, window, cx));
         })
