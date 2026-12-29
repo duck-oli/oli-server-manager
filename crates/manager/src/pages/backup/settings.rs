@@ -29,6 +29,7 @@ use crate::{
     pages::app_settings::ONE_DRIVE,
     shell::line,
 };
+use crate::pages::path_line;
 
 const INTERVALS: [(&str, Option<u32>); 4] = [
     ("1시간", Some(60)),
@@ -650,13 +651,7 @@ impl BackupPage {
             .is_some_and(|(_, one_drive)| *one_drive);
         let folder_said = div()
             .when_some(plan.dir.as_ref(), |this, dir| {
-                this.child(
-                    div()
-                        .text(text::CONSOLE)
-                        .text_color(color::DIM)
-                        .truncate()
-                        .child(line("backup-folder-path", dir.display().to_string())),
-                )
+                this.child(path_line("backup-folder-path", dir.display().to_string()))
             })
             .when(one_drive, |this| {
                 this.child(

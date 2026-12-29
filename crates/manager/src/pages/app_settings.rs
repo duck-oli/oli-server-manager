@@ -39,6 +39,7 @@ use crate::{
     pages::{OWN_FOLDER, said_of_locked, update},
     shell::line,
 };
+use crate::pages::path_line;
 
 pub const TITLE: &str = "구동기 설정";
 
@@ -399,9 +400,7 @@ impl AppSettingsPage {
             ),
         };
         let kept = self.model.read(cx).kept_in(kind);
-        let dir = kept
-            .and_then(|kept| kept.chosen.as_ref())
-            .map_or_else(|| OWN_PLACE.to_string(), |dir| dir.display().to_string());
+        let chosen = kept.and_then(|kept| kept.chosen.as_ref());
         let wrong = kept.and_then(|kept| kept.wrong.as_ref());
         let wrong = wrong.map(|wrong| format!("{} {}", wrong.what, wrong.fix));
         let waits = self.model.read(cx).asks_rights(&Wanted::Place(kind));
@@ -413,7 +412,10 @@ impl AppSettingsPage {
         let under = div()
             .flex()
             .flex_col()
-            .child(line(line_id, dir))
+            .child(match chosen {
+                Some(dir) => path_line(line_id, dir.display().to_string()),
+                None => div().child(line(line_id, OWN_PLACE)),
+            })
             .when_some(wrong, |this, wrong| {
                 this.child(div().text_color(color::FAIL).child(line(wrong_id, wrong)))
             });
@@ -462,7 +464,7 @@ impl AppSettingsPage {
         let under = div()
             .flex()
             .flex_col()
-            .child(line("servers-dir", dir))
+            .child(path_line("servers-dir", dir))
             .when_some(warning, |this, (said, shade)| {
                 this.child(div().text_color(shade).child(line("folder-warning", said)))
             });

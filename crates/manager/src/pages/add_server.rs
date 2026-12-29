@@ -46,6 +46,7 @@ use crate::{
     shell::{kind_name, line},
     win,
 };
+use crate::pages::path_line;
 
 pub use form::{
     AddForm, Existing, Field, Java, KINDS, LOADERS, Listed, Look, MAX_NAME, Mode, NewServer,
@@ -701,7 +702,7 @@ impl AddServerPage {
                     .flex()
                     .items_center()
                     .gap(size::FORM_GAP)
-                    .child(mono("parent", shown.unwrap_or_default()).truncate())
+                    .child(path_line("parent", shown.unwrap_or_default()))
                     .child(
                         button("change-parent", "바꾸기", BtnStyle::Secondary)
                             .name("만들 폴더 바꾸기")
@@ -801,7 +802,7 @@ impl AddServerPage {
             )
             .child(warns("java-old", old.then_some(OLD_JAVA_8)))
             .child(
-                reveal("java-custom", custom, |path, _, _| mono("java-path", path))
+                reveal("java-custom", custom, |path, _, _| path_line("java-path", path))
                     .gap(size::FORM_GAP),
             )
             .child(warns("java-too-old", too_old))
@@ -881,7 +882,7 @@ impl AddServerPage {
                 .flex()
                 .items_center()
                 .gap(size::FORM_GAP)
-                .children(chosen.map(|dir| mono("folder", dir).truncate()))
+                .children(chosen.map(|dir| path_line("folder", dir)))
                 .child(
                     button("pick-folder", "폴더 고르기", BtnStyle::Secondary).on_click(
                         move |_, _, cx| {

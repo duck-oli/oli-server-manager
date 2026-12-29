@@ -4,12 +4,13 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Div, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_core::{Error, model::JavaVendor, rights::Need};
 use mcsm_ui::{
-    BtnStyle, InputState, button,
+    BtnStyle, InputState, button, tip,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -43,6 +44,25 @@ fn vendor_name(vendor: JavaVendor) -> &'static str {
         JavaVendor::Mojang => "Mojang",
         JavaVendor::Adoptium => "Adoptium",
     }
+}
+
+/// A path, shown the same way wherever it has one line: in the type of the
+/// console, cut at its start where there is no room, so that the name at its
+/// end stays, and whole under the mouse.
+pub(crate) fn path_line(id: &'static str, path: impl Into<SharedString>) -> Div {
+    let path: SharedString = path.into();
+    let whole = path.clone();
+    div().min_w_0().child(
+        div()
+            .id((id, 0usize))
+            .text(text::CONSOLE)
+            .text_color(color::DIM)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis_start()
+            .tooltip(move |window, cx| tip(whole.clone(), window, cx))
+            .child(line(id, path)),
+    )
 }
 
 /// Nothing there yet: the words in the middle of their room and, where the page

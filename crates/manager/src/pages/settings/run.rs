@@ -28,6 +28,7 @@ use crate::{
     pages::memory::{MemoryField, memory_control},
     shell::line,
 };
+use crate::pages::path_line;
 
 /// The longest name a server is given here.
 pub(super) const NAME_MAX: usize = 64;
@@ -436,7 +437,7 @@ impl SettingsPage {
             row(
                 &rows[5],
                 "서버 폴더",
-                std::iter::once(note("server-folder", dir.display().to_string()))
+                std::iter::once(path_line("server-folder", dir.display().to_string()))
                     // Why the server cannot be copied, if it cannot.
                     .chain(copy_why.map(|why| note("copy-note", why)))
                     .collect(),

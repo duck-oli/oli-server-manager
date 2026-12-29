@@ -1403,3 +1403,24 @@ fn a_switch_that_was_left_off_is_heeded_from_the_start(cx: &mut TestAppContext) 
     switch_awake(&run, cx, false);
     assert_eq!(told(&run), [true, false, true]);
 }
+
+#[gpui_kit::test]
+fn a_long_path_is_one_line_and_whole_under_the_mouse(cx: &mut TestAppContext) {
+    let long = format!(r"D:\{}끝 폴더", "아주 긴 폴더 이름\\".repeat(12));
+    let backend = DemoBackend::settings_mockup();
+    let mut settings = backend.settings_now();
+    settings.servers_dir = PathBuf::from(long);
+    backend.set_settings(settings);
+    let run = launch(cx, backend);
+    run.click(cx, "구동기 설정");
+    run.part(cx, JAVA);
+    run.step(cx, |window, cx| {
+        let line = window.find("servers-dir").bounds();
+        assert!(line.size.height < px(30.), "{line:?}");
+        window.hover("servers-dir", cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
+}
+

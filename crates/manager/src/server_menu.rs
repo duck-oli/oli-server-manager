@@ -19,7 +19,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, IconName, InputState, MenuEntry, Surface, close_panel, context_menu, dialog,
     menu_entry, open_panel, text_input, toast,
-    tokens::{color, radius, size},
+    tokens::{StyledText as _, color, radius, size, text},
 };
 
 use crate::{
@@ -32,6 +32,7 @@ use crate::{
         settings::{self, AskFirst, wrong_name},
     },
     put_off,
+    shell::line,
 };
 
 const REMOVING: &str = "서버를 삭제하고 있습니다";
@@ -796,7 +797,12 @@ fn delete_window(model: &Entity<AppModel>, id: String, window: &mut Window, cx: 
     let (forgot, forgotten) = (model.clone(), id.clone());
     let model = model.clone();
     dialog(format!("'{name}'{} 삭제할까요?", object(&name)))
-        .text(folder)
+        .body(move |_, _| {
+            div()
+                .text(text::CONSOLE)
+                .text_color(color::DIM)
+                .child(line("delete-folder", folder.clone()))
+        })
         .careful_action("목록에서 빼기", BtnStyle::Secondary, move |_, cx| {
             settings::forget(&forgot, forgotten.clone(), None, cx);
             true

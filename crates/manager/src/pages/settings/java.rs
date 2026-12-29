@@ -8,7 +8,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{
     Surface, select,
-    tokens::{StyledText as _, color, size, text},
+    tokens::{color, size},
 };
 
 use super::{
@@ -19,6 +19,7 @@ use crate::{
     messages::{explain, kind_of},
     pages::{subject, vendor_name},
 };
+use crate::pages::path_line;
 
 const OLD_JAVA_8: &str =
     "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
@@ -156,8 +157,7 @@ impl SettingsPage {
         match java::resolve(&current, default, major) {
             None => {
                 if let JavaChoice::Custom { path } = &current {
-                    control = control
-                        .child(note("java-path", path.display().to_string()).text(text::CONSOLE));
+                    control = control.child(path_line("java-path", path.display().to_string()));
                 }
             }
             Some(vendor) => {
