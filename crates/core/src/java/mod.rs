@@ -194,6 +194,16 @@ impl JavaStore {
         })
     }
 
+    /// The installed Java a start of a server of `vendor` may come to run
+    /// with, as far as that is told without asking the publishers: that of
+    /// `vendor`, or of the other one, which stands in where `vendor` has none
+    /// of this version or cannot be asked.
+    pub fn may_run_with(&self, vendor: JavaVendor, major: u32) -> Option<JavaHome> {
+        let need = JavaNeed::Run;
+        let mut vendors = vendors_of(need, vendor).iter();
+        vendors.find_map(|&vendor| self.find(vendor, major, need))
+    }
+
     /// Gives the Java of the folder `name` its name again where it was moved out
     /// of the way for a new one and neither has it: the exchange could not be
     /// ended then.
@@ -371,11 +381,7 @@ impl JavaStore {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let vendors: &[JavaVendor] = match (need, vendor) {
-            (JavaNeed::Build, _) => &[JavaVendor::Adoptium],
-            (JavaNeed::Run, JavaVendor::Mojang) => &[JavaVendor::Mojang, JavaVendor::Adoptium],
-            (JavaNeed::Run, JavaVendor::Adoptium) => &[JavaVendor::Adoptium, JavaVendor::Mojang],
-        };
+        let vendors = vendors_of(need, vendor);
         for &vendor in vendors {
             if let Some(java) = self.find(vendor, major, need) {
                 return Ok(Choice::Installed(java));
@@ -681,6 +687,15 @@ pub(crate) fn own_environment(command: &mut std::process::Command, java_exe: &Pa
         Some(home) => command.env("JAVA_HOME", home),
         None => command.env_remove("JAVA_HOME"),
     };
+}
+
+/// Whose Java serves a need of `vendor`'s, the first that has it first.
+fn vendors_of(need: JavaNeed, vendor: JavaVendor) -> &'static [JavaVendor] {
+    match (need, vendor) {
+        (JavaNeed::Build, _) => &[JavaVendor::Adoptium],
+        (JavaNeed::Run, JavaVendor::Mojang) => &[JavaVendor::Mojang, JavaVendor::Adoptium],
+        (JavaNeed::Run, JavaVendor::Adoptium) => &[JavaVendor::Adoptium, JavaVendor::Mojang],
+    }
 }
 
 /// The vendor a server's choice stands for. `None` for a Java the user picked.

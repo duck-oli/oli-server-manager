@@ -923,6 +923,20 @@ fn java_of(ctx: &CoreCtx, server: &Server) -> Option<PathBuf> {
     found.map(|java| java.exe)
 }
 
+/// The Java a start of the server could run with now: the one the user picked,
+/// or else also another vendor's that stands in for its own.
+fn java_of_a_start(ctx: &CoreCtx, server: &Server) -> Option<PathBuf> {
+    let config = &server.config;
+    let default = ctx.store.settings().java_vendor;
+    match java::resolve(&config.java, default, config.java_major) {
+        Some(vendor) => {
+            let found = ctx.java.may_run_with(vendor, config.java_major);
+            found.map(|java| java.exe)
+        }
+        None => java_of(ctx, server),
+    }
+}
+
 /// Those of `ours`, the ports that rules of the app let the Java of `asked` be
 /// reached at, that no server in the list needs any more. None, if that cannot be
 /// told of every server.
@@ -941,7 +955,7 @@ fn needless(
         let Listed::Ok(server) = listed else {
             return Vec::new();
         };
-        let Some(java) = java_of(ctx, &server) else {
+        let Some(java) = java_of_a_start(ctx, &server) else {
             continue;
         };
         let Ok(kept) = ctx.reach.read(&server.config.id) else {
@@ -7293,6 +7307,39 @@ mod tests {
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir(&record).unwrap();
         assert_eq!(left(), []);
+    }
+
+    /// A start takes another vendor's Java where its own has none of the
+    /// version or cannot be asked.
+    #[test]
+    fn a_rule_stays_for_a_server_that_could_fall_back_to_this_java() {
+        let (temp, _runtime, backend) = core();
+        for (id, vendor, port) in [
+            ("a", JavaVendor::Adoptium, 25570),
+            ("b", JavaVendor::Mojang, 25571),
+        ] {
+            let dir = temp.path().join(id);
+            add(&backend, &dir, id);
+            let properties = format!("server-port={port}\n");
+            std::fs::write(dir.join("server.properties"), properties).unwrap();
+            let choose = |config: &mut ServerConfig| config.java = JavaChoice::Vendor(vendor);
+            backend.ctx.store.change(id, choose).unwrap();
+        }
+        let ctx = &backend.ctx;
+        let install = |name: &str| {
+            let bin = ctx.paths.java.join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("java.exe"), name).unwrap();
+        };
+        install("adoptium-25-jre");
+        let shown = gpui_kit::block_on(backend.connection("a")).unwrap();
+        let asked = shown.asked.unwrap();
+        let ours = [tcp(25570), tcp(25571)];
+        let left = || needless(ctx, &backend.supervisor, &asked, &ours);
+        assert_eq!(left(), []);
+        // With its own vendor's installed, a start takes no other.
+        install("mojang-25-jre");
+        assert_eq!(left(), [tcp(25571)]);
     }
 
     /// When this process was started, as Windows counts.
