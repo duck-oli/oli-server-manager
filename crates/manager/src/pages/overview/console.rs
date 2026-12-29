@@ -95,6 +95,35 @@ impl Log {
         }
     }
 
+    /// As [`Self::sync`], for lines that are back after they were out of sight.
+    /// What came and went meanwhile is taken as if it had been seen to come and
+    /// go: also when none of the lines that were known is left, where a console
+    /// that is read anew while it is seen begins at its end.
+    pub(super) fn sync_back(&mut self, lines: &VecDeque<ConsoleLine>) {
+        let now = lines.front().zip(lines.back());
+        let now = now.map(|(first, last)| (first.seq, last.seq));
+        if let (Some((_, old_last)), Some((first, last))) = (self.shown, now)
+            && last - first + 1 == lines.len() as u64
+            && first > old_last
+        {
+            // Whoever followed the newest ones still does. Whoever read among
+            // the lines that are gone is at the oldest one now: the list would
+            // put them behind lines that come in where theirs were.
+            let follows = self.list.is_following_tail();
+            self.list.splice(0..self.list.item_count(), 0);
+            self.list.splice(0..0, lines.len());
+            if !follows {
+                self.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            }
+            self.shown = now;
+            return;
+        }
+        self.sync(lines);
+    }
+
     fn on_key(&self, event: &KeyDownEvent) -> bool {
         if event.keystroke.modifiers.modified() {
             return false;

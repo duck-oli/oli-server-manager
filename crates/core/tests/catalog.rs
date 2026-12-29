@@ -1129,3 +1129,86 @@ async fn a_late_answer_does_not_bring_back_a_version_the_list_dropped() {
     let again = Catalog::open(&paths, offline());
     assert!(again.builds(ServerKind::Paper, None, "26.4.1").is_none());
 }
+
+/// What the files of the lists are by now: their bytes and when they were written.
+fn list_files(paths: &Paths) -> Vec<(String, Vec<u8>, SystemTime)> {
+    let mut files: Vec<_> = std::fs::read_dir(paths.cache.join("catalog"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name() != "asked.json")
+        .map(|entry| {
+            let written = entry.metadata().unwrap().modified().unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(entry.path()).unwrap(), written)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Sources that say what they said before: nobody is told, no list is written
+/// again, and when they were asked is known all the same, also after a restart.
+#[tokio::test]
+async fn lists_that_did_not_change_are_neither_told_nor_written_again() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures());
+    let catalog = Catalog::open(&paths, source.clone());
+    catalog.refresh_all().await;
+    let mut changed = catalog.changed();
+    changed.mark_unchanged();
+    let files = list_files(&paths);
+    assert_eq!(files.len(), LISTS.len());
+    let first = LISTS.map(|(kind, loader)| catalog.versions(kind, loader));
+    let asked = source.asked.lock().unwrap().len();
+
+    // The times are saved in seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    catalog.refresh_all().await;
+    assert!(source.asked.lock().unwrap().len() > asked, "asked again");
+    assert!(!changed.has_changed().unwrap(), "told of nothing new");
+    assert_eq!(list_files(&paths), files, "a list was written again");
+
+    let again = Catalog::open(&paths, offline());
+    for ((kind, loader), first) in LISTS.into_iter().zip(first) {
+        let now = catalog.versions(kind, loader);
+        assert_eq!(now.items, first.items);
+        assert!(now.fetched_at > first.fetched_at, "{kind:?} {loader:?}");
+        let saved = again.versions(kind, loader);
+        let seconds = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(seconds(saved.fetched_at), seconds(now.fetched_at));
+        for game in ids(&now.items) {
+            let builds = |c: &Catalog| {
+                let builds = c.builds(kind, loader, game)?;
+                Some((builds.items, seconds(builds.fetched_at)))
+            };
+            assert_eq!(
+                builds(&again),
+                builds(&catalog),
+                "{kind:?} {loader:?} {game}"
+            );
+        }
+    }
+}
+
+/// When a list was asked for is noted of what it held then. A file that holds
+/// something else, as one written after the clock was set back, has its own date.
+#[tokio::test]
+async fn a_date_does_not_count_for_other_contents() {
+    let (_dir, paths) = setup();
+    let catalog = Catalog::open(&paths, Arc::new(Source::fixtures()));
+    catalog.refresh_all().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Nothing new: only when they were asked is noted.
+    catalog.refresh_all().await;
+    let asked = catalog.versions(ServerKind::Paper, None).fetched_at;
+    drop(catalog);
+
+    // Later than the list that comes with the app, and before that.
+    let own = now() - 5;
+    assert!(UNIX_EPOCH + Duration::from_secs(own) < asked);
+    write_disk(&paths, "paper", &saved_paper(1, own).to_string());
+    let again = Catalog::open(&paths, offline());
+    let versions = again.versions(ServerKind::Paper, None);
+    assert_eq!(ids(&versions.items), ["9.9.9"]);
+    assert_eq!(versions.fetched_at, UNIX_EPOCH + Duration::from_secs(own));
+}

@@ -1149,3 +1149,46 @@ fn a_reading_stands_until_the_next(cx: &mut TestAppContext) {
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "—");
 }
+
+/// Only for this page are a folder counted and a drive asked: the backend is told
+/// whose room is seen, and that it is none on another page or with the window away.
+#[gpui_kit::test]
+fn the_room_is_seen_on_this_page_only_and_in_a_window_that_is_there(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let room = || run.backend.seen_room();
+    assert_eq!(room().as_deref(), Some(OAK));
+    for page in [Page::Overview, Page::Files, Page::Home, Page::AppSettings] {
+        run.model.update(cx, |model, cx| model.open(page, cx));
+        cx.run_until_parked();
+        assert_eq!(room(), None, "{page:?}");
+    }
+    run.model
+        .update(cx, |model, cx| model.open(Page::Performance, cx));
+    cx.run_until_parked();
+    assert_eq!(room().as_deref(), Some(OAK));
+    run.click(cx, "모드 실험실, 꺼짐");
+    assert_eq!(room().as_deref(), Some(LAB));
+
+    let show = |cx: &mut TestAppContext, visibility| {
+        let window = run.open(cx);
+        cx.simulate_window_visibility_change(window, visibility);
+        cx.run_until_parked();
+    };
+    show(cx, gpui_kit::WindowVisibility::Hidden);
+    assert_eq!(room(), None, "minimized");
+    show(cx, gpui_kit::WindowVisibility::Visible);
+    assert_eq!(room().as_deref(), Some(LAB));
+
+    // Closed to the notification area, and opened again.
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(room(), None, "in the notification area");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(room().as_deref(), Some(LAB));
+}

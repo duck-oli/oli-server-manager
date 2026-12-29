@@ -180,7 +180,8 @@ impl Run {
 
     fn line(&self, cx: &mut TestAppContext, id: &str, level: Level, text: &str) {
         self.backend.push_line(id, level, text);
-        cx.run_until_parked();
+        // Lines that come close together are shown together.
+        self.advance(cx, 100);
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -1740,4 +1741,393 @@ fn a_player_who_joins_fades_in(cx: &mut TestAppContext) {
     assert!(asks_for_frames(cx));
     cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
     assert!(!asks_for_frames(cx));
+}
+
+// What a console costs while nobody reads it
+
+fn show_window(run: &Run, cx: &mut TestAppContext, visibility: WindowVisibility) {
+    let window = run.open(cx);
+    cx.simulate_window_visibility_change(window, visibility);
+    cx.run_until_parked();
+}
+
+/// How many lines the model holds of a server.
+fn held(run: &Run, cx: &mut TestAppContext, id: &str) -> usize {
+    cx.read(|cx| {
+        let model = run.model.read(cx);
+        let item = model.servers().iter().find(|item| item.id == id).unwrap();
+        item.view().unwrap().console.len()
+    })
+}
+
+#[gpui_kit::test]
+fn only_the_console_that_is_seen_is_followed(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let listeners = |id| run.backend.console_listeners(id);
+    for n in 1..=30 {
+        run.backend.push_line(LAB, Level::Info, &format!("줄 {n}."));
+    }
+    cx.run_until_parked();
+    assert_eq!((listeners(OAK), listeners(LAB)), (1, 0));
+    assert_eq!(
+        held(&run, cx, LAB),
+        0,
+        "no second copy of what nobody reads"
+    );
+
+    run.click(cx, "모드 실험실, 꺼짐");
+    assert_eq!((listeners(OAK), listeners(LAB)), (0, 1));
+    assert_eq!((held(&run, cx, OAK), held(&run, cx, LAB)), (0, 30));
+    assert!(run.shows(cx, "줄 30."), "there when the page is");
+
+    for page in [Page::Files, Page::Performance, Page::Home] {
+        run.open_page(cx, page);
+        assert_eq!((listeners(OAK), listeners(LAB)), (0, 0), "{page:?}");
+        assert_eq!(held(&run, cx, LAB), 0, "{page:?}");
+    }
+    run.open_page(cx, Page::Overview);
+    assert_eq!(listeners(LAB), 1);
+
+    show_window(&run, cx, WindowVisibility::Hidden);
+    assert_eq!(listeners(LAB), 0, "minimized");
+    run.backend.push_line(LAB, Level::Info, "줄 31.");
+    show_window(&run, cx, WindowVisibility::Visible);
+    assert_eq!(listeners(LAB), 1);
+    assert!(run.shows(cx, "줄 31."), "what came meanwhile is there");
+
+    // Closed to the notification area, and opened again.
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(listeners(LAB), 0, "in the notification area");
+    assert_eq!(held(&run, cx, LAB), 0);
+    run.backend.push_line(LAB, Level::Info, "줄 32.");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(listeners(LAB), 1);
+    assert!(run.shows(cx, "줄 32."));
+}
+
+#[gpui_kit::test]
+fn a_console_is_read_once_when_it_is_opened(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let reads = |id: &str| {
+        let calls = run.backend.console_calls();
+        calls.iter().filter(|of| *of == id).count()
+    };
+    assert_eq!((reads(OAK), reads(LAB)), (1, 0));
+    for n in 1..=40 {
+        run.line(cx, OAK, Level::Info, &format!("줄 {n}."));
+    }
+    assert_eq!(reads(OAK), 1, "the lines that come are not read again");
+    run.click(cx, "모드 실험실, 꺼짐");
+    run.click(cx, "참나무 마을, 켜짐");
+    assert_eq!((reads(OAK), reads(LAB)), (2, 1));
+}
+
+/// A server that prints a thousand lines a second has the window drawn a
+/// handful of times in it, and every line is there.
+#[gpui_kit::test]
+fn a_flood_of_lines_is_taken_in_batches(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let told = Rc::new(Cell::new(0));
+    let count = told.clone();
+    let watch = cx.update(|cx| cx.observe(&run.model, move |_, _| count.set(count.get() + 1)));
+    for step in 0..100 {
+        for n in 1..=10 {
+            let text = format!("줄 {}.", step * 10 + n);
+            run.backend.push_line(OAK, Level::Info, &text);
+        }
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    run.advance(cx, 200);
+    drop(watch);
+    assert!(told.get() <= 12, "told {} times", told.get());
+    assert!(run.shows(cx, "줄 1000."));
+    let before = held(&run, cx, OAK);
+    run.line(cx, OAK, Level::Info, "줄 1001.");
+    assert_eq!(
+        held(&run, cx, OAK),
+        before + 1,
+        "no line is lost or there twice"
+    );
+}
+
+#[gpui_kit::test]
+fn a_line_alone_is_shown_at_once(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.advance(cx, 1000);
+    run.backend.push_line(OAK, Level::Info, "줄 하나.");
+    cx.run_until_parked();
+    assert!(run.shows(cx, "줄 하나."), "without waiting");
+    // The next comes with whatever else the pace gathers.
+    run.backend.push_line(OAK, Level::Info, "줄 둘.");
+    run.advance(cx, 100);
+    assert!(run.shows(cx, "줄 둘."), "within a tenth of a second");
+}
+
+/// Whoever reads further up finds their place again after another page, as long
+/// as their line is still there.
+#[gpui_kit::test]
+fn the_place_in_the_console_stays_over_another_page(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    for n in 1..=200 {
+        run.backend.push_line(OAK, Level::Info, &format!("줄 {n}."));
+    }
+    cx.run_until_parked();
+    run.scroll_console(cx, 400.);
+    let before = lines(&run, cx);
+    let first = before.first().unwrap().clone();
+    let top = run.step(cx, |window, _| window.find_by_label(&first).bounds());
+
+    run.open_page(cx, Page::Files);
+    for n in 201..=260 {
+        run.backend.push_line(OAK, Level::Info, &format!("줄 {n}."));
+    }
+    cx.run_until_parked();
+    run.open_page(cx, Page::Overview);
+    let now = run.step(cx, |window, _| window.find_by_label(&first).bounds());
+    assert_eq!(now, top, "the place stays");
+    assert!(!run.shows(cx, "줄 260."));
+
+    show_window(&run, cx, WindowVisibility::Hidden);
+    run.backend.push_line(OAK, Level::Info, "줄 261.");
+    show_window(&run, cx, WindowVisibility::Visible);
+    let now = run.step(cx, |window, _| window.find_by_label(&first).bounds());
+    assert_eq!(now, top, "also after the window was small");
+
+    // Down to the end, and it follows again.
+    for _ in 0..10 {
+        run.scroll_console(cx, -400.);
+    }
+    assert!(run.shows(cx, "줄 261."));
+}
+
+/// One who follows the newest lines still does after another page.
+#[gpui_kit::test]
+fn the_newest_lines_are_followed_again_after_another_page(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    for n in 1..=200 {
+        run.backend.push_line(OAK, Level::Info, &format!("줄 {n}."));
+    }
+    cx.run_until_parked();
+    assert!(run.shows(cx, "줄 200."));
+    run.open_page(cx, Page::Files);
+    for n in 201..=260 {
+        run.backend.push_line(OAK, Level::Info, &format!("줄 {n}."));
+    }
+    cx.run_until_parked();
+    run.open_page(cx, Page::Overview);
+    assert!(run.shows(cx, "줄 260."));
+    run.line(cx, OAK, Level::Info, "줄 261.");
+    assert!(run.shows(cx, "줄 261."));
+}
+
+// What the readings cost while nobody reads them
+
+/// Counts how often the model tells its pages of something, until dropped.
+fn count_told(run: &Run, cx: &mut TestAppContext) -> (Rc<Cell<usize>>, gpui_kit::Subscription) {
+    let told = Rc::new(Cell::new(0));
+    let count = told.clone();
+    let watch = cx.update(|cx| cx.observe(&run.model, move |_, _| count.set(count.get() + 1)));
+    (told, watch)
+}
+
+/// Readings like those the page has, with this much of the processor in use.
+fn with_cpu(run: &Run, cx: &mut TestAppContext, cpu: f32) -> Overview {
+    let mut overview = run.overview(cx, OAK);
+    let mut usage = overview.usage.unwrap_or_default();
+    usage.cpu = cpu;
+    overview.usage = Some(usage);
+    overview
+}
+
+#[gpui_kit::test]
+fn a_minimized_window_takes_no_readings_and_has_them_when_it_is_back(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let asked = run.backend.overview_calls().len();
+    show_window(&run, cx, WindowVisibility::Hidden);
+    let (told, watch) = count_told(&run, cx);
+    for cpu in [11., 22., 33.] {
+        let overview = with_cpu(&run, cx, cpu);
+        run.set_overview(cx, OAK, overview);
+    }
+    assert_eq!(told.get(), 0, "nobody is told of what nobody sees");
+    drop(watch);
+
+    // Nothing is asked for on the way back: what there is now is there at once.
+    run.backend.hold_overview();
+    let window = run.open(cx);
+    cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(
+        run.overview(cx, OAK).usage.map(|usage| usage.cpu),
+        Some(33.)
+    );
+    assert!(run.shows(cx, "33%"));
+    assert_eq!(run.backend.overview_calls().len(), asked);
+    run.backend.release_overview();
+
+    // And from then on as before.
+    let overview = with_cpu(&run, cx, 44.);
+    run.set_overview(cx, OAK, overview);
+    assert!(run.shows(cx, "44%"));
+}
+
+#[gpui_kit::test]
+fn a_page_that_shows_no_readings_takes_none(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let asked = run.backend.overview_calls().len();
+    for page in [Page::Files, Page::Content, Page::Backup, Page::Schedule] {
+        run.open_page(cx, page);
+        let (told, watch) = count_told(&run, cx);
+        let before = run.overview(cx, OAK);
+        let overview = with_cpu(&run, cx, 55.);
+        run.set_overview(cx, OAK, overview);
+        assert_eq!(told.get(), 0, "{page:?}");
+        assert_eq!(run.overview(cx, OAK), before, "{page:?}: not even taken");
+        drop(watch);
+        let overview = with_cpu(&run, cx, 12.);
+        run.backend.set_overview(OAK, overview);
+    }
+    let overview = with_cpu(&run, cx, 66.);
+    run.set_overview(cx, OAK, overview);
+    run.backend.hold_overview();
+    run.open_page(cx, Page::Overview);
+    assert!(run.shows(cx, "66%"), "there with the page");
+    assert_eq!(run.backend.overview_calls().len(), asked);
+    run.backend.release_overview();
+}
+
+/// A server that is off is kept too: what the backend has of it by then is there
+/// when the window is, before anything is asked for.
+#[gpui_kit::test]
+fn a_minimized_window_has_the_readings_of_a_server_that_is_off_when_it_is_back(
+    cx: &mut TestAppContext,
+) {
+    let run = mockup(cx);
+    run.click(cx, "모드 실험실, 꺼짐");
+    run.open_page(cx, Page::Performance);
+    let asked = run.backend.overview_calls().len();
+    show_window(&run, cx, WindowVisibility::Hidden);
+    let mut overview = run.backend.overview_now(LAB);
+    overview.history_now += Duration::from_secs(600);
+    let now = overview.history_now;
+    run.backend.set_overview(LAB, overview);
+    cx.run_until_parked();
+
+    run.backend.hold_overview();
+    show_window(&run, cx, WindowVisibility::Visible);
+    let shown = cx.read(|cx| {
+        let model = run.model.read(cx);
+        model.current().unwrap().overview.history_now
+    });
+    assert_eq!(shown, now);
+    assert_eq!(run.backend.overview_calls().len(), asked);
+    run.backend.release_overview();
+}
+
+/// A window that comes back from the notification area opens at once. What is
+/// not known of the server by then is shown as not known, and never as what it
+/// was when the window closed.
+#[gpui_kit::test]
+fn a_window_from_the_notification_area_shows_no_old_readings(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = with_cpu(&run, cx, 23.);
+    run.set_overview(cx, OAK, overview);
+    assert!(run.shows(cx, "23%"));
+    let players = run.overview(cx, OAK).players;
+    assert!(players.online > 0);
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let overview = with_cpu(&run, cx, 77.);
+    run.backend.set_overview(OAK, overview);
+    run.backend.hold_overview();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert!(run.window(cx).is_some(), "it waits for nothing");
+    let shown = run.overview(cx, OAK);
+    assert_eq!((shown.usage, shown.players), (None, Default::default()));
+    assert!(!run.shows(cx, "23%"));
+    assert!(run.has(cx, "—"), "{:?}", run.names(cx));
+
+    run.backend.release_overview();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "77%"));
+    assert_eq!(run.overview(cx, OAK).players, players);
+}
+
+// Lines that are all gone by the return
+
+/// Leaves the page after 200 lines and comes back when none of them is kept
+/// any more: the oldest one that is says "줄 393.".
+fn back_to_other_lines(run: &Run, cx: &mut TestAppContext) {
+    run.open_page(cx, Page::Files);
+    for n in 201..=600 {
+        run.backend.push_line(OAK, Level::Info, &format!("줄 {n}."));
+    }
+    // The mockup has seven lines of its own before these.
+    run.backend.forget_lines_before(OAK, 400);
+    run.open_page(cx, Page::Overview);
+}
+
+#[gpui_kit::test]
+fn a_reader_whose_lines_are_all_gone_stands_at_the_oldest_one(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    for n in 1..=200 {
+        run.backend.push_line(OAK, Level::Info, &format!("줄 {n}."));
+    }
+    cx.run_until_parked();
+    run.scroll_console(cx, 400.);
+    assert!(!run.shows(cx, "줄 200."));
+    back_to_other_lines(&run, cx);
+    let shown = lines(&run, cx);
+    let numbers: Vec<u32> = shown
+        .iter()
+        .filter_map(|line| {
+            line.rsplit("줄 ")
+                .next()?
+                .trim_end_matches('.')
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert_eq!(
+        numbers.first(),
+        Some(&393),
+        "the oldest line there is: {shown:?}"
+    );
+    assert!(!run.shows(cx, "줄 600."));
+    // Down to the end, and it follows again.
+    for _ in 0..40 {
+        run.scroll_console(cx, -4000.);
+    }
+    assert!(run.shows(cx, "줄 600."));
+    run.line(cx, OAK, Level::Info, "줄 601.");
+    assert!(run.shows(cx, "줄 601."));
+}
+
+#[gpui_kit::test]
+fn who_followed_the_newest_lines_goes_on_when_all_are_others(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    for n in 1..=200 {
+        run.backend.push_line(OAK, Level::Info, &format!("줄 {n}."));
+    }
+    cx.run_until_parked();
+    assert!(run.shows(cx, "줄 200."));
+    back_to_other_lines(&run, cx);
+    assert!(run.shows(cx, "줄 600."));
+    run.line(cx, OAK, Level::Info, "줄 601.");
+    assert!(run.shows(cx, "줄 601."));
 }

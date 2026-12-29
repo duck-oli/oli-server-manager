@@ -1428,3 +1428,25 @@ async fn what_was_found_about_the_connection_does_not_go_along_with_a_copy() {
     assert_eq!(reach.get(&made.config.id), Kept::default());
     assert!(reach.get("a").domain.is_some());
 }
+
+#[tokio::test]
+async fn the_record_of_the_performance_stays_with_its_server() {
+    let world = World::new();
+    let dir = world.add("a");
+    let sizes = copy_sizes(&world.ctx, "a").await.unwrap();
+    let record = "\u{FEFF}시각,CPU 평균(%),CPU 최고(%),메모리 평균(MB),메모리 최고(MB),보내기(KB/s),받기(KB/s),접속자\r\n";
+    write(&dir, "performance/2026-12-29.csv", record);
+    let with = copy_sizes(&world.ctx, "a").await.unwrap();
+    assert_eq!(with, sizes);
+
+    let (made, _) = world.copy("a", ALL).await;
+    assert!(!made.dir.join("performance").exists());
+
+    write(&dir, "performance/a-plugin.yml", "of a plugin");
+    write(&dir, "performance/2026-12-28.csv", "also of a plugin");
+    let (made, _) = world.copy("a", ALL).await;
+    assert_eq!(
+        names(&made.dir.join("performance")),
+        set(&[&["2026-12-28.csv", "a-plugin.yml"]])
+    );
+}

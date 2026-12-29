@@ -35,8 +35,6 @@ const CACHE: &str = "usercache.json";
 const MAX_ANSWER: usize = 4096;
 /// The most players that are shown of those who are on no list and not there.
 const MAX_OTHERS: usize = 200;
-/// The most entries that are looked at in a folder of player files.
-const MAX_PLAYER_FILES: usize = 100_000;
 /// The files that can say that a proxy sends the server its players, and where.
 const PROXY_SWITCHES: [(&str, &[&str]); 3] = [
     (
@@ -436,7 +434,9 @@ pub fn people(server_dir: &Path, online: &[String]) -> Result<People> {
 }
 
 /// Notes when each of them was last there: the time of their player file, which
-/// the game writes while they play and as they leave.
+/// the game writes while they play and as they leave. Only their own files are
+/// asked for: such a folder has one for everyone who ever joined, and is not
+/// listed for the few who are told of here.
 fn note_times(server_dir: &Path, roll: &mut Roll) {
     let Some(world) = config::world(server_dir) else {
         return;
@@ -452,28 +452,27 @@ fn note_times(server_dir: &Path, roll: &mut Roll) {
         if !reached.is_dir() {
             continue;
         }
-        let Ok(entries) = fs::read_dir(server_dir.join(&folder)) else {
-            continue;
-        };
-        for entry in entries
-            .take(MAX_PLAYER_FILES)
-            .filter_map(|entry| entry.ok())
-        {
-            let name = entry.file_name();
-            let number = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".dat"))
-                .and_then(|number| Uuid::parse_str(number).ok());
-            let Some(&at) = number.and_then(|number| roll.by_number.get(&number)) else {
+        let folder = server_dir.join(&folder);
+        for person in &mut roll.persons {
+            let Some(uuid) = person.uuid else {
                 continue;
             };
-            let file = entry.metadata().ok();
+            #[cfg(test)]
+            ASKED.with(|asked| asked.set(asked.get() + 1));
+            // The file itself: a link is not followed. The game names it by the
+            // number as it is written everywhere, with hyphens.
+            let file = fs::symlink_metadata(folder.join(format!("{uuid}.dat"))).ok();
             let plain = file.filter(|file| file.is_file() && !is_link(file));
             let written = plain.and_then(|file| file.modified().ok());
-            let person = &mut roll.persons[at];
             person.last = person.last.max(written);
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many player files were asked for on this thread.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bans of addresses, of each only the last, however it is written.
@@ -492,4 +491,43 @@ fn each_address_once(bans: Vec<IpBan>) -> Vec<IpBan> {
         }
     }
     once
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of player files holds one for everyone who ever joined. What is
+    /// asked of it goes by how many are told of, not by how many files it has.
+    #[test]
+    fn only_the_player_files_of_those_who_are_listed_are_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("world/playerdata");
+        fs::create_dir_all(&folder).unwrap();
+        let numbered = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
+        for n in 0..300 {
+            fs::write(folder.join(format!("{}.dat", numbered(n))), b"").unwrap();
+        }
+        let day = UNIX_EPOCH + std::time::Duration::from_secs(86_400 * 30);
+        let listed = fs::File::options()
+            .write(true)
+            .open(folder.join(format!("{}.dat", numbered(7))))
+            .unwrap();
+        listed.set_modified(day).unwrap();
+        drop(listed);
+        let ops = format!(
+            r#"[{{"uuid":"{}","name":"Alice","level":4}},{{"uuid":"{}","name":"Bob","level":4}}]"#,
+            numbered(7),
+            numbered(999)
+        );
+        fs::write(dir.path().join("ops.json"), ops).unwrap();
+        fs::write(dir.path().join("server.properties"), "online-mode=true\n").unwrap();
+
+        ASKED.with(|asked| asked.set(0));
+        let found = people(dir.path(), &[]).unwrap();
+        let last = |name: &str| found.persons.iter().find(|p| p.name == name).unwrap().last;
+        assert_eq!((last("Alice"), last("Bob")), (Some(day), None));
+        // Two people, in the one folder of the two that is there.
+        assert_eq!(ASKED.with(|asked| asked.get()), 2);
+    }
 }

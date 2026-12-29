@@ -11,6 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use crate::config::world_path;
 use crate::net_agent::NetState;
 use crate::ping::Players;
+use crate::run::record::is_record;
 use crate::store::Pace;
 
 /// How far back the readings and marks are kept, whatever pace is chosen: as far as
@@ -336,6 +337,15 @@ pub(crate) fn measure(dir: &Path, level_name: &str, stop: &dyn Fn() -> bool) -> 
                     continue;
                 }
             }
+            // Also the record of the performance, which is the app's log of it.
+            if let [folder] = place.as_slice()
+                && is_record(
+                    dir,
+                    &format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                )
+            {
+                part = Some(Part::Logs);
+            }
             let sum = match part {
                 Some(Part::World) => &mut size.world,
                 Some(Part::Server) => &mut size.server,
@@ -648,6 +658,29 @@ mod tests {
             other: 2048 + 4096 + 8192 + 16384,
         };
         assert_eq!(folder_size(dir.path(), "world"), expected);
+    }
+
+    #[test]
+    fn the_record_of_the_performance_counts_as_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            &[
+                // Of a plugin, as any other file, also named like a day.
+                ("Performance/config.yml", 4),
+                ("Performance/old/2026-12-27.csv", 8),
+                ("Performance/2026-12-25.csv", 32),
+                ("plugins/performance/2026-12-26.csv", 16),
+            ],
+        );
+        let record = "\u{FEFF}시각,CPU 평균(%),CPU 최고(%),메모리 평균(MB),메모리 최고(MB),보내기(KB/s),받기(KB/s),접속자\r\n";
+        for day in ["2026-12-29", "2026-12-28"] {
+            let file = dir.path().join(format!("Performance/{day}.csv"));
+            std::fs::write(file, record).unwrap();
+        }
+        let size = folder_size(dir.path(), "world");
+        let records = 2 * record.len() as u64;
+        assert_eq!((size.logs, size.other, size.content), (records, 44, 16));
     }
 
     #[test]

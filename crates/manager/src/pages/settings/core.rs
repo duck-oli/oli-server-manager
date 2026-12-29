@@ -127,14 +127,19 @@ fn is_running(model: &AppModel, id: &str) -> bool {
     on && unheld(model, id).is_none()
 }
 
-/// "3명이 접속해 있습니다", if someone is on the server.
+/// "3명이 접속해 있습니다", if someone is known to be on the server.
 fn players_on(model: &AppModel, id: &str) -> Option<String> {
     if !is_running(model, id) {
         return None;
     }
-    let item = model.servers().iter().find(|item| item.id == id)?;
-    let online = item.view()?.overview.players.online;
-    players_line(online)
+    players_line(model.players_known(id)?)
+}
+
+/// Whether nobody would be put off a server that is stopped now: it is off, or
+/// it is known that nobody is on it. A number that is not known yet is not
+/// taken for none.
+fn nobody_on(model: &AppModel, id: &str) -> bool {
+    !is_running(model, id) || model.players_known(id) == Some(0)
 }
 
 /// The button that goes on, which stops a server that is on.
@@ -358,7 +363,7 @@ impl SettingsPage {
 
     /// Asks before those who are on the server are put off it.
     fn ask_players(&mut self, agreed: Agreed, window: &mut Window, cx: &mut Context<Self>) {
-        if players_on(self.model.read(cx), &agreed.server).is_none() {
+        if nobody_on(self.model.read(cx), &agreed.server) {
             self.start_change(agreed, window, cx);
             return;
         }

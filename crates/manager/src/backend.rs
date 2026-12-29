@@ -478,6 +478,10 @@ pub trait Backend: 'static {
     /// The user sees what this server uses from now on, or that of none. It is read
     /// at the pace they chose, the others at one of their own.
     fn sees(&self, id: Option<&str>);
+    /// The user sees the room of this server from now on, or that of none: how
+    /// large its folder is and what its drive has left. Nothing else has a folder
+    /// counted but [`Self::recount`].
+    fn sees_room(&self, id: Option<&str>);
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
     /// The world a running server was started with.
     fn world(&self, id: &str) -> Option<String>;
@@ -1319,13 +1323,10 @@ fn lies_in_one_drive(dir: &Path, roots: &[PathBuf]) -> bool {
             .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
 }
 
-/// The folder of a listed server, also one that cannot be read.
+/// The folder of a listed server, also one that cannot be read. Asked of the
+/// list alone: the settings of no server are read for it.
 fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
-    store.servers().into_iter().find_map(|listed| match listed {
-        Listed::Ok(server) if server.config.id == id => Some(server.dir),
-        Listed::Broken { id: of, dir, .. } if of == id => Some(dir),
-        _ => None,
-    })
+    store.dir(id)
 }
 
 fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
@@ -2049,6 +2050,11 @@ impl Backend for CoreBackend {
         self.supervisor.look_at(id);
     }
 
+    // As `sees`.
+    fn sees_room(&self, id: Option<&str>) {
+        self.supervisor.look_at_room(id);
+    }
+
     // On the thread that draws: its lock is only ever held for the push of a
     // line, and the copy under it is a bounded one.
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
@@ -2411,8 +2417,7 @@ impl Backend for CoreBackend {
         let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
-            store.forget(&id)?;
-            supervisor.removed(&id);
+            supervisor.removing(&id, || store.forget(&id))?;
             open_anew(&files, &id);
             link.forget_server(&id);
             // Its folder stays, and may be added again.
@@ -2428,8 +2433,7 @@ impl Backend for CoreBackend {
         let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
-            store.trash(&id)?;
-            supervisor.removed(&id);
+            supervisor.removing(&id, || store.trash(&id))?;
             open_anew(&files, &id);
             link.forget_server(&id);
             contents.forget(&id);

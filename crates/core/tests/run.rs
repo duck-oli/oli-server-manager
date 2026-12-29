@@ -1932,6 +1932,48 @@ async fn console_keeps_5000_lines() {
     assert!(lines.windows(2).all(|two| two[0].seq + 1 == two[1].seq));
 }
 
+/// A server that is taken off the list gives back what it printed, also while
+/// someone still listens, and begins with nothing when it is listed again.
+#[tokio::test]
+async fn a_removed_server_gives_its_console_back() {
+    let world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    world.supervisor.send("a", "lines 3000").unwrap();
+    let last = world.line("a", "line 3000").await.seq;
+    world.supervisor.stop("a").await.unwrap();
+    world.until("a", |state| *state == RunState::Stopped).await;
+    let (lines, mut listener) = world.supervisor.console("a");
+    assert!(lines.len() > 3000);
+
+    world.supervisor.removed("a");
+    assert!(world.supervisor.console("a").0.is_empty());
+    // Who listened is told what waited, and then that it is over.
+    let over = async { while !matches!(listener.recv().await, Err(RecvError::Closed)) {} };
+    tokio::time::timeout(PATIENCE, over).await.unwrap();
+
+    // Listed again, it runs as before, and its lines are its own.
+    world.run("a").await;
+    world.supervisor.send("a", "lines 3").unwrap();
+    let again = world.line("a", "line 3").await.seq;
+    assert!(again > last, "the numbers go on");
+    let (lines, _) = world.supervisor.console("a");
+    assert!(lines.len() < 100 && !texts(&lines).contains(&"line 3000"));
+}
+
+/// One that runs keeps what it printed: it is not let go of.
+#[tokio::test]
+async fn a_running_server_keeps_its_console() {
+    let world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    world.supervisor.send("a", "lines 10").unwrap();
+    world.line("a", "line 10").await;
+    world.supervisor.removed("a");
+    let (lines, _) = world.supervisor.console("a");
+    assert!(texts(&lines).contains(&"line 10"));
+}
+
 /// What `Supervisor::console` tells a listener to do that was too slow.
 #[tokio::test]
 async fn a_listener_that_lagged_can_start_over() {
@@ -2996,6 +3038,8 @@ async fn an_answer_after_the_end_does_not_count() {
     let (world, ended) = World::held_with(Step::Ended, options).await;
     let port = free_port();
     let dir = world.add_with("a", "--silent", port);
+    // The drive is asked at each look, for who looks at the room.
+    world.supervisor.look_at_room(Some("a"));
     world.start("a").await.unwrap();
     pid(&dir).await;
     let mut answering = Answering::held_at(port);
@@ -3085,6 +3129,7 @@ async fn looking_at_many_servers_leaves_no_threads() {
     for n in 0..20 {
         let id = format!("s{n}");
         world.add(&id, "");
+        world.supervisor.look_at_room(Some(&id));
         world.seen(&id, |now| now.space.folder.other != 0).await;
     }
     lookers.until(0).await;
@@ -3189,6 +3234,93 @@ async fn usage_is_measured_while_it_runs() {
     assert!(again.history_run > after.history_run);
 }
 
+// The record of the performance in the folder of a server.
+
+#[tokio::test]
+async fn a_server_that_runs_has_a_record_in_its_folder() {
+    let world = World::with(quick()).await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.seen("a", |now| now.history.len() > 2).await;
+    world.supervisor.stop("a").await.unwrap();
+
+    let folder = dir.join("performance");
+    let lines = || -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+        // Two if it ran over midnight.
+        files.sort();
+        files
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .flat_map(|text| text.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    };
+    let start = Instant::now();
+    // It is written on a thread of its own.
+    while lines().len() < 2 {
+        assert!(start.elapsed() < PATIENCE, "nothing is written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lines = lines();
+    assert!(
+        lines[0].starts_with("\u{FEFF}시각,CPU 평균(%),"),
+        "{lines:?}"
+    );
+    let values: Vec<&str> = lines[1].split(',').collect();
+    assert_eq!(values.len(), 8, "{lines:?}");
+    assert!(values[0].ends_with(":00"), "{lines:?}");
+    assert!(values[3].parse::<u32>().unwrap() > 0, "{lines:?}");
+    // The network of a test is not looked at.
+    assert_eq!((values[5], values[6]), ("", ""), "{lines:?}");
+}
+
+#[tokio::test]
+async fn what_waits_of_a_record_is_given_up_before_a_server_is_removed() {
+    let world = World::with(quick()).await;
+    let dir = world.add("a", "");
+    // No record can be written.
+    let in_the_way = dir.join("performance");
+    std::fs::write(&in_the_way, "").unwrap();
+    world.run("a").await;
+    world.log("a", "x joined the game");
+    let seen = world.seen("a", |now| now.players.online == 1).await;
+    let before = seen.history.len();
+    world.seen("a", |now| now.history.len() > before).await;
+    world.supervisor.stop("a").await.unwrap();
+
+    let refused: Result<()> = world.supervisor.removing("a", || {
+        // Also if the list cannot be written after all.
+        Err(Error::UnknownServer("a".to_string()))
+    });
+    assert!(refused.is_err());
+    std::fs::remove_file(&in_the_way).unwrap();
+
+    // Nobody comes in this run.
+    world.run("a").await;
+    world.seen("a", |now| !now.history.is_empty()).await;
+    world.supervisor.stop("a").await.unwrap();
+    let lines = || -> Vec<String> {
+        let Ok(files) = std::fs::read_dir(dir.join("performance")) else {
+            return Vec::new();
+        };
+        files
+            .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+            .flat_map(|text| text.lines().skip(1).map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    };
+    let start = Instant::now();
+    while lines().is_empty() {
+        assert!(start.elapsed() < PATIENCE, "nothing is written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = lines();
+    assert!(lines.iter().all(|line| !line.ends_with(",1")), "{lines:?}");
+}
+
 // How often processor, memory and network are read.
 
 /// Half a second is soon, the other paces are not within a test, and neither is
@@ -3282,6 +3414,7 @@ async fn a_faster_pace_leaves_the_drive_and_the_players_at_their_own() {
     world.run("a").await;
     let answering = Answering::at(port);
     let _seen = world.supervisor.overview("a");
+    world.supervisor.look_at_room(Some("a"));
 
     until_counted(&looks, 1).await;
     let start = Instant::now();
@@ -3316,6 +3449,7 @@ async fn a_slow_pace_leaves_the_drive_at_its_own() {
     world.add_with("a", "", 0);
     let seen = world.supervisor.overview("a");
     world.supervisor.look_at(Some("a"));
+    world.supervisor.look_at_room(Some("a"));
     world.run("a").await;
     until_counted(&drives, 20).await;
     // What the server uses was read once, to begin from.
@@ -3449,6 +3583,8 @@ async fn a_look_that_hangs_holds_up_no_other_server() {
     for id in ["a", "b", "c"] {
         world.run(id).await;
     }
+    let _shown = world.supervisor.overview("a");
+    world.supervisor.look_at_room(Some("a"));
     // The one with the drive is read too, again and again.
     for id in ["a", "b", "c"] {
         world.seen(id, |now| now.history.len() > 5).await;
@@ -3488,6 +3624,7 @@ async fn a_stopped_server_has_its_space() {
     std::fs::create_dir_all(dir.join("maps/seoul")).unwrap();
     std::fs::write(dir.join("maps/seoul/level.dat"), "123").unwrap();
 
+    world.supervisor.look_at_room(Some("a"));
     let seen = world
         .seen("a", |now| {
             now.space.folder.other != 0 && now.space.drive_free.is_some()
@@ -3535,8 +3672,8 @@ async fn the_last_size_stays_while_it_is_counted_again() {
     let dir = world.add("a", "");
     fill(&dir, 10_000);
     fill(&world.add("b", ""), 20_000);
-    world.supervisor.overview("a");
-    world.supervisor.overview("b");
+    world.supervisor.recount("a");
+    world.supervisor.recount("b");
     counting.recv_timeout(PATIENCE).unwrap();
     // One after the other.
     assert!(counting.recv_timeout(Duration::from_millis(200)).is_err());
@@ -3571,10 +3708,233 @@ async fn a_running_server_is_counted_again_and_again() {
     .await;
     let dir = world.add("a", "");
     world.run("a").await;
+    world.supervisor.look_at_room(Some("a"));
     world.seen("a", |now| now.space.folder.other != 0).await;
     std::fs::create_dir(dir.join("logs")).unwrap();
     std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
     world.seen("a", |now| now.space.folder.logs == 2).await;
+}
+
+/// `options` that count how often a folder is counted.
+fn counted(options: Options) -> (Options, Arc<AtomicU32>) {
+    let counts = Arc::new(AtomicU32::new(0));
+    let (count, before) = (counts.clone(), options.on_step.clone());
+    let on_step = move |step| {
+        if step == Step::Counting {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        before(step);
+    };
+    let options = Options {
+        on_step: Arc::new(on_step),
+        ..options
+    };
+    (options, counts)
+}
+
+/// Whoever sees a server elsewhere, or has the app in the tray, has nothing counted.
+#[tokio::test]
+async fn a_folder_is_counted_only_while_its_room_is_looked_at() {
+    let (options, counts) = counted(Options {
+        count_interval: Duration::from_millis(50),
+        ..quick()
+    });
+    let world = World::with(options).await;
+    let dir = world.add_with("a", "", 0);
+    world.add_with("b", "", 0);
+    world.run("a").await;
+    world.run("b").await;
+    let overview = world.supervisor.overview("a");
+    let other = world.supervisor.overview("b");
+    world.supervisor.look_at(Some("a"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(counts.load(Ordering::SeqCst), 0);
+    assert_eq!(overview.borrow().space.folder, FolderSize::default());
+
+    // The page that shows it: at once, and again and again while it is shown.
+    world.supervisor.look_at_room(Some("a"));
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    std::fs::create_dir(dir.join("logs")).unwrap();
+    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
+    world.seen("a", |now| now.space.folder.logs == 2).await;
+    assert_eq!(other.borrow().space.folder, FolderSize::default());
+
+    // Another page, or no window: what is under way ends, and nothing follows.
+    world.supervisor.look_at_room(None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = counts.load(Ordering::SeqCst);
+    std::fs::write(dir.join("logs/latest.log"), "1234").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(counts.load(Ordering::SeqCst), before);
+
+    // Back on it the last size is there at once, and it is counted anew.
+    world.supervisor.look_at_room(Some("a"));
+    assert_eq!(overview.borrow().space.folder.logs, 2);
+    world.seen("a", |now| now.space.folder.logs == 4).await;
+}
+
+#[tokio::test]
+async fn a_size_that_is_new_enough_is_not_counted_for_another_look() {
+    let (options, counts) = counted(quick());
+    let world = World::with(options).await;
+    world.add_with("a", "", 0);
+    let _seen = world.supervisor.overview("a");
+    world.supervisor.look_at_room(Some("a"));
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    for _ in 0..3 {
+        world.supervisor.look_at_room(None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        world.supervisor.look_at_room(Some("a"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Nor for a start.
+    world.run("a").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(counts.load(Ordering::SeqCst), 1);
+
+    // What changed it on purpose has it counted, whoever looks.
+    world.supervisor.look_at_room(None);
+    world.supervisor.recount("a");
+    let start = Instant::now();
+    while counts.load(Ordering::SeqCst) < 2 {
+        assert!(start.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// As before: what changes in it without the app is seen at the next look.
+#[tokio::test]
+async fn a_server_that_is_off_is_counted_when_it_is_looked_at_not_while() {
+    let (options, counts) = counted(Options {
+        count_interval: Duration::from_millis(50),
+        ..quick()
+    });
+    let world = World::with(options).await;
+    world.add_with("a", "", 0);
+    let _seen = world.supervisor.overview("a");
+    world.supervisor.look_at_room(Some("a"));
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(counts.load(Ordering::SeqCst), 1);
+    world.supervisor.look_at_room(None);
+    world.supervisor.look_at_room(Some("a"));
+    let start = Instant::now();
+    while counts.load(Ordering::SeqCst) < 2 {
+        assert!(start.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(counts.load(Ordering::SeqCst), 2);
+}
+
+/// One that was to be counted for who looked at it, and whose turn comes when they
+/// have gone.
+#[tokio::test]
+async fn a_count_that_waited_begins_only_if_its_room_is_still_looked_at() {
+    let (world, gate) = World::held_with(Step::Counting, quick()).await;
+    world.add_with("a", "", 0);
+    world.add_with("b", "", 0);
+    let _a = world.supervisor.overview("a");
+    let b = world.supervisor.overview("b");
+    // The first is being counted, on purpose, and the other waits behind it.
+    world.supervisor.recount("a");
+    gate.wait();
+    world.supervisor.look_at_room(Some("b"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    world.supervisor.look_at_room(None);
+    gate.open();
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.borrow().space.folder, FolderSize::default());
+    // It is counted for the next who looks, however soon.
+    world.supervisor.look_at_room(Some("b"));
+    world.seen("b", |now| now.space.folder.other != 0).await;
+}
+
+/// What changes a folder on purpose, as a backup that is put back, says so in the
+/// way a run that ended unseen is seen to.
+#[tokio::test]
+async fn a_size_is_old_once_the_folder_was_exchanged() {
+    let (options, counts) = counted(quick());
+    let world = World::with(options).await;
+    let dir = world.add_with("a", "", 0);
+    let _seen = world.supervisor.overview("a");
+    world.supervisor.look_at_room(Some("a"));
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    world.supervisor.look_at_room(None);
+    std::fs::create_dir(dir.join("logs")).unwrap();
+    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
+    world.supervisor.end_is_known("a");
+    // Nobody looks: nothing is counted.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(counts.load(Ordering::SeqCst), 1);
+    world.supervisor.look_at_room(Some("a"));
+    world.seen("a", |now| now.space.folder.logs == 2).await;
+
+    // And at once for who is looking.
+    std::fs::write(dir.join("logs/latest.log"), "1234").unwrap();
+    world.supervisor.end_is_known("a");
+    world.seen("a", |now| now.space.folder.logs == 4).await;
+}
+
+/// A server that answers before it has said that it is ready is noted as ready,
+/// in its `server.json`. Where that takes long, as on a slow drive or while
+/// another program has the file, the other servers are asked all the same.
+#[tokio::test]
+async fn settings_that_are_slow_to_write_hold_up_no_question() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let world = World::with(quick()).await;
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+
+    let slow = free_port();
+    let args = format!("--silent --port {slow} --answer-when who");
+    let dir = world.add_with("s", &args, slow);
+    std::fs::write(dir.join("who"), "").unwrap();
+    // Another program has it: it can be read and not be written, which is tried
+    // for two seconds.
+    let mut held = std::fs::OpenOptions::new();
+    held.read(true).share_mode(1);
+    let held = held.open(dir.join("server.json")).unwrap();
+    world.start("s").await.unwrap();
+    pid(&dir).await;
+    // By now it has answered, and what follows of that is under way.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while answering.asked.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = answering.asked.try_iter().count();
+    assert!(asked >= 10, "asked {asked} times in a second");
+    drop(held);
+    world
+        .until("s", |state| matches!(state, RunState::Running { .. }))
+        .await;
+}
+
+/// Each that does not answer is waited for, for seconds. That takes nothing from
+/// the others, however many there are.
+#[tokio::test]
+async fn servers_that_do_not_answer_keep_no_other_from_being_asked() {
+    let world = World::with(quick()).await;
+    let mut silent = Vec::new();
+    for n in 0..17 {
+        let (id, port) = (format!("s{n}"), free_port());
+        world.add_with(&id, "", port);
+        world.run(&id).await;
+        // It takes the question and says nothing.
+        silent.push(TcpListener::bind(("127.0.0.1", port)).unwrap());
+    }
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while answering.asked.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = answering.asked.try_iter().count();
+    assert!(asked >= 10, "asked {asked} times in a second");
 }
 
 #[tokio::test]
@@ -3591,7 +3951,7 @@ async fn nothing_looks_or_counts_without_the_supervisor() {
     };
     let (mut world, gate) = World::held_with(Step::Counting, options).await;
     world.add("a", "");
-    world.supervisor.overview("a");
+    world.supervisor.recount("a");
     gate.wait();
     // Lets go of the supervisor.
     world.start_app_anew();
@@ -3617,6 +3977,7 @@ async fn watchers_are_told_of_changes_only() {
     })
     .await;
     world.add("a", "");
+    world.supervisor.look_at_room(Some("a"));
     let settled = |now: &Overview| now.space.folder.other != 0 && now.space.drive_free.is_some();
     world.seen("a", settled).await;
     let mut overview = world.supervisor.overview("a");
@@ -3633,6 +3994,53 @@ async fn watchers_are_told_of_changes_only() {
     told.unwrap().unwrap();
 }
 
+/// The room of a drive is asked for the one server whose room is looked at, and for
+/// no other, however many run on it.
+#[tokio::test]
+async fn a_drive_is_asked_only_for_the_server_whose_room_is_looked_at() {
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let asks = asked.clone();
+    let world = World::with(Options {
+        free_disk: Arc::new(move |dir| {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            asks.lock().unwrap().push(name);
+            Some(7)
+        }),
+        ..quick()
+    })
+    .await;
+    let mut seen = Vec::new();
+    for id in ["a", "b", "c"] {
+        world.add_with(id, "", 0);
+        world.run(id).await;
+        seen.push(world.supervisor.overview(id));
+    }
+    // Seen on another page, and in the tray.
+    world.supervisor.look_at(Some("a"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    world.supervisor.look_at(None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*asked.lock().unwrap(), [""; 0]);
+    assert_eq!(seen[1].borrow().space.drive_free, None);
+
+    world.supervisor.look_at_room(Some("b"));
+    world.seen("b", |now| now.space.drive_free == Some(7)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    world.supervisor.look_at_room(None);
+    // What is under way ends.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let so_far = asked.lock().unwrap().clone();
+    assert!(
+        so_far.len() > 3 && so_far.iter().all(|of| of == "b"),
+        "{so_far:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(asked.lock().unwrap().len(), so_far.len());
+    // What was known last stays.
+    assert_eq!(seen[1].borrow().space.drive_free, Some(7));
+    assert_eq!(seen[0].borrow().space.drive_free, None);
+}
+
 #[tokio::test]
 async fn a_full_drive_is_known_and_stays_known() {
     let answer = Arc::new(Mutex::new(None));
@@ -3647,6 +4055,7 @@ async fn a_full_drive_is_known_and_stays_known() {
     })
     .await;
     world.add("a", "");
+    world.supervisor.look_at_room(Some("a"));
     // It is looked at for as long as someone listens.
     let overview = world.supervisor.overview("a");
     // Looked at often, and Windows never said: not known, which is not zero.

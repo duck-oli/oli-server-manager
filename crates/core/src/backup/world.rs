@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::config::world_path;
 use crate::files::handles::{failed, long_name};
 use crate::paths::is_stored_name;
+use crate::run::record::is_record;
 use crate::{Error, Result};
 
 /// The game holds a lock on this file in a world, so it can be neither read nor
@@ -244,8 +245,9 @@ pub(crate) struct Walked {
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
 /// one is the folder itself. Links in them are left out and named, and so are not
 /// the `session.lock` of the game, which is right beside a file `level.dat` or
-/// `level.dat_old`, and what the app itself is putting together right in the
-/// server folder: anywhere else such a name is the user's, a file like any other.
+/// `level.dat_old`, the record of the performance, and what the app itself is
+/// putting together right in the server folder: anywhere else such a name is the
+/// user's, a file like any other.
 /// A name that Windows would not make again is [`Error::NameUnkept`]: the whole
 /// backup could not be put back for it. The name of a device is none such.
 pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
@@ -282,6 +284,10 @@ pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
             entries.iter().filter(named).any(is_file)
         };
         let is_world = LEVEL_FILES.into_iter().any(is_level);
+        // What was found by now, and whether the record was among it.
+        let found =
+            |walked: &Walked, left: &[String]| walked.files.len() + walked.links.len() + left.len();
+        let (before, mut has_record) = (found(&walked, &left), false);
         for entry in entries {
             let kind = entry.file_type().map_err(unreadable)?;
             let name = entry.file_name();
@@ -300,6 +306,12 @@ pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
                 walked.links.push(place);
                 continue;
             }
+            // The app's, as a log of what the server used: no backup and no copy
+            // takes it, and nothing puts anything in its place.
+            if !kind.is_dir() && is_record(root, &place) {
+                has_record = true;
+                continue;
+            }
             if !name.to_str().is_some_and(is_stored_name) {
                 return Err(Error::NameUnkept(place));
             }
@@ -314,7 +326,9 @@ pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
                 walked.files.push((place, seen));
             }
         }
-        if !at.is_empty() {
+        // A folder that holds nothing but the record is as little of the server.
+        let is_of_record = has_record && found(&walked, &left) == before;
+        if !at.is_empty() && !is_of_record {
             walked.dirs.push(at);
         }
     }
