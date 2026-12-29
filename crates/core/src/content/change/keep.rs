@@ -22,6 +22,7 @@ use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
 
 use super::{Before, Fetch, KEPT_FOR, Thing, last_change};
+use crate::backup::Backups;
 use crate::backup::place::Home;
 use crate::backup::world::path_of;
 use crate::content::list::{seconds, sha512_of};
@@ -38,9 +39,8 @@ use crate::{Error, Result, places};
 impl Contents {
     /// Removes what was kept for thirty days: the files that others took the
     /// place of, and what the cache has that nothing used. Only what the app
-    /// put there, by its names, in folders that are no links. The copies of
-    /// modpacks for friends that nothing can come back to go too, however old
-    /// they are. Once when the app starts.
+    /// put there, by its names, in folders that are no links. Once when the app
+    /// starts, as [`Self::expire_packs`].
     pub fn expire(&self) {
         let now = SystemTime::now();
         // What waits is not taken away from under it.
@@ -86,12 +86,6 @@ impl Contents {
             }
             self.forget_gone(&id, &old, now);
         }
-        for id in self.store.ids() {
-            if let Err(error) = self.drop_packs(&id) {
-                let why = kind_of(&error);
-                tracing::info!(server = id, "the copies of modpacks stay for now: {why}");
-            }
-        }
         // Nothing of a cache that is away.
         if let Ok(cache) = self.cache_dir()
             && is_plain(&cache, 1)
@@ -100,11 +94,36 @@ impl Contents {
         }
     }
 
+    /// Removes the copies of modpacks for friends that nothing can come back to,
+    /// however old they are.
+    pub fn expire_packs(&self, backups: &Backups) {
+        for id in self.store.ids() {
+            // With whoever has the folder already, and only while nothing is done
+            // with the backups: it is asked for anew for each, so that nobody
+            // waits for more than one.
+            let open = |dir: &Path| {
+                let turn = backups.turn_now(&id).ok_or_else(|| Error::InUse {
+                    name: "backups".to_string(),
+                })?;
+                Ok((turn, backups.open(&id, dir)?))
+            };
+            if let Err(error) = self.drop_packs(&id, open) {
+                let why = kind_of(&error);
+                tracing::info!(server = id, "the copies of modpacks stay for now: {why}");
+            }
+        }
+    }
+
     /// Removes the copies of modpacks for friends of a listed server that
     /// neither what is noted of it nor one of its whole backups names. Those
     /// that a friend is just being sent stay for the next time. Fails, and
-    /// removes none, where something that may name one cannot be read.
-    fn drop_packs(&self, id: &str) -> Result<()> {
+    /// removes none, where something that may name one cannot be read. `open`
+    /// gives the folder of the backups, and what is held while it is read.
+    pub(crate) fn drop_packs<T>(
+        &self,
+        id: &str,
+        open: impl Fn(&Path) -> Result<(T, Arc<Home>)>,
+    ) -> Result<()> {
         let folder = players_dir(&self.state, id);
         if !is_file_name(id) || !is_plain(&folder, OLD_DEPTH) || has_left_behind(&folder) {
             return Ok(());
@@ -119,17 +138,23 @@ impl Contents {
         // Before what is noted is read for the last time: a backup that is put
         // back meanwhile is noted by then.
         if let Some(dir) = PlanStore::open(&self.paths).get(id)?.backup.dir {
-            let backups = Home::open(&dir, id)?.full_listing()?;
+            let backups = open(&dir)?.1.full_listing()?;
             if backups.unreadable > 0 {
                 return Ok(());
             }
             for backup in backups.backups {
                 // Opened for each: who backs up waits for the folder.
-                let said = Home::open(&dir, id)?.full_carried(&backup.id)?;
+                let (_held, home) = open(&dir)?;
+                let said = home.full_carried(&backup.id)?;
                 if let Some(said) = said {
                     keep_named(&mut spare, &said);
                 }
             }
+        }
+        // The folder may have been changed since that was asked first, and what
+        // was looked through be the new one. It is noted before that is taken.
+        if has_left_behind(&folder) {
+            return Ok(());
         }
         unless_coming(&folder, || {
             self.keep_noted(id, &mut spare)?;

@@ -1750,6 +1750,27 @@ async fn a_pack_noted_before_the_players_side_is_asked_about_once() {
 }
 
 #[tokio::test]
+async fn an_old_pack_is_checked_by_the_game_and_loader_of_its_own_version() {
+    let noted = json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" });
+    for (kind, game) in [
+        (ServerKind::Fabric, "1.21.11"),
+        (ServerKind::NeoForge, "26.4.1"),
+        (ServerKind::Paper, "26.4.1"),
+    ] {
+        let world = World::new(ServerKind::Fabric).await;
+        has_the_pack(&world, b"the file of the pack", 1).await;
+        note_pack(&world, noted.clone());
+        change_core(&world, kind, game, "1");
+        assert_eq!(world.pack().await.modpack, None, "{kind:?} {game}");
+
+        // With the core it is for it is sent, and nobody is asked again.
+        change_core(&world, ServerKind::Fabric, "26.4.1", "1");
+        let pack = world.pack().await;
+        assert!(pack.modpack.is_some(), "{kind:?} {game}");
+    }
+}
+
+#[tokio::test]
 async fn what_cannot_be_known_of_an_old_pack_is_said_to_be_missing() {
     // Modrinth does not answer for it, a file of the user's with a version of
     // its own and one without, of which the note does not say what it was.

@@ -3718,7 +3718,7 @@ mod updating {
         };
 
         // The first is in a backup, the second is what taking back leads to.
-        contents.expire();
+        contents.expire_packs(&world.backups);
         expect(&[&one, &two, &three]);
 
         world
@@ -3730,12 +3730,12 @@ mod updating {
         let backups = world.ctx.plans.get(&id).unwrap().backup.dir.unwrap();
         let away = backups.with_file_name("away");
         std::fs::rename(&backups, &away).unwrap();
-        contents.expire();
+        contents.expire_packs(&world.backups);
         expect(&[&one, &two, &three]);
         std::fs::rename(&away, &backups).unwrap();
 
         // A friend is being sent it.
-        contents.expire();
+        contents.expire_packs(&world.backups);
         expect(&[&one, &two, &three]);
         drop(sent);
 
@@ -3743,15 +3743,15 @@ mod updating {
         let undo = world.paths.state.join("undo").join(format!("{id}.json"));
         let whole = std::fs::read(&undo).unwrap();
         std::fs::write(&undo, &whole[..whole.len() / 2]).unwrap();
-        contents.expire();
+        contents.expire_packs(&world.backups);
         expect(&[&one, &two, &three]);
         std::fs::write(&undo, whole).unwrap();
 
-        contents.expire();
+        contents.expire_packs(&world.backups);
         expect(&[&two, &three]);
         let undo = world.backups.undo_of_pack(&id).unwrap();
         world.backups.undo_pack(&id, &undo, true).await.unwrap();
-        contents.expire();
+        contents.expire_packs(&world.backups);
         assert_eq!(archive_now(&world, &id), two);
         let told = contents.for_friends(&id).await.unwrap().modpack.unwrap();
         assert!(contents.friends_bytes(told.sha512).is_some());
@@ -3773,7 +3773,7 @@ mod updating {
         other.dir = Some(world.root.join("other backups"));
         world.backups.set_plan(&id, other, false).await.unwrap();
 
-        world.ctx.contents.expire();
+        world.ctx.contents.expire_packs(&world.backups);
 
         assert!(archives(&world, &id).contains(&one));
         world.backups.set_plan(&id, before, false).await.unwrap();
@@ -3825,7 +3825,7 @@ mod updating {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        world.ctx.contents.expire();
+        world.ctx.contents.expire_packs(&world.backups);
 
         let_go.send(()).unwrap();
         holding.join().unwrap();

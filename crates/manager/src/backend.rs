@@ -2578,12 +2578,15 @@ impl Backend for CoreBackend {
             },
         );
         let (cores, runtime) = (self.ctx.cores.clone(), self.runtime.clone());
-        let contents = self.ctx.contents.clone();
+        let (contents, backups) = (self.ctx.contents.clone(), self.joined.backups.clone());
         Box::pin(async move {
             tidied.await;
             // After that, and waited for by nobody: it can be much to delete.
             expire_cores(&runtime, cores);
-            runtime.spawn_blocking(move || contents.expire());
+            runtime.spawn_blocking(move || {
+                contents.expire();
+                contents.expire_packs(&backups);
+            });
         })
     }
 
