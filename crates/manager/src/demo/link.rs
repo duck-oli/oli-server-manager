@@ -519,9 +519,20 @@ impl DemoBackend {
             from: AddedFrom::Host { modified: 0 },
             mod_id: None,
         };
-        ready(
-            self.friends
-                .change(id, |server| Ok(put_over(server, added))),
+        if self.friends.kept().held_writes.is_none() {
+            let put = |server: &mut DemoFriends| Ok(put_over(server, added));
+            return ready(self.friends.change(id, put));
+        }
+        let id = id.to_string();
+        let put = Put {
+            added: added.clone(),
+            replaced: Vec::new(),
+        };
+        self.friends.write(
+            move |kept| {
+                put_over(kept.servers.entry(id).or_default(), added);
+            },
+            move || Ok(put),
         )
     }
 

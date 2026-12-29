@@ -1,5 +1,5 @@
-//! Over every tab: who came with the launcher and is not on the whitelist. One
-//! of them is put on it, or taken off this card.
+//! Over the tab of all: who came with the launcher and is not on the whitelist.
+//! One of them is put on it, or taken off this card.
 
 use std::time::SystemTime;
 

@@ -157,8 +157,15 @@ impl FriendsPage {
         );
     }
 
-    /// Says what was put in, with the way back.
-    pub(super) fn say_put(&mut self, puts: Vec<Put>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Says what was put in, with the way back. `downloaded` are those of the
+    /// files that were got by hand, which the way back offers again.
+    pub(super) fn say_put(
+        &mut self,
+        puts: Vec<Put>,
+        downloaded: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(server) = self.server.clone() else {
             return;
         };
@@ -168,15 +175,27 @@ impl FriendsPage {
             Some((first, [])) => added(std::slice::from_ref(first), &[]),
             Some(_) => format!("{}개를 넣었습니다", names.len()),
         };
-        self.say(words, Some(Self::unput(server, puts)), window, cx);
+        self.say(
+            words,
+            Some(Self::unput(server, puts, downloaded)),
+            window,
+            cx,
+        );
     }
 
     /// Takes back what was put in.
-    pub(super) fn unput(server: String, puts: Vec<Put>) -> Back {
+    pub(super) fn unput(server: String, puts: Vec<Put>, downloaded: Vec<PathBuf>) -> Back {
         Box::new(move |page, window, cx| {
             let backend = page.model.read(cx).backend().clone();
             let made = backend.unput_for_friends(&server, puts.clone());
-            page.change("되돌리지 못했습니다", made, window, cx, |_, (), _, _| {});
+            let downloaded = downloaded.clone();
+            page.change(
+                "되돌리지 못했습니다",
+                made,
+                window,
+                cx,
+                move |page, (), _, cx| page.give_back_to_web(&downloaded, cx),
+            );
         })
     }
 
@@ -185,6 +204,32 @@ impl FriendsPage {
     pub(super) fn put_files(
         &mut self,
         files: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.put_these(files, false, window, cx);
+    }
+
+    /// The same for a file that was got by hand from CurseForge: it is not
+    /// offered again once it is in, and no other is asked for while it goes.
+    pub(super) fn put_downloaded(
+        &mut self,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &mut self.finding {
+            Some(finding) if !finding.putting => finding.putting = true,
+            _ => return,
+        }
+        cx.notify();
+        self.put_these(vec![file], true, window, cx);
+    }
+
+    fn put_these(
+        &mut self,
+        files: Vec<PathBuf>,
+        downloaded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -197,10 +242,14 @@ impl FriendsPage {
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
             let (mut puts, mut failed) = (Vec::new(), Vec::new());
+            let mut put_in = Vec::new();
             for file in files {
                 // One after the other: one may take the place of the one before.
-                match backend.put_for_friends(&server, place, file).await {
-                    Ok(put) => puts.push(put),
+                match backend.put_for_friends(&server, place, file.clone()).await {
+                    Ok(put) => {
+                        puts.push(put);
+                        put_in.extend(downloaded.then_some(file));
+                    }
                     Err(error) => failed.push(error),
                 }
             }
@@ -208,7 +257,15 @@ impl FriendsPage {
                 if page.server.as_ref() != Some(&server) {
                     return;
                 }
-                page.say_put(puts, window, cx);
+                if let Some(finding) = page.finding.as_mut().filter(|_| downloaded) {
+                    finding.putting = false;
+                    cx.notify();
+                }
+                page.put_from_web(&put_in, cx);
+                if !put_in.is_empty() {
+                    page.focus_web(window, cx);
+                }
+                page.say_put(puts, put_in, window, cx);
                 if !failed.is_empty() {
                     let notices = failed.iter().map(|error| {
                         tracing::warn!(kind = kind_of(error), "cannot put a file in");

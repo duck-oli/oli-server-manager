@@ -708,7 +708,10 @@ impl PeoplePage {
     /// What stands between the tabs and the lines: the switch of the whitelist
     /// in its tab, and the files of the tab that cannot be read.
     fn head(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let asked = self.asked_card(cx);
+        // Only the tab of all has them; the number on the menu tells of them.
+        let asked = (self.tab() == Tab::All)
+            .then(|| self.asked_card(cx))
+            .flatten();
         let switch = (self.tab() == Tab::Allowed)
             .then(|| self.whitelist_card(cx))
             .flatten();
@@ -762,7 +765,9 @@ impl PeoplePage {
                 Some(clear) => nothing_found("user-none", "찾는 이름이 없습니다", Some(clear))
                     .into_any_element(),
                 // Somebody stands above, on the card of those who came.
-                None if !self.model.read(cx).asked().is_empty() => div().into_any_element(),
+                None if self.tab() == Tab::All && !self.model.read(cx).asked().is_empty() => {
+                    div().into_any_element()
+                }
                 None => nothing_yet("user-none", "아무도 없습니다", []).into_any_element(),
             };
         }

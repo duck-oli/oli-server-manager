@@ -27,6 +27,8 @@ const EVERY: Duration = Duration::from_secs(5);
 pub enum FriendsDemo {
     /// The notice of a copied link.
     Copied,
+    /// The finding of mods with CurseForge chosen, waited at.
+    Web,
 }
 
 /// A switch of the page that was pressed, to be saved.

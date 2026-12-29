@@ -20,6 +20,7 @@ use mcsm_core::{
     model::ServerKind,
     people::{Account, Found, lists::Edit},
     run::RunState,
+    web_files::WebFile,
 };
 use mcsm_link::Place;
 use mcsm_manager::{
@@ -27,7 +28,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend, demo_added, demo_server_file},
     open_main_window,
 };
-use mcsm_ui::bar::format_file_size;
+use mcsm_ui::{bar::format_file_size, tokens::size};
 use uuid::Uuid;
 
 const LAB: &str = "lab";
@@ -250,7 +251,7 @@ fn before_the_release_nothing_of_the_launcher_is_shown(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn who_came_is_counted_on_the_menu_and_named_above_every_tab(cx: &mut TestAppContext) {
+fn who_came_is_counted_on_the_menu_and_named_on_the_tab_of_all(cx: &mut TestAppContext) {
     let backend = lab();
     backend.set_asked(LAB, vec![came("oli_friend", 1), came("dal_dal", 2)]);
     let run = launch(cx, backend);
@@ -258,14 +259,23 @@ fn who_came_is_counted_on_the_menu_and_named_above_every_tab(cx: &mut TestAppCon
     assert!(run.has(cx, "런처"));
     assert_eq!(run.description(cx, "유저"), "새 항목 2개");
     run.click(cx, "유저");
-    for tab in ["모두", "OP", "화이트리스트", "밴"] {
-        run.click(cx, tab);
-        assert!(run.has(cx, "접속하려는 사람"), "{tab}");
+    let there = |cx: &mut TestAppContext| {
+        assert!(run.has(cx, "접속하려는 사람"));
         for name in ["oli_friend", "dal_dal"] {
-            assert!(run.has(cx, &format!("{name} 화이트리스트에 추가")), "{tab}");
-            assert!(run.has(cx, &format!("{name} 지우기")), "{tab}");
+            assert!(run.has(cx, &format!("{name} 화이트리스트에 추가")));
+            assert!(run.has(cx, &format!("{name} 지우기")));
         }
+    };
+    there(cx);
+    for tab in ["OP", "화이트리스트", "밴"] {
+        run.click(cx, tab);
+        assert!(!run.has(cx, "접속하려는 사람"), "{tab}");
+        assert!(!run.has(cx, "oli_friend 화이트리스트에 추가"), "{tab}");
     }
+    // The menu still counts them there, and they are back with the tab.
+    assert_eq!(run.description(cx, "유저"), "지금 보는 화면, 새 항목 2개");
+    run.click(cx, "모두");
+    there(cx);
 }
 
 #[gpui_kit::test]
@@ -397,12 +407,12 @@ fn the_page_shows_what_friends_get_in_two_groups(cx: &mut TestAppContext) {
     assert!(!run.has(cx, "Create 필수"));
     assert!(!run.has(cx, "Create 메뉴"));
     let sum = format!(
-        "지금 보낼 파일 5개 · {}",
+        "친구가 받는 파일 5개, {}",
         format_file_size(24 * 1024 * 1024)
     );
     assert!(run.has(cx, &sum), "{sum}");
-    let here = format!("내 PC에서 보냄 {}", format_file_size(2 * 1024 * 1024));
-    assert!(run.has(cx, &here), "{here}");
+    // A whole number of megabytes is said as one.
+    assert!(run.has(cx, "내 PC에서 보냄 2 MB"));
 }
 
 #[gpui_kit::test]
@@ -427,7 +437,7 @@ fn what_changes_at_the_next_start_and_what_friends_take_themselves_is_said(
         "6.2.1, Modrinth, 다음에 켤 때 바뀜"
     );
     let size = format_file_size(18 * 1024 * 1024);
-    let sum = format!("지금 보낼 파일 1개 · {size}, 직접 받는 파일 1개");
+    let sum = format!("친구가 받는 파일 1개, {size}, 직접 받는 파일 1개");
     assert!(run.has(cx, &sum), "{sum}");
 }
 
@@ -806,7 +816,7 @@ fn what_is_chosen_and_not_sent_says_why_and_is_not_counted(cx: &mut TestAppConte
     assert!(run.has(cx, "Sodium 메뉴"));
     assert_eq!(run.description(cx, "모드"), "3개");
     let size = format_file_size(22 * 1024 * 1024);
-    let sum = format!("지금 보낼 파일 3개 · {size}");
+    let sum = format!("친구가 받는 파일 3개, {size}");
     assert!(run.has(cx, &sum), "{sum}");
 }
 
@@ -887,17 +897,18 @@ fn an_option_that_is_not_sent_is_named_below_the_field(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn nobody_is_not_said_below_those_who_came(cx: &mut TestAppContext) {
+fn nobody_is_said_only_where_those_who_came_do_not_stand(cx: &mut TestAppContext) {
     let backend = lab();
     backend.set_asked(LAB, vec![came("oli_friend", 1)]);
     let run = launch(cx, backend);
     run.click(cx, "유저");
 
-    for tab in ["모두", "OP", "화이트리스트", "밴"] {
+    assert!(!run.has(cx, "아무도 없습니다"));
+    for tab in ["OP", "화이트리스트", "밴"] {
         run.click(cx, tab);
-        assert!(run.has(cx, "접속하려는 사람"), "{tab}");
-        assert!(!run.has(cx, "아무도 없습니다"), "{tab}");
+        assert!(run.has(cx, "아무도 없습니다"), "{tab}");
     }
+    run.click(cx, "모두");
     run.click(cx, "oli_friend 지우기");
     assert!(run.has(cx, "아무도 없습니다"));
 }
@@ -1030,4 +1041,188 @@ fn the_options_that_are_not_sent_stand_in_one_line(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
+}
+
+// Finding
+
+/// What a file of the downloads folder is on its card.
+fn downloaded(name: &str) -> WebFile {
+    WebFile {
+        path: PathBuf::from(r"D:\받은 것").join(name),
+        name: name.to_string(),
+        size: 3 << 20,
+        page: None,
+    }
+}
+
+/// The finding of mods for friends, with CurseForge chosen.
+fn curseforge(cx: &mut TestAppContext) -> Run {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "모드 찾기");
+    run.click(cx, "CurseForge");
+    run
+}
+
+/// The downloads folder has these now.
+fn has_come(run: &Run, cx: &mut TestAppContext, names: &[&str]) {
+    let files = names.iter().map(|name| downloaded(name)).collect();
+    run.backend.set_came(files);
+    cx.run_until_parked();
+}
+
+const MODS_AT_CURSEFORGE: &str = "https://www.curseforge.com/minecraft/search?class=mc-mods";
+const WAITING: &str = "받은 파일을 기다리는 중";
+
+#[gpui_kit::test]
+fn curseforge_is_chosen_in_the_finding_as_in_contents(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "모드 찾기");
+    assert!(run.has(cx, "모드 이름으로 찾기"));
+
+    run.click(cx, "CurseForge");
+
+    assert!(run.has(cx, "CurseForge 열기"));
+    // Nothing that cannot be used, and nothing opened or watched unasked.
+    for gone in ["모드 이름으로 찾기", "모험", "Zoomify 넣기", "4개"] {
+        assert!(!run.has(cx, gone), "{gone}");
+    }
+    assert_eq!(cx.opened_url(), None);
+    assert_eq!(run.backend.watching(), 0);
+
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(cx.opened_url().as_deref(), Some(MODS_AT_CURSEFORGE));
+    assert!(run.has(cx, WAITING));
+
+    run.click(cx, "Modrinth");
+    assert!(run.has(cx, "모드 이름으로 찾기"));
+    assert!(!run.has(cx, "CurseForge 열기"));
+}
+
+#[gpui_kit::test]
+fn the_page_of_curseforge_is_that_of_the_tab(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    for (tab, class) in [("리소스팩", "texture-packs"), ("셰이더", "shaders")] {
+        run.click(cx, tab);
+        run.click(cx, &format!("{tab} 찾기"));
+        run.click(cx, "CurseForge");
+        run.click(cx, "CurseForge 열기");
+        let page = format!("https://www.curseforge.com/minecraft/search?class={class}");
+        assert_eq!(cx.opened_url(), Some(page));
+        run.click(cx, "목록으로");
+    }
+}
+
+#[gpui_kit::test]
+fn a_file_got_by_hand_goes_in_for_friends_and_can_be_taken_back(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    has_come(&run, cx, &["bossarena.jar"]);
+    assert_eq!(own_names(&run).len(), 2, "nothing goes in unasked");
+
+    run.click(cx, "bossarena.jar 넣기");
+
+    assert!(own_names(&run).contains(&("bossarena.jar".to_string(), true)));
+    assert!(run.has(cx, "bossarena.jar를 넣었습니다"));
+    // Put in, it is not offered again, and CurseForge stays in front.
+    assert!(!run.has(cx, "bossarena.jar 넣기"));
+    assert!(run.has(cx, "CurseForge 열기"));
+
+    run.click(cx, "되돌리기");
+    assert_eq!(own_names(&run).len(), 2);
+    assert!(run.has(cx, "bossarena.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_is_kept_when_the_card_of_a_file_that_went_in_is_gone(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    has_come(&run, cx, &["a.jar"]);
+    run.tab_to(cx, "a.jar 넣기");
+
+    run.press(cx, "enter");
+
+    assert!(!run.has(cx, "a.jar 넣기"));
+    assert!(run.focused(cx, "CurseForge 열기"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_does_not_go_in_stays_on_offer(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    has_come(&run, cx, &["notamod.zip"]);
+
+    run.click(cx, "notamod.zip 넣기");
+
+    assert!(run.has(cx, "넣지 못했습니다"));
+    assert_eq!(own_names(&run).len(), 2);
+    // The window that says why, which has the focus.
+    run.press(cx, "escape");
+    assert!(run.has(cx, "notamod.zip 넣기"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_going_in_is_not_asked_for_twice(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    has_come(&run, cx, &["a.jar", "b.jar"]);
+    run.backend.hold_friends_writes();
+
+    run.click(cx, "a.jar 넣기");
+
+    let disabled = |cx: &mut TestAppContext, name: &str| {
+        run.step(cx, |window, _| window.find_by_label(name).disabled())
+    };
+    assert_eq!(disabled(cx, "a.jar 넣기"), Some(true));
+    assert_eq!(disabled(cx, "b.jar 넣기"), Some(true));
+    run.let_writes_through(cx);
+    assert_ne!(disabled(cx, "b.jar 넣기"), Some(true));
+    assert!(!run.has(cx, "a.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn the_downloads_are_watched_no_longer_once_the_finding_is_left(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(run.backend.watching(), 1);
+    run.click(cx, "목록으로");
+    assert_eq!(run.backend.watching(), 0);
+
+    // And once the page is left for another.
+    run.click(cx, "모드 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(run.backend.watching(), 1);
+    run.click(cx, "현황");
+    assert_eq!(run.backend.watching(), 0);
+}
+
+#[gpui_kit::test]
+fn no_room_stands_above_the_first_heading_of_what_narrows(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "모드 찾기");
+
+    run.step(cx, |window, _| {
+        let card = window.find("friends-found-filters").bounds();
+        let heading = window.find("found-categories").bounds();
+        assert_eq!(heading.top(), card.top() + size::FOUND_PAD);
+    });
+}
+
+#[gpui_kit::test]
+fn the_line_of_the_keyboard_around_a_name_keeps_off_the_words_below(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "모드 찾기");
+
+    let name = "Sodium Modrinth에서 보기";
+    run.tab_to(cx, name);
+
+    run.step(cx, |window, _| {
+        let link = window.find_by_label(name).bounds();
+        let line = window.find("found-name-mark").bounds();
+        let below = window.find(("found-description", 0usize)).bounds();
+        assert!(line.bottom() <= below.top(), "{line:?} {below:?}");
+        // And still around the name, not through it.
+        assert!(line.top() <= link.top() && line.bottom() >= link.bottom());
+        assert!(line.left() < link.left() && line.right() > link.right());
+    });
 }

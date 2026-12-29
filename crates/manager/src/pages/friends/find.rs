@@ -1,8 +1,9 @@
 //! Finding at Modrinth what is for friends only: what runs in a friend's game,
-//! for the server's version and the loader their game takes. The parts are those
-//! of the page of contents.
+//! for the server's version and the loader their game takes. CurseForge is
+//! looked at on its page, and what is got there by hand goes in as a file of
+//! this PC does. The parts are those of the page of contents.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -18,8 +19,9 @@ use mcsm_core::{
 };
 use mcsm_link::{LoaderKind, Place};
 use mcsm_ui::{
-    IconName, card, focus_mark, icon, keyed_focus,
+    IconName, Rise as _, Surface, arriving_in, card, focus_mark, icon, keyed_focus, segmented,
     tokens::{StyledText as _, color, radius, size, text as style},
+    web::{self, Chosen, Offer, Web},
     with_scrollbar,
 };
 
@@ -64,12 +66,28 @@ fn categories(place: Place) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// The page of CurseForge with what goes into `place`.
+fn curseforge(place: Place) -> &'static str {
+    match place {
+        Place::Mod => web::address(Some(Kind::Mod)),
+        Place::ResourcePack => "https://www.curseforge.com/minecraft/search?class=texture-packs",
+        Place::Shader => "https://www.curseforge.com/minecraft/search?class=shaders",
+    }
+}
+
 pub(super) struct Finding {
     pub(super) place: Place,
     search: Entity<SearchBox>,
     filters: Entity<Filters>,
     narrowing: ScrollHandle,
     results: Entity<Results>,
+    /// Whether CurseForge is chosen, whose view is in place of the search.
+    curseforge: bool,
+    /// What CurseForge's side has going, from the first time it is chosen: it
+    /// goes on while Modrinth is looked at.
+    web: Option<(Entity<Web>, Subscription)>,
+    /// A file that was got by hand is going in.
+    pub(super) putting: bool,
     /// The projects that are there, as far as was told.
     held: HashSet<String>,
     /// The one that is being put in.
@@ -88,7 +106,7 @@ impl FriendsPage {
         let backend = self.model.read(cx).backend().clone();
         let categories = categories(place);
         let search = cx.new(|cx| SearchBox::new(format!("{name} 이름으로 찾기"), window, cx));
-        let filters = cx.new(|_| Filters::new(categories));
+        let filters = cx.new(|_| Filters::new(categories).first());
         let words = Words {
             add: "넣기",
             adding: "넣는 중",
@@ -121,6 +139,9 @@ impl FriendsPage {
             filters,
             narrowing: ScrollHandle::new(),
             results,
+            curseforge: false,
+            web: None,
+            putting: false,
             held: HashSet::new(),
             adding: None,
             asked: 0,
@@ -135,6 +156,85 @@ impl FriendsPage {
         self.finding = None;
         self.tab_focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Looks for more on CurseForge, or on Modrinth again. What was watched
+    /// for and has come on CurseForge's side goes on until the page is left.
+    pub(super) fn choose_source(
+        &mut self,
+        curseforge_chosen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.model.read(cx).backend().clone();
+        let Some(finding) = &mut self.finding else {
+            return;
+        };
+        if curseforge_chosen == finding.curseforge {
+            return;
+        }
+        finding.curseforge = curseforge_chosen;
+        if curseforge_chosen && finding.web.is_none() {
+            let offer = Offer {
+                take: "넣기",
+                sign: Some(IconName::Plus),
+                sizes: false,
+                pad: (size::WEB_PAD_X, size::WEB_PAD_Y),
+            };
+            let address = curseforge(finding.place);
+            let web = cx.new(|cx| Web::new(backend, address, offer, window, cx));
+            let chosen = cx.subscribe_in(&web, window, |page, _, chosen: &Chosen, window, cx| {
+                page.put_downloaded(chosen.0.path.clone(), window, cx);
+            });
+            finding.web = Some((web, chosen));
+        } else if let (true, Some((web, _))) = (curseforge_chosen, &finding.web) {
+            // What is gone meanwhile has no card.
+            web.update(cx, |web, cx| web.look(cx));
+        }
+        cx.notify();
+    }
+
+    fn web(&self) -> Option<&Entity<Web>> {
+        let web = self.finding.as_ref()?.web.as_ref()?;
+        Some(&web.0)
+    }
+
+    /// Watches the downloads folder, as pressing the button of CurseForge does,
+    /// without opening the page.
+    pub(super) fn watch_web(&self, cx: &mut Context<Self>) {
+        if let Some(web) = self.web() {
+            web.update(cx, |web, cx| web.watch(cx));
+        }
+    }
+
+    /// The page is left: the downloads folder is not looked at any more.
+    pub(super) fn leave_web(&self, cx: &mut Context<Self>) {
+        if let Some(web) = self.web() {
+            web.update(cx, |web, cx| web.leave(cx));
+        }
+    }
+
+    /// These files were put in, so none of them is offered again.
+    pub(super) fn put_from_web(&self, files: &[PathBuf], cx: &mut Context<Self>) {
+        if let Some(web) = self.web() {
+            web.update(cx, |web, cx| web.put_in(files, cx));
+        }
+    }
+
+    /// The card of a file that went in is gone, with the button that was
+    /// pressed: the keyboard goes to the one that opens the page.
+    pub(super) fn focus_web(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = self.finding.as_ref().filter(|finding| finding.curseforge);
+        if let (true, Some(web)) = (self.shown, chosen.and(self.web())) {
+            web.update(cx, |web, cx| web.focus(window, cx));
+        }
+    }
+
+    /// The putting of these files was taken back: each is offered again.
+    pub(super) fn give_back_to_web(&self, files: &[PathBuf], cx: &mut Context<Self>) {
+        if let Some(web) = self.web() {
+            web.update(cx, |web, cx| web.give_back(files, cx));
+        }
     }
 
     /// What is searched for now. A server without mods takes Fabric with the
@@ -245,6 +345,10 @@ impl FriendsPage {
         finding
             .results
             .update(cx, |results, cx| results.mark(marks, cx));
+        if let Some((web, _)) = &finding.web {
+            let busy = finding.putting || finding.adding.is_some();
+            web.update(cx, |web, cx| web.mark(busy, cx));
+        }
     }
 
     /// Puts in the best version of a project, with what it needs.
@@ -286,7 +390,7 @@ impl FriendsPage {
                         let names: Vec<String> =
                             puts.iter().map(|put| put.added.title.clone()).collect();
                         let words = crate::pages::content::added(&names[..1], &names[1..]);
-                        let back = Self::unput(server.clone(), puts);
+                        let back = Self::unput(server.clone(), puts, Vec::new());
                         page.say(words, Some(back), window, cx);
                     }
                     Err(error) => page.failed("넣지 못했습니다", &error, cx),
@@ -308,7 +412,9 @@ impl FriendsPage {
     ) -> Option<AnyElement> {
         let finding = self.finding.as_ref()?;
         let title = format!("{} 찾기", text::name(finding.place));
+        // Modrinth's count, which says nothing of CurseForge.
         let count = finding.results.read(cx).total();
+        let count = count.filter(|_| !finding.curseforge);
 
         let page = cx.entity().downgrade();
         let back_id = SharedString::from("friends-found-back");
@@ -333,6 +439,15 @@ impl FriendsPage {
             .on_click(move |_, window, cx| {
                 let _ = page.update(cx, |page, cx| page.close_finding(window, cx));
             });
+        let page = cx.entity().downgrade();
+        let chosen = usize::from(finding.curseforge);
+        let sources = segmented("found-source", &["Modrinth", "CurseForge"], chosen)
+            .name("받는 곳")
+            // It stands on the ground of the page.
+            .on(Surface::Main)
+            .on_select(move |ix, window, cx| {
+                let _ = page.update(cx, |page, cx| page.choose_source(ix == 1, window, cx));
+            });
         let header = div()
             .flex()
             .flex_none()
@@ -340,12 +455,40 @@ impl FriendsPage {
             .justify_between()
             .mb(size::CONTENT_GAP)
             .child(back)
-            .children(count.map(|count| {
+            .child(
                 div()
-                    .text(style::CAPTION)
-                    .text_color(color::DIM)
-                    .child(line("friends-found-count", format!("{count}개")))
-            }));
+                    .flex()
+                    .items_center()
+                    .gap(size::FOUND_BETWEEN)
+                    .children(count.map(|count| {
+                        div()
+                            .text(style::CAPTION)
+                            .text_color(color::DIM)
+                            .child(line("friends-found-count", format!("{count}개")))
+                    }))
+                    .child(sources),
+            );
+        // What is below the head comes up when the other source is chosen.
+        let source = finding.curseforge;
+        let arrived = arriving_in("found-source", self.server.clone(), source, window, cx);
+        if let Some((web, _)) = finding.web.as_ref().filter(|_| finding.curseforge) {
+            return Some(
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .risen(arrived, size::ARRIVE)
+                            .child(web.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         let narrowing = card()
             .id("friends-found-filters")
@@ -391,7 +534,7 @@ impl FriendsPage {
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(body)
+                .child(body.risen(arrived, size::ARRIVE))
                 .into_any_element(),
         )
     }

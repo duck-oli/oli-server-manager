@@ -75,8 +75,10 @@
 //! `-open`, `-off`, `-curse`, `-wait`, `-proxy`, `-voice`, `-none` and
 //! `-loading` how it looks then, `-copied` what is said of a copied link,
 //! `-friends` with three friends on, `-quit` the question before the app ends
-//! then and `-unsent` two chosen files and some options that are not sent. `--demo launcher-asked` is the page of players with two who came to be
-//! let in.
+//! then and `-unsent` two chosen files and some options that are not sent.
+//! `-web` is the finding with CurseForge chosen, waited at, and `-came` the
+//! same once a file has been downloaded. `--demo launcher-asked` is the page of
+//! players with two who came to be let in.
 //!
 //! `--demo core` shows the line of the core in a server's settings with a change
 //! that can be taken back, and `core-plain` without one. `core-dialog` opens its
@@ -105,6 +107,7 @@
 use std::{
     cell::Cell,
     ffi::OsString,
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, PoisonError},
     time::SystemTime,
@@ -132,6 +135,7 @@ use mcsm_core::{
     run::RunState,
     store::Pace,
     update::Places,
+    web_files::WebFile,
 };
 use mcsm_link::Place;
 use mcsm_manager::{
@@ -528,6 +532,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let asked_of = variant == "launcher-asked";
     let quit_with_friends = variant == "launcher-quit";
     let copied = variant == "launcher-copied";
+    let web = matches!(variant, "launcher-web" | "launcher-came");
     let news = address_news_demo(variant);
     let connection_demo = match variant {
         "reach-ask" => Some(ReachDemo::Ask),
@@ -747,6 +752,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                 if copied {
                     model.set_friends_demo(FriendsDemo::Copied);
                 }
+                if web {
+                    model.set_friends_demo(FriendsDemo::Web);
+                }
                 let page = match asked_of {
                     true => Page::Users,
                     false => Page::Friends,
@@ -869,6 +877,12 @@ fn launcher_demo(variant: &str) -> DemoBackend {
             drop(demo.set_friends_defaults("lab", defaults));
         }
         "launcher-friends" | "launcher-quit" => demo.set_friends(3),
+        "launcher-came" => demo.set_came(vec![WebFile {
+            path: PathBuf::from(r"C:\Downloads\BossArena-3.2.jar"),
+            name: "BossArena-3.2.jar".to_string(),
+            size: 3 << 20,
+            page: None,
+        }]),
         "launcher-asked" => {
             let now = SystemTime::now();
             let came = |name: &str, number, at| Asked {
