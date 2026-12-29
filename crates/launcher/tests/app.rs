@@ -27,6 +27,7 @@ use mcsm_launcher::{
     desk::{Desk, Moved},
     line::{Act, Big},
     one::{Answer as Said, Taken},
+    own::At,
     shown::{Consent, Files, Goto, Id, Shown, Step},
 };
 use mcsm_link::{Invite, Place, Secret, State};
@@ -51,6 +52,8 @@ struct Asked {
     added: Mutex<Vec<Invite>>,
     asked: Mutex<Vec<String>>,
     searched: Mutex<Vec<Query>>,
+    /// What was put in is not taken back.
+    stays: Mutex<bool>,
     answer: Answer,
     /// What comes of another folder.
     moved: Moved,
@@ -121,9 +124,9 @@ impl Desk for Asked {
         self.demo.turn(id, place, name, on);
     }
 
-    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool) {
-        self.note(format!("turn mine {name} {on}"));
-        self.demo.turn_mine(id, place, name, on);
+    fn turn_mine(&self, id: &Id, at: &At, on: bool) {
+        self.note(format!("turn mine {} {on}", at.name()));
+        self.demo.turn_mine(id, at, on);
     }
 
     fn turn_all(&self, id: &Id, place: Place, on: bool) {
@@ -148,14 +151,14 @@ impl Desk for Asked {
         self.demo.put_found(id, place, hit);
     }
 
-    fn take_out_mine(&self, id: &Id, place: Place, name: &str) {
-        self.note(format!("take out mine {name}"));
-        self.demo.take_out_mine(id, place, name);
+    fn take_out_mine(&self, id: &Id, at: &At) {
+        self.note(format!("take out mine {}", at.name()));
+        self.demo.take_out_mine(id, at);
     }
 
-    fn take_back(&self, number: u64) {
+    async fn take_back(&self, number: u64) -> bool {
         self.note("take back");
-        self.demo.take_back(number);
+        !*self.stays.lock().unwrap() && self.demo.take_back(number).await
     }
 
     fn set_memory(&self, id: &Id, mb: Option<u32>) {
@@ -301,6 +304,7 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         added: Mutex::default(),
         asked: Mutex::default(),
         searched: Mutex::default(),
+        stays: Mutex::default(),
         answer,
         moved,
         reads: watch::Sender::default(),
@@ -2070,8 +2074,13 @@ fn while_one_is_put_in_no_other_is(cx: &mut TestAppContext) {
 fn the_line_of_the_server_stays_over_the_finding(cx: &mut TestAppContext) {
     let run = launch(cx, "find-down");
     assert!(run.shows(cx, "찾은 것"));
+    let names = run.names(cx);
+    let at = |name: &str| names.iter().position(|one| one.contains(name));
+    let (so_far, results) = (at("598 MB").expect("the progress"), at("찾은 것"));
+    assert!(Some(so_far) < results, "it stands above what was found");
     run.click(cx, "취소");
-    assert!(run.asked().contains(&"cancel".to_string()) || !run.shows(cx, "취소"));
+    assert_eq!(run.asked(), ["act lab Cancel"]);
+    assert!(!run.shows(cx, "598 MB"));
     assert!(run.shows(cx, "찾은 것"), "and the finding goes on");
 }
 
@@ -2131,4 +2140,31 @@ fn nothing_can_be_found_for_a_server_nobody_tells_of(cx: &mut TestAppContext) {
     let run = launch(cx, "away");
     run.change(cx, |shown| shown.managers[0].servers[0].card = None);
     assert!(run.disabled(cx, "모드 찾기"));
+}
+
+#[gpui_kit::test]
+fn a_card_does_not_come_back_before_its_file_is_taken_out(cx: &mut TestAppContext) {
+    let run = launch(cx, "find-came");
+    let take = "BossArena-26.4.1-3.2.jar 넣기";
+    run.click(cx, take);
+    *run.desk.stays.lock().unwrap() = true;
+    run.click(cx, "되돌리기");
+    assert!(run.asked().contains(&"take back".to_string()));
+    assert!(!run.names(cx).iter().any(|name| name == take));
+}
+
+#[gpui_kit::test]
+fn two_files_of_one_name_are_two_lines(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine-only");
+    run.change(cx, |shown| {
+        let files = &mut shown.of.get_mut(&id("lab")).unwrap().mine.files;
+        files.truncate(1);
+        let mut twin = files[0].clone();
+        (twin.title, twin.on) = ("다른 하나".into(), false);
+        files.push(twin);
+    });
+    let names = run.names(cx);
+    for name in ["미니맵.jar 켜기", "다른 하나 켜기"] {
+        assert_eq!(names.iter().filter(|one| *one == name).count(), 1, "{name}");
+    }
 }

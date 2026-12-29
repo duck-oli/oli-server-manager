@@ -46,7 +46,7 @@ use crate::{
     hands::{self, Got, Hands, Look, Site, Wanted, lock, same},
     line::{Act, Big, NOT_KEPT, first_by_hand, line, to, with},
     logs::Ran,
-    own::{Change, Done as Changed, New, Undo},
+    own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
         Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Own,
@@ -119,6 +119,16 @@ struct Inner {
     stop: CancellationToken,
 }
 
+/// How the last change of the friend's own is taken back.
+struct Back {
+    /// It was told with this number.
+    number: u64,
+    id: Id,
+    undo: Undo,
+    /// The number of the list that was made with it.
+    made: u64,
+}
+
 #[derive(Default)]
 struct State {
     /// The last number that was given to anything.
@@ -145,7 +155,7 @@ struct State {
     /// The servers whose folder is on its way to the Recycle Bin.
     to_bin: HashSet<Id>,
     /// How the last change of the friend's own files is taken back, by its number.
-    undo: Option<(u64, Id, Undo)>,
+    undo: Option<Back>,
     /// The game of each server that failed last.
     last_games: HashMap<Id, Ran>,
 }
@@ -300,6 +310,7 @@ impl Inner {
         Site {
             id: id.clone(),
             own: lock(&self.choices).of(id),
+            others: self.folders_of_others(id),
         }
     }
 
@@ -331,6 +342,7 @@ impl Inner {
         let folder = self.hands.folder(&Site {
             id: id.clone(),
             own: own.clone(),
+            others: Vec::new(),
         });
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
@@ -396,6 +408,7 @@ impl Inner {
                     let folder = self.hands.folder(&Site {
                         id: id.clone(),
                         own: own.clone(),
+                        others: Vec::new(),
                     });
                     let of = Of {
                         own,
@@ -427,7 +440,12 @@ impl Inner {
             let shown = self.shown.borrow();
             shown.of.get(id).and_then(|of| of.pack.clone())
         };
+        let is_asked = !matches!(change, Change::Look | Change::Follow);
         let done = self.hands.mine(&site, base, pack, change).await?;
+        // What was asked for before and could not be done now.
+        if let Some(said) = done.said().filter(|_| !is_asked) {
+            self.tell(said);
+        }
         let mut other_game = false;
         self.change(|shown| {
             let Some(of) = shown.of.get_mut(id) else {
@@ -459,7 +477,11 @@ impl Inner {
             Change::Put(..) => NOT_PUT,
             _ => "바꾸지 못했습니다",
         };
-        let replaces = matches!(change, Change::Put(..) | Change::TakeOut(..));
+        let comes = matches!(change, Change::Put(..) | Change::Back(_));
+        if comes && self.now().does(id) {
+            // It comes once the files of the server are there.
+            self.tell(LATER);
+        }
         let had_mods = {
             let shown = self.shown.borrow();
             shown.of.get(id).is_some_and(|of| of.mine.has_mods_on())
@@ -474,13 +496,17 @@ impl Inner {
         };
         let number = {
             let mut state = lock(&self.state);
-            if replaces {
-                // The copies of the one before are gone.
-                state.undo = None;
-            }
-            done.undo.take().filter(|_| replaces).map(|undo| {
+            let made = done.list.number;
+            let is_last = state.undo.as_ref().is_none_or(|last| last.made < made);
+            // The copies of the one before are gone, but only if this one was done.
+            done.undo.take().filter(|_| is_last).map(|undo| {
                 state.number += 1;
-                state.undo = Some((state.number, id.clone(), undo));
+                state.undo = Some(Back {
+                    number: state.number,
+                    id: id.clone(),
+                    undo,
+                    made,
+                });
                 state.number
             })
         };
@@ -518,15 +544,14 @@ impl Inner {
                     return;
                 };
                 of.adding = Some(wanted.project.clone());
-                begun = Some((game, of.projects(place)));
+                begun = Some((game, of.projects(place), of.used(place)));
             });
             begun
         };
-        let Some((game, have)) = begun else {
+        let Some((game, have, used)) = begun else {
             return;
         };
-        let ids: HashSet<String> = have.keys().cloned().collect();
-        let got = self.hands.fetch(&game, place, &wanted, &ids).await;
+        let got = self.hands.fetch(&game, place, &wanted, &used).await;
         let title = &wanted.title;
         match got {
             // The files are there until they are put in.
@@ -559,8 +584,25 @@ impl Inner {
 
     /// Plays without the mods of the friend's, which are turned off for that.
     async fn play_without(self: &Arc<Self>, id: &Id) {
-        let done = self.do_mine(id, Change::All(Place::Mod, false)).await;
-        if done.is_some_and(|(done, _)| !done.list.has_mods_on()) {
+        if self
+            .do_mine(id, Change::All(Place::Mod, false))
+            .await
+            .is_none()
+        {
+            return;
+        }
+        // Whoever looks at the folder just now is waited for.
+        let done = self.change_mine(id, Change::Follow).await;
+        let still_on = done.map(|done| done.still_on);
+        if let Ok(names) = &still_on
+            && let Some(name) = names.first()
+        {
+            // As it was, with the way to try it again.
+            self.tell(format!("{name}: 끄지 못했습니다"));
+            let _ = self.change_mine(id, Change::All(Place::Mod, true)).await;
+            return;
+        }
+        if still_on.is_ok() {
             self.begin(Then {
                 id: id.clone(),
                 plays: true,
@@ -725,11 +767,15 @@ impl Inner {
         let site = self.site(id);
         let plan = self.hands.plan(&site, &pack).await;
         let is_planned = plan.is_ok();
+        let is_taken = matches!(plan, Err(Error::FolderTaken));
         let mut asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
         let of_which = base(&card);
         let mut size = None;
         let found = self.found(id, number, |of, now| {
             of.pack = Some(pack.clone());
+            if is_taken || of.failed == Some(Failed::FolderTaken) {
+                of.failed = is_taken.then_some(Failed::FolderTaken);
+            }
             let Ok(plan) = plan else {
                 of.files = Files::Failed;
                 return;
@@ -1820,8 +1866,8 @@ impl Desk for Work {
         }
     }
 
-    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool) {
-        self.do_mine(id, Change::Turn(place, name.to_string(), on));
+    fn turn_mine(&self, id: &Id, at: &At, on: bool) {
+        self.do_mine(id, Change::Turn(at.clone(), on));
     }
 
     fn turn_all(&self, id: &Id, place: Place, on: bool) {
@@ -1869,15 +1915,30 @@ impl Desk for Work {
             .goes_on(|inner| async move { inner.put_found(&id, place, wanted).await });
     }
 
-    fn take_out_mine(&self, id: &Id, place: Place, name: &str) {
-        self.do_mine(id, Change::TakeOut(place, name.to_string()));
+    fn take_out_mine(&self, id: &Id, at: &At) {
+        self.do_mine(id, Change::TakeOut(at.clone()));
     }
 
-    fn take_back(&self, number: u64) {
-        let undo = lock(&self.0.state).undo.take_if(|(of, ..)| *of == number);
-        if let Some((_, id, undo)) = undo {
-            self.do_mine(&id, Change::Back(undo));
-        }
+    async fn take_back(&self, number: u64) -> bool {
+        let last = lock(&self.0.state)
+            .undo
+            .take_if(|last| last.number == number);
+        let Some(last) = last else {
+            return false;
+        };
+        let inner = self.0.clone();
+        let back = self.0.handle.spawn(async move {
+            let done = inner
+                .do_mine(&last.id, Change::Back(last.undo.clone()))
+                .await;
+            let is_back = done.is_some_and(|(done, _)| done.refused.is_empty());
+            if !is_back {
+                // It is the last still.
+                lock(&inner.state).undo.get_or_insert(last);
+            }
+            is_back
+        });
+        back.await.unwrap_or(false)
     }
 
     fn set_memory(&self, id: &Id, mb: Option<u32>) {
@@ -2198,6 +2259,7 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         Error::LoaderTooOld => Failed::LoaderTooOld,
         Error::LoaderDiffers(name) => Failed::Differs(name.clone()),
         Error::BadFolder => Failed::Folder,
+        Error::FolderTaken => Failed::FolderTaken,
         Error::TooLong => Failed::TooLong,
         _ => Failed::Files,
     })

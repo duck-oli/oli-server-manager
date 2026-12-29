@@ -84,6 +84,7 @@ impl World {
                 folder,
                 ..Own::default()
             },
+            others: Vec::new(),
         }
     }
 }
@@ -258,7 +259,7 @@ async fn what_was_found_is_fetched_and_put_into_the_folder_of_its_server() {
         title: "The Map".into(),
     };
     let base = ("1.21.1".to_string(), None);
-    let none = std::collections::HashSet::new();
+    let none = std::collections::HashMap::new();
     let got = world.hands.fetch(&base, Place::Mod, &wanted, &none).await;
     let Ok(Got::Files(files, folder)) = got else {
         panic!("it is not fetched");
@@ -275,4 +276,147 @@ async fn what_was_found_is_fetched_and_put_into_the_folder_of_its_server() {
     drop(folder);
     let left = fs::read_dir(&world.hands.paths.tmp).unwrap().count();
     assert_eq!(left, 0, "nothing stays of the download");
+}
+
+/// Has `link` lead to the folder `to`, as the friend does it in Windows.
+fn junction(link: &std::path::Path, to: &std::path::Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_folder_that_ends_in_minecraft_or_in_another_servers_is_used() {
+    use mcsm_launcher::{Error, own::Change};
+    let mut world = world().await;
+    let at = |name: &str| world.temp.path().join(name);
+    let (minecraft, others, elsewhere) = (at("minecraft"), at("others"), at("elsewhere"));
+    for folder in [&minecraft, &others, &elsewhere] {
+        fs::create_dir_all(folder.join("empty/mods")).unwrap();
+        fs::write(folder.join("empty/mods/a.jar"), "theirs").unwrap();
+        fs::create_dir(folder.join("free")).unwrap();
+    }
+    world.hands.minecraft = Some(minecraft.clone());
+    let links = world.temp.path().join("links");
+    fs::create_dir(&links).unwrap();
+    let mut results = Vec::new();
+    for (name, to) in [("m", &minecraft), ("o", &others), ("e", &elsewhere)] {
+        let link = links.join(name);
+        junction(&link, to);
+        let mut site = world.site(Some(link.join("empty")));
+        site.others = vec![others.clone(), PathBuf::new()];
+        let looked = world.hands.mine(&site, None, None, Change::Look).await;
+        results.push(match looked {
+            Ok(done) => done.list.files.len(),
+            Err(Error::FolderTaken) => 0,
+            Err(error) => panic!("{error}"),
+        });
+    }
+    // A link of the friend's to a place of their own is theirs to make.
+    assert_eq!(results, [0, 0, 1]);
+    // Nor is it chosen. What is another server's is asked before, see `overlap`.
+    let free = |name: &str| links.join(name).join("free");
+    assert_eq!(world.hands.can_hold(&free("m")).await, Moved::Closed);
+    assert!(overlap(&free("o"), &others));
+    assert_eq!(world.hands.can_hold(&free("e")).await, Moved::Done);
+    world.managers.close().await;
+}
+
+/// What is no mod is not asked about, and what is put in is what was looked at.
+#[tokio::test]
+async fn a_file_is_looked_at_before_anyone_is_asked_about_it() {
+    use mcsm_launcher::own::{Change, New};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let mut world = world().await;
+    let server = MockServer::start().await;
+    let http = world.hands.http.clone();
+    world.hands.modrinth = Arc::new(Modrinth::at(http, format!("{}/v2", server.uri())));
+    let from = world.temp.path().join("from");
+    fs::create_dir(&from).unwrap();
+    // As the answer is waited for the file becomes another.
+    let other = from.join("map.jar");
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            fs::write(&other, "another").unwrap();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+        })
+        .mount(&server)
+        .await;
+    let new = |name: &str, bytes: &[u8]| {
+        fs::write(from.join(name), bytes).unwrap();
+        New {
+            file: from.join(name),
+            name: name.into(),
+            known: None,
+            along: false,
+        }
+    };
+    let site = world.site(None);
+    let base = Some(("1.21.1".to_string(), None));
+    let none = Change::Put(
+        Place::Mod,
+        vec![new("bill.jar", b"private"), new("a.txt", b"x")],
+    );
+    let done = world.hands.mine(&site, base.clone(), None, none).await;
+    assert_eq!(done.unwrap().refused.len(), 2);
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("fabric.mod.json", options).unwrap();
+    let says = br#"{"schemaVersion":1,"id":"map","version":"1"}"#;
+    std::io::Write::write_all(&mut zip, says).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let put = Change::Put(Place::Mod, vec![new("map.jar", &bytes)]);
+    let done = world.hands.mine(&site, base, None, put).await.unwrap();
+    assert!(done.refused.is_empty(), "{:?}", done.refused);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let there = world.hands.folder(&site).join("mods/map.jar");
+    assert_eq!(fs::read(there).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&world.hands.paths.tmp).unwrap().count(), 0);
+}
+
+/// While files are fitted, or a game is about to start, nothing comes into the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_put_in_waits_for_the_turn_of_the_folder() {
+    use mcsm_launcher::{
+        fit,
+        own::{Change, New},
+    };
+    let world = world().await;
+    let site = world.site(None);
+    let folder = world.hands.folder(&site);
+    let file = world.temp.path().join("odd.jar");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&file).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("a.class", options).unwrap();
+    zip.finish().unwrap();
+    let new = New {
+        file,
+        name: "odd.jar".into(),
+        known: None,
+        along: false,
+    };
+    let turn = fit::turn(&folder).await;
+    let put = world
+        .hands
+        .mine(&site, None, None, Change::Put(Place::Mod, vec![new]));
+    tokio::pin!(put);
+    let waits = timeout(std::time::Duration::from_secs(2), &mut put).await;
+    assert!(waits.is_err() && !folder.join("mods").exists());
+    drop(turn);
+    let done = put.await.unwrap();
+    assert!(folder.join("mods/odd.jar").exists());
+    let back = world
+        .hands
+        .mine(&site, None, None, Change::Back(done.undo.unwrap()));
+    let turn = fit::turn(&folder).await;
+    tokio::pin!(back);
+    let waits = timeout(std::time::Duration::from_secs(1), &mut back).await;
+    assert!(waits.is_err() && folder.join("mods/odd.jar").exists());
+    drop(turn);
+    world.managers.close().await;
 }

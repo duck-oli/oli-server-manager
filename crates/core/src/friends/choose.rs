@@ -2,18 +2,14 @@
 //! a friend's game, and of what that needs what neither the server nor friends
 //! have.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashMap;
 
-use mcsm_link::{LoaderKind, Place};
+use mcsm_link::{LoaderKind, Place, Source};
 
-use super::{AddedFrom, Friends};
+use super::Friends;
 use crate::Result;
-use crate::content::choose::best;
-use crate::content::modrinth::{How, Version};
-use crate::content::{Contents, Fit, Kind};
-
-/// How many projects are taken in by one choosing.
-const MOST: usize = 100;
+use crate::content::modrinth::Version;
+use crate::content::{Chosen, Contents, Fit, Kind, There, choose_for_player};
 
 /// What Modrinth calls the loaders of a file of `place`, for a friend's game on
 /// the game `game` with the loader `kind`.
@@ -36,8 +32,8 @@ pub fn loaders_for(place: Place, kind: LoaderKind, game: &str) -> Vec<&'static s
 impl Contents {
     /// The version of `project` that fits a friend's game of the server, and
     /// what it needs that is not there already, each with its title. The first
-    /// is the one asked for. Nothing where it, or something it needs, has no
-    /// version that fits.
+    /// is the one asked for. Nothing where not all of it can be had, or where it
+    /// does not go together with what the server has.
     pub async fn choose_for_friends(
         &self,
         id: &str,
@@ -56,54 +52,43 @@ impl Contents {
             loaders: loaders_for(place, kind, &game),
             game,
         };
-        let mut have: HashSet<String> = HashSet::new();
+        let mut have: HashMap<String, There> = HashMap::new();
         if place == Place::Mod {
-            // A server without mods has none of them.
-            have = self.projects(id, Kind::Mod).await.unwrap_or_default();
+            // What only waits for the next start is there by then, in the version that
+            // was chosen for the server.
+            let of = id.to_string();
+            let comes = self.blocking(move |contents| contents.coming(&of, Kind::Mod));
+            have.extend(
+                comes
+                    .await
+                    .into_iter()
+                    .map(|project| (project, There::default())),
+            );
+            // What friends get now, so none that is off.
+            let sent = self.for_friends(id).await?;
             let own = Friends::at(self.state()).own(id)?;
-            have.extend(own.into_iter().filter_map(|added| match added.from {
-                AddedFrom::Modrinth { project, .. } => Some(project),
-                _ => None,
-            }));
-        }
-        have.insert(project.to_string());
-
-        let mut chosen: Vec<(String, Version)> = Vec::new();
-        let mut wanted = VecDeque::from([(project.to_string(), None::<String>)]);
-        while let Some((project, version)) = wanted.pop_front() {
-            if chosen.len() >= MOST {
-                break;
-            }
-            let versions = self.versions_for(&project, &fit).await?;
-            let named = version.and_then(|id| versions.iter().find(|one| one.id == id));
-            let Some(found) = named.or_else(|| best(&versions, false)).cloned() else {
-                return Ok(Vec::new());
-            };
-            let needs = found.needs.iter().filter(|need| need.how == How::Required);
-            for need in needs.filter(|_| place == Place::Mod) {
-                if let Some(project) = need.project.clone()
-                    && have.insert(project.clone())
+            let is_own = |sha512: &[u8; 64]| own.iter().any(|one| one.sha512.0 == *sha512);
+            for file in sent.files.iter().filter(|file| file.place == Place::Mod) {
+                if let Source::Modrinth {
+                    project, version, ..
+                } = &file.from
                 {
-                    wanted.push_back((project, need.version.clone()));
+                    let there = There {
+                        version: Some(version.clone()),
+                        // One of the server's stays as it is.
+                        gives_way: is_own(&file.sha512),
+                    };
+                    have.insert(project.clone(), there);
                 }
             }
-            chosen.push((found.project.clone(), found));
         }
-
-        // The first is called as the user saw it; what comes along, as Modrinth
-        // calls it.
-        let along: Vec<String> = chosen.iter().skip(1).map(|(id, _)| id.clone()).collect();
-        let listed = match along.is_empty() {
-            true => Vec::new(),
-            false => self.projects_named(&along).await?,
-        };
-        for (ix, (name, _)) in chosen.iter_mut().enumerate() {
-            if ix == 0 {
-                *name = title.to_string();
-            } else if let Some(listed) = listed.iter().find(|one| one.id == *name) {
-                name.clone_from(&listed.title);
-            }
-        }
-        Ok(chosen)
+        let modrinth = self.modrinth();
+        let asked = (project, title);
+        Ok(
+            match choose_for_player(modrinth, &fit, place, asked, &have).await? {
+                Chosen::These(versions) => versions,
+                Chosen::Nothing | Chosen::Clash(_) => Vec::new(),
+            },
+        )
     }
 }

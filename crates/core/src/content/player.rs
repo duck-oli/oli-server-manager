@@ -1,7 +1,9 @@
 //! What putting a project of Modrinth's into the game of one player takes: its version
 //! for that game, and of what it needs what the player does not have.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+
+use mcsm_link::Place;
 
 use super::choose::best;
 use super::list::within;
@@ -11,6 +13,8 @@ use crate::Result;
 
 /// How many projects are taken in by one choosing.
 const MOST: usize = 100;
+/// And how many needs are gone through, whatever Modrinth answers.
+const STEPS: usize = 1000;
 
 /// What came of choosing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,45 +41,130 @@ fn takes(version: &Version, fit: &Fit) -> bool {
         && version.main_file().is_some()
 }
 
+/// What is there already of a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct There {
+    /// The number of its version, if that is known. One that is not does for
+    /// whatever needs it.
+    pub version: Option<String>,
+    /// Another version may take its place.
+    pub gives_way: bool,
+}
+
+/// The versions that needs name, each asked for once.
+struct Named<'a> {
+    modrinth: &'a Modrinth,
+    asked: HashMap<String, Option<Version>>,
+}
+
+impl Named<'_> {
+    async fn get(&mut self, id: &str) -> Result<Option<Version>> {
+        if !self.asked.contains_key(id) {
+            let ids = [id.to_string()];
+            let found = within(self.modrinth.by_ids(&ids)).await?;
+            let found = found.into_iter().find(|one| one.id == id);
+            self.asked.insert(id.to_string(), found);
+        }
+        Ok(self.asked[id].clone())
+    }
+
+    /// The version `id`, if it can be had for the game and is newer than the one of
+    /// the number `there`: then that one does not do for what needs it.
+    async fn newer(&mut self, id: &str, there: &str, fit: &Fit) -> Result<Option<Version>> {
+        if id == there {
+            return Ok(None);
+        }
+        let named = self.get(id).await?.filter(|one| takes(one, fit));
+        let (Some(named), Some(there)) = (named, self.get(there).await?) else {
+            return Ok(None);
+        };
+        Ok((named.project == there.project && named.published > there.published).then_some(named))
+    }
+}
+
 /// Chooses the best version of `project`, and what it needs that is not among `have`,
-/// the projects that are there.
+/// the projects that are there and used. All of it can be had, or it is not
+/// [`Chosen::These`].
 pub async fn choose_for_player(
     modrinth: &Modrinth,
     fit: &Fit,
-    project: &str,
-    title: &str,
-    have: &HashSet<String>,
+    place: Place,
+    (project, title): (&str, &str),
+    have: &HashMap<String, There>,
 ) -> Result<Chosen> {
-    let mut seen = have.clone();
-    seen.insert(project.to_string());
+    let mut named = Named {
+        modrinth,
+        asked: HashMap::new(),
+    };
     let mut chosen: Vec<Version> = Vec::new();
+    // Each with the number of the version that is asked for.
     let mut wanted = VecDeque::from([(project.to_string(), None::<String>)]);
+    let mut steps = 0;
     while let Some((project, version)) = wanted.pop_front() {
-        if chosen.len() == MOST {
+        steps += 1;
+        if steps > STEPS {
             return Ok(Chosen::Nothing);
         }
-        let mut versions = within(modrinth.versions(&project, fit)).await?;
-        versions.retain(|one| takes(one, fit));
-        let named = version.and_then(|id| versions.iter().find(|one| one.id == id));
-        let Some(found) = named.or_else(|| best(&versions, false)).cloned() else {
-            return Ok(Chosen::Nothing);
-        };
-        for need in &found.needs {
-            let Some(project) = &need.project else {
+        let mut before = chosen.iter().position(|one| one.project == project);
+        let there = have.get(&project).filter(|_| !chosen.is_empty());
+        let mut newer = None;
+        if let Some(at) = before {
+            if let Some(id) = &version {
+                newer = named.newer(id, &chosen[at].id, fit).await?;
+            }
+            if newer.is_none() {
                 continue;
+            }
+        } else if let Some(there) = there {
+            if let (Some(id), Some(now)) = (&version, &there.version) {
+                newer = named.newer(id, now, fit).await?;
+            }
+            match &newer {
+                None => continue,
+                Some(_) if !there.gives_way => return Ok(Chosen::Clash(project)),
+                Some(_) => {}
+            }
+        }
+        let found = match newer {
+            Some(newer) => newer,
+            None => {
+                let mut versions = within(modrinth.versions(&project, fit)).await?;
+                versions.retain(|one| takes(one, fit));
+                let named = version.and_then(|id| versions.iter().find(|one| one.id == id));
+                let Some(found) = named.or_else(|| best(&versions, false)).cloned() else {
+                    return Ok(Chosen::Nothing);
+                };
+                // It can be asked for by its short name.
+                before = chosen.iter().position(|one| one.project == found.project);
+                found
+            }
+        };
+        // Only mods need one another here: what a shader or a pack needs is of another
+        // kind than its folder takes.
+        for need in found.needs.iter().filter(|_| place == Place::Mod) {
+            let project = match (&need.project, &need.version, need.how) {
+                (Some(project), ..) => project.clone(),
+                (None, Some(id), How::Required) => match named.get(id).await? {
+                    Some(version) => version.project,
+                    None => return Ok(Chosen::Nothing),
+                },
+                (None, None, How::Required) => return Ok(Chosen::Nothing),
+                _ => continue,
             };
             match need.how {
-                How::Required if seen.insert(project.clone()) => {
-                    wanted.push_back((project.clone(), need.version.clone()));
-                }
+                How::Required => wanted.push_back((project, need.version.clone())),
                 // One of a certain version may be another than the one that is there.
-                How::Incompatible if need.version.is_none() && have.contains(project) => {
-                    return Ok(Chosen::Clash(project.clone()));
+                How::Incompatible if need.version.is_none() && have.contains_key(&project) => {
+                    return Ok(Chosen::Clash(project));
                 }
                 _ => {}
             }
         }
-        chosen.push(found);
+        match before {
+            Some(at) => chosen[at] = found,
+            None if chosen.len() == MOST => return Ok(Chosen::Nothing),
+            None => chosen.push(found),
+        }
     }
     // The first is called as it was seen; what comes along, as Modrinth calls it.
     let along: Vec<String> = chosen

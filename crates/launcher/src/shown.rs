@@ -4,6 +4,7 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
+use mcsm_core::content::There;
 use mcsm_link::{Loader, Pack, Place, Source, State};
 use serde::{Deserialize, Serialize};
 
@@ -167,6 +168,8 @@ pub enum Failed {
     /// This file is in the way.
     Differs(String),
     Folder,
+    /// The folder of the game is in that of another server or of the official launcher.
+    FolderTaken,
     TooLong,
     GameOpen,
     Away,
@@ -357,6 +360,33 @@ impl Shown {
 }
 
 impl Of {
+    /// The projects that the game starts with, for what needs them. Another version takes
+    /// the place of none of them.
+    pub fn used(&self, place: Place) -> HashMap<String, There> {
+        let there = |version: Option<&String>| There {
+            version: version.cloned(),
+            gives_way: false,
+        };
+        let files = self.pack.iter().flat_map(|pack| &pack.files);
+        let files = files.filter(|file| file.place == place && !self.own.is_off(place, &file.name));
+        let of_server = files.filter_map(|file| match &file.from {
+            Source::Modrinth {
+                project, version, ..
+            } => Some((project.clone(), there(Some(version)))),
+            _ => None,
+        });
+        let mine = self
+            .mine
+            .of(place)
+            .filter(|one| one.on && one.bad.is_none());
+        let mine = mine.filter_map(|one| {
+            let project = one.project.as_ref()?;
+            Some((project.id.clone(), there(project.version.as_ref())))
+        });
+        // The server's goes before.
+        mine.chain(of_server).collect()
+    }
+
     /// The projects of Modrinth's that the server or the friend has here, with their
     /// titles.
     pub fn projects(&self, place: Place) -> HashMap<String, String> {

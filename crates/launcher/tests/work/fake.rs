@@ -2,7 +2,7 @@
 //! wait or to fail at any point.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -11,7 +11,10 @@ use std::{
 
 use async_trait::async_trait;
 use mcsm_core::{
-    content::modrinth::{Page, Query},
+    content::{
+        There,
+        modrinth::{Page, Query},
+    },
     install::{Progress, Step as Stage},
 };
 use mcsm_launcher::{
@@ -25,7 +28,7 @@ use mcsm_launcher::{
     line::{Line, line},
     loaders::LoaderVersion,
     logs::Ran,
-    own::{Change, Done, List, Mine, New, Undo},
+    own::{At, Change, Done, List, Mine, New, Undo, Why},
     paths::Paths,
     play::Sizes,
     shown::{Base, Id, Shown},
@@ -227,6 +230,10 @@ pub struct Told {
     pub fits: Vec<Plan>,
     /// What the friend has of their own, for every server.
     pub mine: List,
+    /// The mod that something holds, so that it cannot be turned off.
+    pub held: Option<String>,
+    /// Why the next change is not taken back.
+    pub unback: Option<Why>,
     /// What they change waits for the end of a game.
     pub waits: bool,
     /// The loaders the games were made ready with.
@@ -236,6 +243,7 @@ pub struct Told {
 /// A mod of the friend's.
 pub fn my_mod(name: &str) -> Mine {
     Mine {
+        at: At::new(Place::Mod, name),
         place: Place::Mod,
         name: name.into(),
         title: name.into(),
@@ -500,13 +508,13 @@ impl Hands for Fake {
         // What is only looked at is no call.
         let call = match &change {
             Change::Look | Change::Follow => None,
-            Change::Turn(_, name, on) => Some(format!("turn {name} {on}")),
+            Change::Turn(at, on) => Some(format!("turn {} {on}", at.name())),
             Change::All(_, on) => Some(format!("all {on}")),
             Change::Put(_, files) => {
                 let names = files.iter().map(|new| new.name.clone());
                 Some(format!("put {}", names.collect::<Vec<_>>().join(" ")))
             }
-            Change::TakeOut(_, name) => Some(format!("out {name}")),
+            Change::TakeOut(at) => Some(format!("out {}", at.name())),
             Change::Back(_) => Some("back".into()),
         };
         if let Some(call) = call {
@@ -519,10 +527,15 @@ impl Hands for Fake {
             };
             let mine = &mut told.mine;
             match change {
-                Change::Look | Change::Follow | Change::Back(_) => {}
-                Change::Turn(_, name, on) => {
+                Change::Look | Change::Follow => {}
+                Change::Back(_) => {
+                    let refused = told.unback.take();
+                    done.refused
+                        .extend(refused.map(|why| ("a.jar".into(), why)));
+                }
+                Change::Turn(at, on) => {
                     let mut files = mine.files.iter_mut();
-                    files.find(|one| one.name == name).unwrap().on = on;
+                    files.find(|one| one.at == at).unwrap().on = on;
                 }
                 Change::All(place, on) => {
                     mine.all_off = if on { Vec::new() } else { vec![place] };
@@ -532,11 +545,14 @@ impl Hands for Fake {
                     mine.files.extend(done.put.clone());
                     done.undo = Some(Undo::default());
                 }
-                Change::TakeOut(_, name) => {
-                    mine.files.retain(|one| one.name != name);
-                    done.out = vec![name];
+                Change::TakeOut(at) => {
+                    mine.files.retain(|one| one.at != at);
+                    done.out = vec![at.name().into()];
                     done.undo = Some(Undo::default());
                 }
+            }
+            if !mine.all_off.is_empty() {
+                done.still_on.extend(told.held.clone());
             }
             mine.number += 1;
             done.list = mine.clone();
@@ -549,7 +565,7 @@ impl Hands for Fake {
         _: &Base,
         _: Place,
         wanted: &Wanted,
-        have: &HashSet<String>,
+        have: &HashMap<String, There>,
     ) -> Result<Got> {
         self.pass("fetch", &wanted.project).await?;
         let file = |name: &str| New {
@@ -560,7 +576,7 @@ impl Hands for Fake {
         };
         Ok(match wanted.project.as_str() {
             "nothing" => Got::Nothing,
-            "clash" => Got::Clash(have.iter().next().cloned().unwrap_or_default()),
+            "clash" => Got::Clash(have.keys().next().cloned().unwrap_or_default()),
             name => Got::Files(vec![file(name)], Box::new(())),
         })
     }

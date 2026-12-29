@@ -25,7 +25,7 @@ use mcsm_core::{
 use mcsm_launcher::{
     Result,
     fit::{Game, Job, OnBytes, Outside, fit, plan},
-    own::{Bad, Change, Done, Doubt, New, Why, change},
+    own::{At, Bad, Change, Done, Doubt, New, Why, change},
     paths::Paths,
     shown::Base,
 };
@@ -180,8 +180,19 @@ impl World {
         self.change(Change::Put(Place::Mod, vec![self.given(name, bytes)]))
     }
 
+    /// The very file of this name that is listed now.
+    fn at(&self, name: &str) -> At {
+        let list = self.change(Change::Look).list;
+        let mut files = list.files.into_iter();
+        files.find(|one| one.name == name).expect(name).at
+    }
+
     fn turn(&self, name: &str, on: bool) -> Done {
-        self.change(Change::Turn(Place::Mod, name.into(), on))
+        self.change(Change::Turn(self.at(name), on))
+    }
+
+    fn take_out(&self, name: &str) -> Done {
+        self.change(Change::TakeOut(self.at(name)))
     }
 
     fn all(&self, on: bool) -> Done {
@@ -316,7 +327,7 @@ fn packs_and_shaders_go_only_where_they_belong() {
     assert_eq!(world.names("resourcepacks"), ["a.zip"]);
     assert_eq!(world.names("shaderpacks"), ["s.zip"]);
     // They are turned off by their names, too.
-    world.change(Change::Turn(Place::Shader, "s.zip".into(), false));
+    world.turn("s.zip", false);
     assert_eq!(world.names("shaderpacks"), ["s.zip.disabled"]);
 }
 
@@ -392,7 +403,7 @@ fn what_is_taken_out_goes_to_the_bin_and_comes_back_once() {
     let bytes = fabric("a", "1");
     world.put("a.jar", &bytes);
     world.turn("a.jar", false);
-    let done = world.change(Change::TakeOut(Place::Mod, "a.jar".into()));
+    let done = world.take_out("a.jar");
     assert_eq!(done.said().unwrap(), "a of Fabric를 뺐습니다");
     assert!(done.list.files.is_empty() && world.names("mods").is_empty());
     assert_eq!(world.names("bin"), ["a.jar.disabled"]);
@@ -410,6 +421,7 @@ fn putting_in_is_taken_back_with_what_it_took_the_place_of() {
     world.put("map.jar", &old);
     world.put("other.jar", &fabric("other", "1"));
     let done = world.put("map-2.jar", &fabric("map", "2"));
+    assert_eq!(done.said().unwrap(), "map of Fabric를 새 파일로 바꿨습니다");
     assert_eq!(
         world.names("mods"),
         ["map-2.jar", "other.jar"],
@@ -448,7 +460,7 @@ fn while_a_game_runs_all_waits_for_its_end() {
     let done = world.turn("a.jar", false);
     assert!(done.waits);
     assert_eq!(states(&done), [("a.jar", false), ("b.jar", true)]);
-    let done = world.change(Change::TakeOut(Place::Mod, "b.jar".into()));
+    let done = world.take_out("b.jar");
     assert!(done.waits);
     assert_eq!(states(&done), [("a.jar", false)]);
     // A new file changes nothing that the game has open.
@@ -470,7 +482,7 @@ fn what_was_to_go_and_is_taken_back_in_the_game_never_goes() {
     let world = world();
     world.put("a.jar", &fabric("a", "1"));
     world.busy.store(true, Ordering::SeqCst);
-    let out = world.change(Change::TakeOut(Place::Mod, "a.jar".into()));
+    let out = world.take_out("a.jar");
     let done = world.change(Change::Back(out.undo.unwrap()));
     assert_eq!(states(&done), [("a.jar", true)]);
     world.busy.store(false, Ordering::SeqCst);
@@ -484,7 +496,7 @@ fn what_the_bin_does_not_take_stays_and_is_told() {
     let world = world();
     world.put("a.jar", &fabric("a", "1"));
     fs::remove_dir(world.temp.path().join("bin")).unwrap();
-    let done = world.change(Change::TakeOut(Place::Mod, "a.jar".into()));
+    let done = world.take_out("a.jar");
     assert_eq!(done.refused, [("a.jar".into(), Why::Bin)]);
     assert!(done.undo.is_none());
     assert_eq!(states(&done), [("a.jar", true)]);
@@ -507,9 +519,10 @@ async fn a_file_of_the_servers_is_neither_listed_nor_replaced_nor_turned() {
     assert_eq!(world.names("mods"), ["map (2).jar.disabled", "map.jar"]);
 
     // Neither by its name nor with all of the friend's.
-    world.turn("map.jar", false);
+    let theirs = At::new(Place::Mod, "map.jar");
+    world.change(Change::Turn(theirs.clone(), false));
     world.all(false);
-    world.change(Change::TakeOut(Place::Mod, "map.jar".into()));
+    world.change(Change::TakeOut(theirs));
     assert_eq!(fs::read(&laid).unwrap(), servers);
     assert!(world.names("bin").is_empty());
 
@@ -536,7 +549,7 @@ async fn the_friends_own_stays_when_the_server_changes_its_files() {
     assert_eq!(there, ["mine.jar", "same.jar.disabled", "theirs.jar"]);
 
     // It can be taken out as any other, though the app turned it off.
-    let done = world.change(Change::TakeOut(Place::Mod, "same.jar".into()));
+    let done = world.take_out("same.jar");
     assert_eq!(states(&done), [("mine.jar", true)]);
     assert_eq!(world.names("bin"), ["same.jar.disabled"]);
     world.server_has(&[]).await;
@@ -628,4 +641,183 @@ async fn ones_own_that_is_off_does_not_hold_off_what_the_server_brings() {
     assert_eq!(fs::read(laid).unwrap(), servers);
     let done = world.change(Change::Look);
     assert_eq!(states(&done), [("map.jar", false)]);
+}
+
+/// Of these bytes, as Modrinth has them, and what came because it is needed.
+fn known(world: &World, name: &str, bytes: &[u8], along: bool) -> New {
+    let version = version(name, &["fabric"], &["1.21.1"], bytes);
+    New {
+        known: Some((name.into(), name.into(), version)),
+        along,
+        ..world.given(&format!("{name}.jar"), bytes)
+    }
+}
+
+#[test]
+fn what_does_not_fit_or_only_comes_along_takes_the_place_of_nothing() {
+    let world = world();
+    world.put("map.jar", &fabric("map", "1"));
+    // For servers alone: the one that works stays on.
+    let json = r#"{"schemaVersion":1,"id":"map","version":"2","environment":"server"}"#;
+    let done = world.put("map-s.jar", &zipped(&[("fabric.mod.json", json)]));
+    assert_eq!(done.put[0].bad, Some(Bad::ServerOnly));
+    assert_eq!(world.names("mods"), ["map-s.jar.disabled", "map.jar"]);
+    // For another game nobody knows, so not both are on.
+    let bytes = fabric("map", "3");
+    let mut new = known(&world, "map-3", &bytes, false);
+    new.known.as_mut().unwrap().2.games = vec!["1.20".into()];
+    let done = world.change(Change::Put(Place::Mod, vec![new]));
+    assert_eq!((done.put[0].on, done.over.len()), (false, 0));
+    let there = ["map-3.jar.disabled", "map-s.jar.disabled", "map.jar"];
+    assert_eq!(world.names("mods"), there);
+    // Needed by another, which does with the one that is there.
+    let (app, map) = (fabric("app", "1"), fabric("map", "4"));
+    let files = vec![
+        known(&world, "app", &app, false),
+        known(&world, "map-4", &map, true),
+    ];
+    let done = world.change(Change::Put(Place::Mod, files));
+    assert_eq!((done.put.len(), done.along.len()), (1, 0));
+    assert!(world.names("bin").is_empty());
+    assert!(!world.names("mods").contains(&"map-4.jar".to_string()));
+}
+
+#[test]
+fn what_needs_one_another_goes_in_as_a_whole_or_not_at_all() {
+    let world = world();
+    let (app, lib) = (fabric("app", "1"), fabric("lib", "1"));
+    let files = || {
+        vec![
+            known(&world, "app", &app, false),
+            known(&world, "lib", &lib, true),
+        ]
+    };
+    for broken in [&b"no zip"[..], &forge("lib")] {
+        let files = files();
+        fs::write(&files[1].file, broken).unwrap();
+        let done = world.change(Change::Put(Place::Mod, files));
+        assert_eq!(done.refused.len(), 1);
+        assert!(done.said().unwrap().starts_with("lib.jar: "));
+        assert!(done.undo.is_none() && done.list.files.is_empty());
+        assert!(world.names("mods").is_empty());
+    }
+    let done = world.change(Change::Put(Place::Mod, files()));
+    assert_eq!(world.names("mods"), ["app.jar", "lib.jar"]);
+    world.change(Change::Back(done.undo.unwrap()));
+    assert!(world.names("mods").is_empty());
+}
+
+#[test]
+fn a_mod_that_is_needed_and_off_is_turned_on() {
+    let world = world();
+    let lib = fabric("lib", "1");
+    world.put("lib.jar", &lib);
+    world.turn("lib.jar", false);
+    let app = fabric("app", "1");
+    let files = vec![
+        known(&world, "app", &app, false),
+        known(&world, "lib", &lib, true),
+    ];
+    let done = world.change(Change::Put(Place::Mod, files));
+    assert_eq!(world.names("mods"), ["app.jar", "lib.jar"]);
+    world.change(Change::Back(done.undo.unwrap()));
+    assert_eq!(world.names("mods"), ["lib.jar.disabled"]);
+}
+
+/// The file of this name goes elsewhere, and another comes in its place.
+fn exchange(world: &World, name: &str) -> Vec<u8> {
+    let there = world.game.folder.join("mods").join(name);
+    fs::remove_file(&there).unwrap();
+    let other = fabric("other", "the friend's");
+    fs::write(&there, &other).unwrap();
+    other
+}
+
+#[test]
+fn what_waits_is_done_to_the_very_file_and_to_no_other() {
+    for turns in [false, true] {
+        let world = world();
+        world.put("a.jar", &fabric("a", "1"));
+        world.busy.store(true, Ordering::SeqCst);
+        let done = match turns {
+            true => world.turn("a.jar", false),
+            false => world.take_out("a.jar"),
+        };
+        assert!(done.waits);
+        let other = exchange(&world, "a.jar");
+        world.busy.store(false, Ordering::SeqCst);
+        let done = world.change(Change::Look);
+        assert_eq!(done.refused, [("a.jar".into(), Why::Changed)]);
+        let there = world.game.folder.join("mods/a.jar");
+        assert_eq!(fs::read(there).unwrap(), other);
+        assert!(world.names("bin").is_empty());
+        assert!(world.change(Change::Look).refused.is_empty(), "told once");
+    }
+}
+
+#[test]
+fn what_was_seen_and_is_another_by_now_is_left_alone() {
+    let world = world();
+    let done = world.put("a.jar", &fabric("a", "1"));
+    let at = world.at("a.jar");
+    exchange(&world, "a.jar");
+    for asked in [
+        Change::Turn(at.clone(), false),
+        Change::TakeOut(at),
+        Change::Back(done.undo.unwrap()),
+    ] {
+        let done = world.change(asked);
+        assert_eq!(done.refused, [("a.jar".into(), Why::Changed)]);
+    }
+    assert_eq!(world.names("mods"), ["a.jar"]);
+}
+
+#[test]
+fn an_enabled_file_and_its_twin_are_two() {
+    let world = world();
+    world.put("a.jar", &fabric("a", "1"));
+    let mods = world.game.folder.join("mods");
+    // The very same but for its name.
+    let twin = mods.join("a.jar.disabled");
+    fs::copy(mods.join("a.jar"), &twin).unwrap();
+    let done = world.change(Change::Look);
+    assert_eq!(states(&done), [("a.jar", true), ("a.jar", false)]);
+    let (on, off) = (done.list.files[0].at.clone(), done.list.files[1].at.clone());
+    // Neither takes the name of the other.
+    for asked in [Change::Turn(off.clone(), true), Change::Turn(on, false)] {
+        let done = world.change(asked);
+        assert_eq!(done.refused, [("a.jar".into(), Why::There)]);
+        assert_eq!(world.names("mods"), ["a.jar", "a.jar.disabled"]);
+    }
+    world.change(Change::TakeOut(off));
+    assert_eq!(world.names("mods"), ["a.jar"]);
+    assert_eq!(world.names("bin"), ["a.jar.disabled"]);
+}
+
+#[test]
+fn a_change_that_is_refused_leaves_the_last_to_be_taken_back() {
+    let world = world();
+    world.put("a.jar", &fabric("a", "1"));
+    let undo = world.take_out("a.jar").undo.unwrap();
+    assert!(world.put("b.jar", b"no zip").undo.is_none());
+    world.change(Change::TakeOut(At::new(Place::Mod, "c.jar")));
+    let done = world.change(Change::Back(undo));
+    assert!(done.refused.is_empty(), "{:?}", done.refused);
+    assert_eq!(world.names("mods"), ["a.jar"]);
+}
+
+#[test]
+fn a_mod_that_something_holds_is_told_as_one_that_is_on() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let world = world();
+    world.put("a.jar", &fabric("a", "1"));
+    world.put("b.jar", &fabric("b", "1"));
+    let held = world.game.folder.join("mods/a.jar");
+    // Whoever has it so lets nobody rename it.
+    let holds = fs::OpenOptions::new().read(true).share_mode(1).open(held);
+    let done = world.all(false);
+    assert_eq!(done.still_on, ["a.jar"]);
+    drop(holds);
+    assert!(world.change(Change::Look).still_on.is_empty());
+    assert_eq!(world.names("mods"), ["a.jar.disabled", "b.jar.disabled"]);
 }

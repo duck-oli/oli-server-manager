@@ -37,7 +37,7 @@ use crate::{
     fit::{Ask, Plan, Web},
     hands::lock,
     line::{Act, Big, with},
-    own::{Bad, Doubt, List, Mine, Project},
+    own::{At, Bad, Doubt, List, Mine, Project},
     shown::{
         Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Playing,
         Shown, Stage, Step, Update,
@@ -59,17 +59,20 @@ pub struct Demo {
 
 /// A file of the friend's own.
 fn mine(title: &str, number: &str, slug: Option<&str>, on: bool, bad: Option<Bad>) -> Mine {
+    let name = match title.ends_with(".jar") {
+        true => title.into(),
+        false => format!("{title}.jar"),
+    };
     Mine {
+        at: At::new(Place::Mod, &name),
         place: Place::Mod,
-        name: match title.ends_with(".jar") {
-            true => title.into(),
-            false => format!("{title}.jar"),
-        },
+        name,
         title: title.into(),
         number: Some(number.into()),
         project: slug.map(|slug| Project {
             id: slug.into(),
             slug: slug.into(),
+            version: None,
         }),
         on,
         bad,
@@ -851,10 +854,10 @@ impl Desk for Demo {
         });
     }
 
-    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool) {
+    fn turn_mine(&self, id: &Id, at: &At, on: bool) {
         self.of(id, |of| {
             let mut files = of.mine.files.iter_mut();
-            if let Some(one) = files.find(|one| one.place == place && one.name == name) {
+            if let Some(one) = files.find(|one| one.at == *at) {
                 one.on = on;
             }
         });
@@ -883,6 +886,7 @@ impl Desk for Demo {
         let said = format!("{} 넣었습니다", with(&names.join(", "), "을", "를"));
         let number = self.change_mine(id, &said, |mine| {
             mine.extend(names.iter().map(|name| Mine {
+                at: At::new(place, name),
                 place,
                 name: name.clone(),
                 number: None,
@@ -902,29 +906,25 @@ impl Desk for Demo {
         });
     }
 
-    fn take_out_mine(&self, id: &Id, place: Place, name: &str) {
+    fn take_out_mine(&self, id: &Id, at: &At) {
         let title = {
             let shown = self.shown.borrow();
-            let mut files = shown
-                .of
-                .get(id)
-                .into_iter()
-                .flat_map(|of| of.mine.of(place));
-            files
-                .find(|one| one.name == name)
-                .map(|one| one.title.clone())
+            let mut files = shown.of.get(id).into_iter().flat_map(|of| &of.mine.files);
+            files.find(|one| one.at == *at).map(|one| one.title.clone())
         };
         let said = format!("{} 뺐습니다", with(&title.unwrap_or_default(), "을", "를"));
         self.change_mine(id, &said, |mine| {
-            mine.retain(|one| one.place != place || one.name != name);
+            mine.retain(|one| one.at != *at);
         });
     }
 
-    fn take_back(&self, number: u64) {
+    async fn take_back(&self, number: u64) -> bool {
         let before = lock(&self.before).take_if(|(of, ..)| *of == number);
-        if let Some((_, id, list)) = before {
-            self.of(&id, |of| of.mine = list);
-        }
+        let Some((_, id, list)) = before else {
+            return false;
+        };
+        self.of(&id, |of| of.mine = list);
+        true
     }
 
     fn set_memory(&self, id: &Id, mb: Option<u32>) {

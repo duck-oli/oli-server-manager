@@ -60,6 +60,9 @@ struct Row {
     title: String,
     /// The name of its file.
     name: String,
+    /// By this its parts are told apart: of two files that have one name while they are
+    /// on the second has another.
+    key: String,
     said: String,
     /// It says what the friend has to do.
     warns: bool,
@@ -87,6 +90,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
         plan.is_some_and(|plan| plan.by_hand.iter().any(|web| web.sha512 == file.sha512))
     };
     // What the friend put in is known also before the list of the server is.
+    let mut names = HashSet::new();
     let mine = of.mine.of(place).map(|one| {
         let from = match one.project {
             Some(_) => "Modrinth",
@@ -96,6 +100,10 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
         Row {
             title: one.title.clone(),
             name: one.name.clone(),
+            key: match names.insert(&one.name) {
+                true => one.name.clone(),
+                false => format!("{}-off", one.name),
+            },
             warns: reason.is_some(),
             said: reason.unwrap_or_else(|| match &one.number {
                 Some(number) => format!("{number}, {from}"),
@@ -133,6 +141,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
             on: (!file.must).then(|| !of.own.is_off(place, &file.name)),
             title: file.title.clone(),
             name: file.name.clone(),
+            key: file.name.clone(),
             mine: None,
         }
     });
@@ -362,6 +371,7 @@ impl Shell {
         let Row {
             title,
             name,
+            key,
             said: says,
             warns,
             is_new,
@@ -390,10 +400,10 @@ impl Shell {
                 Some(_) => "mine",
                 None => "content",
             };
-            let own = mine.as_ref().map(|one| one.place);
+            let own = mine.as_ref().map(|one| one.at.clone());
             let place = list.of.as_ref().map(|(_, place)| *place);
             switch(
-                SharedString::from(format!("{of}-on-{name}")),
+                SharedString::from(format!("{of}-on-{key}")),
                 format!("{title} 켜기"),
                 on,
             )
@@ -401,8 +411,8 @@ impl Shell {
             .tab_stop(cursor)
             .on_change(move |on, _, cx| {
                 let desk = launcher.read(cx).desk();
-                match (own, place) {
-                    (Some(place), _) => desk.turn_mine(&id, place, &name, on),
+                match (&own, place) {
+                    (Some(at), _) => desk.turn_mine(&id, at, on),
                     (None, Some(place)) => desk.turn(&id, place, &name, on),
                     _ => {}
                 }
@@ -416,7 +426,7 @@ impl Shell {
             let (drawn, opens) = (below.clone(), below.clone());
             let (id, one) = (id.clone(), one.clone());
             let button = icon_button(
-                SharedString::from(format!("mine-menu-{}", one.name)),
+                SharedString::from(format!("mine-menu-{key}")),
                 IconName::Ellipsis,
                 &format!("{title} 메뉴"),
             )
@@ -588,7 +598,7 @@ impl Shell {
             match &row.mine {
                 None => desk.turn(&id, place, &row.name, !on),
                 Some(one) if one.bad.is_none() && !rests => {
-                    desk.turn_mine(&id, place, &row.name, !on);
+                    desk.turn_mine(&id, &one.at, !on);
                 }
                 Some(_) => {}
             }
@@ -626,9 +636,9 @@ impl Shell {
             menu = menu.entry(see).split();
         }
         let (launcher, id) = (self.launcher.clone(), id.clone());
-        let (place, name) = (one.place, one.name.clone());
+        let at_file = one.at.clone();
         let out = menu_entry("mine-out", "빼기", IconName::Trash, move |_, cx| {
-            launcher.read(cx).desk().take_out_mine(&id, place, &name);
+            launcher.read(cx).desk().take_out_mine(&id, &at_file);
         });
         menu.entry(out.danger()).open(at, window, cx);
     }

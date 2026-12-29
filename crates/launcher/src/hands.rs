@@ -4,7 +4,7 @@
 
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -14,7 +14,7 @@ use std::{
 use async_trait::async_trait;
 use mcsm_core::{
     content::{
-        Chosen, Fit, Sha512, choose_for_player,
+        Chosen, Fit, Sha512, There, choose_for_player,
         icons::Icons,
         modrinth::{Modrinth, Page, Query, Version},
         sha512_of, within,
@@ -68,6 +68,8 @@ const LISTS: &str = "lists";
 pub struct Site {
     pub id: Id,
     pub own: Own,
+    /// The folders of the games of all other servers.
+    pub others: Vec<PathBuf>,
 }
 
 /// The way from the game to its server.
@@ -205,7 +207,7 @@ pub trait Hands: Send + Sync + 'static {
         base: &Base,
         place: Place,
         project: &Wanted,
-        have: &HashSet<String>,
+        have: &HashMap<String, There>,
     ) -> Result<Got>;
     async fn search(&self, query: &Query) -> mcsm_core::Result<Page>;
     /// A picture of what was found.
@@ -284,43 +286,44 @@ impl Real {
         Ok(game)
     }
 
+    /// The game, unless its folder ends in one that is not its own, wherever a link leads.
+    async fn own_game(&self, site: &Site) -> Result<Game> {
+        let game = self.game(site)?;
+        let not = site.others.iter().chain(&self.minecraft).cloned();
+        let (not, folder) = (not.collect::<Vec<_>>(), game.folder.clone());
+        let is_taken = blocking(move || not.iter().any(|other| is_in(&folder, other)));
+        match is_taken.await {
+            Some(false) => Ok(game),
+            _ => Err(Error::FolderTaken),
+        }
+    }
+
     /// Which versions of Modrinth's the files are, by their hashes. Those of which it
     /// says nothing are left as they are.
-    async fn recognise(&self, place: Place, mut files: Vec<New>) -> Vec<New> {
-        let paths: Vec<Option<PathBuf>> = files
-            .iter()
-            .map(|new| {
-                let is_asked = new.known.is_none() && own::is_named_as(place, &new.name);
-                is_asked.then(|| new.file.clone())
-            })
-            .collect();
-        let hashes = blocking(move || {
-            let hash = |path: Option<PathBuf>| sha512_of(&path?).ok();
-            paths.into_iter().map(hash).collect::<Vec<_>>()
-        });
-        let hashes = hashes.await.unwrap_or_default();
-        let asked: Vec<Sha512> = hashes.iter().flatten().copied().collect();
-        if asked.is_empty() {
-            return files;
+    async fn recognise(&self, mut files: Vec<(New, Sha512)>) -> Vec<New> {
+        let asked: Vec<Sha512> = files.iter().map(|(_, sha512)| *sha512).collect();
+        let mut versions = HashMap::new();
+        if !asked.is_empty() {
+            let found = within(self.modrinth.by_hashes(&asked)).await;
+            versions = found.unwrap_or_default();
         }
-        let versions = within(self.modrinth.by_hashes(&asked)).await;
-        let versions = versions.unwrap_or_default();
         let ids: Vec<String> = versions.values().map(|one| one.project.clone()).collect();
-        if ids.is_empty() {
-            return files;
+        let mut projects = Vec::new();
+        if !ids.is_empty() {
+            let found = within(self.modrinth.projects(&ids)).await;
+            projects = found.unwrap_or_default();
         }
-        let projects = within(self.modrinth.projects(&ids)).await;
-        let projects = projects.unwrap_or_default();
-        for (new, sha512) in files.iter_mut().zip(hashes) {
-            let version = sha512.and_then(|sha512| versions.get(&sha512));
-            let Some(version) = version else { continue };
+        for (new, sha512) in &mut files {
+            let Some(version) = versions.get(sha512) else {
+                continue;
+            };
             let project = projects.iter().find(|one| one.id == version.project);
             new.known = project.map(|project| {
                 let (title, slug) = (project.title.clone(), project.slug.clone());
                 (title, slug, version.clone())
             });
         }
-        files
+        files.into_iter().map(|(new, _)| new).collect()
     }
 
     async fn download(&self, version: &Version, to: &Path) -> Result<()> {
@@ -342,6 +345,7 @@ impl Real {
         let site = Site {
             id: id.clone(),
             own: Own::default(),
+            others: Vec::new(),
         };
         let name = self.game(&site).ok()?.name;
         Some(self.paths.state.join(LISTS).join(format!("{name}.json")))
@@ -358,6 +362,11 @@ fn whose(id: &Id) -> String {
 /// Whether one of two folders is the other or in it, however they are written. Waits for
 /// the disk.
 pub fn overlap(one: &Path, other: &Path) -> bool {
+    is_in(one, other) || is_in(other, one)
+}
+
+/// Whether a folder is the other or in it.
+fn is_in(one: &Path, other: &Path) -> bool {
     let names = |path: &Path| -> Vec<String> {
         // Of one that is not there yet that counts which it comes into.
         let whole = path.ancestors().find_map(|there| {
@@ -370,7 +379,7 @@ pub fn overlap(one: &Path, other: &Path) -> bool {
         names.collect()
     };
     let (one, other) = (names(one), names(other));
-    one.starts_with(&other) || other.starts_with(&one)
+    !other.is_empty() && one.starts_with(&other)
 }
 
 /// Two folders of this PC, as Windows compares names.
@@ -516,7 +525,7 @@ impl Hands for Real {
     }
 
     async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan> {
-        fit::plan(&self.game(site)?, pack).await
+        fit::plan(&self.own_game(site).await?, pack).await
     }
 
     async fn fit(
@@ -526,7 +535,7 @@ impl Hands for Real {
         plan: Plan,
         job: &fit::Job,
     ) -> Result<fit::Fitted> {
-        fit::fit(&self.game(site)?, pack, plan, job).await
+        fit::fit(&self.own_game(site).await?, pack, plan, job).await
     }
 
     async fn take(&self, site: &Site, pack: &Pack, from: &Path) -> Result<bool> {
@@ -581,7 +590,7 @@ impl Hands for Real {
         tx: UnboundedSender<Progress>,
         cancel: &CancellationToken,
     ) -> Result<Set> {
-        let (folder, jvm) = (self.folder(site), options(&site.own));
+        let (folder, jvm) = (self.own_game(site).await?.folder, options(&site.own));
         let wish = wish(server, pack, &folder, &site.own, jvm.as_deref());
         let ready = self.play.game(&wish, loader, tx, cancel).await?;
         Ok(Set(Box::new(ready)))
@@ -626,14 +635,42 @@ impl Hands for Real {
         pack: Option<Arc<Pack>>,
         change: Change,
     ) -> Result<Done> {
-        let game = self.game(site)?;
+        let game = self.own_game(site).await?;
+        let mut refused = Vec::new();
+        // The copies are there until they are put in.
+        let mut _folder = None;
         let change = match change {
-            Change::Put(place, files) => Change::Put(place, self.recognise(place, files).await),
+            // What was fetched is a copy already, and known.
+            Change::Put(place, files) if files.iter().any(|new| new.known.is_none()) => {
+                let mut into = tempfile::Builder::new();
+                let folder = into.prefix("own-").tempdir_in(&self.paths.tmp);
+                let folder = folder.map_err(fit::failed(&self.paths.tmp))?;
+                let to = folder.path().to_path_buf();
+                _folder = Some(folder);
+                let looked = blocking(move || {
+                    let looked = files.into_iter().map(|new| {
+                        let name = new.name.clone();
+                        own::staged(place, &new, &to).map_err(|why| (name, why))
+                    });
+                    looked.collect::<Vec<_>>()
+                });
+                let mut good = Vec::new();
+                for one in looked.await.ok_or(Error::Closed)? {
+                    match one {
+                        Ok(one) => good.push(one),
+                        Err(why) => refused.push(why),
+                    }
+                }
+                Change::Put(place, self.recognise(good).await)
+            }
             change => change,
         };
-        // What the friend does is not to wait for files that are being fetched.
         let turn = match change {
-            Change::Follow => Some(fit::turn(&game.folder).await),
+            // These come once nobody else works in the folder.
+            Change::Follow | Change::Put(..) | Change::Back(_) => {
+                Some(fit::turn(&game.folder).await)
+            }
+            // What else the friend does is not to wait for files that are being fetched.
             _ => fit::turn_now(&game.folder),
         };
         let done = blocking(move || {
@@ -643,7 +680,9 @@ impl Hands for Real {
             drop(turn);
             done
         });
-        done.await.unwrap_or(Err(Error::Closed))
+        let mut done = done.await.unwrap_or(Err(Error::Closed))?;
+        done.refused.splice(0..0, refused);
+        Ok(done)
     }
 
     async fn fetch(
@@ -651,7 +690,7 @@ impl Hands for Real {
         base: &Base,
         place: Place,
         project: &Wanted,
-        have: &HashSet<String>,
+        have: &HashMap<String, There>,
     ) -> Result<Got> {
         let fit: Fit = own::fit_of(place, base);
         let Wanted {
@@ -659,7 +698,7 @@ impl Hands for Real {
             slug,
             title,
         } = project;
-        let chosen = choose_for_player(&self.modrinth, &fit, project, title, have).await?;
+        let chosen = choose_for_player(&self.modrinth, &fit, place, (project, title), have).await?;
         let versions = match chosen {
             Chosen::These(versions) => versions,
             Chosen::Nothing => return Ok(Got::Nothing),
@@ -707,11 +746,11 @@ impl Hands for Real {
     }
 
     async fn to_bin(&self, site: &Site) -> Result<()> {
-        fit::take_away(&self.game(site)?, to_bin).await
+        fit::take_away(&self.own_game(site).await?, to_bin).await
     }
 
     async fn can_hold(&self, folder: &Path) -> Moved {
-        let folder = folder.to_path_buf();
+        let (folder, minecraft) = (folder.to_path_buf(), self.minecraft.clone());
         let can = move || {
             // A whole drive is no folder that could be sent to the Recycle Bin.
             let is_one = folder.is_absolute()
@@ -719,6 +758,9 @@ impl Hands for Real {
                 && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
             if !is_one {
                 return Moved::No;
+            }
+            if minecraft.is_some_and(|theirs| is_in(&folder, &theirs)) {
+                return Moved::Closed;
             }
             match std::fs::read_dir(&folder).map(|mut found| found.next().is_none()) {
                 Ok(false) => Moved::No,

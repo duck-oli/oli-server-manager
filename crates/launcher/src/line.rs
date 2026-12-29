@@ -481,6 +481,9 @@ impl At<'_> {
                     failed(text).named(name).acts([Act::OpenFolder])
                 }
                 Failed::Folder => failed("이 폴더 이름으로는 게임을 켤 수 없습니다".into()),
+                Failed::FolderTaken => {
+                    failed("이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요".into())
+                }
                 Failed::TooLong => {
                     failed("게임에 넘길 내용이 너무 깁니다. JVM 옵션을 줄여 주세요".into())
                 }

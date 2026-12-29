@@ -1,16 +1,17 @@
 //! What a project of Modrinth's takes to be put into the game of one player, asked of a
 //! service on this computer.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use mcsm_core::{
-    content::{Chosen, Fit, Kind, Sha512, choose_for_player, modrinth::Modrinth},
+    content::{Chosen, Fit, Kind, Sha512, There, choose_for_player, modrinth::Modrinth},
     http::Http,
     paths::Paths,
 };
+use mcsm_link::Place;
 use serde_json::{Value, json};
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path},
 };
 
@@ -65,13 +66,38 @@ impl World {
     }
 
     async fn choose(&self, have: &[&str]) -> Chosen {
+        let have = have.iter().map(|one| (*one, There::default()));
+        self.choose_as(Place::Mod, have.collect()).await
+    }
+
+    /// The versions that can be asked for by their numbers.
+    async fn knows(&self, versions: Vec<Value>) {
+        Mock::given(method("GET"))
+            .and(path("/v2/versions"))
+            .respond_with(move |request: &Request| {
+                let mut pairs = request.url.query_pairs();
+                let ids = pairs.find(|(name, _)| name == "ids").unwrap().1;
+                let ids: Vec<String> = serde_json::from_str(&ids).unwrap();
+                let mut found = versions.clone();
+                found.retain(|one| ids.iter().any(|id| one["id"] == **id));
+                ResponseTemplate::new(200).set_body_json(found)
+            })
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn choose_as(&self, place: Place, have: Vec<(&str, There)>) -> Chosen {
         let fit = Fit {
             kind: Kind::Mod,
             loaders: vec!["fabric"],
             game: "1.21.1".into(),
         };
-        let have: HashSet<String> = have.iter().map(|one| one.to_string()).collect();
-        let chosen = choose_for_player(&self.modrinth, &fit, "map00000", "Map", &have);
+        let have = have
+            .into_iter()
+            .map(|(one, there)| (one.to_string(), there));
+        let have: HashMap<String, There> = have.collect();
+        let asked = ("map00000", "Map");
+        let chosen = choose_for_player(&self.modrinth, &fit, place, asked, &have);
         chosen.await.unwrap()
     }
 }
@@ -149,4 +175,108 @@ async fn what_does_not_go_with_a_mod_that_is_there_is_told() {
     let clash = Chosen::Clash("old00000".into());
     assert_eq!(world.choose(&["old00000"]).await, clash);
     assert_eq!(names(world.choose(&[]).await).len(), 1);
+}
+
+/// A need of a certain version, with its project or without.
+fn need_version(project: Option<&str>, version: &str) -> Value {
+    let mut need = need("", "required");
+    need["project_id"] = json!(project);
+    need["version_id"] = json!(version);
+    need
+}
+
+/// The library as it was on that day of January.
+fn library(id: &str, day: u8) -> Value {
+    let mut version = version("lib00000", id, EITHER, json!([]));
+    version["date_published"] = json!(format!("2026-01-{day:02}T00:00:00Z"));
+    version
+}
+
+/// A library of three versions, and a mod that needs what is given.
+async fn with_library(needs: Value) -> World {
+    let world = world().await;
+    let map = version("map00000", "vmap0001", EITHER, needs);
+    world.has("map00000", vec![map]).await;
+    let all = [("vlib0003", 3), ("vlib0002", 2), ("vlib0001", 1)];
+    let all: Vec<Value> = all.map(|(id, day)| library(id, day)).into();
+    world.has("lib00000", all.clone()).await;
+    world.knows(all).await;
+    world.answer("/v2/projects", json!([])).await;
+    world
+}
+
+fn ids(chosen: Chosen) -> Vec<String> {
+    let Chosen::These(versions) = chosen else {
+        panic!("{chosen:?}");
+    };
+    versions.into_iter().map(|(_, one)| one.id).collect()
+}
+
+#[tokio::test]
+async fn what_is_named_only_by_its_version_is_looked_up() {
+    let world = with_library(json!([need_version(None, "vlib0002")])).await;
+    assert_eq!(ids(world.choose(&[]).await), ["vmap0001", "vlib0002"]);
+    assert_eq!(ids(world.choose(&["lib00000"]).await), ["vmap0001"]);
+    let world = with_library(json!([need_version(None, "vlib0009")])).await;
+    assert_eq!(world.choose(&[]).await, Chosen::Nothing, "nobody knows it");
+}
+
+#[tokio::test]
+async fn a_version_that_is_no_longer_there_may_be_another() {
+    let needs = json!([need_version(Some("lib00000"), "vlib0009")]);
+    let world = with_library(needs).await;
+    assert_eq!(ids(world.choose(&[]).await), ["vmap0001", "vlib0003"]);
+}
+
+#[tokio::test]
+async fn one_that_is_there_and_older_than_what_is_needed_does_not_do() {
+    let needs = json!([need_version(Some("lib00000"), "vlib0002")]);
+    let world = with_library(needs).await;
+    let choose = |version: &str, gives_way| {
+        let version = Some(version.to_string());
+        let there = There { version, gives_way };
+        world.choose_as(Place::Mod, vec![("lib00000", there)])
+    };
+    let clash = Chosen::Clash("lib00000".into());
+    assert_eq!(choose("vlib0001", false).await, clash);
+    assert_eq!(
+        ids(choose("vlib0001", true).await),
+        ["vmap0001", "vlib0002"]
+    );
+    for does in ["vlib0002", "vlib0003"] {
+        assert_eq!(ids(choose(does, false).await), ["vmap0001"], "{does}");
+    }
+}
+
+#[tokio::test]
+async fn of_two_versions_that_are_needed_the_newer_comes() {
+    let needs = json!([
+        need_version(Some("lib00000"), "vlib0001"),
+        need_version(Some("lib00000"), "vlib0002"),
+    ]);
+    let world = with_library(needs).await;
+    assert_eq!(ids(world.choose(&[]).await), ["vmap0001", "vlib0002"]);
+}
+
+#[tokio::test]
+async fn what_goes_on_without_end_is_not_put_in_at_all() {
+    let world = world().await;
+    let id = |at: usize| match at {
+        0 => "map00000".to_string(),
+        at => format!("lib{at:05}"),
+    };
+    for at in 0..=100 {
+        let needs = json!([need(&id(at + 1), "required")]);
+        let one = version(&id(at), &format!("v{at:07}"), EITHER, needs);
+        world.has(&id(at), vec![one]).await;
+    }
+    world.answer("/v2/projects", json!([])).await;
+    assert_eq!(world.choose(&[]).await, Chosen::Nothing);
+}
+
+#[tokio::test]
+async fn what_a_shader_needs_is_not_looked_for_among_shaders() {
+    let world = with_library(json!([need("gone0000", "required")])).await;
+    let chosen = world.choose_as(Place::Shader, Vec::new()).await;
+    assert_eq!(ids(chosen), ["vmap0001"]);
 }

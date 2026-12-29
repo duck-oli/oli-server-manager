@@ -41,7 +41,7 @@ pub(crate) use list::{Mods, Running, written};
 use change::{Before, Next};
 pub use list::{any_fits, within};
 pub use own::{Looked, Own, read_file};
-pub use player::{Chosen, choose_for_player};
+pub use player::{Chosen, There, choose_for_player};
 
 use crate::packs::PackNote;
 
@@ -903,21 +903,8 @@ impl Contents {
         self.modrinth.versions_of_any_game(project, &fit).await
     }
 
-    /// The versions of a project that fit, newest first.
-    pub(crate) async fn versions_for(
-        &self,
-        project: &str,
-        fit: &Fit,
-    ) -> crate::Result<Vec<Version>> {
-        list::within(self.modrinth.versions(project, fit)).await
-    }
-
-    /// What Modrinth says of these projects, as far as it has them.
-    pub(crate) async fn projects_named(
-        &self,
-        ids: &[String],
-    ) -> crate::Result<Vec<modrinth::Project>> {
-        list::within(self.modrinth.projects(ids)).await
+    pub(crate) fn modrinth(&self) -> &modrinth::Modrinth {
+        &self.modrinth
     }
 
     /// These versions of Modrinth's, as far as it has them.

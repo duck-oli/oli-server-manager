@@ -781,7 +781,7 @@ impl Contents {
     }
 
     /// The projects of what waits to be put in of this kind.
-    pub(super) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
+    pub(crate) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
         let held = self.held(id);
         let next = self.read_next(id, &held);
         let steps = next.filter(|next| next.noting.is_none());

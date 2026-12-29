@@ -7,12 +7,14 @@
 //! are off at once, which of them the app holds off though the friend has them on, where
 //! a file came from, and what is still to be done.
 //!
-//! What the friend changes is noted first, and the folder follows as soon as nothing
-//! works in it and no game runs from it ([`apply`]): one rule for all of it. Nothing ever
-//! goes over a file that is there, and what is taken out goes to the Recycle Bin.
+//! What the friend changes is noted first, for the very file it was asked for, and the
+//! folder follows as soon as nothing works in it and no game runs from it ([`follow`]):
+//! one rule for all of it. Whatever breaks off is gone on with the next time. Nothing
+//! ever goes over a file that is there, and what is taken out goes to the Recycle Bin.
 
 use std::{
     collections::{HashMap, HashSet},
+    fs::Metadata,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
@@ -24,7 +26,7 @@ use std::{
 use mcsm_core::{
     Error as CoreError,
     content::{
-        Fit, Kind, any_fits,
+        Fit, Kind, Sha512, any_fits,
         facts::{Facts, facts_of},
         modrinth::Version,
         read_file, sha512_of,
@@ -66,6 +68,7 @@ static LISTS: AtomicU64 = AtomicU64::new(0);
 /// A file of the friend's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mine {
+    pub at: At,
     pub place: Place,
     /// As it is called while it is on.
     pub name: String,
@@ -84,6 +87,41 @@ pub struct Mine {
 pub struct Project {
     pub id: String,
     pub slug: String,
+    /// The number of its version.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// One very file: what is asked for it is done to no other that has its name by then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct At {
+    place: Place,
+    /// As it is called while it is on.
+    name: String,
+    /// It is called as one that is off.
+    off: bool,
+    stamp: Stamp,
+}
+
+impl At {
+    /// A file as `--demo` and tests tell of it.
+    pub fn new(place: Place, name: &str) -> At {
+        At {
+            place,
+            name: name.into(),
+            off: false,
+            stamp: Stamp::default(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether that is the file, on or off.
+    fn is_of(&self, place: Place, name: &str, stamp: Stamp) -> bool {
+        self.place == place && self.stamp == stamp && key(&self.name) == key(name)
+    }
 }
 
 /// Why a file cannot be used on this server. It is off while that is so.
@@ -177,10 +215,10 @@ pub enum Change {
     Look,
     /// The same, once nobody else works in the folder.
     Follow,
-    Turn(Place, String, bool),
+    Turn(At, bool),
     All(Place, bool),
     Put(Place, Vec<New>),
-    TakeOut(Place, String),
+    TakeOut(At),
     Back(Undo),
 }
 
@@ -188,15 +226,17 @@ pub enum Change {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Undo {
     /// What was put in goes, if it is still that file.
-    added: Vec<(Place, String, Stamp)>,
+    added: Vec<At>,
+    /// What was turned on goes off.
+    turned: Vec<At>,
     /// What went comes back.
     gone: Vec<Gone>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Gone {
-    place: Place,
-    name: String,
+    at: At,
+    title: String,
     on: bool,
     note: Option<Note>,
     /// The copy that is kept for it.
@@ -204,17 +244,17 @@ struct Gone {
 }
 
 /// By this a file is known again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
     size: u64,
     written: i64,
 }
 
 impl Stamp {
-    fn of(entry: &Entry) -> Stamp {
+    fn of(meta: &Metadata) -> Stamp {
         Stamp {
-            size: entry.meta.len(),
-            written: written(&entry.meta),
+            size: meta.len(),
+            written: written(meta),
         }
     }
 }
@@ -226,6 +266,10 @@ pub enum Why {
     Damaged,
     /// It is there.
     There,
+    /// Another file has its name by now.
+    Changed,
+    /// It comes with another, and cannot be used.
+    Unfit,
     Room,
     Bin,
     Other,
@@ -241,6 +285,10 @@ pub struct Done {
     pub put: Vec<Mine>,
     pub along: Vec<String>,
     pub out: Vec<String>,
+    /// What went for what was put in.
+    pub over: Vec<String>,
+    /// The mods that are on still though all are to be off.
+    pub still_on: Vec<String>,
     pub refused: Vec<(String, Why)>,
     pub undo: Option<Undo>,
 }
@@ -256,6 +304,10 @@ impl Done {
         match (&self.put[..], &self.along[..]) {
             ([], _) => {}
             ([one], _) if one.reason().is_some() => {}
+            ([one], []) if !self.over.is_empty() => said.push(format!(
+                "{} 새 파일로 바꿨습니다",
+                with(&one.title, "을", "를")
+            )),
             ([one], []) => said.push(format!("{} 넣었습니다", with(&one.title, "을", "를"))),
             ([one], along) => said.push(format!(
                 "{} 함께 필요한 {}도 넣었습니다",
@@ -263,6 +315,11 @@ impl Done {
                 along.join(", ")
             )),
             (many, _) => said.push(format!("{}개를 넣었습니다", many.len())),
+        }
+        // What is not told by the line above.
+        if !self.over.is_empty() && (self.put.len() > 1 || !self.along.is_empty()) {
+            let over = self.over.join(", ");
+            said.push(format!("{} 새 파일로 바꿨습니다", with(&over, "을", "를")));
         }
         said.extend(reasons);
         if let [one] = &self.out[..] {
@@ -274,6 +331,8 @@ impl Done {
             Why::NotOne(Place::Shader) => format!("{name}: 셰이더 파일이 아닙니다"),
             Why::Damaged => format!("{name}: 파일이 손상되었습니다"),
             Why::There => format!("{name}: 이미 있습니다"),
+            Why::Changed => format!("{name}: 다른 파일이 있어 그대로 두었습니다"),
+            Why::Unfit => format!("{name}: 이 서버에 맞는 것이 없습니다"),
             Why::Room => format!("{name}: 디스크 공간이 모자랍니다"),
             Why::Bin => format!("{name}: 휴지통으로 보내지 못했습니다"),
             Why::Other => format!("{name}: 넣지 못했습니다"),
@@ -298,7 +357,38 @@ struct Note {
     server_only: bool,
 }
 
-type At = (Place, String);
+impl Note {
+    fn is_of(&self, one: &Found) -> bool {
+        self.place == one.place && self.stamp == one.stamp && key(&self.name) == key(&one.name)
+    }
+}
+
+/// What is still to be, or was done, with one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Wish {
+    at: At,
+    /// Whether the friend has it on. One that is off though is held off by the app.
+    on: bool,
+    /// The folder is so.
+    done: bool,
+}
+
+/// A file that is to go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Out {
+    at: At,
+    /// Only if this one is there, which came for it.
+    only_with: Option<At>,
+}
+
+/// A copy in the folder under a name that nothing is loaded by, and what it becomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Part {
+    place: Place,
+    name: String,
+    /// `None` until all of it is there.
+    to: Option<At>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -308,30 +398,20 @@ struct Notes {
     server: String,
     files: Vec<Note>,
     all_off: Vec<Place>,
-    /// What the app turned off and the friend has on.
-    held: Vec<At>,
-    /// What the friend turned off here.
-    off: Vec<At>,
-    /// What is still to be turned on or off, and to be taken out.
-    turn: Vec<(Place, String, bool)>,
-    out: Vec<At>,
+    /// Of what the friend or the app turned here, and of nothing else.
+    wishes: Vec<Wish>,
+    out: Vec<Out>,
+    parts: Vec<Part>,
 }
 
-fn is_at(one: &At, place: Place, name: &str) -> bool {
-    one.0 == place && key(&one.1) == key(name)
-}
-
-fn has(list: &[At], place: Place, name: &str) -> bool {
-    list.iter().any(|one| is_at(one, place, name))
-}
-
-fn drop_from(list: &mut Vec<At>, place: Place, name: &str) {
-    list.retain(|one| !is_at(one, place, name));
-}
-
-fn note_in(list: &mut Vec<At>, place: Place, name: &str) {
-    if !has(list, place, name) {
-        list.push((place, name.to_string()));
+impl Notes {
+    fn wish(&mut self, at: At, on: bool) {
+        self.wishes.retain(|one| one.at != at);
+        self.wishes.push(Wish {
+            at,
+            on,
+            done: false,
+        });
     }
 }
 
@@ -367,7 +447,9 @@ fn write_notes(game: &Game, notes: &Notes) -> Result<()> {
     let folder = game.state.join(NOTES);
     std::fs::create_dir_all(&folder).map_err(failed(&folder))?;
     let bytes = serde_json::to_vec(notes).map_err(|_| crate::Error::NotWritten)?;
-    Ok(write_atomic(&file_of(game), &bytes)?)
+    write_atomic(&file_of(game), &bytes)?;
+    step();
+    Ok(())
 }
 
 /// Forgets what was noted of a game whose folder went.
@@ -394,9 +476,19 @@ pub(crate) fn drop_kept(state: &Path) {
 /// None of them says that the friend does without a mod of the server's.
 pub(crate) fn off_here(game: &Game) -> HashSet<String> {
     let notes = read_notes(game);
-    let files = notes.files.into_iter().map(|note| (note.place, note.name));
-    let all = files.chain(notes.held).chain(notes.off);
-    all.map(|(place, name)| key(&format!("{}/{name}{OFF}", folder_of(place))))
+    let files = notes.files.into_iter();
+    let files = files.map(|note| (note.place, note.name, note.stamp));
+    let wishes = notes.wishes.into_iter().map(|wish| wish.at);
+    let wishes = wishes.map(|at| (at.place, at.name, at.stamp));
+    files
+        .chain(wishes)
+        .map(|(place, name, stamp)| (format!("{}/{name}{OFF}", folder_of(place)), stamp))
+        .filter(|(at, stamp)| {
+            // Another file under that name is nothing of the app's.
+            let meta = std::fs::symlink_metadata(game.folder.join(at));
+            meta.is_ok_and(|meta| Stamp::of(&meta) == *stamp)
+        })
+        .map(|(at, _)| key(&at))
         .collect()
 }
 
@@ -411,6 +503,38 @@ struct Found {
     is_on: bool,
     path: PathBuf,
     stamp: Stamp,
+}
+
+impl Found {
+    fn at(&self) -> At {
+        At {
+            place: self.place,
+            name: self.name.clone(),
+            off: !self.is_on,
+            stamp: self.stamp,
+        }
+    }
+}
+
+/// The very file, also if it was turned on or off since.
+fn find<'a>(found: &'a [Found], at: &At) -> Option<&'a Found> {
+    let is_it = |one: &&Found| at.is_of(one.place, &one.name, one.stamp);
+    let as_named = found.iter().filter(is_it).find(|one| one.is_on != at.off);
+    as_named.or_else(|| found.iter().find(is_it))
+}
+
+/// Whether another file has the name of this one by now.
+fn is_another(found: &[Found], at: &At) -> bool {
+    let has_name = |one: &Found| {
+        one.place == at.place && one.is_on != at.off && key(&one.name) == key(&at.name)
+    };
+    find(found, at).is_none() && found.iter().any(has_name)
+}
+
+/// What is noted of one of the files that were found.
+fn wish_of<'a>(notes: &'a Notes, found: &[Found], one: &Found) -> Option<&'a Wish> {
+    let mut wishes = notes.wishes.iter();
+    wishes.find(|wish| find(found, &wish.at).is_some_and(|it| std::ptr::eq(it, one)))
 }
 
 /// `name` without the ending of a file that is off.
@@ -453,14 +577,12 @@ fn look(game: &Game, laid: &fit::Laid) -> Result<Vec<Found>> {
                 was: was.map(str::to_string),
                 is_on: off.is_none(),
                 path: dir.join(&entry.name),
-                stamp: Stamp::of(&entry),
+                stamp: Stamp::of(&entry.meta),
                 name,
             });
         }
-        // One that is there twice is the one that is on.
+        // Of two of one name first the one that is on.
         found.sort_by_key(|one| !one.is_on);
-        let mut names = HashSet::new();
-        found.retain(|one| names.insert(key(&one.name)));
         all.extend(found);
     }
     Ok(all)
@@ -510,13 +632,15 @@ pub(crate) fn fit_of(place: Place, (game, loader): &Base) -> Fit {
 
 /// Which file it is and whether it can be used. `base` is the game of the server, if that
 /// is known now.
-fn judge(found: &Found, notes: &Notes, laid: &fit::Laid, base: Option<&Base>) -> Mine {
+fn judge(
+    found: &Found,
+    wish: Option<&Wish>,
+    notes: &Notes,
+    laid: &fit::Laid,
+    base: Option<&Base>,
+) -> Mine {
     let facts = facts(found);
-    let note = notes.files.iter().find(|note| {
-        note.place == found.place
-            && note.stamp == found.stamp
-            && key(&note.name) == key(&found.name)
-    });
+    let note = notes.files.iter().find(|note| note.is_of(found));
     let mut bad = None;
     let mut doubt = None;
     let is_servers = facts.id.as_ref().is_some_and(|id| laid.ids.contains(id));
@@ -547,12 +671,9 @@ fn judge(found: &Found, notes: &Notes, laid: &fit::Laid, base: Option<&Base>) ->
         }
     }
     let (place, name) = (found.place, &found.name);
-    let turned = notes.turn.iter().rev();
-    let turned = turned
-        .clone()
-        .find(|one| one.0 == place && key(&one.1) == key(name));
     let title = note.map(|note| note.title.clone()).or(facts.name.clone());
     Mine {
+        at: found.at(),
         place,
         name: name.clone(),
         title: title.unwrap_or_else(|| found.was.as_ref().unwrap_or(name).clone()),
@@ -560,10 +681,12 @@ fn judge(found: &Found, notes: &Notes, laid: &fit::Laid, base: Option<&Base>) ->
             .and_then(|note| note.number.clone())
             .or(facts.version.clone()),
         project: note.and_then(|note| note.project.clone()),
-        on: turned.map_or(
-            found.is_on || found.was.is_some() || has(&notes.held, place, name),
-            |one| one.2,
-        ),
+        on: match wish {
+            Some(wish) if !wish.done => wish.on,
+            // One that is on by now the friend turned on by hand.
+            Some(wish) => found.is_on || wish.on,
+            None => found.is_on || found.was.is_some(),
+        },
         bad,
         doubt,
     }
@@ -572,10 +695,13 @@ fn judge(found: &Found, notes: &Notes, laid: &fit::Laid, base: Option<&Base>) ->
 fn listed(game: &Game, notes: &Notes, base: Option<&Base>) -> Result<List> {
     let laid = fit::laid(game)?;
     let found = look(game, &laid)?;
-    let there = found
-        .iter()
-        .filter(|one| !has(&notes.out, one.place, &one.name));
-    let mut files: Vec<Mine> = there.map(|one| judge(one, notes, &laid, base)).collect();
+    let goes = |one: &&Found| {
+        let mut out = notes.out.iter();
+        out.any(|out| find(&found, &out.at).is_some_and(|it| std::ptr::eq(it, *one)))
+    };
+    let there = found.iter().filter(|one| !goes(one));
+    let judged = there.map(|one| judge(one, wish_of(notes, &found, one), notes, &laid, base));
+    let mut files: Vec<Mine> = judged.collect();
     files.sort_by_cached_key(|one| (key(&one.title), key(&one.name)));
     Ok(List {
         number: LISTS.fetch_add(1, Ordering::SeqCst) + 1,
@@ -584,75 +710,142 @@ fn listed(game: &Game, notes: &Notes, base: Option<&Base>) -> Result<List> {
     })
 }
 
+/// A step of a change is done. Tests break off here.
+fn step() {
+    #[cfg(test)]
+    tests::STEPS.with(|left| {
+        let now = left.get();
+        left.set(now.wrapping_sub(1));
+        assert_ne!(now, 0, "broken off");
+    });
+}
+
+/// Gives the copies that are whole their names, and removes the others. What did not get
+/// its name is told.
+fn name_parts(game: &Game, notes: &mut Notes) -> Vec<String> {
+    let mut failed = Vec::new();
+    for part in std::mem::take(&mut notes.parts) {
+        let dir = game.folder.join(folder_of(part.place));
+        let from = dir.join(&part.name);
+        let named = part.to.as_ref().map(|at| {
+            let off = if at.off { OFF } else { "" };
+            rename_new(&from, &dir.join(format!("{}{off}", at.name)))
+        });
+        // One that is gone has its name since before the end in the middle.
+        if let Some(Ok(())) = named {
+            step();
+            continue;
+        }
+        let _ = std::fs::remove_file(&from);
+        failed.extend(part.to.map(|at| at.name));
+    }
+    failed
+}
+
 /// Has the folder follow what was noted. Only for who has the turn of the folder, while no
-/// game runs from it. What did not go is told.
+/// game runs from it. What was not done is told.
 fn follow(
     game: &Game,
     notes: &mut Notes,
     base: Option<&Base>,
     to_bin: &dyn Fn(&Path) -> Result<()>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, Why)>> {
     let laid = fit::laid(game)?;
-    let mut stay = Vec::new();
-    for (place, name) in std::mem::take(&mut notes.out) {
+    let mut told = Vec::new();
+    name_parts(game, notes);
+    for Out { at, only_with } in std::mem::take(&mut notes.out) {
         let found = look(game, &laid)?;
-        let one = found
-            .iter()
-            .find(|one| is_at(&(place, name.clone()), one.place, &one.name));
-        if let Some(one) = one
-            && to_bin(&one.path).is_err()
-        {
-            stay.push(name);
+        let is_over = only_with.is_some();
+        if only_with.is_some_and(|new| find(&found, &new).is_none()) {
             continue;
         }
-        drop_from(&mut notes.held, place, &name);
-        drop_from(&mut notes.off, place, &name);
-        let is_it = |note: &Note| note.place == place && key(&note.name) == key(&name);
-        notes.files.retain(|note| !is_it(note));
+        match find(&found, &at) {
+            Some(one) if to_bin(&one.path).is_ok() => {
+                step();
+                notes.wishes.retain(|wish| wish.at != at);
+            }
+            Some(_) => {
+                told.push((at.name.clone(), Why::Bin));
+                // Two of one mod are not on.
+                if is_over {
+                    notes.wish(at, false);
+                }
+            }
+            None if is_another(&found, &at) => told.push((at.name, Why::Changed)),
+            None => {}
+        }
     }
+
+    // What each file is to be, all of it written down before the first is renamed.
     let found = look(game, &laid)?;
-    let mut waits = Vec::new();
+    let mut wishes = Vec::new();
+    let mut steps = Vec::new();
     for one in &found {
-        let (place, name) = (one.place, &one.name);
-        let mine = judge(one, notes, &laid, base);
+        let wish = wish_of(notes, &found, one);
+        let mine = judge(one, wish, notes, &laid, base);
         // What the server has too is turned by the fit of its files.
         if one.was.is_some() {
+            wishes.extend(wish.cloned());
             continue;
         }
         // While nobody knows the game of the server, what is held off stays so.
-        let unknown = base.is_none() && has(&notes.held, place, name);
-        let is_held = notes.all_off.contains(&place) || mine.bad.is_some() || unknown;
+        let unknown = base.is_none() && wish.is_some_and(|wish| wish.done && !one.is_on);
+        let is_held = notes.all_off.contains(&one.place) || mine.bad.is_some() || unknown;
         let to_be = mine.on && !is_held;
-        if to_be != one.is_on {
-            let folder = one.path.parent().unwrap_or(&game.folder);
-            let to = match to_be {
-                true => folder.join(name),
-                false => folder.join(format!("{name}{OFF}")),
-            };
-            // Something holds it, or the other name is taken: it is tried the next time.
-            if let Err(error) = rename_new(&one.path, &to) {
-                tracing::info!("a file is not turned: {:?}", error.kind());
-                waits.push((place, name.clone(), mine.on));
-                continue;
-            }
+        let done = to_be == one.is_on;
+        if !done {
+            steps.push((one, to_be, wishes.len()));
         }
-        drop_from(&mut notes.held, place, name);
-        drop_from(&mut notes.off, place, name);
-        match mine.on {
-            true if is_held => note_in(&mut notes.held, place, name),
-            true => {}
-            false => note_in(&mut notes.off, place, name),
+        // One that was off before is none of the app's.
+        if !done || (!one.is_on && wish.is_some()) {
+            wishes.push(Wish {
+                at: one.at(),
+                on: mine.on,
+                done,
+            });
         }
     }
-    notes.turn = waits;
-    let is_there = |place: Place, name: &str| {
+    let lost = notes.wishes.iter().filter(|wish| !wish.done);
+    let lost = lost.filter(|wish| is_another(&found, &wish.at));
+    told.extend(lost.map(|wish| (wish.at.name.clone(), Why::Changed)));
+    notes.wishes = wishes;
+    notes.files.retain(|note| {
         let mut found = found.iter();
-        found.any(|one| one.place == place && key(&one.name) == key(name))
-    };
-    notes.held.retain(|(place, name)| is_there(*place, name));
-    notes.off.retain(|(place, name)| is_there(*place, name));
-    notes.files.retain(|note| is_there(note.place, &note.name));
-    Ok(stay)
+        found.any(|one| note.is_of(one))
+    });
+    if !steps.is_empty() {
+        write_notes(game, notes)?;
+    }
+    let mut over = HashSet::new();
+    for (one, to_be, at) in steps {
+        let folder = one.path.parent().unwrap_or(&game.folder);
+        let to = match to_be {
+            true => folder.join(&one.name),
+            false => folder.join(format!("{}{OFF}", one.name)),
+        };
+        let wish = &mut notes.wishes[at];
+        match rename_new(&one.path, &to) {
+            Ok(()) => {
+                step();
+                (wish.at.off, wish.done) = (!to_be, true);
+                if to_be {
+                    over.insert(at);
+                }
+            }
+            // The other of two that have one name is there.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && wish.on == to_be => {
+                told.push((one.name.clone(), Why::There));
+                over.insert(at);
+            }
+            // Something holds it: it is tried the next time.
+            Err(error) => tracing::info!("a file is not turned: {:?}", error.kind()),
+        }
+    }
+    let mut at = 0..;
+    notes
+        .wishes
+        .retain(|_| !at.next().is_some_and(|at| over.contains(&at)));
+    Ok(told)
 }
 
 /// Whether the zip is what is loaded from the folder of `place`.
@@ -690,25 +883,15 @@ fn why(error: &crate::Error, place: Place) -> Why {
     }
 }
 
-/// Puts one file into the folder, beside all that is there. Tells its name there, and what
-/// of the friend's it takes the place of.
-fn put_one(
-    game: &Game,
-    notes: &mut Notes,
-    pack: Option<&Pack>,
-    place: Place,
-    new: &New,
-) -> Result<(String, Vec<String>), Why> {
-    let is_one_of = is_file_name(&new.name) && is_named_as(place, &new.name);
-    if !is_one_of {
+/// What a file says of itself, and its hash: whether it is one of `place`, and whole.
+fn looked(place: Place, new: &New) -> Result<(Facts, Sha512), Why> {
+    if !is_file_name(&new.name) || !is_named_as(place, &new.name) {
         return Err(Why::NotOne(place));
     }
-    let failed_as = |error: crate::Error| why(&error, place);
     let read = read_file(&new.file, &new.name, &CancellationToken::new());
-    let (facts, sha512) = read.map_err(|error| failed_as(error.into()))?;
-    let version = new.known.as_ref().map(|(.., version)| version);
+    let (facts, sha512) = read.map_err(|error| why(&error.into(), place))?;
     let of_mods = ["fabric", "quilt", "forge", "neoforge"];
-    let known_mod = version.is_some_and(|version| {
+    let known_mod = new.known.as_ref().is_some_and(|(.., version)| {
         let mut loaders = version.loaders.iter();
         loaders.any(|loader| of_mods.contains(&loader.as_str()))
     });
@@ -716,43 +899,131 @@ fn put_one(
     if (place == Place::Mod && is_other) || !is_one(place, &new.file) {
         return Err(Why::NotOne(place));
     }
+    Ok((facts, sha512))
+}
+
+/// Takes a copy of a file into `folder` and looks at that: whatever becomes of the file
+/// itself, what is asked about and put in are the bytes that were looked at.
+pub(crate) fn staged(place: Place, new: &New, folder: &Path) -> Result<(New, Sha512), Why> {
+    if !is_file_name(&new.name) || !is_named_as(place, &new.name) {
+        return Err(Why::NotOne(place));
+    }
+    let failed_at = |path: &Path, error| why(&failed(path)(error).into(), place);
+    let meta = std::fs::symlink_metadata(&new.file);
+    let meta = meta.map_err(|error| failed_at(&new.file, error))?;
+    if is_link(&meta) || !meta.is_file() {
+        return Err(Why::NotOne(place));
+    }
+    let to = folder.join(uuid::Uuid::new_v4().to_string());
+    let copied = std::fs::File::open(&new.file).and_then(|mut from| {
+        let mut made = std::fs::File::create_new(&to)?;
+        std::io::copy(&mut from, &mut made)
+    });
+    copied.map_err(|error| failed_at(&to, error))?;
+    let new = New {
+        file: to,
+        ..new.clone()
+    };
+    let (_, sha512) = looked(place, &new)?;
+    Ok((new, sha512))
+}
+
+/// Copies a file into the folder under a name of no meaning. That is noted before, so
+/// that nothing of it stays after an end in the middle.
+fn copied(
+    game: &Game,
+    notes: &mut Notes,
+    from: &Path,
+    sha512: &Sha512,
+    place: Place,
+) -> Result<(PathBuf, Stamp)> {
+    let dir = game.folder.join(folder_of(place));
+    std::fs::create_dir_all(&dir).map_err(failed(&dir))?;
+    let name = format!("{}.part", uuid::Uuid::new_v4());
+    let part = dir.join(&name);
+    let to = None;
+    notes.parts.push(Part { place, name, to });
+    let mut on_disk = read_notes(game);
+    on_disk.parts.clone_from(&notes.parts);
+    write_notes(game, &on_disk)?;
+    step();
+    copy_new(from, &part, sha512)?;
+    step();
+    let meta = std::fs::symlink_metadata(&part).map_err(failed(&part))?;
+    Ok((part, Stamp::of(&meta)))
+}
+
+/// Readies one file to be put in beside all that is there, and notes it. Those that are
+/// readied are in `coming`.
+fn ready_one(
+    game: &Game,
+    notes: &mut Notes,
+    undo: &mut Undo,
+    (base, pack): (Option<&Base>, Option<&Pack>),
+    place: Place,
+    new: &New,
+    coming: &mut Vec<Found>,
+) -> Result<(), Why> {
+    let failed_as = |error: crate::Error| why(&error, place);
+    let (facts, sha512) = looked(place, new)?;
+    // Only what is said of these very bytes.
+    let known = new.known.as_ref().filter(|(.., version)| {
+        let mut files = version.files.iter();
+        files.any(|file| file.sha512 == sha512)
+    });
+    let version = known.map(|(.., version)| version);
 
     let laid = fit::laid(game).map_err(failed_as)?;
     let found = look(game, &laid).map_err(failed_as)?;
     let size = std::fs::metadata(&new.file).map_or(0, |meta| meta.len());
     let project = version.map(|version| version.project.as_str());
-    let mut over = Vec::new();
+    let note_of = |one: &Found| notes.files.iter().find(|note| note.is_of(one));
+    let is_same = |one: &Found| {
+        let same_id = place == Place::Mod && facts.id.is_some() && facts.id == self::facts(one).id;
+        let its = note_of(one).and_then(|note| Some(note.project.as_ref()?.id.as_str()));
+        same_id || (project.is_some() && project == its)
+    };
+    let is_it = |one: &Found| {
+        one.stamp.size == size && sha512_of(&one.path).is_ok_and(|there| there == sha512)
+    };
+    // Of what comes with it.
+    if coming.iter().any(|one| is_it(one) || is_same(one)) {
+        return Err(Why::There);
+    }
+    let mut same = Vec::new();
     for one in found.iter().filter(|one| one.place == place) {
-        if has(&notes.out, place, &one.name) {
+        let mut out = notes.out.iter();
+        if out.any(|out| find(&found, &out.at).is_some_and(|it| std::ptr::eq(it, one))) {
             continue;
         }
-        let is_it = || sha512_of(&one.path).is_ok_and(|there| there == sha512);
-        if one.stamp.size == size && is_it() {
+        let mine = judge(one, wish_of(notes, &found, one), notes, &laid, base);
+        if is_it(one) {
+            // Something needs it, so it is on.
+            if new.along && !mine.on {
+                undo.turned.push(mine.at.clone());
+                notes.wish(mine.at, true);
+            }
             return Err(Why::There);
         }
-        let its = self::facts(one);
-        let same_mod = place == Place::Mod && facts.id.is_some() && facts.id == its.id;
-        let note = notes.files.iter().find(|note| {
-            note.place == place && note.stamp == one.stamp && key(&note.name) == key(&one.name)
-        });
-        let its_project = note.and_then(|note| Some(note.project.as_ref()?.id.as_str()));
-        if same_mod || (project.is_some() && project == its_project) {
-            over.push(one.name.clone());
+        if is_same(one) && mine.on {
+            same.push((one, mine));
         }
     }
+    let is_used = same.iter().any(|(_, mine)| mine.bad.is_none());
+    // What only comes along takes the place of nothing, and nobody knows whether this one
+    // can while the game of the server is not known.
+    if is_used && (new.along || base.is_none()) {
+        return Err(Why::There);
+    }
 
-    let dir = game.folder.join(folder_of(place));
-    std::fs::create_dir_all(&dir).map_err(|error| failed_as(failed(&dir)(error).into()))?;
-    let there = listing(&dir).map_err(failed_as)?;
+    let there = listing(&game.folder.join(folder_of(place))).map_err(failed_as)?;
     // Neither a name of the server's, whether its file is laid or not, nor one that is
     // there, on or off.
     let mut taken: HashSet<String> = there.into_keys().collect();
     let of_server = pack.iter().flat_map(|pack| &pack.files);
-    taken.extend(
-        of_server
-            .filter(|file| file.place == place)
-            .map(|file| key(&file.name)),
-    );
+    let of_server = of_server.filter(|file| file.place == place);
+    taken.extend(of_server.map(|file| key(&file.name)));
+    taken.extend(coming.iter().map(|one| key(&one.name)));
     let is_free = |name: &String| {
         !taken.contains(&key(name)) && !taken.contains(&key(&format!("{name}{OFF}")))
     };
@@ -760,50 +1031,65 @@ fn put_one(
     let others = (2..=OTHER_NAMES).map(|number| format!("{stem} ({number}).{ending}"));
     let mut names = std::iter::once(new.name.clone()).chain(others);
     let name = names.find(is_free).ok_or(Why::Other)?;
-    // Under a name that nothing is loaded by until all of it is there.
-    let beside = dir.join(format!("{}.part", uuid::Uuid::new_v4()));
-    let to = dir.join(&name);
-    copy_new(&new.file, &beside, &sha512).map_err(failed_as)?;
-    if let Err(error) = rename_new(&beside, &to) {
-        let _ = std::fs::remove_file(&beside);
-        return Err(failed_as(failed(&to)(error).into()));
-    }
-    let meta = std::fs::symlink_metadata(&to).map_err(|_| Why::Other)?;
-    let title = new.known.as_ref().map(|(title, ..)| title.clone());
+
+    let (path, stamp) = copied(game, notes, &new.file, &sha512, place).map_err(failed_as)?;
+    let title = known.map(|(title, ..)| title.clone());
     let of_servers = ["server_only", "dedicated_server_only"];
     let environment = version.and_then(|version| version.environment.as_deref());
     notes.files.push(Note {
         place,
         name: name.clone(),
-        stamp: Stamp {
-            size: meta.len(),
-            written: written(&meta),
-        },
+        stamp,
         title: title.or(facts.name).unwrap_or_else(|| name.clone()),
         number: version
             .map(|version| version.number.clone())
             .or(facts.version),
-        project: new.known.as_ref().map(|(_, slug, version)| Project {
+        project: known.map(|(_, slug, version)| Project {
             id: version.project.clone(),
             slug: slug.clone(),
+            version: Some(version.id.clone()),
         }),
         loaders: version.map_or_else(Vec::new, |version| version.loaders.clone()),
         games: version.map_or_else(Vec::new, |version| version.games.clone()),
         server_only: environment.is_some_and(|it| of_servers.contains(&it)),
     });
-    Ok((name, over))
+    let one = Found {
+        place,
+        name,
+        was: None,
+        is_on: true,
+        path,
+        stamp,
+    };
+    let mine = judge(&one, None, notes, &laid, base);
+    match mine.bad {
+        Some(Bad::Server) if new.along => return Err(Why::There),
+        Some(_) if new.along => return Err(Why::Unfit),
+        _ => {}
+    }
+    if mine.bad.is_none() && !matches!(mine.doubt, Some(Doubt::Game(_))) {
+        for (old, its) in same {
+            let gone = keep(game, notes, old, its).map_err(|_| Why::Other)?;
+            notes.out.push(Out {
+                at: gone.at.clone(),
+                only_with: Some(one.at()),
+            });
+            undo.gone.push(gone);
+        }
+    } else if is_used {
+        // The one that works stays on.
+        notes.wish(one.at(), false);
+    }
+    if let Some(part) = notes.parts.last_mut() {
+        part.to = Some(one.at());
+    }
+    undo.added.push(one.at());
+    coming.push(one);
+    Ok(())
 }
 
-/// Notes that a file is to go, and keeps a copy to put it back by.
-fn take_one(game: &Game, notes: &mut Notes, place: Place, name: &str) -> Result<Option<Gone>> {
-    let laid = fit::laid(game)?;
-    let found = look(game, &laid)?;
-    let one = found
-        .iter()
-        .find(|one| is_at(&(place, name.to_string()), one.place, &one.name));
-    let Some(one) = one.filter(|one| !has(&notes.out, place, &one.name)) else {
-        return Ok(None);
-    };
+/// Keeps a copy of a file that is to go, to put it back by.
+fn keep(game: &Game, notes: &Notes, one: &Found, mine: Mine) -> Result<Gone> {
     let folder = game.state.join(NOTES).join(KEPT);
     std::fs::create_dir_all(&folder).map_err(failed(&folder))?;
     let kept = folder.join(uuid::Uuid::new_v4().to_string());
@@ -811,42 +1097,80 @@ fn take_one(game: &Game, notes: &mut Notes, place: Place, name: &str) -> Result<
         let sha512 = sha512_of(&one.path).map_err(failed(&one.path))?;
         copy_new(&one.path, &kept, &sha512)?;
     }
-    let mine = judge(one, notes, &laid, None);
-    let mut files = notes.files.iter();
-    let note = files.find(|note| note.place == place && key(&note.name) == key(name));
-    let gone = Gone {
-        place,
-        name: one.name.clone(),
+    Ok(Gone {
+        at: one.at(),
+        title: mine.title,
         on: mine.on,
-        note: note.cloned(),
+        note: notes.files.iter().find(|note| note.is_of(one)).cloned(),
         kept,
-    };
-    note_in(&mut notes.out, place, &one.name);
-    Ok(Some(gone))
+    })
 }
 
-/// Puts back what was taken out, under its name if that is free.
-fn put_back(game: &Game, notes: &mut Notes, gone: &Gone) -> Result<()> {
-    let Gone {
-        place, name, on, ..
-    } = gone;
-    let dir = game.folder.join(folder_of(*place));
-    if has(&notes.out, *place, name) {
-        drop_from(&mut notes.out, *place, name);
-        return Ok(());
+/// Removes the copies that nothing can be put back by any more.
+fn drop_others(game: &Game, undo: &Undo) {
+    let folder = game.state.join(NOTES).join(KEPT);
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !undo.gone.iter().any(|gone| gone.kept == path) {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    std::fs::create_dir_all(&dir).map_err(failed(&dir))?;
-    let there = listing(&dir)?;
+}
+
+/// Readies what went to come back, under its name if that is free.
+fn ready_back(game: &Game, notes: &mut Notes, gone: &Gone) -> Result<()> {
+    let Gone { at, on, .. } = gone;
+    let there = listing(&game.folder.join(folder_of(at.place)))?;
     let taken = |name: &str| there.contains_key(&key(name));
-    if taken(name) || taken(&format!("{name}{OFF}")) {
-        return Err(CoreError::Exists { name: name.clone() }.into());
+    if taken(&at.name) || taken(&format!("{}{OFF}", at.name)) {
+        let name = at.name.clone();
+        return Err(CoreError::Exists { name }.into());
     }
-    // It comes back off, and is turned on by what is noted.
-    let to = dir.join(format!("{name}{OFF}"));
     let sha512 = sha512_of(&gone.kept).map_err(failed(&gone.kept))?;
-    copy_new(&gone.kept, &to, &sha512)?;
-    notes.turn.push((*place, name.clone(), *on));
-    notes.files.extend(gone.note.clone());
+    let (_, stamp) = copied(game, notes, &gone.kept, &sha512, at.place)?;
+    // It comes back off, and is turned on by what is noted.
+    let back = At {
+        off: true,
+        stamp,
+        ..at.clone()
+    };
+    if let Some(part) = notes.parts.last_mut() {
+        part.to = Some(back.clone());
+    }
+    notes.wish(back, *on);
+    let note = gone.note.clone();
+    notes.files.extend(note.map(|note| Note { stamp, ..note }));
+    Ok(())
+}
+
+/// Notes that all of it is taken back, or tells why not.
+fn ready_undo(game: &Game, notes: &mut Notes, back: &Undo) -> Result<(), (String, Why)> {
+    let other = |name: &str| (name.to_string(), Why::Other);
+    let look = || look(game, &fit::laid(game)?);
+    for gone in &back.gone {
+        // Of what is there still, as a game had it, only the going is taken back.
+        let waited = notes.out.len();
+        notes.out.retain(|out| out.at != gone.at);
+        if notes.out.len() == waited && ready_back(game, notes, gone).is_err() {
+            return Err(other(&gone.at.name));
+        }
+    }
+    let found = look().map_err(|_| other(""))?;
+    for at in &back.added {
+        match find(&found, at) {
+            Some(one) => notes.out.push(Out {
+                at: one.at(),
+                only_with: None,
+            }),
+            None if is_another(&found, at) => return Err((at.name.clone(), Why::Changed)),
+            None => {}
+        }
+    }
+    for at in &back.turned {
+        if let Some(one) = find(&found, at) {
+            notes.wish(one.at(), false);
+        }
+    }
     Ok(())
 }
 
@@ -861,17 +1185,28 @@ pub fn change(
     to_bin: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<Done> {
     let _one = lock(&WRITING);
-    let before = read_notes(game);
-    let mut notes = before.clone();
+    let mut notes = read_notes(game);
+    // What broke off is gone on with before anything else is begun.
+    if can_follow && !notes.parts.is_empty() {
+        name_parts(game, &mut notes);
+        write_notes(game, &notes)?;
+    }
+    let before = notes.clone();
     let mut done = Done::default();
     let mut undo = Undo::default();
-    let mut put: Vec<(Place, String, bool)> = Vec::new();
+    let mut coming = Vec::new();
+    let mut along = Vec::new();
+    let mut is_group = false;
+    let replaces = matches!(change, Change::Put(..) | Change::TakeOut(_));
+    let look = || look(game, &fit::laid(game)?);
     match change {
         Change::Look | Change::Follow => {}
-        Change::Turn(place, name, on) => {
-            let is_it = |one: &(Place, String, bool)| one.0 == place && key(&one.1) == key(&name);
-            notes.turn.retain(|one| !is_it(one));
-            notes.turn.push((place, name, on));
+        Change::Turn(at, on) => {
+            let found = look()?;
+            match find(&found, &at) {
+                Some(one) => notes.wish(one.at(), on),
+                None => done.refused.push((at.name, Why::Changed)),
+            }
         }
         Change::All(place, on) => {
             notes.all_off.retain(|one| *one != place);
@@ -880,105 +1215,332 @@ pub fn change(
             }
         }
         Change::Put(place, files) => {
-            drop_kept(&game.state);
+            // What needs one another goes in as a whole or not at all.
+            is_group = files.iter().any(|new| new.along);
             for new in files {
-                let (name, over) = match put_one(game, &mut notes, pack, place, &new) {
-                    Ok(done) => done,
+                let (kept_notes, kept_undo) = (notes.clone(), undo.clone());
+                let of = (base, pack);
+                match ready_one(game, &mut notes, &mut undo, of, place, &new, &mut coming) {
+                    Ok(()) => along.push(new.along),
                     // What another needs and is there is no news.
-                    Err(Why::There) if new.along => continue,
+                    Err(Why::There) if new.along => {}
                     Err(why) => {
                         done.refused.push((new.name, why));
-                        continue;
-                    }
-                };
-                for name in over {
-                    match take_one(game, &mut notes, place, &name) {
-                        Ok(gone) => undo.gone.extend(gone),
-                        Err(_) => done.refused.push((name, Why::Bin)),
+                        if is_group {
+                            // The copies are removed below.
+                            notes = Notes {
+                                parts: notes.parts,
+                                ..before.clone()
+                            };
+                            for part in &mut notes.parts {
+                                part.to = None;
+                            }
+                            undo = Undo::default();
+                            coming.clear();
+                            break;
+                        }
+                        notes = Notes {
+                            parts: notes.parts,
+                            ..kept_notes
+                        };
+                        undo = kept_undo;
                     }
                 }
-                let stamp = notes.files.last().map(|note| note.stamp);
-                undo.added
-                    .extend(stamp.map(|stamp| (place, name.clone(), stamp)));
-                put.push((place, name, new.along));
             }
         }
-        Change::TakeOut(place, name) => {
-            drop_kept(&game.state);
-            if let Some(gone) = take_one(game, &mut notes, place, &name)? {
-                undo.gone.push(gone);
+        Change::TakeOut(at) => {
+            let found = look()?;
+            match find(&found, &at) {
+                Some(one) => {
+                    let wish = wish_of(&notes, &found, one);
+                    let mine = judge(one, wish, &notes, &fit::laid(game)?, None);
+                    let gone = keep(game, &notes, one, mine)?;
+                    done.out.push(gone.title.clone());
+                    notes.out.retain(|out| out.at != gone.at);
+                    notes.out.push(Out {
+                        at: gone.at.clone(),
+                        only_with: None,
+                    });
+                    undo.gone.push(gone);
+                }
+                None if is_another(&found, &at) => done.refused.push((at.name, Why::Changed)),
+                None => {}
             }
         }
         Change::Back(back) => {
-            let found = look(game, &fit::laid(game)?)?;
-            for (place, name, stamp) in &back.added {
-                let mut found = found.iter();
-                let is_it = |one: &Found| {
-                    one.place == *place && key(&one.name) == key(name) && one.stamp == *stamp
+            if let Err(refused) = ready_undo(game, &mut notes, &back) {
+                done.refused.push(refused);
+                notes = Notes {
+                    parts: notes.parts,
+                    ..before.clone()
                 };
-                if found.any(is_it) {
-                    note_in(&mut notes.out, *place, name);
-                }
-            }
-            // What was put in goes first: the other may have had its name.
-            if can_follow && !back.added.is_empty() {
-                let stay = follow(game, &mut notes, base, to_bin)?;
-                done.refused
-                    .extend(stay.into_iter().map(|name| (name, Why::Bin)));
-            }
-            for gone in &back.gone {
-                if put_back(game, &mut notes, gone).is_err() {
-                    done.refused.push((gone.name.clone(), Why::Other));
+                for part in &mut notes.parts {
+                    part.to = None;
                 }
             }
         }
     }
-    let titles = listed_titles(game, &before, &undo);
     // Before anything of it is done, so that it goes on after an end in the middle.
     if notes != before {
         write_notes(game, &notes)?;
     }
-    if can_follow {
-        let noted = notes.clone();
-        let stay = follow(game, &mut notes, base, to_bin)?;
-        undo.gone
-            .retain(|gone| !stay.iter().any(|name| key(name) == key(&gone.name)));
-        done.refused
-            .extend(stay.into_iter().map(|name| (name, Why::Bin)));
-        if notes != noted {
-            write_notes(game, &notes)?;
+    let noted = notes.clone();
+    let unnamed = name_parts(game, &mut notes);
+    let mut coming: Vec<(Found, bool)> = coming.into_iter().zip(along).collect();
+    if !unnamed.is_empty() {
+        coming.retain(|(one, _)| !unnamed.contains(&one.name));
+        if is_group {
+            // Not a part of it either.
+            for (one, _) in coming.drain(..) {
+                let dir = game.folder.join(folder_of(one.place));
+                let there = look()?;
+                if find(&there, &one.at()).is_some() {
+                    let _ = std::fs::remove_file(dir.join(&one.name));
+                }
+            }
+            undo = Undo::default();
         }
+        undo.added.retain(|at| !unnamed.contains(&at.name));
+        done.refused
+            .extend(unnamed.into_iter().map(|name| (name, Why::Other)));
     }
-    done.waits = !notes.turn.is_empty() || !notes.out.is_empty() || !can_follow;
+    if can_follow {
+        let told = follow(game, &mut notes, base, to_bin)?;
+        let stays = |gone: &Gone| {
+            let mut told = told.iter();
+            told.any(|(name, why)| *why == Why::Bin && *name == gone.at.name)
+        };
+        undo.gone.retain(|gone| !stays(gone));
+        done.refused.extend(told);
+    }
+    if notes != noted {
+        write_notes(game, &notes)?;
+    }
+    done.waits = !can_follow || !notes.out.is_empty() || notes.wishes.iter().any(|one| !one.done);
     done.list = listed(game, &notes, base)?;
-    for (place, name, along) in put {
+    for (one, along) in &coming {
         let mut files = done.list.files.iter();
-        let one = files.find(|one| one.place == place && one.name == name);
+        let one = files.find(|mine| mine.at.is_of(one.place, &one.name, one.stamp));
         match one.cloned() {
-            Some(one) if along => done.along.push(one.title),
+            Some(one) if *along => done.along.push(one.title),
             Some(one) => done.put.push(one),
             None => {}
         }
     }
-    if done.put.is_empty() {
-        let gone = undo.gone.iter();
-        let title = |gone: &Gone| titles.get(&gone.name).cloned().unwrap_or(gone.name.clone());
-        done.out = gone.map(title).collect();
+    if undo.gone.is_empty() {
+        done.out.clear();
     }
-    done.undo = (undo != Undo::default()).then_some(undo);
+    if !coming.is_empty() {
+        done.over = undo.gone.iter().map(|gone| gone.title.clone()).collect();
+    }
+    if notes.all_off.contains(&Place::Mod) {
+        let found = look()?;
+        let on = found
+            .iter()
+            .filter(|one| one.place == Place::Mod && one.is_on);
+        done.still_on = on.map(|one| one.name.clone()).collect();
+    }
+    if replaces && undo != Undo::default() {
+        drop_others(game, &undo);
+        done.undo = Some(undo);
+    }
     Ok(done)
 }
 
-/// What the files that go were called.
-fn listed_titles(game: &Game, notes: &Notes, undo: &Undo) -> HashMap<String, String> {
-    let gone = |name: &str| undo.gone.iter().any(|gone| gone.name == name);
-    if undo.gone.is_empty() {
-        return HashMap::new();
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::Cell,
+        io::Write as _,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    use async_trait::async_trait;
+    use mcsm_core::http::Artifact;
+    use tokio::io::AsyncRead;
+
+    use super::*;
+    use crate::{
+        fit::{OnBytes, Outside},
+        paths::Paths,
+    };
+
+    thread_local! {
+        /// How many steps are done before it breaks off.
+        pub(super) static STEPS: Cell<usize> = const { Cell::new(usize::MAX) };
     }
-    let files = listed(game, notes, None).map(|list| list.files);
-    let files = files.unwrap_or_default().into_iter();
-    files
-        .filter(|one| gone(&one.name))
-        .map(|one| (one.name, one.title))
-        .collect()
+
+    struct Nobody;
+
+    #[async_trait]
+    impl Outside for Nobody {
+        async fn sent_by_manager(
+            &self,
+            _: [u8; 64],
+            _: u64,
+        ) -> mcsm_core::Result<Box<dyn AsyncRead + Send + Unpin>> {
+            Err(CoreError::Offline)
+        }
+
+        async fn download(
+            &self,
+            _: &Artifact,
+            _: &Path,
+            _: OnBytes<'_>,
+            _: &CancellationToken,
+        ) -> mcsm_core::Result<()> {
+            Err(CoreError::Offline)
+        }
+
+        fn runs(&self, _: &Path) -> bool {
+            false
+        }
+
+        fn free(&self, _: &Path) -> Option<u64> {
+            None
+        }
+    }
+
+    struct World {
+        temp: tempfile::TempDir,
+        game: Game,
+    }
+
+    fn world() -> World {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        paths.make().unwrap();
+        std::fs::create_dir(temp.path().join("bin")).unwrap();
+        let game = Game::of(&paths, &[1; 32], "lab", Arc::new(Nobody)).unwrap();
+        World { temp, game }
+    }
+
+    impl World {
+        fn change(&self, asked: Change) -> Done {
+            let base: Base = ("1.21.1".into(), None);
+            let bin = self.temp.path().join("bin");
+            let to_bin = |file: &Path| {
+                let to = bin.join(file.file_name().unwrap());
+                Ok(std::fs::rename(file, &to).map_err(failed(&to))?)
+            };
+            change(&self.game, Some(&base), None, asked, true, &to_bin).unwrap()
+        }
+
+        /// Whether it came to its end within so many steps.
+        fn breaks(&self, asked: Change, steps: usize) -> Option<Done> {
+            STEPS.set(steps);
+            let done = catch_unwind(AssertUnwindSafe(|| self.change(asked)));
+            STEPS.set(usize::MAX);
+            done.ok()
+        }
+
+        fn put(&self, name: &str, id: &str, number: &str) -> Change {
+            let file = self.temp.path().join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("fabric.mod.json", options).unwrap();
+            let says = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"{number}"}}"#);
+            zip.write_all(says.as_bytes()).unwrap();
+            zip.finish().unwrap();
+            let new = New {
+                file,
+                name: name.into(),
+                known: None,
+                along: false,
+            };
+            Change::Put(Place::Mod, vec![new])
+        }
+
+        fn names(&self) -> Vec<String> {
+            let found = std::fs::read_dir(self.game.folder.join("mods")).unwrap();
+            let names = found.map(|one| one.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// Runs `check` with a world for each step it can break off at, until it does not.
+    fn at_each_step(check: impl Fn(&World, usize) -> bool) {
+        for steps in 0..100 {
+            if check(&world(), steps) {
+                assert!(steps > 2, "it has steps");
+                return;
+            }
+        }
+        panic!("it never comes to its end");
+    }
+
+    #[test]
+    fn whenever_it_breaks_off_each_file_is_known_to_have_been_on_or_off() {
+        at_each_step(|world, steps| {
+            for name in ["a", "b", "c"] {
+                world.change(world.put(&format!("{name}.jar"), name, "1"));
+            }
+            let b = world.change(Change::Look).list.files[1].at.clone();
+            world.change(Change::Turn(b, false));
+            let done = world.breaks(Change::All(Place::Mod, false), steps);
+            world.change(Change::Look);
+            let off = ["a.jar.disabled", "b.jar.disabled", "c.jar.disabled"];
+            assert_eq!(world.names(), off, "{steps}");
+            world.breaks(Change::All(Place::Mod, true), steps);
+            world.change(Change::All(Place::Mod, true));
+            assert_eq!(world.names(), ["a.jar", "b.jar.disabled", "c.jar"]);
+            done.is_some()
+        });
+    }
+
+    #[test]
+    fn whenever_putting_in_or_back_breaks_off_there_is_one_of_the_two() {
+        at_each_step(|world, steps| {
+            world.change(world.put("old.jar", "map", "1"));
+            let done = world.breaks(world.put("new.jar", "map", "2"), steps);
+            world.change(Change::Look);
+            let names = world.names();
+            let is_new = names == ["new.jar"];
+            assert!(is_new || names == ["old.jar"], "{steps}: {names:?}");
+            let in_bin = world.temp.path().join("bin/old.jar").exists();
+            assert_eq!(in_bin, is_new, "{steps}");
+            done.is_some()
+        });
+        at_each_step(|world, steps| {
+            world.change(world.put("old.jar", "map", "1"));
+            let done = world.change(world.put("new.jar", "map", "2"));
+            let done = world.breaks(Change::Back(done.undo.unwrap()), steps);
+            world.change(Change::Look);
+            let names = world.names();
+            assert!(
+                names == ["new.jar"] || names == ["old.jar"],
+                "{steps}: {names:?}"
+            );
+            done.is_some()
+        });
+    }
+
+    #[test]
+    fn what_was_off_before_the_launcher_came_is_none_of_its_own() {
+        let world = world();
+        let Change::Put(_, files) = world.put("a.jar", "a", "1") else {
+            unreachable!()
+        };
+        let mods = world.game.folder.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::copy(&files[0].file, mods.join("a.jar.disabled")).unwrap();
+        let done = world.change(Change::Look);
+        assert_eq!(done.list.files.len(), 1);
+        assert!(!done.list.files[0].on);
+        for on in [false, true] {
+            world.change(Change::All(Place::Mod, on));
+        }
+        assert!(off_here(&world.game).is_empty());
+        assert_eq!(world.names(), ["a.jar.disabled"]);
+
+        // What was turned off here is, until another file has its name.
+        world.change(world.put("b.jar", "b", "1"));
+        let b = world.change(Change::Look).list.files[1].at.clone();
+        world.change(Change::Turn(b, false));
+        assert_eq!(off_here(&world.game).len(), 1);
+        std::fs::write(mods.join("b.jar.disabled"), "another").unwrap();
+        assert!(off_here(&world.game).is_empty());
+    }
 }

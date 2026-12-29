@@ -26,6 +26,8 @@ pub enum Error {
     /// told: it is not whole, or has letters the code page of Windows lacks.
     #[error("the folder of the game cannot be told to Java")]
     BadFolder,
+    #[error("the folder of the game is in that of another")]
+    FolderTaken,
     /// This build of Forge can only be set up by hand, in a window of its own.
     #[error("this build of the loader cannot be set up")]
     LoaderTooOld,

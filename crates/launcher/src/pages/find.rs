@@ -157,13 +157,21 @@ impl Shell {
 
     /// Takes back what was told with this number.
     pub(crate) fn take_back(&mut self, number: u64, cx: &mut Context<Self>) {
-        self.launcher.read(cx).desk().take_back(number);
-        if let Some(finding) = &mut self.server.finding
-            && let Some((_, files)) = finding.put.take_if(|(of, _)| *of == number)
-            && let Some((web, _)) = &finding.web
-        {
-            web.update(cx, |web, cx| web.give_back(&files, cx));
-        }
+        let desk = self.launcher.read(cx).desk().clone();
+        cx.spawn(async move |shell, cx| {
+            if !desk.take_back(number).await {
+                return;
+            }
+            let _ = shell.update(cx, |shell, cx| {
+                if let Some(finding) = &mut shell.server.finding
+                    && let Some((_, files)) = finding.put.take_if(|(of, _)| *of == number)
+                    && let Some((web, _)) = &finding.web
+                {
+                    web.update(cx, |web, cx| web.give_back(&files, cx));
+                }
+            });
+        })
+        .detach();
     }
 
     /// The window for files: where to let them go, and the button that picks them. They go

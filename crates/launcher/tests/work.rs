@@ -18,6 +18,7 @@ use mcsm_launcher::{
     fit::{self, Ask, Web},
     hands::Came,
     line::{Act, Big, Line, Mark, line},
+    own::{At, Why},
     paths::Paths,
     shown::{Failed, Files, Goto, Id, Login, Own, Shown, Stage, Step},
     start::Ended,
@@ -1986,9 +1987,9 @@ async fn a_mod_of_ones_own_is_told_and_taken_back_once() {
     assert_eq!((&*last.text, last.back), ("map.jar을 넣었습니다", number));
     assert!(world.now().of[&id("lab")].mine.has_mods_on());
     world.fake.took();
-    world.work.take_back(number.unwrap() + 1);
-    world.work.take_back(number.unwrap());
-    world.work.take_back(number.unwrap());
+    assert!(!world.work.take_back(number.unwrap() + 1).await);
+    assert!(world.work.take_back(number.unwrap()).await);
+    assert!(!world.work.take_back(number.unwrap()).await);
     world.rest().await;
     let backs = world.fake.took();
     assert_eq!(backs.iter().filter(|call| *call == "mine back").count(), 1);
@@ -2001,16 +2002,17 @@ async fn only_the_last_change_is_taken_back() {
     let lab = id("lab");
     let first = world.work.put_mine(&lab, Place::Mod, files("a.jar"));
     let first = first.await.1.unwrap();
-    world.work.take_out_mine(&id("lab"), Place::Mod, "a.jar");
+    let a = At::new(Place::Mod, "a.jar");
+    world.work.take_out_mine(&id("lab"), &a);
     world.rest().await;
     let last = world.now().notices.last().cloned().unwrap();
     assert_eq!(last.text, "a.jar을 뺐습니다");
     assert_ne!(last.back, Some(first));
     world.fake.took();
-    world.work.take_back(first);
+    world.work.take_back(first).await;
     world.rest().await;
     assert!(!world.fake.took().contains(&"mine back".to_string()));
-    world.work.take_back(last.back.unwrap());
+    world.work.take_back(last.back.unwrap()).await;
     world.called("mine back").await;
 }
 
@@ -2023,7 +2025,8 @@ async fn what_is_changed_under_a_game_is_said_to_count_from_the_next() {
     .await;
     world.plays("lab").await;
     world.fake.told(|told| told.waits = true);
-    world.work.turn_mine(&id("lab"), Place::Mod, "a.jar", false);
+    let a = At::new(Place::Mod, "a.jar");
+    world.work.turn_mine(&id("lab"), &a, false);
     world.rest().await;
     assert_eq!(world.notices(), ["다음 플레이부터 적용됩니다"]);
     assert!(!world.now().of[&id("lab")].mine.files[0].on, "as asked");
@@ -2124,4 +2127,94 @@ async fn what_was_found_is_put_in_and_what_stands_in_its_way_is_told() {
     let last = world.notices().pop().unwrap();
     assert_eq!(last, "Modrinth에 연결할 수 없습니다");
     assert_eq!(world.now().of[&id("lab")].adding, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_is_not_played_without_ones_own_mods_while_one_is_on_still() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+    })
+    .await;
+    world.plays("lab").await;
+    world.ends(Ended::Failed { report: None }).await;
+    world.fake.told(|told| told.held = Some("a.jar".into()));
+    world.fake.took();
+    world.work.act(&id("lab"), &Act::PlayWithout);
+    world.rest().await;
+    assert!(!world.fake.took().contains(&"go oli_friend".to_string()));
+    let said = world.notices().pop().unwrap();
+    assert_eq!(said, "a.jar: 끄지 못했습니다");
+    assert_eq!(world.line("lab").acts.first(), Some(&Act::PlayWithout));
+    // Once nothing holds it, it is played.
+    world.fake.told(|told| told.held = None);
+    world.work.act(&id("lab"), &Act::PlayWithout);
+    world.called("go oli_friend").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_fails_leaves_the_last_one_to_be_taken_back() {
+    let world = world().await;
+    let put = |name: &str| {
+        let files = vec![PathBuf::from(name)];
+        let (work, id) = (&world.work, id("lab"));
+        async move { work.put_mine(&id, Place::Mod, files).await.1 }
+    };
+    let first = put("a.jar").await.unwrap();
+    world.fake.told(|told| {
+        let refuse = || mcsm_core::Error::Offline.into();
+        told.refusals.insert("mine", Box::new(refuse));
+    });
+    assert_eq!(put("b.jar").await, None);
+    assert!(!world.work.take_back(first).await, "it fails, too");
+    world.fake.told(|told| {
+        told.refusals.clear();
+        told.unback = Some(Why::Other);
+    });
+    assert!(!world.work.take_back(first).await, "it is refused");
+    assert!(world.work.take_back(first).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_folder_that_is_anothers_is_told_by_the_line() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into()];
+        let taken: fn() -> Error = || Error::FolderTaken;
+        told.refusals.insert("plan", Box::new(taken));
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    let words = "이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요";
+    assert_eq!(world.text("lab"), words);
+    world.fake.told(|told| told.refusals.clear());
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(world.text("lab"), "3 / 20");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_off_or_cannot_be_used_does_for_nothing_that_needs_it() {
+    use mcsm_launcher::own::{Bad, Project};
+    let of = |name: &str, on, bad| {
+        let project = Project {
+            id: name.into(),
+            slug: name.into(),
+            version: Some("1".into()),
+        };
+        let mut one = my_mod(name);
+        (one.on, one.bad, one.project) = (on, bad, Some(project));
+        one
+    };
+    let world = world_with(two(), |told| {
+        told.mine.files = vec![
+            of("on", true, None),
+            of("off", false, None),
+            of("bad", true, Some(Bad::ServerOnly)),
+        ];
+    })
+    .await;
+    let used = world.now().of[&id("lab")].used(Place::Mod);
+    assert_eq!(used.keys().collect::<Vec<_>>(), ["on"]);
+    assert_eq!(used["on"].version.as_deref(), Some("1"));
 }

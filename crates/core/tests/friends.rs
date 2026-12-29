@@ -1956,6 +1956,24 @@ async fn what_the_server_or_friends_have_is_not_brought_along() {
 }
 
 #[tokio::test]
+async fn what_is_off_on_the_server_is_brought_along() {
+    let library = jar("library");
+    let known = [of(&library, "library", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    world.put("mods/library.jar.disabled", &library);
+    has_versions(&world, &[("wanted", &["library"]), ("library", &[])]).await;
+    world.pack().await;
+
+    let chosen = world
+        .contents
+        .choose_for_friends(ID, Place::Mod, "wanted", "Wanted")
+        .await
+        .unwrap();
+
+    assert_eq!(chosen_titles(&chosen), ["Wanted", "Title of library"]);
+}
+
+#[tokio::test]
 async fn a_project_with_nothing_that_fits_is_not_chosen() {
     let world = World::new(ServerKind::Fabric).await;
     Mock::given(method("GET"))

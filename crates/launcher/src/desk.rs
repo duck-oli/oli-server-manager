@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use crate::{
     Result,
     line::{Act, Big},
+    own::At,
     shown::{Consent, Id, Shown},
 };
 
@@ -48,7 +49,7 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn turn(&self, id: &Id, place: Place, name: &str, on: bool);
 
     /// Turns something of the friend's own on or off.
-    fn turn_mine(&self, id: &Id, place: Place, name: &str, on: bool);
+    fn turn_mine(&self, id: &Id, at: &At, on: bool);
     /// Turns all of the friend's own on or off at once. Each stays as it is in itself.
     fn turn_all(&self, id: &Id, place: Place, on: bool);
     /// Puts in files of the friend's own. Tells which of them were, and the number by
@@ -62,9 +63,10 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     /// Puts in what was found on Modrinth, with what it needs.
     fn put_found(&self, id: &Id, place: Place, hit: &Found);
     /// Sends a file of the friend's own to the Recycle Bin.
-    fn take_out_mine(&self, id: &Id, place: Place, name: &str);
-    /// Takes back what was told with this number. The second time nothing is done.
-    fn take_back(&self, number: u64);
+    fn take_out_mine(&self, id: &Id, at: &At);
+    /// Takes back what was told with this number, and tells whether that was done. The
+    /// second time nothing is.
+    async fn take_back(&self, number: u64) -> bool;
 
     /// `None` for what the manager recommends.
     fn set_memory(&self, id: &Id, mb: Option<u32>);
