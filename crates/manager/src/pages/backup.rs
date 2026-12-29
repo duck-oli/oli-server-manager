@@ -11,8 +11,8 @@ use std::{path::PathBuf, time::SystemTime};
 
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::Selectable as _,
     component::{WindowExt as _, dialog::DialogId},
     div,
@@ -24,7 +24,8 @@ use mcsm_core::{
     plans::AUTO_BACKUP,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, TabItem, button, card, icon_button, moving_bar, progress_bar, tabs,
+    BtnStyle, IconName, Rise as _, TabItem, arriving, button, card, icon_button, moving_bar,
+    newcomers, progress_bar, tabs,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_scrollbar,
 };
@@ -655,13 +656,23 @@ impl BackupPage {
     }
 }
 
+/// Takes the room that is left of the page.
+fn column() -> Div {
+    div().flex_1().min_h_0().flex().flex_col()
+}
+
 impl Render for BackupPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(server) = self.server.clone() else {
             return div().into_any_element();
         };
+        let place = arriving("backup-place", self.settings, window, cx);
         if self.settings {
-            return self.settings_view(&server, window, cx).into_any_element();
+            let settings = self.settings_view(&server, window, cx);
+            return column()
+                .risen(place, size::ARRIVE)
+                .child(settings)
+                .into_any_element();
         }
         let (error, overview, active_job, next_auto, backup_dir, automatic_off) = {
             let model = self.model.read(cx);
@@ -826,6 +837,10 @@ impl Render for BackupPage {
             Tab::Auto => &overview.auto.backups,
             Tab::Manual => &overview.manual.backups,
         };
+        let shown = format!("{server}-{selected_tab}");
+        let arrived = arriving("backup-tab", shown.clone(), window, cx);
+        let ids = items.iter().map(|info| info.id.clone());
+        let came = newcomers("backup-came", shown, ids, window, cx);
         let list_card: AnyElement = if items.is_empty() {
             card()
                 .p(size::DIALOG_PAD)
@@ -835,7 +850,15 @@ impl Render for BackupPage {
         } else {
             let rows: Vec<AnyElement> = items
                 .iter()
-                .map(|info| self.backup_row(self.tab, info, now, cx))
+                .map(|info| {
+                    let row = self.backup_row(self.tab, info, now, cx);
+                    let part = came.get(&info.id).copied().unwrap_or(1.);
+                    div()
+                        .flex_none()
+                        .risen(part, Pixels::ZERO)
+                        .child(row)
+                        .into_any_element()
+                })
                 .collect();
             let list = div()
                 .id("backup-list")
@@ -877,9 +900,18 @@ impl Render for BackupPage {
             .min_h_0()
             .flex()
             .flex_col()
+            .risen(place, size::ARRIVE)
             .child(tab_bar)
             .child(top_card)
-            .child(list_card)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .child(list_card),
+            )
             .into_any_element()
     }
 }

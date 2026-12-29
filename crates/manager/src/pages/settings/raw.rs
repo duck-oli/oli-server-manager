@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use mcsm_core::config::{Document, Format, Value};
 use mcsm_ui::{
-    BtnStyle, button, card, dialog,
+    BtnStyle, button, card, dialog, reveal_drawn,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -507,7 +507,7 @@ impl SettingsPage {
                     .child(line("raw-secret", warning))
             }))
             .children(gone.then(|| self.gone_card(path, cx)))
-            .children(conflict)
+            .child(reveal_drawn(("raw-changed", 0usize), conflict).gap(size::FORM_GAP))
             .child(
                 card()
                     .flex_1()

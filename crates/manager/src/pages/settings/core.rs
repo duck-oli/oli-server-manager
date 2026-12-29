@@ -24,8 +24,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, Chip, IconName, Surface, button, choice_chips, dialog, moving_bar, progress_bar,
-    select, toast,
+    BtnStyle, Chip, IconName, Reveal, Surface, button, choice_chips, dialog, moving_bar,
+    progress_bar, reveal, select, toast,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -38,7 +38,7 @@ use crate::{
     pages::{
         add_server::{
             AddForm, BUILDS_LOADING, KINDS, LOADERS, NO_BUILDS, NO_VERSIONS, build_name,
-            builds_unread, description, forge_support, loader_name,
+            builds_unread, description, forge_support, loader_choice,
         },
         backup::text::format_backup_time,
         subject, toward,
@@ -866,8 +866,11 @@ impl CoreWindow {
             .on_select(move |ix, _, cx| {
                 form.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
             });
-        let support =
-            (chosen == ServerKind::Forge).then(|| forge_support("core-forge").justify_start());
+        let is_forge = chosen == ServerKind::Forge;
+        let support = reveal("core-forge-row", is_forge.then_some(()), |(), _, _| {
+            forge_support("core-forge").justify_start()
+        })
+        .gap(size::FORM_GAP);
         field(
             "종류",
             div()
@@ -875,29 +878,21 @@ impl CoreWindow {
                 .flex_col()
                 .gap(size::FORM_GAP)
                 .child(kinds)
-                .children(support),
+                .child(support),
         )
     }
 
-    fn loaders(&self, cx: &App) -> Option<Div> {
-        let form = self.form.read(cx);
-        let chosen = form.loader()?;
-        let chips = LOADERS
-            .iter()
-            .map(|loader| {
-                let name = format!("{} 로더", loader_name(*loader));
-                Chip::new(loader_name(*loader)).name(name)
-            })
-            .collect();
-        let selected = LOADERS.iter().position(|loader| *loader == chosen);
+    fn loaders(&self, cx: &App) -> Reveal<Option<usize>> {
+        let chosen = self.form.read(cx).loader();
+        let chosen = chosen.map(|chosen| LOADERS.iter().position(|loader| *loader == chosen));
         let to = self.form.clone();
-        let loaders = choice_chips("core-loaders", chips, selected)
-            .name("모드 로더")
-            .at_start()
-            .on_select(move |ix, _, cx| {
+        reveal("core-loaders-row", chosen, move |selected, _, _| {
+            let loaders = loader_choice("core-loaders", selected, move |ix, cx| {
                 to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
             });
-        Some(field("로더", loaders))
+            field("로더", loaders.at_start())
+        })
+        .gap(size::DIALOG_GAP)
     }
 
     fn versions(&self, cx: &App) -> Div {
@@ -1122,7 +1117,7 @@ impl Render for CoreWindow {
             .flex_col()
             .gap(size::DIALOG_GAP)
             .child(self.kinds(cx))
-            .children(self.loaders(cx))
+            .child(self.loaders(cx))
             .child(self.versions(cx))
             .child(self.builds(cx))
             .when(!warnings.is_empty(), |this| {

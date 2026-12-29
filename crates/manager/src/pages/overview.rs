@@ -17,7 +17,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{
     BtnStyle, CurveMark, Dot, FULL_AT, IconName, InputState, WARN_AT, button, card, icon_button,
-    segmented, status_dot,
+    reveal, segmented, status_dot,
     tokens::{StyledText as _, color, motion, size, text},
     usage_curve,
 };
@@ -537,7 +537,7 @@ impl Render for OverviewPage {
         let banner = match &view.state {
             RunState::Crashed { code, report } => {
                 let change = self.model.read(cx).failed_change(&id).cloned();
-                Some(self.crash_banner(&id, *code, report.clone(), change))
+                Some((*code, report.clone(), change))
             }
             _ => None,
         };
@@ -551,6 +551,15 @@ impl Render for OverviewPage {
         } else {
             Some(self.curve_card(&id, &view, cx))
         };
+        let (page, of) = (cx.entity(), id.clone());
+        let banner = reveal(
+            format!("banner-{id}"),
+            banner,
+            move |(code, report, change), _, cx| {
+                page.read(cx).crash_banner(&of, code, report, change)
+            },
+        )
+        .gap(size::CARD_GAP);
         let log = self.log.view(self.model.clone(), id.clone(), window, cx);
         let command = self.command_line(window, cx);
         let busy = {
@@ -578,7 +587,7 @@ impl Render for OverviewPage {
             .flex()
             .flex_col()
             .gap(size::CARD_GAP)
-            .children(banner)
+            .child(banner)
             .children(curve)
             .child(
                 div()

@@ -501,7 +501,7 @@ impl ContentPage {
                     .flex_col()
                     .child(header)
                     // What is looked at of a file that came, with the way out.
-                    .children(self.putting_card(cx))
+                    .child(self.putting_card(cx))
                     .child(div().flex_1().min_h_0().child(web.clone()))
                     .into_any_element(),
             );

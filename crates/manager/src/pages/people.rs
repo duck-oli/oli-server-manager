@@ -25,8 +25,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, Surface, TabItem, ToastId, button, card, close_toast,
-    focus_mark, tabs, text_input, toast,
+    BtnStyle, IconName, InputState, Rise as _, Surface, TabItem, ToastId, arriving, button, card,
+    close_toast, focus_mark, tabs, text_input, toast,
     tokens::{StyledText as _, color, motion, radius, size, text as style},
     with_scrollbar,
 };
@@ -831,14 +831,24 @@ impl Render for PeoplePage {
         if self.server.is_none() {
             return div().into_any_element();
         }
+        let shown = (self.server.clone(), self.tab().name());
+        let arrived = arriving("user-tab", shown, window, cx);
         div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
             .child(self.tab_bar(cx))
-            .children(self.head(cx))
-            .child(self.list(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .children(self.head(cx))
+                    .child(self.list(window, cx)),
+            )
             .into_any_element()
     }
 }
