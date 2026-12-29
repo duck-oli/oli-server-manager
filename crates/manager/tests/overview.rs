@@ -1927,3 +1927,97 @@ fn the_newest_lines_are_followed_again_after_another_page(cx: &mut TestAppContex
     run.line(cx, OAK, Level::Info, "줄 261.");
     assert!(run.shows(cx, "줄 261."));
 }
+
+// What the readings cost while nobody reads them
+
+/// Counts how often the model tells its pages of something, until dropped.
+fn count_told(run: &Run, cx: &mut TestAppContext) -> (Rc<Cell<usize>>, gpui_kit::Subscription) {
+    let told = Rc::new(Cell::new(0));
+    let count = told.clone();
+    let watch = cx.update(|cx| cx.observe(&run.model, move |_, _| count.set(count.get() + 1)));
+    (told, watch)
+}
+
+/// Readings like those the page has, with this much of the processor in use.
+fn with_cpu(run: &Run, cx: &mut TestAppContext, cpu: f32) -> Overview {
+    let mut overview = run.overview(cx, OAK);
+    let mut usage = overview.usage.unwrap_or_default();
+    usage.cpu = cpu;
+    overview.usage = Some(usage);
+    overview
+}
+
+#[gpui_kit::test]
+fn a_minimized_window_takes_no_readings_and_has_them_when_it_is_back(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let asked = run.backend.overview_calls().len();
+    show_window(&run, cx, WindowVisibility::Hidden);
+    let (told, watch) = count_told(&run, cx);
+    for cpu in [11., 22., 33.] {
+        let overview = with_cpu(&run, cx, cpu);
+        run.set_overview(cx, OAK, overview);
+    }
+    assert_eq!(told.get(), 0, "nobody is told of what nobody sees");
+    drop(watch);
+
+    // Nothing is asked for on the way back: what there is now is there at once.
+    run.backend.hold_overview();
+    let window = run.open(cx);
+    cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(
+        run.overview(cx, OAK).usage.map(|usage| usage.cpu),
+        Some(33.)
+    );
+    assert!(run.shows(cx, "33%"));
+    assert_eq!(run.backend.overview_calls().len(), asked);
+    run.backend.release_overview();
+
+    // And from then on as before.
+    let overview = with_cpu(&run, cx, 44.);
+    run.set_overview(cx, OAK, overview);
+    assert!(run.shows(cx, "44%"));
+}
+
+#[gpui_kit::test]
+fn a_page_that_shows_no_readings_takes_none(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let asked = run.backend.overview_calls().len();
+    for page in [Page::Files, Page::Content, Page::Backup, Page::Schedule] {
+        run.open_page(cx, page);
+        let (told, watch) = count_told(&run, cx);
+        let before = run.overview(cx, OAK);
+        let overview = with_cpu(&run, cx, 55.);
+        run.set_overview(cx, OAK, overview);
+        assert_eq!(told.get(), 0, "{page:?}");
+        assert_eq!(run.overview(cx, OAK), before, "{page:?}: not even taken");
+        drop(watch);
+        let overview = with_cpu(&run, cx, 12.);
+        run.backend.set_overview(OAK, overview);
+    }
+    let overview = with_cpu(&run, cx, 66.);
+    run.set_overview(cx, OAK, overview);
+    run.backend.hold_overview();
+    run.open_page(cx, Page::Overview);
+    assert!(run.shows(cx, "66%"), "there with the page");
+    assert_eq!(run.backend.overview_calls().len(), asked);
+    run.backend.release_overview();
+}
+
+/// A server that is off has nothing to tell a window that nobody sees: nothing
+/// is kept of it, so that the backend can stop looking at it.
+#[gpui_kit::test]
+fn a_minimized_window_keeps_nothing_of_a_server_that_is_off(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.click(cx, "모드 실험실, 꺼짐");
+    assert!(run.backend.is_watched(LAB));
+    show_window(&run, cx, WindowVisibility::Hidden);
+    assert!(!run.backend.is_watched(LAB));
+    // One that is on is kept, to be there when the window is.
+    run.set_state(cx, LAB, running());
+    assert!(run.backend.is_watched(LAB));
+    run.set_state(cx, LAB, RunState::Stopped);
+    assert!(!run.backend.is_watched(LAB));
+    show_window(&run, cx, WindowVisibility::Visible);
+    assert!(run.backend.is_watched(LAB));
+}
