@@ -77,6 +77,7 @@ async fn world() -> World {
             play: Arc::new(Play::with(&paths, Arc::new(web), Home::default())),
             paths,
             minecraft: None,
+            language: None,
         },
         managers,
         id: Id {

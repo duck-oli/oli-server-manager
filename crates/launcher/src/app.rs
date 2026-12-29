@@ -2,11 +2,12 @@
 //! asks of [`Desk`], and whether it stays without a window. The window is
 //! [`crate::shell::Shell`].
 
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Task, Window, size,
 };
+use mcsm_core::run::split_args;
 use mcsm_link::{Invite, Place};
 use mcsm_ui::{
     toast,
@@ -19,14 +20,15 @@ use crate::{
     desk::Desk,
     line::{Big, NOT_KEPT, line},
     one::Taken,
+    pages::own::as_typed,
     paths::APP_NAME,
     shell::Shell,
     shown::{Consent, Goto, Id, Login, Shown, Step},
 };
 
-const TOO_MANY: &str = "서버를 더 추가할 수 없습니다";
-const STAYS: &str = "게임하는 동안 런처가 알림 영역에 남습니다";
-const STAYS_TO_FETCH: &str = "받는 동안 런처가 알림 영역에 남습니다";
+const TOO_MANY: &str = "서버를 더 추가할 수 없습니다. 안 쓰는 서버를 목록에서 빼세요";
+const STAYS: &str = "게임하는 동안 런처가 시계 옆에 남습니다";
+const STAYS_TO_FETCH: &str = "받는 동안 런처가 시계 옆에 남습니다";
 
 /// What the launcher asks of the notification area.
 pub trait Desktop {
@@ -98,6 +100,15 @@ pub(crate) enum Find {
     Watching,
 }
 
+/// JVM options as they stand in their field. They are kept once the friend is done with
+/// them and they can be used. Until then what worked before stays, and so do they.
+#[derive(Debug, Clone)]
+struct Draft {
+    text: String,
+    /// What the field was filled with as recommended.
+    filled_with: String,
+}
+
 pub struct Launcher {
     desk: Arc<dyn Desk>,
     desktop: Rc<dyn Desktop>,
@@ -105,6 +116,10 @@ pub struct Launcher {
     shown: Shown,
     page: Page,
     tab: Tab,
+    /// The tab each server was left with.
+    tabs: HashMap<Id, Tab>,
+    /// JVM options that are typed and not kept yet.
+    drafts: HashMap<Id, Draft>,
     window: Option<AnyWindowHandle>,
     /// The window was closed, or made small, and no page is seen.
     unseen: bool,
@@ -151,6 +166,8 @@ impl Launcher {
             shown,
             page: Page::Home,
             tab: Tab::ALL[0],
+            tabs: HashMap::new(),
+            drafts: HashMap::new(),
             window: None,
             unseen: false,
             seen: None,
@@ -309,8 +326,10 @@ impl Launcher {
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
+            self.keep_draft();
             if let Page::Server(id) = &page {
-                self.tab = self.first_tab(id);
+                let left = self.tabs.get(id).copied();
+                self.tab = left.unwrap_or_else(|| self.first_tab(id));
             }
             self.page = page;
             self.big = None;
@@ -365,8 +384,58 @@ impl Launcher {
     }
 
     pub fn choose(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.keep_draft();
         self.tab = tab;
+        if let Page::Server(id) = &self.page {
+            self.tabs.insert(id.clone(), tab);
+        }
         cx.notify();
+    }
+
+    /// The JVM options of a server that are typed and not kept.
+    pub(crate) fn draft(&self, id: &Id) -> Option<&str> {
+        self.drafts.get(id).map(|draft| draft.text.as_str())
+    }
+
+    /// Notes what stands in the field, which was filled with `filled_with` as recommended.
+    pub(crate) fn type_jvm(&mut self, id: &Id, text: &str, filled_with: String) {
+        let own = self.shown.of.get(id).and_then(|of| of.own.jvm.as_ref());
+        if text.trim() == own.unwrap_or(&filled_with).trim() {
+            // Nothing is changed.
+            self.drafts.remove(id);
+            return;
+        }
+        let text = text.to_string();
+        self.drafts.insert(id.clone(), Draft { text, filled_with });
+    }
+
+    /// Keeps what was typed on the page in front, if it can be used.
+    pub(crate) fn keep_draft(&mut self) {
+        let Page::Server(id) = &self.page else {
+            return;
+        };
+        let can_be_used = |draft: &mut Draft| split_args(&draft.text).is_ok();
+        let Some(draft) = self
+            .drafts
+            .get_mut(id)
+            .is_some_and(can_be_used)
+            .then(|| self.drafts.remove(id))
+            .flatten()
+        else {
+            return;
+        };
+        let typed = draft.text.trim().to_string();
+        let Some(of) = self.shown.of.get_mut(id) else {
+            return;
+        };
+        let recommended = of.pack.as_ref().map(|pack| as_typed(&pack.jvm));
+        let is_recommended = typed == draft.filled_with || recommended.as_ref() == Some(&typed);
+        let own = (!is_recommended).then_some(typed);
+        if of.own.jvm != own {
+            // The field can be made anew before the desk tells.
+            of.own.jvm.clone_from(&own);
+            self.desk.set_jvm(id, own);
+        }
     }
 
     /// Notes since when the big button of the page is what it is.
@@ -404,7 +473,10 @@ impl Launcher {
         if again || (consents && began < self.since + motion::ARM) {
             return;
         }
-        self.desk.press(id, big, agreed.as_ref());
+        let id = id.clone();
+        // It is played with what stands there.
+        self.keep_draft();
+        self.desk.press(&id, big, agreed.as_ref());
     }
 
     /// Opens a server and plays on it, from home.
@@ -461,7 +533,8 @@ impl Launcher {
     /// The notice that was not shown yet. Of more than one the last is.
     /// With the number by which it is taken back.
     pub(crate) fn new_notice(&mut self) -> Option<(String, Option<u64>)> {
-        let last = self.shown.notices.last()?;
+        let mut notices = self.shown.notices.iter().rev();
+        let last = notices.find(|one| !one.text.is_empty())?;
         (std::mem::replace(&mut self.told, last.number) < last.number)
             .then(|| (last.text.clone(), last.back))
     }
@@ -500,6 +573,7 @@ impl Launcher {
     /// The window is to be closed. While something goes on the launcher stays: without the
     /// window if there is an icon to come back by, and else with a small one.
     pub fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_draft();
         if !self.goes_on() {
             return self.quit_requested(cx);
         }
@@ -519,6 +593,7 @@ impl Launcher {
     /// The launcher is to end. A game that goes through it to the server would lose that:
     /// this is asked first.
     pub fn quit_requested(&mut self, cx: &mut Context<Self>) {
+        self.keep_draft();
         // The work itself, which may be ahead of what is on the screen.
         if self.desk.shown().borrow().carried().is_none() {
             return self.quit(cx);

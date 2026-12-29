@@ -142,6 +142,8 @@ pub enum Bad {
     Server,
     /// It is for this loader.
     Loader(&'static str),
+    /// It is for a loader a friend need not know the name of.
+    OtherLoader,
     /// Only a server uses it.
     ServerOnly,
 }
@@ -160,6 +162,7 @@ impl Mine {
         Some(match (&self.bad, &self.doubt) {
             (Some(Bad::Server), _) => "서버에 이미 있습니다".into(),
             (Some(Bad::Loader(name)), _) => format!("{name}용이라 쓸 수 없습니다"),
+            (Some(Bad::OtherLoader), _) => "이 서버에 맞지 않아 쓸 수 없습니다".into(),
             (Some(Bad::ServerOnly), _) => "서버용이라 쓸 수 없습니다".into(),
             (None, Some(Doubt::Game(game))) => format!("{game}용이라 켜지지 않을 수 있습니다"),
             (None, Some(Doubt::Untold)) => "켜지지 않을 수 있습니다".into(),
@@ -674,14 +677,14 @@ fn read_once(path: &Path, stamp: Stamp) -> Arc<Facts> {
     facts
 }
 
-fn loader_name(loader: &str) -> &'static str {
-    match loader {
+fn for_loader(loader: &str) -> Bad {
+    Bad::Loader(match loader {
         "fabric" => "Fabric",
         "quilt" => "Quilt",
         "forge" => "Forge",
         "neoforge" => "NeoForge",
-        _ => "다른 로더",
-    }
+        _ => return Bad::OtherLoader,
+    })
 }
 
 /// What a file has to be made for.
@@ -725,7 +728,7 @@ fn judge(
             lacks.then(|| games.last().cloned()).flatten()
         });
         if is_mod && !any_fits(&told, &fit) {
-            bad = Some(Bad::Loader(loader_name(told[0])));
+            bad = Some(for_loader(told[0]));
         } else if only {
             bad = Some(Bad::ServerOnly);
         } else if let Some(game) = other_game {

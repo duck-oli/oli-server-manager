@@ -4,7 +4,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::update::LAUNCHER_RELEASES;
+use mcsm_core::update::LAUNCHER_SETUP;
 use mcsm_link::Who;
 use mcsm_ui::{
     BtnStyle, IconName, Rise as _, button, card, progress_bar, reveal, spinner,
@@ -66,6 +66,7 @@ impl Shell {
         let name = shown.player.as_ref().map(|player| player.name.clone());
         let mut fails = false;
         let mut controls = Vec::new();
+        let mut off = None;
         let who = match of_account(shown) {
             None => {
                 let why = if shown.playing.is_some() {
@@ -80,6 +81,7 @@ impl Shell {
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.launcher.read(cx).desk().sign_out();
                     }));
+                off = why;
                 let out = match why {
                     Some(why) => out.reason(why),
                     None => out,
@@ -117,7 +119,9 @@ impl Shell {
         };
         let who =
             caption(said("account-name", who)).when(fails, |this| this.text_color(color::FAIL));
-        setting(said("account", "계정"), [who], Some(beside(controls)))
+        let why = off.map(|why| caption(said("sign-out-why", why)));
+        let under = [who].into_iter().chain(why);
+        setting(said("account", "계정"), under, Some(beside(controls)))
     }
 
     /// The one folder of the launcher. None where there is none to show.
@@ -190,7 +194,7 @@ impl Shell {
                 let is_old = |one: Reach| one == Reach::Outdated(Who::Launcher);
                 let is_old = managers.iter().any(|one| is_old(one.reach));
                 let get = button("get-setup", Act::GetSetup.word(), style)
-                    .on_click(|_, _, cx| cx.open_url(LAUNCHER_RELEASES));
+                    .on_click(|_, _, cx| cx.open_url(LAUNCHER_SETUP));
                 // Only then it has to be.
                 let under = is_old.then(|| under(SET_UP_ANEW)).flatten();
                 (under, Some(get.into_any_element()))

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 use zeroize::Zeroizing;
 
 use crate::account::Session;
@@ -72,7 +72,7 @@ pub struct Direct(Arc<Inner>);
 
 struct Inner {
     note: PathBuf,
-    /// The last game, should the note not have been written. Held during a start.
+    /// The last game, as it was noted. Held during a start.
     last: Mutex<Option<Note>>,
 }
 
@@ -109,7 +109,11 @@ impl Inner {
         if let Some(folder) = self.note.parent() {
             std::fs::create_dir_all(folder).map_err(failed(folder))?;
         }
-        Ok(write_atomic(&self.note, &text)?)
+        write_atomic(&self.note, &text).map_err(|error| match error {
+            // Told as a disk without room, as where the files of the game did not fit.
+            mcsm_core::Error::Io { path, source } => failed(&path)(source).into(),
+            error => error.into(),
+        })
     }
 
     /// Waits for the disk.
@@ -151,7 +155,9 @@ impl Inner {
             .args(ready.game.iter().map(|word| fill(word, value)))
             .stdout(to.try_clone().map_err(failed(folder))?)
             .stderr(to);
-        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+        // Held back until it is noted, see below.
+        let flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
         // In no job of the launcher's, so that it stays when that is closed.
         let child = command
             .spawn()
@@ -168,10 +174,19 @@ impl Inner {
             id,
             game_dir: folder.clone(),
         };
-        *last = Some(note.clone());
-        if self.write(&note).is_err() {
+        // Noted before it does anything: a game that the next launcher does not find
+        // would be started a second time, in the same folder. One that cannot be noted,
+        // as on a full disk, is ended before it ran.
+        let let_go = self.write(&note).and_then(|()| {
+            let let_go = process.resume(number);
+            Ok(let_go.map_err(failed(&ready.java))?)
+        });
+        if let Err(error) = let_go {
             tracing::warn!("cannot note that the game runs");
+            process.end();
+            return Err(error);
         }
+        *last = Some(note.clone());
         let secret = session.token.clone();
         let (tell, printed) = watch::channel(());
         let log = Told(log, tell);

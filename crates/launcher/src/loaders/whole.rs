@@ -191,8 +191,8 @@ pub(super) fn text_at(path: &Path) -> Result<Option<Vec<u8>>> {
 /// With `all` not set, the libraries the launcher can fetch by itself are left to it.
 /// Tells of a whole one which files were read and are right.
 ///
-/// A version file that cannot be one of a loader, and is not one the app laid, is the
-/// user's to see to: [`Error::LoaderDiffers`].
+/// A version file that cannot be one of a loader is no whole one, whoever laid it: the
+/// right one takes its place.
 pub(super) fn is_whole(
     minecraft: &Path,
     notes: &Path,
@@ -210,10 +210,7 @@ pub(super) fn is_whole(
     };
     let note = Note::of(notes, id, game, Some(&text));
     let Some(file) = VersionFile::usable(&text, id, game) else {
-        return match note {
-            Some(note) if note.claims(&text) => Ok(None),
-            _ => Err(Error::LoaderDiffers(minecraft.join(&version))),
-        };
+        return Ok(None);
     };
     let mut files = file.named(all)?;
     if let Some(note) = note {

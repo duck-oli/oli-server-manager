@@ -1,5 +1,5 @@
 //! What is asked of Windows: a process by its number and its start, and the memory of
-//! the PC. Processes are only looked at, never ended.
+//! the PC. Processes are only looked at: none is ended but one that was never let run.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -7,12 +7,17 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FILETIME, HWND, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0,
+    ERROR_INVALID_PARAMETER, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, STILL_ACTIVE,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
@@ -50,6 +55,49 @@ impl Process {
         let process = Process(unsafe { OwnedHandle::from_raw_handle(process) });
         let same = id.started.is_some() && started_of(&process.0) == id.started;
         (same && process.ended().is_none()).then_some(process)
+    }
+
+    /// Lets one run that was started held back, whose number is `number`. Windows
+    /// tells the threads of all processes at once: a new one has a single thread.
+    pub fn resume(&self, number: u32) -> io::Result<()> {
+        // SAFETY: takes no pointers.
+        let all = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if all == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle is new and belongs to no one else.
+        let all = unsafe { OwnedHandle::from_raw_handle(all) };
+        let mut thread = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut resumed = false;
+        // SAFETY: the list is open, and `thread` says how large it is.
+        let mut more = unsafe { Thread32First(all.as_raw_handle(), &mut thread) } != 0;
+        while more {
+            if thread.th32OwnerProcessID == number {
+                // SAFETY: takes no pointers.
+                let held = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread.th32ThreadID) };
+                if !held.is_null() {
+                    // SAFETY: the handle is new and belongs to no one else.
+                    let held = unsafe { OwnedHandle::from_raw_handle(held) };
+                    // SAFETY: the thread is open.
+                    resumed |= unsafe { ResumeThread(held.as_raw_handle()) } != u32::MAX;
+                }
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(all.as_raw_handle(), &mut thread) } != 0;
+        }
+        match resumed {
+            true => Ok(()),
+            false => Err(io::Error::other("the game has no thread to run")),
+        }
+    }
+
+    /// Ends one that was started held back and never let run.
+    pub fn end(&self) {
+        // SAFETY: the process is open. Whether it ended is not for this to tell.
+        unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
     }
 
     /// A token that is cancelled once the process has ended. A thread of its own waits

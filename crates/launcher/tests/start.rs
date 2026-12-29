@@ -1782,6 +1782,31 @@ async fn the_game_goes_on_without_the_launcher_which_knows_it_again() {
 }
 
 #[tokio::test]
+async fn a_game_whose_start_cannot_be_noted_does_not_run() {
+    let mut world = World::with(&["26.4.1"]);
+    let launch = world.launch("26.4.1");
+    world.orders("args\nwait\nexit=0");
+    let ready = world.ready(&launch).await.unwrap();
+    // Nothing is written where a folder is, as on a disk that is full.
+    fs::create_dir_all(world.root.join("state/game.json")).unwrap();
+    let start = world.start();
+    let error = start.start(&ready, &session()).await.err();
+    assert!(matches!(error, Some(Error::Core(_))), "{error:?}");
+    assert!(start.running().is_none());
+    // Java has not done a thing, and does not later.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!world.game().join("args.txt").exists());
+
+    // Once it can be written the game is noted before it does anything.
+    fs::remove_dir(world.root.join("state/game.json")).unwrap();
+    let mut running = start.start(&ready, &session()).await.unwrap();
+    assert!(world.root.join("state/game.json").is_file());
+    fs::write(world.game().join("go"), "").unwrap();
+    assert_eq!(running.ended().await, Ended::Fine);
+    assert!(world.game().join("args.txt").exists());
+}
+
+#[tokio::test]
 async fn a_number_that_another_process_has_by_now_is_not_the_game() {
     let world = World::with(&[]);
     let note = |text: &str| world.put(world.root.join("state/game.json"), text);

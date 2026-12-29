@@ -61,6 +61,28 @@ fn fetching(shown: &Shown) -> Option<(&Id, Bytes)> {
     }
 }
 
+/// The work that is stopped here: what is fetched, and any that can be stopped for a
+/// server that is listed no more. Its page, which has the button else, is gone, and
+/// every other server waits for it.
+fn stopped_here(shown: &Shown) -> Option<(&Id, Step)> {
+    let doing = shown.doing.as_ref()?;
+    let here = match doing.step {
+        Step::Fetching(_) => true,
+        Step::Checking | Step::Preparing => shown.find(&doing.id).is_none(),
+        Step::Starting => false,
+    };
+    here.then_some((&doing.id, doing.step))
+}
+
+/// What such work is called.
+fn word(step: Step) -> &'static str {
+    match step {
+        Step::Checking => "확인하는 중",
+        Step::Fetching(_) => "받는 중",
+        Step::Preparing | Step::Starting => "켜는 중",
+    }
+}
+
 /// The servers whose files did not come, and why.
 fn failed(shown: &Shown) -> Vec<(Id, &'static str)> {
     let said = |id: &Id| match shown.of.get(id)?.failed.as_ref()? {
@@ -91,6 +113,9 @@ impl Shell {
                 None => "다운로드, 받는 중".to_string(),
             };
             (state, None, name)
+        } else if let Some((_, step)) = stopped_here(shown) {
+            let name = format!("다운로드, {}", word(step));
+            (RingState::Unknown, None, name)
         } else if !failed(shown).is_empty() {
             (
                 RingState::Idle,
@@ -119,7 +144,7 @@ impl Shell {
         }
         self.downloads.open = true;
         self.downloads.before = window.focused(cx);
-        let first = match fetching(self.shown(cx)) {
+        let first = match stopped_here(self.shown(cx)) {
             Some(_) => &self.downloads.cancel,
             None => &self.downloads.panel,
         };
@@ -162,7 +187,7 @@ impl Shell {
     pub(crate) fn follow_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.downloads.open
             && self.downloads.cancel.is_focused(window)
-            && fetching(self.shown(cx)).is_none()
+            && stopped_here(self.shown(cx)).is_none()
         {
             self.downloads.panel.focus(window, cx);
         }
@@ -182,22 +207,33 @@ impl Shell {
         let shown = self.shown(cx);
         // Each with its bar, which closes when nothing is fetched any more.
         let mut entries: Vec<Entry> = Vec::new();
-        if let Some((id, bytes)) = fetching(shown) {
+        if let Some((id, step)) = stopped_here(shown) {
             let name = shown.name(id).to_string();
-            let cancel = icon_button("cancel-download", IconName::X, &format!("{name} 받기 취소"))
+            let stops = match step {
+                Step::Fetching(_) => format!("{name} 받기 취소"),
+                _ => format!("{name} 취소").trim_start().to_string(),
+            };
+            let cancel = icon_button("cancel-download", IconName::X, &stops)
                 .tiny()
                 .on_raised()
                 .track_focus(&self.downloads.cancel)
                 .on_click(cx.listener(|shell, _, _, cx| {
                     shell.launcher.read(cx).desk().cancel();
                 }));
-            let how_far = match bytes.total {
-                0 => "받는 중".to_string(),
-                _ => format!("받는 중, {}", so_far(bytes)),
+            let (how_far, bar) = match step {
+                Step::Fetching(bytes) if bytes.total > 0 => {
+                    let how_far = format!("받는 중, {}", so_far(bytes));
+                    let bar = (part(bytes), format!("{name} {how_far}"));
+                    (how_far, Some(bar))
+                }
+                Step::Fetching(bytes) => {
+                    let bar = (part(bytes), format!("{name} 받는 중"));
+                    ("받는 중".to_string(), Some(bar))
+                }
+                step => (word(step).to_string(), None),
             };
-            let bar = (part(bytes), format!("{name} {how_far}"));
             let line = entry(&key(id), &name, &how_far, false).child(cancel);
-            entries.push((id.clone(), line, Some(bar)));
+            entries.push((id.clone(), line, bar));
         }
         let mut broken = Vec::new();
         for (id, why) in failed(shown) {
@@ -338,7 +374,8 @@ impl Shell {
     }
 }
 
-/// A server, and below it how it stands with its files.
+/// A server, and below it how it stands with its files. One that is listed no more
+/// has no name.
 fn entry(key: &str, name: &str, how: &str, fails: bool) -> gpui_kit::Div {
     let how = said(
         SharedString::from(format!("download-{key}")),
@@ -348,7 +385,9 @@ fn entry(key: &str, name: &str, how: &str, fails: bool) -> gpui_kit::Div {
         div()
             .flex_1()
             .min_w_0()
-            .child(div().text(text::LABEL).truncate().child(name.to_string()))
+            .when(!name.is_empty(), |this| {
+                this.child(div().text(text::LABEL).truncate().child(name.to_string()))
+            })
             .child(
                 div()
                     .text(text::CAPTION)

@@ -16,11 +16,12 @@ use fake::*;
 use mcsm_launcher::{
     Error,
     account::Out,
-    backend::{Added, Backend as _, Reach, Real},
+    backend::{Added, Backend as _, Reach, Real, Server},
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Web},
     line::{Act, Big, Line, Mark, line},
+    logs::Why as Reason,
     own::{At, Why},
     paths::Paths,
     shown::{Failed, Files, Goto, Id, Login, Own, Shown, Stage, Step},
@@ -558,6 +559,77 @@ async fn what_the_account_lacks_leads_to_its_page() {
     assert_eq!(world.line("lab").big, Big::Dead);
 }
 
+/// Each page is that of what the line asks for.
+#[tokio::test(start_paused = true)]
+async fn each_reason_of_xbox_opens_its_own_page() {
+    for (out, act, page) in [
+        (Out::NoXbox, Act::OpenXbox, "https://www.xbox.com/"),
+        (Out::Age, Act::OpenXbox, "https://www.xbox.com/"),
+        (
+            Out::Child,
+            Act::OpenFamily,
+            "https://account.microsoft.com/family/",
+        ),
+    ] {
+        let world = world_with(two(), |told| {
+            told.player = None;
+            told.signs = [Err(out)].into();
+        })
+        .await;
+        world.press("lab");
+        world
+            .until(|shown| shown.login == Login::Out(Some(out)))
+            .await;
+        world.fake.took();
+        assert_eq!(world.line("lab").acts, std::slice::from_ref(&act));
+        world.work.act(&id("lab"), &act);
+        assert_eq!(world.fake.took(), [format!("browse {page}")]);
+        // Signing in anew comes next.
+        assert_eq!(world.line("lab").big, Big::SignIn);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_has_the_game_by_game_pass_is_told_what_to_do_first() {
+    let world = world_with(two(), |told| {
+        told.player = None;
+        told.signs = [Err(Out::NotOwned)].into();
+    })
+    .await;
+    world.press("lab");
+    world
+        .until(|shown| shown.login == Login::Out(Some(Out::NotOwned)))
+        .await;
+    world.fake.took();
+    world.work.act(&id("lab"), &Act::GamePass);
+    assert_eq!(world.fake.took(), [""; 0], "no page is opened");
+    let text = "마인크래프트 앱을 한 번 켠 뒤 다시 로그인하세요";
+    assert_eq!(world.text("lab"), text);
+    assert_eq!(world.line("lab").big, Big::SignIn);
+}
+
+/// The browser is in front then, and the launcher has something to say.
+#[tokio::test(start_paused = true)]
+async fn the_window_comes_to_the_front_also_where_nobody_was_signed_in() {
+    let world = world_with(two(), |told| {
+        told.player = None;
+        told.signs = [Err(Out::NotSignedIn), Err(Out::NotOwned)].into();
+    })
+    .await;
+    for out in [Out::NotSignedIn, Out::NotOwned] {
+        let before = world.now().notices.len();
+        world.work.sign_in();
+        world
+            .until(|shown| shown.login == Login::Out(Some(out)))
+            .await;
+        let notices = world.now().notices;
+        assert_eq!(notices.len(), before + 1);
+        let last = notices.last().unwrap();
+        // The line says why.
+        assert!(last.front && last.text.is_empty());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn nobody_signs_out_under_a_game() {
     let world = world().await;
@@ -575,12 +647,17 @@ async fn how_a_game_ended_is_told_and_its_door_shut() {
     let report = Some(PathBuf::from("crash.txt"));
     world.ends(Ended::Failed { report }).await;
     assert_eq!(Arc::strong_count(&world.fake.door), 1);
-    assert_eq!(world.text("lab"), "게임이 오류로 끝났습니다");
+    let text = "게임이 오류로 끝났습니다. 서버 주인에게 기록을 보내 주세요";
+    assert_eq!(world.text("lab"), text);
     assert_eq!(world.text("oak"), "3 / 20");
     let log = world.work.log(&id("lab")).await;
     let ran = r#"lab Some("crash.txt") true Some("oli_friend") ["127.0.0.1"]"#;
     assert_eq!(log, ran);
     assert_eq!(world.work.log(&id("oak")).await, "");
+    // Only a part of it is passed on.
+    let sent = world.work.log_to_send(&id("lab")).await;
+    assert_eq!(sent, format!("to send: {ran}"));
+    assert_eq!(world.work.log_to_send(&id("oak")).await, "");
     // It is that of the run, wherever the next one is.
     world.work.set_folder(&id("lab"), "X:/new".into()).await;
     assert_eq!(world.work.log(&id("lab")).await, ran);
@@ -589,6 +666,168 @@ async fn how_a_game_ended_is_told_and_its_door_shut() {
     world.plays("lab").await;
     world.ends(Ended::Fine).await;
     assert_eq!(world.text("lab"), "3 / 20");
+}
+
+/// It says itself what stands in its way, and that is not the owner's to see to.
+#[tokio::test(start_paused = true)]
+async fn why_a_game_failed_is_told_where_it_says_so() {
+    for (why, failed) in [
+        (Reason::Graphics, Failed::Graphics),
+        (Reason::Memory, Failed::Memory),
+    ] {
+        let world = world().await;
+        world.fake.told(|told| told.why = Some(why));
+        world.plays("lab").await;
+        world.ends(Ended::Failed { report: None }).await;
+        assert_eq!(world.now().of[&id("lab")].failed, Some(failed.clone()));
+        // Also of a server that was not listed for a moment.
+        let list = world.managers.list.borrow().clone();
+        unlist(&world, "lab");
+        world.rest().await;
+        assert!(!is_kept(&world, "lab"));
+        world.managers.list.send_replace(list);
+        world.rest().await;
+        assert_eq!(world.now().of[&id("lab")].failed, Some(failed));
+        world.fake.took();
+        world.work.act(&id("lab"), &Act::UpdateWindows);
+        assert_eq!(world.fake.took(), ["windows Updates"]);
+        // One that ends well was not asked.
+        world.plays("lab").await;
+        world.ends(Ended::Fine).await;
+        assert_eq!(world.now().of[&id("lab")].failed, None);
+    }
+}
+
+/// The first start of a loader takes minutes, in which nothing is seen.
+#[tokio::test(start_paused = true)]
+async fn a_game_that_is_long_in_coming_is_told_to_take_its_time() {
+    let world = world().await;
+    world.press("lab");
+    world.called("go oli_friend").await;
+    sleep(Duration::from_secs(25)).await;
+    assert_eq!(world.text("lab"), "게임 켜는 중");
+    sleep(Duration::from_secs(6)).await;
+    let text = "게임 켜는 중. 처음에는 몇 분 걸립니다";
+    assert_eq!(world.text("lab"), text);
+    world.game(|look| look.window = true);
+    world.until(|shown| shown.plays(&id("lab"))).await;
+}
+
+/// A virus scanner holds a new file for a moment, and some for good.
+#[tokio::test(start_paused = true)]
+async fn a_file_that_another_program_holds_is_tried_again_by_itself() {
+    fn held(times: usize) -> impl Fn() -> Error + Send {
+        let left = std::sync::atomic::AtomicUsize::new(times);
+        move || {
+            let at = left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            // Denied, in use, and taken by the scanner.
+            let source = std::io::Error::from_raw_os_error([5, 32, 225][at % 3]);
+            let path = "X:/java.exe".into();
+            mcsm_core::Error::Io { path, source }.into()
+        }
+    }
+    let text = "다른 프로그램이 파일을 막았습니다. 백신을 확인하세요";
+    for point in ["plan", "fit", "loader", "ready", "go"] {
+        let world = world().await;
+        world.fake.told(|told| {
+            told.refusals.insert(point, Box::new(held(900)));
+        });
+        world.press("lab");
+        world
+            .called(&match point {
+                "go" => "go oli_friend".to_string(),
+                _ => format!("{point} lab"),
+            })
+            .await;
+        sleep(Duration::from_secs(1)).await;
+        assert!(world.now().doing.is_some(), "{point}: it is not given up");
+        world.fake.told(|told| told.refusals.clear());
+        world.game(|look| look.window = true);
+        world.until(|shown| shown.plays(&id("lab"))).await;
+
+        // One that stays is told, and can be tried again.
+        let world = world_with(two(), |told| {
+            told.fitted = vec!["lab".into(), "oak".into()];
+            told.refusals.insert(point, Box::new(held(900)));
+        })
+        .await;
+        world.press("lab");
+        world.until(|shown| shown.doing.is_none()).await;
+        world.rest().await;
+        assert_eq!(world.text("lab"), text, "{point}");
+        world.fake.told(|told| told.refusals.clear());
+        world.work.look(&id("lab"));
+        world.work.act(&id("lab"), &Act::Again);
+        world.rest().await;
+        assert_eq!(world.line("lab").big, Big::Play, "{point}");
+    }
+    // What was only looked at says so too.
+    let world = world_with(two(), |told| {
+        told.refusals.insert("plan", Box::new(held(900)));
+    })
+    .await;
+    world.work.look(&id("lab"));
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(world.text("lab"), text);
+    world.fake.told(|told| told.refusals.clear());
+    world.work.act(&id("lab"), &Act::Again);
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(world.line("lab").mark, Mark::None);
+}
+
+/// All that comes is held against what there is, and not one file after another.
+#[tokio::test(start_paused = true)]
+async fn a_full_disk_is_told_before_anything_comes_and_by_what_lacks() {
+    let world = world_with(two(), |told| {
+        told.plans
+            .insert("lab".into(), plan(Ask::First, MB, vec![]));
+        told.free = Some(29 * MB);
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    world.fake.took();
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    world.rest().await;
+    // 429 MB come.
+    let failed = |world: &World| world.now().of[&id("lab")].failed.clone();
+    assert_eq!(failed(&world), Some(Failed::Disk(Some(400 * MB))));
+    assert!(!world.fake.calls().contains(&"fit lab".to_string()));
+    world.fake.took();
+    world.work.act(&id("lab"), &Act::FreeSpace);
+    assert_eq!(world.fake.took(), ["windows Storage"]);
+    // It got full meanwhile: that names the size of one file, and not what lacks.
+    world.fake.told(|told| {
+        told.free = None;
+        let full = || mcsm_core::Error::DiskFull { need: Some(5) }.into();
+        told.refusals.insert("ready", Box::new(full));
+    });
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    world.rest().await;
+    assert_eq!(failed(&world), Some(Failed::Disk(None)));
+}
+
+/// Another version of the game, or the same one after the manager was away, is one
+/// that may be tried.
+#[tokio::test(start_paused = true)]
+async fn a_loader_that_is_too_old_is_told_until_the_server_has_another_game() {
+    let world = world().await;
+    world.fake.told(|told| {
+        told.refusals
+            .insert("loader", Box::new(|| Error::LoaderTooOld));
+    });
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    world.rest().await;
+    assert_eq!(world.line("lab").big, Big::Dead);
+    world.fake.told(|told| told.refusals.clear());
+    world
+        .managers
+        .change("lab", |server| has_game_of(server, "26.4.2"));
+    world.rest().await;
+    assert_eq!(world.line("lab").big, Big::Play);
 }
 
 #[tokio::test(start_paused = true)]
@@ -606,9 +845,9 @@ async fn a_game_that_did_not_get_in_is_tried_again() {
     assert_eq!(count(&world, "go oli_friend"), 0);
     world.game(|look| look.shut_out = None);
     world.ends(Ended::Fine).await;
-    assert_eq!(world.line("lab").acts, [Act::Again]);
+    assert!(world.line("lab").acts.is_empty());
     world.fake.took();
-    world.work.act(&id("lab"), &Act::Again);
+    world.press("lab");
     world.called("go oli_friend").await;
 }
 
@@ -713,11 +952,65 @@ async fn under_a_game_only_the_files_of_the_server_come() {
     assert_eq!(world.text("lab"), "'참나무 마을'에서 게임 중");
 }
 
+/// The size that was shown and agreed to was that of the server's files alone.
+#[tokio::test(start_paused = true)]
+async fn what_was_agreed_to_under_a_game_does_not_grow_when_that_game_ends() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["oak".into()];
+        told.plans
+            .insert("lab".into(), plan(Ask::First, MB, vec![]));
+    })
+    .await;
+    world.plays("oak").await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(world.line("lab").big, EARLY);
+    assert_eq!(world.line("lab").aside, "모두 1 MB");
+    world.fake.took();
+    world.fake.hold("plan");
+    world.press("lab");
+    world.called("plan lab").await;
+    world.ends(Ended::Fine).await;
+    world.fake.let_on();
+    world.until(|shown| shown.doing.is_none()).await;
+    world.rest().await;
+    let calls = world.fake.took();
+    assert!(calls.contains(&"fit lab".into()), "{calls:?}");
+    let of_game = |call: &String| call.starts_with("loader") || call.starts_with("ready");
+    assert!(!calls.iter().any(of_game), "{calls:?}");
+}
+
+/// The game ended between what was seen and the press: more would come than was shown.
+#[tokio::test(start_paused = true)]
+async fn a_press_that_saw_a_size_without_the_game_agrees_to_none_with_it() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["oak".into()];
+        told.plans
+            .insert("lab".into(), plan(Ask::First, MB, vec![]));
+    })
+    .await;
+    let off = |server: &mut Server| server.card.as_mut().unwrap().state = State::Off;
+    world.managers.change("lab", off);
+    world.plays("oak").await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    let seen = world.now();
+    world.ends(Ended::Fine).await;
+    assert_eq!(world.line("lab").big, EARLY);
+    world.press_as("lab", &seen);
+    world.rest().await;
+    assert_eq!(world.now().doing, None);
+    assert_eq!(count(&world, "fit lab"), 0);
+    // What is shown now is agreed to as ever.
+    world.press("lab");
+    world.called("ready lab").await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_goes_wrong_is_told_by_its_kind() {
     use mcsm_core::Error as Core;
     type Case = (&'static str, fn() -> Error, fn(&Failed) -> bool);
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         (
             "fit",
             || Core::Offline.into(),
@@ -730,7 +1023,7 @@ async fn what_goes_wrong_is_told_by_its_kind() {
         ),
         (
             "fit",
-            || Core::DiskFull { need: Some(5) }.into(),
+            || Error::NoRoom(5),
             |it| *it == Failed::Disk(Some(5)),
         ),
         (
@@ -751,6 +1044,12 @@ async fn what_goes_wrong_is_told_by_its_kind() {
         ("ready", || Error::BadFolder, |it| *it == Failed::Folder),
         ("go", || Error::TooLong, |it| *it == Failed::TooLong),
         ("go", || Error::GameOpen, |it| *it == Failed::GameOpen),
+        // A game that could not be noted was not started, see `start`.
+        (
+            "go",
+            || Core::DiskFull { need: None }.into(),
+            |it| *it == Failed::Disk(None),
+        ),
         ("way", || Error::Closed, |it| *it == Failed::Way),
         ("plan", || Core::BadPack.into(), |it| *it == Failed::Files),
     ];
@@ -844,13 +1143,13 @@ async fn a_file_by_hand_is_told_only_once_it_is_the_right_one() {
     came(&world, "other.jar");
     sleep(Duration::from_secs(3)).await;
     assert_eq!(stage(&world), Some(Stage::Missing));
-    // It is looked for still.
+    // It is looked for still, and goes in by itself.
+    world.fake.hold("take");
     let right = came(&world, "right.jar");
     sleep(Duration::from_secs(3)).await;
     assert_eq!(stage(&world), Some(Stage::Came(right)));
     assert!(world.now().of[&id("oak")].hand.is_none());
-
-    world.work.act(&id("lab"), &Act::PutIn);
+    world.fake.let_on();
     world.rest().await;
     assert_eq!(stage(&world), None);
     assert_eq!(world.line("lab").big, Big::Play);
@@ -882,9 +1181,10 @@ async fn a_file_can_be_picked_while_it_is_waited_for_and_the_waiting_goes_on() {
     // That says more than that nothing came.
     sleep(Duration::from_secs(70)).await;
     assert_eq!(stage(&world), Some(Stage::Wrong));
-    let right = came(&world, "right.jar");
+    came(&world, "right.jar");
     sleep(Duration::from_secs(3)).await;
-    assert_eq!(stage(&world), Some(Stage::Came(right)));
+    assert_eq!(stage(&world), None);
+    assert_eq!(world.line("lab").big, Big::Play);
 
     let world = by_hand().await;
     world.work.act(&id("lab"), &Act::OpenPage);
@@ -912,54 +1212,49 @@ async fn a_file_that_came_is_not_lost_by_what_is_picked() {
             }
         });
         sleep(Duration::from_secs(3)).await;
-        let there = Some(Stage::Came(right));
-        assert_eq!(stage(&world), there);
+        assert_eq!(stage(&world), Some(Stage::Came(right.clone())));
         world.fake.let_on();
         world.rest().await;
-        assert_eq!(stage(&world), there);
-        // Nor by another that is picked after it.
-        world.work.put_in(&id("lab"), Some("X:/wrong.jar".into()));
-        world.rest().await;
-        assert_eq!(stage(&world), there);
-        world.fake.told(|told| told.refusals.clear());
-        world.work.act(&id("lab"), &Act::PutIn);
-        world.rest().await;
+        if fails {
+            // It could not be put in, and stays the one to be.
+            let there = Some(Stage::NotStored(right));
+            assert_eq!(stage(&world), there);
+            world.fake.told(|told| told.refusals.clear());
+            // Nor is it lost by another that is picked after it.
+            world.work.put_in(&id("lab"), Some("X:/wrong.jar".into()));
+            world.rest().await;
+            assert_eq!(stage(&world), there);
+            world.work.act(&id("lab"), &Act::PutIn);
+            world.rest().await;
+        }
         assert_eq!(world.line("lab").big, Big::Play);
     }
 }
 
-/// The download can have come anew under the name of the one that was picked.
+/// What comes of it is of the wait that was there then.
 #[tokio::test(start_paused = true)]
 async fn what_was_picked_before_the_page_was_opened_anew_takes_nothing_away() {
-    for fails in [true, false] {
-        let world = by_hand().await;
-        let right = world.fake.downloads.join("right.jar");
-        let path = right.clone();
-        let gone = move || {
-            let source = std::io::ErrorKind::NotFound.into();
-            let path = path.clone();
-            mcsm_core::Error::Io { path, source }.into()
-        };
-        world.work.act(&id("lab"), &Act::OpenPage);
-        sleep(Duration::from_secs(5)).await;
-        world.fake.hold("take");
-        world.work.put_in(&id("lab"), Some(right.clone()));
-        sleep(Duration::from_secs(1)).await;
-        world.work.act(&id("lab"), &Act::OpenPage);
-        sleep(Duration::from_secs(5)).await;
-        came(&world, "right.jar");
-        world.fake.told(|told| {
-            if fails {
-                told.refusals.insert("take", Box::new(gone));
-            }
-        });
-        sleep(Duration::from_secs(3)).await;
-        let there = Some(Stage::Came(right));
-        assert_eq!(stage(&world), there);
-        world.fake.let_on();
-        world.rest().await;
-        assert_eq!(stage(&world), there, "fails: {fails}");
-    }
+    let world = by_hand().await;
+    let path = PathBuf::from("X:/right.jar");
+    let picked = path.clone();
+    let gone = move || {
+        let source = std::io::ErrorKind::NotFound.into();
+        let path = path.clone();
+        mcsm_core::Error::Io { path, source }.into()
+    };
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(5)).await;
+    world.fake.hold("take");
+    world.work.put_in(&id("lab"), Some(picked));
+    sleep(Duration::from_secs(1)).await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(5)).await;
+    world.fake.told(|told| {
+        told.refusals.insert("take", Box::new(gone));
+    });
+    world.fake.let_on();
+    world.rest().await;
+    assert_eq!(stage(&world), Some(Stage::Waiting));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1148,6 +1443,37 @@ async fn another_folder_has_to_be_empty_and_the_old_one_stays() {
     assert_eq!(set("X:/newer").await, Moved::Done);
     world.plays("lab").await;
     assert_eq!(set("X:/newest").await, Moved::No, "a game runs from it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn asking_for_the_account_can_be_stopped() {
+    let world = world().await;
+    world.fake.told(|told| told.sessions.push_back(Out::NoNet));
+    world.press("lab");
+    world.until(|shown| shown.login != Login::In).await;
+    world.fake.hold("session");
+    world.work.act(&id("lab"), &Act::Again);
+    world.rest().await;
+    assert_eq!(world.now().login, Login::Checking);
+    world.work.act(&id("lab"), &Act::StopSignIn);
+    // Nobody was signed out by that, and it can be asked again.
+    assert_eq!(world.now().login, Login::Out(Some(Out::NotNow)));
+    assert!(world.now().player.is_some());
+    world.fake.let_on();
+    world.rest().await;
+    assert_eq!(world.now().login, Login::Out(Some(Out::NotNow)));
+    world.work.act(&id("lab"), &Act::Again);
+    world.until(|shown| shown.login == Login::In).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_played_on_is_not_taken_out_and_that_is_told() {
+    let world = world().await;
+    world.plays("lab").await;
+    assert!(!world.work.take_out(&id("lab"), None));
+    assert!(!world.work.take_out(&id("lab"), world.folder("lab")));
+    assert!(world.now().find(&id("lab")).is_some());
+    assert!(world.work.take_out(&id("oak"), None));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1577,6 +1903,92 @@ async fn a_server_that_is_off_or_gone_at_the_end_is_not_started() {
     }
 }
 
+/// Waits until the settings of the game are being set, which is the last wait before it.
+async fn until_before_start(world: &World) {
+    while !world
+        .fake
+        .told(|told| told.around.iter().any(|it| it.starts_with("before")))
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    world.rest().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_owner_changes_in_the_last_wait_before_the_game_is_not_started_over() {
+    type Change = fn(&World);
+    let stops: [(Change, &str); 3] = [
+        (
+            |world| {
+                let off = |server: &mut Server| server.card.as_mut().unwrap().state = State::Off;
+                world.managers.change("lab", off);
+            },
+            "서버가 꺼져 있습니다",
+        ),
+        (
+            |world| {
+                let out = |server: &mut Server| server.card.as_mut().unwrap().let_in = Some(false);
+                world.managers.change("lab", out);
+            },
+            "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요",
+        ),
+        (|world| unlist(world, "lab"), ""),
+    ];
+    for (at, (change, text)) in stops.into_iter().enumerate() {
+        let world = world().await;
+        world.fake.hold("before");
+        world.press("lab");
+        until_before_start(&world).await;
+        change(&world);
+        world.rest().await;
+        world.fake.let_on();
+        world.until(|shown| shown.doing.is_none()).await;
+        world.rest().await;
+        assert_eq!(count(&world, "go oli_friend"), 0, "{at}");
+        assert_eq!(world.now().playing, None, "{at}");
+        assert_eq!(world.text("lab"), text, "{at}");
+    }
+    // Where it is another by then, it is made ready for that: once.
+    let anew: [Change; 3] = [
+        |world| {
+            let moved = |server: &mut Server| {
+                server.card.as_mut().unwrap().address = Some("other.example:25565".into());
+            };
+            world.managers.change("lab", moved);
+        },
+        |world| {
+            world.fake.told(|told| told.list = Some(2));
+            world
+                .managers
+                .change("lab", |server| server.card.as_mut().unwrap().list = 2);
+        },
+        |world| {
+            world
+                .managers
+                .change("lab", |server| has_game_of(server, "26.5"))
+        },
+    ];
+    for (at, change) in anew.into_iter().enumerate() {
+        let world = world().await;
+        world.fake.hold("before");
+        world.press("lab");
+        until_before_start(&world).await;
+        assert_eq!(count(&world, "go oli_friend"), 0, "{at}");
+        change(&world);
+        world.rest().await;
+        world.fake.let_on();
+        world.called("go oli_friend").await;
+        world.rest().await;
+        assert_eq!(count(&world, "go oli_friend"), 1, "{at}");
+        assert_eq!(count(&world, "way lab"), 2, "{at}");
+    }
+}
+
+fn has_game_of(server: &mut Server, game: &str) {
+    server.game = game.into();
+    server.card.as_mut().unwrap().game = game.into();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_size_that_cannot_be_had_is_a_fault_that_can_be_tried_again() {
     let world = world_with(two(), |told| {
@@ -1727,7 +2139,7 @@ async fn what_goes_on_after_signing_in_belongs_to_one_server_and_one_press() {
         |world| world.work.act(&id("oak"), &Act::Again),
         |world| world.work.sign_out(),
         |world| world.work.cancel(),
-        |world| world.work.take_out(&id("lab"), None),
+        |world| _ = world.work.take_out(&id("lab"), None),
         |world| world.work.sign_in(),
     ];
     for (at, end) in ends.into_iter().enumerate() {
@@ -1758,9 +2170,9 @@ async fn a_way_that_fails_while_the_manager_is_there_is_told() {
     let line = world.line("lab");
     let told = "서버에 연결하지 못했습니다";
     assert_eq!((line.big, &*line.text), (Big::Play, told));
-    assert_eq!(line.acts, [Act::Again]);
+    assert!(line.acts.is_empty());
     world.fake.told(|told| told.refusals.clear());
-    world.work.act(&id("lab"), &Act::Again);
+    world.press("lab");
     world.called("go oli_friend").await;
 
     // The same for the list, before anything was fetched.
@@ -3010,6 +3422,7 @@ async fn what_is_found_at_the_end_of_a_wait_is_looked_at_once_more() {
     let world = by_hand().await;
     world.work.act(&id("lab"), &Act::OpenPage);
     sleep(Duration::from_millis(30 * 60 * 1000 - 500)).await;
+    world.fake.hold("take");
     let right = came(&world, "right.jar");
     sleep(Duration::from_secs(5)).await;
     assert_eq!(stage(&world), Some(Stage::Came(right)));
@@ -3034,6 +3447,7 @@ async fn a_file_that_takes_the_place_of_a_wrong_one_is_looked_at_again() {
         if there {
             put(1);
         }
+        world.fake.hold("take");
         world.work.act(&id("lab"), &Act::OpenPage);
         sleep(Duration::from_secs(1)).await;
         if !there {
@@ -3155,15 +3569,51 @@ async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() 
     world.ends(Ended::Fine).await;
     assert_eq!(world.work.log(&id("lab")).await, "");
 
-    world.fake.hold("fit");
+    // Of one that is being started, too: nothing stops that any more.
+    world.fake.hold("go");
     world.press("oak");
-    world.called("fit oak").await;
+    world
+        .until(|shown| step(shown) == Some(Step::Starting))
+        .await;
     unlist(&world, "oak");
     world.rest().await;
-    assert!(is_kept(&world, "oak"));
+    assert!(is_kept(&world, "oak") && world.now().does(&id("oak")));
     world.fake.let_on();
-    world.rest().await;
+    world.game(|look| look.window = true);
+    world.until(|shown| shown.plays(&id("oak"))).await;
+    world.ends(Ended::Fine).await;
     assert!(!is_kept(&world, "oak"));
+}
+
+/// Its page is gone with it, and the work would keep every other server waiting.
+#[tokio::test(start_paused = true)]
+async fn work_for_a_server_that_its_manager_lists_no_more_is_given_up() {
+    let cancelled = "게임 켜기를 취소했습니다".to_string();
+    // While it is checked, while its files come, and while its game is made ready.
+    for (point, told) in [("plan", true), ("fit", false), ("ready", false)] {
+        let world = world().await;
+        world.fake.hold(point);
+        world.press("lab");
+        world.called(&format!("{point} lab")).await;
+        world.rest().await;
+        // A manager that is away can tell less than it has.
+        let reach = |reach| {
+            let list = &world.managers.list;
+            list.send_modify(|list| list[0].reach = reach);
+        };
+        reach(Reach::Away);
+        unlist(&world, "lab");
+        world.rest().await;
+        assert!(world.now().does(&id("lab")), "{point}");
+        reach(Reach::There { relayed: false });
+        world.rest().await;
+        assert_eq!(world.now().doing, None, "{point}");
+        assert_eq!(world.notices().contains(&cancelled), told, "{point}");
+        // Another server is played on at once.
+        world.fake.let_on();
+        world.plays("oak").await;
+        assert_eq!(count(&world, "go oli_friend"), 1, "{point}");
+    }
 }
 
 /// A server that is not listed for a while, or whose servers the friend takes out, is

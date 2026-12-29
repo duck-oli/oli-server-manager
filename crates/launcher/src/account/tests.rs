@@ -506,8 +506,9 @@ async fn giving_up_closes_the_door_and_keeps_who_was_signed_in() {
     assert_eq!(fake.asked().await, [""; 0]);
 }
 
+/// Who has no account yet makes one there, which takes its time.
 #[tokio::test(start_paused = true)]
-async fn after_five_minutes_the_door_is_closed() {
+async fn after_half_an_hour_the_door_is_closed() {
     let (_temp, paths) = folder();
     let account = Account::open(&paths.state, Ends::local(1));
     let begun = Instant::now();
@@ -515,8 +516,8 @@ async fn after_five_minutes_the_door_is_closed() {
     let out = sign_in_with(&account, |url| port = way_back(url).0).await;
     assert_eq!(out, Err(Out::NotSignedIn));
     let waited = begun.elapsed();
-    assert!(waited >= Duration::from_secs(300), "{waited:?}");
-    assert!(waited < Duration::from_secs(301), "{waited:?}");
+    assert!(waited >= Duration::from_secs(1800), "{waited:?}");
+    assert!(waited < Duration::from_secs(1801), "{waited:?}");
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
@@ -536,7 +537,8 @@ async fn who_says_no_to_microsoft_is_not_signed_in() {
         };
         assert_eq!(sign_in_with(&account, open).await, Err(out));
         let page = shown.recv().await.unwrap();
-        assert!(!page.contains(DONE) && !page.contains(error), "{page}");
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+        assert!(page.contains(DONE) && !page.contains(error), "{page}");
     }
     assert_eq!(fake.asked().await, [""; 0]);
 }
@@ -547,10 +549,18 @@ async fn every_refusal_is_told_by_its_kind_and_nothing_is_kept() {
     let gone = || answer(404, json!({"path": PROFILE, "errorMessage": "NOT_FOUND"}));
     let refused = |number: u64| answer(401, json!({"Identity": "0", "XErr": number}));
     for (step, says, out) in [
-        (XSTS, refused(2148916233), Out::XboxRefused),
+        (XSTS, refused(2148916233), Out::NoXbox),
         (XSTS, refused(2148916235), Out::XboxRefused),
-        (XSTS, refused(2148916238), Out::XboxRefused),
+        (XSTS, refused(2148916236), Out::Age),
+        (XSTS, refused(2148916229), Out::Child),
+        (XSTS, refused(2148916237), Out::Child),
+        (XSTS, refused(2148916238), Out::Child),
         (XSTS, refused(1), Out::XboxRefused),
+        (
+            XSTS,
+            answer(401, json!({"XErr": "of another kind"})),
+            Out::XboxRefused,
+        ),
         (XSTS, answer(401, json!({})), Out::Broken),
         (LIVE, answer(400, json!({})), Out::Broken),
         (LIVE, answer(200, json!({"Token": 7})), Out::Broken),
@@ -589,8 +599,8 @@ async fn every_refusal_is_told_by_its_kind_and_nothing_is_kept() {
             Out::Broken,
         ),
         // Whoever has no time now is asked again later.
-        (TOKEN, ResponseTemplate::new(503), Out::NoNet),
-        (GAME, ResponseTemplate::new(429), Out::NoNet),
+        (TOKEN, ResponseTemplate::new(503), Out::NotNow),
+        (GAME, ResponseTemplate::new(429), Out::NotNow),
     ] {
         let told = format!("{step} {says:?}");
         fake.now(step, says).await;
@@ -709,7 +719,7 @@ async fn a_new_refresh_token_is_kept_even_if_the_next_step_fails() {
         .mount(&fake.server)
         .await;
     let account = fake.open();
-    assert_eq!(account.session().await.unwrap_err(), Out::NoNet);
+    assert_eq!(account.session().await.unwrap_err(), Out::NotNow);
     fake.now("", ResponseTemplate::new(200)).await;
     fake.open().session().await.unwrap();
     assert_eq!(fake.refreshed_with().await, ["refresh-value-2"]);
@@ -748,7 +758,7 @@ async fn only_when_microsoft_says_so_has_it_expired() {
     for (status, error, out) in [
         (400, "invalid_grant", Out::Expired),
         (400, "invalid_request", Out::Broken),
-        (503, "invalid_grant", Out::NoNet),
+        (503, "invalid_grant", Out::NotNow),
     ] {
         let says = json!({"error": error, "error_description": "AADSTS"});
         fake.now(TOKEN, answer(status, says)).await;

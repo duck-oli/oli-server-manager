@@ -18,8 +18,14 @@ const PC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/
 const PHONES = [
   ['Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148', 5],
   ['Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/141.0 Mobile Safari/537.36', 5],
-  // An iPad says it is a Mac, but no Mac is touched.
+  // An iPad says it is a Mac.
   ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/19.0 Safari/605.1.15', 5],
+];
+// The setup is of no use there either.
+const OTHER_PCS = [
+  ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/19.0 Safari/605.1.15', 0],
+  ['Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36', 0],
+  ['Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/141.0 Safari/537.36', 0],
 ];
 
 const inside = (tag) => {
@@ -130,6 +136,7 @@ function open(hash, { userAgent = PC, maxTouchPoints = 0, clipboard = 'takes' } 
   // The field with the link, where it is shown.
   page.byHand = () => (elements.hand.hidden ? null : elements.link.value);
   page.first = () => !elements.first.hidden;
+  page.blocked = () => !elements.blocked.hidden;
   page.says = () => ({
     title: elements.title.textContent,
     words: elements.words.textContent,
@@ -236,6 +243,37 @@ test('[받기] leads to the setup file of the newest release, and then [열기] 
   });
   page.click('get');
   assert.deepEqual(page.went, [SETUP, SETUP]);
+});
+
+test('[받기] says what to press where Windows or the browser holds the setup back', () => {
+  const page = open(hashOf(GOOD));
+  assert.equal(page.blocked(), false);
+  page.click('get');
+  assert.equal(page.blocked(), true);
+  assert.match(
+    MARKUP,
+    /id="blocked" hidden>브라우저가 막으면 \[유지\], Windows가 막으면 \[추가 정보\], \[실행\]을 누르세요</,
+  );
+  assert.ok(MARKUP.indexOf('id="blocked"') < MARKUP.indexOf('id="words"'), 'before what comes after the setup');
+  page.click('open');
+  assert.equal(page.blocked(), false);
+});
+
+test('[받기] copies the link too, for the launcher that comes up without it', async () => {
+  const page = open(hashOf(GOOD));
+  page.click('get');
+  await settled();
+  assert.deepEqual(page.copied, [EXAMPLES.page + GOOD]);
+  for (const clipboard of ['refuses', 'none']) {
+    const page = open(hashOf(GOOD), { clipboard });
+    page.click('get');
+    await settled();
+    // Nothing is said of it: [열기] does without.
+    assert.deepEqual(page.went, [SETUP], clipboard);
+    assert.equal(page.byHand(), null, clipboard);
+    assert.equal(page.says().words, INSTALLED, clipboard);
+    assert.deepEqual(page.logged, []);
+  }
 });
 
 test('the step that was done has the round mark of the draft, from then on', () => {
@@ -418,10 +456,10 @@ test('only the last press is waited for', () => {
   assert.equal(page.says().words, INSTALLED);
 });
 
-test('a phone is told to open it on a PC, and can copy the link', async () => {
-  for (const [userAgent, maxTouchPoints] of PHONES) {
+test('whatever is no Windows is told to open it on a PC with it, and can copy the link', async () => {
+  for (const [userAgent, maxTouchPoints] of [...PHONES, ...OTHER_PCS]) {
     const page = open(hashOf(GOOD), { userAgent, maxTouchPoints });
-    assert.deepEqual(page.says(), { title: 'PC에서 열어 주세요', words: '', steps: false, copy: true, blue: ['copy'] }, userAgent);
+    assert.deepEqual(page.says(), { title: 'Windows PC에서 열어 주세요', words: 'PC에서 이 링크를 다시 누르세요', steps: false, copy: true, blue: ['copy'] }, userAgent);
     assert.equal(page.body.className, 'narrow');
     page.click('copy');
     await settled();

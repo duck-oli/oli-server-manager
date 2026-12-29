@@ -558,6 +558,7 @@ fn doing() -> Doing {
         step: Step::Checking,
         plays: true,
         by_door: false,
+        slow: false,
     }
 }
 

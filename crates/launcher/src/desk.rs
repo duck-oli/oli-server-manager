@@ -86,13 +86,16 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     /// Opens the one folder of the launcher, where the game files are.
     fn open_place(&self) {}
     /// Takes the server out of the list. `bin` is the folder of its game that the friend
-    /// was asked about, to go to the Recycle Bin: that one, or none.
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>);
+    /// was asked about, to go to the Recycle Bin: that one, or none. `false` where nothing
+    /// is done, as something goes on for it.
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool;
     fn put_back(&self, id: &Id);
 
     async fn add(&self, invite: Invite) -> Result<()>;
     /// What the last game said, for the friend to read and to pass on.
     async fn log(&self, id: &Id) -> String;
+    /// The part of it that is passed on. Empty where there is none.
+    async fn log_to_send(&self, id: &Id) -> String;
 
     fn sign_in(&self);
     fn stop_sign_in(&self);

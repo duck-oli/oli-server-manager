@@ -1,6 +1,6 @@
 //! Small parts that more than one page of the window has.
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     App, Div, ElementId, Entity, FontFeatures, InteractiveElement as _, IntoElement, LineLayout,
@@ -158,6 +158,17 @@ pub(crate) fn setting(
 
 pub(crate) fn caption(what: impl IntoElement) -> Div {
     div().text(text::CAPTION).text_color(color::DIM).child(what)
+}
+
+/// What came of a window of Windows to pick files in: none where the friend has left it,
+/// and what is said where it did not open.
+pub(crate) fn picked<E, F>(
+    came: Result<Result<Option<Vec<PathBuf>>, E>, F>,
+) -> Result<Vec<PathBuf>, &'static str> {
+    match came {
+        Ok(Ok(files)) => Ok(files.unwrap_or_default()),
+        _ => Err("고르는 창을 열지 못했습니다. 다시 눌러 주세요"),
+    }
 }
 
 /// Said in the middle of a place that is empty.
@@ -411,5 +422,21 @@ impl RenderOnce for Cut {
                     .child(measured),
             )
             .children(whole)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_window_that_did_not_open_is_told() {
+        type Came = Result<Result<Option<Vec<PathBuf>>, ()>, ()>;
+        let files = vec![PathBuf::from("a.jar")];
+        assert_eq!(picked(Came::Ok(Ok(Some(files.clone())))), Ok(files));
+        assert_eq!(picked(Came::Ok(Ok(None))), Ok(Vec::new()));
+        for failed in [Came::Ok(Err(())), Came::Err(())] {
+            assert!(picked(failed).unwrap_err().contains("열지 못했습니다"));
+        }
     }
 }

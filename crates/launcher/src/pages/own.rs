@@ -25,21 +25,14 @@ use crate::{
     desk::Moved,
     line::with,
     pages::contents::{waiting, waits},
-    parts::{caption, cut, said, setting},
+    parts::{caption, cut, picked, said, setting},
+    play::{self, LEAST, STEP, most},
     rail::key,
     shell::Shell,
     shown::{Id, Of, Shown},
 };
 
 const TAKE_OUT: &str = "목록에서 빼기";
-
-/// The steps the memory goes in, the least a game gets, and what is left to Windows at
-/// the most.
-const STEP: u32 = 512;
-const LEAST: u32 = 1024;
-const FOR_WINDOWS: u32 = 2048;
-/// Taken where Windows does not say how much memory there is.
-const ASSUMED: u32 = 8192;
 
 #[derive(Default)]
 pub(crate) struct Settings {
@@ -62,11 +55,6 @@ struct Fields {
     _heard: [Subscription; 2],
 }
 
-fn most(total_mb: u32) -> u32 {
-    let total = if total_mb == 0 { ASSUMED } else { total_mb };
-    (total.saturating_sub(FOR_WINDOWS) / STEP * STEP).max(LEAST)
-}
-
 /// "4 GB", "1.5 GB".
 fn gigabytes(mb: u32) -> String {
     match mb.is_multiple_of(1024) {
@@ -76,7 +64,7 @@ fn gigabytes(mb: u32) -> String {
 }
 
 /// What the manager recommends, as one would type it.
-fn as_typed(options: &[String]) -> String {
+pub(crate) fn as_typed(options: &[String]) -> String {
     let quoted = options
         .iter()
         .map(|option| match option.contains(char::is_whitespace) {
@@ -135,6 +123,7 @@ impl Shell {
             return self.follow_the_manager(&id, window, cx);
         }
         self.server.settings.moved = None;
+        let draft = launcher.draft(&id).map(str::to_string);
         let shown = launcher.shown();
         let Some((own, pack)) = shown
             .of
@@ -145,7 +134,8 @@ impl Shell {
             self.server.settings.fields = None;
             return;
         };
-        let memory = own.memory_mb.unwrap_or(pack.memory_mb);
+        let advised = play::memory(None, pack.memory_mb, shown.memory_mb);
+        let memory = own.memory_mb.unwrap_or(advised);
         let max = most(shown.memory_mb).max(memory);
         let slider = cx.new(|_| {
             SliderState::new()
@@ -154,8 +144,10 @@ impl Shell {
                 .step(STEP as f32)
                 .default_value(memory as f32)
         });
-        let recommended = (pack.memory_mb, as_typed(&pack.jvm));
+        let recommended = (advised, as_typed(&pack.jvm));
         let typed = own.jvm.unwrap_or_else(|| recommended.1.clone());
+        let typed = draft.unwrap_or(typed);
+        let unclosed = split_args(&typed).is_err();
         let jvm = cx.new(|cx| InputState::new(window, cx).default_value(typed));
         let of = id.clone();
         let slid = cx.subscribe(&slider, move |shell, _, event: &SliderEvent, cx| {
@@ -180,23 +172,27 @@ impl Shell {
             move |shell, input, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {}
-                    // It may follow the manager again.
-                    InputEvent::Blur => return shell.follow_the_manager(&of, window, cx),
+                    InputEvent::PressEnter { .. } => {
+                        return shell
+                            .launcher
+                            .update(cx, |launcher, _| launcher.keep_draft());
+                    }
+                    InputEvent::Blur => {
+                        shell
+                            .launcher
+                            .update(cx, |launcher, _| launcher.keep_draft());
+                        // It may follow the manager again.
+                        return shell.follow_the_manager(&of, window, cx);
+                    }
                     _ => return,
                 }
-                let typed = input.read(cx).value().trim().to_string();
-                let unclosed = split_args(&typed).is_err();
-                let mut filled_with = None;
+                let typed = input.read(cx).value();
                 if let Some(fields) = &mut shell.server.settings.fields {
-                    fields.unclosed = unclosed;
-                    filled_with = Some(fields.recommended.1.clone());
-                }
-                if !unclosed {
-                    let desk = shell.launcher.read(cx).desk().clone();
-                    let recommended = shell.recommended(&of, cx).map(|it| it.1);
-                    let known = [filled_with, recommended];
-                    let own = (!known.contains(&Some(typed.clone()))).then_some(typed);
-                    desk.set_jvm(&of, own);
+                    fields.unclosed = split_args(&typed).is_err();
+                    let filled_with = fields.recommended.1.clone();
+                    shell.launcher.update(cx, |launcher, _| {
+                        launcher.type_jvm(&of, &typed, filled_with);
+                    });
                 }
                 cx.notify();
             },
@@ -206,7 +202,7 @@ impl Shell {
             memory: slider,
             slides: false,
             jvm,
-            unclosed: false,
+            unclosed,
             recommended,
             _heard: [slid, written],
         });
@@ -215,8 +211,10 @@ impl Shell {
     /// What the manager recommends now: the memory, and the options as one would type
     /// them.
     fn recommended(&self, id: &Id, cx: &App) -> Option<(u32, String)> {
-        let pack = self.shown(cx).of.get(id)?.pack.as_ref()?;
-        Some((pack.memory_mb, as_typed(&pack.jvm)))
+        let shown = self.shown(cx);
+        let pack = shown.of.get(id)?.pack.as_ref()?;
+        let memory = play::memory(None, pack.memory_mb, shown.memory_mb);
+        Some((memory, as_typed(&pack.jvm)))
     }
 
     /// Fills the fields that the friend has not touched with what is recommended now.
@@ -267,7 +265,7 @@ impl Shell {
         let Some(of) = shown.of.get(id) else {
             return div().into_any_element();
         };
-        let recommended = of.pack.as_ref().map(|pack| pack.memory_mb);
+        let recommended = self.recommended(id, cx).map(|it| it.0);
         let folder = shown_folder(of, &shown.place);
         let busy = busy(shown, id);
         let fields = self.server.settings.fields.as_ref();
@@ -354,8 +352,10 @@ impl Shell {
             .child(cut("game-folder", folder, text::CONSOLE, false).at_its_front());
         // Of each server its own, so that none closes on another.
         let of_it = |what: &str| SharedString::from(format!("{what}-{}", key(id)));
+        let why = |id: &'static str| busy.map(|why| caption(said(id, why)));
         let below = [
             path.into_any_element(),
+            div().children(why("folder-why")).into_any_element(),
             reveal(of_it("folder-was"), said_of_it, |(words, ink), _, _| {
                 caption(said("folder-said", words)).text_color(ink)
             })
@@ -367,8 +367,7 @@ impl Shell {
                 shell.ask_to_take_out(&out, window, cx);
             }),
         ));
-        let why = busy.map(|why| caption(said("take-out-why", why)));
-        let take_out = setting("서버 빼기", why, Some(take_out));
+        let take_out = setting("서버 빼기", why("take-out-why"), Some(take_out));
         let rows = div()
             .id("own-settings")
             .overflow_y_scroll()
@@ -409,8 +408,12 @@ impl Shell {
         });
         let (desk, id) = (self.launcher.read(cx).desk().clone(), id.clone());
         cx.spawn(async move |shell, cx| {
-            let Ok(Ok(Some(folders))) = picked.await else {
-                return;
+            let folders = match self::picked(picked.await) {
+                Ok(folders) => folders,
+                Err(said) => {
+                    let _ = shell.update(cx, |shell, cx| shell.say(said, cx));
+                    return;
+                }
             };
             let Some(folder) = folders.into_iter().next() else {
                 return;
@@ -435,6 +438,8 @@ impl Shell {
         let bin = cx.new(|_| false);
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
+        let (seen, of_seen) = (self.launcher.clone(), id.clone());
+        let (can, of_can) = (self.launcher.clone(), id.clone());
         let quoted = format!("'{name}'");
         dialog(format!("{} 목록에서 뺄까요?", with(&quoted, "을", "를")))
             .body(move |_, cx| {
@@ -458,7 +463,13 @@ impl Shell {
                         .text_color(color::DIM)
                         .child(whole_words(path))
                 });
-                div().child(check).child(path)
+                // Something can begin while the question stands here.
+                let why = busy(seen.read(cx).shown(), &of_seen);
+                let why = why.map(|why| {
+                    let why = caption(said("take-out-not", why));
+                    why.pt(size::CONTROL_GAP)
+                });
+                div().child(check).child(path).children(why)
             })
             .live_action(
                 move |cx| {
@@ -466,17 +477,18 @@ impl Shell {
                         true => "빼고 휴지통으로 보내기",
                         false => TAKE_OUT,
                     };
-                    (word.into(), true)
+                    let is_free = busy(can.read(cx).shown(), &of_can).is_none();
+                    (word.into(), is_free)
                 },
                 BtnStyle::Secondary,
                 move |window, cx| {
                     let bin = *answer.read(cx);
                     let desk = launcher.read(cx).desk().clone();
-                    // A game may have come up since it was asked.
-                    if busy(launcher.read(cx).shown(), &id).is_some() {
-                        return true;
+                    // A game may have come up that is not shown yet. Why it stays is told
+                    // once it is.
+                    if !desk.take_out(&id, folder.clone().filter(|_| bin)) {
+                        return false;
                     }
-                    desk.take_out(&id, folder.clone().filter(|_| bin));
                     // Of the folder the desk tells itself, once it is gone. It does not
                     // come back with the server, so neither is offered.
                     if !bin {
@@ -497,10 +509,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_range_leaves_windows_its_memory() {
-        assert_eq!(most(16384), 14336);
-        assert_eq!(most(2048), LEAST);
-        assert_eq!(most(0), 6144);
+    fn memory_is_told_in_gigabytes() {
         assert_eq!(
             (gigabytes(8192), gigabytes(1536)),
             ("8 GB".into(), "1.5 GB".into())

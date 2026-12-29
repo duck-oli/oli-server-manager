@@ -2,7 +2,13 @@
 //! once. Then what the server has, what the owner sends before all else, and where the game
 //! may be without it with a switch.
 
-use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     AnyElement, App, Context, Div, ExternalPaths, FocusHandle, InteractiveElement as _,
@@ -22,7 +28,7 @@ use mcsm_ui::{
 use crate::{
     backend::Reach,
     fit::{self, Ask, Plan},
-    line::with,
+    line::{shown_name, with},
     own::{At, List, Mine},
     pages::{find::section, server::name_of},
     parts::{cut, nothing_here, said, tile},
@@ -45,6 +51,15 @@ pub(crate) struct Contents {
     pub(crate) lines: Lines,
     /// The lines that were in front last, by which the scrolling is kept.
     was: Option<Rc<Made>>,
+    /// Where the other lists were left.
+    left: HashMap<(Id, Place), Left>,
+}
+
+/// How a list was left, to be found so again.
+struct Left {
+    cursor: Cursor,
+    scroll: ScrollHandle,
+    was: Option<Rc<Made>>,
 }
 
 /// How many lines are drawn before it is known how many are seen.
@@ -62,7 +77,27 @@ impl Contents {
             below: Rc::default(),
             lines: Lines::default(),
             was: None,
+            left: HashMap::new(),
         }
+    }
+
+    /// Goes to another list, and leaves this one as it is.
+    fn go_to(&mut self, list: (Id, Place)) {
+        let to = self.left.remove(&list);
+        let to = to.unwrap_or_else(|| Left {
+            cursor: Cursor::default(),
+            scroll: ScrollHandle::new(),
+            was: None,
+        });
+        let left = Left {
+            cursor: std::mem::replace(&mut self.cursor, to.cursor),
+            scroll: std::mem::replace(&mut self.scroll, to.scroll),
+            was: std::mem::replace(&mut self.was, to.was),
+        };
+        if let Some(from) = self.of.replace(list) {
+            self.left.insert(from, left);
+        }
+        self.tall = Pixels::ZERO;
     }
 
     /// Keeps the lines that are read where they are when others come or go. A line that went
@@ -217,7 +252,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
         };
         let reason = one.reason();
         Row {
-            title: one.title.clone(),
+            title: shown_name(&one.title).into(),
             name: one.name.clone(),
             key: {
                 let key = format!("{}#{}", one.name, one.at.mark());
@@ -261,7 +296,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
             warns,
             is_new: is_new(file),
             on: (!fit::must(file)).then(|| !of.own.is_off(place, &file.name)),
-            title: file.title.clone(),
+            title: shown_name(&file.title).into(),
             name: file.name.clone(),
             key: file.name.clone(),
             mine: None,
@@ -526,22 +561,25 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let list = Some((id.clone(), place));
-        if self.server.contents.of != list {
-            self.server.contents.of = list;
-            self.server.contents.cursor = Cursor::default();
-            self.server.contents.was = None;
-            self.server.contents.scroll = ScrollHandle::new();
-            self.server.contents.tall = Pixels::ZERO;
+        let list = (id.clone(), place);
+        if self.server.contents.of.as_ref() != Some(&list) {
+            self.server.contents.go_to(list);
         }
         let name = name_of(place);
         let shown = self.shown(cx);
         let Some(made) = self.server.contents.lines.of(shown, id, place) else {
             self.server.contents.was = None;
-            return match waits(self.shown(cx), id) {
-                true => waiting().into_any_element(),
-                false => div().into_any_element(),
+            let shown = self.shown(cx);
+            let there = shown
+                .find(id)
+                .is_some_and(|(manager, _)| matches!(manager.reach, Reach::There { .. }));
+            // Why it is so is told in the line above.
+            let words = match there {
+                _ if waits(shown, id) => return waiting().into_any_element(),
+                true => "목록을 받지 못했습니다",
+                false => "연결되면 목록이 보입니다",
             };
+            return nothing_here("contents-unknown", words).into_any_element();
         };
         let focused = self.server.contents.focus.contains_focused(window, cx);
         self.server.contents.keep_place(&made, focused);
@@ -1114,6 +1152,7 @@ mod tests {
             step: Step::Preparing,
             plays: true,
             by_door: false,
+            slow: false,
         });
         let next = lines.of(&shown.clone(), &id(), Place::Mod).unwrap();
         assert!(Rc::ptr_eq(&first, &next));

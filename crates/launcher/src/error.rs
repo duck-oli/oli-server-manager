@@ -30,13 +30,15 @@ pub enum Error {
     BadFolder,
     #[error("the folder of the game is in that of another")]
     FolderTaken,
+    /// So many bytes are lacking on the drive, for all that is to come.
+    #[error("there is no room for what is to come")]
+    NoRoom(u64),
     /// This build of Forge can only be set up by hand, in a window of its own.
     #[error("this build of the loader cannot be set up")]
     LoaderTooOld,
     /// A file of a loader is in the folder of the game files and cannot be
-    /// used, and it is not for the app to take away: it differs and nothing shows
-    /// which is right, it is a version file the app did not lay, no name is left to
-    /// put it aside under, or it is no file at all. It names that one alone.
+    /// used, and the launcher cannot put it aside: no name is left to put it under, or
+    /// it is no file at all. It names that one alone.
     #[error("a file of the loader is there and cannot be used")]
     LoaderDiffers(PathBuf),
     /// The launcher knows as many managers as it keeps.

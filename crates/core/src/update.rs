@@ -33,6 +33,9 @@ use crate::{APP_ID, Error, Result};
 pub const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
 /// That of the launcher, which has a repository of its own.
 pub const LAUNCHER_RELEASES: &str = "https://github.com/duck-oli/oli-launcher/releases";
+/// The setup of the newest launcher, as the page of a link has it, too.
+pub const LAUNCHER_SETUP: &str =
+    "https://github.com/duck-oli/oli-launcher/releases/latest/download/oli-launcher-setup.exe";
 /// Belongs to the key `tools/release.py` signs with.
 const KEY: [u8; 32] = *include_bytes!("../assets/update-key.pub");
 /// The files of a release of the server manager.

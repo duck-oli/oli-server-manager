@@ -1,8 +1,9 @@
 //! Laying a loader into the folder of the game files: its libraries, and then
 //! its version file. Every file is judged before the first is touched, and the run is
 //! noted before the first is laid. Nothing is written over: a file that a hash shows
-//! to be broken is put aside beside itself, and the right one is laid. One that
-//! differs and of which no hash says anything is the user's to see to.
+//! to be broken is put aside beside itself, and the right one is laid. So is one that
+//! differs and of which no hash says anything: the folder is the launcher's own, and
+//! what is aside is not lost.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -61,8 +62,32 @@ pub(super) enum Step {
 
 /// Lays `made` into `minecraft` and notes it in `notes`. The version file goes last,
 /// so that a break, also by the user, leaves no half loader that looks whole.
+///
+/// A file that is there and cannot be used is put aside, and all is judged anew. Only what
+/// is no file, or has been put aside too often, is told: [`Error::LoaderDiffers`].
 pub(super) fn lay(
     made: Made,
+    version: String,
+    minecraft: &Path,
+    notes: &Path,
+    cancel: &CancellationToken,
+) -> Result<LoaderVersion> {
+    loop {
+        let laid = lay_once(&made, version.clone(), minecraft, notes, cancel);
+        let Err(Error::LoaderDiffers(at)) = &laid else {
+            return laid;
+        };
+        let is_file = std::fs::symlink_metadata(at).is_ok_and(|found| found.is_file());
+        // Each name is put aside a few times at the most, so this comes to an end.
+        match at.strip_prefix(minecraft).ok().filter(|_| is_file) {
+            Some(way) => put_aside(minecraft, way)?,
+            None => return laid,
+        }
+    }
+}
+
+fn lay_once(
+    made: &Made,
     version: String,
     minecraft: &Path,
     notes: &Path,
@@ -220,7 +245,7 @@ pub(super) fn lay(
     record.whole = true;
     record.write(notes, &made.id)?;
     Ok(LoaderVersion {
-        id: made.id,
+        id: made.id.clone(),
         version,
     })
 }

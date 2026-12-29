@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -39,12 +38,24 @@ struct User {
     uhs: Token,
 }
 
-/// Why Xbox gives no token. The number says which rule it was, such as a child's
-/// account or a country without Xbox.
+/// Why Xbox gives no token. The number says which rule it was.
 #[derive(Deserialize)]
 struct Refused {
     #[serde(rename = "XErr")]
-    _number: IgnoredAny,
+    number: serde_json::Value,
+}
+
+impl Refused {
+    /// The numbers are Microsoft's: errors_c.h of its library xbox-live-api. One that
+    /// is not told by itself is told as before.
+    fn out(&self) -> Out {
+        match self.number.as_u64() {
+            Some(2_148_916_233) => Out::NoXbox,
+            Some(2_148_916_236) => Out::Age,
+            Some(2_148_916_229 | 2_148_916_237 | 2_148_916_238) => Out::Child,
+            _ => Out::XboxRefused,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -98,8 +109,10 @@ pub(super) async fn enter(asker: &Asker, access: &Token) -> Result<Live, Out> {
     ];
     let request = asker.post_json(format!("{}/xsts/authorize", ends.xsts), &body);
     let said = asker.ask("Xbox", request).await?;
-    if !said.status.is_success() && parse::<Refused>(&said.body).is_ok() {
-        return Err(Out::XboxRefused);
+    if !said.status.is_success()
+        && let Ok(refused) = parse::<Refused>(&said.body)
+    {
+        return Err(refused.out());
     }
     let xsts: Xsts = said.good()?;
     let user = xsts.claims.xui.first().ok_or(Out::Broken)?;

@@ -126,7 +126,7 @@ fn the_settings_of_the_launcher_are_called_so(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_line_of_a_list_lights_up_under_the_mouse(cx: &mut TestAppContext) {
     let run = small(cx, "mine");
-    let row = named(&run, cx, "미니맵.jar");
+    let row = named(&run, cx, "미니맵");
     let lit = |cx: &mut TestAppContext| grounds(&run, cx, color::RAIL).contains(&row);
     assert!(!lit(cx));
     let window = run.window(cx);
@@ -134,7 +134,7 @@ fn a_line_of_a_list_lights_up_under_the_mouse(cx: &mut TestAppContext) {
     mouse.simulate_mouse_move(row.center(), None, Modifiers::default());
     assert!(lit(cx));
     // As far from the edge as there.
-    let dots = named(&run, cx, "미니맵.jar 메뉴");
+    let dots = named(&run, cx, "미니맵 메뉴");
     assert_eq!(dots.right(), row.right() - sizes::CONTENT_ROW_PAD_X);
     assert!(is_within(dots, row));
 }

@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _,
-    TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, ExternalPaths, FileDropEvent,
+    InputEvent as _, TestAppContext, VisualTestContext, Window,
     test::{ClickOptions, ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -66,6 +66,10 @@ struct Asked {
     moved: Moved,
     /// The record of the last game is still being read.
     reads: watch::Sender<bool>,
+    /// The last game left no record.
+    silent: Mutex<bool>,
+    /// Something has begun that is not shown yet.
+    busy: Mutex<bool>,
 }
 
 impl Asked {
@@ -205,11 +209,14 @@ impl Desk for Asked {
         self.note("open place");
     }
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) {
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
+        if *self.busy.lock().unwrap() {
+            return false;
+        }
         let folder = bin.as_ref().and_then(|folder| folder.file_name());
         let folder = folder.map_or("alone".into(), |name| name.to_string_lossy());
         self.note(format!("take out {} {folder}", id.server));
-        self.demo.take_out(id, bin);
+        self.demo.take_out(id, bin)
     }
 
     fn put_back(&self, id: &Id) {
@@ -228,9 +235,21 @@ impl Desk for Asked {
     }
 
     async fn log(&self, id: &Id) -> String {
+        self.note("log");
         let mut reads = self.reads.subscribe();
         let _ = reads.wait_for(|reads| !reads).await;
-        self.demo.log(id).await
+        let silent = *self.silent.lock().unwrap();
+        match silent {
+            true => String::new(),
+            false => self.demo.log(id).await,
+        }
+    }
+
+    async fn log_to_send(&self, id: &Id) -> String {
+        match self.log(id).await {
+            log if log.is_empty() => log,
+            log => format!("to send\n{log}"),
+        }
     }
 
     fn sign_in(&self) {
@@ -338,6 +357,8 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         answer,
         moved,
         reads: watch::Sender::default(),
+        silent: Mutex::default(),
+        busy: Mutex::default(),
     });
     let corner = Rc::new(Corner {
         takes: true.into(),
@@ -604,9 +625,9 @@ fn from_eight_servers_on_home_can_be_searched(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn without_a_manager_home_says_so_and_offers_the_link(cx: &mut TestAppContext) {
     let run = launch(cx, "0");
-    assert!(run.shows(cx, "아직 서버가 없습니다"));
+    assert!(run.shows(cx, "받은 초대 링크를 누르세요"));
     run.click_id(cx, "home-add");
-    assert!(run.shows(cx, "초대 링크"));
+    assert!(run.has_focus(cx, "초대 링크"));
 }
 
 #[gpui_kit::test]
@@ -618,7 +639,7 @@ fn home_says_why_there_is_no_server_of_a_manager(cx: &mut TestAppContext) {
         (Reach::Away, "서버 주인의 PC에 연결할 수 없습니다"),
         (
             Reach::Refused,
-            "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요",
+            "이 링크는 더 쓸 수 없습니다. 서버 주인에게 새 링크를 받으세요",
         ),
     ] {
         run.change(cx, |shown| shown.managers[0].reach = reach);
@@ -649,7 +670,7 @@ fn home_without_a_server_has_the_way_on_from_each_failure(cx: &mut TestAppContex
         ),
         (
             "none-oldhost",
-            "서버 주인이 업데이트해야 합니다",
+            "서버 주인에게 업데이트하라고 알려 주세요",
             "다시 시도",
             "reach again 1",
         ),
@@ -671,10 +692,12 @@ fn home_without_a_server_has_the_way_on_from_each_failure(cx: &mut TestAppContex
     let run = launch(cx, "none-cannotupdate");
     assert!(run.shows(cx, "런처를 다시 설치해야 합니다"));
     run.click(cx, "설치 파일 받기");
-    assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
+    assert_eq!(cx.opened_url().as_deref(), Some(SETUP));
 }
 
-const RELEASES: &str = "https://github.com/duck-oli/oli-launcher/releases";
+/// The setup itself, and no page of releases to choose from.
+const SETUP: &str =
+    "https://github.com/duck-oli/oli-launcher/releases/latest/download/oli-launcher-setup.exe";
 
 #[gpui_kit::test]
 fn home_says_why_each_server_is_not_reached(cx: &mut TestAppContext) {
@@ -696,7 +719,7 @@ fn home_says_why_each_server_is_not_reached(cx: &mut TestAppContext) {
 fn a_launcher_that_cannot_update_itself_leads_to_its_setup(cx: &mut TestAppContext) {
     let run = launch(cx, "cannotupdate");
     run.click(cx, "설치 파일 받기");
-    assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
+    assert_eq!(cx.opened_url().as_deref(), Some(SETUP));
     run.click_id(cx, "settings");
     assert!(run.shows(cx, "런처를 다시 설치해야 합니다"));
     assert!(run.shows(cx, "설치 파일 받기"));
@@ -743,6 +766,27 @@ fn a_link_that_is_put_in_adds_its_manager(cx: &mut TestAppContext) {
     assert_eq!(run.added(), [invite(3)]);
     assert!(!run.shows(cx, "초대 링크"), "the window has not closed");
     assert!(run.shows(cx, "모드 실험실, 켜짐"));
+}
+
+/// The page of the link has copied it with [받기].
+#[gpui_kit::test]
+fn a_link_that_was_copied_stands_in_the_field_already(cx: &mut TestAppContext) {
+    let run = launch(cx, "0");
+    let copy = |cx: &mut TestAppContext, text: String| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    };
+    copy(cx, format!("{}\r\n", invite(5).link()));
+    run.click_id(cx, "home-add");
+    assert!(!run.disabled(cx, "추가"));
+    // Another that is typed or pasted takes its place.
+    run.input(cx, &invite(7).link());
+    run.press(cx, "enter");
+    assert_eq!(run.added(), [invite(7)]);
+    // Nothing else that was copied is shown, or found fault with.
+    copy(cx, "https://example.com/hello".into());
+    run.click_id(cx, "add-server");
+    assert!(run.disabled(cx, "추가"));
+    assert!(!run.shows(cx, "초대 링크가 아닙니다"));
 }
 
 #[gpui_kit::test]
@@ -903,14 +947,14 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "oldhost",
-            "서버 주인이 업데이트해야 합니다",
+            "서버 주인에게 업데이트하라고 알려 주세요",
             "플레이",
             false,
             &["다시 시도"],
         ),
         (
             "link",
-            "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요",
+            "이 링크는 더 쓸 수 없습니다. 서버 주인에게 새 링크를 받으세요",
             "플레이",
             false,
             &[],
@@ -938,7 +982,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "login",
-            "마이크로소프트 계정으로 로그인하세요",
+            "마인크래프트를 산 계정으로 로그인하세요",
             "로그인",
             true,
             &[],
@@ -953,10 +997,10 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ("loginfail", "로그인하지 못했습니다", "로그인", true, &[]),
         (
             "notowned",
-            "이 계정에는 마인크래프트가 없습니다",
+            "이 계정에는 자바 에디션이 없습니다. 게임을 산 계정으로 로그인하세요",
             "플레이",
             false,
-            &["다른 계정으로 로그인"],
+            &["다른 계정으로 로그인", "Game Pass"],
         ),
         (
             "noname",
@@ -974,14 +1018,14 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "nonet",
-            "로그인을 확인할 수 없습니다",
+            "인터넷이 안 돼 로그인을 확인할 수 없습니다",
             "플레이",
             false,
             &["다시 시도"],
         ),
         (
             "white",
-            "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요",
+            "서버 주인이 아직 들여보내지 않았습니다. 닉네임을 알려 주세요",
             "플레이",
             false,
             &["닉네임 복사", "다시 확인"],
@@ -995,17 +1039,17 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "waiting",
-            "BossArena를 기다리는 중",
+            "CurseForge에서 Download를 누르세요",
             "플레이",
             false,
             &["파일 고르기", "CurseForge 열기"],
         ),
         (
             "came",
-            "BossArena-26.4.1-3.2.jar, 방금 받음",
+            "BossArena-26.4.1-3.2, 방금 받음",
             "플레이",
             false,
-            &["넣기"],
+            &[],
         ),
         (
             "missing",
@@ -1016,7 +1060,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "wrong",
-            "BossArena.jar 파일이 아닙니다",
+            "BossArena 파일이 아닙니다",
             "플레이",
             false,
             &["파일 고르기", "CurseForge 열기"],
@@ -1082,7 +1126,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             "디스크 공간이 1.2 GB 모자랍니다",
             "받고 플레이",
             true,
-            &["폴더 열기"],
+            &["저장 공간 정리"],
         ),
         (
             "check",
@@ -1091,13 +1135,13 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             false,
             &["취소"],
         ),
-        ("start", "Fabric 준비하는 중", "켜는 중", false, &["취소"]),
+        ("start", "게임 준비하는 중", "켜는 중", false, &["취소"]),
         ("starts", "게임 켜는 중", "켜는 중", false, &[]),
         ("play", "3 / 20, Fabric 26.4.1", "게임 중", false, &[]),
-        ("relayed", "3 / 20, 중계로 접속 중", "게임 중", false, &[]),
+        ("relayed", "3 / 20, 느릴 수 있습니다", "게임 중", false, &[]),
         (
             "voice",
-            "discord.exe 때문에 음성 채팅이 안 될 수 있습니다",
+            "discord.exe 때문에 음성 채팅이 안 될 수 있습니다. 끄고 다시 플레이하세요",
             "게임 중",
             false,
             &[],
@@ -1105,7 +1149,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ("stopped", "서버가 꺼졌습니다", "게임 중", false, &[]),
         (
             "off",
-            "서버가 꺼져 있습니다, Fabric 26.4.1",
+            "서버 주인이 켜면 들어갈 수 있습니다, Fabric 26.4.1",
             "플레이",
             false,
             &[],
@@ -1154,24 +1198,109 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "crash",
-            "게임이 오류로 끝났습니다",
+            "게임이 오류로 끝났습니다. 서버 주인에게 기록을 보내 주세요",
             "플레이",
             true,
             &["기록 복사", "기록 보기"],
         ),
         (
             "crash-off",
-            "게임이 오류로 끝났습니다",
+            "게임이 오류로 끝났습니다. 서버 주인에게 기록을 보내 주세요",
             "플레이",
             false,
             &["기록 복사", "기록 보기"],
         ),
+        ("shutout", "서버에 들어가지 못했습니다", "플레이", true, &[]),
         (
-            "shutout",
-            "서버에 들어가지 못했습니다",
+            "gamepass",
+            "마인크래프트 앱을 한 번 켠 뒤 다시 로그인하세요",
+            "로그인",
+            true,
+            &[],
+        ),
+        (
+            "noxbox",
+            "Xbox 프로필을 먼저 만드세요",
+            "플레이",
+            false,
+            &["Xbox 열기"],
+        ),
+        (
+            "child",
+            "보호자가 이 계정을 허락해야 합니다",
+            "플레이",
+            false,
+            &["가족 설정 열기"],
+        ),
+        (
+            "age",
+            "Xbox에서 나이를 확인해 주세요",
+            "플레이",
+            false,
+            &["Xbox 열기"],
+        ),
+        (
+            "notnow",
+            "로그인을 확인할 수 없습니다",
+            "플레이",
+            false,
+            &["다시 시도"],
+        ),
+        (
+            "asking",
+            "로그인 확인하는 중",
+            "확인하는 중",
+            false,
+            &["취소"],
+        ),
+        (
+            "blocked",
+            "다른 프로그램이 파일을 막았습니다. 백신을 확인하세요",
+            "플레이",
+            false,
+            &["다시 시도"],
+        ),
+        (
+            "badfiles",
+            "서버 파일에 문제가 있습니다. 서버 주인에게 알려 주세요",
+            "플레이",
+            false,
+            &["다시 시도"],
+        ),
+        (
+            "oldloader",
+            "이 서버는 런처로 들어갈 수 없습니다. 서버 주인에게 알려 주세요",
+            "플레이",
+            false,
+            &[],
+        ),
+        (
+            "slow",
+            "게임 켜는 중. 처음에는 몇 분 걸립니다",
+            "켜는 중",
+            false,
+            &[],
+        ),
+        (
+            "graphics",
+            "그래픽 드라이버를 업데이트하세요",
             "플레이",
             true,
-            &["다시 시도"],
+            &["Windows 업데이트 열기"],
+        ),
+        (
+            "memory",
+            "메모리가 모자랍니다. 다른 프로그램을 닫고 다시 플레이하세요",
+            "플레이",
+            true,
+            &[],
+        ),
+        (
+            "gameopen",
+            "켜져 있는 게임을 끄고 다시 누르세요",
+            "플레이",
+            true,
+            &[],
         ),
     ];
     for (variant, said, big, pressable, acts) in rows {
@@ -1313,8 +1442,6 @@ fn an_answer_that_comes_after_the_friend_went_on_stays_with_its_server(cx: &mut 
     assert!(!run.shows(cx, "방금 받음"));
     run.click(cx, "모드 실험실, 켜짐");
     assert!(run.shows(cx, "방금 받음"));
-    run.click(cx, "넣기");
-    assert_eq!(run.asked(), ["act lab PutIn"]);
 }
 
 #[gpui_kit::test]
@@ -1346,8 +1473,42 @@ fn what_the_game_said_is_shown_and_copied(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, "게임 기록"));
     run.click(cx, "기록 복사");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert!(copied.unwrap().contains("NoSuchMethodError"));
-    assert!(run.shows(cx, "기록을 복사했습니다"));
+    let copied = copied.unwrap();
+    assert!(copied.starts_with("to send\n") && copied.contains("NoSuchMethodError"));
+    assert!(run.shows(cx, "기록을 복사했습니다. 서버 주인에게 보내 주세요"));
+}
+
+#[gpui_kit::test]
+fn a_game_that_left_no_record_is_said_to_have_none(cx: &mut TestAppContext) {
+    for button in ["기록 복사", "기록 보기"] {
+        let run = launch(cx, "crash");
+        *run.desk.silent.lock().unwrap() = true;
+        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+        run.click(cx, button);
+        assert!(run.shows(cx, "기록이 없습니다"), "{button}");
+        assert!(!run.shows(cx, "복사했습니다") && !run.shows(cx, "게임 기록"));
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.unwrap(), "before");
+    }
+}
+
+/// The disk may take its time.
+#[gpui_kit::test]
+fn a_record_is_read_once_and_its_button_says_that_it_is(cx: &mut TestAppContext) {
+    let run = launch(cx, "crash");
+    run.desk.reads.send_replace(true);
+    run.click(cx, "기록 보기");
+    let reads = "기록을 읽는 중";
+    assert!(run.names(cx).iter().any(|name| name == reads));
+    assert!(run.disabled(cx, reads) && run.disabled(cx, "기록 복사"));
+    run.click(cx, reads);
+    run.click(cx, "기록 복사");
+    assert_eq!(run.asked(), ["log"]);
+    run.desk.reads.send_replace(false);
+    cx.run_until_parked();
+    assert!(run.shows(cx, "게임 기록"));
+    run.press(cx, "escape");
+    assert!(!run.disabled(cx, "기록 보기") && !run.disabled(cx, "기록 복사"));
 }
 
 /// The longest names in the narrowest window.
@@ -1391,7 +1552,7 @@ fn what_the_owner_sends_comes_first_and_only_the_choices_have_a_switch(cx: &mut 
     let run = launch(cx, "ready");
     let names = run.names(cx);
     let at = |name: &str| names.iter().position(|one| one == name).expect(name);
-    assert!(at("겨울도우미.jar") < at("Fabric API"));
+    assert!(at("겨울도우미") < at("Fabric API"));
     assert!(names.iter().any(|one| one == "Mod Menu 켜기"));
     assert!(!names.iter().any(|one| one == "Create 켜기"));
     run.click(cx, "Mod Menu 켜기");
@@ -1437,18 +1598,161 @@ fn the_memory_and_the_options_are_those_recommended_until_they_are_set(cx: &mut 
     run.press(cx, "end");
     run.input(cx, " \"-Da=b");
     assert!(run.shows(cx, "따옴표를 닫아 주세요"));
-    assert!(
-        run.asked()
-            .iter()
-            .all(|one| !one.contains('"') || !one.contains("-Da=b"))
-    );
+    run.press(cx, "enter");
     run.input(cx, "\"");
     assert!(!run.shows(cx, "따옴표를 닫아 주세요"));
-    let asked = run.asked();
-    assert_eq!(
-        asked.last().unwrap(),
-        r#"jvm lab Some("-XX:+UseZGC \"-Da=b\"")"#
-    );
+    // What works is not written over by a half of the next one.
+    assert!(run.asked().is_empty());
+    run.press(cx, "enter");
+    let saved = r#"jvm lab Some("-XX:+UseZGC \"-Da=b\"")"#;
+    assert_eq!(run.asked(), [saved]);
+    // It is kept once.
+    run.press(cx, "enter");
+    run.press(cx, "tab");
+    assert!(run.asked().is_empty());
+}
+
+/// Each way out of the field keeps what can be used.
+#[gpui_kit::test]
+fn a_jvm_option_is_kept_however_the_field_is_left(cx: &mut TestAppContext) {
+    let ways: [(&str, fn(&Run, &mut TestAppContext)); 5] = [
+        ("the keyboard", |run, cx| run.press(cx, "tab")),
+        ("another tab", |run, cx| run.click(cx, "모드")),
+        ("another server", |run, cx| {
+            run.click(cx, "참나무 마을, 꺼짐")
+        }),
+        ("playing", |run, cx| run.click(cx, "플레이")),
+        ("closing", |run, cx| run.close(cx)),
+    ];
+    for (way, leave) in ways {
+        let run = launch(cx, "set");
+        run.click(cx, "JVM 옵션");
+        run.press(cx, "end");
+        run.input(cx, " -Da=b");
+        assert!(run.asked().is_empty(), "{way}");
+        leave(&run, cx);
+        let asked = run.asked();
+        assert_eq!(asked[0], r#"jvm lab Some("-XX:+UseZGC -Da=b")"#, "{way}");
+        assert!(
+            asked[1..].iter().all(|one| one.starts_with("press ")),
+            "{way}: {asked:?}"
+        );
+    }
+}
+
+/// It is not lost, and nothing that works is lost for it.
+#[gpui_kit::test]
+fn a_jvm_option_that_cannot_be_used_stays_with_its_error(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    run.click(cx, "JVM 옵션");
+    run.press(cx, "end");
+    run.input(cx, " \"-Da");
+    let mine = typed(&run, cx);
+    for elsewhere in ["모드", "참나무 마을, 꺼짐"] {
+        run.click(cx, elsewhere);
+        assert!(!run.shows(cx, "따옴표를 닫아 주세요"));
+        if elsewhere != "모드" {
+            run.click(cx, "모드 실험실, 켜짐");
+        }
+        run.click(cx, "설정");
+        assert_eq!(typed(&run, cx), mine, "{elsewhere}");
+        assert!(run.shows(cx, "따옴표를 닫아 주세요"), "{elsewhere}");
+    }
+    assert!(run.asked().is_empty());
+    run.click(cx, "JVM 옵션");
+    run.press(cx, "end");
+    run.input(cx, "\"");
+    run.press(cx, "enter");
+    assert_eq!(run.asked(), [r#"jvm lab Some("-XX:+UseZGC \"-Da\"")"#]);
+}
+
+/// Windows keeps its share, also where the manager recommends more than there is.
+#[gpui_kit::test]
+fn no_more_memory_is_recommended_than_the_pc_can_give(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    run.change(cx, |shown| shown.memory_mb = 4096);
+    run.click(cx, "모드");
+    run.click(cx, "설정");
+    let names = run.names(cx);
+    assert!(names.iter().any(|name| name == "추천 2 GB"), "{names:?}");
+    assert!(names.iter().any(|name| name == "2 GB"), "{names:?}");
+    assert!(run.asked().is_empty());
+    recommend(&run, cx, 8192, "-XX:+UseZGC");
+    assert!(run.shows(cx, "추천 2 GB"));
+}
+
+#[gpui_kit::test]
+fn each_server_keeps_its_tab_and_each_list_its_place(cx: &mut TestAppContext) {
+    let run = launch(cx, "mine-many");
+    run.click_id(cx, "contents-list");
+    run.press(cx, "end");
+    let last = |run: &Run, cx: &mut TestAppContext| run.shows(cx, "Mod 300");
+    assert!(last(&run, cx));
+    for elsewhere in ["셰이더", "참나무 마을, 꺼짐"] {
+        run.click(cx, elsewhere);
+        assert!(!last(&run, cx));
+        match elsewhere {
+            "셰이더" => run.click(cx, "모드"),
+            _ => run.click(cx, "모드 실험실, 켜짐"),
+        }
+        assert!(last(&run, cx), "{elsewhere}");
+    }
+    run.click(cx, "설정");
+    run.click(cx, "참나무 마을, 꺼짐");
+    assert!(!run.shows(cx, "서버 빼기"));
+    run.click(cx, "모드 실험실, 켜짐");
+    assert!(run.shows(cx, "서버 빼기"));
+}
+
+/// Something can begin for it while the question stands there.
+#[gpui_kit::test]
+fn the_question_says_why_a_server_cannot_be_taken_out_now(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    run.click_id(cx, "take-out");
+    run.wait(cx, 600);
+    let playing = Demo::new("play").shown().borrow().playing.clone();
+    run.change(cx, |shown| shown.playing = playing);
+    let answer = ("dialog-action", 0usize);
+    let disabled = |run: &Run, cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find(answer).disabled()) == Some(true)
+    };
+    assert!(disabled(&run, cx));
+    let why = run.step(cx, |window, _| {
+        window.find("take-out-not").label().map(str::to_string)
+    });
+    assert_eq!(why.as_deref(), Some("게임이 끝난 뒤 할 수 있습니다"));
+    run.change(cx, |shown| shown.playing = None);
+    assert!(!disabled(&run, cx));
+    // The desk knows it before the screen does.
+    *run.desk.busy.lock().unwrap() = true;
+    run.step(cx, |window, cx| window.click(answer, cx));
+    assert!(run.shows(cx, "'모드 실험실'을 목록에서 뺄까요?"));
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+    assert!(!run.shows(cx, "뺐습니다"));
+}
+
+/// Not only under the mouse.
+#[gpui_kit::test]
+fn why_a_button_is_off_is_written_below_it(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    let why = "게임이 끝난 뒤 할 수 있습니다";
+    let written = |run: &Run, cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).label().map(str::to_string))
+    };
+    run.click(cx, "설정");
+    assert_eq!(written(&run, cx, "folder-why").as_deref(), Some(why));
+    run.click_id(cx, "settings");
+    assert_eq!(written(&run, cx, "sign-out-why").as_deref(), Some(why));
+}
+
+#[gpui_kit::test]
+fn a_list_that_is_not_known_yet_is_said_to_be_so(cx: &mut TestAppContext) {
+    let run = launch(cx, "away");
+    run.change(cx, |shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        (of.pack, of.files) = (None, Files::Unknown);
+    });
+    assert!(run.shows(cx, "연결되면 목록이 보입니다"));
 }
 
 #[gpui_kit::test]
@@ -1621,6 +1925,27 @@ fn the_downloads_open_at_their_cancel_and_give_the_focus_back(cx: &mut TestAppCo
     assert!(run.has_focus(cx, "다운로드, 받는 중 38%"));
 }
 
+/// Its page is gone, which is where it is stopped else, and every other server waits.
+#[gpui_kit::test]
+fn work_for_a_server_without_a_page_is_stopped_in_the_downloads(cx: &mut TestAppContext) {
+    for (variant, said) in [("check", "확인하는 중"), ("start", "켜는 중")] {
+        let run = launch(cx, variant);
+        // While its page is there that has the button.
+        run.click_id(cx, "downloads");
+        assert!(run.shows(cx, "받는 파일이 없습니다"), "{variant}");
+        run.press(cx, "escape");
+        run.change(cx, |shown| {
+            shown.doing.as_mut().unwrap().id = id("gone");
+        });
+        assert!(run.shows(cx, &format!("다운로드, {said}")), "{variant}");
+        run.click_id(cx, "downloads");
+        assert!(run.has_focus(cx, "취소"), "{variant}");
+        run.asked();
+        run.click_id(cx, "cancel-download");
+        assert_eq!(run.asked(), ["cancel"], "{variant}");
+    }
+}
+
 #[gpui_kit::test]
 fn the_downloads_close_when_the_focus_leaves_them(cx: &mut TestAppContext) {
     let run = launch(cx, "down");
@@ -1714,8 +2039,8 @@ fn the_settings_say_why_nobody_is_signed_in(cx: &mut TestAppContext) {
         ),
         (
             "app-notowned",
-            "이 계정에는 마인크래프트가 없습니다. Game Pass면 기본 런처를 한 번 켜세요",
-            &["다른 계정으로 로그인"],
+            "이 계정에는 자바 에디션이 없습니다. 게임을 산 계정으로 로그인하세요",
+            &["다른 계정으로 로그인", "Game Pass"],
             "account OtherAccount",
         ),
         (
@@ -1732,7 +2057,7 @@ fn the_settings_say_why_nobody_is_signed_in(cx: &mut TestAppContext) {
         ),
         (
             "app-nonet",
-            "로그인을 확인할 수 없습니다",
+            "인터넷이 안 돼 로그인을 확인할 수 없습니다",
             &["다시 시도"],
             "account Again",
         ),
@@ -1840,7 +2165,7 @@ fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext
 
 // Without a window
 
-const STAYS: &str = "게임하는 동안 런처가 알림 영역에 남습니다";
+const STAYS: &str = "게임하는 동안 런처가 시계 옆에 남습니다";
 
 #[gpui_kit::test]
 fn closing_the_window_ends_the_launcher_when_nothing_goes_on(cx: &mut TestAppContext) {
@@ -1874,7 +2199,7 @@ fn a_download_goes_on_without_a_window_and_tells_that_once(cx: &mut TestAppConte
     let run = launch(cx, "down");
     run.close(cx);
     assert!(!run.quits(cx));
-    let said = "받는 동안 런처가 알림 영역에 남습니다";
+    let said = "받는 동안 런처가 시계 옆에 남습니다";
     assert_eq!(*run.corner.notices.borrow(), [said]);
     // Nor again with the game that follows.
     let playing = Demo::new("play").shown().borrow().playing.clone();
@@ -1913,6 +2238,7 @@ fn how_a_hidden_game_ended_is_told_once_nothing_else_goes_on(cx: &mut TestAppCon
                     step: Step::Checking,
                     plays: false,
                     by_door: false,
+                    slow: false,
                 });
             }
         };
@@ -1942,6 +2268,7 @@ fn what_ended_well_beside_a_game_does_not_bring_the_window_back(cx: &mut TestApp
             step: Step::Checking,
             plays: false,
             by_door: false,
+            slow: false,
         });
     });
     run.change(cx, |shown| shown.doing = None);
@@ -2064,10 +2391,10 @@ fn a_record_that_comes_late_opens_nothing_elsewhere(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_list_that_could_not_be_read_is_told_above_home(cx: &mut TestAppContext) {
-    let said = "저장해 둔 서버 목록을 읽지 못해 따로 두었습니다. 초대 링크를 다시 넣어 주세요.";
+    let said = "서버 목록이 망가졌습니다. 초대 링크를 다시 눌러 주세요.";
     let run = launch(cx, "set-aside");
     assert!(run.shows(cx, said));
-    assert!(run.shows(cx, "아직 서버가 없습니다"));
+    assert!(run.shows(cx, "받은 초대 링크를 누르세요"));
     run.click_id(cx, "home-add");
     assert!(run.shows(cx, "초대 링크"));
     run.press(cx, "escape");
@@ -2261,9 +2588,9 @@ fn a_field_that_is_typed_in_is_filled_only_once_it_is_left(cx: &mut TestAppConte
     // The beginning of another option, and nothing of the friend's own yet.
     run.input(cx, " ");
     assert_eq!(typed(&run, cx), "-XX:+UseZGC ");
-    assert_eq!(run.asked().last().unwrap(), "jvm lab None");
     run.press(cx, "tab");
     assert_eq!(typed(&run, cx), "-XX:+UseSerialGC");
+    assert!(run.asked().is_empty());
     // What is their own stays.
     run.click(cx, "JVM 옵션");
     run.input(cx, " -Da=b");
@@ -2304,7 +2631,7 @@ fn ones_own_stands_above_what_the_server_has_and_says_why_it_is_off(cx: &mut Tes
     run.resize(cx, 1100., 1400.);
     let names = run.names(cx);
     let at = |name: &str| names.iter().position(|one| one == name).expect(name);
-    assert!(at("미니맵.jar") < at("Mod Menu"));
+    assert!(at("미니맵") < at("Mod Menu"));
     assert!(at("내가 넣은 것") < at("서버"));
     for reason in [
         "Forge용이라 쓸 수 없습니다",
@@ -2315,8 +2642,8 @@ fn ones_own_stands_above_what_the_server_has_and_says_why_it_is_off(cx: &mut Tes
     ] {
         assert!(describes(&run, cx, reason), "{reason}");
     }
-    assert!(run.disabled(cx, "옛날 지도.jar 켜기"));
-    run.click(cx, "미니맵.jar 켜기");
+    assert!(run.disabled(cx, "옛날 지도 켜기"));
+    run.click(cx, "미니맵 켜기");
     assert_eq!(run.asked(), ["turn mine 미니맵.jar false"]);
 }
 
@@ -2326,12 +2653,12 @@ fn one_switch_turns_all_of_ones_own_off_and_none_of_the_servers(cx: &mut TestApp
     run.resize(cx, 1100., 1400.);
     run.click(cx, "내가 넣은 것 모두 켜기");
     assert_eq!(run.asked(), ["turn all Mod false"]);
-    assert!(run.disabled(cx, "미니맵.jar 켜기"));
+    assert!(run.disabled(cx, "미니맵 켜기"));
     assert!(!run.disabled(cx, "Mod Menu 켜기"));
     assert!(describes(&run, cx, "25.2, 직접 넣음, 꺼짐"));
     run.click(cx, "내가 넣은 것 모두 켜기");
     assert_eq!(run.asked(), ["turn all Mod true"]);
-    assert!(!run.disabled(cx, "미니맵.jar 켜기"));
+    assert!(!run.disabled(cx, "미니맵 켜기"));
 }
 
 #[gpui_kit::test]
@@ -2348,7 +2675,7 @@ fn a_file_is_taken_out_by_its_menu_and_comes_back(cx: &mut TestAppContext) {
     assert_eq!(run.asked(), ["take back"]);
     assert!(run.names(cx).iter().any(|name| name == "AppleSkin"));
     // One that Modrinth does not know has no page there.
-    run.click(cx, "미니맵.jar 메뉴");
+    run.click(cx, "미니맵 메뉴");
     assert!(!run.shows(cx, "Modrinth에서 보기"));
 }
 
@@ -2614,7 +2941,10 @@ fn why_nothing_can_be_found_is_what_the_line_says(cx: &mut TestAppContext) {
     for (variant, why) in [
         ("away", "서버 주인의 PC에 연결할 수 없습니다"),
         ("offline", "인터넷에 연결되어 있지 않습니다"),
-        ("link", "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요"),
+        (
+            "link",
+            "이 링크는 더 쓸 수 없습니다. 서버 주인에게 새 링크를 받으세요",
+        ),
         ("update", "런처를 업데이트해야 합니다"),
     ] {
         let run = launch(cx, variant);
@@ -2676,7 +3006,7 @@ fn two_files_of_one_name_are_two_lines(cx: &mut TestAppContext) {
         files.push(twin);
     });
     let names = run.names(cx);
-    for name in ["미니맵.jar 켜기", "다른 하나 켜기"] {
+    for name in ["미니맵 켜기", "다른 하나 켜기"] {
         assert_eq!(names.iter().filter(|one| *one == name).count(), 1, "{name}");
     }
 }

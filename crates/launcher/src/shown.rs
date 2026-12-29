@@ -95,6 +95,8 @@ pub struct Doing {
     pub plays: bool,
     /// The game was started, and goes through the launcher to the server.
     pub by_door: bool,
+    /// The game was started long ago for that, and is not seen yet.
+    pub slow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,11 +154,15 @@ pub struct Consent {
     pub from_host: Vec<[u8; 64]>,
     /// What the friend turned off.
     pub off: Vec<(Place, String)>,
+    /// The files of the game itself are in the size that was shown: not while a game
+    /// runs, when they cannot be had.
+    pub game: bool,
 }
 
 impl Consent {
     /// Whether what is asked for `now` was agreed to by this. That a server is new holds
-    /// for the list that was shown.
+    /// for the list that was shown. Of the game itself no more comes than was agreed to,
+    /// which the work sees to.
     pub fn covers(&self, now: &Consent, is_new: bool) -> bool {
         (&self.id, self.link, &self.off) == (&now.id, now.link, &now.off)
             && (!is_new || self.list == now.list)
@@ -176,6 +182,8 @@ pub enum Failed {
     Disk(Option<u64>),
     /// Something is not what it should be. It can be tried again.
     Files,
+    /// Another program holds a file, such as a virus scanner.
+    Blocked,
     LoaderTooOld,
     /// This file is in the way.
     Differs(PathBuf),
@@ -188,6 +196,10 @@ pub enum Failed {
     /// The server was not reached, though its manager is there.
     Way,
     Crash,
+    /// The game ended so, as its picture could not be drawn.
+    Graphics,
+    /// The game ended so, as there was too little memory.
+    Memory,
     ShutOut,
 }
 
@@ -248,6 +260,7 @@ pub struct Of {
 pub struct Notice {
     /// Larger than that of the one before.
     pub number: u64,
+    /// Empty where only the window comes to the front, whose page tells the rest.
     pub text: String,
     /// The window comes to the front with it.
     pub front: bool,
@@ -373,6 +386,7 @@ impl Shown {
             list: of.pack.as_ref()?.list,
             from_host: known.plan.from_host.clone(),
             off: of.own.off.clone(),
+            game: self.playing.is_none(),
         })
     }
 

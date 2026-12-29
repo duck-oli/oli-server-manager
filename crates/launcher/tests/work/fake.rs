@@ -24,10 +24,10 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Plan},
-    hands::{Got, Hands, Look, Runs, Set, Site, Wanted, Way},
+    hands::{self, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
-    logs::Ran,
+    logs::{Ran, Why as Reason},
     own::{At, Change, Done, List, Mine, New, Undo, Why},
     paths::Paths,
     play::Sizes,
@@ -273,6 +273,10 @@ pub struct Told {
     pub walks: u32,
     /// What gives up each look at what the friend has of their own, as it was asked.
     pub looked: Vec<CancellationToken>,
+    /// Why the games that fail do so.
+    pub why: Option<Reason>,
+    /// The room there is, where Windows says it.
+    pub free: Option<u64>,
     /// What happens while the launcher asks where the game of a server is.
     pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -330,12 +334,19 @@ impl Fake {
 
     async fn pass(&self, point: &'static str, of: &str) -> Result<()> {
         self.told(|told| told.calls.push(format!("{point} {of}").trim().to_string()));
-        let mut held = self.held.subscribe();
-        let _ = held.wait_for(|held| !held.contains(&point)).await;
+        self.wait(point).await;
         match self.told(|told| told.refusals.get(point).map(|refuse| refuse())) {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+impl Fake {
+    /// Waits where a test holds this point, and is no call.
+    async fn wait(&self, point: &'static str) {
+        let mut held = self.held.subscribe();
+        let _ = held.wait_for(|held| !held.contains(&point)).await;
     }
 }
 
@@ -542,6 +553,7 @@ impl Hands for Fake {
     async fn before_start(&self, site: &Site, server: &ServerCard, _: &Pack, _: &fit::Turn) {
         let said = format!("before {} {}", site.id.server, server.id);
         self.told(|told| told.around.push(said));
+        self.wait("before").await;
     }
 
     async fn tidy(&self, had: fit::Had, busy: Box<dyn Fn() -> bool + Send>) {
@@ -685,6 +697,18 @@ impl Hands for Fake {
         format!("{folder} {report:?} {knows} {player:?} {:?}", ran.addresses)
     }
 
+    async fn log_to_send(&self, ran: Ran) -> String {
+        format!("to send: {}", self.log(ran).await)
+    }
+
+    async fn why_it_failed(&self, _: Ran) -> Option<Reason> {
+        self.told(|told| told.why)
+    }
+
+    async fn free(&self) -> Option<u64> {
+        self.told(|told| told.free)
+    }
+
     async fn to_bin(&self, site: &Site) -> Result<()> {
         self.pass("to_bin", &site.id.server).await
     }
@@ -715,6 +739,10 @@ impl Hands for Fake {
 
     fn browse(&self, address: &str) {
         self.told(|told| told.calls.push(format!("browse {address}")));
+    }
+
+    fn open_windows(&self, page: hands::Page) {
+        self.told(|told| told.calls.push(format!("windows {page:?}")));
     }
 
     fn open_folder(&self, folder: &Path) {

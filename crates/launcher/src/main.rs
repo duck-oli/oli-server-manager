@@ -12,7 +12,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
+use std::{io::ErrorKind, panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{AppContext as _, Context, QuitMode};
 use mcsm_core::{elevated, handover, http::Http, installed::note_version, logfile::LogFile};
@@ -46,8 +46,10 @@ const END_LIMIT: Duration = Duration::from_secs(2);
 const CANNOT_START: &str = "런처를 시작하지 못했습니다. PC를 다시 시작해 주세요.";
 const NOT_TAKEN: &str =
     "켜져 있는 런처에 링크를 전하지 못했습니다. 잠시 뒤 링크를 다시 눌러 주세요.";
-const UNSAFE_FOLDER: &str =
-    "런처의 폴더를 다른 계정이 바꿀 수 있거나 다른 곳으로 이어져 있어 시작하지 않았습니다.";
+/// The launcher makes a new one then. Its own rights it has put right by itself before.
+const UNSAFE_FOLDER: &str = "이 폴더는 다른 사람이 바꿀 수 있어 런처를 시작하지 않았습니다. \
+     폴더 이름을 바꾸고 다시 실행하세요.";
+const NO_ROOM: &str = "디스크 공간이 모자랍니다.";
 
 fn main() {
     // A DLL that is loaded by its name from here on comes from System32 and not
@@ -190,11 +192,7 @@ fn real(link: Option<Invite>, came: Came) {
         // The kind is enough for the log, and nothing of it has a path.
         Err(error) => {
             tracing::error!("the launcher cannot read what it keeps");
-            let said = match error {
-                Error::Core(mcsm_core::Error::UnsafeFolder(_)) => UNSAFE_FOLDER,
-                _ => "런처의 폴더를 읽거나 쓸 수 없습니다. PC를 다시 시작해 주세요.",
-            };
-            say(said);
+            say(&cannot_read(&error));
         }
     }
     if let Some(log) = &log {
@@ -211,6 +209,21 @@ fn real(link: Option<Invite>, came: Came) {
             handover::exchange(places, release, first, APP_ID, &passed_on);
         }
         None => drop(first),
+    }
+}
+
+/// What is said where the launcher cannot use what it keeps.
+fn cannot_read(error: &Error) -> String {
+    use mcsm_core::Error as Core;
+    match error {
+        Error::Core(Core::UnsafeFolder(folder)) => {
+            format!("{UNSAFE_FOLDER}\n\n{}", folder.display())
+        }
+        Error::Core(Core::DiskFull { .. }) => NO_ROOM.into(),
+        Error::Core(Core::Io { source, .. }) if source.kind() == ErrorKind::StorageFull => {
+            NO_ROOM.into()
+        }
+        _ => "런처의 폴더를 읽거나 쓸 수 없습니다. PC를 다시 시작해 주세요.".into(),
     }
 }
 
@@ -307,6 +320,27 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_that_fails_says_what_helps() {
+        let folder = Path::new("X:/local/oli-launcher");
+        let at_fault = |error: mcsm_core::Error| cannot_read(&error.into());
+        let said = at_fault(mcsm_core::Error::UnsafeFolder(folder.into()));
+        assert!(
+            said.contains("폴더 이름을 바꾸고 다시 실행하세요"),
+            "{said}"
+        );
+        assert!(said.ends_with("X:/local/oli-launcher"), "{said}");
+        let io = |kind: ErrorKind| mcsm_core::Error::Io {
+            path: folder.into(),
+            source: kind.into(),
+        };
+        let full = "디스크 공간이 모자랍니다.";
+        assert_eq!(at_fault(io(ErrorKind::StorageFull)), full);
+        assert_eq!(at_fault(mcsm_core::Error::DiskFull { need: None }), full);
+        let other = at_fault(io(ErrorKind::PermissionDenied));
+        assert!(other.contains("PC를 다시 시작해 주세요"), "{other}");
+    }
 
     #[test]
     fn the_log_says_where_it_broke_without_a_path() {

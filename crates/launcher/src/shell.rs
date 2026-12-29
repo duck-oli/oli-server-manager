@@ -31,8 +31,7 @@ use crate::{
     win,
 };
 
-const SET_ASIDE: &str =
-    "저장해 둔 서버 목록을 읽지 못해 따로 두었습니다. 초대 링크를 다시 넣어 주세요.";
+const SET_ASIDE: &str = "서버 목록이 망가졌습니다. 초대 링크를 다시 눌러 주세요.";
 const NOT_A_LINK: &str = "초대 링크가 아닙니다";
 
 pub struct Shell {
@@ -130,14 +129,27 @@ impl Shell {
             .open(window, cx);
     }
 
+    /// A notice in this window.
+    pub(crate) fn say(&self, text: &'static str, cx: &mut Context<Self>) {
+        let launcher = self.launcher.clone();
+        // The window may be the one that is drawn or pressed just now.
+        cx.defer(move |cx| launcher.update(cx, |launcher, cx| launcher.say(text, cx)));
+    }
+
     pub(crate) fn open(&self, page: Page, cx: &mut App) {
         self.launcher
             .update(cx, |launcher, cx| launcher.open(page, cx));
     }
 
-    /// The window of [+]: a field for a link.
+    /// The window of [+]: a field for a link. One that was copied stands there already.
     pub(crate) fn ask_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("초대 링크"));
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        let copied = copied.map(|text| text.trim().to_string());
+        let copied = copied.filter(|text| Invite::read(text).is_some());
+        let input = cx.new(|cx| {
+            let input = InputState::new(window, cx).placeholder("초대 링크");
+            input.default_value(copied.unwrap_or_default())
+        });
         let form = cx.new(|cx| AddLink {
             _typed: cx.subscribe(&input, AddLink::typed),
             input: input.clone(),
@@ -166,7 +178,11 @@ impl Shell {
                 },
             )
             .open(window, cx);
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            // What is typed or pasted takes its place.
+            input.select_all(window, cx);
+        });
     }
 
     /// Notes when a press on `control` begins, for [`Shell::began`].
