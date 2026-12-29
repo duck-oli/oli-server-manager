@@ -16,6 +16,9 @@ no code: the tag is made on its main branch, and the notes say which commit of t
 repository it was built from. What fits together is told by the number of the words that
 the two apps speak, see `crates/link/src/words.rs`, and by no version of an app.
 
+With which features the exe and its parts are built is written beside it, as
+features-<package>.txt, and one with a feature that is for trying out only is not built.
+
 What is uploaded is asked for again. Nothing is deleted on GitHub: while a draft or a
 release of the version is there, nothing is built or uploaded. What a run that broke
 has left is removed by hand.
@@ -86,6 +89,9 @@ LAUNCHER = App(
     ("launcher",), "launcher-", "main")
 # LOAD_LIBRARY_SEARCH_SYSTEM32, which `crates/manager/build.rs` sets.
 SYSTEM32_ONLY = 0x800
+# The features that are for trying out only: with them an exe lets itself be clicked
+# from outside, or takes updates from where the environment says.
+NEVER = {"driver", "test-support", "update-rehearsal"}
 
 
 def run(*command, env=None):
@@ -132,6 +138,32 @@ def check_source(app, tag):
     if draft is not None:
         sys.exit(f"a release of {tag} is there already")
     return commit
+
+
+def features(package, out):
+    """Writes down what the exe of a package is built of and with which features, and
+    refuses one that has what is for trying out only. Looked at in the parts of this
+    app and in the kit of its windows: elsewhere such a word means something else."""
+    listed = ask("cargo", "tree", "--locked", "--package", package, "--edges", "normal",
+                 "--target", "x86_64-pc-windows-msvc", "--prefix", "none",
+                 "--format", "{p}|{f}")
+    parts = {}
+    for line in (listed or "").splitlines():
+        # The name and the version, without the folder a part of this app lies in.
+        found = re.match(r"(\S+ v\S+)[^|]*\|([^ ]*)", line)
+        if found:
+            parts[found[1]] = found[2]
+    own = [part for part in parts if part.startswith(f"{package} ")]
+    if not own:
+        sys.exit(f"cargo does not say what {package} is built of")
+    (out / f"features-{package}.txt").write_text(
+        "".join(f"{part}: {parts[part]}".rstrip() + "\n" for part in sorted(parts)),
+        encoding="utf-8")
+    for part in sorted(parts):
+        wrong = NEVER & set(parts[part].split(","))
+        if wrong and part.startswith(("mcsm-", "gpui-kit")):
+            sys.exit(f"{package} would be built with {', '.join(sorted(wrong))} of "
+                     f"{part}: that is for trying out only")
 
 
 def build(package):
@@ -310,9 +342,11 @@ def main():
     number = version(app)
     tag = f"v{number}"
     commit = check_source(app, tag) if notes else None
-    built = build(app.package)
     out = ROOT / "target" / "releases" / f"{app.folder}{tag}"
     out.mkdir(parents=True, exist_ok=True)
+    # Before anything is built or signed.
+    features(app.package, out)
+    built = build(app.package)
     shutil.copyfile(built, out / app.exe)
     check(out / app.exe)
     sign(out / app.exe, number, out, *app.signed_as)
