@@ -1031,7 +1031,7 @@ async fn where_modrinth_does_not_know_a_file_the_title_tells_the_same_mod() {
     world.add(
         Place::Mod,
         "menu.jar",
-        &fabric("menu", "Mod Menu", "client"),
+        &fabric("menu-alone", "Mod Menu", "client"),
     );
     world.add(Place::Mod, "other.jar", &fabric("other", "Other", "client"));
     let friends = &world.friends;
