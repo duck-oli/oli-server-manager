@@ -266,7 +266,7 @@ impl FriendsPage {
         let memory = self.defaults.set.0;
         let refused = options_not_sent(&chosen.jvm);
         let refused =
-            (!refused.is_empty()).then(|| format!("{}은 보내지 않습니다", refused.join(", ")));
+            (!refused.is_empty()).then(|| format!("보내지 않는 옵션: {}", refused.join(", ")));
         // One line, cut at its end, and whole under the mouse.
         let not_sent = reveal("friends-jvm-not-sent", refused, |words, _, _| {
             let words = SharedString::from(words);

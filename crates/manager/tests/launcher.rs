@@ -880,10 +880,10 @@ fn an_option_that_is_not_sent_is_named_below_the_field(cx: &mut TestAppContext) 
 
     run.type_in(cx, "추천 JVM 옵션", "-XX:+UseZGC -javaagent:a.jar");
 
-    assert!(run.has(cx, "-javaagent:a.jar은 보내지 않습니다"));
-    assert!(!run.has(cx, "-XX:+UseZGC은 보내지 않습니다"));
+    assert!(run.has(cx, "보내지 않는 옵션: -javaagent:a.jar"));
+    assert!(!run.has(cx, "보내지 않는 옵션: -XX:+UseZGC"));
     run.type_in(cx, "추천 JVM 옵션", "-XX:+UseZGC");
-    assert!(!run.has(cx, "-javaagent:a.jar은 보내지 않습니다"));
+    assert!(!run.has(cx, "보내지 않는 옵션: -javaagent:a.jar"));
 }
 
 #[gpui_kit::test]
@@ -1020,7 +1020,7 @@ fn the_options_that_are_not_sent_stand_in_one_line(cx: &mut TestAppContext) {
 
     run.type_in(cx, "추천 JVM 옵션", &format!("{long} -XX:+UseZGC -Xss1M"));
 
-    let said = format!("{long}, -Xss1M은 보내지 않습니다");
+    let said = format!("보내지 않는 옵션: {long}, -Xss1M");
     assert!(run.has(cx, &said), "{said}");
     run.step(cx, |window, cx| {
         let line = window.find("friends-jvm-unsent").bounds();
