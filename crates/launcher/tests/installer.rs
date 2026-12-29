@@ -3,6 +3,7 @@
 
 use std::{collections::BTreeSet, fs, path::Path};
 
+use mcsm_core::update::Places;
 use mcsm_launcher::paths::{APP_ID, Paths};
 
 fn script() -> String {
@@ -170,4 +171,31 @@ fn every_folder_of_the_launcher_goes_only_by_its_own_question() {
     }
     assert!(!code.contains(&"RemoveGames := True;"));
     assert!(!code.contains(&"RemoveRecords := True;"));
+}
+
+/// What an update leaves beside the exe would keep the program's folder.
+#[test]
+fn what_an_update_leaves_goes_with_the_launcher() {
+    let script = script();
+    let exe = script
+        .lines()
+        .find_map(|line| line.strip_prefix("#define ExeName "))
+        .unwrap()
+        .trim_matches('"');
+    let gone = section(&script, "UninstallDelete");
+    for left in Places::of(Path::new(exe)).leftovers() {
+        let line = format!(
+            r#"Type: files; Name: "{{app}}\{{#ExeName}}{}""#,
+            left.to_str().unwrap().strip_prefix(exe).unwrap()
+        );
+        assert!(gone.contains(&line.as_str()), "{line} not in {gone:#?}");
+    }
+}
+
+/// The licenses of what is in the exe go where it goes.
+#[test]
+fn setup_puts_the_licenses_beside_the_launcher() {
+    let script = script();
+    let line = r#"Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion"#;
+    assert!(section(&script, "Files").contains(&line));
 }

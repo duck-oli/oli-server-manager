@@ -5,9 +5,10 @@ draft.
     python tools/release.py --upload NOTES.md   also makes the draft release
     python tools/release.py --upload NOTES.md --prerelease
                                                 the same, marked as a pre-release
-    python tools/release.py --launcher          also builds the setup file of the
-                                                launcher, which is one more file of the
-                                                draft with --upload
+    python tools/release.py --launcher          also builds, checks and signs the
+                                                launcher and its setup file, which
+                                                are four more files of the draft with
+                                                --upload
 
 The page of a link, docs/pages/join, fetches the launcher's setup file from the newest
 release: once that page is out, every release needs --launcher.
@@ -41,9 +42,12 @@ KEY = Path.home() / ".oli-release" / "update-key.pk8"
 EXE = "oli-server-manager.exe"
 SETUP = "oli-server-manager-setup.exe"
 FILES = [SETUP, EXE, "update.json", "update.json.sig"]
-# The exe as `tools/launcher.iss` names it, and its setup file as the page of a link.
+# The launcher's: the exe as `tools/launcher.iss` names it, its setup file as the page
+# of a link does, and its manifest, which is its own.
 LAUNCHER_EXE = "oli-launcher.exe"
 LAUNCHER_SETUP = "oli-launcher-setup.exe"
+LAUNCHER_FILES = [LAUNCHER_SETUP, LAUNCHER_EXE, "launcher-update.json",
+                  "launcher-update.json.sig"]
 # LOAD_LIBRARY_SEARCH_SYSTEM32, which `crates/manager/build.rs` sets.
 SYSTEM32_ONLY = 0x800
 
@@ -200,13 +204,19 @@ def check_name(file):
             sys.exit(f"{file.name} holds the name of the user of this PC")
 
 
-def draft(tag, out, notes, digests, prerelease):
+def sign(exe, number, out, *which):
+    """Writes the manifest of an exe and its signature. `which` is nothing for the
+    server manager and "launcher" for the launcher."""
+    run("cargo", "run", "--quiet", "--locked", "--package", "mcsm-core", "--example",
+        "sign_update", "--", "sign", str(KEY), str(exe), number, str(out), *which)
+
+
+def draft(tag, out, notes, digests, files, prerelease):
     """`digests` are those of the setup files, by their names."""
     told = out / "notes.md"
     listed = "".join(f"`{name}` SHA-256: `{digest}`\n" for name, digest in digests.items())
     told.write_text(f"{notes.read_text(encoding='utf-8-sig').rstrip()}\n\n{listed}",
                     encoding="utf-8")
-    files = FILES + [name for name in digests if name not in FILES]
     run("gh", "release", "create", tag, *(str(out / name) for name in files),
         "--repo", REPO, "--target", ask("git", "rev-parse", "HEAD"), "--draft",
         *(["--prerelease"] if prerelease else []),
@@ -236,19 +246,21 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(exe, out / EXE)
     check(out / EXE)
-    run("cargo", "run", "--quiet", "--locked", "--package", "mcsm-core", "--example",
-        "sign_update", "--", "sign", str(KEY), str(out / EXE), number, str(out))
+    sign(out / EXE, number, out)
+    files = list(FILES)
     digests = {SETUP: build_setup(compiler, number, out, "installer.iss", EXE, SETUP)}
     if given.launcher:
         shutil.copyfile(build("mcsm-launcher"), out / LAUNCHER_EXE)
         check(out / LAUNCHER_EXE)
+        sign(out / LAUNCHER_EXE, number, out, "launcher")
+        files += LAUNCHER_FILES
         digests[LAUNCHER_SETUP] = build_setup(
             compiler, number, out, "launcher.iss", LAUNCHER_EXE, LAUNCHER_SETUP)
     print(f"{tag} is in {out.relative_to(ROOT)}")
     for name, digest in digests.items():
         print(f"SHA-256 of {name}: {digest}")
     if notes:
-        draft(tag, out, notes, digests, given.prerelease)
+        draft(tag, out, notes, digests, files, given.prerelease)
         print("It is a draft: publish it on GitHub to give it to everyone.")
 
 

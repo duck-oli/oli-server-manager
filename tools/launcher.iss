@@ -89,6 +89,9 @@ Name: "desktop"; Description: "바탕 화면에 바로가기 만들기"; Flags: 
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
+; The licenses of what is in the exe. The launcher writes its own there again, as an
+; update replaces the exe alone.
+Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
@@ -103,6 +106,13 @@ Root: HKCU; Subkey: "Software\Classes\oli-launcher"; ValueType: string; ValueNam
 Root: HKCU; Subkey: "Software\Classes\oli-launcher\DefaultIcon"; ValueType: string; ValueData: """{app}\{#ExeName}"",0"
 Root: HKCU; Subkey: "Software\Classes\oli-launcher\shell\open\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
 #endif
+
+[UninstallDelete]
+; What an update of the launcher can leave beside the exe, see `update.rs` of the core.
+Type: files; Name: "{app}\{#ExeName}.update-new"
+Type: files; Name: "{app}\{#ExeName}.update-new.part"
+Type: files; Name: "{app}\{#ExeName}.update-old"
+Type: files; Name: "{app}\{#ExeName}.update-undo"
 
 [Run]
 #ifndef TryOut
