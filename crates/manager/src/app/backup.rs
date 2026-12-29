@@ -53,6 +53,8 @@ pub(super) struct BackupState {
     /// The automatic backups that wait for another folder, as theirs is never
     /// given: per server the cause, and the words that say so.
     owed: HashMap<String, (Cause, Question)>,
+    /// The servers whose owed backup is being made.
+    making_owed: HashSet<String>,
     /// What the start of the app found, until the servers are listed with their
     /// names.
     recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
@@ -258,8 +260,15 @@ impl AppModel {
             if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
                 continue;
             }
-            if job.work == Work::Auto && matches!(**error, Error::NoRights(_)) {
-                let cause = cause.unwrap_or(Cause::OnStop);
+            // A backup that is owed, or never can be made as things are: the
+            // words say why, until it is made. One that takes rights is told
+            // with the button, below.
+            let owed = self.backups.owed.get(&job.server_id);
+            let owed = owed.map(|(cause, _)| cause.clone());
+            let never = matches!(**error, Error::NoRights(_));
+            let needs = matches!(**error, Error::NeedsRights { .. });
+            if job.work == Work::Auto && (never || (owed.is_some() && !needs)) {
+                let cause = cause.or(owed).unwrap_or(Cause::OnStop);
                 self.owe_backup(&job.server_id, cause, error, cx);
                 continue;
             }
@@ -306,7 +315,8 @@ impl AppModel {
         notices: Vec<Notice>,
         cx: &mut Context<Self>,
     ) {
-        self.settle_owed(id);
+        // The button stands in for the words of one that is owed.
+        self.drop_owed_words(id);
         self.drop_backup_notice(id);
         let question = Question::BackupNeedsRights {
             id: id.to_string(),
@@ -323,11 +333,11 @@ impl AppModel {
         );
     }
 
-    /// An automatic backup whose folder is never given, so that there is
-    /// nothing to press for: the words say so, and it is made once another
-    /// folder is chosen and works.
+    /// An automatic backup that there is nothing to press for, as its folder is
+    /// never given, or that failed when it was made after all: the words say
+    /// why, and it is made once another folder is chosen and works.
     fn owe_backup(&mut self, id: &str, cause: Cause, error: &Error, cx: &mut Context<Self>) {
-        self.settle_owed(id);
+        self.drop_owed_words(id);
         self.drop_backup_notice(id);
         tracing::warn!(server = %id, kind = kind_of(error), "cannot back up");
         let question = Question::Failed {
@@ -339,26 +349,47 @@ impl AppModel {
         self.tell_question(Notification::BackupFailed, question, cx);
     }
 
-    /// Nothing is owed of the server any more, and the words that said so go.
-    /// Gives the cause of what was.
-    fn settle_owed(&mut self, id: &str) -> Option<Cause> {
-        let (cause, said) = self.backups.owed.remove(id)?;
-        self.questions.retain(|(_, asked)| *asked != said);
-        Some(cause)
+    fn drop_owed_words(&mut self, id: &str) {
+        if let Some((_, said)) = self.backups.owed.get(id) {
+            self.questions.retain(|(_, asked)| asked != said);
+        }
+    }
+
+    /// The backup that was owed of the server is made: nothing is owed any
+    /// more, and what was said of it goes.
+    fn settle_owed(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.backups.owed.contains_key(id) {
+            return;
+        }
+        self.drop_owed_words(id);
+        self.drop_backup_notice(id);
+        self.backups.owed.remove(id);
+        cx.notify();
     }
 
     /// Another folder for the backups of a server was chosen, and works: the
     /// backup that is owed is made.
     pub(super) fn make_owed_backup(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.quitting() {
-            return;
-        }
-        let Some(cause) = self.settle_owed(id) else {
+        let Some((cause, _)) = self.backups.owed.get(id) else {
             return;
         };
-        // It goes on by itself, and how it fails is told with the other backups.
-        drop(self.backend.back_up_auto(id, cause));
-        cx.notify();
+        if self.quitting() || !self.backups.making_owed.insert(id.to_string()) {
+            return;
+        }
+        let made = self.backend.back_up_auto(id, cause.clone());
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            let _ = this.update(cx, |model, cx| {
+                model.backups.making_owed.remove(&id);
+                // Given up or failed, it stays owed; how it failed is told with
+                // the other backups.
+                if made.is_ok() {
+                    model.settle_owed(&id, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The notice of a backup that was not taken up is there again, unless a
@@ -659,6 +690,7 @@ impl AppModel {
         cx.spawn(async move |this, cx| {
             let (made, _press) = made.await;
             let Err(error) = made else {
+                let _ = this.update(cx, |model, cx| model.settle_owed(&of, cx));
                 return;
             };
             let _ = this.update(cx, |model, cx| match error {

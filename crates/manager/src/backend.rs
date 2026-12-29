@@ -3201,12 +3201,13 @@ impl Drop for Restoring {
     }
 }
 
-/// A restart that goes on. Dropping it ends it, whatever came of it.
-struct Restarting<'a>(&'a Joined, &'a str);
+/// A restart that goes on, with the run it noted as ending to be started again.
+/// Dropping it ends it, whatever came of it.
+struct Restarting<'a>(&'a Joined, &'a str, Option<u64>);
 
 impl Drop for Restarting<'_> {
     fn drop(&mut self) {
-        self.0.stays_off(self.1);
+        self.0.stays_off(self.1, self.2);
     }
 }
 
@@ -3539,8 +3540,13 @@ impl Joined {
             .contents
             .ask_before_start(&self.backups, id)
             .await?;
-        let _restarting = Restarting(self, id);
-        let stopping = |accepted| self.ended_to_start_again(id, run, accepted);
+        // Only once the stop is taken up: a restart that is not has noted
+        // nothing, and leaves what another one noted.
+        let mut _restarting = None;
+        let stopping = |accepted| {
+            self.ended_to_start_again(id, run, accepted);
+            _restarting = Some(Restarting(self, id, run));
+        };
         let stopped = self.supervisor.stop_to_restart(id, run, stopping);
         let Some(ignore_low_memory) = stopped.await else {
             return Err(Error::Cancelled.into());
@@ -3577,12 +3583,14 @@ impl Joined {
     }
 
     /// The restart of a server is over. If it was not started since, it is owed the
-    /// backup at its stop.
-    fn stays_off(&self, id: &str) {
+    /// backup at its stop. `noted`: nothing but the note of this run is seen to.
+    fn stays_off(&self, id: &str, noted: Option<u64>) {
         let last = self.state_of(id).borrow().last_run;
         let owed = {
             let mut restarted = locked(&self.restarted);
-            let ended = restarted.get_mut(id).filter(|one| Some(one.run) == last);
+            let ended = restarted
+                .get_mut(id)
+                .filter(|one| Some(one.run) == last && noted.is_none_or(|noted| one.run == noted));
             let Some(ended) = ended else {
                 return;
             };
@@ -4161,7 +4169,7 @@ impl Hands for Joined {
     }
 
     fn restart_over(&self, id: &str) {
-        self.stays_off(id);
+        self.stays_off(id, None);
     }
 
     async fn ask_before_stop(&self, id: &str, cause: Cause) -> Result<()> {
@@ -6417,6 +6425,39 @@ mod tests {
         gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
         assert_eq!(read_note(&note), ["a"]);
         assert_eq!(count(), 3, "there is no time for it");
+    }
+
+    #[test]
+    fn a_restart_that_is_not_taken_up_leaves_another_restart_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let work = backend.backup_work();
+        let count = || {
+            until("nothing is in hand", || *work.borrow() == 0);
+            automatic(&backend, "a").len()
+        };
+
+        // A schedule restarts the run 2, which has ended and is to be started.
+        backend.joined.ended_to_start_again("a", Some(2), false);
+        ends(&backend, &states, 2, 0, (true, false));
+        assert_eq!(count(), 0);
+
+        // A restart that was pressed for the run 1 comes late.
+        let started = runtime.block_on(backend.restart("a", Some(1)));
+
+        assert!(
+            matches!(started, Err(StartError::Other(Error::Cancelled))),
+            "{started:?}"
+        );
+        assert_eq!(count(), 0, "the schedule's start is still to come");
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1);
     }
 
     #[test]

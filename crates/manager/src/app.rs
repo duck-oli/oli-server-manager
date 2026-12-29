@@ -1192,7 +1192,9 @@ impl AppModel {
     /// A folder was listed again. It is shown if the user is still there.
     fn folder_listed(&mut self, id: &str, show: bool, cx: &mut Context<Self>) {
         self.reload(cx);
-        if show && self.page == Page::AddServer && self.watching.is_none() {
+        // "모드팩" in front leaves the form of the folder as it was.
+        let there = self.page == Page::AddServer && !self.pack_form.read(cx).is_front();
+        if show && there && self.watching.is_none() {
             self.select(id, cx);
         }
     }
