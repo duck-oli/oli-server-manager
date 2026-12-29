@@ -4,6 +4,7 @@ pub mod app;
 pub mod backend;
 pub mod demo;
 pub mod error;
+pub mod game;
 pub mod loaders;
 pub mod one;
 pub mod paths;

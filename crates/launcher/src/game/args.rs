@@ -1,0 +1,367 @@
+//! The arguments of Java and of the game: which of a version file apply here, what
+//! stands in the place of `${…}`, and how they are told to Java.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::Value;
+use windows_sys::Win32::Globalization::{
+    CP_ACP, CP_UTF8, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
+};
+
+/// What of the features a version file asks for there is: a server is joined at once.
+const FEATURE: &str = "is_quick_play_multiplayer";
+/// The Windows that is told to the rules. Rust runs on none before it.
+const WINDOWS: &str = "10.0";
+/// The most memory that is given when the PC does not tell how much it has.
+const MEMORY_UNKNOWN: u32 = 4096;
+
+/// What Java is told for a version of before 1.13, whose file does not say it.
+pub(super) const OLD_JVM: [&str; 7] = [
+    // By this name the drivers of Intel know the game.
+    "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
+    "-Djava.library.path=${natives_directory}",
+    "-Dminecraft.launcher.brand=${launcher_name}",
+    "-Dminecraft.launcher.version=${launcher_version}",
+    "-Dminecraft.client.jar=${primary_jar}",
+    "-cp",
+    "${classpath}",
+];
+
+/// One entry of a list of arguments.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Argument {
+    Plain(String),
+    Ruled { rules: Vec<Rule>, value: Words },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Words {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// When something of a version file applies.
+#[derive(Deserialize)]
+pub(super) struct Rule {
+    action: String,
+    os: Option<System>,
+    features: Option<HashMap<String, bool>>,
+    /// Conditions of a later day.
+    #[serde(flatten)]
+    others: HashMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct System {
+    name: Option<String>,
+    arch: Option<String>,
+    version: Option<String>,
+    #[serde(flatten)]
+    others: HashMap<String, Value>,
+}
+
+impl Rule {
+    /// Whether it speaks of this PC and this start. A condition that is not known does
+    /// not hold.
+    fn holds(&self) -> bool {
+        let system = self.os.as_ref().is_none_or(|os| {
+            os.others.is_empty()
+                && os.name.as_ref().is_none_or(|name| name == "windows")
+                && os.arch.as_ref().is_none_or(|arch| arch == "x86_64")
+                && os.version.as_deref().is_none_or(is_this_windows)
+        });
+        let features = self.features.as_ref().is_none_or(|wanted| {
+            wanted
+                .iter()
+                .all(|(name, wanted)| *wanted == (name == FEATURE))
+        });
+        self.others.is_empty() && system && features
+    }
+}
+
+/// Whether a pattern of the only form there is, the beginning of a number such as
+/// `^10\.`, is that of this Windows.
+fn is_this_windows(pattern: &str) -> bool {
+    pattern
+        .strip_prefix('^')
+        .is_some_and(|start| WINDOWS.starts_with(&start.replace(r"\.", ".")))
+}
+
+/// Whether what has these rules applies: the last one that holds says it.
+pub(super) fn allows(rules: Option<&[Rule]>) -> bool {
+    rules.is_none_or(|rules| {
+        let last = rules.iter().rfind(|rule| rule.holds());
+        last.is_some_and(|rule| rule.action == "allow")
+    })
+}
+
+/// The arguments of a list that apply.
+pub(super) fn chosen(arguments: &[Argument]) -> Vec<String> {
+    arguments
+        .iter()
+        .flat_map(|argument| match argument {
+            Argument::Plain(word) => vec![word.clone()],
+            Argument::Ruled { rules, value } if allows(Some(rules)) => match value {
+                Words::One(word) => vec![word.clone()],
+                Words::Many(words) => words.clone(),
+            },
+            Argument::Ruled { .. } => Vec::new(),
+        })
+        .collect()
+}
+
+/// `text` with what `value` tells in the place of each `${name}`, and nothing in that of
+/// one it does not know. What is put in is not looked at again.
+pub(crate) fn fill<'a>(text: &str, value: impl Fn(&str) -> Option<&'a str>) -> String {
+    let mut filled = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        filled.push_str(before);
+        filled.push_str(value(name).unwrap_or_default());
+        rest = behind;
+    }
+    filled + rest
+}
+
+/// How much memory Java may take: what was chosen, and no more than there is.
+pub(super) fn memory(chosen: u32, there: Option<u32>) -> String {
+    format!("-Xmx{}M", chosen.min(there.unwrap_or(MEMORY_UNKNOWN)))
+}
+
+/// Whether Java is given an option that the friend or the manager wants. It is one word
+/// that is an option by itself, so that it cannot take the next one or the game's place;
+/// it runs no program, loads no code and reads no options from elsewhere, and it does
+/// not undo the memory.
+pub(super) fn may_be_given(option: &str) -> bool {
+    /// What an option that is one word begins with.
+    const WHOLE: [&str; 9] = [
+        "-X",
+        "-D",
+        "-server",
+        "--add-opens=",
+        "--add-exports=",
+        "--add-modules=",
+        "--add-reads=",
+        "--enable-native-access=",
+        "--enable-preview",
+    ];
+    const RUNS: [&str; 6] = [
+        "-Xrun",
+        "-Xbootclasspath",
+        "-XX:OnError",
+        "-XX:OnOutOfMemoryError",
+        "-XX:Flags",
+        "-XX:VMOptionsFile",
+    ];
+    let begins = |with: &[&str]| with.iter().any(|it| option.starts_with(it));
+    begins(&WHOLE)
+        && !begins(&RUNS)
+        && !sets_memory(option)
+        && !option.contains(char::is_control)
+        && in_code_page(option).is_some()
+}
+
+/// Whether an option says how much memory Java takes. That is for the user to choose:
+/// one of these could undo it, or keep Java from starting beside it.
+fn sets_memory(option: &str) -> bool {
+    const SHORT: [&str; 3] = ["-Xmx", "-Xms", "-Xmn"];
+    const LONG: [&str; 13] = [
+        "MaxHeapSize",
+        "InitialHeapSize",
+        "MinHeapSize",
+        "SoftMaxHeapSize",
+        "NewSize",
+        "MaxNewSize",
+        "MaxRAM",
+        "MaxRAMPercentage",
+        "InitialRAMPercentage",
+        "MinRAMPercentage",
+        "MaxRAMFraction",
+        "InitialRAMFraction",
+        "MinRAMFraction",
+    ];
+    SHORT.iter().any(|it| option.starts_with(it))
+        || option == "-XX:+AggressiveHeap"
+        || option
+            .strip_prefix("-XX:")
+            .and_then(|it| it.split_once('='))
+            .is_some_and(|(name, _)| LONG.contains(&name))
+}
+
+/// A file that `java @file` takes `args` from. Java looks at its bytes and not at its
+/// letters, so also a byte that is the half of a letter is written as one of its own.
+/// `None` if there is a letter Java could not read.
+pub(super) fn file_of(args: &[String]) -> Option<Vec<u8>> {
+    let mut file = Vec::new();
+    for arg in args {
+        file.push(b'"');
+        for byte in in_code_page(arg)? {
+            match byte {
+                b'"' | b'\\' => file.extend([b'\\', byte]),
+                b'\n' => file.extend(b"\\n"),
+                b'\r' => file.extend(b"\\r"),
+                b'\t' => file.extend(b"\\t"),
+                0x0c => file.extend(b"\\f"),
+                _ => file.push(byte),
+            }
+        }
+        file.extend(b"\"\n");
+    }
+    Some(file)
+}
+
+/// `text` in the code page of Windows, which is all that Java reads of its command and
+/// of a file of arguments. `None` if it lacks a letter.
+pub(super) fn in_code_page(text: &str) -> Option<Vec<u8>> {
+    // SAFETY: takes nothing.
+    if text.is_ascii() || unsafe { GetACP() } == CP_UTF8 {
+        return Some(text.as_bytes().to_vec());
+    }
+    in_page(CP_ACP, text)
+}
+
+fn in_page(page: u32, text: &str) -> Option<Vec<u8>> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // No code page takes more bytes for a unit.
+    let mut bytes = vec![0u8; units.len() * 4];
+    let mut replaced = 0;
+    // SAFETY: both are as long as is said, `replaced` outlives the call, and the default
+    // character may be missing.
+    let length = unsafe {
+        WideCharToMultiByte(
+            page,
+            WC_NO_BEST_FIT_CHARS,
+            units.as_ptr(),
+            i32::try_from(units.len()).ok()?,
+            bytes.as_mut_ptr(),
+            i32::try_from(bytes.len()).ok()?,
+            std::ptr::null(),
+            &mut replaced,
+        )
+    };
+    if length <= 0 || replaced != 0 {
+        return None;
+    }
+    bytes.truncate(length as usize);
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn allowed(rules: Value) -> bool {
+        let rules: Vec<Rule> = serde_json::from_value(rules).unwrap();
+        allows(Some(&rules))
+    }
+
+    #[test]
+    fn rules_speak_of_this_windows() {
+        let allow = |os: Value| json!([{"action": "allow", "os": os}]);
+        assert!(allows(None));
+        for (os, holds) in [
+            (json!({"name": "windows"}), true),
+            (json!({"name": "osx"}), false),
+            (json!({"arch": "x86"}), false),
+            (json!({"name": "windows", "version": "^10\\."}), true),
+            (json!({"name": "windows", "version": "^6\\."}), false),
+            (json!({"version": "^10\\.5\\.\\d$"}), false),
+            // One we do not know.
+            (json!({"name": "windows", "color": "red"}), false),
+        ] {
+            assert_eq!(allowed(allow(os.clone())), holds, "{os}");
+        }
+        assert!(!allowed(json!([])));
+        assert!(allowed(
+            json!([{"action": "allow"}, {"action": "disallow", "os": {"name": "osx"}}])
+        ));
+        assert!(!allowed(
+            json!([{"action": "allow"}, {"action": "disallow", "os": {"name": "windows"}}])
+        ));
+        assert!(!allowed(json!([{"action": "allow", "moon": "full"}])));
+        assert!(allowed(
+            json!([{"action": "allow", "features": {FEATURE: true}}])
+        ));
+        assert!(!allowed(
+            json!([{"action": "allow", "features": {FEATURE: true, "is_demo_user": true}}])
+        ));
+    }
+
+    #[test]
+    fn what_is_filled_in_is_not_filled_in_again() {
+        let value = |name: &str| match name {
+            "a" => Some("${b}"),
+            "b" => Some("secret"),
+            _ => None,
+        };
+        assert_eq!(fill("x${a}y${b}z${c}!", value), "x${b}ysecretz!");
+        for text in ["$", "${a", "}{", "$a", ""] {
+            assert_eq!(fill(text, value), text);
+        }
+    }
+
+    #[test]
+    fn the_memory_is_what_was_chosen_and_no_more_than_there_is() {
+        assert_eq!(memory(2048, Some(8192)), "-Xmx2048M");
+        assert_eq!(memory(16_384, Some(8192)), "-Xmx8192M");
+        assert_eq!(memory(16_384, None), "-Xmx4096M");
+    }
+
+    #[test]
+    fn an_option_that_sets_the_memory_is_not_given() {
+        for option in [
+            "-Xmx8G",
+            "-Xms8G",
+            "-Xmn1G",
+            "-mx8G",
+            "-ms8G",
+            "-XX:MaxHeapSize=8G",
+            "-XX:InitialHeapSize=8G",
+            "-XX:MinHeapSize=8G",
+            "-XX:SoftMaxHeapSize=8G",
+            "-XX:MaxRAMPercentage=90",
+            "-XX:InitialRAMPercentage=9",
+            "-XX:MinRAMPercentage=9",
+            "-XX:MaxRAMFraction=1",
+            "-XX:MaxRAM=64G",
+            "-XX:+AggressiveHeap",
+            "-XX:NewSize=1G",
+            "-XX:MaxNewSize=1G",
+        ] {
+            assert!(!may_be_given(option), "{option}");
+        }
+        for option in [
+            "-Xss2M",
+            "-XX:G1NewSizePercent=30",
+            "-XX:G1HeapRegionSize=8M",
+            "-XX:+UseG1GC",
+        ] {
+            assert!(may_be_given(option), "{option}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_arguments_keeps_each_as_it_is() {
+        let args = ["a b", r"C:\new", "say \"hi\"", "", "#1", "x\ny"].map(String::from);
+        let file = file_of(&args).unwrap();
+        assert_eq!(
+            String::from_utf8(file).unwrap(),
+            "\"a b\"\n\"C:\\\\new\"\n\"say \\\"hi\\\"\"\n\"\"\n\"#1\"\n\"x\\ny\"\n"
+        );
+    }
+
+    #[test]
+    fn a_letter_the_code_page_lacks_is_told() {
+        assert_eq!(in_page(949, "가a").unwrap(), b"\xb0\xa1a");
+        assert_eq!(in_page(1252, "가"), None);
+        // Not one that only looks alike.
+        assert_eq!(in_page(1252, "\u{ff21}"), None);
+    }
+}

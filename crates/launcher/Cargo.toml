@@ -17,8 +17,7 @@ mcsm-ui = { path = "../ui" }
 # The loader a server runs, what a name from outside may be, and the connection
 # to a manager.
 mcsm-link = { path = "../link", features = ["net"] }
-# Tells where in a text a value stands, so that all around it stays as it is.
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
 serde.workspace = true
 # The hashes of what a run has checked.
 sha1.workspace = true
@@ -30,8 +29,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 # Writes what `tracing` records into the log file, without what `may_log` keeps out.
 tracing-subscriber.workspace = true
-windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
-# What an installer says of itself.
+# Where the files of the game may come from.
+url.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_UI_WindowsAndMessaging"] }
+# What an installer says of itself, and the code in old libraries.
 zip.workspace = true
 
 [dev-dependencies]

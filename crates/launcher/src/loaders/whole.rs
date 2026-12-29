@@ -130,7 +130,7 @@ fn hashed(file: &Path) -> io::Result<(u64, String)> {
     Ok((size, sha1_text(&digest.finalize())))
 }
 
-pub(super) fn sha1_of(bytes: &[u8]) -> String {
+pub(crate) fn sha1_of(bytes: &[u8]) -> String {
     sha1_text(&Sha1::digest(bytes))
 }
 

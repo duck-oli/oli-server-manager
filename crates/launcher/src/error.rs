@@ -1,42 +1,32 @@
 //! What can go wrong. The wording shown to the user lives with the screens.
 
-use crate::start::Ready;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A file could not be read or written.
     #[error(transparent)]
     Core(#[from] mcsm_core::Error),
-    /// The game cannot be started now, and nothing was changed.
-    #[error("the game cannot be started now: {0:?}")]
-    NotReady(Ready),
-    /// The official launcher has no list of installations yet: it was never
-    /// opened.
-    #[error("the official launcher was never opened")]
-    NeverOpened,
-    /// A list of installations is not as the official launcher writes it, so it
-    /// is left alone.
-    #[error("{0} is not a list of installations that can be changed")]
-    StrangeProfiles(&'static str),
-    /// A list of installations, or something on the way to our version or to the files
-    /// of a loader, is a link: what is written there would go elsewhere, or take its
-    /// place.
+    /// A game that the launcher has started still runs, and there is one at a time.
+    #[error("a game is open")]
+    GameOpen,
+    /// Something on the way to the files of a loader is a link: what is written there
+    /// would go elsewhere, or take its place.
     #[error("{0} is a link")]
     Linked(&'static str),
-    /// Neither a version of the game nor a loader that was made ready, or the file
-    /// of the loader is not what it should be.
+    /// The loader was not made ready, or is not one of this version of the game.
     #[error("there is no such version to start")]
     NoVersion,
-    /// The folder of the game has a name that cannot be written down.
-    #[error("the folder of the game cannot be written down")]
+    /// What the publisher of the game or of a loader says of a version cannot be used:
+    /// it is none, or names an address or a file that is not theirs to name.
+    #[error("the version of the game is not what it should be: {0}")]
+    BadVersion(&'static str),
+    /// The folder of the game, or that of the launcher, has a name that Java cannot be
+    /// told: it is not whole, or has letters the code page of Windows lacks.
+    #[error("the folder of the game cannot be told to Java")]
     BadFolder,
-    /// All is ready, but Windows did not open the official launcher.
-    #[error("the official launcher could not be opened")]
-    NotOpened,
     /// This build of Forge can only be set up by hand, in a window of its own.
     #[error("this build of the loader cannot be set up")]
     LoaderTooOld,
-    /// A file of a loader is in the folder of the official launcher and cannot be
+    /// A file of a loader is in the folder of the game files and cannot be
     /// used, and it is not for the app to take away: it differs and nothing shows
     /// which is right, it is a version file the app did not lay, no name is left to
     /// put it aside under, or it is no file at all. It names that one alone.

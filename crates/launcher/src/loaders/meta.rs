@@ -1,5 +1,5 @@
 //! Fabric and Quilt, whose meta services hand out the version file of a loader for a
-//! game. The official launcher fetches what it names.
+//! game. What it names is fetched with the files of the game.
 
 use mcsm_core::http::Fetch;
 use mcsm_link::LoaderKind;
@@ -34,7 +34,7 @@ pub(super) async fn version_file(
     Ok(Some(file))
 }
 
-/// The official launcher takes this file as it is, so it has to be that of the loader
+/// This file is taken as it is, so it has to be that of the loader
 /// and the game asked for, and name libraries of the loader's makers alone.
 fn check(file: &[u8], id: &str, game: &str, mavens: &[&str]) -> Result<()> {
     let unreadable = || Error::BadLoader("its version file cannot be read");
