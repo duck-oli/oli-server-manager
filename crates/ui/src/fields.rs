@@ -14,7 +14,7 @@ use gpui_kit::{
 pub use gpui_kit::component::input::{InputEvent, InputState};
 
 use crate::{
-    controls::{SelectHandler, expandable, focus_mark, keyed_focus},
+    controls::{SelectHandler, expandable, focus_mark, icon_button, keyed_focus},
     icons::{IconName, icon},
     motion::{passing, reveal},
     tokens::{self, StyledText as _, TextStyle, color, radius, size, text},
@@ -146,6 +146,23 @@ impl RenderOnce for Field {
         } else {
             self.surface.field()
         };
+        // A search that has words in it can be taken back in one press.
+        let cross = (self.icon == Some(IconName::Search)
+            && !self.disabled
+            && !self.read_only
+            && !self.state.read(cx).value().is_empty())
+        .then(|| {
+            let state = self.state.clone();
+            icon_button("clear-search", IconName::X, "검색어 지우기")
+                .small()
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |input, cx| {
+                        // As typing does, so that who filters hears of it.
+                        input.clean(window, cx);
+                        input.focus(window, cx);
+                    });
+                })
+        });
         let input = Input::new(&self.state)
             .bordered(false)
             .focus_bordered(false)
@@ -154,6 +171,7 @@ impl RenderOnce for Field {
             .when_some(self.icon, |this, name| {
                 this.prefix(icon(name, size::ICON, color::DIM))
             })
+            .when_some(cross, |this, cross| this.suffix(cross))
             .bg(background)
             .rounded(radius::CONTROL)
             .px(size::FIELD_PAD)

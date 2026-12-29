@@ -7,6 +7,7 @@ use std::{
 
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Background, Bounds, Context, ElementId,
+    Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Rgba,
     Role, ScrollDelta, Styled as _, TestAppContext, TestSupportExt as _, VisualTestContext, Window,
@@ -15,6 +16,7 @@ use gpui_kit::{
     div, point, px, size,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
+use gpui_kit::component::input::InputEvent;
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
     SideItem, SideMark, SideRow, Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar,
@@ -3163,3 +3165,51 @@ fn no_tooltip_while_a_menu_is_open(cx: &mut TestAppContext) {
     });
     assert!(rested(cx, window).is_none());
 }
+
+#[gpui_kit::test]
+fn a_search_field_with_words_has_a_cross_that_takes_them_away(cx: &mut TestAppContext) {
+    let slot: Rc<RefCell<Option<gpui_kit::Entity<InputState>>>> = Rc::default();
+    let window = open(cx, {
+        let slot = slot.clone();
+        move |window, cx| {
+            let state = slot
+                .borrow_mut()
+                .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
+                .clone();
+            div()
+                .p(px(20.))
+                .child(text_input(&state, "이름 찾기", Surface::Main).icon(IconName::Search))
+        }
+    });
+    let search = slot.borrow().clone().unwrap();
+    let cross = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            window.try_find_by_label("검색어 지우기").is_some()
+        })
+    };
+    assert!(!cross(cx), "nothing to take away");
+    let changes = Rc::new(Cell::new(0));
+    let heard = cx.update({
+        let changes = changes.clone();
+        |cx| {
+            cx.subscribe(&search, move |_, event: &InputEvent, _| {
+                if matches!(event, InputEvent::Change) {
+                    changes.set(changes.get() + 1);
+                }
+            })
+        }
+    });
+    step(cx, window, |window, cx| {
+        search.update(cx, |input, cx| input.set_value("zzz", window, cx));
+    });
+    assert!(cross(cx));
+    step(cx, window, |window, cx| window.click("clear-search", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(search.read(cx).value(), "");
+        assert!(search.read(cx).focus_handle(cx).is_focused(window));
+    });
+    assert_eq!(changes.get(), 1, "who filters hears of it");
+    assert!(!cross(cx));
+    drop(heard);
+}
+
