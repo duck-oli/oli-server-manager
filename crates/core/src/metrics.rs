@@ -339,7 +339,10 @@ pub(crate) fn measure(dir: &Path, level_name: &str, stop: &dyn Fn() -> bool) -> 
             }
             // Also the record of the performance, which is the app's log of it.
             if let [folder] = place.as_slice()
-                && is_record(&format!("{folder}/{}", entry.file_name().to_string_lossy()))
+                && is_record(
+                    dir,
+                    &format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                )
             {
                 part = Some(Part::Logs);
             }
@@ -663,16 +666,21 @@ mod tests {
         put(
             dir.path(),
             &[
-                ("Performance/2026-12-29.csv", 1),
-                ("Performance/2026-12-28.csv", 2),
-                // Of a plugin, as any other file.
+                // Of a plugin, as any other file, also named like a day.
                 ("Performance/config.yml", 4),
                 ("Performance/old/2026-12-27.csv", 8),
+                ("Performance/2026-12-25.csv", 32),
                 ("plugins/performance/2026-12-26.csv", 16),
             ],
         );
+        let record = "\u{FEFF}시각,CPU 평균(%),CPU 최고(%),메모리 평균(MB),메모리 최고(MB),보내기(KB/s),받기(KB/s),접속자\r\n";
+        for day in ["2026-12-29", "2026-12-28"] {
+            let file = dir.path().join(format!("Performance/{day}.csv"));
+            std::fs::write(file, record).unwrap();
+        }
         let size = folder_size(dir.path(), "world");
-        assert_eq!((size.logs, size.other, size.content), (3, 12, 16));
+        let records = 2 * record.len() as u64;
+        assert_eq!((size.logs, size.other, size.content), (records, 44, 16));
     }
 
     #[test]

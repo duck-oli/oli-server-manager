@@ -12,7 +12,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,7 +22,7 @@ use super::counter::count;
 use super::log::LogEvent;
 use super::preflight::AtStart;
 use super::process::{Process, awake, processors};
-use super::record::Record;
+use super::record::{Queue, Record};
 use super::slot::{Shared, Slot};
 use crate::metrics::{
     FolderSize, History, KEPT, MarkKind, NetRead, Overview, Space, Usage, cpu_share,
@@ -118,6 +117,8 @@ struct Attendance {
     /// The last answer, if the server gave one when it was last asked, with those
     /// who came and went since.
     answer: Option<Players>,
+    /// Whether the log has told of anyone who came.
+    joined: bool,
     max: u32,
 }
 
@@ -126,6 +127,7 @@ impl Attendance {
         Attendance {
             names: Vec::new(),
             answer: None,
+            joined: false,
             max,
         }
     }
@@ -138,6 +140,7 @@ impl Attendance {
                     return;
                 }
                 self.names.push(name.clone());
+                self.joined = true;
                 // The answer may have counted them already without naming them. That
                 // is wrong until the next one, and rarer than a number that does not
                 // fit the names after every join.
@@ -163,6 +166,12 @@ impl Attendance {
     fn is_anyone(&self) -> bool {
         let answer = self.answer.as_ref();
         !self.names.is_empty() || answer.is_some_and(|answer| answer.online > 0)
+    }
+
+    /// How many are there, `None` as long as nothing has told it.
+    fn counted(&self) -> Option<u32> {
+        let is_told = self.answer.is_some() || self.joined;
+        is_told.then(|| self.players().online)
     }
 
     fn players(&self) -> Players {
@@ -265,7 +274,7 @@ impl Meter {
 
     /// No one is to hear of the network any more, and nothing looks. The process goes
     /// on. Gives what `Record::close` gives.
-    fn close(&self) -> Option<Receiver<()>> {
+    fn close(&self) -> Arc<Queue> {
         let mut state = self.lock();
         let written = state.record.close();
         let run = state.run.as_mut();
@@ -312,7 +321,7 @@ impl Meter {
     ) {
         let mut state = self.lock();
         if let Some(run) = state.run_of(process) {
-            let players = run.attendance.players().online;
+            let players = run.attendance.counted();
             state.record.read(usage, over, net, players);
             let pace = state.slowest;
             state.slowest = state.pace;
@@ -343,8 +352,14 @@ impl Meter {
             state.history = History::default();
             state.told = Duration::ZERO;
             state.space = Space::default();
+            state.record.queue().forget();
             self.publish(&mut state);
         }
+    }
+
+    /// What waits to be written of its record, and the thread that does.
+    pub(super) fn record(&self) -> Arc<Queue> {
+        self.lock().record.queue()
     }
 
     /// Whether the curve of a server that is off still has something to show, which
@@ -828,11 +843,11 @@ pub(super) fn reachable(mut address: SocketAddr) -> SocketAddr {
 pub(super) fn close<'a>(shared: &Shared, slots: impl Iterator<Item = &'a Arc<Slot>>) {
     shared.over.store(true, Ordering::SeqCst);
     shared.counter.close();
-    let written: Vec<Receiver<()>> = slots.filter_map(|slot| slot.meter.close()).collect();
+    let records: Vec<Arc<Queue>> = slots.map(|slot| slot.meter.close()).collect();
     // The last lines of the records, unless a drive hangs.
     let until = Instant::now() + LAST_LINES;
-    for written in written {
-        let _ = written.recv_timeout(until.saturating_duration_since(Instant::now()));
+    for record in records {
+        record.wait_ended(until);
     }
 }
 
@@ -867,6 +882,44 @@ mod tests {
         assert_eq!(attendance.players(), players(4, 20, &["a", "b", "c"]));
         attendance.answer = None;
         assert_eq!(attendance.players(), players(3, 9, &["a", "b", "c"]));
+    }
+
+    #[test]
+    fn nothing_is_counted_until_something_tells_it() {
+        let mut attendance = Attendance::new(9);
+        assert_eq!(attendance.counted(), None);
+        // A line of one who was never seen to come tells no number.
+        attendance.heard(&left("x"));
+        assert_eq!(attendance.counted(), None);
+        attendance.answer = Some(players(0, 20, &[]));
+        assert_eq!(attendance.counted(), Some(0));
+        attendance.answer = None;
+        assert_eq!(attendance.counted(), None);
+        attendance.heard(&joined("a"));
+        assert_eq!(attendance.counted(), Some(1));
+        attendance.heard(&left("a"));
+        assert_eq!(attendance.counted(), Some(0));
+    }
+
+    #[test]
+    fn what_waits_of_the_record_goes_with_a_server_that_is_removed() {
+        let (meter, process, hands) = begun(1_000);
+        // No record can be written.
+        std::fs::write(hands.dir.path().join("performance"), "").unwrap();
+        read(&meter, &process, &hands, 1_000, 1_000);
+        meter.end(&process, false);
+        let record = meter.lock().record.queue();
+        assert!(record.wait_ended(Instant::now() + Duration::from_secs(10)));
+        assert_eq!(record.waits(), 1);
+        meter.forget();
+        assert_eq!(record.waits(), 0);
+    }
+
+    #[test]
+    fn a_meter_of_a_test_writes_into_a_folder_of_its_own() {
+        let (meter, ..) = begun(1_000);
+        let (dir, _) = meter.place().unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
     }
 
     #[test]
@@ -973,6 +1026,8 @@ mod tests {
         start: Instant,
         /// The time, and how much of it the PC slept.
         now: Arc<Mutex<(u64, u64)>>,
+        /// What a meter writes goes here.
+        dir: Arc<tempfile::TempDir>,
     }
 
     impl Hands {
@@ -1002,12 +1057,13 @@ mod tests {
         let hands = Hands {
             start: Instant::now(),
             now: Arc::default(),
+            dir: Arc::new(tempfile::tempdir().unwrap()),
         };
         let clock = hands.clone();
         let meter = Meter::with_clock(Box::new(move || clock.moment()));
         let process = own_process();
         meter.is_read_every(millis(pace));
-        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
+        meter.begin(&process, hands.dir.path(), settings(), Err(NoNet::Failed));
         (meter, process, hands)
     }
 
@@ -1208,7 +1264,7 @@ mod tests {
         assert_eq!(stopped.history.len(), 2);
         assert_eq!(stopped.marks.len(), 3);
 
-        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
+        meter.begin(&process, hands.dir.path(), settings(), Err(NoNet::Failed));
         let begun = shown(&meter);
         assert!(begun.history.is_empty());
         assert_eq!(begun.marks, []);
@@ -1224,9 +1280,10 @@ mod tests {
     #[test]
     fn a_reading_of_an_earlier_process_comes_too_late() {
         let (first, second) = (own_process(), own_process());
+        let dir = tempfile::tempdir().unwrap();
         let meter = Meter::new();
-        meter.begin(&first, Path::new("."), settings(), Err(NoNet::Failed));
-        meter.begin(&second, Path::new("."), settings(), Err(NoNet::Failed));
+        meter.begin(&first, dir.path(), settings(), Err(NoNet::Failed));
+        meter.begin(&second, dir.path(), settings(), Err(NoNet::Failed));
         let read = Moment::now();
         meter.used(
             &first,

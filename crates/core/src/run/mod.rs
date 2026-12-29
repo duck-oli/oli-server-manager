@@ -22,7 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::join_all;
 use tokio::sync::{OwnedMutexGuard, broadcast, watch};
@@ -67,6 +67,8 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(5);
 const LATE_LIMIT: Duration = Duration::from_secs(60);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
+/// How long the last lines of a record are waited for.
+const LAST_TRY: Duration = Duration::from_secs(5);
 /// How soon it is tried again to find out what an earlier run of the app left.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// How often who waits for a server that was left looks whether that is still
@@ -665,6 +667,19 @@ impl Supervisor {
     /// A server was removed from the list. What was read of it goes too.
     pub fn removed(&self, id: &str) {
         self.slot(id).meter.forget();
+    }
+
+    /// The folder of a server is about to be looked at to be exchanged: the last
+    /// try of its record is waited for.
+    pub(crate) fn settle_record(&self, id: &str) {
+        let record = self.slot(id).meter.record();
+        record.wait_ended(Instant::now() + LAST_TRY);
+    }
+
+    /// The folder of a server has been exchanged: the lines of its record that
+    /// waited for what it was are given up.
+    pub(crate) fn forget_record(&self, id: &str) {
+        self.slot(id).meter.record().forget();
     }
 
     /// Lets the folder of a server be counted again, after something in it was

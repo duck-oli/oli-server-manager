@@ -1383,7 +1383,8 @@ async fn the_record_of_the_performance_stays_with_its_server() {
     let world = World::new();
     let dir = world.add("a");
     let sizes = copy_sizes(&world.ctx, "a").await.unwrap();
-    write(&dir, "performance/2026-12-29.csv", "a line of the record");
+    let record = "\u{FEFF}시각,CPU 평균(%),CPU 최고(%),메모리 평균(MB),메모리 최고(MB),보내기(KB/s),받기(KB/s),접속자\r\n";
+    write(&dir, "performance/2026-12-29.csv", record);
     let with = copy_sizes(&world.ctx, "a").await.unwrap();
     assert_eq!(with, sizes);
 
@@ -1391,9 +1392,10 @@ async fn the_record_of_the_performance_stays_with_its_server() {
     assert!(!made.dir.join("performance").exists());
 
     write(&dir, "performance/a-plugin.yml", "of a plugin");
+    write(&dir, "performance/2026-12-28.csv", "also of a plugin");
     let (made, _) = world.copy("a", ALL).await;
     assert_eq!(
         names(&made.dir.join("performance")),
-        set(&[&["a-plugin.yml"]])
+        set(&[&["2026-12-28.csv", "a-plugin.yml"]])
     );
 }

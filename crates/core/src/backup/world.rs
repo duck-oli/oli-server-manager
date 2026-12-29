@@ -308,7 +308,7 @@ pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
             }
             // The app's, as a log of what the server used: no backup and no copy
             // takes it, and nothing puts anything in its place.
-            if !kind.is_dir() && is_record(&place) {
+            if !kind.is_dir() && is_record(root, &place) {
                 has_record = true;
                 continue;
             }
