@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-03OHqcVxm1brJ2AFtK7FWawnzOkf+jojZIPT8ZRR08M='; style-src 'sha256-9P0WZLlpEbk9bJrb2ImpEGMbcxSpKIRGFpbFqggWWGw='; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-S1a577LnkRCv227FKVoHJY8GwivqXoxGgQMWNoWQN7E='; style-src 'sha256-anoScqQXNYFCxbtPHPgYSqKX+y0soztMLJXbeWSKf9I='; img-src data:; base-uri 'none'; form-action 'none'">
 <!-- One file, nothing from outside, and no request of its own. What stands after # is the link's secret: the
      page hands it to the launcher and to the clipboard only, and neither stores nor sends it. It is shown only
      where it cannot be copied, so that it can be copied by hand.
@@ -17,13 +17,15 @@ const LINK = /^[aA][e-hE-H][a-zA-Z2-7]{102}$/;
 addEventListener('DOMContentLoaded', () => {
   const $ = (id) => document.getElementById(id);
   const agent = navigator.userAgent;
-  const phone = /Android|iPhone|iPad|iPod|Mobile/.test(agent) || (/Macintosh/.test(agent) && navigator.maxTouchPoints > 1);
-  const TITLE = { phone: 'PC에서 열어 주세요', bad: '초대 링크가 아닙니다' };
+  // Whatever is no Windows is as a phone: the setup is of no use there.
+  const phone = !/Windows/.test(agent) || /Mobile/.test(agent);
+  const TITLE = { phone: 'Windows PC에서 열어 주세요', bad: '초대 링크가 아닙니다' };
   const WORDS = {
     got: '설치가 끝나면 [열기]를 누르세요',
     opened: '브라우저가 물으면 열기를 허용하세요',
     failed: '안 열리면 런처의 [+]에 링크를 넣으세요',
     bad: '서버 주인에게 링크를 다시 받으세요',
+    phone: 'PC에서 이 링크를 다시 누르세요',
   };
   let letters;
   let waiting;
@@ -47,6 +49,7 @@ addEventListener('DOMContentLoaded', () => {
     $('get').className = asked && !first ? '' : 'main';
     $('open').className = asked && !first ? 'main' : '';
     $('first').hidden = !first;
+    $('blocked').hidden = state !== 'got';
     $('hand').hidden = true;
     $('link').value = '';
     $('say').className = steps ? 'say in' : 'say in mid';
@@ -79,6 +82,8 @@ addEventListener('DOMContentLoaded', () => {
   };
   $('get').onclick = () => {
     got = true;
+    // The launcher comes up without the link once it is installed, and its [링크로 추가] looks here.
+    navigator.clipboard?.writeText(PAGE + letters).catch(() => {});
     location.href = SETUP;
     show('got');
   };
@@ -118,7 +123,7 @@ h1{margin:0;font-size:24px;line-height:32px;font-weight:700;letter-spacing:-.02e
 .no{width:28px;height:28px;border-radius:50%;background:var(--raised);display:grid;place-items:center;font-weight:600;font-size:14px;flex:none}.no.ok{color:var(--run)}
 button{font:inherit;font-weight:600;color:var(--text);border:0;border-radius:9px;height:40px;padding:0 18px;background:var(--raised);cursor:pointer;white-space:nowrap;transition:background .12s}button:hover{background:var(--over)}
 button.main{background:var(--accent);color:#fff}button.main:hover{background:#3352db}button:focus-visible{outline:2px solid var(--bar);outline-offset:2px}
-.say{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;width:100%;max-width:430px;min-height:46px;padding:0 18px;word-break:keep-all}.say span{flex:1 1 220px}.say.mid{justify-content:center;text-align:center}.say.mid span{flex:0 1 auto}.say span:empty{display:none}.say #first{flex-basis:100%}
+.say{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;width:100%;max-width:430px;min-height:46px;padding:0 18px;word-break:keep-all}.say span{flex:1 1 220px}.say.mid{justify-content:center;text-align:center}.say.mid span{flex:0 1 auto}.say span:empty{display:none}.say #first,.say #blocked{flex-basis:100%}
 .hand{display:flex;flex-direction:column;gap:8px;width:100%;max-width:430px;padding:0 18px;word-break:keep-all}.narrow .hand{text-align:center}input{font:400 13px/22px Consolas,'D2Coding',monospace;width:100%;height:40px;padding:0 12px;border:0;border-radius:9px;background:var(--card);color:var(--text);outline:none}input:focus{background:var(--raised)}
 .in{animation:in .2s cubic-bezier(.2,0,0,1)}@keyframes in{from{opacity:0;transform:translateY(8px)}}
 footer{color:var(--dim);font-size:13px;text-align:center;padding:0 16px 24px}[hidden]{display:none!important}
@@ -126,6 +131,6 @@ footer{color:var(--dim);font-size:13px;text-align:center;padding:0 16px 24px}[hi
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <main><h1 id="title"></h1><div class="card" id="steps"><div class="step"><span class="no" id="one">1</span><b>런처 받기</b><button type="button" id="get">받기</button></div><div class="step"><span class="no">2</span><b>런처 열기</b><button type="button" id="open">열기</button></div></div>
-<div class="say" id="say" role="status"><span id="first" hidden>런처가 없으면 먼저 설치하세요</span><span id="words"></span><button type="button" id="copy" hidden>링크 복사</button></div>
+<div class="say" id="say" role="status"><span id="first" hidden>런처가 없으면 먼저 설치하세요</span><span id="blocked" hidden>브라우저가 막으면 [유지], Windows가 막으면 [추가 정보], [실행]을 누르세요</span><span id="words"></span><button type="button" id="copy" hidden>링크 복사</button></div>
 <label class="hand" id="hand" hidden><span>링크를 복사하세요</span><input id="link" readonly spellcheck="false"></label></main><footer>마인크래프트의 공식 제품이 아닙니다</footer>
 </body></html>

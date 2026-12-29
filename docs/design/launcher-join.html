@@ -25,16 +25,16 @@ footer{color:var(--dim);font-size:13px;text-align:center;padding:0 16px 24px}[hi
 <div class="say" id="say" role="status"></div></main><footer>마인크래프트의 공식 제품이 아닙니다</footer>
 <script>
 const $=s=>document.querySelector(s);let st='first';
-const T={first:'마인크래프트 서버에 초대받았습니다',got:0,opened:0,failed:0,phone:'PC에서 열어 주세요',bad:'초대 링크가 아닙니다'};
+const T={first:'마인크래프트 서버에 초대받았습니다',got:0,opened:0,failed:0,phone:'Windows PC에서 열어 주세요',bad:'초대 링크가 아닙니다'};
 const COPY='<button id="cp">링크 복사</button>';
-const SAY={first:'',got:'<span>설치가 끝나면 [열기]를 누르세요</span>',opened:'<span>브라우저가 물으면 열기를 허용하세요</span>',failed:'<span>안 열리면 런처의 [+]에 링크를 넣으세요</span>'+COPY,phone:COPY.replace('id="cp"','id="cp" class="main"'),bad:'<span>서버 주인에게 링크를 다시 받으세요</span>'};
+const SAY={first:'',got:'<span style="flex-basis:100%">브라우저가 막으면 [유지], Windows가 막으면 [추가 정보], [실행]을 누르세요</span><span>설치가 끝나면 [열기]를 누르세요</span>',opened:'<span>브라우저가 물으면 열기를 허용하세요</span>',failed:'<span>안 열리면 런처의 [+]에 링크를 넣으세요</span>'+COPY,phone:'<span>PC에서 이 링크를 다시 누르세요</span>'+COPY.replace('id="cp"','id="cp" class="main"'),bad:'<span>서버 주인에게 링크를 다시 받으세요</span>'};
 const show=s=>{st=s;const got=s==='got'||s==='opened'||s==='failed';$('#t').textContent=T[s]||T.first;$('#steps').hidden=s==='phone'||s==='bad';
 $('#n1').textContent=s==='got'?'✓':'1';$('#n1').className='no'+(s==='got'?' ok':'');$('#get').className=got?'':'main';$('#open').className=got?'main':'';
 const y=$('#say');y.className='say in'+(s==='phone'||s==='bad'?' mid':'');y.innerHTML=SAY[s];if($('#cp'))$('#cp').onclick=e=>{e.target.textContent='복사했습니다';setTimeout(()=>e.target.textContent='링크 복사',2000)};
 document.body.classList.toggle('narrow',s==='phone');hint()};
 // The real page starts the download, and opens oli-launcher:… ; it stays in sight when no launcher took it.
 $('#get').onclick=()=>show('got');$('#open').onclick=()=>{show('opened');setTimeout(()=>st==='opened'&&show('failed'),2500)};
-const H=[['first','처음'],['got','받기를 누른 뒤'],['opened','열기를 누른 뒤'],['failed','열리지 않을 때'],['phone','휴대폰'],['bad','잘못된 링크']];
+const H=[['first','처음'],['got','받기를 누른 뒤'],['opened','열기를 누른 뒤'],['failed','열리지 않을 때'],['phone','휴대폰, Windows가 아닌 PC'],['bad','잘못된 링크']];
 const hint=()=>{const h=$('.hint');if(!h.children.length)h.innerHTML=H.map(([k,n])=>'<button data-s="'+k+'">'+n+'</button>').join('');for(const b of h.children){b.setAttribute('aria-pressed',b.dataset.s===st);b.onclick=()=>show(b.dataset.s)}};
 const hs=location.hash.slice(1).split(',');if(hs.includes('still'))document.body.classList.add('still');show(H.some(x=>x[0]===hs[0])?hs[0]:'first');
 </script></body></html>
