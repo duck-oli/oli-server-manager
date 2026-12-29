@@ -530,7 +530,7 @@ impl Contents {
             Ok::<bool, Error>(next.is_some_and(|next| next.is_underway() && next.noting.is_none()))
         });
         if begun.await? {
-            self.apply_or_give_up(backups, id, true).await?;
+            self.apply_or_give_up(backups, id, true, None).await?;
             // What was done of it is in the record before it is turned back.
             // While the record cannot be written this is refused, to be
             // tried again: nothing is told as taken back that is not.
@@ -601,6 +601,14 @@ impl Contents {
         next.map_or(0, |next| next.steps.len())
     }
 
+    /// [`Contents::waiting`], with the change that was asked for last: by it
+    /// a question about what waits knows it again.
+    pub fn waiting_as(&self, id: &str) -> (usize, Option<ChangeId>) {
+        let next = self.read_next(id, &self.held(id));
+        let change = next.map(|next| next.change);
+        (self.waiting(id), change)
+    }
+
     /// The last change of the server, if it was not on since: asked when a
     /// run of it ends without having come to be on.
     pub fn failed_after(&self, id: &str) -> Option<ChangeId> {
@@ -649,25 +657,57 @@ impl Contents {
     /// change that was begun, what is done of it is noted first, and only
     /// the rest is given up: for that the server has to be off.
     pub async fn drop_waiting(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<()> {
+        self.give_up_waiting(backups, id, None).await.map(drop)
+    }
+
+    /// [`Contents::drop_waiting`] of what the user was asked about: `asked` is
+    /// the change that [`Contents::waiting_as`] named then. `false`, and
+    /// nothing is given up, where something else waits by now.
+    pub async fn drop_waiting_of(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+        asked: Option<&ChangeId>,
+    ) -> Result<bool> {
+        self.give_up_waiting(backups, id, Some(asked.cloned()))
+            .await
+    }
+
+    async fn give_up_waiting(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+        asked: Option<Option<ChangeId>>,
+    ) -> Result<bool> {
         let held = self.held(id);
-        let (of, kept) = (id.to_string(), held.clone());
+        let (of, kept, about) = (id.to_string(), held.clone(), asked.clone());
         let underway = {
             let _changing = held.changing.lock().await;
             self.blocking(move |contents| {
                 let next = contents.read_next_anew(&of, &kept)?;
+                // What came since the question is not given up with it.
+                if let (Some(next), Some(about)) = (&next, &about)
+                    && about.as_ref() != Some(&next.change)
+                {
+                    return Ok(None);
+                }
                 let underway = next.is_some_and(|next| next.is_underway());
                 if !underway {
                     contents.write_next(&of, &kept, None)?;
                 }
-                Ok::<bool, Error>(underway)
+                Ok::<Option<bool>, Error>(Some(underway))
             })
             .await?
         };
+        let Some(underway) = underway else {
+            return Ok(false);
+        };
         if underway {
-            self.apply_or_give_up(backups, id, true).await?;
+            let about = asked.flatten();
+            self.apply_or_give_up(backups, id, true, about).await?;
         }
         self.tell();
-        Ok(())
+        Ok(true)
     }
 
     /// Keeps the contents of the server from being changed until what this

@@ -658,6 +658,9 @@ pub trait Backend: 'static {
     fn content_changed(&self) -> watch::Receiver<u64>;
     /// How many changes wait for the next start of a server.
     fn content_waiting(&self, id: &str) -> Fut<usize>;
+    /// `content_waiting`, with the change that was asked for last: by it a
+    /// question about what waits knows it again.
+    fn content_waits(&self, id: &str) -> Fut<(usize, Option<ChangeId>)>;
     /// One page of what Modrinth finds.
     fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>>;
     /// The projects of which a server has something of this kind, or is to have
@@ -695,6 +698,10 @@ pub trait Backend: 'static {
     fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>>;
     /// Gives up what waits for a server, so that it starts as it is.
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
+    /// `drop_content_waiting` of what the user was asked about, as
+    /// `content_waits` named it. `false`, and nothing is given up, where
+    /// something else waits by now.
+    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>>;
     /// Where the settings of a plugin or mod are, if it has made any.
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
 
@@ -732,8 +739,9 @@ pub trait Backend: 'static {
     /// The files of the user's own that updates of the modpack took the place
     /// of, by their places.
     fn kept_files(&self, id: &str) -> Fut<Vec<String>>;
-    /// Sends them to the Recycle Bin.
-    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>>;
+    /// Sends them to the Recycle Bin, if they are still those that were
+    /// asked about: [`Error::Changed`] if not.
+    fn forget_kept_files(&self, id: &str, asked: Vec<String>) -> Fut<Result<()>>;
     fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>>;
 
     // What is downloaded in the browser
@@ -2637,6 +2645,12 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, || 0, move || contents.waiting(&id))
     }
 
+    fn content_waits(&self, id: &str) -> Fut<(usize, Option<ChangeId>)> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        let none = || (0, None);
+        blocking(&self.runtime, none, move || contents.waiting_as(&id))
+    }
+
     fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>> {
         let contents = self.ctx.contents.clone();
         task(&self.runtime, async move { contents.search(&query).await })
@@ -2746,9 +2760,11 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, Vec::new, move || kept_settings(&ctx, &id))
     }
 
-    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+    fn forget_kept_files(&self, id: &str, asked: Vec<String>) -> Fut<Result<()>> {
         let (ctx, id) = (self.ctx.clone(), id.to_string());
-        result(&self.runtime, move || forget_kept_settings(&ctx, &id))
+        result(&self.runtime, move || {
+            forget_kept_settings(&ctx, &id, &asked)
+        })
     }
 
     fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
@@ -2835,6 +2851,16 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             joined.until_ready().await;
             contents.drop_waiting(&joined.backups, &id).await
+        })
+    }
+
+    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
+        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
+        let id = id.to_string();
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            let dropped = contents.drop_waiting_of(&joined.backups, &id, asked.as_ref());
+            dropped.await
         })
     }
 
