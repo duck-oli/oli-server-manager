@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use mcsm_link::{LoaderKind, Place, Source};
 use tokio_util::sync::CancellationToken;
 
-use super::{Friends, check_name};
+use super::{Added, Friends, check_name, replaced_by};
 use crate::Result;
 use crate::content::facts::Facts;
 use crate::content::modrinth::Version;
@@ -129,17 +129,28 @@ pub fn not_for_friends(
     }
 }
 
+/// What a file is that is to go in for friends, where that is asked about first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskFirst {
+    /// As it stands in the list once it is in.
+    pub title: String,
+    /// It is told not to be for them: see [`not_for_friends`].
+    pub unfit: bool,
+    /// What is for friends only and gives way to it.
+    pub replaces: Vec<Added>,
+}
+
 impl Contents {
-    /// What friends would get the file as, if it is to be asked about before it
-    /// goes in for them: see [`not_for_friends`]. Nothing is asked about a file
-    /// that cannot be put in, which the putting says why of. That Modrinth
-    /// cannot be asked only means that it is not known to be one of Modrinth's.
-    pub async fn unfit_for_friends(
+    /// What is to be asked about the file before it goes in for friends, if
+    /// anything is. Nothing is asked about a file that cannot be put in, which
+    /// the putting says why of. That Modrinth cannot be asked only means that it
+    /// is not known to be one of Modrinth's.
+    pub async fn asks_for_friends(
         &self,
         id: &str,
         place: Place,
         file: PathBuf,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<AskFirst>> {
         let name = file.file_name().and_then(|name| name.to_str());
         let Some(name) = name.filter(|name| check_name(place, name).is_ok()) else {
             return Ok(None);
@@ -157,9 +168,19 @@ impl Contents {
             super::found().insert(sha512, known.project.clone());
         }
         let unfit = not_for_friends(place, kind, &game, &facts, known.as_ref());
-        // As it stands in the list once it is in.
+        let mut chosen = Friends::at(self.state()).chosen(id)?;
+        if let Some(known) = &known {
+            let project = known.project.clone();
+            chosen.projects.insert(sha512.hex(), project);
+        }
+        let replaces = replaced_by(chosen, place, &name, sha512, &facts);
         let title = facts.name.filter(|_| place == Place::Mod).unwrap_or(name);
-        Ok(unfit.then_some(title))
+        let asks = unfit || !replaces.is_empty();
+        Ok(asks.then_some(AskFirst {
+            title,
+            unfit,
+            replaces,
+        }))
     }
 
     /// The version of the game friends of the server play, and their loader.

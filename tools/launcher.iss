@@ -1,19 +1,29 @@
 ﻿; Makes the installer of the launcher. `tools/release.py --launcher` calls it:
 ;
-;     ISCC /DVersion=0.3.0 /DExe=<the exe> /O<folder> tools\launcher.iss
+;     ISCC /DVersion=1.0.0 /DExe=<the exe> /O<folder> tools\launcher.iss
 ;
-; Setup is for the user alone and never asks for an administrator. There is no folder
-; to choose: the program goes to `%LOCALAPPDATA%\Programs\oli launcher`, and what the
-; launcher keeps is always in `%LOCALAPPDATA%\oli-launcher`, see `paths.rs` of the
-; launcher. `oli-launcher:` is registered for this user, by which the page of a link
-; opens the launcher, and goes with it.
+; There is one page: the folder, the box for the shortcut on the desktop, and [설치].
+; The friend names one folder, and the program goes to `app` in it, with the game
+; files, Java, the games and the cache beside it. What the launcher knows of the friend
+; is always in `%LOCALAPPDATA%\oli-launcher`, see `paths.rs` of the launcher. Over an
+; installation that is there the folder stays, and all in it. For setup without
+; windows, /DIR names the folder.
+;
+; Which folder is offered, which ones do and why one does not is asked of the exe, see
+; `crates/launcher/src/setup.rs`. Setup runs without an administrator. Where the folder
+; takes one, the exe has Windows ask and gives the user that folder alone. Without
+; windows nothing is asked, and setup fails.
+;
+; `oli-launcher:` is registered for this user, by which the page of a link opens the
+; launcher, and goes with it.
 ;
 ; The removal asks what goes with the launcher. Without windows all of it stays.
 ;
 ; To try it out beside the real one, give another /DAppId. Such a trial setup has a
-; name and a program folder of its own, leaves `oli-launcher:` alone, starts nothing
-; at its end, and its removal takes the program only: the launcher's folder is the real
-; one's, which it never touches.
+; name of its own, leaves `oli-launcher:` alone, starts nothing at its end, and its
+; removal takes the program only. It does not tell the launcher its folder either, so
+; that one goes on as a build does: all it keeps is the real one's, and it never
+; updates itself.
 
 #ifndef Version
   #error Give the version: /DVersion=0.1.0
@@ -47,7 +57,7 @@ AppName={#AppName}
 AppVersion={#Version}
 AppVerName={#AppName}
 AppPublisher=duck-oli
-AppPublisherURL=https://github.com/duck-oli/oli-server-manager
+AppPublisherURL=https://github.com/duck-oli/oli-launcher
 VersionInfoVersion={#Version}
 OutputBaseFilename={#SetupName}
 ; As the launcher's exe has it.
@@ -56,11 +66,16 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-DefaultDirName={autopf}\{#AppName}
+; The one folder. The program goes to `app` in it, which the code below sets, as it
+; sets the folder that is offered.
+DefaultDirName={localappdata}\oli-launcher
+UsePreviousAppDir=no
+DisableWelcomePage=yes
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 UninstallDisplayName={#AppName}
+; `installed.rs` of the core knows the entry of the launcher by this.
 UninstallDisplayIcon={app}\{#ExeName}
 ; As `plain_name` in `single.rs`. The user ends the launcher, setup never does.
 AppMutex=oli-launcher-running
@@ -74,18 +89,13 @@ Compression=lzma2/max
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Messages]
-SetupAppRunningError=%1이(가) 켜져 있습니다.%n%n런처를 끝낸 뒤 확인을 누르세요.
-UninstallAppRunningError=%1이(가) 켜져 있습니다.%n%n런처를 끝낸 뒤 확인을 누르세요.
-WizardSelectTasks=바로가기
-SelectTasksDesc=시작 메뉴에는 항상 만듭니다.
-SelectTasksLabel2=
+; Without a window the launcher is there only while a game runs or files are fetched.
+SetupAppRunningError=%1이(가) 켜져 있습니다.%n%n게임과 런처를 끄고 확인을 누르세요.
+UninstallAppRunningError=%1이(가) 켜져 있습니다.%n%n게임과 런처를 끄고 확인을 누르세요.
 FinishedHeadingLabel=설치했습니다
 FinishedLabelNoIcons=
 FinishedLabel=
 ClickFinish=
-
-[Tasks]
-Name: "desktop"; Description: "바탕 화면에 바로가기 만들기"; Flags: unchecked
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
@@ -95,7 +105,7 @@ Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktop
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Check: WantsDesktop
 
 [Registry]
 ; What the page of a link opens. The launcher takes one argument, so the address is in
@@ -119,19 +129,316 @@ Type: files; Name: "{app}\{#ExeName}.update-undo"
 Filename: "{app}\{#ExeName}"; Description: "런처 켜기"; Flags: nowait postinstall skipifsilent
 #endif
 
-; All of it is the removal's questions about the launcher's folder.
-#ifndef TryOut
 [Code]
+const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppId}}_is1';
+  ProgramIdValue = 'ProgramDirectoryId';
+  { The one folder that was named: `ONE_FOLDER` in `installed.rs` of the core, by which
+    the launcher knows where it is. }
+  OneFolderValue = 'OneFolder';
+  { `NEEDS` in `setup.rs`: an administrator has to give the one folder. }
+  NeedsRights = 3;
+
 var
+  Folder: TInputDirWizardPage;
+  Desktop: TNewCheckBox;
+  InnoBrowse: TNotifyEvent;
+  ProgramBefore, ProgramBeforeId, OneFolder: String;
+  AnswerNumber: Integer;
   RemoveDownloads, RemoveRecords, RemoveGames: Boolean;
-  { Something that was chosen is still there. }
+  { Something that was chosen is still there, and the folder it is in. }
   Left: Boolean;
+  LeftIn: String;
   { The folders the friend set for games, but those under `games`, which go by their
     own question. }
   Saved: TArrayOfString;
 
+{ An argument in quotes. A backslash before the closing one would take it away. }
+function Quoted(Text: String): String;
+begin
+  if (Text <> '') and (Text[Length(Text)] = '\') then
+    Text := Text + '\';
+  Result := ' "' + Text + '"';
+end;
+
+{ Asks the exe that is to be installed, and gives its exit code, and what it says as a
+  list of lines. }
+function AskSetup(What, Args: String; var Said: TArrayOfString): Integer;
+var
+  Exe, Answer: String;
+begin
+  Exe := ExpandConstant('{tmp}\{#ExeName}');
+  if not FileExists(Exe) then
+    ExtractTemporaryFile('{#ExeName}');
+  AnswerNumber := AnswerNumber + 1;
+  Answer := ExpandConstant('{tmp}\answer-') + IntToStr(AnswerNumber) + '.txt';
+  SetArrayLength(Said, 0);
+  if not Exec(Exe, '--setup ' + What + Quoted(Answer) + Args, '', SW_HIDE, ewWaitUntilTerminated, Result) then
+    Result := -1;
+  LoadStringsFromFile(Answer, Said);
+end;
+
+function Joined(Said: TArrayOfString): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to GetArrayLength(Said) - 1 do
+    Result := Result + Said[I];
+  if Result = '' then
+    Result := '런처 파일을 실행하지 못했습니다. 백신이 막고 있으면 허용한 뒤 다시 하세요.';
+end;
+
+function ProgramId(Dir: String): String;
+var
+  Said: TArrayOfString;
+begin
+  Result := '';
+  if (Dir <> '') and (AskSetup('program-id', Quoted(Dir), Said) = 0)
+    and (GetArrayLength(Said) = 1)
+  then
+    Result := Said[0];
+end;
+
+procedure ReadRegistration();
+var
+  Before, BeforeId, RecordedId, Uninstaller: String;
+begin
+  ProgramBefore := '';
+  ProgramBeforeId := '';
+  { What is read counts only once all of it was found good: a folder that only stands
+    there would pass for one that is installed, and not be checked. }
+  if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Before)
+    or not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Uninstaller)
+    or not RegQueryStringValue(HKCU, UninstallKey, ProgramIdValue, RecordedId)
+  then
+    exit;
+  Before := RemoveBackslashUnlessRoot(Before);
+  Uninstaller := RemoveQuotes(Uninstaller);
+  { The exe can be gone, such as taken by a virus scanner: the installation is still
+    there, and this puts it back. }
+  if not FileExists(Uninstaller) or not FileExists(ChangeFileExt(Uninstaller, '.dat')) then
+    exit;
+  BeforeId := ProgramId(Before);
+  if (BeforeId = '') or (BeforeId <> RecordedId)
+    or (BeforeId <> ProgramId(ExtractFileDir(Uninstaller)))
+  then
+    exit;
+  ProgramBefore := Before;
+  ProgramBeforeId := BeforeId;
+end;
+
+{ Has the exe look at the folder, `check`, or take it, `write`, and gives why it did
+  not, or nothing. Over an installation the folder of before stays, whatever is named.
+  Where the folder takes an administrator, the exe has Windows ask for one: so that is
+  only for right after [설치] was pressed, and without windows nothing is asked. }
+function SetPlace(How: String): String;
+var
+  Said: TArrayOfString;
+  Args: String;
+  Code: Integer;
+begin
+  Args := Quoted(ProgramBefore) + Quoted(Trim(Folder.Values[0]));
+  Code := AskSetup(How, Args, Said);
+  if (Code = NeedsRights) and (How = 'check') and not WizardSilent() then
+    Code := AskSetup('allow', Args, Said);
+  if (Code = 0) and (GetArrayLength(Said) = 1) then
+  begin
+    { As it was understood, such as with a folder that has other things in it. }
+    OneFolder := Said[0];
+    Folder.Values[0] := OneFolder;
+    WizardForm.DirEdit.Text := AddBackslash(OneFolder) + 'app';
+    Result := '';
+  end
+  else
+    Result := Joined(Said);
+end;
+
+{ The page counts as done only if the exe takes the folder. }
+function CheckFolder(Sender: TWizardPage): Boolean;
+var
+  Problem: String;
+begin
+  Problem := SetPlace('check');
+  Result := Problem = '';
+  if not Result then
+    SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+end;
+
+{ Inno's dialog has its button for a new folder only if it adds no name itself, so the
+  name is added here to what is picked: D:\ becomes D:\ and the launcher's name. }
+procedure Browse(Sender: TObject);
+var
+  Before, Picked: String;
+begin
+  Before := Folder.Values[0];
+  InnoBrowse(Sender);
+  Picked := Folder.Values[0];
+  if (Picked <> Before) and (Picked <> '')
+    and (CompareText(ExtractFileName(RemoveBackslashUnlessRoot(Picked)), '{#AppName}') <> 0)
+  then
+    Folder.Values[0] := AddBackslash(Picked) + '{#AppName}';
+end;
+
+{ What /DIR names: the last one, which is the one Inno takes. Nothing if there is none. }
+function DirGiven(): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to ParamCount do
+    if CompareText(Copy(ParamStr(I), 1, 5), '/DIR=') = 0 then
+      Result := Copy(ParamStr(I), 6, Length(ParamStr(I)));
+  if CompareText(Copy(Result, 1, 7), 'expand:') = 0 then
+    Result := ExpandConstant(Copy(Result, 8, Length(Result)));
+end;
+
+{ Whether /DIR says from the drive or the server on where it is. What was typed is
+  looked at: Inno has made it a full path below the working folder by now. }
+function DirIsFull(): Boolean;
+var
+  Dir, Start: String;
+begin
+  Dir := DirGiven();
+  Start := Copy(Dir, 2, 2);
+  Result := (Dir = '') or (Start = ':\') or (Start = ':/')
+    or (Copy(Dir, 1, 2) = '\\') or (Copy(Dir, 1, 2) = '//');
+end;
+
+{ Before anything is shown or written. }
+function InitializeSetup(): Boolean;
+begin
+  ReadRegistration();
+  { Over an installation /DIR is not looked at. }
+  Result := (ProgramBeforeId <> '') or DirIsFull();
+  if not Result then
+    SuppressibleMsgBox('/DIR에는 드라이브부터 시작하는 전체 경로를 적으세요.', mbError, MB_OK, IDOK);
+end;
+
+{ The folder that is offered: the one of before, what /DIR names, or what the exe says
+  is good on this PC. }
+function Offered(): String;
+var
+  Said: TArrayOfString;
+begin
+  if ProgramBeforeId <> '' then
+    Result := ExtractFileDir(ProgramBefore)
+  else if DirGiven() <> '' then
+    Result := WizardForm.DirEdit.Text
+  else if (AskSetup('default', '', Said) = 0) and (GetArrayLength(Said) = 1) then
+    Result := Said[0]
+  else
+    Result := WizardForm.DirEdit.Text;
+end;
+
+{ The one page: the folder, below it the box for the desktop, and [설치]. }
+procedure InitializeWizard();
+begin
+  Folder := CreateInputDirPage(wpWelcome, '설치 위치', '', '', False, '{#AppName}');
+  Folder.Add('');
+  InnoBrowse := Folder.Buttons[0].OnClick;
+  Folder.Buttons[0].OnClick := @Browse;
+  Folder.OnNextButtonClick := @CheckFolder;
+  Folder.Values[0] := Offered();
+  { Over an installation nothing moves: the folder is shown, and cannot be changed. }
+  Folder.Edits[0].Enabled := ProgramBeforeId = '';
+  Folder.Buttons[0].Enabled := ProgramBeforeId = '';
+
+  Desktop := TNewCheckBox.Create(Folder);
+  Desktop.Parent := Folder.Surface;
+  Desktop.Left := Folder.Edits[0].Left;
+  Desktop.Top := Folder.Edits[0].Top + Folder.Edits[0].Height + ScaleY(16);
+  Desktop.Width := Folder.SurfaceWidth;
+  Desktop.Height := ScaleY(20);
+  Desktop.Caption := '바탕 화면에 바로가기 만들기';
+  { Ticked from the start: the desktop is where the launcher is looked for the next
+    day. Afterwards as it was chosen the last time. }
+  Desktop.Checked := GetPreviousData('Desktop', '1') = '1';
+end;
+
+function WantsDesktop(): Boolean;
+begin
+  Result := Desktop.Checked;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  if Desktop.Checked then
+    SetPreviousData(PreviousDataKey, 'Desktop', '1')
+  else
+    SetPreviousData(PreviousDataKey, 'Desktop', '0');
+end;
+
+{ No page follows but the end, so the button says what it does. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = Folder.ID then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+end;
+
+{ Before anything is installed: if the folder cannot be taken, nothing is. Setup without
+  windows has shown no page by now, so `write` checks all that `check` does. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := SetPlace('write');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  InstalledId: String;
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  InstalledId := ProgramId(ExpandConstant('{app}'));
+  if InstalledId = '' then
+    Log('Could not identify the installed program directory.')
+  else if not RegWriteStringValue(HKCU, UninstallKey, ProgramIdValue, InstalledId) then
+    Log('Could not record the installed program directory identity.');
+#ifndef TryOut
+  { Inno writes its entry anew each time. }
+  if not RegWriteStringValue(HKCU, UninstallKey, OneFolderValue, OneFolder) then
+    Log('Could not record the folder that was named.');
+#endif
+end;
+
 { Removing }
 
+{ Whether `Path` is a link to another place, such as a junction the friend made. }
+function IsLink(Path: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Found) then
+  try
+    { FILE_ATTRIBUTE_REPARSE_POINT }
+    Result := (Found.Attributes and $400) <> 0;
+  finally
+    FindClose(Found);
+  end;
+end;
+
+{ Removes the folder if nothing is in it. A link is the friend's and stays: RemoveDir
+  would take it also where what it leads to is full. }
+procedure RemoveEmpty(Path: String);
+begin
+  if not IsLink(Path) then
+    RemoveDir(Path);
+end;
+
+{ Where the launcher keeps what it knows of the friend. }
+function Data(): String;
+begin
+  Result := ExpandConstant('{localappdata}\oli-launcher');
+end;
+
+{ The one folder, where all that is large is: the one the program's folder is in. }
+function Place(): String;
+begin
+  Result := ExtractFileDir(ExpandConstant('{app}'));
+end;
+
+#ifndef TryOut
 function Choice(Form: TSetupForm; Top: Integer; Caption: String; Checked: Boolean): TNewCheckBox;
 begin
   Result := TNewCheckBox.Create(Form);
@@ -145,11 +452,11 @@ end;
 function AskWhatGoes(): Boolean;
 var
   Form: TSetupForm;
-  Title, Path: TNewStaticText;
+  Title: TNewStaticText;
   Downloads, Records, Games: TNewCheckBox;
   Go, Stay: TNewButton;
 begin
-  Form := CreateCustomForm(ScaleX(420), ScaleY(196), False, True);
+  Form := CreateCustomForm(ScaleX(420), ScaleY(176), False, True);
   try
     Form.Caption := '{#AppName} 제거';
     Title := TNewStaticText.Create(Form);
@@ -157,25 +464,19 @@ begin
     Title.SetBounds(ScaleX(20), ScaleY(18), ScaleX(380), ScaleY(18));
     Title.Caption := '함께 지울 것을 고르세요.';
 
-    Downloads := Choice(Form, 46, '게임 파일과 Java', RemoveDownloads);
+    Downloads := Choice(Form, 46, '받은 게임 파일', RemoveDownloads);
     Records := Choice(Form, 72, '설정, 서버 목록, 로그인', RemoveRecords);
     Games := Choice(Form, 98, '게임 폴더 (월드, 설정, 내 모드)', RemoveGames);
 
-    Path := TNewStaticText.Create(Form);
-    Path.Parent := Form;
-    Path.SetBounds(ScaleX(20), ScaleY(124), ScaleX(380), ScaleY(18));
-    Path.Caption := '%LOCALAPPDATA%\oli-launcher';
-    Path.Enabled := False;
-
     Go := TNewButton.Create(Form);
     Go.Parent := Form;
-    Go.SetBounds(ScaleX(224), ScaleY(154), ScaleX(84), ScaleY(26));
+    Go.SetBounds(ScaleX(224), ScaleY(134), ScaleX(84), ScaleY(26));
     Go.Caption := '제거';
     Go.ModalResult := mrOk;
 
     Stay := TNewButton.Create(Form);
     Stay.Parent := Form;
-    Stay.SetBounds(ScaleX(316), ScaleY(154), ScaleX(84), ScaleY(26));
+    Stay.SetBounds(ScaleX(316), ScaleY(134), ScaleX(84), ScaleY(26));
     Stay.Caption := '취소';
     Stay.ModalResult := mrCancel;
     Stay.Cancel := True;
@@ -196,32 +497,12 @@ begin
   RemoveDownloads := False;
   RemoveRecords := False;
   RemoveGames := False;
-  { Without anyone to ask, all of the launcher's folder stays. }
+  { Without anyone to ask, all of the launcher's folders stays. }
   if UninstallSilent() then
     exit;
   { What can be fetched again. What the friend made goes only if chosen. }
   RemoveDownloads := True;
   Result := AskWhatGoes();
-end;
-
-{ Whether `Path` is a link to another place, such as a junction the friend made. }
-function IsLink(Path: String): Boolean;
-var
-  Found: TFindRec;
-begin
-  Result := False;
-  if FindFirst(Path, Found) then
-  try
-    { FILE_ATTRIBUTE_REPARSE_POINT }
-    Result := (Found.Attributes and $400) <> 0;
-  finally
-    FindClose(Found);
-  end;
-end;
-
-function Data(): String;
-begin
-  Result := ExpandConstant('{localappdata}\oli-launcher');
 end;
 
 { Whether `Path` is `Folder` or in it, however the letters are written. }
@@ -246,7 +527,7 @@ begin
   end;
   Count := 0;
   for I := 0 to GetArrayLength(Lines) - 1 do
-    if (Lines[I] <> '') and not IsIn(Lines[I], Data() + '\games') then
+    if (Lines[I] <> '') and not IsIn(Lines[I], Place() + '\games') then
     begin
       SetArrayLength(Saved, Count + 1);
       Saved[Count] := Lines[I];
@@ -305,32 +586,48 @@ begin
   RemoveDir(Path);
 end;
 
-{ Removes one folder of the launcher's. What is held, linked or saved stays. }
+{ Where a folder of the launcher's is: what it knows of the friend with the rest of
+  that, and all else in the one folder. }
+function Above(Name: String): String;
+begin
+  if (Name = 'state') or (Name = 'log') then
+    Result := Data()
+  else
+    Result := Place();
+end;
+
+{ Removes one folder of the launcher's, by its name alone: nothing else that lies in
+  the one folder goes. What is held, linked or saved stays. }
 procedure Gone(Name: String);
 var
   Path: String;
 begin
-  Path := Data() + '\' + Name;
-  if not IsLink(Data()) then
+  Path := Above(Name) + '\' + Name;
+  if not IsLink(Above(Name)) then
     Clear(Path);
   if (FileExists(Path) or DirExists(Path)) and not HoldsSaved(Path) then
+  begin
     Left := True;
+    if LeftIn = '' then
+      LeftIn := Above(Name);
+  end;
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+{ What was ticked, and nothing else. }
+procedure RemoveChosen();
 begin
-  if CurUninstallStep <> usPostUninstall then
-    exit;
-  { Nothing chosen, as in a silent removal: the folder stays as it is, also an empty one. }
+  { Nothing chosen, as in a silent removal: the folders stay as they are. }
   if not (RemoveDownloads or RemoveRecords or RemoveGames) then
     exit;
   Left := False;
+  LeftIn := '';
   { Before the records go, among which the list is. Where it cannot be read, a game
     folder could be in any of the downloads. }
   if not ReadSaved() and RemoveDownloads then
   begin
     RemoveDownloads := False;
     Left := True;
+    LeftIn := Place();
   end;
   if RemoveDownloads then Gone('minecraft');
   if RemoveDownloads then Gone('java');
@@ -340,9 +637,22 @@ begin
   if RemoveRecords then Gone('log');
   if RemoveGames then Gone('games');
   { Only if nothing is left in it. }
-  if not IsLink(Data()) then
-    RemoveDir(Data());
+  RemoveEmpty(Data());
   if Left then
-    SuppressibleMsgBox('일부를 지우지 못했습니다.' + #13#10 + '%LOCALAPPDATA%\oli-launcher', mbInformation, MB_OK, IDOK);
+    SuppressibleMsgBox('일부를 지우지 못했습니다.' + #13#10 + 'PC를 다시 시작한 뒤 이 폴더를 지우세요.' + #13#10 + LeftIn, mbInformation, MB_OK, IDOK);
 end;
 #endif
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep <> usPostUninstall then
+    exit;
+#ifndef TryOut
+  RemoveChosen();
+#endif
+  { The one folder goes if nothing is left in it: the friend's own files stay, and so
+    does a folder that holds them. Where it is the one of what the launcher keeps, it
+    stays as that one does. }
+  if CompareText(Place(), Data()) <> 0 then
+    RemoveEmpty(Place());
+end;

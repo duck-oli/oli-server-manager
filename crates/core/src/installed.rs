@@ -3,7 +3,7 @@
 //!
 //! Each app of this repository is told of in the same way.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::{
     Foundation::ERROR_SUCCESS,
@@ -24,6 +24,10 @@ const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 /// What the installer names as the picture of the app: this very exe.
 const ICON: &str = "DisplayIcon";
 const VERSION: &str = "DisplayVersion";
+/// What the installer names as the one folder it was given.
+const ONE_FOLDER: &str = "OneFolder";
+/// The folder of the program in the one folder.
+const PROGRAM: &str = "app";
 
 struct Key(HKEY);
 
@@ -109,10 +113,34 @@ impl Key {
     }
 }
 
-/// Has the list say the version of `exe`, which is the one that runs. Does nothing
-/// if this one was not installed.
-pub fn note_version(exe: &Path) {
-    note_in(HKEY_CURRENT_USER, APPS, exe, &Version::own().to_string());
+/// The one folder that the installer was given for the app that runs from `exe`: the
+/// program is in `app` in it, and all that is large beside that. `None` for an exe that
+/// was not installed so. Only the user and administrators write to the list.
+pub fn one_folder(exe: &Path) -> Option<PathBuf> {
+    one_folder_in(HKEY_CURRENT_USER, APPS, exe)
+}
+
+fn one_folder_in(root: HKEY, apps: &str, exe: &Path) -> Option<PathBuf> {
+    let all = Key::open(root, apps, KEY_READ | KEY_ENUMERATE_SUB_KEYS)?;
+    let plain = |path: &Path| path.to_string_lossy().to_lowercase();
+    let running = plain(exe);
+    all.names().into_iter().find_map(|name| {
+        let app = Key::open(all.0, &name, KEY_READ)?;
+        if app.text(ICON)?.to_lowercase() != running {
+            return None;
+        }
+        let one = PathBuf::from(app.text(ONE_FOLDER)?);
+        // Only where the exe is the program of that folder: an entry that names
+        // another one says nothing of this exe.
+        let program = one.join(PROGRAM).join(exe.file_name()?);
+        (one.is_absolute() && plain(&program) == running).then_some(one)
+    })
+}
+
+/// Has the list say the version of `exe`, which is the one that runs, of an app
+/// whose version is `version`. Does nothing if this one was not installed.
+pub fn note_version(exe: &Path, version: Version) {
+    note_in(HKEY_CURRENT_USER, APPS, exe, &version.to_string());
 }
 
 fn note_in(root: HKEY, apps: &str, exe: &Path, version: &str) {
@@ -173,5 +201,39 @@ mod tests {
         // SAFETY: the name ends in a zero. The key was made above.
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, name.as_ptr()) };
         assert_eq!(said, ["0.2.0", "0.1.0"]);
+    }
+
+    /// The exe is told where it is by its own entry alone, and only where both agree.
+    #[test]
+    fn the_one_folder_is_that_of_the_entry_of_this_exe() {
+        let root = format!(r"Software\mcsm-test-{}-one", std::process::id());
+        let entry = |name: &str, icon: &str, one: Option<&str>| {
+            let key = make(&format!(r"{root}\{name}"));
+            assert!(key.set_text(ICON, icon));
+            if let Some(one) = one {
+                assert!(key.set_text(ONE_FOLDER, one));
+            }
+        };
+        entry("ours", r"D:\게임 폴더\app\App.exe", Some(r"D:\게임 폴더"));
+        entry("bare", r"D:\bare\app\app.exe", None);
+        // Its folder is not the one the exe is in.
+        entry("moved", r"D:\moved\app\app.exe", Some(r"D:\other"));
+        entry("flat", r"D:\flat\app.exe", Some(r"D:\flat"));
+
+        let one = |exe: &str| one_folder_in(HKEY_CURRENT_USER, &root, Path::new(exe));
+        let found = [
+            one(r"d:\게임 폴더\APP\app.exe"),
+            one(r"D:\bare\app\app.exe"),
+            one(r"D:\moved\app\app.exe"),
+            one(r"D:\flat\app.exe"),
+            one(r"D:\none\app\app.exe"),
+        ];
+        let none = one_folder_in(HKEY_CURRENT_USER, r"Software\mcsm-none", Path::new("a"));
+        let name = wide(&root);
+        // SAFETY: the name ends in a zero. The key was made above.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, name.as_ptr()) };
+        let ours = Some(PathBuf::from(r"D:\게임 폴더"));
+        assert_eq!(found, [ours, None, None, None, None]);
+        assert_eq!(none, None);
     }
 }

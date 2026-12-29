@@ -13,7 +13,7 @@ use mcsm_core::{
     http::Http,
     paths::Paths,
     update::{
-        App, EXE, Feed, LAUNCHER, MANAGER, MANIFEST, Places, SIGNATURE, Version, manifest,
+        App, EXE, Feed, LAUNCHER, MANAGER, MANIFEST, Places, Release, SIGNATURE, Version, manifest,
         manifest_of, signed,
     },
 };
@@ -253,6 +253,16 @@ impl Site {
     fn feed_of(&self, app: App) -> Feed {
         self.feed().for_app(app)
     }
+}
+
+/// The versions that are out ask here, and so will those to come.
+#[test]
+fn the_server_manager_asks_where_it_always_did() {
+    let release = Release::made_up(version("1.2.0"), NEW);
+    assert_eq!(
+        Feed::official().page(&release),
+        "https://github.com/duck-oli/oli-server-manager/releases/tag/v1.2.0"
+    );
 }
 
 #[test]

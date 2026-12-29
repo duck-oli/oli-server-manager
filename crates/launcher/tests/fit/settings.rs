@@ -1104,6 +1104,103 @@ async fn a_file_that_was_cut_is_taken_over_by_none() {
 }
 
 #[tokio::test]
+async fn what_a_game_writes_over_a_cut_file_is_not_taken_for_the_friends_change() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(Vec::new());
+    let whole = "version:3955\nfov:0.0\nlang:ko_kr\n";
+    one.writes(whole);
+    one.start(&list).await;
+    one.changes("fov", "0.7");
+    ended(&world).await;
+    one.start(&list).await;
+    one.writes("version:3955\nfov:0.0");
+    ended(&world).await;
+    // The next game starts with the cut file, and writes its defaults whole.
+    one.start(&list).await;
+    one.writes(whole);
+    ended(&world).await;
+
+    two.start(&list).await;
+
+    assert_eq!(two.value("fov").unwrap(), "0.7");
+    // A change the friend makes later is shared again.
+    one.start(&list).await;
+    assert_eq!(one.value("fov").unwrap(), "0.7");
+    one.changes("fov", "0.3");
+    ended(&world).await;
+    two.start(&list).await;
+    assert_eq!(two.value("fov").unwrap(), "0.3");
+}
+
+#[tokio::test]
+async fn after_a_cut_file_the_packs_are_on_as_they_were_noted_before_it() {
+    const SIZE: &str = "1920x1080@60:24";
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    let list = pack(vec![
+        look(&world, "a.zip", b"a"),
+        look(&world, "b.zip", b"b"),
+    ]);
+    one.start(&list).await;
+    // The friend switches one off, and chooses a resolution.
+    one.changes("resourcePacks", r#"["file/a.zip"]"#);
+    one.changes("fullscreenResolution", SIZE);
+    ended(&world).await;
+    one.start(&list).await;
+    one.writes("version:3955\nfov:0");
+    ended(&world).await;
+    // The next game starts with the cut file, and writes its defaults whole.
+    one.start(&list).await;
+    one.writes("version:3955\nresourcePacks:[\"vanilla\"]\nincompatibleResourcePacks:[]\n");
+    ended(&world).await;
+
+    one.start(&list).await;
+
+    assert_eq!(one.packs(), strings(&["file/a.zip"]));
+    let anyway = one.list("incompatibleResourcePacks");
+    assert!(anyway.contains(&"file/a.zip".to_string()), "{anyway:?}");
+    assert_eq!(one.value("fullscreenResolution").unwrap(), SIZE);
+    // What is switched off after that stays so.
+    one.changes("resourcePacks", "[]");
+    ended(&world).await;
+    one.start(&list).await;
+    assert_eq!(one.packs(), strings(&[]));
+}
+
+#[tokio::test]
+async fn at_the_first_fitting_the_marker_is_never_newer_than_the_game() {
+    // What the friend's own game names, the game of the server, and what is named there.
+    let all: [(&str, &str, Option<&str>); 9] = [
+        ("4189", "1.21.1", Some("3955")),
+        ("3955", "1.20.1", Some("3465")),
+        ("4671", "26.3", Some("4671")),
+        // An older one stays: by it the game turns what is older.
+        ("3465", "1.21.1", Some("3465")),
+        // Of no release that is known: the number of one that was out before.
+        ("9999", "99.1", Some("5141")),
+        ("4189", "1.21.2-pre1", Some("3955")),
+        ("4189", "24w14a", Some("3700")),
+        ("1139", "1.12.2", Some("1139")),
+        // Before 1.9 there was none.
+        ("1343", "1.8.9", None),
+    ];
+    for (theirs_names, version, named) in all {
+        let world = World::new();
+        theirs(
+            &world,
+            &format!("version:{theirs_names}\nlang:ko_kr\nfov:0.5\n"),
+        );
+        let one = server(&world, ONE, version);
+        let (list, job) = (pack(Vec::new()), job());
+        let planned = plan(&one.game, &list, &job.cancel).await.unwrap();
+        fit(&one.game, &list, planned, &job).await.unwrap();
+        let found = one.value("version");
+        assert_eq!(found.as_deref(), named, "{theirs_names} into {version}");
+    }
+}
+
+#[tokio::test]
 async fn a_file_that_lost_a_line_every_game_writes_is_taken_over_by_none() {
     let world = World::new();
     let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
@@ -1134,8 +1231,12 @@ async fn a_file_that_lost_a_line_every_game_writes_is_taken_over_by_none() {
         assert_eq!(one.text(), cut, "{line}");
         two.start(&pack(Vec::new())).await;
         assert_ne!(two.value("fov").as_deref(), Some("0.5"), "{line}");
-        // The game writes it whole again, and it is taken over.
-        one.writes(&whole.replace("fov:0.0", &format!("fov:{later}")));
+        // The game writes it whole again, and what the friend changes after that
+        // is taken over.
+        one.writes(whole);
+        ended(&world).await;
+        one.start(&pack(Vec::new())).await;
+        one.changes("fov", later);
         ended(&world).await;
         two.start(&pack(Vec::new())).await;
         assert_eq!(two.value("fov").unwrap(), later, "{line}");

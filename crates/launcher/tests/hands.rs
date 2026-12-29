@@ -188,6 +188,33 @@ async fn a_game_is_not_put_into_the_launchers_own_folder_but_under_games() {
     world.managers.close().await;
 }
 
+/// So it is in the one folder of the setup, wherever that is.
+#[tokio::test(flavor = "multi_thread")]
+async fn nor_into_the_one_folder_of_the_setup_but_under_games() {
+    let mut world = world().await;
+    let one = world.temp.path().join("one");
+    let paths = Paths::placed(world.temp.path(), Some(&one));
+    paths.make().unwrap();
+    world.hands.paths = paths.clone();
+    let empty = |folder: PathBuf| {
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    for own in [
+        empty(paths.cache.join("mine")),
+        empty(paths.minecraft.join("saves")),
+        empty(one.join("app")),
+        empty(one.join("MINE")),
+        empty(paths.state.join("mine")),
+        empty(paths.root.join("mine")),
+    ] {
+        assert_eq!(world.hands.can_hold(&own).await, Moved::No, "{own:?}");
+    }
+    let games = empty(paths.games.join("elsewhere"));
+    assert_eq!(world.hands.can_hold(&games).await, Moved::Done);
+    world.managers.close().await;
+}
+
 #[cfg(windows)]
 fn junction(link: &std::path::Path, to: &std::path::Path) {
     let made = std::process::Command::new("cmd")

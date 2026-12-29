@@ -20,7 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{Zip, check_place, hold, open_file};
-use super::players::{curseforge_mods, players_note};
+use super::players::{curseforge_mods, players_note, room_for_copy};
 use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from, version};
 use super::update::projects_of;
 use super::{Pack, PackFile, PackNote, Read, Source};
@@ -338,12 +338,15 @@ impl Making<'_> {
     }
 
     /// Whether there is the room for the core, for what is downloaded into the
-    /// cache, and for all of the pack in the server. Nothing is written.
+    /// cache, for all of the pack in the server, and for what is kept of it for
+    /// friends. Nothing is written.
     async fn check_room(&self, stage: &Arc<Stage>, pack: &Pack) -> Result<()> {
         let cache = self.with.contents.cache_dir()?;
         let free = self.with.free_disk.clone();
         let (stage, downloads) = (stage.clone(), pack.downloads.clone());
         let into_stage = pack.bytes.saturating_add(CORE);
+        let state = self.tools.paths.state.clone();
+        let (pack, source) = (pack.clone(), self.req.source.clone());
         self.blocking(move || {
             std::fs::create_dir_all(&cache).map_err(|source| file_error(&cache, source))?;
             // What the cache has already is only copied.
@@ -352,13 +355,12 @@ impl Making<'_> {
                 !kept.is_ok_and(|kept| kept.is_file() && kept.len() == one.size)
             });
             let into_cache = lacking.fold(0u64, |sum, one| sum.saturating_add(one.size));
-            match drive_of(stage.dir()) == drive_of(&cache) {
-                true => check_free(&*free, stage.dir(), into_stage.saturating_add(into_cache)),
-                false => {
-                    check_free(&*free, stage.dir(), into_stage)?;
-                    check_free(&*free, &cache, into_cache)
-                }
+            let mut needs = vec![(stage.dir().to_path_buf(), into_stage), (cache, into_cache)];
+            let for_friends = room_for_copy(&pack, &source);
+            if for_friends > 0 {
+                needs.push((state, for_friends));
             }
+            check_drives(&*free, needs)
         })
         .await
     }
@@ -785,8 +787,27 @@ pub(super) fn check_free(free: &FreeDisk, dir: &Path, bytes: u64) -> Result<()> 
     }
 }
 
+/// [`check_free`] of each folder with what comes into it. By the drive, as far as
+/// the paths tell: what is on one is added.
+pub(super) fn check_drives(free: &FreeDisk, needs: Vec<(PathBuf, u64)>) -> Result<()> {
+    let mut drives: Vec<(Option<PathBuf>, PathBuf, u64)> = Vec::new();
+    for (folder, bytes) in needs {
+        let drive = drive_of(&folder);
+        match drives
+            .iter_mut()
+            .find(|(known, _, _)| drive.is_some() && *known == drive)
+        {
+            Some((_, _, need)) => *need = need.saturating_add(bytes),
+            None => drives.push((drive, folder, bytes)),
+        }
+    }
+    drives
+        .iter()
+        .try_for_each(|(_, folder, need)| check_free(free, folder, *need))
+}
+
 /// The drive or share a folder is on, as far as its path tells.
-pub(super) fn drive_of(dir: &Path) -> Option<PathBuf> {
+fn drive_of(dir: &Path) -> Option<PathBuf> {
     let full = std::path::absolute(dir).ok()?;
     let prefix = match full.components().next()? {
         std::path::Component::Prefix(prefix) => prefix,

@@ -114,7 +114,7 @@ pub(super) fn body(model: &Entity<AppModel>, cx: &App) -> Div {
             let version = release.version;
             head = format!("새 버전 {version}{} 받지 못했습니다", object(version));
             said = failed(notice);
-            buttons.push(take("다시 해보기"));
+            buttons.push(take("다시 시도"));
         }
     }
 

@@ -358,6 +358,7 @@ impl Shell {
                 if model.held_by_copies().is_some() {
                     lines.push("복사는 마친 뒤에 끝냅니다.".to_string());
                 }
+                lines.extend(friends_cut_off(model));
                 (
                     "받는 중인 파일을 취소하고 끝낼까요?".to_string(),
                     lines,
@@ -365,17 +366,12 @@ impl Shell {
                     Some(("취소하고 끝내기", BtnStyle::Secondary)),
                 )
             }
-            // With those who are on as it is shown, not as it was asked.
-            Question::Friends(_) => {
-                let on = *model.backend().friends().borrow();
-                let cut = (on > 0).then(|| format!("친구 {on}명의 접속이 끊깁니다."));
-                (
-                    "구동기를 끝낼까요?".to_string(),
-                    cut.into_iter().collect(),
-                    "취소",
-                    Some(("끝내기", BtnStyle::Secondary)),
-                )
-            }
+            Question::Friends(_) => (
+                "구동기를 끝낼까요?".to_string(),
+                friends_cut_off(model).into_iter().collect(),
+                "취소",
+                Some(("끝내기", BtnStyle::Secondary)),
+            ),
             Question::Orphans(orphans) => {
                 let names = names(&mut orphans.iter().map(|o| o.server_id.as_str()));
                 (
@@ -1087,6 +1083,13 @@ impl Render for Shell {
 fn named(name: impl std::fmt::Display) -> String {
     let name = format!("'{name}'");
     format!("{name}{}", object(&name))
+}
+
+/// Whom the end of the app cuts off: those who are on as it is shown, not as it
+/// was asked.
+fn friends_cut_off(model: &AppModel) -> Option<String> {
+    let on = *model.backend().friends().borrow();
+    (on > 0).then(|| format!("친구 {on}명의 접속이 끊깁니다."))
 }
 
 fn said_of_held(held: &Held) -> String {

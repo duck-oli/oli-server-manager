@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,6 +117,76 @@ impl PlayersNote {
 /// it goes with them.
 pub(crate) fn players_dir(state: &Path, id: &str) -> PathBuf {
     Friends::at(state).copies(id).join("pack")
+}
+
+/// The folders of such copies in which one is written that nothing noted names yet.
+static COMING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn coming() -> MutexGuard<'static, Vec<PathBuf>> {
+    COMING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps the copies in a folder from being tidied up, until what is noted of the
+/// server names the one that comes.
+pub(super) struct Coming(PathBuf);
+
+impl Coming {
+    pub(super) fn into(folder: PathBuf) -> Coming {
+        coming().push(folder.clone());
+        Coming(folder)
+    }
+}
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        let mut coming = coming();
+        if let Some(at) = coming.iter().position(|folder| *folder == self.0) {
+            coming.swap_remove(at);
+        }
+    }
+}
+
+/// Does `work` unless a copy is coming into `folder`. None begins to meanwhile.
+pub(crate) fn unless_coming(folder: &Path, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    let coming = coming();
+    match coming.iter().any(|one| one == folder) {
+        true => Ok(()),
+        false => work(),
+    }
+}
+
+/// The file in a folder of such copies that says that nobody knows which of them
+/// are needed.
+const LEFT_BEHIND: &str = "backups-left-behind";
+
+/// Notes that backups of the server stay in a folder that is not theirs any more.
+/// The user can choose it again, and what is in them then needs its copy.
+pub(crate) fn backups_stay_behind(state: &Path, id: &str) -> Result<()> {
+    let folder = players_dir(state, id);
+    let mark = folder.join(LEFT_BEHIND);
+    match folder.is_dir() {
+        true => std::fs::write(&mark, b"").map_err(|error| failed(&mark, error)),
+        false => Ok(()),
+    }
+}
+
+/// Whether [`backups_stay_behind`] was ever noted in `folder`.
+pub(crate) fn has_left_behind(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder.join(LEFT_BEHIND)).is_ok()
+}
+
+/// How much room the copy of the pack that is kept for friends takes among the
+/// records: never more than twice the pack, as it is put together there first.
+/// Reads the disk.
+pub(super) fn room_for_copy(pack: &Pack, source: &Source) -> u64 {
+    let (Source::File(file) | Source::Looked { file, .. }) = source else {
+        return 0;
+    };
+    if pack.players.is_none() || is_of_curseforge(pack, source) {
+        return 0;
+    }
+    let size = std::fs::metadata(file).map_or(0, |found| found.len());
+    size.saturating_mul(2)
 }
 
 /// Whether the pack that came from `source` is from CurseForge: by its own

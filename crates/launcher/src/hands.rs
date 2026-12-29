@@ -239,6 +239,11 @@ pub trait Hands: Send + Sync + 'static {
     }
     fn browse(&self, address: &str);
     fn open_folder(&self, folder: &Path);
+    /// The one folder of the launcher, where the game files are. Empty if there is
+    /// none to show.
+    fn place(&self) -> PathBuf {
+        PathBuf::new()
+    }
 }
 
 /// The parts of the launcher.
@@ -268,8 +273,9 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 impl Real {
     pub fn new(account: Arc<Account>, friends: Friends, paths: &Paths) -> Result<Real> {
-        // All that is fetched is asked for by the launcher's own name.
-        let http = Arc::new(Http::named(&paths.core(), APP_ID)?);
+        // All that is fetched is asked for by the launcher's own name and version.
+        let version = env!("CARGO_PKG_VERSION");
+        let http = Arc::new(Http::named(&paths.core(), APP_ID, version)?);
         own::drop_kept(&paths.state);
         Ok(Real {
             account,
@@ -806,6 +812,7 @@ impl Hands for Real {
     async fn can_hold(&self, folder: &Path) -> Moved {
         let (folder, minecraft) = (folder.to_path_buf(), self.minecraft.clone());
         let (root, games) = (self.paths.root.clone(), self.paths.games.clone());
+        let place = self.paths.place.clone();
         let can = move || {
             // A whole drive is no folder that could be sent to the Recycle Bin.
             let is_one = folder.is_absolute()
@@ -820,8 +827,8 @@ impl Hands for Real {
             // In the launcher's own folder only what is under `games` is for games:
             // its removal takes the rest.
             let (at, games) = (names(&folder), names(&games));
-            if at.starts_with(&names(&root)) && !(at.starts_with(&games) && at.len() > games.len())
-            {
+            let own = at.starts_with(&names(&root)) || at.starts_with(&names(&place));
+            if own && !(at.starts_with(&games) && at.len() > games.len()) {
                 return Moved::No;
             }
             match std::fs::read_dir(&folder).map(|mut found| found.next().is_none()) {
@@ -857,6 +864,10 @@ impl Hands for Real {
         if address.starts_with("https://") {
             shell("open", address);
         }
+    }
+
+    fn place(&self) -> PathBuf {
+        self.paths.place.clone()
     }
 
     fn open_folder(&self, folder: &Path) {

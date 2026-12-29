@@ -50,13 +50,15 @@ pub(crate) fn choices(ctx: &CoreCtx, id: &str) -> Result<Choices> {
         Ok((server.dir.clone(), server.config.game.clone()))
     })?;
     let friends = Friends::open(&ctx.paths);
+    // First: it settles what an older choice of the loader was for.
+    let loader = ctx.contents.friends_loader(id)?;
     Ok(Choices {
         // The record is read for this: one that cannot be is an error, not a
         // server that is hidden.
         own: friends.own(id)?,
         shown: friends.shown(id),
         defaults: friends.defaults(id)?,
-        loader: ctx.contents.friends_loader(id)?,
+        loader,
         way: in_the_way(&dir, &game),
     })
 }

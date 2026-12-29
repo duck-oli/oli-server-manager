@@ -382,9 +382,45 @@ pub(super) fn file_of(args: &[String]) -> Option<Vec<u8>> {
     Some(file)
 }
 
+/// Whether the code page of Windows cannot write `temp`, the user's own Temp.
+pub(super) fn is_lacking(temp: &std::path::Path) -> bool {
+    !temp
+        .to_str()
+        .is_some_and(|temp| in_code_page(temp).is_some())
+}
+
+/// What Java is told besides where the code page of Windows cannot write the user's own
+/// Temp, `temp`: a library that Java, LWJGL or a mod unpacks there could not be loaded
+/// again. Those go to `natives`, where the file of a newer version puts them itself, and
+/// all else that is temporary to `tmp`. `jvm` is what Java is told already.
+pub(super) fn away_from_temp(
+    temp: &std::path::Path,
+    jvm: &[String],
+    natives: &str,
+    tmp: &str,
+) -> Vec<String> {
+    if !is_lacking(temp) {
+        return Vec::new();
+    }
+    let told = |name: &str| {
+        let start = format!("-D{name}=");
+        jvm.iter().any(|word| word.starts_with(&start))
+    };
+    [
+        ("java.io.tmpdir", tmp),
+        ("org.lwjgl.system.SharedLibraryExtractPath", natives),
+        ("jna.tmpdir", natives),
+        ("io.netty.native.workdir", natives),
+    ]
+    .into_iter()
+    .filter(|(name, _)| !told(name))
+    .map(|(name, at)| format!("-D{name}={at}"))
+    .collect()
+}
+
 /// `text` in the code page of Windows, which is all that Java reads of its command and
 /// of a file of arguments. `None` if it lacks a letter.
-pub(super) fn in_code_page(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn in_code_page(text: &str) -> Option<Vec<u8>> {
     // SAFETY: takes nothing.
     if text.is_ascii() || unsafe { GetACP() } == CP_UTF8 {
         return Some(text.as_bytes().to_vec());
@@ -422,6 +458,38 @@ fn in_page(page: u32, text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// With a user's name the code page lacks, nothing that Java loads may be unpacked
+    /// below the profile.
+    #[test]
+    fn a_temp_the_code_page_cannot_write_is_not_used_by_java() {
+        use std::path::Path;
+        let (natives, tmp) = (r"D:\oli\minecraft\natives\1.21", r"D:\oli\tmp\java");
+        let usual = Path::new(r"C:\Users\friend\AppData\Local\Temp");
+        assert_eq!(
+            away_from_temp(usual, &[], natives, tmp),
+            Vec::<String>::new()
+        );
+        // No code page has all of these.
+        let lacking = Path::new(r"C:\Users\ผู้ใช้ 名前 имя\AppData\Local\Temp");
+        // SAFETY: takes nothing.
+        if unsafe { GetACP() } == CP_UTF8 {
+            eprintln!("this Windows writes every letter");
+            return;
+        }
+        let told = away_from_temp(lacking, &[], natives, tmp);
+        let wanted = [
+            format!("-Djava.io.tmpdir={tmp}"),
+            format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={natives}"),
+            format!("-Djna.tmpdir={natives}"),
+            format!("-Dio.netty.native.workdir={natives}"),
+        ];
+        assert_eq!(told, wanted);
+        // What the file of the version says already is not said twice.
+        let of_version = [wanted[1].clone(), "-Djna.tmpdir=elsewhere".to_owned()];
+        let told = away_from_temp(lacking, &of_version, natives, tmp);
+        assert_eq!(told, [wanted[0].clone(), wanted[3].clone()]);
+    }
 
     fn allowed(rules: Value) -> bool {
         let rules: Vec<Rule> = serde_json::from_value(rules).unwrap();

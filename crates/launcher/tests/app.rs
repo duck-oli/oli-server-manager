@@ -201,6 +201,10 @@ impl Desk for Asked {
         self.note(format!("open folder {}", id.server));
     }
 
+    fn open_place(&self) {
+        self.note("open place");
+    }
+
     fn take_out(&self, id: &Id, bin: Option<PathBuf>) {
         let folder = bin.as_ref().and_then(|folder| folder.file_name());
         let folder = folder.map_or("alone".into(), |name| name.to_string_lossy());
@@ -670,7 +674,7 @@ fn home_without_a_server_has_the_way_on_from_each_failure(cx: &mut TestAppContex
     assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
 }
 
-const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
+const RELEASES: &str = "https://github.com/duck-oli/oli-launcher/releases";
 
 #[gpui_kit::test]
 fn home_says_why_each_server_is_not_reached(cx: &mut TestAppContext) {
@@ -2683,6 +2687,18 @@ fn open(run: &Run, cx: &mut TestAppContext, page: Page) {
             .update(cx, |launcher, cx| launcher.open(page, cx))
     });
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_settings_show_the_folder_of_the_launcher_and_open_it(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    let place = r"D:\games\oli launcher";
+    run.change(cx, |shown| shown.place = PathBuf::from(place));
+    open(&run, cx, Page::Settings);
+    run.asked();
+    assert!(run.shows(cx, place));
+    run.click(cx, "설치 위치 열기");
+    assert_eq!(run.asked(), ["open place"]);
 }
 
 #[gpui_kit::test]

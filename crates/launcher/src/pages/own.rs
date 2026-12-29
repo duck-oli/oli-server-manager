@@ -87,14 +87,26 @@ fn as_typed(options: &[String]) -> String {
 }
 
 /// Where the game is. One of the launcher's own is told without the name of the user.
-fn shown_folder(of: &Of) -> String {
+fn shown_folder(of: &Of, place: &Path) -> String {
     match &of.own.folder {
         Some(folder) => folder.display().to_string(),
         None => {
             let name = of.folder.file_name().unwrap_or_default();
-            let name = Path::new(r"%LOCALAPPDATA%\oli-launcher\games").join(name);
+            let name = Path::new(&shown_place(place)).join("games").join(name);
             name.display().to_string()
         }
+    }
+}
+
+/// The one folder of the launcher as it is shown: the usual one without the name of
+/// the user, and one the friend chose as it is.
+pub(crate) fn shown_place(place: &Path) -> String {
+    let local = std::env::var_os("LOCALAPPDATA");
+    let usual = local.map(|local| Path::new(&local).join(crate::paths::APP_ID));
+    if place.as_os_str().is_empty() || usual.is_some_and(|usual| usual == place) {
+        r"%LOCALAPPDATA%\oli-launcher".to_owned()
+    } else {
+        place.display().to_string()
     }
 }
 
@@ -256,7 +268,7 @@ impl Shell {
             return div().into_any_element();
         };
         let recommended = of.pack.as_ref().map(|pack| pack.memory_mb);
-        let folder = shown_folder(of);
+        let folder = shown_folder(of, &shown.place);
         let busy = busy(shown, id);
         let fields = self.server.settings.fields.as_ref();
         let fields = fields.filter(|fields| fields.of == *id);
@@ -415,9 +427,11 @@ impl Shell {
     fn ask_to_take_out(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.shown(cx).name(id).to_string();
         // The one that is asked about, whichever it is once it is answered.
-        let of = self.shown(cx).of.get(id);
+        let shown = self.shown(cx);
+        let of = shown.of.get(id);
         let folder = of.map(|of| of.folder.clone());
-        let path: SharedString = of.map(shown_folder).unwrap_or_default().into();
+        let path = of.map(|of| shown_folder(of, &shown.place));
+        let path: SharedString = path.unwrap_or_default().into();
         let bin = cx.new(|_| false);
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
@@ -508,10 +522,16 @@ mod tests {
             ..Of::default()
         };
         assert_eq!(
-            shown_folder(&of),
+            shown_folder(&of, Path::new("")),
             r"%LOCALAPPDATA%\oli-launcher\games\0101-lab"
         );
+        // In the folder the friend had the launcher put into, it is that one.
+        of.folder = r"D:\games\oli launcher\games\0101-lab".into();
+        assert_eq!(
+            shown_folder(&of, Path::new(r"D:\games\oli launcher")),
+            r"D:\games\oli launcher\games\0101-lab"
+        );
         of.own.folder = Some(r"D:\games\lab".into());
-        assert_eq!(shown_folder(&of), r"D:\games\lab");
+        assert_eq!(shown_folder(&of, Path::new("")), r"D:\games\lab");
     }
 }

@@ -69,6 +69,16 @@ fn mrpack(index: &Value, entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip_of(&all)
 }
 
+/// Bytes that a zip cannot make fewer.
+fn noise(length: usize) -> Vec<u8> {
+    let mut now = 1u64;
+    let next = || {
+        now = now.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (now >> 56) as u8
+    };
+    std::iter::repeat_with(next).take(length).collect()
+}
+
 /// The pack in a file of its own.
 fn saved(bytes: &[u8]) -> (TempDir, PathBuf) {
     let folder = tempfile::tempdir().unwrap();
@@ -2375,6 +2385,88 @@ mod making {
     }
 
     #[tokio::test]
+    async fn a_pack_for_another_core_than_the_servers_waits_for_that_core() {
+        use mcsm_core::model::ArclightLoader;
+        let world = World::new().await;
+        let both = world.hosted("mods/both.jar", b"both").await;
+        let files = vec![
+            for_sides(both, "required", "required"),
+            for_sides(
+                listed("mods/sodium.jar", b"sodium"),
+                "unsupported",
+                "required",
+            ),
+            for_sides(
+                listed("resourcepacks/pretty.zip", b"pretty"),
+                "unsupported",
+                "required",
+            ),
+        ];
+        let laid: &[(&str, &[u8])] = &[("client-overrides/mods/hud.jar", b"a mod of a player")];
+        let pack = mrpack(&index_for("0.16.9", files), laid);
+        let source = world.file("Cobble.mrpack", &pack);
+        let job = world.make(request(source)).await;
+        let config = world.server(&job).config;
+        let id = config.id.clone();
+        let own = world.paths.state.with_file_name("mine.zip");
+        std::fs::write(&own, zip_of(&[("pack.mcmeta", "{}")])).unwrap();
+        mcsm_core::friends::Friends::open(&world.paths)
+            .put(
+                &id,
+                mcsm_link::Place::ResourcePack,
+                mcsm_core::friends::Own::File(own),
+            )
+            .unwrap();
+        let contents = &world.ctx.contents;
+        let names = |pack: &mcsm_link::Pack| -> Vec<String> {
+            pack.files.iter().map(|file| file.name.clone()).collect()
+        };
+        let whole = contents.for_friends(&id).await.unwrap();
+        assert_eq!(
+            names(&whole),
+            ["both.jar", "sodium.jar", "mine.zip", "pretty.zip"]
+        );
+        let archive = whole.modpack.clone().unwrap().sha512;
+
+        for (kind, game) in [
+            (config.kind, "1.20.1"),
+            (ServerKind::Quilt, config.game.as_str()),
+            (ServerKind::Paper, config.game.as_str()),
+        ] {
+            let change = |config: &mut mcsm_core::model::ServerConfig| {
+                config.kind = kind;
+                config.game = game.to_string();
+            };
+            world.ctx.store.change(&id, change).unwrap();
+            let told = contents.for_friends(&id).await.unwrap();
+            assert_eq!(told.modpack, None, "{kind:?} {game}");
+            let of_pack = |name: &String| name == "sodium.jar" || name == "pretty.zip";
+            assert!(!names(&told).iter().any(of_pack), "{kind:?} {game}");
+            assert!(names(&told).contains(&"mine.zip".to_string()));
+            assert_eq!((told.left_out, told.left_out_needed), (0, false));
+            assert!(contents.friends_bytes(archive).is_none());
+        }
+
+        // The same loader in another server is what the pack is for.
+        let change = |to: &mut mcsm_core::model::ServerConfig| {
+            to.kind = ServerKind::Arclight;
+            to.loader = Some(ArclightLoader::Fabric);
+            to.game = config.game.clone();
+        };
+        world.ctx.store.change(&id, change).unwrap();
+        let told = contents.for_friends(&id).await.unwrap();
+        assert_eq!(told.modpack, whole.modpack);
+
+        // The core it is for is back.
+        let back = |to: &mut mcsm_core::model::ServerConfig| *to = config.clone();
+        world.ctx.store.change(&id, back).unwrap();
+        let told = contents.for_friends(&id).await.unwrap();
+        assert_eq!(names(&told), names(&whole));
+        assert_eq!(told.modpack, whole.modpack);
+        assert!(contents.friends_bytes(archive).is_some());
+    }
+
+    #[tokio::test]
     async fn what_both_sides_need_is_told_as_needed_where_the_pack_cannot_be_sent() {
         let world = World::new().await;
         let need = zip_of(&[("pack.mcmeta", "{}")]);
@@ -2657,6 +2749,27 @@ mod making {
         assert!(*need > 2 << 30, "{need}");
         assert_eq!(*world.asked.lock().unwrap(), []);
         assert_eq!(world.server.received_requests().await.unwrap().len(), 0);
+        world.assert_nothing(&job);
+    }
+
+    #[tokio::test]
+    async fn the_copy_for_friends_is_counted_before_a_pack_is_laid() {
+        // Enough for the core, for what stays free and for a server without the
+        // files of players.
+        let world = World::with_room(Some((768 + 3) << 20)).await;
+        let pack = mrpack(
+            &index_for("0.16.9", vec![]),
+            &[("client-overrides/config/a.bin", &noise(2 << 20))],
+        );
+
+        let job = world.make(request(world.file("a.mrpack", &pack))).await;
+
+        let Error::DiskFull { need: Some(need) } = failure(&job) else {
+            panic!("{:?}", job.state);
+        };
+        assert!(*need > (768 + 4) << 20, "{need}");
+        assert_eq!(*world.asked.lock().unwrap(), []);
+        assert!(!world.paths.state.join("friends").exists());
         world.assert_nothing(&job);
     }
 
@@ -3550,6 +3663,174 @@ mod updating {
         let modpack = after.modpack.unwrap();
         assert_eq!(modpack.number.as_deref(), Some("2.0.0"));
         assert!(contents.friends_bytes(modpack.sha512).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_update_counts_the_copy_for_friends_before_it_has_anything() {
+        let world = World::new().await;
+        let (id, _) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let large = noise(2 << 20);
+        let more = [("client-overrides/config/a.bin", &large[..])];
+        let two = simple(&world, "2.0.0", &more).await;
+        *world.free.lock().unwrap() = Some((256 + 3) << 20);
+
+        let refused = world.update(&id, &two).await;
+
+        let Err(Error::DiskFull { need: Some(need) }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(need > (256 + 4) << 20, "{need}");
+        assert_eq!(archives(&world, &id).len(), 1);
+    }
+
+    /// The names of the copies of packs that are kept for friends of a server.
+    fn archives(world: &World, id: &str) -> Vec<String> {
+        let folder = world.paths.state.join("friends").join(id).join("pack");
+        super::making::names(&folder)
+    }
+
+    fn archive_now(world: &World, id: &str) -> String {
+        let noted = world.noted(id)["players"]["sha512"].clone();
+        noted.as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_copy_for_friends_goes_once_nothing_can_come_back_to_it() {
+        let world = World::new().await;
+        let contents = &world.ctx.contents;
+        let (id, _) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let one = archive_now(&world, &id);
+        let sent = contents.for_friends(&id).await.unwrap().modpack.unwrap();
+        let (sent, _) = contents.friends_bytes(sent.sha512).unwrap();
+        let two = simple(&world, "2.0.0", &[]).await;
+        world.update(&id, &two).await.unwrap();
+        let first = world.backups.undo_of_pack(&id).unwrap().backup;
+        let two = archive_now(&world, &id);
+        let three = simple(&world, "3.0.0", &[]).await;
+        world.update(&id, &three).await.unwrap();
+        let three = archive_now(&world, &id);
+        let expect = |names: &[&String]| {
+            let mut names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+            names.sort();
+            let mut kept = archives(&world, &id);
+            kept.sort();
+            assert_eq!(kept, names);
+        };
+
+        // The first is in a backup, the second is what taking back leads to.
+        contents.expire();
+        expect(&[&one, &two, &three]);
+
+        world
+            .backups
+            .delete(&id, Tab::Manual, &first)
+            .await
+            .unwrap();
+        // The backups are on a drive that is away: nobody knows what is in them.
+        let backups = world.ctx.plans.get(&id).unwrap().backup.dir.unwrap();
+        let away = backups.with_file_name("away");
+        std::fs::rename(&backups, &away).unwrap();
+        contents.expire();
+        expect(&[&one, &two, &three]);
+        std::fs::rename(&away, &backups).unwrap();
+
+        // A friend is being sent it.
+        contents.expire();
+        expect(&[&one, &two, &three]);
+        drop(sent);
+
+        // What is noted of the way back cannot be read.
+        let undo = world.paths.state.join("undo").join(format!("{id}.json"));
+        let whole = std::fs::read(&undo).unwrap();
+        std::fs::write(&undo, &whole[..whole.len() / 2]).unwrap();
+        contents.expire();
+        expect(&[&one, &two, &three]);
+        std::fs::write(&undo, whole).unwrap();
+
+        contents.expire();
+        expect(&[&two, &three]);
+        let undo = world.backups.undo_of_pack(&id).unwrap();
+        world.backups.undo_pack(&id, &undo, true).await.unwrap();
+        contents.expire();
+        assert_eq!(archive_now(&world, &id), two);
+        let told = contents.for_friends(&id).await.unwrap().modpack.unwrap();
+        assert!(contents.friends_bytes(told.sha512).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_copy_for_friends_stays_for_backups_that_were_left_in_another_folder() {
+        let world = World::new().await;
+        let (id, _) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let one = archive_now(&world, &id);
+        for number in ["2.0.0", "3.0.0"] {
+            let next = simple(&world, number, &[]).await;
+            world.update(&id, &next).await.unwrap();
+        }
+        let all = world.backups.overview(&id).await.unwrap().manual.backups;
+        let first = &all.last().unwrap().id;
+        let before = world.ctx.plans.get(&id).unwrap().backup;
+        let mut other = before.clone();
+        other.dir = Some(world.root.join("other backups"));
+        world.backups.set_plan(&id, other, false).await.unwrap();
+
+        world.ctx.contents.expire();
+
+        assert!(archives(&world, &id).contains(&one));
+        world.backups.set_plan(&id, before, false).await.unwrap();
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, first, What::Whole, true);
+        put_back.await.unwrap();
+        let contents = &world.ctx.contents;
+        let told = contents.for_friends(&id).await.unwrap().modpack.unwrap();
+        assert!(contents.friends_bytes(told.sha512).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_copy_of_a_pack_that_is_coming_is_left() {
+        let world = World::new().await;
+        let (id, _) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let gate = Gate::default();
+        let slow = said_of("mods/slow.jar", b"slow");
+        let served = served_at("mods/slow.jar", b"slow");
+        world
+            .serve_gated(&format!("/{served}"), b"slow", &gate)
+            .await;
+        let two = world.file("two.mrpack", &mrpack(&index_of("2.0.0", vec![slow]), &[]));
+        let updating = {
+            let (backups, id) = (world.backups.clone(), id.clone());
+            tokio::spawn(async move { backups.update_pack(&id, two, &[], true).await })
+        };
+        gate.asked().await;
+        // From here the update stands still once its copy is written, where it
+        // asks for the room to exchange the pack.
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let (is_held, waits) = std::sync::mpsc::channel();
+        let free = world.free.clone();
+        let holding = std::thread::spawn(move || {
+            let _free = free.lock().unwrap();
+            is_held.send(()).unwrap();
+            held.recv().ok();
+        });
+        waits.recv().unwrap();
+        gate.open();
+        let start = Instant::now();
+        while archives(&world, &id)
+            .iter()
+            .filter(|name| name.len() == 128)
+            .count()
+            < 2
+        {
+            assert!(start.elapsed() < PATIENCE, "it is not written");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        world.ctx.contents.expire();
+
+        let_go.send(()).unwrap();
+        holding.join().unwrap();
+        updating.await.unwrap().unwrap();
+        assert!(archives(&world, &id).contains(&archive_now(&world, &id)));
     }
 
     #[tokio::test]

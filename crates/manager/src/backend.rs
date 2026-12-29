@@ -36,7 +36,7 @@ use crate::{
 };
 use async_trait::async_trait;
 // The firewall has an `Asked` of its own.
-use mcsm_core::friends::{Added, Asked as Unlisted, Defaults, Friends, Waited};
+use mcsm_core::friends::{Added, AskFirst, Asked as Unlisted, Defaults, Friends, Waited};
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
@@ -921,15 +921,15 @@ pub trait Backend: 'static {
     /// at Modrinth.
     fn sent_to_friends(&self, id: &str) -> Fut<Result<Sent>>;
     fn show_to_friends(&self, id: &str, shown: bool) -> Fut<Result<()>>;
-    /// What friends would get the file as, if it is to be asked about before it
-    /// goes in for them: it is told not to be for their game, or of another
-    /// kind than `place`.
-    fn unfit_for_friends(
+    /// What is to be asked about the file before it goes in for friends: it is
+    /// told not to be for their game, or of another kind than `place`, or it
+    /// takes the place of what is there.
+    fn asks_for_friends(
         &self,
         id: &str,
         place: FilePlace,
         file: PathBuf,
-    ) -> Fut<Result<Option<String>>>;
+    ) -> Fut<Result<Option<AskFirst>>>;
     /// Puts a file of the host's own in for friends.
     fn put_for_friends(&self, id: &str, place: FilePlace, file: PathBuf) -> Fut<Result<Put>>;
     /// Puts in a project of Modrinth's, with what it needs. Nothing where no
@@ -2557,7 +2557,7 @@ impl Backend for CoreBackend {
             move || {
                 if let Ok(places) = own_places() {
                     places.clean_new();
-                    installed::note_version(places.exe());
+                    installed::note_version(places.exe(), Version::own());
                 }
                 clean_leftovers(&paths);
                 places::clean(&paths);
@@ -3386,15 +3386,15 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn unfit_for_friends(
+    fn asks_for_friends(
         &self,
         id: &str,
         place: FilePlace,
         file: PathBuf,
-    ) -> Fut<Result<Option<String>>> {
+    ) -> Fut<Result<Option<AskFirst>>> {
         let (contents, id) = (self.ctx.contents.clone(), id.to_string());
         task(&self.runtime, async move {
-            contents.unfit_for_friends(&id, place, file).await
+            contents.asks_for_friends(&id, place, file).await
         })
     }
 
