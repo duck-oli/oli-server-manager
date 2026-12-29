@@ -243,7 +243,7 @@ fn main() {
         None
     };
     // A version that did not come up and could not be taken back then is now.
-    // The one before it is told nothing, nor does it wait while it is tried out.
+    // Not while the version before still tries this one out: that one decides.
     let instance = match (instance, std::env::current_exe()) {
         (Some(guard), Ok(exe)) if !matches!(origin, Origin::Updated(_)) => {
             match update::take_back_late(&Places::of(&exe), Version::own(), guard) {

@@ -211,7 +211,7 @@ fn exchange_within(
     match became {
         Became::Up => tracing::info!(%version, "the new version is up"),
         Became::Slow => tracing::warn!(%version, "the new version says nothing"),
-        // Only said by what follows.
+        // Found out below, and said there.
         Became::Stuck => {}
         Became::TakenBack => {
             tracing::error!(%version, "the new version did not come up and is taken back");
