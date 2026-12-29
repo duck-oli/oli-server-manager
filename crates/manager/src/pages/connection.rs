@@ -25,7 +25,7 @@ use mcsm_core::run::RunState;
 use mcsm_ui::{
     BtnStyle, IconName, button, card, toast,
     tokens::{StyledText as _, color, size, text},
-    with_margin_scrollbar,
+    turning, with_margin_scrollbar,
 };
 
 use crate::{
@@ -354,13 +354,24 @@ impl ConnectionPage {
     }
 }
 
+/// Where the page waits for its first reading.
+fn waiting() -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(turning("reach-reading", "연결을 확인하는 중"))
+        .into_any_element()
+}
+
 impl Render for ConnectionPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(server) = self.server.clone() else {
             return div().into_any_element();
         };
         let connection = match &self.read {
-            None => return div().into_any_element(),
+            None => return waiting(),
             Some(Err(notice)) => return self.cannot_read(notice.clone(), cx),
             Some(Ok(connection)) => connection.clone(),
         };

@@ -14,8 +14,10 @@
 //!
 //! These are on the page of performance: `--demo started`, whose server was
 //! started half a minute ago; `--demo pointed`, where the mouse is on the curve of
-//! the CPU; and `--demo live-1s` and `--demo live-5s`, whose server is read anew
-//! each second or each five seconds.
+//! the CPU; and `--demo live-0.5s`, `-1s`, `-2s` and `-5s`, whose server has been
+//! read at that pace for half an hour and goes on to be, and `--demo live-mixed`,
+//! where the pace was changed twice in that time. `--demo live-overview-1s` and so on
+//! are the same on the overview.
 //!
 //! `--demo many` has thirty servers in folders, and `--demo many-menu`,
 //! `many-rail-menu`, `many-rename`, `many-rail-rename` and `many-delete` show
@@ -128,6 +130,7 @@ use mcsm_core::{
     reach::{Answer, Astray, Held, Holder, News, OwnPort, PortKey, Proto, Wall},
     rights::{Need, Never, Use},
     run::RunState,
+    store::Pace,
     update::Places,
 };
 use mcsm_link::Place;
@@ -342,6 +345,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "overdue" => DemoBackend::overdue_mockup(),
         "stopped" => DemoBackend::stopped_mockup(),
         "started" => DemoBackend::started_mockup(),
+        _ if variant.starts_with("live-") => DemoBackend::read_mockup(&live_paces(variant)),
         "crashed" => DemoBackend::crashed_mockup(),
         "left" => DemoBackend::left_mockup(),
         "unsupported" => DemoBackend::unsupported_mockup(),
@@ -593,13 +597,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     };
     let backend = Rc::new(backend);
     // How long there is between two readings of a server that is read anew.
-    let pace = match variant {
-        "live-1s" => Some(1),
-        "live-5s" => Some(5),
-        _ => None,
-    };
+    let pace = live_paces(variant).last().map(|pace| pace.interval());
     let pointed = variant == "pointed";
-    let performance = pace.is_some() || pointed || variant == "started";
+    let performance =
+        (pace.is_some() && !variant.contains("overview")) || pointed || variant == "started";
     let moves = match variant {
         "motion-kind" => Some(Moves::Kind),
         "motion-mode" => Some(Moves::Mode),
@@ -616,13 +617,17 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if let Some(pace) = pace {
             cx.spawn(async move |cx| {
-                let mut reading = 0u32;
+                let mut reading = 10_000u32;
                 loop {
-                    let wait = Duration::from_secs(pace.into());
-                    cx.background_executor().timer(wait).await;
+                    let is_seen = read.seen().as_deref() == Some("oak");
+                    let pace = if is_seen {
+                        pace
+                    } else {
+                        Pace::UNSEEN.interval()
+                    };
+                    cx.background_executor().timer(pace).await;
                     reading = reading.wrapping_add(1);
-                    // A step of the history is ten seconds.
-                    read.read_again("oak", reading, reading.is_multiple_of(10 / pace));
+                    read.read_again("oak", reading, pace);
                 }
             })
             .detach();
@@ -1030,6 +1035,23 @@ fn keep_moving(moves: Moves, model: &Entity<AppModel>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// How long there is between two readings of a `--demo live-*` variant, one after the
+/// other where that was changed.
+fn live_paces(variant: &str) -> Vec<Pace> {
+    let named = |pace: &str| {
+        let mut paces = Pace::ALL.into_iter();
+        paces.find(|of| format!("{}s", of.interval().as_secs_f32()) == pace)
+    };
+    match variant.strip_prefix("live-") {
+        Some("mixed") => ["5s", "0.5s", "1s"].into_iter().filter_map(named).collect(),
+        Some(pace) => {
+            let pace = pace.strip_prefix("overview-").unwrap_or(pace);
+            named(pace).into_iter().collect()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// Moves the pointer of the window, not that of the PC, onto the curve of the

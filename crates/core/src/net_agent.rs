@@ -25,7 +25,7 @@ use windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use crate::install::private;
-use crate::metrics::Net;
+use crate::metrics::{Net, NetRead};
 use crate::paths::{Paths, simplified};
 use crate::store::write_atomic;
 use crate::{APP_ID, Error, Result};
@@ -140,11 +140,6 @@ pub(crate) struct Counted {
 }
 
 impl Counted {
-    /// When it came.
-    pub(crate) fn at(&self) -> Instant {
-        self.at
-    }
-
     /// Takes the next sums. Nothing in a report ever gets less.
     fn next(last: Option<Counted>, at: Instant, total: Net, gaps: u64) -> Option<Counted> {
         let Some(last) = last.filter(|last| last.gaps <= gaps) else {
@@ -222,6 +217,27 @@ pub(crate) fn rate_since(
     let rate = rate((before.at, before.total), (newest.at, newest.total))?;
     *told = Some(newest);
     Some(rate)
+}
+
+/// What a reading knows of the network, by the newest report there is. `told` is as
+/// with `rate_since`.
+pub(crate) fn net_since(
+    told: &mut Option<Counted>,
+    newest: Option<Counted>,
+    now: Instant,
+) -> NetRead {
+    let before = *told;
+    match rate_since(told, newest, now) {
+        Some(rate) => NetRead::New(rate),
+        // The next report is to come yet.
+        None if before.is_some()
+            && *told == before
+            && newest.is_some_and(|newest| now.saturating_duration_since(newest.at) < SILENCE) =>
+        {
+            NetRead::Awaited
+        }
+        None => NetRead::Unknown,
+    }
 }
 
 /// Listens to the agent of one server, from its start to its end. Dropping it ends

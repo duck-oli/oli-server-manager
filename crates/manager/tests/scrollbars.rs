@@ -309,7 +309,8 @@ fn the_bar_of_a_job_and_of_its_record_stand_clear(cx: &mut TestAppContext) {
     run.click(cx, "설치 기록 보기");
     run.clear_bar(cx, "job-lines", &[color::MAIN, color::CARD]);
     run.sized(cx, 940., 360.);
-    run.clear_bar(cx, "job-view", &[color::MAIN]);
+    // It stands in the card, above the buttons.
+    run.clear_bar(cx, "job-view", &[color::CARD]);
 }
 
 #[gpui_kit::test]

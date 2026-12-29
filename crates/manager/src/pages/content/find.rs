@@ -19,7 +19,8 @@ use mcsm_core::content::{
     modrinth::{Found, Query, What},
 };
 use mcsm_ui::{
-    IconName, Surface, card, checkbox, focus_mark, icon, keyed_focus, segmented,
+    IconName, Rise as _, Surface, arriving_in, card, checkbox, focus_mark, icon, keyed_focus,
+    segmented,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_scrollbar,
 };
@@ -518,6 +519,9 @@ impl ContentPage {
                     }))
                     .child(sources),
             );
+        // What is below the head comes up when the other source is chosen.
+        let source = finding.curseforge;
+        let arrived = arriving_in("found-source", self.server.clone(), source, window, cx);
         if let Some((web, _)) = finding.web.as_ref().filter(|_| finding.curseforge) {
             return Some(
                 div()
@@ -526,9 +530,17 @@ impl ContentPage {
                     .flex()
                     .flex_col()
                     .child(header)
-                    // What is looked at of a file that came, with the way out.
-                    .child(self.putting_card(cx))
-                    .child(div().flex_1().min_h_0().child(web.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .risen(arrived, size::ARRIVE)
+                            // What is looked at of a file that came, with the way out.
+                            .child(self.putting_card(cx))
+                            .child(div().flex_1().min_h_0().child(web.clone())),
+                    )
                     .into_any_element(),
             );
         }
@@ -598,7 +610,7 @@ impl ContentPage {
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(body)
+                .child(body.risen(arrived, size::ARRIVE))
                 .into_any_element(),
         )
     }

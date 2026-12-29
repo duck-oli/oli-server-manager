@@ -79,41 +79,73 @@ pub enum CloseBehavior {
     StopServers,
 }
 
-/// How often the processor, memory and network of the servers are read. Written as
-/// its seconds; anything else that is found is the default.
+/// How often the processor, memory and network of the server that is looked at are
+/// read. Written as its seconds. Another number that is found is five seconds, which
+/// is what an earlier version made of it or, of its ten, the nearest there is;
+/// anything else is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Pace {
-    Second,
+    HalfSecond,
     #[default]
+    Second,
+    TwoSeconds,
     FiveSeconds,
-    TenSeconds,
 }
 
 impl Pace {
-    pub const ALL: [Pace; 3] = [Pace::Second, Pace::FiveSeconds, Pace::TenSeconds];
+    pub const ALL: [Pace; 4] = [
+        Pace::HalfSecond,
+        Pace::Second,
+        Pace::TwoSeconds,
+        Pace::FiveSeconds,
+    ];
+    /// That of the servers no one looks at.
+    pub const UNSEEN: Pace = Pace::FiveSeconds;
 
-    pub fn seconds(self) -> u64 {
-        match self {
-            Pace::Second => 1,
-            Pace::FiveSeconds => 5,
-            Pace::TenSeconds => 10,
-        }
+    pub fn interval(self) -> Duration {
+        Duration::from_millis(match self {
+            Pace::HalfSecond => 500,
+            Pace::Second => 1000,
+            Pace::TwoSeconds => 2000,
+            Pace::FiveSeconds => 5000,
+        })
+    }
+
+    /// How far back the curves reach at this pace: about as many readings at each, so
+    /// that a line is as calm.
+    pub const fn span(self) -> Duration {
+        let minutes = match self {
+            Pace::HalfSecond => 2,
+            Pace::Second => 5,
+            Pace::TwoSeconds => 10,
+            Pace::FiveSeconds => 30,
+        };
+        Duration::from_secs(minutes * 60)
     }
 }
 
 impl Serialize for Pace {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_u64(self.seconds())
+        let interval = self.interval();
+        // Earlier versions know whole numbers only, and take the others for their
+        // default.
+        if interval.subsec_millis() == 0 {
+            serializer.serialize_u64(interval.as_secs())
+        } else {
+            serializer.serialize_f64(interval.as_secs_f64())
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for Pace {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Pace, D::Error> {
-        let written = Value::deserialize(deserializer)?.as_u64();
+        let Some(written) = Value::deserialize(deserializer)?.as_f64() else {
+            return Ok(Pace::default());
+        };
         let chosen = Pace::ALL
             .into_iter()
-            .find(|pace| written == Some(pace.seconds()));
-        Ok(chosen.unwrap_or_default())
+            .find(|pace| written == pace.interval().as_secs_f64());
+        Ok(chosen.unwrap_or(Pace::FiveSeconds))
     }
 }
 
@@ -2332,25 +2364,29 @@ mod tests {
     }
 
     #[test]
-    fn the_pace_is_five_seconds_unless_one_of_three_is_written() {
+    fn the_pace_of_an_earlier_version_is_kept_as_far_as_there_is_one() {
         let (_tmp, paths) = sandbox();
         std::fs::create_dir_all(&paths.state).unwrap();
         let file = paths.state.join(SETTINGS_FILE);
         for (written, pace) in [
-            ("{}", Pace::FiveSeconds),
+            ("{}", Pace::Second),
+            (r#"{"look_seconds":0.5}"#, Pace::HalfSecond),
             (r#"{"look_seconds":1}"#, Pace::Second),
+            (r#"{"look_seconds":2}"#, Pace::TwoSeconds),
             (r#"{"look_seconds":5}"#, Pace::FiveSeconds),
-            (r#"{"look_seconds":10}"#, Pace::TenSeconds),
+            // A number was chosen, but none of the four.
+            (r#"{"look_seconds":10}"#, Pace::FiveSeconds),
             (r#"{"look_seconds":3}"#, Pace::FiveSeconds),
             (r#"{"look_seconds":0}"#, Pace::FiveSeconds),
             (r#"{"look_seconds":-1}"#, Pace::FiveSeconds),
             (r#"{"look_seconds":1.5}"#, Pace::FiveSeconds),
-            (r#"{"look_seconds":"1"}"#, Pace::FiveSeconds),
-            (r#"{"look_seconds":null}"#, Pace::FiveSeconds),
             (
                 r#"{"look_seconds":99999999999999999999}"#,
                 Pace::FiveSeconds,
             ),
+            // Nothing was.
+            (r#"{"look_seconds":"1"}"#, Pace::Second),
+            (r#"{"look_seconds":null}"#, Pace::Second),
         ] {
             std::fs::write(&file, written).unwrap();
             let store = Store::open(&paths).unwrap();
@@ -2362,13 +2398,13 @@ mod tests {
     fn a_chosen_pace_is_written_as_seconds_and_read_again() {
         let (_tmp, paths) = sandbox();
         let store = Store::open(&paths).unwrap();
-        for pace in Pace::ALL {
+        for (pace, seconds) in Pace::ALL.into_iter().zip(["0.5", "1", "2", "5"]) {
             let mut settings = store.settings();
             settings.look_pace = pace;
             store.save_settings(&settings).unwrap();
             let file = std::fs::read_to_string(paths.state.join(SETTINGS_FILE)).unwrap();
             let written: Value = serde_json::from_str(&file).unwrap();
-            assert_eq!(written["look_seconds"], pace.seconds(), "{file}");
+            assert_eq!(written["look_seconds"].to_string(), seconds, "{file}");
             let reopened = Store::open(&paths).unwrap().settings();
             assert_eq!(reopened.look_pace, pace);
         }

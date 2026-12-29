@@ -1,16 +1,21 @@
 //! One file per page. The shell draws the title and the server's buttons; the
 //! page draws what is below.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{Error, model::JavaVendor, rights::Need};
+use mcsm_core::{
+    Error,
+    metrics::{Overview, Reading, Usage},
+    model::JavaVendor,
+    rights::Need,
+};
 use mcsm_ui::{
-    BtnStyle, InputState, button, tip,
+    BtnStyle, CurvePoint, InputState, Past, Pointing, button, tip,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -235,6 +240,11 @@ impl Pages {
         self.content.read(cx).on_worlds(cx)
     }
 
+    /// Whether the page of backups has a blue button of its own.
+    pub(crate) fn backup_has_blue(&self, cx: &App) -> bool {
+        self.backup.read(cx).has_blue(cx)
+    }
+
     pub fn title(page: Page) -> &'static str {
         match page {
             Page::Overview => overview::TITLE,
@@ -301,6 +311,53 @@ pub(crate) fn said_of_locked(rights: Need, locked: &str) -> Option<SharedString>
             Some(format!("{} {}", why.what, why.fix).into())
         }
         Need::Nothing => Some(locked.to_string().into()),
+    }
+}
+
+/// The readings of a server as a curve of the last `span` shows them, of each what
+/// `value` tells. The points are those of the history, at the same places.
+pub(crate) fn past(
+    overview: &Overview,
+    span: Duration,
+    value: impl Fn(Usage) -> Option<f32>,
+) -> Past {
+    let point = |of: &Reading| CurvePoint {
+        at: of.at.as_secs_f64(),
+        value: value(of.usage),
+        after_gap: of.after_gap,
+    };
+    let now = overview.history_now;
+    // Until the next reading comes the last one stands.
+    let last = overview.history.last();
+    let held = last.filter(|last| overview.history_holds && last.at < now);
+    let held = held.map(|last| Reading {
+        at: now,
+        after_gap: false,
+        ..*last
+    });
+    let points = overview.history.iter().chain(&held).map(point);
+    Past::new(now.as_secs_f64(), span.as_secs_f64(), points)
+}
+
+/// When something was that is pointed at, or `None` if that is now.
+pub(crate) fn ago(at: Pointing) -> Option<String> {
+    let seconds = at.ago.round() as u32;
+    (seconds > 0).then(|| time_ago(seconds))
+}
+
+/// What is read of what a curve points at: `now` until it does, and then what
+/// `value` tells of the reading there.
+pub(crate) fn say_pointed(
+    at: Option<Pointing>,
+    now: &str,
+    value: impl Fn(usize) -> Option<String>,
+) -> SharedString {
+    match at.and_then(|at| Some((at, ago(at)?))) {
+        None => format!("지금, {now}").into(),
+        Some((at, ago)) => {
+            let value = at.point.and_then(value);
+            format!("{ago}, {}", value.as_deref().unwrap_or("값 없음")).into()
+        }
     }
 }
 

@@ -208,7 +208,6 @@ fn guide_row(
                 .test_support()
                 .flex_1()
                 .min_w_0()
-                .truncate()
                 .child(name.to_string()),
         )
         .child(div().flex_none().w(size::GUIDE_NUMBER).child(number))

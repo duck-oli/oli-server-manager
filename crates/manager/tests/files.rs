@@ -2245,3 +2245,187 @@ fn a_removal_is_undone_after_the_page_was_left(cx: &mut TestAppContext) {
     run.answer(cx, "되돌리기");
     assert!(run.there("config/paper-global.yml"));
 }
+
+#[gpui_kit::test]
+fn taken_names_and_folders_break_into_lines(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let names = [
+        "server-utility-plugin-with-a-very-long-shared-beginning-first.jar",
+        "server-utility-plugin-with-a-very-long-shared-beginning-second.jar",
+    ];
+    run.drop_files(cx, &names);
+    // Once more: now both are taken.
+    run.drop_files(cx, &names);
+    let (name, button) = run.step(cx, |window, _| {
+        let name = window.find(("files-line", 0usize)).bounds();
+        let button = window.find_by_label(&format!("둘 다 두기, {}", names[0]));
+        (name, button.bounds())
+    });
+    assert!(name.size.height > button.size.height, "{name:?}");
+    run.answer(cx, "취소");
+
+    let folder = "a-folder-with-a-very-long-name-where-the-first-copy-was-kept";
+    let first = format!(r"D:\{folder}-one\eula.txt");
+    let second = format!(r"D:\{folder}-two\eula.txt");
+    run.drop_paths(cx, &[&first, &second]);
+    let (from, one_line) = run.step(cx, |window, _| {
+        let from = window.find(("files-from", 0usize)).bounds();
+        (from, window.find(("files-line", 0usize)).bounds())
+    });
+    assert!(from.size.height > one_line.size.height, "{from:?}");
+}
+
+#[gpui_kit::test]
+fn the_taken_name_with_the_keyboard_is_in_sight(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let names: Vec<String> = (0..14).map(|ix| format!("copy-{ix:02}.txt")).collect();
+    let dropped: Vec<&str> = names.iter().map(String::as_str).collect();
+    run.drop_files(cx, &dropped);
+    run.drop_files(cx, &dropped);
+    let mut reached = 0;
+    for _ in 0..40 {
+        run.press(cx, "tab");
+        let seen = run.step(cx, |window, _| {
+            let list = window.find("taken").bounds();
+            names.iter().enumerate().find_map(|(ix, name)| {
+                let choice = window.find_by_label(&format!("둘 다 두기, {name}"));
+                (choice.focused() == Some(true)).then(|| (ix, list, choice.bounds()))
+            })
+        });
+        let Some((ix, list, choice)) = seen else {
+            continue;
+        };
+        assert!(
+            choice.top() >= list.top() && choice.bottom() <= list.bottom(),
+            "row {ix}: {choice:?} in {list:?}"
+        );
+        reached = reached.max(ix);
+    }
+    assert_eq!(reached, 13);
+}
+
+#[gpui_kit::test]
+fn the_editor_comes_up_and_so_does_the_folder_behind_it(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let top = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().top())
+    };
+    let listed = top(cx, "file-card");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(top(cx, "file-card"), listed, "what is there does not move");
+    // The list of another folder, and the line to type a name in, are there at
+    // once and in their place.
+    run.click(cx, "config");
+    assert_eq!(top(cx, "file-card"), listed);
+    run.click(cx, "이름으로 찾기");
+    assert_eq!(top(cx, "file-card"), listed);
+    run.click(cx, "찾기 닫기");
+    run.click(cx, "참나무 마을");
+
+    run.click(cx, "server.properties");
+    let first = top(cx, "editor-card");
+    run.later(cx, 300);
+    assert_eq!(
+        first,
+        top(cx, "editor-card") + mcsm_ui::tokens::size::ARRIVE
+    );
+    run.click(cx, "파일 닫기");
+    assert_eq!(top(cx, "file-card"), listed + mcsm_ui::tokens::size::ARRIVE);
+    run.later(cx, 300);
+    assert_eq!(top(cx, "file-card"), listed);
+}
+
+#[gpui_kit::test]
+fn the_word_of_files_going_in_comes_little_by_little(cx: &mut TestAppContext) {
+    let run = files(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let paths = ExternalPaths(vec![PathBuf::from(r"D:\받은 것\new.txt")].into());
+    let position = run.step(cx, |window, cx| {
+        let position = window.find_by_label("파일 목록").bounds().center();
+        let entered = FileDropEvent::Entered { position, paths };
+        window.dispatch_event(entered.to_platform_input(), cx);
+        position
+    });
+    // Before the folder has answered: the word is there, the buttons stay.
+    let (word, buttons) = run.step(cx, |window, cx| {
+        let before = window.find_by_label("새 폴더").bounds();
+        let submit = FileDropEvent::Submit { position };
+        window.dispatch_event(submit.to_platform_input(), cx);
+        window.render_frame(cx);
+        let word = window.find("importing").bounds().top();
+        (word, (before, window.find_by_label("새 폴더").bounds()))
+    });
+    assert_eq!(buttons.0, buttons.1);
+    let stands = run.step(cx, |window, _| window.find_by_label("새 폴더").bounds());
+    // Half of its own height below, where it opens from.
+    assert!(word >= stands.center().y - px(1.), "{word:?} {stands:?}");
+}
+
+#[gpui_kit::test]
+fn a_name_that_is_looked_for_first_says_that_it_is(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "이름으로 찾기");
+    assert!(!run.has(cx, "찾는 중"), "nothing is looked for yet");
+    run.type_text(cx, "paper");
+    assert!(run.has(cx, "찾는 중"));
+    run.later(cx, 500);
+    assert!(!run.has(cx, "찾는 중"));
+}
+
+#[gpui_kit::test]
+fn the_choice_with_the_keyboard_is_in_sight_in_a_line_taller_than_the_list(
+    cx: &mut TestAppContext,
+) {
+    let run = files(cx);
+    let shared = ["a-shared-folder-with-a-really-long-name-that-goes-on-and-on-and-on"; 30];
+    let shared = shared.join("\\");
+    let path = |first: &str| format!(r"D:\{first}\{shared}\eula.txt");
+    run.drop_paths(cx, &[&path("one"), &path("two")]);
+    let names = ["one", "two"].map(|first| format!("eula.txt, {first}\\{shared} 폴더"));
+    let mut reached = 0;
+    for _ in 0..12 {
+        run.press(cx, "tab");
+        let seen = run.step(cx, |window, _| {
+            let list = window.find("taken").bounds();
+            let from = window.find(("files-from", 0usize)).bounds();
+            assert!(from.size.height > list.size.height, "{from:?}");
+            names.iter().enumerate().find_map(|(ix, name)| {
+                let choice = window.find_by_label(&format!("둘 다 두기, {name}"));
+                (choice.focused() == Some(true)).then(|| (ix, list, choice.bounds()))
+            })
+        });
+        let Some((ix, list, choice)) = seen else {
+            continue;
+        };
+        assert!(
+            choice.top() >= list.top() && choice.bottom() <= list.bottom(),
+            "row {ix}: {choice:?} in {list:?}"
+        );
+        reached |= 1 << ix;
+    }
+    assert_eq!(reached, 3, "both lines were reached");
+}
+
+#[gpui_kit::test]
+fn a_search_that_was_broken_off_is_asked_again(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "이름으로 찾기");
+    run.type_text(cx, "paper");
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    run.later(cx, 500);
+    run.backend.mend_server(OAK);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    run.later(cx, 500);
+
+    assert!(!run.has(cx, "찾는 중"));
+    assert!(
+        run.file_calls()
+            .iter()
+            .any(|call| matches!(call, FileCall::Search(_))),
+        "{:?}",
+        run.file_calls()
+    );
+}

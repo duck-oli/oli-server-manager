@@ -1,9 +1,9 @@
-//! The overview of a server: the curve of the last ten minutes, the console with its
+//! The overview of a server: the curve of the last minutes, the console with its
 //! command line, who is on the server, and what to open after a crash.
 //!
 //! The page only reads [`AppModel`] and asks its backend.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point,
@@ -12,12 +12,12 @@ use gpui_kit::{
 };
 use mcsm_core::{
     content::ChangeId,
-    metrics::{MarkKind, Overview, STEP, Usage},
+    metrics::{MarkKind, Overview, Usage},
     run::RunState,
 };
 use mcsm_ui::{
     BtnStyle, CurveMark, Dot, FULL_AT, IconName, InputState, WARN_AT, button, card, icon_button,
-    reveal, segmented, status_dot,
+    recent, reveal, segmented, status_dot,
     tokens::{StyledText as _, color, motion, size, text},
     usage_curve,
 };
@@ -26,7 +26,7 @@ use crate::{
     app::{AppModel, Line, Page, PeopleDemo, ServerView},
     messages::{explain, kind_of},
     open::Place,
-    pages::{memory, people::menu as people_menu},
+    pages::{self, memory, people::menu as people_menu},
     shell::line,
 };
 
@@ -44,9 +44,6 @@ use players::Roster;
 
 pub const TITLE: &str = "현황";
 
-/// Steps of the curve, the last one is now.
-const STEPS: usize = 60;
-const LAST: usize = STEPS - 1;
 /// Stands where nothing was measured: no zero.
 const NOTHING: &str = "—";
 /// Stands where the value of a server that does not run would be.
@@ -107,17 +104,13 @@ fn gigabytes(mb: u32) -> f32 {
     mb as f32 / 1024.
 }
 
-fn ago(step: usize) -> String {
-    super::time_ago((LAST - step) as u32 * STEP.as_secs() as u32)
-}
-
 pub struct OverviewPage {
     model: Entity<AppModel>,
     /// The server the page shows.
     server: Option<String>,
     metric: Metric,
-    /// The step pointed at on the curve.
-    step: Option<usize>,
+    /// How many seconds ago the curve points at.
+    ago: Option<f64>,
     log: Log,
     command: Command,
     roster: Roster,
@@ -135,7 +128,7 @@ impl OverviewPage {
         let mut page = OverviewPage {
             server: None,
             metric: Metric::Cpu,
-            step: None,
+            ago: None,
             log: Log::new(cx),
             command: Command::new(window, cx),
             roster: Roster::new(cx),
@@ -165,7 +158,7 @@ impl OverviewPage {
         }
         // The curve is new when it is seen again, and nothing points at it.
         if other || !shown {
-            self.step = None;
+            self.ago = None;
         }
         let model = self.model.read(cx);
         let Some((item, view)) = model.selected().and_then(|item| Some((item, item.view()?)))
@@ -388,53 +381,54 @@ impl OverviewPage {
     ) -> impl IntoElement + use<> {
         let metric = self.metric;
         let given = view.memory_mb;
+        let recent = recent(view.span.as_secs_f64());
         let live = !view.state.is_off();
         let now = match view.overview.usage {
             _ if !live => OFF.to_string(),
             Some(usage) => metric.say(usage),
             None => NOTHING.to_string(),
         };
-        let history = view.overview.history;
-        let past = history.map(|usage| usage.map(|usage| metric.say(usage)));
-        let pointed = self.step.filter(|step| *step < LAST);
+        let past = pages::past(&view.overview, view.span, |usage| {
+            Some(metric.height(usage, given))
+        });
+        let history = view.overview.history.clone();
+        let say_at = move |point: usize| history.get(point).map(|of| metric.say(of.usage));
+        // Pointing at now is as pointing at nothing.
+        let pointed = self.ago.map(|ago| past.pointing(ago));
+        let pointed = pointed.and_then(|at| Some((at, pages::ago(at)?)));
         let (value, note) = match pointed {
-            Some(step) => (
-                past[step].clone().unwrap_or_else(|| NOTHING.to_string()),
-                ago(step),
+            Some((at, ago)) => (
+                at.point
+                    .and_then(&say_at)
+                    .unwrap_or_else(|| NOTHING.to_string()),
+                ago,
             ),
-            None => (now.clone(), "최근 10분".to_string()),
+            None => (now.clone(), recent.clone()),
         };
 
-        let values = history.map(|usage| usage.map(|usage| metric.height(usage, given)));
-        let highest = history
-            .iter()
-            .flatten()
+        let highest = view
+            .overview
+            .lately(view.span)
+            .map(|of| of.usage)
             .max_by(|a, b| {
                 let height = |usage: &Usage| metric.height(*usage, given);
                 height(a).total_cmp(&height(b))
             })
             .map_or_else(
                 || "기록 없음".to_string(),
-                |usage| format!("최고 {}", metric.say(*usage)),
+                |usage| format!("최고 {}", metric.say(usage)),
             );
-        let name = format!("{} 최근 10분, 지금 {now}, {highest}", metric.name());
-        let say = move |step: usize| -> SharedString {
-            if step >= LAST {
-                return format!("지금, {now}").into();
-            }
-            let value = past[step].as_deref().unwrap_or("값 없음");
-            format!("{}, {value}", ago(step)).into()
-        };
+        let name = format!("{} {recent}, 지금 {now}, {highest}", metric.name());
+        let say = move |at| pages::say_pointed(at, &now, &say_at);
+        let from = view.overview.history_now.saturating_sub(view.span);
         let marks: Vec<CurveMark> = view
             .overview
             .marks
             .iter()
-            .filter_map(|mark| {
-                let step = LAST.checked_sub(mark.steps_ago as usize)?;
-                Some(CurveMark {
-                    step,
-                    label: mark_label(&mark.kind).into(),
-                })
+            .filter(|mark| mark.at >= from)
+            .map(|mark| CurveMark {
+                at: mark.at.as_secs_f64(),
+                label: mark_label(&mark.kind).into(),
             })
             .collect();
         // The row for them is there also while there are none, so that nothing
@@ -444,19 +438,16 @@ impl OverviewPage {
         let page = cx.entity().downgrade();
         let curve = usage_curve(
             SharedString::from(format!("usage-{id}")),
-            values,
+            past,
             Some(metric.limit()),
             marks,
         )
         // Another metric and a new run are other curves, which are shown at once.
-        .moves(
-            format!("{}-{}", metric.name(), view.overview.history_run),
-            view.overview.history_step,
-        )
+        .moves(format!("{}-{}", metric.name(), view.overview.history_run))
         .walk(name, say)
-        .on_hover(move |step, _, cx| {
+        .on_hover(move |ago, _, cx| {
             let _ = page.update(cx, |page, cx| {
-                page.step = step;
+                page.ago = ago;
                 cx.notify();
             });
         });
@@ -515,14 +506,17 @@ impl OverviewPage {
 struct Reading {
     state: RunState,
     overview: Overview,
+    /// How far back the curve reaches.
+    span: Duration,
     memory_mb: u32,
 }
 
 impl Reading {
-    fn of(view: &ServerView) -> Reading {
+    fn of(view: &ServerView, span: Duration) -> Reading {
         Reading {
             state: view.state.clone(),
             overview: view.overview.clone(),
+            span,
             memory_mb: view.config.memory_mb,
         }
     }
@@ -530,7 +524,9 @@ impl Reading {
 
 impl Render for OverviewPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.model.read(cx).current().map(Reading::of);
+        let model = self.model.read(cx);
+        let span = model.span();
+        let view = model.current().map(|view| Reading::of(view, span));
         let (Some(id), Some(view)) = (self.server.clone(), view) else {
             return div().into_any_element();
         };
@@ -547,7 +543,7 @@ impl Render for OverviewPage {
         let crowded = banner.is_some() && short;
         let curve = if crowded {
             // One that is not there cannot say that it was left.
-            self.step = None;
+            self.ago = None;
             None
         } else {
             Some(self.curve_card(&id, &view, cx))

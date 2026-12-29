@@ -4,13 +4,17 @@
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{
-    AnyElement, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, base::ElementExt as _, div, prelude::FluentBuilder as _,
+    AnyElement, ClickEvent, ClipboardItem, Context, Entity, IntoElement, ParentElement as _,
+    SharedString, Styled as _, WeakEntity, Window, base::ElementExt as _, div,
+    prelude::FluentBuilder as _,
 };
-use mcsm_core::{reach::Wall, run::RunState};
+use mcsm_core::{
+    reach::{Wall, firewall::Asked},
+    run::RunState,
+};
 use mcsm_ui::{
     BtnStyle, IconName, button, card, icon, icon_button, keyed_focus, menu_entry, reveal,
-    reveal_drawn, status_dot,
+    status_dot,
     tokens::{StyledText as _, color, radius, size, text},
     turning,
 };
@@ -19,7 +23,12 @@ use super::{
     ConnectionPage,
     state::{HOME_MOVED, Headline, Now, ONLY_HERE},
 };
-use crate::{app::Page, backend::ConnectionChange, shell::line, win};
+use crate::{
+    app::{AppModel, Page},
+    backend::ConnectionChange,
+    shell::line,
+    win,
+};
 
 /// How long the button says that the address was copied.
 const SAID: Duration = Duration::from_secs(2);
@@ -35,6 +44,127 @@ enum Found {
     Wrong,
     /// It cannot be told.
     Unsure,
+}
+
+/// What may be in the way, as it is said; it goes on saying it while it closes.
+#[derive(Clone)]
+struct Why {
+    server: String,
+    only_here: bool,
+    answers: bool,
+    asked: Option<Asked>,
+    wall: Option<Wall>,
+    allowing: bool,
+    any_allowing: bool,
+    router: Option<String>,
+}
+
+/// The lines of what may be in the way.
+fn why_rows(
+    said: Why,
+    page: WeakEntity<ConnectionPage>,
+    model: Entity<AppModel>,
+) -> impl IntoElement + use<> {
+    let settings = || {
+        let model = model.clone();
+        button("reach-settings", "설정 열기", BtnStyle::Secondary)
+            .compact()
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.open(Page::Settings, cx));
+            })
+            .into_any_element()
+    };
+    let (found, words, action) = if said.only_here {
+        (Found::Wrong, ONLY_HERE, Some(settings()))
+    } else if !said.answers {
+        (Found::Wrong, NO_STATUS, Some(settings()))
+    } else {
+        (Found::Fine, "켜져 있습니다", None)
+    };
+    let server_row = why("reach-why-server", found, "서버", words, action);
+    let server = said.server.clone();
+    let firewall = firewall_row(&said, page.clone());
+
+    let router = reveal(
+        format!("reach-why-router-{server}"),
+        said.router,
+        move |words, _, _| {
+            let page = page.clone();
+            let guide = button("reach-why-guide", "여는 방법", BtnStyle::Secondary)
+                .compact()
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    let _ = page.update(cx, |page, cx| page.open_guide(window, cx));
+                })
+                .into_any_element();
+            why(
+                "reach-why-router",
+                Found::Wrong,
+                "공유기",
+                words,
+                Some(guide),
+            )
+        },
+    )
+    .gap(size::WHY_GAP);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(size::WHY_GAP)
+        .mt(size::WHY_ABOVE)
+        .child(server_row)
+        .child(firewall)
+        .child(router)
+}
+
+fn firewall_row(said: &Why, page: WeakEntity<ConnectionPage>) -> AnyElement {
+    const NAME: &str = "Windows 방화벽";
+    let (found, words) = match said.wall {
+        _ if said.asked.is_none() => (Found::Unsure, "Java를 찾을 수 없습니다"),
+        None => (Found::Unsure, "확인하는 중"),
+        Some(Wall::Open) => (Found::Fine, "허용되어 있습니다"),
+        Some(Wall::Blocked { .. }) => (Found::Wrong, "막고 있습니다"),
+        Some(Wall::Unknown) => (Found::Unsure, "알 수 없습니다"),
+    };
+    let by_rule = said.wall == Some(Wall::Blocked { by_rule: true });
+    let offers = matches!(said.wall, Some(Wall::Blocked { .. } | Wall::Unknown));
+    let (allowing, any) = (said.allowing, said.any_allowing);
+    let action = said
+        .asked
+        .clone()
+        .filter(|_| offers || allowing)
+        .map(|asked| {
+            let id = said.server.clone();
+            let label = match allowing {
+                true => "허용하는 중",
+                false => "허용하기",
+            };
+            let allow = button("reach-allow", label, BtnStyle::Secondary)
+                .compact()
+                .disabled(any)
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    let asked = asked.clone();
+                    let _ = page.update(cx, |page, cx| {
+                        if by_rule {
+                            page.ask_to_switch_off(&id, asked, window, cx);
+                        } else {
+                            let owner = win::own_window();
+                            page.model.update(cx, |model, cx| {
+                                model.allow_in_firewall(&id, asked, false, owner, cx);
+                            });
+                        }
+                    });
+                });
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(size::CHIP_GAP)
+                .children(allowing.then(|| turning("reach-turning", ASKED)))
+                .child(allow)
+                .into_any_element()
+        });
+    why("reach-why-wall", found, NAME, words, action)
 }
 
 /// A line of what may be in the way.
@@ -260,7 +390,20 @@ impl ConnectionPage {
             },
         );
 
-        let rows = now.shows_why().then(|| self.why_rows(now, &server, cx));
+        let rows = now.shows_why().then(|| {
+            let model = self.model.read(cx);
+            Why {
+                server: server.clone(),
+                only_here: now.connection.says.only_here,
+                answers: now.connection.says.answers,
+                asked: now.connection.asked.clone(),
+                wall: now.connection.wall,
+                allowing: model.reach_allowing(&server),
+                any_allowing: model.reach_any_allowing(),
+                router: now.router(),
+            }
+        });
+        let (page, model) = (cx.entity().downgrade(), self.model.clone());
 
         card()
             .flex_none()
@@ -286,103 +429,12 @@ impl ConnectionPage {
             .child(said)
             .children(notes)
             .child(anyone)
-            .child(reveal_drawn(format!("reach-why-{server}"), rows))
+            .child(reveal(
+                format!("reach-why-{server}"),
+                rows,
+                move |rows, _, _| why_rows(rows, page, model),
+            ))
             .into_any_element()
-    }
-
-    fn why_rows(&self, now: &Now<'_>, server: &str, cx: &mut Context<Self>) -> AnyElement {
-        let says = now.connection.says;
-        let settings = || {
-            let model = self.model.clone();
-            button("reach-settings", "설정 열기", BtnStyle::Secondary)
-                .compact()
-                .on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| model.open(Page::Settings, cx));
-                })
-                .into_any_element()
-        };
-        let (found, said, action) = if says.only_here {
-            (Found::Wrong, ONLY_HERE, Some(settings()))
-        } else if !says.answers {
-            (Found::Wrong, NO_STATUS, Some(settings()))
-        } else {
-            (Found::Fine, "켜져 있습니다", None)
-        };
-        let server_row = why("reach-why-server", found, "서버", said, action);
-
-        let router = now.router().map(|said| {
-            let guide = button("reach-why-guide", "여는 방법", BtnStyle::Secondary)
-                .compact()
-                .on_click(cx.listener(|page, _: &ClickEvent, window, cx| {
-                    page.open_guide(window, cx);
-                }))
-                .into_any_element();
-            why(
-                "reach-why-router",
-                Found::Wrong,
-                "공유기",
-                said,
-                Some(guide),
-            )
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(size::WHY_GAP)
-            .mt(size::WHY_ABOVE)
-            .child(server_row)
-            .child(self.firewall_row(now, server, cx))
-            .children(router)
-            .into_any_element()
-    }
-
-    fn firewall_row(&self, now: &Now<'_>, server: &str, cx: &mut Context<Self>) -> AnyElement {
-        const NAME: &str = "Windows 방화벽";
-        let connection = now.connection;
-        let (found, said) = match connection.wall {
-            _ if connection.asked.is_none() => (Found::Unsure, "Java를 찾을 수 없습니다"),
-            None => (Found::Unsure, "확인하는 중"),
-            Some(Wall::Open) => (Found::Fine, "허용되어 있습니다"),
-            Some(Wall::Blocked { .. }) => (Found::Wrong, "막고 있습니다"),
-            Some(Wall::Unknown) => (Found::Unsure, "알 수 없습니다"),
-        };
-        let by_rule = connection.wall == Some(Wall::Blocked { by_rule: true });
-        let offers = matches!(connection.wall, Some(Wall::Blocked { .. } | Wall::Unknown));
-        let asked = connection.asked.clone();
-        let model = self.model.read(cx);
-        let allowing = model.reach_allowing(server);
-        let any = model.reach_any_allowing();
-        let action = asked.filter(|_| offers || allowing).map(|asked| {
-            let id = server.to_string();
-            let label = match allowing {
-                true => "허용하는 중",
-                false => "허용하기",
-            };
-            let allow = button("reach-allow", label, BtnStyle::Secondary)
-                .compact()
-                .disabled(any)
-                .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
-                    let asked = asked.clone();
-                    if by_rule {
-                        page.ask_to_switch_off(&id, asked, window, cx);
-                    } else {
-                        let owner = win::own_window();
-                        page.model.update(cx, |model, cx| {
-                            model.allow_in_firewall(&id, asked, false, owner, cx);
-                        });
-                    }
-                }));
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(size::CHIP_GAP)
-                .children(allowing.then(|| turning("reach-turning", ASKED)))
-                .child(allow)
-                .into_any_element()
-        });
-        why("reach-why-wall", found, NAME, said, action)
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {

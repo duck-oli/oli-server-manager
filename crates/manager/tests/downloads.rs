@@ -195,3 +195,104 @@ fn the_ring_of_a_download_and_a_dot_are_never_there_together(cx: &mut TestAppCon
         assert_eq!(dot.size, news.size, "failed: {failed}");
     }
 }
+
+/// The window with its list of downloads open, holding `jobs`.
+fn with_list(cx: &mut TestAppContext, jobs: Vec<JobView>) -> (Rc<DemoBackend>, AnyWindowHandle) {
+    cx.update(mcsm_ui::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let backend = Rc::new(DemoBackend::new().with_server("oak", "참나무 마을"));
+    let model = cx.update(|cx| {
+        let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        open_main_window(&model, cx);
+        model
+    });
+    cx.run_until_parked();
+    let window = cx.read(|cx| model.read(cx).window()).unwrap();
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    backend.set_jobs(jobs);
+    cx.run_until_parked();
+    drawn(cx, window, |window, cx| window.click("downloads", cx));
+    (backend, window)
+}
+
+/// Runs `f` on a freshly drawn frame, then lets deferred work finish.
+fn drawn<R>(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    f: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    let result = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    result
+}
+
+#[gpui_kit::test]
+fn the_keyboard_brings_the_download_it_is_on_into_sight(cx: &mut TestAppContext) {
+    let failed = || JobState::Failed(Arc::new(Error::Cancelled));
+    let jobs = (1..=12).map(|id| job(id, failed())).collect();
+    let (_, window) = with_list(cx, jobs);
+    let names: Vec<String> = (1..=12).map(|id| format!("서버 {id} 다시 시도")).collect();
+    let mut reached = 0;
+    for key in ["tab", "shift-tab"] {
+        for _ in 0..20 {
+            drawn(cx, window, |window, cx| window.press(key, cx));
+            drawn(cx, window, |window, _| {
+                let at = names.iter().find(|name| {
+                    let found = window.try_find_by_label(name.as_str());
+                    found.is_some_and(|found| found.focused() == Some(true))
+                });
+                if let Some(name) = at {
+                    reached += 1;
+                    let view = window.find("download-entries").bounds();
+                    let at = window.find_by_label(name.as_str()).bounds();
+                    assert!(
+                        at.top() >= view.top() && at.bottom() <= view.bottom(),
+                        "{key}: {name}: {at:?} in {view:?}"
+                    );
+                }
+            });
+        }
+    }
+    assert!(reached >= 20, "{reached}");
+}
+
+/// Whether the full part of the bar of this id is painted as it is, not faded.
+fn stands(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
+    drawn(cx, window, |window, _| {
+        let bar = Background::from(color::BAR);
+        let scale = window.scale_factor();
+        let at = window.find(id).bounds();
+        window.painted_quads().iter().any(|quad| {
+            let quad_at = quad.bounds.map(|part| px(part.0 / scale));
+            quad.background == bar && at.contains(&quad_at.center())
+        })
+    })
+}
+
+#[gpui_kit::test]
+fn a_new_download_fades_into_the_open_list(cx: &mut TestAppContext) {
+    let (backend, window) = with_list(cx, vec![job(1, JobState::Active)]);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let passes = |cx: &mut TestAppContext, ms| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    passes(cx, 300);
+    assert!(stands(cx, window, "bar-1"));
+    backend.set_jobs(vec![job(1, JobState::Active), job(2, JobState::Active)]);
+    cx.run_until_parked();
+    passes(cx, 40);
+    assert!(!stands(cx, window, "bar-2"), "the new one is on its way");
+    assert!(stands(cx, window, "bar-1"), "the one that was there stands");
+    passes(cx, 300);
+    assert!(stands(cx, window, "bar-2"));
+}

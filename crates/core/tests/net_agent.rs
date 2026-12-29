@@ -421,8 +421,8 @@ async fn what_a_server_sends_is_shown_while_it_runs() {
     // Nothing of it is there for the next run, whoever still sends: its history
     // begins anew too.
     let sent = |now: &mcsm_core::metrics::Overview| {
-        let mut steps = now.history.iter().flatten();
-        steps.any(|usage| usage.net.is_some_and(|net| net.up > 0))
+        let mut nets = now.history.iter().filter_map(|of| of.usage.net);
+        nets.any(|net| net.up > 0)
     };
     assert!(sent(&seen));
     world.supervisor.stop("a").await.unwrap();
