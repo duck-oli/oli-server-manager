@@ -12,7 +12,7 @@ use super::*;
 pub const KEPT_DIR: &str = "kept-files";
 
 /// Under this the record of the contents notes which folder it is.
-const NOTED: &str = "kept_dir";
+pub(super) const NOTED: &str = "kept_dir";
 
 /// How many kept files are named at most.
 const MAX_KEPT: usize = 10_000;
@@ -113,8 +113,13 @@ fn files_below(folder: &Path, limit: usize) -> Vec<String> {
 /// Fails, and sends nothing away, if the folder that is listed is not that
 /// server's by now: it is held as that server's until all is done.
 /// Nothing is sent away of a server of which no such folder is noted.
+///
+/// Once the folder is sent away, or is not there any more, it is noted no
+/// longer, which is written before this returns: what has that name later
+/// is the user's. If that cannot be written it fails, and the next try
+/// takes the note away.
 pub fn forget_kept_settings(ctx: &CoreCtx, id: &str) -> Result<()> {
-    let Some(name) = noted(&ctx.contents.record_now(id)) else {
+    let Some(name) = noted(&ctx.contents.record_read(id)?) else {
         return Ok(());
     };
     ctx.store.with_server(id, |server| {
@@ -122,7 +127,8 @@ pub fn forget_kept_settings(ctx: &CoreCtx, id: &str) -> Result<()> {
         forget_kept_with(&kept, &|folder| {
             trash::delete(folder).map_err(|error| io::Error::other(error.to_string()))
         })
-    })
+    })?;
+    ctx.contents.forget_noted(id, NOTED)
 }
 
 fn forget_kept_with(kept: &Path, recycle: &dyn Fn(&Path) -> io::Result<()>) -> Result<()> {

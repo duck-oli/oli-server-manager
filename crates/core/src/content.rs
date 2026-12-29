@@ -488,6 +488,9 @@ struct Held {
 struct Memory {
     /// Read when first needed. It counts even where it cannot be written.
     record: Option<Record>,
+    /// In the place of a record that cannot be read just now: nothing of
+    /// it is kept or written.
+    blank: Record,
     /// What the files say of themselves, by id, size and time of writing.
     facts: HashMap<String, (u64, i64, Facts)>,
     newer: HashMap<(Kind, Sha512), Offer>,
@@ -763,13 +766,7 @@ impl Contents {
             let said = note.and_then(|note| note.record);
             let now = |server: &crate::model::Server| {
                 // What cannot be read just now is not taken for nothing.
-                let known = lock(&self.held(id).memory).record.is_some();
-                let written = self.record_file(id).filter(|_| !known);
-                match written.map(|file| read_json::<Record>(&file)) {
-                    Some(Err(error)) if !matches!(error, Error::Json { .. }) => return Err(error),
-                    _ => {}
-                }
-                let now = self.record_now(id);
+                let now = self.record_read(id)?;
                 Ok(crate::packs::claiming_what_is_there(now, &server.dir))
             };
             let mut record = match said.filter(|_| came == Some(true)) {
@@ -830,24 +827,76 @@ impl Contents {
         is_file_name(&name).then(|| self.state.join("content").join(name))
     }
 
-    /// The record of the server, read if it is not in memory yet. One that cannot
-    /// be read is begun anew.
+    /// The record of the server as it is written, by the one read there is
+    /// of it. One that says what nothing writes is begun anew. One that
+    /// cannot be read just now is an error, and nothing is taken for it.
+    fn load(&self, id: &str) -> crate::Result<Record> {
+        match self.record_file(id).map(|file| read_json(&file)) {
+            Some(Ok(Some(record))) => Ok(record),
+            None | Some(Ok(None)) => Ok(Record::default()),
+            Some(Err(error @ Error::Json { .. })) => {
+                let why = kind_of(&error);
+                tracing::warn!(
+                    server = id,
+                    "the record of content is begun anew, the old one is {why}"
+                );
+                Ok(Record::default())
+            }
+            Some(Err(error)) => Err(error),
+        }
+    }
+
+    /// The record of the server, read if it is not in memory yet, or the
+    /// reason why it cannot be read just now.
+    pub(crate) fn record_read(&self, id: &str) -> crate::Result<Record> {
+        let held = self.held(id);
+        let mut memory = lock(&held.memory);
+        if memory.record.is_none() {
+            memory.record = Some(self.load(id)?);
+        }
+        Ok(memory.record.clone().unwrap_or_default())
+    }
+
+    /// The record of the server, read if it is not in memory yet. While it
+    /// cannot be read, an empty one stands in for it that is not kept.
     fn record<'a>(&self, id: &str, memory: &'a mut Memory) -> &'a mut Record {
-        memory.record.get_or_insert_with(|| {
-            let read = self.record_file(id).map(|file| read_json(&file));
-            match read {
-                Some(Ok(Some(record))) => record,
-                None | Some(Ok(None)) => Record::default(),
-                Some(Err(error)) => {
+        if memory.record.is_none() {
+            match self.load(id) {
+                Ok(record) => memory.record = Some(record),
+                Err(error) => {
                     let why = kind_of(&error);
-                    tracing::warn!(
-                        server = id,
-                        "the record of content is begun anew, the old one is {why}"
-                    );
-                    Record::default()
+                    tracing::warn!(server = id, "the record of content is not read: {why}");
+                    memory.blank = Record::default();
+                    return &mut memory.blank;
                 }
             }
-        })
+        }
+        memory.record.get_or_insert_with(Record::default)
+    }
+
+    /// Takes away what the record of a server keeps under `key` beside its
+    /// own fields: written when this returns, or as it was.
+    pub(crate) fn forget_noted(&self, id: &str, key: &str) -> crate::Result<()> {
+        let held = self.held(id);
+        let was = {
+            let mut memory = lock(&held.memory);
+            if memory.record.is_none() {
+                memory.record = Some(self.load(id)?);
+            }
+            let record = memory.record.as_mut();
+            record.and_then(|record| record.later.remove(key))
+        };
+        let Some(was) = was else {
+            return Ok(());
+        };
+        let written = self.try_save(id, &held);
+        if written.is_err() {
+            let mut memory = lock(&held.memory);
+            if let Some(record) = memory.record.as_mut() {
+                record.later.insert(key.to_string(), was);
+            }
+        }
+        written.map(drop)
     }
 
     /// Writes the record as it is in memory now, and tells whether it is

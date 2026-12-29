@@ -540,9 +540,10 @@ fn pack_server(
     }
     // What the user has under the name of what the app notes is theirs, and
     // goes in as any other: then nothing that is noted goes with it.
+    // So is a link of that name, which is not followed and not taken.
     let is_theirs = |path: &String| is_below(&path.to_lowercase(), CARRIED);
-    let theirs =
-        dirs.iter().chain(packing.put.keys()).any(is_theirs) || left.names.iter().any(is_theirs);
+    let there = dirs.iter().chain(packing.put.keys()).chain(&links);
+    let theirs = there.chain(&left.names).any(is_theirs);
     if let Some(carried) = carried.filter(|_| !theirs) {
         packing.add(CARRIED, carried, about.at)?;
         about.carried = true;

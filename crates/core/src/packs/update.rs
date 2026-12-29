@@ -381,6 +381,9 @@ impl Backups {
 /// the pack brought it, on or off: after a whole backup that carried nothing
 /// of what was noted, what is on the disk is the user's in doubt.
 pub(crate) fn claiming_what_is_there(mut record: Record, dir: &Path) -> Record {
+    // Nor is a folder there the one of the kept files by what was noted of
+    // another moment.
+    record.later.remove(kept::NOTED);
     let Some(mut note) = pack_of(&record) else {
         return record;
     };

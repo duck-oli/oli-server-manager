@@ -4714,6 +4714,13 @@ mod updating {
             matches!(refused, Err(Error::PackUnsettled(_))),
             "{refused:?}"
         );
+        // Nor does a look at the kept files meanwhile make it nothing.
+        assert_eq!(kept_settings(&anew.ctx, &id), [""; 0]);
+        let refused = start().await;
+        assert!(
+            matches!(refused, Err(Error::PackUnsettled(_))),
+            "{refused:?}"
+        );
         *handle.lock().unwrap() = None;
         start().await.unwrap();
         assert_eq!(anew.noted(&id)["number"], "2.0.0");
@@ -4956,6 +4963,141 @@ mod updating {
         let refused = forget_kept_settings(&world.ctx, &id);
         assert!(matches!(refused, Err(Error::OtherServer(_))), "{refused:?}");
         assert_eq!(read(&dir, "kept-files-3/1.0.0/config/a.toml"), "mine");
+    }
+
+    /// A pack whose one file of settings says `a`.
+    fn pack_with(number: &str, a: &'static [u8]) -> Vec<u8> {
+        mrpack(
+            &index_of(number, Vec::new()),
+            &[("overrides/config/a.toml", a)],
+        )
+    }
+
+    /// What the record of the contents notes as the folder of kept files.
+    fn noted_folder(world: &World, id: &str) -> Value {
+        let record = std::fs::read(record_file(world, id)).unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        record["kept_dir"].clone()
+    }
+
+    #[tokio::test]
+    async fn kept_files_that_were_let_go_of_are_noted_no_longer() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&pack_with("1.0.0", b"of 1")).await;
+        write(&dir, "config/a.toml", b"mine");
+        world
+            .update(&id, &pack_with("2.0.0", b"of 2"))
+            .await
+            .unwrap();
+        assert_eq!(kept_settings(&world.ctx, &id), ["1.0.0/config/a.toml"]);
+        assert_eq!(noted_folder(&world, &id), "kept-files");
+
+        // The folder is gone by the time it is let go of, and that it is
+        // noted no longer cannot be written: that is told, and the next
+        // try takes the note away.
+        std::fs::remove_dir_all(dir.join("kept-files")).unwrap();
+        let busy = held(&record_file(&world, &id));
+        let refused = forget_kept_settings(&world.ctx, &id);
+        assert!(refused.is_err(), "{refused:?}");
+        drop(busy);
+        assert_eq!(noted_folder(&world, &id), "kept-files");
+        forget_kept_settings(&world.ctx, &id).unwrap();
+        assert_eq!(noted_folder(&world, &id), Value::Null);
+
+        // A folder that the user makes under that name later is theirs:
+        // not listed, not sent away, and an update keeps beside it.
+        write(&dir, "kept-files/theirs.txt", b"theirs");
+        assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
+        forget_kept_settings(&world.ctx, &id).unwrap();
+        write(&dir, "config/a.toml", b"mine again");
+        world
+            .update(&id, &pack_with("3.0.0", b"of 3"))
+            .await
+            .unwrap();
+        assert_eq!(read(&dir, "kept-files-2/2.0.0/config/a.toml"), "mine again");
+        assert_eq!(
+            places(&files_in(&dir, &["kept-files"])),
+            ["kept-files/theirs.txt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backup_that_says_nothing_of_the_contents_brings_no_folder_of_kept_files() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&pack_with("1.0.0", b"of 1")).await;
+        // A folder of the user's of that name is in the backup, which holds
+        // nothing of what was noted.
+        write(&dir, "kept-files/theirs.txt", b"theirs");
+        let earlier = world.backups.manual(&id, "").await.unwrap().info.id;
+        says(&world, &earlier, None);
+        std::fs::remove_dir_all(dir.join("kept-files")).unwrap();
+        write(&dir, "config/a.toml", b"mine");
+        world
+            .update(&id, &pack_with("2.0.0", b"of 2"))
+            .await
+            .unwrap();
+        assert_eq!(noted_folder(&world, &id), "kept-files");
+
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, &earlier, What::Whole, true);
+        put_back.await.unwrap();
+        // The folder that came is not the one that was noted of another
+        // moment.
+        assert_eq!(read(&dir, "kept-files/theirs.txt"), "theirs");
+        assert_eq!(noted_folder(&world, &id), Value::Null);
+        assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn what_is_kept_is_listed_again_once_the_record_can_be_read() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&pack_with("1.0.0", b"of 1")).await;
+        write(&dir, "config/a.toml", b"mine");
+        world
+            .update(&id, &pack_with("2.0.0", b"of 2"))
+            .await
+            .unwrap();
+
+        // An app that is started while something has the record open.
+        let busy = held(&record_file(&world, &id));
+        let anew = World::open(&world.root).await;
+        assert_eq!(kept_settings(&anew.ctx, &id), [""; 0]);
+        assert!(pack_about(&anew.ctx, &id).is_none());
+        drop(busy);
+        assert_eq!(kept_settings(&anew.ctx, &id), ["1.0.0/config/a.toml"]);
+        assert_eq!(pack_about(&anew.ctx, &id).unwrap().number.unwrap(), "2.0.0");
+        anew.ctx.contents.list(&id, Kind::Mod).await.unwrap();
+        assert_eq!(anew.noted(&id)["number"], "2.0.0");
+        assert_eq!(noted_folder(&anew, &id), "kept-files");
+    }
+
+    #[tokio::test]
+    async fn a_link_under_the_name_of_what_is_noted_is_the_users() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let elsewhere = world.root.join("elsewhere");
+        write(&elsewhere, "inside.txt", b"theirs");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(dir.join(".oli-contents.json"))
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let backup = world.backups.manual(&id, "").await.unwrap().info.id;
+        // Nothing goes in under that name: not ours, and not what the link
+        // leads to.
+        let file = std::fs::File::open(backup_file(&world, &backup)).unwrap();
+        let zip = zip::ZipArchive::new(file).unwrap();
+        let names: Vec<String> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        let of_it = |name: &String| name.to_lowercase().starts_with(".oli-contents.json");
+        assert_eq!(names.into_iter().filter(of_it).count(), 0);
+        std::fs::remove_dir(dir.join(".oli-contents.json")).unwrap();
     }
 
     #[tokio::test]
