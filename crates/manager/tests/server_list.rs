@@ -1158,7 +1158,7 @@ fn a_folder_is_renamed_and_undone_from_its_heading(cx: &mut TestAppContext) {
     };
 
     run.right_click(cx, "home-group-group-old");
-    assert!(run.has_label(cx, "폴더 풀기"));
+    assert!(run.has_label(cx, "폴더 삭제"));
     assert!(!run.has_label(cx, "삭제"));
     run.click(cx, "이름 바꾸기");
     assert_eq!(run.value(cx, "폴더 이름"), "지난 시즌");
@@ -1176,7 +1176,7 @@ fn a_folder_is_renamed_and_undone_from_its_heading(cx: &mut TestAppContext) {
     assert_eq!(folder().as_deref(), Some("올해"));
 
     run.right_click(cx, "home-group-group-old");
-    run.click(cx, "폴더 풀기");
+    run.click(cx, "폴더 삭제");
     assert_eq!(folder(), None);
     assert!(!run.has_group(cx, "group-old"));
     assert_eq!(run.layout_servers(cx), ["a", "b"]);
@@ -2497,7 +2497,7 @@ fn a_folder_tile_has_its_menu_and_the_field_of_its_name(cx: &mut TestAppContext)
 
     run.tab_to(cx, "옛 서버 폴더, 서버 2개, 켜짐 0");
     run.press(cx, "shift-f10");
-    run.click(cx, "폴더 풀기");
+    run.click(cx, "폴더 삭제");
     assert_eq!(run.shape(cx), "a b");
 }
 

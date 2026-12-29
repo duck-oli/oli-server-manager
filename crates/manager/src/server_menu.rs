@@ -320,7 +320,7 @@ pub fn group_menu(
     let (ungrouped, id) = (model.clone(), group.to_string());
     let ungroup = menu_entry(
         "menu-ungroup",
-        "폴더 풀기",
+        "폴더 삭제",
         IconName::Folder,
         move |_, cx| {
             ungrouped.update(cx, |model, cx| {
