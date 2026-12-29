@@ -257,37 +257,63 @@ fn is_seen(run: &Run, cx: &mut TestAppContext, name: &str) -> bool {
     of.center().y > area.top() && of.center().y < area.bottom()
 }
 
-#[gpui_kit::test]
-fn space_turns_nothing_that_is_not_seen(cx: &mut TestAppContext) {
-    let run = small(cx, "mine-many");
+/// Nothing of one's own, every line of the server a choice, and the keyboard at the lowest
+/// line that is seen whole with the list still at its top. Gives its name.
+fn at_the_lowest_line(run: &Run, cx: &mut TestAppContext) -> String {
     run.change(cx, |shown| {
         let of = shown.of.get_mut(&id("lab")).unwrap();
         Arc::make_mut(&mut of.mine).files.clear();
         let pack = Arc::make_mut(of.pack.as_mut().unwrap());
         pack.files.iter_mut().for_each(|file| file.must = false);
     });
-    tab_to(&run, cx, "모드 목록");
-    // To the lowest choice that is seen whole, with the list still at its top.
+    tab_to(run, cx, "모드 목록");
     let lowest = (1..20)
         .rev()
         .find(|at| {
             let name = format!("Mod {at}");
-            let area = of_id(&run, cx, "contents-area");
-            run.shows(cx, &name) && named(&run, cx, &name).bottom() <= area.bottom()
+            let area = of_id(run, cx, "contents-area");
+            run.shows(cx, &name) && named(run, cx, &name).bottom() <= area.bottom()
         })
         .unwrap();
-    let (name, turned) = (
-        format!("Mod {lowest}"),
-        format!("turn lab Mod {lowest}.jar false"),
-    );
     for _ in 1..lowest {
         run.press(cx, "down");
     }
-    // The first of one's own pushes it below, and the notice of it covers more.
+    format!("Mod {lowest}")
+}
+
+/// What comes in above, and the notice of it that makes the list lower, do not take the
+/// chosen line out of sight. One the friend had scrolled away stays away.
+#[gpui_kit::test]
+fn the_chosen_line_stays_in_sight_when_a_line_comes_in_above(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    let name = at_the_lowest_line(&run, cx);
     drop_on(&run, cx, "contents-area", &["new.jar"]);
     run.wait(cx, 300);
     run.step(cx, |_, _| ());
-    assert!(!is_seen(&run, cx, &name), "it went below");
+    let area = of_id(&run, cx, "contents-area");
+    let line = named(&run, cx, &name);
+    assert!(is_within(line, area), "{line:?} {area:?}");
+    run.asked();
+    run.press(cx, "space");
+    let turned = format!("turn lab {name}.jar false");
+    assert_eq!(run.asked(), [turned]);
+
+    let run = small(cx, "mine-many");
+    let name = at_the_lowest_line(&run, cx);
+    scroll(&run, cx, "contents-list", -5000.);
+    drop_on(&run, cx, "contents-area", &["new.jar"]);
+    run.wait(cx, 300);
+    run.step(cx, |_, _| ());
+    assert!(!is_seen(&run, cx, &name));
+}
+
+#[gpui_kit::test]
+fn space_turns_nothing_that_is_not_seen(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    let name = at_the_lowest_line(&run, cx);
+    let turned = format!("turn lab {name}.jar false");
+    scroll(&run, cx, "contents-list", -5000.);
+    assert!(!is_seen(&run, cx, &name));
     run.asked();
 
     run.press(cx, "space");
@@ -300,7 +326,7 @@ fn space_turns_nothing_that_is_not_seen(cx: &mut TestAppContext) {
     // Nor by its switch, once the wheel took it away.
     let switch = format!("{name} 켜기");
     tab_to(&run, cx, &switch);
-    scroll(&run, cx, "contents-list", 5000.);
+    scroll(&run, cx, "contents-list", -5000.);
     assert!(!is_seen(&run, cx, &name));
     run.asked();
     run.press(cx, "space");

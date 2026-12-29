@@ -1134,6 +1134,41 @@ async fn what_a_game_writes_over_a_cut_file_is_not_taken_for_the_friends_change(
 }
 
 #[tokio::test]
+async fn after_a_cut_file_the_packs_are_on_as_they_were_noted_before_it() {
+    const SIZE: &str = "1920x1080@60:24";
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    let list = pack(vec![
+        look(&world, "a.zip", b"a"),
+        look(&world, "b.zip", b"b"),
+    ]);
+    one.start(&list).await;
+    // The friend switches one off, and chooses a resolution.
+    one.changes("resourcePacks", r#"["file/a.zip"]"#);
+    one.changes("fullscreenResolution", SIZE);
+    ended(&world).await;
+    one.start(&list).await;
+    one.writes("version:3955\nfov:0");
+    ended(&world).await;
+    // The next game starts with the cut file, and writes its defaults whole.
+    one.start(&list).await;
+    one.writes("version:3955\nresourcePacks:[\"vanilla\"]\nincompatibleResourcePacks:[]\n");
+    ended(&world).await;
+
+    one.start(&list).await;
+
+    assert_eq!(one.packs(), strings(&["file/a.zip"]));
+    let anyway = one.list("incompatibleResourcePacks");
+    assert!(anyway.contains(&"file/a.zip".to_string()), "{anyway:?}");
+    assert_eq!(one.value("fullscreenResolution").unwrap(), SIZE);
+    // What is switched off after that stays so.
+    one.changes("resourcePacks", "[]");
+    ended(&world).await;
+    one.start(&list).await;
+    assert_eq!(one.packs(), strings(&[]));
+}
+
+#[tokio::test]
 async fn at_the_first_fitting_the_marker_is_never_newer_than_the_game() {
     // What the friend's own game names, the game of the server, and what is named there.
     let all: [(&str, &str, Option<&str>); 9] = [

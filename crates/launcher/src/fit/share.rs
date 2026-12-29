@@ -643,12 +643,17 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
     if let Some(started) = note.started.as_mut().filter(of_this) {
         started.torn = true;
     }
+    if let Some(done) = note.packs.as_mut().filter(|_| torn) {
+        done.was_cut(&game.folder);
+    }
     if let (Some(known), Some(mut text)) = (Version::of(version), read) {
         let writes = Writes::of(known, loader);
         let of_pack = pack.modpack.is_some();
         let before = text.bytes();
+        let done = note.packs.as_ref();
+        let mended = done.is_some_and(|done| done.put_back(&game.folder, &mut text));
         if let Some(shared) = read_shared(&game.state).filter(|_| !waits) {
-            let took_out = note.had && text.get(LEFT_OUT).is_none();
+            let took_out = note.had && !mended && text.get(LEFT_OUT).is_none();
             put(&shared, writes, of_pack, took_out, &mut text);
         }
         note.had |= text.get(LEFT_OUT).is_some();
@@ -657,6 +662,9 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
         let written = text.bytes() == before || lines::write(&options, &text);
         if written {
             note.packs = done.or(note.packs);
+            if let Some(done) = &mut note.packs {
+                done.note(&text);
+            }
         } else {
             tracing::warn!("the settings of a game are not written");
             text = Lines::of(&before);

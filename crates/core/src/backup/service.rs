@@ -1385,6 +1385,9 @@ impl Backups {
             .store
             .with_server(id, |server| self.make_home(server, to))?;
         let Some(from) = from else {
+            if self.ctx.plans.get(id)?.backup.dir.is_some() {
+                crate::packs::backups_stay_behind(&self.ctx.paths.state, id)?;
+            }
             self.move_in(id, plan, new)?;
             return Ok(());
         };

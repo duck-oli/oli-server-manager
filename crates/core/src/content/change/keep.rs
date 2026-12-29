@@ -11,28 +11,36 @@
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use windows_sys::Win32::Foundation::GENERIC_READ;
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
 
 use super::{Before, Fetch, KEPT_FOR, Thing, last_change};
+use crate::backup::place::Home;
 use crate::backup::world::path_of;
 use crate::content::list::{seconds, sha512_of};
-use crate::content::{Contents, OnBytes, Sha512, lock};
-use crate::files::handles::{failed, is_link, open_plain};
+use crate::content::{Contents, MAX_CARRIED, OnBytes, Sha512, kind_of, lock};
+use crate::files::handles::{self, failed, is_link, open_plain};
 use crate::friends::Friends;
 use crate::http::{Artifact, Hash};
+use crate::packs::{has_left_behind, players_dir, unless_coming};
 use crate::paths::is_file_name;
+use crate::plans::PlanStore;
+use crate::store::read_up_to;
 use crate::{Error, Result, places};
 
 impl Contents {
     /// Removes what was kept for thirty days: the files that others took the
     /// place of, and what the cache has that nothing used. Only what the app
-    /// put there, by its names, in folders that are no links. Once when the
-    /// app starts.
+    /// put there, by its names, in folders that are no links. The copies of
+    /// modpacks for friends that nothing can come back to go too, however old
+    /// they are. Once when the app starts.
     pub fn expire(&self) {
         let now = SystemTime::now();
         // What waits is not taken away from under it.
@@ -78,12 +86,82 @@ impl Contents {
             }
             self.forget_gone(&id, &old, now);
         }
+        for id in self.store.ids() {
+            if let Err(error) = self.drop_packs(&id) {
+                let why = kind_of(&error);
+                tracing::info!(server = id, "the copies of modpacks stay for now: {why}");
+            }
+        }
         // Nothing of a cache that is away.
         if let Ok(cache) = self.cache_dir()
             && is_plain(&cache, 1)
         {
             expire(&cache, Place::Cache);
         }
+    }
+
+    /// Removes the copies of modpacks for friends of a listed server that
+    /// neither what is noted of it nor one of its whole backups names. Those
+    /// that a friend is just being sent stay for the next time. Fails, and
+    /// removes none, where something that may name one cannot be read.
+    fn drop_packs(&self, id: &str) -> Result<()> {
+        let folder = players_dir(&self.state, id);
+        if !is_file_name(id) || !is_plain(&folder, OLD_DEPTH) || has_left_behind(&folder) {
+            return Ok(());
+        }
+        let names = own_files(&folder, Place::Kept).into_iter();
+        let names = names.filter_map(|file| file.file_name()?.to_str().map(str::to_string));
+        let mut spare: Vec<String> = names.filter(|name| name.len() == 128).collect();
+        self.keep_noted(id, &mut spare)?;
+        if spare.is_empty() {
+            return Ok(());
+        }
+        // Before what is noted is read for the last time: a backup that is put
+        // back meanwhile is noted by then.
+        if let Some(dir) = PlanStore::open(&self.paths).get(id)?.backup.dir {
+            let backups = Home::open(&dir, id)?.full_listing()?;
+            if backups.unreadable > 0 {
+                return Ok(());
+            }
+            for backup in backups.backups {
+                // Opened for each: who backs up waits for the folder.
+                let said = Home::open(&dir, id)?.full_carried(&backup.id)?;
+                if let Some(said) = said {
+                    keep_named(&mut spare, &said);
+                }
+            }
+        }
+        unless_coming(&folder, || {
+            self.keep_noted(id, &mut spare)?;
+            for name in &spare {
+                let _ = remove_unused(&folder.join(name));
+            }
+            Ok(())
+        })
+    }
+
+    /// Takes those out of `spare` that something noted of the server names. In
+    /// this order: what is noted moves from each to one after it.
+    fn keep_noted(&self, id: &str, spare: &mut Vec<String>) -> Result<()> {
+        let (content, undo) = (self.state.join("content"), self.state.join("undo"));
+        for file in [
+            content.join(format!("{id}.restored.json")),
+            undo.join(format!("{id}.next")),
+            undo.join(format!("{id}.json")),
+            content.join(format!("{id}.json")),
+        ] {
+            let bytes = match read_up_to(&file, 2 * MAX_CARRIED) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(failed(&file, error)),
+            };
+            // One that was cut short may have named any.
+            if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
+                return Err(failed(&file, ErrorKind::InvalidData.into()));
+            }
+            keep_named(spare, &bytes);
+        }
+        Ok(())
     }
 
     /// Drops what a server that was taken off the list left, if that was
@@ -284,8 +362,26 @@ pub(super) fn keep(root: &Path, was: &Thing, old: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Takes the hashes out of `spare` that are anywhere in `said`, so also where a
+/// later version of the app wrote them.
+fn keep_named(spare: &mut Vec<String>, said: &[u8]) {
+    let said = String::from_utf8_lossy(said);
+    spare.retain(|name| !said.contains(name.as_str()));
+}
+
+/// Deletes a file unless anybody has it open.
+fn remove_unused(file: &Path) -> Result<()> {
+    let held = OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(file);
+    handles::remove(held.map_err(|error| failed(file, error))?, file)
+}
+
 /// How many folders from `old` upwards are the app's own to make: `old`,
-/// that of the server, and `content`.
+/// that of the server, and `content`. The copies of modpacks are as deep, in
+/// `friends`.
 pub(super) const OLD_DEPTH: usize = 3;
 
 /// Whether `folder` is a folder and no link, and so are the `depth - 1`

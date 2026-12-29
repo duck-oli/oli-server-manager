@@ -1963,8 +1963,10 @@ pub(crate) fn copy_notes(state: &Path, from: &Copied, to: &Copied) -> Result<()>
 }
 
 /// Takes along the copy of the file of the server's modpack that is kept among
-/// the records, if one is: friends of the copy are sent it too. Without it
-/// they only take no settings from it.
+/// the records, if one is: friends of the copy are sent it too. It is the same
+/// file by a second name, where the drive has those: nothing ever writes into
+/// it, and it is there until the last name goes. Without it they only take no
+/// settings from it.
 fn copy_pack_file(state: &Path, record: &Record, from: &str, to: &str) {
     let pack = record.pack.clone();
     let pack: Option<PackNote> = pack.and_then(|pack| serde_json::from_value(pack).ok());
@@ -1977,8 +1979,10 @@ fn copy_pack_file(state: &Path, record: &Record, from: &str, to: &str) {
     let had = players_dir(state, from).join(sha512.hex());
     let takes = players_dir(state, to);
     if std::fs::symlink_metadata(&had).is_ok_and(|meta| meta.is_file() && !is_link(&meta)) {
-        let copied = std::fs::create_dir_all(&takes)
-            .and_then(|()| std::fs::copy(&had, takes.join(sha512.hex())));
+        let copied = std::fs::create_dir_all(&takes).and_then(|()| {
+            let to = takes.join(sha512.hex());
+            std::fs::hard_link(&had, &to).or_else(|_| std::fs::copy(&had, &to).map(drop))
+        });
         if let Err(error) = copied {
             tracing::warn!("the copy of a modpack did not go along: {:?}", error.kind());
         }

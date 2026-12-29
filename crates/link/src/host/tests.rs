@@ -258,3 +258,83 @@ async fn a_file_is_read_in_few_jobs_and_sent_in_the_same_pieces() {
         Err(NetError::NotThere)
     ));
 }
+
+fn knock(house: &House, number: u64, from: Source) -> CancellationToken {
+    let cut = CancellationToken::new();
+    house.knocks(number, from, cut.clone());
+    cut
+}
+
+fn at(address: &str) -> Source {
+    Source {
+        at: Some(line_of(address.parse().unwrap())),
+        id: None,
+    }
+}
+
+fn through_relay(number: u32) -> Source {
+    Source {
+        at: None,
+        id: Some(id(number)),
+    }
+}
+
+/// Which of them were put out.
+fn out(knocks: &[CancellationToken]) -> Vec<usize> {
+    let all = knocks.iter().enumerate();
+    let out = all.filter(|(_, cut)| cut.is_cancelled());
+    out.map(|(at, _)| at).collect()
+}
+
+#[test]
+fn a_source_has_few_places_before_the_secret_and_takes_none_of_another() {
+    for (one, other) in [
+        // All addresses of a line are one source.
+        (vec!["2001:db8::1", "2001:db8::2"], "2001:db8:0:1::1"),
+        (vec!["203.0.113.1", "::ffff:203.0.113.1"], "203.0.113.2"),
+    ] {
+        let (house, _) = house(0);
+        let friend = knock(&house, 0, at(other));
+        let knocks = (1..=40).map(|number| {
+            let from = one[number as usize % one.len()];
+            knock(&house, number, at(from))
+        });
+        let knocks: Vec<_> = knocks.collect();
+        assert!(!friend.is_cancelled());
+        assert_eq!(out(&knocks), Vec::from_iter(0..36));
+    }
+    // By its number where a relay hides the address.
+    let (house, _) = house(0);
+    let friend = knock(&house, 0, through_relay(7));
+    let knocks: Vec<_> = (1..=40)
+        .map(|number| knock(&house, number, through_relay(8)))
+        .collect();
+    assert!(!friend.is_cancelled());
+    assert_eq!(out(&knocks), Vec::from_iter(0..36));
+}
+
+#[test]
+fn a_number_that_comes_from_many_addresses_is_one_source() {
+    let (house, _) = house(0);
+    let mut knocks = vec![];
+    for number in 1..=6 {
+        knocks.push(knock(&house, number, at(&format!("203.0.113.{number}"))));
+        house.is_called(number, id(8));
+    }
+    assert_eq!(out(&knocks), [0, 1]);
+}
+
+#[test]
+fn where_all_places_are_taken_who_has_the_most_gives_way() {
+    let (house, _) = house(0);
+    let friend = knock(&house, 0, at("203.0.113.1"));
+    let mut knocks = vec![];
+    for number in 1..=31 {
+        let from = format!("198.51.100.{}", (number - 1) / 4);
+        knocks.push(knock(&house, number, at(&from)));
+    }
+    assert_eq!(out(&knocks), [0; 0]);
+    let late = knock(&house, 32, at("203.0.113.2"));
+    assert_eq!(out(&knocks), [0]);
+    assert!(!friend.is_cancelled() && !late.is_cancelled());
+}
