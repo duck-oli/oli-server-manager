@@ -753,6 +753,8 @@ fn every_error_has_what_and_fix() {
         let both = format!("{} {}", notice.what, notice.fix);
         assert!(notice.what.ends_with('.'), "{both}");
         assert!(notice.fix.ends_with('.'), "{both}");
+        // The program is called the same everywhere.
+        assert!(!both.contains('앱'), "{both}");
         for leaked in ["hong-gildong", "os error", "Error", "no number", "indent"] {
             assert!(!both.contains(leaked), "{leaked} is in: {both}");
         }

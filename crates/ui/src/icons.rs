@@ -19,6 +19,7 @@ gpui_kit::assets::icon_assets!(
         Plus,
         PanelLeft,
         Copy,
+        CopyPlus,
         RotateCw,
         Power,
         ArrowUp,
