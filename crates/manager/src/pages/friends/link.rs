@@ -2,12 +2,13 @@
 //! who came by the one before. The link goes to the clipboard and nowhere else.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
-    App, ClipboardItem, Context, ParentElement as _, Styled as _, Window,
+    App, ClipboardItem, Context, ParentElement as _, Styled as _, Task, Window,
     component::dialog::DialogId, div,
 };
 use mcsm_ui::{
@@ -69,35 +70,93 @@ impl FriendsPage {
     }
 }
 
-/// Asks, with how many are on: whom a new link cuts off. The number follows who
-/// comes and goes while it is asked.
-pub(crate) fn new_link_dialog(
-    mut friends: watch::Receiver<usize>,
-    answer: impl Fn(bool, &mut App) + Clone + 'static,
+/// How long a line has to be there to have been read.
+const READ: Duration = Duration::from_secs(1);
+
+/// How many friends are on, as a question that is open says it.
+pub(crate) struct FriendsOn {
+    friends: watch::Receiver<usize>,
+    shown: Rc<Shown>,
+    /// Ends with the question, which holds this.
+    _watching: Task<()>,
+}
+
+struct Shown {
+    on: Cell<usize>,
+    /// When the first of them came, if that was while it is asked.
+    came: Cell<Option<Instant>>,
+}
+
+impl FriendsOn {
+    /// Whom the answer cuts off.
+    pub(crate) fn cut_off(&self) -> Option<String> {
+        friends_cut_off(self.shown.on.get())
+    }
+
+    /// Whether friends are on and the question says so only since a moment ago, or
+    /// not yet.
+    pub(crate) fn have_just_come(&self, now: Instant) -> bool {
+        let came = self.shown.came.get();
+        let is_new = came.is_some_and(|came| now.saturating_duration_since(came) < READ);
+        *self.friends.borrow() > 0 && (self.shown.on.get() == 0 || is_new)
+    }
+}
+
+fn friends_cut_off(on: usize) -> Option<String> {
+    (on > 0).then(|| format!("친구 {on}명의 접속이 끊깁니다."))
+}
+
+/// Follows who comes and goes while a question is open.
+pub(crate) fn follow_friends(
+    friends: watch::Receiver<usize>,
     window: &mut Window,
     cx: &mut App,
-) -> DialogId {
-    let on = Rc::new(Cell::new(*friends.borrow_and_update()));
-    let watched = Rc::downgrade(&on);
-    // Ends with the question, which holds the number.
-    let watching: Rc<RefCell<Option<gpui_kit::Task<()>>>> = Rc::default();
-    let task = window.spawn(cx, async move |cx| {
-        while friends.changed().await.is_ok() {
-            let Some(on) = watched.upgrade() else {
+) -> Rc<FriendsOn> {
+    let mut coming = friends.clone();
+    let shown = Rc::new(Shown {
+        on: Cell::new(*coming.borrow_and_update()),
+        came: Cell::new(None),
+    });
+    let watched = Rc::downgrade(&shown);
+    let watching = window.spawn(cx, async move |cx| {
+        while coming.changed().await.is_ok() {
+            let Some(shown) = watched.upgrade() else {
                 break;
             };
-            on.set(*friends.borrow_and_update());
-            if cx.update(|window, _| window.refresh()).is_err() {
+            let on = *coming.borrow_and_update();
+            let refreshed = cx.update(|window, cx| {
+                let before = shown.on.replace(on);
+                if before == 0 || on == 0 {
+                    let now = cx.background_executor().now();
+                    shown.came.set((on > 0).then_some(now));
+                }
+                window.refresh();
+            });
+            if refreshed.is_err() {
                 break;
             }
         }
     });
-    *watching.borrow_mut() = Some(task);
+    Rc::new(FriendsOn {
+        friends,
+        shown,
+        _watching: watching,
+    })
+}
+
+/// Asks, with how many are on: whom a new link cuts off. The number follows who
+/// comes and goes while it is asked.
+pub(crate) fn new_link_dialog(
+    friends: watch::Receiver<usize>,
+    answer: impl Fn(bool, &mut App) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let friends = follow_friends(friends, window, cx);
     let refused = answer.clone();
     dialog("초대 링크를 새로 만들까요?")
         .body(move |_, _| {
-            let _held = &watching;
-            let cut = (on.get() > 0).then(|| format!("친구 {}명의 접속이 끊깁니다.", on.get()));
+            let cut = friends.cut_off();
             div()
                 .flex()
                 .flex_col()

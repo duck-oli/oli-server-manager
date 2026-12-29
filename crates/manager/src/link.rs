@@ -992,8 +992,8 @@ impl Door for ServerDoor {
     }
 
     fn bytes(&self, sha512: [u8; 64]) -> Option<(File, String)> {
-        let found = self.core.ctx.contents.friends_bytes(sha512);
-        found.filter(|(_, id)| !(self.core.moves)(id))
+        let may = |id: &str| !(self.core.moves)(id);
+        self.core.ctx.contents.friends_bytes_from(sha512, may)
     }
 
     /// Asked while a file goes to a friend. One that is open would keep its

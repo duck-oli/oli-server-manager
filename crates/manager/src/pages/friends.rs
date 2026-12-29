@@ -12,7 +12,7 @@ mod list;
 mod put;
 mod text;
 
-pub(crate) use link::new_link_dialog;
+pub(crate) use link::{follow_friends, new_link_dialog};
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 

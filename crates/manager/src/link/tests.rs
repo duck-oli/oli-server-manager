@@ -798,6 +798,52 @@ fn a_file_on_its_way_to_a_friend_does_not_keep_a_backup_from_being_put_back() {
 }
 
 #[test]
+fn a_file_comes_from_another_server_that_has_it_while_one_is_put_back() {
+    let (reached, is_reached) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let held = Arc::new(AtomicBool::new(false));
+    let (holds, both) = (held.clone(), Mutex::new((reached, may_go_on)));
+    let options = Options {
+        on_step: Arc::new(move |step| {
+            if step == Step::Swapping && holds.swap(false, Ordering::SeqCst) {
+                let both = both.lock().unwrap();
+                both.0.send(()).unwrap();
+                both.1.recv().unwrap();
+            }
+        }),
+        ..Options::default()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let world = World::started(temp, |paths, at| {
+        CoreBackend::open_released_with(paths, at, options)
+    });
+    let (door, _, mod_file) = with_a_backup(&world);
+    let dir = world.add("b", "fabric", "");
+    std::fs::create_dir(dir.join("mods")).unwrap();
+    jar_of(&dir, "s.jar");
+    jar_of(&dir.join("mods"), "own.jar");
+    let sent = world.block(world.backend.sent_to_friends("b")).unwrap();
+    assert_eq!(sent.pack.files[0].sha512, mod_file);
+    // The one that is asked first is the one that is put back.
+    let (_, first) = door.bytes(mod_file).unwrap();
+    let made = world.block(world.backend.back_up(&first, String::new()));
+    let backup = made.unwrap().info.id;
+    held.store(true, Ordering::SeqCst);
+
+    let back = world
+        .backend
+        .restore_backup(&first, Tab::Manual, &backup, What::Whole, false);
+    let back = world.runtime.spawn(back);
+    is_reached.recv_timeout(LONG).unwrap();
+    let given = door.bytes(mod_file).map(|(_, id)| id);
+    go_on.send(()).unwrap();
+
+    let other = if first == "a" { "b" } else { "a" };
+    assert_eq!(given.as_deref(), Some(other));
+    world.block(back).unwrap().unwrap();
+}
+
+#[test]
 fn a_file_goes_to_friends_while_the_server_is_only_backed_up() {
     let (reached, is_reached) = mpsc::channel();
     let (go_on, may_go_on) = mpsc::channel::<()>();
