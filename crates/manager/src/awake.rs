@@ -111,12 +111,13 @@ impl Awake {
     }
 
     /// Keeps the PC awake, or lets it sleep again. What Windows refuses is in
-    /// nobody's way, and a request it will not end is closed.
-    pub fn set(&self, on: bool) {
+    /// nobody's way, and a request it will not end is closed. Whether it is
+    /// now as asked: if not, it is to be asked again.
+    pub fn set(&self, on: bool) -> bool {
         // Windows counts what is asked: it is asked only for what it does not
         // have, so that one off is enough.
         if on == self.held.get() {
-            return;
+            return true;
         }
         let asked = if on {
             self.power.hold()
@@ -137,12 +138,13 @@ impl Awake {
                 }
             }
         }
+        self.held.get() == on
     }
 }
 
 impl Drop for Awake {
     fn drop(&mut self) {
-        self.set(false);
+        let _ = self.set(false);
     }
 }
 
@@ -279,9 +281,9 @@ mod tests {
         let (awake, windows) = awake();
         windows.refuses.set(true);
         tracing::subscriber::with_default(subscriber, || {
-            awake.set(true);
+            assert!(!awake.set(true), "it is to be asked again");
             // There is nothing to let go of.
-            awake.set(false);
+            assert!(awake.set(false));
         });
         assert_eq!(windows.asked.get(), 1);
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
