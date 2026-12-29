@@ -241,6 +241,9 @@ struct Then {
     agreed: Option<Consent>,
     /// Only without the mods of the friend's.
     without: bool,
+    /// The files of the game itself come along. Not where the friend agreed to a size
+    /// without them, as it is shown while a game runs.
+    game: bool,
 }
 
 /// The folder of downloads as one who waits for a file of it has it.
@@ -801,6 +804,7 @@ impl Inner {
                 plays: true,
                 agreed: None,
                 without: true,
+                game: true,
             });
         }
     }
@@ -1248,6 +1252,7 @@ impl Inner {
             list: pack.list,
             from_host: plan.from_host.clone(),
             off: site.own.off.clone(),
+            game: then.game,
         };
         let is_new = plan.ask == Ask::First;
         let asks = (is_new || !plan.from_host.is_empty())
@@ -1269,8 +1274,9 @@ impl Inner {
             return Err(Stop::Ask);
         }
 
-        // The files of the game are not to be had while one runs.
-        let with_game = self.shown.borrow().playing.is_none();
+        // The files of the game are not to be had while one runs. Nor do they come
+        // because that one has ended since the friend agreed to less.
+        let with_game = then.game && self.shown.borrow().playing.is_none();
         let own = or_stop(cancel, self.change_mine_until(id, Change::Follow, cancel)).await?;
         let own = own.map_err(|error| why(&error, Bytes::default()))?;
         let dressed = own.list.dress(card);
@@ -2299,12 +2305,14 @@ impl Desk for Work {
                 plays: !early,
                 agreed: agreed.cloned(),
                 without: false,
+                game: agreed.is_none_or(|agreed| agreed.game),
             }),
             _ => self.0.begin(Then {
                 id: id.clone(),
                 plays: true,
                 agreed: None,
                 without: false,
+                game: true,
             }),
         }
     }
@@ -2762,6 +2770,7 @@ impl Work {
                 plays: true,
                 agreed: None,
                 without: false,
+                game: true,
             }),
             _ => {
                 inner.change(|shown| {

@@ -713,6 +713,60 @@ async fn under_a_game_only_the_files_of_the_server_come() {
     assert_eq!(world.text("lab"), "'참나무 마을'에서 게임 중");
 }
 
+/// The size that was shown and agreed to was that of the server's files alone.
+#[tokio::test(start_paused = true)]
+async fn what_was_agreed_to_under_a_game_does_not_grow_when_that_game_ends() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["oak".into()];
+        told.plans
+            .insert("lab".into(), plan(Ask::First, MB, vec![]));
+    })
+    .await;
+    world.plays("oak").await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(world.line("lab").big, EARLY);
+    assert_eq!(world.line("lab").aside, "모두 1 MB");
+    world.fake.took();
+    world.fake.hold("plan");
+    world.press("lab");
+    world.called("plan lab").await;
+    world.ends(Ended::Fine).await;
+    world.fake.let_on();
+    world.until(|shown| shown.doing.is_none()).await;
+    world.rest().await;
+    let calls = world.fake.took();
+    assert!(calls.contains(&"fit lab".into()), "{calls:?}");
+    let of_game = |call: &String| call.starts_with("loader") || call.starts_with("ready");
+    assert!(!calls.iter().any(of_game), "{calls:?}");
+}
+
+/// The game ended between what was seen and the press: more would come than was shown.
+#[tokio::test(start_paused = true)]
+async fn a_press_that_saw_a_size_without_the_game_agrees_to_none_with_it() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["oak".into()];
+        told.plans
+            .insert("lab".into(), plan(Ask::First, MB, vec![]));
+    })
+    .await;
+    let off = |server: &mut Server| server.card.as_mut().unwrap().state = State::Off;
+    world.managers.change("lab", off);
+    world.plays("oak").await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    let seen = world.now();
+    world.ends(Ended::Fine).await;
+    assert_eq!(world.line("lab").big, EARLY);
+    world.press_as("lab", &seen);
+    world.rest().await;
+    assert_eq!(world.now().doing, None);
+    assert_eq!(count(&world, "fit lab"), 0);
+    // What is shown now is agreed to as ever.
+    world.press("lab");
+    world.called("ready lab").await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_goes_wrong_is_told_by_its_kind() {
     use mcsm_core::Error as Core;
