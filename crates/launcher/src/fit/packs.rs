@@ -3,6 +3,7 @@
 //! in the next version of the pack. The list of the game holds what the friend put in
 //! too, which stays as it is written, in its order.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use mcsm_core::content::{Sha512, sha512_of};
@@ -32,6 +33,38 @@ pub(super) struct Done {
     /// Those that left the list while the friend had them off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     off: Vec<One>,
+    /// The lines of the packs as they stood when a game was last started.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lines: BTreeMap<String, String>,
+    /// A game was started on a file that was cut: what it wrote of the packs says
+    /// nothing of what the friend chose.
+    #[serde(default)]
+    cut: bool,
+}
+
+impl Done {
+    /// Notes the lines as a game is started with them.
+    pub(super) fn note(&mut self, text: &Lines) {
+        let lines = [ON, ANYWAY].into_iter();
+        let lines = lines.filter_map(|key| Some((key.to_string(), text.get(key)?.to_string())));
+        self.lines = lines.collect();
+        self.cut = false;
+    }
+
+    /// The game of `folder` is started on a file that was cut.
+    pub(super) fn was_cut(&mut self, folder: &Path) {
+        self.cut |= self.folder == folder;
+    }
+
+    /// Puts the lines of before a cut into what a game wrote over it, and tells
+    /// whether there was one.
+    pub(super) fn put_back(&self, folder: &Path, text: &mut Lines) -> bool {
+        let cut = self.cut && self.folder == folder;
+        for (key, line) in self.lines.iter().filter(|_| cut) {
+            text.set(key, line);
+        }
+        cut
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,5 +331,7 @@ pub(super) fn switch(
         folder: game.folder.clone(),
         packs: now,
         off,
+        lines: BTreeMap::new(),
+        cut: false,
     })
 }

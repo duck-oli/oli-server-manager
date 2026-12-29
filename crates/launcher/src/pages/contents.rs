@@ -66,13 +66,37 @@ impl Contents {
     }
 
     /// Keeps the lines that are read where they are when others come or go. A line that went
-    /// leaves its place to the next. A list at its top stays there.
-    fn keep_place(&mut self, made: &Rc<Made>) {
+    /// leaves its place to the next. A list at its top stays there, unless that would take
+    /// the line of the keyboard out of sight.
+    fn keep_place(&mut self, made: &Rc<Made>, has_keyboard: bool) {
         let Some(was) = self.was.replace(made.clone()) else {
             return;
         };
+        if Rc::ptr_eq(&was, made) {
+            return;
+        }
+        // Where the chosen line was and where it is, if it was seen.
+        let chosen = self.cursor.file.as_ref().filter(|_| has_keyboard);
+        let chosen = chosen.and_then(|file| {
+            let (from, to) = (was.line_of(file)?, made.line_of(file)?);
+            let top = was.places.top(from) + self.scroll.offset().y;
+            let below = self.scroll.bounds().size.height;
+            let seen = top < below && top + size::CONTENT_ROW > Pixels::ZERO;
+            seen.then_some((top, to))
+        });
+        self.keep_first(&was, made);
+        // A line that did not move is left as it is, also where half of it is seen.
+        if let Some((top, at)) = chosen
+            && made.places.top(at) + self.scroll.offset().y != top
+        {
+            self.bring_into_view(made.places, at);
+        }
+    }
+
+    /// Keeps the first line that is seen where it is, in a list that is not at its top.
+    fn keep_first(&mut self, was: &Made, made: &Made) {
         let mut offset = self.scroll.offset();
-        if Rc::ptr_eq(&was, made) || offset.y >= Pixels::ZERO {
+        if offset.y >= Pixels::ZERO {
             return;
         }
         let first = was
@@ -519,13 +543,13 @@ impl Shell {
                 false => div().into_any_element(),
             };
         };
-        self.server.contents.keep_place(&made);
+        let focused = self.server.contents.focus.contains_focused(window, cx);
+        self.server.contents.keep_place(&made, focused);
         let count = made.rows.len();
         if count == 0 {
             let words = format!("{} 없습니다", with(name, "이", "가"));
             return nothing_here("contents-none", words).into_any_element();
         }
-        let focused = self.server.contents.focus.contains_focused(window, cx);
         let cursor = &mut self.server.contents.cursor;
         let here = cursor.line(&made);
         cursor.at = here.unwrap_or(cursor.at).min(count - 1);
