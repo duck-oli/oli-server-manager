@@ -119,7 +119,7 @@ pub(crate) fn header(
 /// at the right. Where the control is called the same, the name is only to be seen.
 pub(crate) fn setting(
     name: impl IntoElement,
-    under: impl IntoIterator<Item = Div>,
+    under: impl IntoIterator<Item = impl IntoElement>,
     control: Option<impl IntoElement>,
 ) -> Div {
     div()

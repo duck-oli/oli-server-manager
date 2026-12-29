@@ -22,7 +22,7 @@ use mcsm_core::{
 };
 use mcsm_link::{LoaderKind, Place};
 use mcsm_ui::{
-    BtnStyle, IconName, Surface, button, dialog,
+    BtnStyle, IconName, Rise as _, Surface, arriving_in, button, dialog,
     find::{
         CONTENT_CATEGORIES, Marks, PACK_CATEGORIES, Pressed, Results, SHADER_CATEGORIES, SearchBox,
         Searched, Typed, Words,
@@ -455,6 +455,8 @@ impl Shell {
                     }))
                     .child(sources),
             );
+        let (of, source) = (finding.id.clone(), finding.curseforge);
+        let arrived = arriving_in("found-source", of, source, window, cx);
         let below = match finding.web.as_ref().filter(|_| finding.curseforge) {
             Some((web, _)) => web.clone().into_any_element(),
             None => div()
@@ -474,7 +476,13 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(div().flex_1().min_h_0().child(below))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .risen(arrived, size::ARRIVE)
+                        .child(below),
+                )
                 .into_any_element(),
         )
     }

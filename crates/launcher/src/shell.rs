@@ -11,9 +11,9 @@ use gpui_kit::{
 };
 use mcsm_link::Invite;
 use mcsm_ui::{
-    BtnStyle, InputState, Surface, WindowButtons, card, dialog,
+    BtnStyle, InputState, Surface, WindowButtons, arriving, card, dialog,
     fields::InputEvent,
-    text_input,
+    reveal, text_input,
     title_bar::TitleActions,
     title_bar_with_actions, toast,
     tokens::{StyledText as _, color, radius, size, text},
@@ -191,19 +191,24 @@ impl Shell {
     fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let unsaved = self.shown(cx).managers.iter().any(|one| one.unsaved);
         let page = self.launcher.read(cx).page().clone();
-        let set_aside = page == Page::Home && self.shown(cx).set_aside;
-        let warning = |id: &'static str, text: &'static str| {
-            card()
-                .flex_none()
-                .p(size::CARD_GAP)
-                .mb(size::CARD_GAP)
-                .text_color(color::WAIT)
-                .child(said(id, text))
+        let (is_home, set_aside) = (page == Page::Home, self.shown(cx).set_aside);
+        let warning = |id: &'static str, text: &'static str, there: bool| {
+            reveal(id, there.then_some(()), move |(), _, _| {
+                card()
+                    .flex_none()
+                    .p(size::CARD_GAP)
+                    .mb(size::CARD_GAP)
+                    .text_color(color::WAIT)
+                    .child(said(id, text))
+            })
         };
+        // Home without a server is another page than with one.
+        let is_empty = is_home && self.shown(cx).servers().next().is_none();
+        let arrived = arriving("page", (page.clone(), is_empty), window, cx);
         let page = match page {
-            Page::Home => self.home_page(window, cx),
-            Page::Server(id) => self.server_page(&id, window, cx),
-            Page::Settings => self.settings_page(cx),
+            Page::Home => self.home_page(arrived, window, cx),
+            Page::Server(id) => self.server_page(&id, arrived, window, cx),
+            Page::Settings => self.settings_page(arrived, cx),
         };
         div()
             .flex_1()
@@ -216,10 +221,11 @@ impl Shell {
             .pt(size::PAGE_PAD_TOP)
             .px(size::PAGE_PAD_X)
             .pb(size::PAGE_PAD_BOTTOM)
-            .when(set_aside, |this| {
-                this.child(warning("set-aside", SET_ASIDE))
+            // Only at home, so it does not close over another page.
+            .when(is_home, |this| {
+                this.child(warning("set-aside", SET_ASIDE, set_aside))
             })
-            .when(unsaved, |this| this.child(warning("unsaved", NOT_KEPT)))
+            .child(warning("unsaved", NOT_KEPT, unsaved))
             .child(page)
             .into_any_element()
     }
@@ -237,6 +243,7 @@ impl Render for Shell {
         let bar = title_bar_with_actions(APP_NAME.into(), WindowButtons::All, window, actions);
         let rail = self.rail(window, cx).into_any_element();
         let page = self.page(window, cx);
+        let downloads = self.downloads_list(window, cx);
         div()
             .relative()
             .size_full()
@@ -256,7 +263,7 @@ impl Render for Shell {
             }))
             .child(bar)
             .child(div().flex_1().min_h_0().flex().child(rail).child(page))
-            .children(self.downloads_list(cx))
+            .children(downloads)
     }
 }
 

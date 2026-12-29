@@ -2,7 +2,7 @@
 
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div};
 use mcsm_ui::{
-    BtnStyle, button, card, spinner,
+    BtnStyle, Rise as _, button, card, reveal, spinner,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -16,7 +16,7 @@ use crate::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl Shell {
-    pub(crate) fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn settings_page(&self, arrived: f32, cx: &mut Context<Self>) -> AnyElement {
         let title = div().text(text::TITLE).child(said("title", "설정"));
         let rows = |row| {
             card()
@@ -34,6 +34,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(size::CARD_GAP)
+                    .risen(arrived, size::ARRIVE)
                     .child(rows(self.account_row(cx)))
                     .child(rows(self.version_row(cx)))
                     .child(
@@ -136,7 +137,9 @@ impl Shell {
         };
         setting(
             said("version", format!("버전 {version}")),
-            under.map(|under| caption(said("version-state", under)).text_color(color::DIM)),
+            [reveal("version-said", under, |under, _, _| {
+                caption(said("version-state", under)).text_color(color::DIM)
+            })],
             control,
         )
     }

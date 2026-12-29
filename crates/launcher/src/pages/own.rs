@@ -5,7 +5,7 @@ use std::path::Path;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, ScrollHandle,
+    IntoElement, ParentElement as _, PathPromptOptions, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use mcsm_core::run::split_args;
@@ -14,7 +14,7 @@ use mcsm_ui::{
     controls::SliderEvent,
     dialog,
     fields::InputEvent,
-    slider, text_input, toast,
+    reveal, reveal_drawn, slider, text_input, toast,
     tokens::{FONT_MONO, StyledText as _, TextStyle, color, size, text},
     with_scrollbar,
 };
@@ -24,6 +24,7 @@ use crate::{
     desk::Moved,
     line::with,
     parts::{caption, cut, said, setting},
+    rail::key,
     shell::Shell,
     shown::{Id, Of, Shown},
 };
@@ -293,7 +294,7 @@ impl Shell {
                 false => field,
             };
             let control = div().w(size::FORM_CONTROL).flex_none().child(field);
-            setting("JVM 옵션", None, Some(control))
+            setting("JVM 옵션", None::<AnyElement>, Some(control))
         });
         let reasoned = |button: mcsm_ui::controls::Btn| match busy {
             Some(why) => button.disabled(true).reason(why),
@@ -330,9 +331,15 @@ impl Shell {
         let path = div()
             .text_color(color::DIM)
             .child(cut("game-folder", folder, PATH, false));
-        let below = [path].into_iter().chain(
-            said_of_it.map(|(said_, ink)| caption(said("folder-said", said_)).text_color(ink)),
-        );
+        // Of each server its own, so that none closes on another.
+        let of_it = |what: &str| SharedString::from(format!("{what}-{}", key(id)));
+        let below = [
+            path.into_any_element(),
+            reveal(of_it("folder-was"), said_of_it, |(words, ink), _, _| {
+                caption(said("folder-said", words)).text_color(ink)
+            })
+            .into_any_element(),
+        ];
         let folder = setting(said("folder", "게임 폴더"), below, Some(folder_buttons));
         let take_out = reasoned(
             button("take-out", "서버 빼기", BtnStyle::Secondary).on_click(cx.listener(
@@ -341,7 +348,7 @@ impl Shell {
                 },
             )),
         );
-        let take_out = setting("서버 빼기", None, Some(take_out));
+        let take_out = setting("서버 빼기", None::<AnyElement>, Some(take_out));
         let rows = div()
             .id("own-settings")
             .overflow_y_scroll()
@@ -350,8 +357,9 @@ impl Shell {
                 card()
                     .px(size::FORM_PAD_X)
                     .py(size::FORM_PAD_Y)
-                    .children(memory)
-                    .children(jvm)
+                    // They come once it is known what is recommended.
+                    .child(reveal_drawn(of_it("memory"), memory))
+                    .child(reveal_drawn(of_it("jvm"), jvm))
                     .child(folder)
                     .child(take_out),
             );
