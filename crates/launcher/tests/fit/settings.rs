@@ -493,7 +493,7 @@ async fn of_a_server_of_a_modpack_only_the_language_and_the_volumes_are_shared()
 }
 
 #[tokio::test]
-async fn the_picture_settings_of_newer_versions_are_shared_too() {
+async fn the_settings_of_newer_versions_are_shared_too() {
     let picture = [
         ("graphicsPreset", "\"custom\""),
         ("fancyGraphics", "false"),
@@ -510,7 +510,6 @@ async fn the_picture_settings_of_newer_versions_are_shared_too() {
         ("cloudRange", "64"),
         ("inactivityFpsLimit", "\"minimized\""),
         ("exclusiveFullscreen", "true"),
-        ("preferredGraphicsBackend", "\"opengl\""),
         ("preferDXGIPresent", "true"),
         ("debugGuiScale", "1"),
         ("menuBackgroundBlurriness", "0"),
@@ -522,8 +521,24 @@ async fn the_picture_settings_of_newer_versions_are_shared_too() {
         ("showAutosaveIndicator", "false"),
         ("japaneseGlyphVariants", "true"),
     ];
+    // Those of the controls and of the sound that newer versions brought.
+    let played = [
+        ("invertXMouse", "true"),
+        ("toggleAttack", "true"),
+        ("toggleUse", "true"),
+        ("sprintWindow", "3"),
+        ("rotateWithMinecart", "true"),
+        ("allowCursorChanges", "false"),
+        ("quitShortcuts", "false"),
+        ("narrator", "1"),
+        ("narratorHotkey", "false"),
+        ("musicFrequency", "\"CONSTANT\""),
+        ("musicToast", "\"pause\""),
+        ("showNowPlayingToast", "true"),
+    ];
     // Those of one PC's folder or of one server.
     let own = [
+        ("preferredGraphicsBackend", "\"opengl\""),
         ("lastServer", "play.example"),
         ("startedCleanly", "false"),
         ("telemetryOptInExtra", "true"),
@@ -535,14 +550,14 @@ async fn the_picture_settings_of_newer_versions_are_shared_too() {
     let (one, two) = (server(&world, ONE, "26.4"), server(&world, TWO, "26.4"));
     let list = pack(Vec::new());
     one.start(&list).await;
-    for (key, value) in picture.iter().chain(&own) {
+    for (key, value) in picture.iter().chain(&played).chain(&own) {
         one.changes(key, value);
     }
     ended(&world).await;
 
     two.start(&list).await;
 
-    for (key, value) in picture {
+    for (key, value) in picture.into_iter().chain(played) {
         assert_eq!(two.value(key).as_deref(), Some(value), "{key}");
     }
     for (key, _) in own {
