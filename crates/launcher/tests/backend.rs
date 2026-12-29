@@ -276,12 +276,74 @@ async fn a_link_says_whether_its_manager_was_there() {
     let real = world.launcher().await;
     assert_eq!(real.add(world.invite()).await.unwrap(), Added::New);
     assert_eq!(real.add(world.invite()).await.unwrap(), Added::Same);
-    let other = Invite {
+    real.close().await;
+}
+
+/// The link of a manager that is there is replaced by whoever sends another one: one that
+/// does not hold must not take the way that does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_does_not_hold_leaves_the_one_that_does() {
+    let world = world().await;
+    let real = world.launcher().await;
+    real.add(world.invite()).await.unwrap();
+    until(&real, there).await;
+    let friends = in_house(&world.host, 1).await;
+    let mut list = real.managers();
+    list.mark_unchanged();
+    let wrong = Invite {
         secret: Secret::new([8; 32]),
         ..world.invite()
     };
-    assert_eq!(real.add(other).await.unwrap(), Added::Changed);
+    assert_eq!(real.add(wrong).await.unwrap(), Added::Refused);
+    assert!(!friends.has_changed().unwrap());
+    assert!(!list.has_changed().unwrap());
     real.close().await;
+    // Nor is it kept.
+    let again = world.launcher().await;
+    until(&again, there).await;
+    again.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_holds_takes_the_place_of_the_old_one() {
+    let world = world().await;
+    let real = world.launcher().await;
+    real.add(world.invite()).await.unwrap();
+    until(&real, there).await;
+    // The manager has a new one, and those who came by the old one stay for now.
+    *world.door.secret.lock().unwrap() = Secret::new([5; 32]);
+    assert_eq!(real.add(world.invite()).await.unwrap(), Added::Changed);
+    let shown = until(&real, there).await;
+    assert_eq!((shown.len(), names(&shown).len()), (1, 2));
+    in_house(&world.host, 1).await;
+    assert_eq!(real.add(world.invite()).await.unwrap(), Added::Same);
+    real.close().await;
+    let again = world.launcher().await;
+    until(&again, there).await;
+    again.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_waits_for_its_manager_and_the_old_one_stays_until_then() {
+    let world = world().await;
+    let real = world.launcher().await;
+    real.add(world.invite()).await.unwrap();
+    until(&real, there).await;
+    let (old, manager) = (world.invite(), world.key.id());
+    world.host.close().await;
+    until(&real, |list| list[0].reach == Reach::Away).await;
+    let new = Invite {
+        secret: Secret::new([5; 32]),
+        host: manager,
+    };
+    assert_eq!(real.add(new.clone()).await.unwrap(), Added::Later);
+    assert_eq!(real.add(new).await.unwrap(), Added::Later);
+    // The old one is what is there.
+    assert_eq!(real.add(old).await.unwrap(), Added::Same);
+    // What waits ends with its manager and with the launcher.
+    real.remove(manager).await.unwrap();
+    assert!(real.managers().borrow().is_empty());
+    timeout(LONG, real.close()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -41,6 +41,9 @@ const KEY: &str = "key";
 const LEAVE: Duration = Duration::from_secs(2);
 /// Of that, what is left for the endpoint however long a watcher holds on.
 const LAST: Duration = Duration::from_millis(500);
+/// How long it is waited for what comes of a new link of a manager that is there. A second
+/// start waits for the answer.
+const TRIED: Duration = Duration::from_secs(4);
 /// How long a connection that is left is waited for by who still asks through it.
 const LET_GO: Duration = Duration::from_secs(1);
 
@@ -93,6 +96,11 @@ pub enum Added {
     Changed,
     /// The very link that is there.
     Same,
+    /// A new link of one that is there, which cannot be reached now. The old one stays
+    /// until the new one has connected, as long as the launcher runs.
+    Later,
+    /// The manager does not take this link. The one that is there stays.
+    Refused,
 }
 
 #[async_trait]
@@ -101,7 +109,8 @@ pub trait Backend: Send + Sync + 'static {
     fn managers(&self) -> watch::Receiver<Vec<Manager>>;
     /// Whether the list that was kept could not be read, and was put aside.
     fn list_set_aside(&self) -> bool;
-    /// Adds the manager of a link, or takes a new link of one that is there.
+    /// Adds the manager of a link, or takes a new link of one that is there once that has
+    /// connected.
     /// Nothing is fetched or started by it.
     async fn add(&self, invite: Invite) -> Result<Added>;
     async fn remove(&self, host: [u8; 32]) -> Result<()>;
@@ -160,10 +169,40 @@ struct Link {
     invite: Invite,
     stop: CancellationToken,
     task: JoinHandle<()>,
+    /// Another link of the same manager, which is tried out.
+    next: Option<Next>,
 }
 
 impl Link {
     /// Takes leave of the manager.
+    async fn end(self) {
+        self.stop.cancel();
+        if let Some(next) = self.next {
+            next.end().await;
+        }
+        let _ = self.task.await;
+    }
+}
+
+/// A link that takes the place of another once it has connected.
+struct Next {
+    invite: Invite,
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+    /// What came of it.
+    came: watch::Receiver<Option<Came>>,
+}
+
+#[derive(Clone, Copy)]
+enum Came {
+    /// It has the place of the other.
+    Holds,
+    Refused,
+    /// It holds, and could not be written down.
+    NotKept,
+}
+
+impl Next {
     async fn end(self) {
         self.stop.cancel();
         let _ = self.task.await;
@@ -215,6 +254,13 @@ impl Inner {
         let inner = self.clone();
         let done = tokio::task::spawn_blocking(move || change(&mut inner.servers()));
         done.await.map_err(|_| Error::NotWritten)?
+    }
+
+    /// Whether the link that is there does not hold any more.
+    fn is_refused(&self, host: &[u8; 32]) -> bool {
+        let shown = self.shown.borrow();
+        let mut its = shown.iter().filter(|one| one.host == *host);
+        its.any(|one| one.reach == Reach::Refused)
     }
 
     /// What is shown of the manager `host`, if it is still there.
@@ -274,8 +320,12 @@ impl Backend for Real {
                 return;
             };
             let invite = old.invite.clone();
+            let tried = old.next.as_ref().map(|next| next.invite.clone());
             old.end().await;
-            links.insert(host, follow(&inner, invite));
+            let mut link = follow(&inner, invite);
+            // What is tried out is looked for anew, too.
+            link.next = tried.map(|invite| try_out(&inner, invite));
+            links.insert(host, link);
         });
         let _ = done.await;
     }
@@ -294,12 +344,15 @@ impl Backend for Real {
             // for.
             for link in links.values() {
                 link.stop.cancel();
+                if let Some(next) = &link.next {
+                    next.stop.cancel();
+                }
             }
             // Not for good: a manager that does not hear it notices by itself.
             let until = Instant::now() + LEAVE;
             let watchers = async {
                 for link in links.into_values() {
-                    let _ = link.task.await;
+                    link.end().await;
                 }
             };
             let _ = timeout_at(until - LAST, watchers).await;
@@ -322,13 +375,114 @@ impl Backend for Real {
 /// The same link again leaves the connection, and the game that goes through it,
 /// as it is.
 async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<Added> {
-    let mut links = inner.links.lock().await;
-    let links = links.as_mut().ok_or(Error::Closed)?;
+    let mut came = {
+        let mut links = inner.links.lock().await;
+        let links = links.as_mut().ok_or(Error::Closed)?;
+        match links.get_mut(&invite.host) {
+            Some(link) if link.invite == invite => return Ok(Added::Same),
+            // Whoever sends one can have an old one, or none that ever held: that is no
+            // reason to leave a manager.
+            Some(link) if !inner.is_refused(&invite.host) => {
+                let same = link.next.as_ref().filter(|next| next.invite == invite);
+                match same.map(|next| next.came.clone()) {
+                    Some(came) => came,
+                    None => {
+                        if let Some(next) = link.next.take() {
+                            next.end().await;
+                        }
+                        let next = link.next.insert(try_out(inner, invite));
+                        next.came.clone()
+                    }
+                }
+            }
+            _ => return replace(inner, links, invite).await,
+        }
+    };
+    // Not under the lock, which what is tried out takes, too.
+    let came = timeout_at(Instant::now() + TRIED, came.wait_for(Option::is_some)).await;
+    Ok(match came {
+        Ok(Ok(came)) => match *came {
+            Some(Came::NotKept) => return Err(Error::NotWritten),
+            Some(Came::Holds) => Added::Changed,
+            Some(Came::Refused) => Added::Refused,
+            None => Added::Later,
+        },
+        Ok(Err(_)) => return Err(Error::Closed),
+        Err(_) => Added::Later,
+    })
+}
+
+/// Tries a link of a manager that is there already, beside the one it has. Nobody is told
+/// who plays here before it holds.
+fn try_out(inner: &Arc<Inner>, invite: Invite) -> Next {
+    let stop = CancellationToken::new();
+    let (comes, came) = watch::channel(None);
+    let task = {
+        let (inner, invite, stop) = (inner.clone(), invite.clone(), stop.clone());
+        tokio::spawn(async move {
+            let friend = inner.way.dial(invite.clone());
+            let holds = stop.run_until_cancelled(holds(&friend)).await;
+            let links = stop.run_until_cancelled(inner.links.lock()).await;
+            let (Some(holds), Some(mut links)) = (holds, links) else {
+                return friend.close().await;
+            };
+            // It can have been given up while the others were waited for.
+            let host = invite.host;
+            let links = links.as_mut().filter(|_| !stop.is_cancelled());
+            let Some(links) = links.filter(|links| links.contains_key(&host)) else {
+                return friend.close().await;
+            };
+            // This very task, which nobody is to wait for.
+            if let Some(link) = links.get_mut(&host) {
+                link.next = None;
+            }
+            let kept = invite.clone();
+            let not = match holds {
+                true => {
+                    let kept = inner.change(move |servers| servers.add(kept)).await;
+                    kept.is_err().then_some(Came::NotKept)
+                }
+                false => Some(Came::Refused),
+            };
+            if not.is_some() {
+                tracing::info!(holds, "a link does not take the place of another");
+                comes.send_replace(not);
+                return friend.close().await;
+            }
+            // Before the new one shows itself.
+            if let Some(old) = links.remove(&host) {
+                old.end().await;
+            }
+            links.insert(host, follow_by(&inner, invite, friend));
+            comes.send_replace(Some(Came::Holds));
+        })
+    };
+    Next {
+        invite,
+        stop,
+        task,
+        came,
+    }
+}
+
+/// Waits until a manager has taken a link or turned it away.
+async fn holds(friend: &Friend) -> bool {
+    let mut state = friend.state();
+    let known = |now: &Linked| matches!(now, Linked::Direct | Linked::Relayed | Linked::Refused);
+    let now = state.wait_for(known).await.map(|now| *now);
+    now.is_ok_and(|now| now != Linked::Refused)
+}
+
+/// Takes the link of a manager that is not there, or whose own does not hold any more.
+async fn replace(
+    inner: &Arc<Inner>,
+    links: &mut HashMap<[u8; 32], Link>,
+    invite: Invite,
+) -> Result<Added> {
     let host = invite.host;
-    let added_as = match links.get(&host) {
-        Some(link) if link.invite == invite => return Ok(Added::Same),
-        Some(_) => Added::Changed,
-        None => Added::New,
+    let added_as = match links.contains_key(&host) {
+        true => Added::Changed,
+        false => Added::New,
     };
     let added = invite.clone();
     let kept = inner
@@ -394,14 +548,24 @@ fn say(friend: &Friend, me: Option<&Player>) {
 /// Connects to a manager, and shows what comes of it until it is told to stop.
 /// Within the runtime.
 fn follow(inner: &Arc<Inner>, invite: Invite) -> Link {
-    let stop = CancellationToken::new();
-    let task = tokio::spawn(watch(inner.clone(), invite.clone(), stop.clone()));
-    Link { invite, stop, task }
+    let friend = inner.way.dial(invite.clone());
+    follow_by(inner, invite, friend)
 }
 
-async fn watch(inner: Arc<Inner>, invite: Invite, stop: CancellationToken) {
-    let host = invite.host;
-    let friend = Arc::new(inner.way.dial(invite));
+/// The same by a connection that there is.
+fn follow_by(inner: &Arc<Inner>, invite: Invite, friend: Friend) -> Link {
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(watch(inner.clone(), invite.host, friend, stop.clone()));
+    Link {
+        invite,
+        stop,
+        task,
+        next: None,
+    }
+}
+
+async fn watch(inner: Arc<Inner>, host: [u8; 32], friend: Friend, stop: CancellationToken) {
+    let friend = Arc::new(friend);
     inner.friends.lock().insert(host, Arc::downgrade(&friend));
     let mut me = inner.me.subscribe();
     let who = me.borrow_and_update().clone();

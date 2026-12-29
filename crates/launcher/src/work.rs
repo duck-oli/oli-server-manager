@@ -44,7 +44,7 @@ use crate::{
     desk::{Desk, Moved},
     fit::{self, Ask, Plan},
     hands::{self, Got, Hands, Look, Site, Wanted, lock, same},
-    line::{Act, Big, NOT_KEPT, first_by_hand, line, to, with},
+    line::{Act, Big, NOT_KEPT, REFUSED, first_by_hand, line, to, with},
     logs::Ran,
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
@@ -1857,6 +1857,11 @@ impl Inner {
             lock(&self.state).awaited.remove(&host);
         }
         let added = added?;
+        if added == Added::Refused {
+            // All stays as it is.
+            self.tell(REFUSED);
+            return Ok(());
+        }
         let before: HashSet<Id> = self.now().servers().map(|(id, ..)| id).collect();
         lock(&self.choices).show_all(&host);
         self.save();
@@ -1889,6 +1894,7 @@ impl Inner {
             .collect();
         match added {
             Added::Changed => self.tell("초대 링크를 바꿨습니다"),
+            Added::Later => self.tell("서버에 연결되면 초대 링크를 바꿉니다"),
             _ if back.is_empty() => self.tell("이미 있는 서버입니다"),
             _ => self.tell_of_new(&back),
         }

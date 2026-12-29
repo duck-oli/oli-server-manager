@@ -1031,6 +1031,17 @@ async fn a_link_tells_what_came_of_it() {
     answers(Added::Changed);
     world.work.add(invite(1, 2)).await.unwrap();
     assert_eq!(last().text, "초대 링크를 바꿨습니다");
+    answers(Added::Later);
+    world.work.add(invite(1, 2)).await.unwrap();
+    assert_eq!(last().text, "서버에 연결되면 초대 링크를 바꿉니다");
+    let links = world.now().links;
+    answers(Added::Refused);
+    world.work.add(invite(1, 2)).await.unwrap();
+    assert_eq!(
+        last().text,
+        "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요"
+    );
+    assert_eq!(world.now().links, links);
     answers(Added::Same);
     world.work.add(invite(1, 2)).await.unwrap();
     assert_eq!((&*last().text, last().open), ("이미 있는 서버입니다", None));
