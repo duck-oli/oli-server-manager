@@ -693,6 +693,16 @@ fn the_work_for_another_server_is_named_and_leads_there() {
 }
 
 #[test]
+fn the_work_for_a_server_that_is_listed_no_more_leads_nowhere() {
+    let line = put().doing("gone", Step::Checking).line();
+    assert_eq!(
+        (line.big, &*line.text),
+        (Big::Busy("확인하는 중"), "확인 중")
+    );
+    assert_eq!(line.acts, []);
+}
+
+#[test]
 fn a_game_on_another_server_is_named_and_files_can_be_had_early() {
     let playing = put().playing("oak");
     let text = "'참나무 마을'에서 게임 중";

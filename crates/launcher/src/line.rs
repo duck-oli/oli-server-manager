@@ -665,6 +665,10 @@ impl At<'_> {
             Step::Fetching(_) => ("받는 중", "받는 중"),
             Step::Preparing | Step::Starting => ("켜는 중", "게임 켜는 중"),
         };
+        // One that is listed no more has no name, and no page to lead to.
+        if self.shown.find(&doing.id).is_none() {
+            return Some(Line::new(Big::Busy(big), what));
+        }
         let name = self.shown.name(&doing.id);
         let line = Line::new(Big::Busy(big), format!("'{name}' {what}")).named(name);
         Some(line.acts([Act::OpenServer(doing.id.clone())]))

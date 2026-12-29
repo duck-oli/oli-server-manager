@@ -3247,15 +3247,51 @@ async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() 
     world.ends(Ended::Fine).await;
     assert_eq!(world.work.log(&id("lab")).await, "");
 
-    world.fake.hold("fit");
+    // Of one that is being started, too: nothing stops that any more.
+    world.fake.hold("go");
     world.press("oak");
-    world.called("fit oak").await;
+    world
+        .until(|shown| step(shown) == Some(Step::Starting))
+        .await;
     unlist(&world, "oak");
     world.rest().await;
-    assert!(is_kept(&world, "oak"));
+    assert!(is_kept(&world, "oak") && world.now().does(&id("oak")));
     world.fake.let_on();
-    world.rest().await;
+    world.game(|look| look.window = true);
+    world.until(|shown| shown.plays(&id("oak"))).await;
+    world.ends(Ended::Fine).await;
     assert!(!is_kept(&world, "oak"));
+}
+
+/// Its page is gone with it, and the work would keep every other server waiting.
+#[tokio::test(start_paused = true)]
+async fn work_for_a_server_that_its_manager_lists_no_more_is_given_up() {
+    let cancelled = "게임 켜기를 취소했습니다".to_string();
+    // While it is checked, while its files come, and while its game is made ready.
+    for (point, told) in [("plan", true), ("fit", false), ("ready", false)] {
+        let world = world().await;
+        world.fake.hold(point);
+        world.press("lab");
+        world.called(&format!("{point} lab")).await;
+        world.rest().await;
+        // A manager that is away can tell less than it has.
+        let reach = |reach| {
+            let list = &world.managers.list;
+            list.send_modify(|list| list[0].reach = reach);
+        };
+        reach(Reach::Away);
+        unlist(&world, "lab");
+        world.rest().await;
+        assert!(world.now().does(&id("lab")), "{point}");
+        reach(Reach::There { relayed: false });
+        world.rest().await;
+        assert_eq!(world.now().doing, None, "{point}");
+        assert_eq!(world.notices().contains(&cancelled), told, "{point}");
+        // Another server is played on at once.
+        world.fake.let_on();
+        world.plays("oak").await;
+        assert_eq!(count(&world, "go oli_friend"), 1, "{point}");
+    }
 }
 
 /// A server that is not listed for a while, or whose servers the friend takes out, is

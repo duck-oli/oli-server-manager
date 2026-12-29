@@ -533,6 +533,9 @@ impl Inner {
             lock(&self.gone).remove(&id);
             self.goes_on(|inner| async move { inner.remember(&id).await });
         }
+        // There is nothing to play on any more, and its page, which could stop the
+        // work, is gone with it: every other server would wait for nothing.
+        self.stop_work_where(|job| !may_have(managers, &job.id));
         self.drop_gone();
         self.welcome();
         self.follow_the_list();
@@ -1579,10 +1582,15 @@ impl Inner {
 
     /// The server is looked at once what was stopped has ended, see [`Inner::end`].
     fn stop_work(&self) {
+        lock(&self.state).then = None;
+        self.stop_work_where(|_| true);
+    }
+
+    /// Stops the work if it is such.
+    fn stop_work_where(&self, such: impl FnOnce(&Job) -> bool) {
         let mut state = lock(&self.state);
-        state.then = None;
         // A game that is there is not ended by the launcher.
-        let Some(job) = state.job.take_if(|job| !job.starts) else {
+        let Some(job) = state.job.take_if(|job| !job.starts && such(job)) else {
             return;
         };
         job.cancel.cancel();

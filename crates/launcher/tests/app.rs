@@ -1617,6 +1617,27 @@ fn the_downloads_open_at_their_cancel_and_give_the_focus_back(cx: &mut TestAppCo
     assert!(run.has_focus(cx, "다운로드, 받는 중 38%"));
 }
 
+/// Its page is gone, which is where it is stopped else, and every other server waits.
+#[gpui_kit::test]
+fn work_for_a_server_without_a_page_is_stopped_in_the_downloads(cx: &mut TestAppContext) {
+    for (variant, said) in [("check", "확인하는 중"), ("start", "켜는 중")] {
+        let run = launch(cx, variant);
+        // While its page is there that has the button.
+        run.click_id(cx, "downloads");
+        assert!(run.shows(cx, "받는 파일이 없습니다"), "{variant}");
+        run.press(cx, "escape");
+        run.change(cx, |shown| {
+            shown.doing.as_mut().unwrap().id = id("gone");
+        });
+        assert!(run.shows(cx, &format!("다운로드, {said}")), "{variant}");
+        run.click_id(cx, "downloads");
+        assert!(run.has_focus(cx, "취소"), "{variant}");
+        run.asked();
+        run.click_id(cx, "cancel-download");
+        assert_eq!(run.asked(), ["cancel"], "{variant}");
+    }
+}
+
 #[gpui_kit::test]
 fn the_downloads_close_when_the_focus_leaves_them(cx: &mut TestAppContext) {
     let run = launch(cx, "down");
