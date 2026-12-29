@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
 use super::{MAX_ENTRIES, MAX_UNPACKED, Places, Stage, file_error, onward, relative};
-use crate::http::{Artifact, Hash, Http};
+use crate::http::{Artifact, Hash, Http, put_on_disk};
 use crate::provider::{bad_answer, checksum, file_name};
 use crate::{Error, Result};
 
@@ -178,7 +178,7 @@ fn unpack(
         }
         // Before the folder gets its name: a Java is taken for installed once
         // its `java.exe` is there.
-        settle(&file).map_err(failed)?;
+        put_on_disk(settle, &file).map_err(failed)?;
     }
     Ok(())
 }
@@ -229,6 +229,10 @@ mod tests {
         let refused = |_: &File| Err(io::ErrorKind::PermissionDenied.into());
         let result = unpack_with("refused", &refused);
         assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+
+        // A drive that does not know the call keeps the Java as it did.
+        let unknown = |_: &File| Err(io::Error::from_raw_os_error(1));
+        unpack_with("unknown", &unknown).unwrap();
     }
 
     #[test]

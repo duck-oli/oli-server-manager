@@ -20,6 +20,9 @@ use sha1::Sha1;
 use sha2::digest::DynDigest;
 use sha2::{Sha256, Sha512};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+};
 
 pub(crate) use handle::{full_name, long_path};
 pub(crate) use public::may_ask;
@@ -57,6 +60,24 @@ pub(crate) struct Settling(pub(crate) Arc<Settle>);
 impl fmt::Debug for Settling {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Settling")
+    }
+}
+
+/// Has `settle` put `file` on the disk. A drive that does not know the call, as
+/// some of the network, is gone on with as before there was one: what was written
+/// is as safe there as it ever was.
+pub(crate) fn put_on_disk(settle: &dyn Fn(&File) -> io::Result<()>, file: &File) -> io::Result<()> {
+    let Err(error) = settle(file) else {
+        return Ok(());
+    };
+    let unknown = [
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+        ERROR_INVALID_PARAMETER,
+    ];
+    match error.raw_os_error() {
+        Some(code) if unknown.contains(&(code as u32)) => Ok(()),
+        _ => Err(error),
     }
 }
 
@@ -194,7 +215,8 @@ impl Http {
         // threads of the network, which go on with other files meanwhile. A
         // call that is dropped here drops the part there, which removes it.
         let settle = self.settle.clone();
-        let settling = tokio::task::spawn_blocking(move || ((settle.0)(&part.file), part));
+        let settling =
+            tokio::task::spawn_blocking(move || (put_on_disk(&*settle.0, &part.file), part));
         let (settled, part) = settling
             .await
             .map_err(|error| write_error(dest, a.size, io::Error::other(error)))?;
@@ -352,12 +374,14 @@ fn client() -> reqwest::ClientBuilder {
 
 /// Whether a request that came by `previous`, the first of all being what was asked
 /// for, may go on to `next`. What began with https stays with it: otherwise anyone
-/// on the way could answer in the place of the publisher.
+/// on the way could answer in the place of the publisher. Nor does it go on with a
+/// name or a password, which whoever sends it on would have it tell that host.
 pub(crate) fn may_follow(previous: &[Url], next: &Url) -> bool {
     let secure = previous
         .first()
         .is_some_and(|first| first.scheme() == "https");
-    previous.len() <= MAX_REDIRECTS && (!secure || next.scheme() == "https")
+    let unnamed = next.username().is_empty() && next.password().is_none();
+    unnamed && previous.len() <= MAX_REDIRECTS && (!secure || next.scheme() == "https")
 }
 
 fn too_long(url: &str) -> Error {
@@ -400,7 +424,8 @@ fn write_error(path: &Path, need: Option<u64>, source: io::Error) -> Error {
 
 fn request_error(error: reqwest::Error) -> Error {
     if error.is_builder() || error.is_redirect() {
-        Error::Request(error.to_string())
+        // Without the address, which can hold what only its host is to know.
+        Error::Request(error.without_url().to_string())
     } else {
         Error::Offline
     }
@@ -471,6 +496,10 @@ impl Drop for Part {
 mod tests {
     use std::sync::Mutex;
 
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        ERROR_WRITE_FAULT,
+    };
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -531,6 +560,70 @@ mod tests {
         let result = download.await;
         assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
         assert!(!dest.exists() && !part_name(&dest).exists());
+    }
+
+    /// Such as some drives of the network. What was written is as safe there as
+    /// it was before there was such a call, and the file is taken.
+    #[tokio::test]
+    async fn a_drive_that_cannot_write_through_does_not_end_a_download() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"the jar"))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("a.jar");
+        let artifact = Artifact {
+            url: server.uri(),
+            file_name: "a.jar".to_string(),
+            hash: None,
+            size: None,
+        };
+        let mut http = Http::new(&Paths::with_roots(temp.path(), temp.path())).unwrap();
+        let cancel = CancellationToken::new();
+        let fails_with = |code: u32| {
+            let failed = move |_: &File| Err(io::Error::from_raw_os_error(code as i32));
+            Settling(Arc::new(failed))
+        };
+
+        for code in [
+            ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_PARAMETER,
+        ] {
+            http.settle = fails_with(code);
+            let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+            download
+                .await
+                .unwrap_or_else(|error| panic!("{code}: {error}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"the jar", "{code}");
+            std::fs::remove_file(&dest).unwrap();
+        }
+        // A drive that knows the call and could not do it.
+        for code in [ERROR_WRITE_FAULT, ERROR_ACCESS_DENIED] {
+            http.settle = fails_with(code);
+            let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+            let result = download.await;
+            assert!(
+                matches!(result, Err(Error::Io { .. })),
+                "{code}: {result:?}"
+            );
+            assert!(!dest.exists() && !part_name(&dest).exists());
+        }
+    }
+
+    #[test]
+    fn a_name_or_a_password_is_not_followed() {
+        let asked = ["https://a.net".parse().unwrap()];
+        let follows = |next: &str| may_follow(&asked, &next.parse().unwrap());
+        assert!(follows("https://b.net/a@b"));
+        for next in [
+            "https://name@b.net",
+            "https://name:word@b.net",
+            "https://:word@b.net",
+        ] {
+            assert!(!follows(next), "{next}");
+        }
     }
 
     #[test]

@@ -1093,3 +1093,46 @@ async fn no_referer_goes_along_where_a_request_is_sent_on() {
         assert_eq!(request.headers.get("referer"), None, "{}", request.url);
     }
 }
+
+/// Whoever sends a request on can write anything into where it goes. What such
+/// an address holds is not sent along, and is not in what is said of it.
+#[tokio::test]
+async fn a_request_is_not_sent_on_to_an_address_with_a_name_or_a_password() {
+    let (http, dir) = setup();
+    let server = MockServer::start().await;
+    Mock::given(path("/elsewhere"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY))
+        .mount(&server)
+        .await;
+    let cancel = CancellationToken::new();
+    let dest = dir.path().join("server.jar");
+    for (number, userinfo) in ["name:word@", "name@", ":word@"].into_iter().enumerate() {
+        let elsewhere = format!("http://{userinfo}{}/elsewhere", server.address());
+        let asked = format!("/list-{number}");
+        Mock::given(path(asked.as_str()))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", elsewhere.as_str()))
+            .mount(&server)
+            .await;
+        let url = format!("{}{asked}", server.uri());
+
+        let answer = http.get(&url).await.map(drop);
+        let artifact = artifact(url, None);
+        let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+        for result in [answer, download.await] {
+            let Err(Error::Request(said)) = result else {
+                panic!("{userinfo}: {result:?}");
+            };
+            for part in ["word", "name@", "elsewhere", "list", "127.0.0.1"] {
+                assert!(!said.contains(part), "{userinfo}: {said}");
+            }
+        }
+        assert!(!dest.exists());
+    }
+
+    let asked = server.received_requests().await.unwrap();
+    assert!(
+        asked
+            .iter()
+            .all(|request| request.url.path() != "/elsewhere")
+    );
+}
