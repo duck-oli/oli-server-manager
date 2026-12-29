@@ -879,10 +879,9 @@ impl AddServerPage {
             notes.push(warning("folder-changed", FOLDER_CHANGED));
         }
         notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
-        // It keeps the button off, also while the row that says so is away.
-        let away = form
-            .java_too_old()
-            .filter(|_| !self.more && form.mode == Mode::New);
+        // Said here while the row of the Java is away. For a new server it is
+        // also what keeps the button off.
+        let away = form.java_too_old().filter(|_| !self.more && with_more);
         notes.extend(away.map(|too_old| warning("java-too-old", said_too_old(too_old))));
         // What kept the last press from doing anything.
         notes.extend(form.refused(form.mode).map(|why| {

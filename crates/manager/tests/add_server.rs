@@ -702,6 +702,11 @@ fn a_folder_is_added_with_a_java_that_seems_too_old_and_is_told_so(cx: &mut Test
 
     assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
     assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
+
+    // Also with the row of the Java away.
+    run.click(cx, "더 보기");
+    assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
 }
 
 #[gpui_kit::test]
