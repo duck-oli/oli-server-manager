@@ -331,6 +331,7 @@ pub(super) fn view(
                     }),
             ),
         );
+        let mut record = None;
         if open {
             // Only while it is shown, and on this thread: the lock is short.
             let output = page.model.read(cx).backend().job_output(job.id);
@@ -371,13 +372,18 @@ pub(super) fn view(
                 &page.output_focus,
                 window,
             );
-            body = body.child(with_scrollbar(
+            record = Some(with_scrollbar(
                 lines,
                 "job-lines-bar",
                 &page.output_scroll,
                 Pixels::ZERO,
             ));
         }
+        body = body.child(
+            reveal_drawn("job-record", record)
+                .measured()
+                .gap(size::DIALOG_GAP),
+        );
     }
 
     let view = div()

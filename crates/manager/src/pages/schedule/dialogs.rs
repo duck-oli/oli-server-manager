@@ -2,15 +2,14 @@
 //! when a schedule runs (`#when`).
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Toggled, Window, base::Button, div,
-    prelude::FluentBuilder as _,
+    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, ParentElement as _, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Toggled,
+    Window, base::Button, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::plans::{Days, Schedule, TimeOfDay, When};
 use mcsm_ui::{
     BtnStyle, InputState, Surface, dialog, focus_mark, keyed_focus, number_input, radio_rows,
-    segmented, text_input,
+    reveal, segmented, text_input,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
@@ -162,7 +161,7 @@ impl SchedulePage {
         let body_state = state.clone();
         dialog("언제")
             .wide()
-            .body(move |window, cx| render_when_body(&body_state, window, cx))
+            .body(move |_, cx| render_when_body(&body_state, cx))
             .action("저장", BtnStyle::Primary, move |window, cx| {
                 let valid = state.update(cx, |state, cx| {
                     let result = state.validate(cx);
@@ -182,7 +181,7 @@ impl SchedulePage {
     }
 }
 
-fn render_when_body(state: &Entity<WhenDialog>, window: &mut Window, cx: &mut App) -> Div {
+fn render_when_body(state: &Entity<WhenDialog>, cx: &mut App) -> Div {
     let cur = state.read(cx);
     let kind = cur.kind;
     let interval = cur.interval;
@@ -209,32 +208,29 @@ fn render_when_body(state: &Entity<WhenDialog>, window: &mut Window, cx: &mut Ap
             })
     };
 
-    let detail: AnyElement = match kind {
-        0 => {
-            let state = state.clone();
-            div()
-                .flex()
-                .child(
-                    segmented("when-interval", &INTERVAL_LABELS, interval)
-                        .name("간격")
-                        .on_select(move |ix, window, cx| {
-                            state.update(cx, |s, cx| {
-                                s.interval = ix;
-                                cx.notify();
-                            });
-                            window.refresh();
-                        }),
-                )
-                .into_any_element()
-        }
-        1 => {
-            let time = text_input(&time_input, "시각", Surface::Card)
-                .mono()
-                .narrow()
-                .when_some(time_error, |f, err| f.invalid(err));
-            div().w_full().child(time).into_any_element()
-        }
-        2 => {
+    let interval = {
+        let state = state.clone();
+        let shown = (kind == 0).then_some(interval);
+        reveal("when-interval-row", shown, move |interval, _, _| {
+            div().flex().child(
+                segmented("when-interval", &INTERVAL_LABELS, interval)
+                    .name("간격")
+                    .on_select(move |ix, window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.interval = ix;
+                            cx.notify();
+                        });
+                        window.refresh();
+                    }),
+            )
+        })
+        .gap(size::DIALOG_GAP)
+    };
+
+    let week = {
+        let state = state.clone();
+        let shown = (kind == 2).then_some((days, days_error));
+        reveal("when-days-row", shown, move |(days, error), window, cx| {
             let day_buttons = div()
                 .flex()
                 .flex_wrap()
@@ -274,43 +270,35 @@ fn render_when_body(state: &Entity<WhenDialog>, window: &mut Window, cx: &mut Ap
                             window.refresh();
                         })
                 }));
-            let time = text_input(&time_input, "시각", Surface::Card)
-                .mono()
-                .narrow()
-                .when_some(time_error, |f, err| f.invalid(err));
+            let fault = reveal("when-days-fault", error, |err, _, _| {
+                div()
+                    .id("when-days-error")
+                    .test_support()
+                    .role(Role::Alert)
+                    .aria_label(err)
+                    .text(text::CAPTION)
+                    .text_color(color::FAIL)
+                    .child(err)
+            })
+            .gap(size::FIELD_ERROR_GAP);
             div()
-                .w_full()
                 .flex()
                 .flex_col()
-                .gap(size::DIALOG_GAP)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(size::FIELD_ERROR_GAP)
-                        .child(day_buttons)
-                        .when_some(days_error, |this, err| {
-                            this.child(
-                                div()
-                                    .id("when-days-error")
-                                    .test_support()
-                                    .role(Role::Alert)
-                                    .aria_label(err)
-                                    .text(text::CAPTION)
-                                    .text_color(color::FAIL)
-                                    .child(err),
-                            )
-                        }),
-                )
-                .child(time)
-                .into_any_element()
-        }
-        _ => {
+                .gap(size::FIELD_ERROR_GAP)
+                .child(day_buttons)
+                .child(fault)
+        })
+        .gap(size::DIALOG_GAP)
+    };
+
+    let month = {
+        let shown = (kind == 3).then_some((day_input, day_error));
+        reveal("when-day-row", shown, |(day_input, day_error), _, _| {
             let day_field = number_input(&day_input, "날짜", Surface::Card)
                 .mono()
                 .narrow()
                 .when_some(day_error, |f, err| f.invalid(err));
-            let day_row = div()
+            div()
                 .flex()
                 .items_start()
                 .gap(size::CONTROL_GAP)
@@ -322,26 +310,28 @@ fn render_when_body(state: &Entity<WhenDialog>, window: &mut Window, cx: &mut Ap
                         .items_center()
                         .text_color(color::DIM)
                         .child("일"),
-                );
-            let time = text_input(&time_input, "시각", Surface::Card)
-                .mono()
-                .narrow()
-                .when_some(time_error, |f, err| f.invalid(err));
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(size::DIALOG_GAP)
-                .child(day_row)
-                .child(time)
-                .into_any_element()
-        }
+                )
+        })
+        .gap(size::DIALOG_GAP)
     };
+
+    let shown = (kind != 0).then_some((time_input, time_error));
+    let time = reveal("when-time-row", shown, |(time_input, time_error), _, _| {
+        let time = text_input(&time_input, "시각", Surface::Card)
+            .mono()
+            .narrow()
+            .when_some(time_error, |f, err| f.invalid(err));
+        div().w_full().child(time)
+    })
+    .gap(size::DIALOG_GAP);
 
     div()
         .flex()
         .flex_col()
         .gap(size::DIALOG_GAP)
         .child(div().flex().child(kind_selector))
-        .child(detail)
+        .child(interval)
+        .child(week)
+        .child(month)
+        .child(time)
 }
