@@ -374,7 +374,10 @@ fn a_long_line_of_the_console_stays_beside_its_time(cx: &mut TestAppContext) {
         let words = window.within(id).find("console-text").bounds();
         (row.bounds(), words)
     });
-    assert!(row.size.height > px(30.), "it takes more than one row: {row:?}");
+    assert!(
+        row.size.height > px(30.),
+        "it takes more than one row: {row:?}"
+    );
     assert!(words.left() > row.left() + px(40.), "{words:?} in {row:?}");
     assert_eq!(words.size.height, row.size.height);
 }
