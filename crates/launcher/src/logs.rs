@@ -205,16 +205,34 @@ impl Listen {
     }
 
     /// Whether what has come since the last time says that the game was not let in.
-    /// `None` if it says nothing of that, `Some(false)` when it tries anew.
+    /// `None` if it says nothing of that, `Some(false)` when it tries anew. All that
+    /// is there is read, a piece at a time.
     pub fn shut_out(&mut self) -> Option<bool> {
-        let mut new = Vec::new();
-        if let Ok(mut file) = File::open(&self.file)
-            && file.seek(SeekFrom::Start(self.read)).is_ok()
-        {
-            let _ = file.take(MOST).read_to_end(&mut new);
+        let mut file = File::open(&self.file).ok()?;
+        // What has come while it is read is for the next time.
+        let end = file.metadata().ok()?.len();
+        // A log that became shorter is another, and is read from its beginning.
+        if end < self.read {
+            (self.read, self.since) = (0, None);
+            self.rest.clear();
         }
-        self.read += new.len() as u64;
-        self.rest.extend(new);
+        file.seek(SeekFrom::Start(self.read)).ok()?;
+        let mut left = file.take(end - self.read);
+        let (mut new, mut said) = (Vec::new(), None);
+        loop {
+            new.clear();
+            let piece = left.by_ref().take(MOST).read_to_end(&mut new);
+            if piece.is_err() || new.is_empty() {
+                return said;
+            }
+            self.read += new.len() as u64;
+            self.rest.extend_from_slice(&new);
+            said = self.hear_whole().or(said);
+        }
+    }
+
+    /// Hears the lines that have their end.
+    fn hear_whole(&mut self) -> Option<bool> {
         let mut said = None;
         if let Some(end) = self.rest.iter().rposition(|byte| *byte == b'\n') {
             let rest = self.rest.split_off(end + 1);
@@ -415,5 +433,23 @@ mod tests {
         text.push_str("Client disconnected with reason: Server closed\n");
         fs::write(&log, &text).unwrap();
         assert_eq!(listen.shut_out(), Some(false));
+    }
+
+    /// A game can print much at once and then nothing for long.
+    #[test]
+    fn all_that_is_there_is_read_and_a_log_begun_anew_from_its_start() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let log = temp.path().join("logs").join(OUTPUT);
+        let mut listen = Listen::to(temp.path());
+        let much = "[main/INFO]: a mod says hello\n".repeat(MOST as usize / 8);
+        let turns = "Connecting to 127.0.0.1, 5123\n";
+        let refused = "[Render thread/WARN]: Couldn't connect to server\n";
+        fs::write(&log, format!("{turns}{much}{refused}half a li")).unwrap();
+        assert_eq!(listen.shut_out(), Some(true));
+        // Shorter than what was read: it is another.
+        fs::write(&log, format!("{turns}{refused}")).unwrap();
+        assert_eq!(listen.shut_out(), Some(true));
+        assert_eq!(listen.shut_out(), None);
     }
 }
