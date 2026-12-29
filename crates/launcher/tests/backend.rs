@@ -7,7 +7,7 @@ use std::{fs, sync::Arc, time::Duration};
 
 use common::*;
 use mcsm_launcher::{
-    backend::{Backend, Manager, Reach, Real},
+    backend::{Added, Backend, Manager, Reach, Real},
     paths::Paths,
 };
 use mcsm_link::{Host, Invite, Key, Kind, Net, Secret, State};
@@ -268,4 +268,59 @@ async fn what_a_manager_tells_and_cannot_be_saved_is_said_of_it() {
     let saved = |list: &[Manager]| !list[0].unsaved && names(list) == ["또 마을"];
     until(&real, saved).await;
     real.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_says_whether_its_manager_was_there() {
+    let world = world().await;
+    let real = world.launcher().await;
+    assert_eq!(real.add(world.invite()).await.unwrap(), Added::New);
+    assert_eq!(real.add(world.invite()).await.unwrap(), Added::Same);
+    let other = Invite {
+        secret: Secret::new([8; 32]),
+        ..world.invite()
+    };
+    assert_eq!(real.add(other).await.unwrap(), Added::Changed);
+    real.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_is_looked_for_anew_when_asked_to() {
+    let world = world().await;
+    let real = world.launcher().await;
+    real.add(world.invite()).await.unwrap();
+    until(&real, there).await;
+    let host = world.key.id();
+    let friends = real.friends();
+    let before = Arc::downgrade(&friends.of(&host).unwrap());
+    real.again(host).await;
+    until(&real, there).await;
+    assert!(before.upgrade().is_none(), "the old connection is left");
+    // What is shown can still be that of the old one.
+    let anew = async {
+        while friends.of(&host).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LONG, anew).await.expect("it is not looked for");
+    in_house(&world.host, 1).await;
+    // One that is not kept is nobody's.
+    real.again([9; 32]).await;
+    real.remove(host).await.unwrap();
+    assert!(friends.of(&host).is_none());
+    in_house(&world.host, 0).await;
+    real.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leave_is_taken_though_someone_still_asks_through_the_connection() {
+    let world = world().await;
+    let real = world.launcher().await;
+    real.add(world.invite()).await.unwrap();
+    until(&real, there).await;
+    let held = real.friends().of(&world.key.id()).unwrap();
+    let closed = timeout(LONG, real.close()).await;
+    closed.expect("it waits for who asks");
+    drop(held);
+    in_house(&world.host, 0).await;
 }

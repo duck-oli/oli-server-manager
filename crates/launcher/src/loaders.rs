@@ -93,12 +93,52 @@ pub trait Outside: Fetch {
         on: OnBytes<'_>,
         cancel: &CancellationToken,
     ) -> mcsm_core::Result<PathBuf>;
+
+    /// How much is to be downloaded for that `java.exe`: 0 if it is there, or if
+    /// nobody tells.
+    async fn java_size(&self, _major: u32, _cancel: &CancellationToken) -> mcsm_core::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// The publishers themselves, with the Java the app keeps.
 pub struct Web {
     pub http: Arc<Http>,
     pub java: Arc<JavaStore>,
+}
+
+/// About how much making a loader ready downloads, for the friend to know before:
+/// nobody tells it. 0 if one that fits is there.
+pub async fn about(game: &str, loader: &Loader, minecraft: &Path) -> u64 {
+    /// What an installer and its libraries take, as they were measured.
+    const INSTALLER: u64 = 50 << 20;
+    /// The libraries of Fabric and Quilt.
+    const LIBRARIES: u64 = 5 << 20;
+    let (kind, game) = (loader.kind, game.to_owned());
+    let version = loader.version.clone();
+    let versions = minecraft.join("versions");
+    let is_there = blocking(move || {
+        // The version stands before or after that of the game.
+        let mark = '\u{0}';
+        let id = id_of(kind, &game, version.as_deref().unwrap_or("\u{0}"));
+        let (before, after) = id.split_once(mark).unwrap_or((&id, ""));
+        let mut entries = std::fs::read_dir(&versions).into_iter().flatten().flatten();
+        entries.any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            match version {
+                Some(_) => name == id,
+                // The name of NeoForge's does not say of what game it is.
+                None if kind == LoaderKind::NeoForge => false,
+                None => name.starts_with(before) && name.ends_with(after),
+            }
+        })
+    });
+    match (is_there.await, kind) {
+        (true, _) => 0,
+        (_, LoaderKind::Fabric | LoaderKind::Quilt) => LIBRARIES,
+        (_, LoaderKind::Forge | LoaderKind::NeoForge) => INSTALLER,
+    }
 }
 
 /// Makes the loader of a version of the game ready, the newest there is if none is
@@ -318,5 +358,13 @@ impl Outside for Web {
             .ensure(&self.http, vendor, major, JavaNeed::Run, on, cancel)
             .await?;
         Ok(java.exe)
+    }
+
+    async fn java_size(&self, major: u32, cancel: &CancellationToken) -> mcsm_core::Result<u64> {
+        let default = JavaVendor::default();
+        let vendor = resolve(&JavaChoice::Auto, default, major).unwrap_or(default);
+        let need = JavaNeed::Run;
+        let java = self.java.prepare(&self.http, vendor, major, need, cancel);
+        Ok(java.await?.size())
     }
 }

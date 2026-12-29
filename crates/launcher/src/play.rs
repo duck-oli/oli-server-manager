@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::account::Session;
 use crate::game::{self, Home, Launch, Options, Ready};
-use crate::loaders::{self, Job, Outside, Web};
+use crate::loaders::{self, Job, LoaderVersion, Outside, Web};
 use crate::paths::Paths;
 use crate::start::{Direct, Running, Start};
 use crate::{Error, Result};
@@ -92,34 +92,71 @@ impl Play {
         tx: UnboundedSender<Progress>,
         cancel: &CancellationToken,
     ) -> Result<Ready> {
-        if self.running().is_some() {
-            return Err(Error::GameOpen);
+        let loader = self.loader(wish.server, tx.clone(), cancel).await?;
+        self.game(wish, loader, tx, cancel).await
+    }
+
+    /// The loader of a server alone, if it has one: the beginning of [`Play::ready`].
+    pub async fn loader(
+        &self,
+        server: &ServerCard,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<LoaderVersion>> {
+        self.none_runs()?;
+        let job = self.job(tx, cancel);
+        Ok(match &server.loader {
+            Some(loader) => Some(loaders::ready(&server.game, loader, &job).await?),
+            None => None,
+        })
+    }
+
+    /// The game with its loader, which is ready: the rest of [`Play::ready`].
+    pub async fn game(
+        &self,
+        wish: &Wish<'_>,
+        loader: Option<LoaderVersion>,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Ready> {
+        self.none_runs()?;
+        let job = self.job(tx, cancel);
+        game::ready(&launch(wish, loader), &self.home, &job).await
+    }
+
+    /// How much [`Play::ready`] would download, by its parts. That of the loader is
+    /// only about right.
+    pub async fn need(&self, wish: &Wish<'_>, cancel: &CancellationToken) -> Result<Sizes> {
+        let (tx, _unheard) = tokio::sync::mpsc::unbounded_channel();
+        let loader = match &wish.server.loader {
+            Some(loader) => loaders::about(&wish.server.game, loader, &self.minecraft).await,
+            None => 0,
+        };
+        let need = game::need(&launch(wish, None), &self.home, &self.job(tx, cancel)).await?;
+        Ok(Sizes {
+            loader,
+            game: need.bytes,
+            java: need.java,
+        })
+    }
+
+    /// The files are not changed under a game that runs.
+    fn none_runs(&self) -> Result<()> {
+        match self.running() {
+            Some(_) => Err(Error::GameOpen),
+            None => Ok(()),
         }
-        let job = Job {
+    }
+
+    fn job(&self, tx: UnboundedSender<Progress>, cancel: &CancellationToken) -> Job {
+        Job {
             minecraft: self.minecraft.clone(),
             tmp: self.tmp.clone(),
             notes: self.notes.clone(),
             outside: self.outside.clone(),
             tx,
             cancel: cancel.clone(),
-        };
-        let game = &wish.server.game;
-        let loader = match &wish.server.loader {
-            Some(loader) => Some(loaders::ready(game, loader, &job).await?),
-            None => None,
-        };
-        let launch = Launch {
-            game: game.clone(),
-            loader,
-            game_dir: wish.game_dir.to_path_buf(),
-            address: Some(wish.address),
-            memory_mb: wish.memory_mb.unwrap_or(wish.pack.memory_mb),
-            jvm: match wish.jvm {
-                Some(own) => Options::OfFriend(own.to_vec()),
-                None => Options::OfManager(wish.pack.jvm.clone()),
-            },
-        };
-        game::ready(&launch, &self.home, &job).await
+        }
     }
 
     /// The second half of [`Play::start`].
@@ -130,5 +167,33 @@ impl Play {
     /// The game that runs, also one that was started before the launcher was.
     pub fn running(&self) -> Option<Running> {
         self.start.running()
+    }
+}
+
+/// What is to be downloaded for a game, beside the files of its server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sizes {
+    pub loader: u64,
+    pub game: u64,
+    pub java: u64,
+}
+
+impl Sizes {
+    pub fn all(self) -> u64 {
+        self.loader + self.game + self.java
+    }
+}
+
+fn launch(wish: &Wish<'_>, loader: Option<LoaderVersion>) -> Launch {
+    Launch {
+        game: wish.server.game.clone(),
+        loader,
+        game_dir: wish.game_dir.to_path_buf(),
+        address: Some(wish.address),
+        memory_mb: wish.memory_mb.unwrap_or(wish.pack.memory_mb),
+        jvm: match wish.jvm {
+            Some(own) => Options::OfFriend(own.to_vec()),
+            None => Options::OfManager(wish.pack.jvm.clone()),
+        },
     }
 }

@@ -1,0 +1,649 @@
+//! The table of the design: what stands in the way of playing, in its order, and what
+//! the big button then says.
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use mcsm_launcher::{
+    account::{Out, Player},
+    backend::{Manager, Reach, Server},
+    fit::{Ask, Plan, Web},
+    line::{Act, Big, Line, Mark, line},
+    shown::{
+        Bytes, Doing, Failed, Files, Hand, Id, Known, Login, Of, Playing, Shown, Stage, Step,
+        Update,
+    },
+};
+use mcsm_link::{File, Kind, Loader, LoaderKind, Pack, Place, ServerCard, Source, State, Who};
+
+const MB: u64 = 1 << 20;
+
+fn id(server: &str) -> Id {
+    Id {
+        host: [1; 32],
+        server: server.into(),
+    }
+}
+
+fn server(id: &str, name: &str, state: State) -> Server {
+    Server {
+        id: id.into(),
+        name: name.into(),
+        kind: Kind::Fabric,
+        game: "26.4.1".into(),
+        color: None,
+        card: Some(ServerCard {
+            id: id.into(),
+            name: name.into(),
+            kind: Kind::Fabric,
+            game: "26.4.1".into(),
+            loader: Some(Loader {
+                kind: LoaderKind::Fabric,
+                version: None,
+            }),
+            state,
+            online: 3,
+            address: None,
+            ports: Vec::new(),
+            list: 1,
+            let_in: Some(true),
+            max: 20,
+        }),
+    }
+}
+
+fn plan(ask: Ask) -> Plan {
+    Plan {
+        fetch: Vec::new(),
+        bytes: 0,
+        gone: Vec::new(),
+        by_hand: Vec::new(),
+        ask,
+        from_host: Vec::new(),
+        lacking: false,
+    }
+}
+
+/// Two servers that are on, one of which can be played on right away.
+fn ready() -> Shown {
+    let mut shown = Shown {
+        managers: vec![Manager {
+            host: [1; 32],
+            reach: Reach::There { relayed: false },
+            servers: vec![
+                server("lab", "모드 실험실", State::On),
+                server("oak", "참나무 마을", State::On),
+            ],
+            unsaved: false,
+        }],
+        player: Some(Player {
+            name: "oli_friend".into(),
+            id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        }),
+        login: Login::In,
+        ..Shown::default()
+    };
+    for name in ["lab", "oak"] {
+        let of = Of {
+            fitted: true,
+            files: files(plan(Ask::Nothing)),
+            pack: Some(Arc::new(pack())),
+            ..Of::default()
+        };
+        shown.of.insert(id(name), of);
+    }
+    shown
+}
+
+fn pack() -> Pack {
+    Pack {
+        list: 1,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: Vec::new(),
+        left_out: 0,
+        left_out_needed: false,
+    }
+}
+
+fn files(plan: Plan) -> Files {
+    Files::Known(Known {
+        plan,
+        game_bytes: Some(428 * MB),
+    })
+}
+
+fn web() -> Web {
+    Web {
+        title: "BossArena".into(),
+        page: "https://www.curseforge.com/x".into(),
+        sha512: [7; 64],
+        size: 3,
+        must: true,
+    }
+}
+
+/// Where the server that is looked at stands.
+struct Put(Shown);
+
+impl Put {
+    fn reach(mut self, reach: Reach) -> Put {
+        self.0.managers[0].reach = reach;
+        if !matches!(reach, Reach::There { .. }) {
+            for server in &mut self.0.managers[0].servers {
+                server.card = None;
+            }
+        }
+        self
+    }
+
+    fn login(mut self, login: Login) -> Put {
+        self.0.login = login;
+        self
+    }
+
+    fn state(mut self, state: State) -> Put {
+        self.card().state = state;
+        self
+    }
+
+    fn lab(&mut self) -> &mut Server {
+        &mut self.0.managers[0].servers[0]
+    }
+
+    fn card(&mut self) -> &mut ServerCard {
+        self.lab().card.as_mut().unwrap()
+    }
+
+    fn stranger(mut self) -> Put {
+        self.card().let_in = Some(false);
+        self
+    }
+
+    fn of(mut self, change: impl FnOnce(&mut Of)) -> Put {
+        change(self.0.of.get_mut(&id("lab")).unwrap());
+        self
+    }
+
+    fn failed(self, failed: Failed) -> Put {
+        self.of(|of| of.failed = Some(failed))
+    }
+
+    fn first(self) -> Put {
+        self.of(|of| {
+            of.fitted = false;
+            of.files = files(Plan {
+                bytes: 170 * MB,
+                ..plan(Ask::First)
+            });
+        })
+    }
+
+    fn by_hand(self) -> Put {
+        self.of(|of| {
+            of.files = files(Plan {
+                by_hand: vec![web()],
+                ..plan(Ask::Nothing)
+            });
+        })
+    }
+
+    fn hand(self, stage: Stage) -> Put {
+        self.by_hand().of(|of| {
+            of.hand = Some(Hand {
+                sha512: [7; 64],
+                stage,
+            });
+        })
+    }
+
+    fn doing(mut self, server: &str, step: Step) -> Put {
+        self.0.doing = Some(Doing {
+            id: id(server),
+            step,
+            plays: true,
+            by_door: false,
+        });
+        self
+    }
+
+    fn playing(mut self, server: &str) -> Put {
+        self.0.playing = Some(Playing {
+            id: Some(id(server)),
+            by_door: true,
+            ..Playing::default()
+        });
+        self
+    }
+
+    fn play(mut self, change: impl FnOnce(&mut Playing)) -> Put {
+        change(self.0.playing.as_mut().unwrap());
+        self
+    }
+
+    fn update(mut self, update: Update) -> Put {
+        self.0.update = update;
+        self
+    }
+
+    fn line(&self) -> Line {
+        line(&self.0, &id("lab"))
+    }
+
+    /// The text, what is at its right, and the words of the buttons.
+    fn says(&self, big: Big, text: &str, aside: &str, acts: &[&str]) -> &Put {
+        let line = self.line();
+        let words: Vec<&str> = line.acts.iter().map(Act::word).collect();
+        assert_eq!(
+            (line.big, &*line.text, &*line.aside, &*words),
+            (big, text, aside, acts)
+        );
+        self
+    }
+
+    /// Whether the first button of the line is the blue one.
+    fn main(&self, first: bool) {
+        assert_eq!(self.line().first_is_main(), first);
+    }
+}
+
+fn put() -> Put {
+    Put(ready())
+}
+
+const GET: Big = Big::Get { early: false };
+const EARLY: Big = Big::Get { early: true };
+
+#[test]
+fn nothing_in_the_way_tells_who_plays() {
+    put().says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
+    assert_eq!(put().line().mark, Mark::Players);
+    let mut unsaid = put();
+    unsaid.card().max = 0;
+    unsaid.says(Big::Play, "3", "Fabric 26.4.1", &[]);
+}
+
+#[test]
+fn an_old_launcher_is_to_be_updated() {
+    let old = || put().reach(Reach::Outdated(Who::Launcher));
+    let text = "런처를 업데이트해야 합니다";
+    let new = old().update(Update::New("0.4.0".into()));
+    new.says(Big::Dead, text, "", &["업데이트"]).main(true);
+    // One that cannot do that yet has a button that is of no use.
+    old().says(Big::Dead, text, "", &["업데이트"]).main(false);
+    old()
+        .update(Update::Fetching("0.4.0".into()))
+        .says(Big::Dead, "업데이트 받는 중", "", &[]);
+    let failed = old().update(Update::Failed("0.4.0".into()));
+    failed
+        .says(Big::Dead, "업데이트를 받지 못했습니다", "", &["업데이트"])
+        .main(true);
+}
+
+#[test]
+fn an_old_manager_is_for_the_owner_to_update() {
+    let text = "서버 주인이 업데이트해야 합니다";
+    let old = put().reach(Reach::Outdated(Who::Manager));
+    old.says(Big::Dead, text, "", &["다시 시도"]).main(true);
+}
+
+#[test]
+fn a_link_that_was_changed_asks_for_the_new_one() {
+    let text = "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요";
+    let refused = put().reach(Reach::Refused);
+    refused
+        .says(Big::Dead, text, "", &["링크로 추가"])
+        .main(true);
+}
+
+#[test]
+fn the_pc_of_the_owner_and_the_net_are_told_apart() {
+    let mut away = put().reach(Reach::Away);
+    let text = "서버 주인의 PC에 연결할 수 없습니다";
+    away.says(Big::Dead, text, "", &["다시 시도"]).main(true);
+    away.0.offline = true;
+    let text = "인터넷에 연결되어 있지 않습니다";
+    away.says(Big::Dead, text, "", &["다시 시도"]);
+    let connecting = put().reach(Reach::Connecting);
+    connecting.says(Big::Dead, "연결하는 중", "", &[]);
+}
+
+#[test]
+fn signing_in_has_a_line_for_each_way_it_can_end() {
+    let out = |out| put().login(Login::Out(out));
+    let sign_in = "마이크로소프트 계정으로 로그인하세요";
+    out(None).says(Big::SignIn, sign_in, "", &[]);
+    out(Some(Out::Expired)).says(Big::SignIn, sign_in, "", &[]);
+    for why in [Out::NotSignedIn, Out::Broken] {
+        out(Some(why)).says(Big::SignIn, "로그인하지 못했습니다", "", &[]);
+    }
+    let asking = put().login(Login::Asking);
+    let text = "브라우저에서 로그인하세요";
+    asking.says(Big::Busy("로그인 중"), text, "", &["다시 열기", "취소"]);
+    let text = "이 계정에는 마인크래프트가 없습니다. Game Pass면 기본 런처를 한 번 켜세요";
+    out(Some(Out::NotOwned))
+        .says(Big::Dead, text, "", &["다른 계정으로 로그인"])
+        .main(true);
+    let text = "마인크래프트 닉네임을 먼저 정하세요";
+    let mut no_name = out(Some(Out::NoName));
+    no_name.says(Big::Dead, text, "", &["열기"]).main(true);
+    // Once the page was opened, signing in is next.
+    no_name.0.helped = true;
+    no_name.says(Big::SignIn, text, "", &["열기"]).main(false);
+    let text = "Xbox에서 이 계정을 막았습니다";
+    out(Some(Out::XboxRefused)).says(Big::Dead, text, "", &["Xbox 열기"]);
+    let text = "로그인을 확인할 수 없습니다";
+    out(Some(Out::NoNet)).says(Big::Dead, text, "", &["다시 시도"]);
+}
+
+#[test]
+fn who_is_not_on_the_whitelist_is_told_what_to_do() {
+    let text = "아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요";
+    let stranger = put().stranger();
+    stranger
+        .says(Big::Dead, text, "", &["닉네임 복사", "다시 확인"])
+        .main(true);
+    let mut unsaid = put();
+    unsaid.card().let_in = None;
+    unsaid.says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
+}
+
+#[test]
+fn a_file_by_hand_is_waited_for_and_put_in() {
+    let page = "CurseForge 열기";
+    let text = "BossArena는 웹 페이지에서 받아야 합니다";
+    put()
+        .by_hand()
+        .says(Big::Dead, text, "", &[page])
+        .main(true);
+    let waiting = put().hand(Stage::Waiting);
+    waiting
+        .says(Big::Dead, "BossArena를 기다리는 중", "", &[page])
+        .main(false);
+    let name = "BossArena-26.4.1-3.2.jar";
+    let came = put().hand(Stage::Came(PathBuf::from("X:/Downloads").join(name)));
+    came.says(Big::Dead, name, "방금 받음", &["넣기"])
+        .main(true);
+    let text = "받은 파일을 찾을 수 없습니다";
+    let missing = put().hand(Stage::Missing);
+    missing
+        .says(Big::Dead, text, "", &["파일 고르기", page])
+        .main(true);
+    // What the game may be without stands in nobody's way.
+    let optional = put().by_hand().of(|of| {
+        let Files::Known(known) = &mut of.files else {
+            unreachable!()
+        };
+        known.plan.by_hand[0].must = false;
+    });
+    optional.says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
+}
+
+#[test]
+fn the_first_time_tells_what_comes() {
+    let text = "처음 받는 서버입니다";
+    put().first().says(GET, text, "모두 598 MB", &[]);
+    let sent = put().first().of(|of| {
+        let Files::Known(known) = &mut of.files else {
+            unreachable!()
+        };
+        known.plan.from_host = vec![[1; 64], [2; 64]];
+        known.game_bytes = None;
+    });
+    sent.says(
+        Big::Dead,
+        text,
+        "2개는 서버 주인이 보냄, 파일 크기 확인 중",
+        &[],
+    );
+    let unknown = put().first().of(|of| of.files = Files::Unknown);
+    unknown.says(Big::Dead, "파일 크기 확인 중", "", &[]);
+    put()
+        .first()
+        .state(State::Off)
+        .says(EARLY, text, "모두 598 MB", &[]);
+}
+
+#[test]
+fn new_mods_of_the_owners_are_asked_about() {
+    let new = put().of(|of| {
+        of.files = files(Plan {
+            bytes: 3 * MB,
+            fetch: vec![File {
+                place: Place::Mod,
+                name: "눈싸움.jar".into(),
+                title: "눈싸움".into(),
+                number: None,
+                size: 3 * MB,
+                sha512: [9; 64],
+                must: true,
+                from: Source::Host,
+            }],
+            from_host: vec![[9; 64]],
+            ..plan(Ask::NewFromHost(vec!["눈싸움.jar".into()]))
+        });
+    });
+    new.says(GET, "새 모드 1개", "서버 주인이 보냄, 3 MB", &[]);
+}
+
+#[test]
+fn what_did_not_come_goes_on_where_it_was() {
+    let bytes = Bytes {
+        done: 228 * MB,
+        total: 598 * MB,
+        left: None,
+    };
+    let broken = put().first().failed(Failed::Broken(bytes));
+    broken.says(GET, "받다가 끊겼습니다", "228 / 598 MB", &[]);
+    let disk = |need| put().first().failed(Failed::Disk(need));
+    let text = "디스크 공간이 1.2 GB 모자랍니다";
+    disk(Some(1229 * MB)).says(GET, text, "", &["폴더 열기"]);
+    disk(None).says(GET, "디스크 공간이 모자랍니다", "", &["폴더 열기"]);
+    let text = "파일을 확인하지 못했습니다";
+    for unchecked in [
+        put().failed(Failed::Files),
+        put().first().of(|of| of.files = Files::Failed),
+    ] {
+        unchecked
+            .says(Big::Dead, text, "", &["다시 시도"])
+            .main(true);
+    }
+}
+
+#[test]
+fn each_other_reason_has_words_of_its_own() {
+    let mut texts = Vec::new();
+    for failed in [
+        Failed::LoaderTooOld,
+        Failed::Differs("a.jar".into()),
+        Failed::Folder,
+        Failed::TooLong,
+        Failed::GameOpen,
+    ] {
+        let line = put().failed(failed).line();
+        assert_eq!((line.big, line.mark), (Big::Play, Mark::Fail));
+        assert!(!texts.contains(&line.text) && !line.text.is_empty());
+        texts.push(line.text);
+    }
+    assert!(texts[1].contains("a.jar"));
+}
+
+#[test]
+fn a_server_that_is_off_or_begins_says_so() {
+    let aside = "Fabric 26.4.1";
+    let off = put().state(State::Off);
+    off.says(Big::Dead, "서버가 꺼져 있습니다", aside, &[]);
+    let starts = put().state(State::Starting);
+    starts.says(Big::Dead, "서버가 켜지는 중입니다", aside, &[]);
+}
+
+#[test]
+fn what_is_done_is_told_and_can_be_stopped_until_the_game_starts() {
+    let checking = put().doing("lab", Step::Checking);
+    let text = "바뀐 파일이 있는지 확인하는 중";
+    checking.says(Big::Busy("확인하는 중"), text, "", &["취소"]);
+    let fetching = |total, left| {
+        let left = Some(Duration::from_secs(left));
+        let done = 228 * MB;
+        put().doing("lab", Step::Fetching(Bytes { done, total, left }))
+    };
+    let big = Big::Busy("받는 중");
+    fetching(598 * MB, 110).says(big, "228 / 598 MB", "2분 남음", &["취소"]);
+    fetching(598 * MB, 30).says(big, "228 / 598 MB", "1분 남음", &["취소"]);
+    fetching(598 * MB, 5).says(big, "228 / 598 MB", "곧 끝남", &["취소"]);
+    fetching(0, 5).says(big, "파일 크기 확인 중", "", &["취소"]);
+    let big = Big::Busy("켜는 중");
+    let preparing = put().doing("lab", Step::Preparing);
+    preparing.says(big, "Fabric 준비하는 중", "", &["취소"]);
+    let starting = put().doing("lab", Step::Starting);
+    starting.says(big, "Fabric 준비하는 중", "", &[]);
+}
+
+#[test]
+fn the_work_for_another_server_is_named_and_leads_there() {
+    for (step, big, text) in [
+        (Step::Checking, "확인하는 중", "'참나무 마을' 확인 중"),
+        (
+            Step::Fetching(Bytes::default()),
+            "받는 중",
+            "'참나무 마을' 받는 중",
+        ),
+        (Step::Preparing, "켜는 중", "'참나무 마을' 게임 켜는 중"),
+        (Step::Starting, "켜는 중", "'참나무 마을' 게임 켜는 중"),
+    ] {
+        for there in [put(), put().first()] {
+            let line = there.doing("oak", step).line();
+            assert_eq!((line.big, &*line.text), (Big::Busy(big), text));
+            assert_eq!(line.acts, [Act::OpenServer(id("oak"))]);
+        }
+    }
+}
+
+#[test]
+fn a_game_on_another_server_is_named_and_files_can_be_had_early() {
+    let playing = put().playing("oak");
+    let text = "'참나무 마을'에서 게임 중";
+    playing.says(Big::Busy("게임 중"), text, "", &["서버 열기"]);
+    let text = "처음 받는 서버입니다";
+    let first = put().first().playing("oak");
+    first.says(EARLY, text, "모두 170 MB", &[]);
+}
+
+#[test]
+fn the_game_that_runs_tells_what_is_wrong_with_it() {
+    let big = Big::Busy("게임 중");
+    let aside = "Fabric 26.4.1";
+    put().playing("lab").says(big, "3 / 20", aside, &[]);
+    let relayed = put().reach(Reach::There { relayed: true });
+    relayed
+        .playing("lab")
+        .says(big, "3 / 20", "중계로 접속 중", &[]);
+    let taken = put()
+        .playing("lab")
+        .play(|it| it.taken = Some(Some("Discord.exe".into())));
+    taken.says(big, "음성 채팅이 안 될 수 있습니다", "Discord.exe", &[]);
+    let text = "서버에 들어가지 못했습니다";
+    let shut_out = put().playing("lab").play(|it| it.shut_out = true);
+    // One game at a time: it can be tried again once this one has ended.
+    shut_out.says(big, text, "", &[]);
+    let off = put().playing("lab").state(State::Off);
+    off.says(big, "서버가 꺼졌습니다", "", &[]);
+}
+
+#[test]
+fn how_a_game_ended_is_told_last() {
+    let crash = put().failed(Failed::Crash);
+    let text = "게임이 오류로 끝났습니다";
+    crash.says(Big::Play, text, "", &["기록 복사", "기록 보기"]);
+    let text = "서버에 들어가지 못했습니다";
+    let shut_out = put().failed(Failed::ShutOut);
+    shut_out.says(Big::Play, text, "", &["다시 시도"]);
+    let off = put().failed(Failed::Crash).state(State::Off);
+    off.says(Big::Dead, "서버가 꺼져 있습니다", "Fabric 26.4.1", &[]);
+}
+
+#[test]
+fn of_all_that_stands_in_the_way_the_first_is_told() {
+    // Each of these takes the first thing away.
+    let all = || {
+        put()
+            .first()
+            .failed(Failed::Crash)
+            .stranger()
+            .login(Login::Out(None))
+    };
+    let text = |put: Put| put.line().text;
+    let first = "처음 받는 서버입니다";
+    assert_eq!(
+        text(all().reach(Reach::Outdated(Who::Launcher))),
+        "런처를 업데이트해야 합니다"
+    );
+    assert_eq!(
+        text(all().reach(Reach::Refused)),
+        "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요"
+    );
+    assert_eq!(text(all()), "마이크로소프트 계정으로 로그인하세요");
+    let signed_in = all().login(Login::In);
+    assert!(text(signed_in).contains("화이트리스트"));
+    let mut let_in = all().login(Login::In).by_hand();
+    let_in.card().let_in = Some(true);
+    assert!(text(let_in).contains("웹 페이지에서"));
+    assert_eq!(text(put().first().failed(Failed::Crash)), first);
+    assert_eq!(
+        text(put().failed(Failed::Crash)),
+        "게임이 오류로 끝났습니다"
+    );
+}
+
+#[test]
+fn a_name_at_the_beginning_is_told_apart_from_what_is_said_of_it() {
+    for (put, name) in [
+        (put().playing("oak"), "'참나무 마을'"),
+        (put().doing("oak", Step::Checking), "'참나무 마을'"),
+        (put().by_hand(), "BossArena"),
+        (put().hand(Stage::Waiting), "BossArena"),
+        (put().failed(Failed::Differs("a.jar".into())), "a.jar"),
+        (put().state(State::Off), ""),
+    ] {
+        let line = put.line();
+        assert_eq!(&line.text[..line.name], name);
+    }
+}
+
+#[test]
+fn nobody_agrees_to_a_size_that_is_not_told_also_after_a_fault() {
+    let bytes = Bytes {
+        done: 228 * MB,
+        total: 598 * MB,
+        left: None,
+    };
+    for (failed, text) in [
+        (Failed::Broken(bytes), "받다가 끊겼습니다"),
+        (Failed::Disk(None), "디스크 공간이 모자랍니다"),
+    ] {
+        let unsized_ = put().first().failed(failed.clone()).of(|of| {
+            let Files::Known(known) = &mut of.files else {
+                unreachable!()
+            };
+            known.game_bytes = None;
+        });
+        let line = unsized_.line();
+        assert_eq!((line.big, &*line.text), (Big::Dead, text));
+        assert!(!line.acts.contains(&Act::Again));
+        // It cannot be had at all.
+        let without = put()
+            .first()
+            .failed(failed)
+            .of(|of| of.files = Files::Failed);
+        let line = without.line();
+        assert_eq!((line.big, &*line.text), (Big::Dead, text));
+        assert_eq!(line.acts.last(), Some(&Act::Again));
+    }
+}
+
+#[test]
+fn a_manager_that_is_there_is_not_said_to_be_away() {
+    put()
+        .failed(Failed::Away)
+        .says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
+}

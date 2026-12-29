@@ -84,6 +84,7 @@ pub struct ProgressRing {
     label: Option<SharedString>,
     dot: Option<Dot>,
     selected: bool,
+    expanded: Option<bool>,
     on_click: Option<ClickHandler>,
 }
 
@@ -97,6 +98,7 @@ pub fn progress_ring(state: RingState, icon: IconName, name: SharedString) -> Pr
         label: None,
         dot: None,
         selected: false,
+        expanded: None,
         on_click: None,
     }
 }
@@ -118,6 +120,12 @@ impl ProgressRing {
     /// It is not shown while there is a ring.
     pub fn dot(mut self, dot: Option<Dot>) -> Self {
         self.dot = dot;
+        self
+    }
+
+    /// For a button that shows and hides a list beside it.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -172,6 +180,7 @@ impl RenderOnce for ProgressRing {
         let button = Button::new(self.id.clone())
             .track_focus(&focus)
             .accessibility_label(name)
+            .when_some(self.expanded, |this, expanded| this.aria_expanded(expanded))
             .group(HOVER)
             .relative()
             .size(size::ICON_BUTTON_LARGE)

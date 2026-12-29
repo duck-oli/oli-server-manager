@@ -1,0 +1,71 @@
+//! What the screens ask for. [`crate::work::Work`] does it, `--demo` and tests only
+//! show what would come of it.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use mcsm_link::{Invite, Place};
+use tokio::sync::watch;
+
+use crate::{
+    Result,
+    line::{Act, Big},
+    shown::{Consent, Id, Shown},
+};
+
+/// What came of another folder for a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    /// It is none a game can be put into.
+    No,
+    /// Nothing can be written to it.
+    Closed,
+    Done,
+    /// And what is in the folder of before stays there.
+    LeftSome,
+}
+
+/// Nothing here waits, but for what is `async`, and that runs whoever awaits it.
+#[async_trait]
+pub trait Desk: Send + Sync + 'static {
+    fn shown(&self) -> watch::Receiver<Shown>;
+
+    /// The page of the server is opened: its files are looked at.
+    fn look(&self, id: &Id);
+    /// The big button is pressed while it was `big`. Nothing is done if it is another by
+    /// now, or if [`Big::Get`] would now agree to something else than was shown.
+    fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>);
+    /// A button of the line is pressed.
+    fn act(&self, id: &Id, act: &Act);
+    /// Ends what is done now, unless the game is there already.
+    fn cancel(&self);
+
+    /// Puts in a file the friend downloaded: this one, or else the one that came.
+    fn put_in(&self, id: &Id, file: Option<PathBuf>);
+    /// Turns something on or off that the game may be without.
+    fn turn(&self, id: &Id, place: Place, name: &str, on: bool);
+    /// `None` for what the manager recommends.
+    fn set_memory(&self, id: &Id, mb: Option<u32>);
+    fn set_jvm(&self, id: &Id, options: Option<String>);
+    async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved;
+    fn open_folder(&self, id: &Id);
+    /// Takes the server out of the list, and its folder to the Recycle Bin if `bin`.
+    fn take_out(&self, id: &Id, bin: bool);
+    fn put_back(&self, id: &Id);
+
+    async fn add(&self, invite: Invite) -> Result<()>;
+    /// What the last game said, for the friend to read and to pass on.
+    async fn log(&self, id: &Id) -> String;
+
+    fn sign_in(&self);
+    fn stop_sign_in(&self);
+    fn sign_out(&self);
+
+    fn look_for_update(&self);
+    fn update(&self);
+
+    /// What was fetched has been seen, and is told no longer.
+    fn saw_fetched(&self);
+    /// The notice that the launcher stays was given.
+    fn told_tray(&self);
+}

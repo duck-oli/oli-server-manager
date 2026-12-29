@@ -1,169 +1,769 @@
-//! The states of the draft, for `--demo` and tests: no disk, no network and no
-//! server.
+//! The states of the draft, for `--demo` and tests: no disk, no network, no account, no
+//! server and no game. What the friend asks for is shown as if it had begun, and goes no
+//! further.
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use mcsm_link::{Invite, Kind, ServerCard, State, Who};
+use gpui_kit::Context;
+use mcsm_link::{
+    File, Invite, Kind, Loader, LoaderKind, Pack, Place, ServerCard, Source, State, Who,
+};
 use tokio::sync::watch;
 
 use crate::{
     Result,
-    backend::{Backend, Manager, Reach, Server},
+    account::{Out, Player},
+    app::{Launcher, Page, Tab},
+    backend::{Manager, Reach, Server},
+    desk::{Desk, Moved},
+    fit::{Ask, Plan, Web},
+    line::{Act, Big},
+    shown::{
+        Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Playing,
+        Shown, Stage, Step, Update,
+    },
 };
 
-/// The demo of a variant of `--demo`. All but those named show the two servers of
-/// the draft, there.
+const MB: u64 = 1 << 20;
+const HOST: [u8; 32] = [1; 32];
+
 pub struct Demo {
-    shown: watch::Sender<Vec<Manager>>,
-    set_aside: bool,
+    shown: watch::Sender<Shown>,
+    variant: String,
+}
+
+fn id(server: &str) -> Id {
+    Id {
+        host: HOST,
+        server: server.into(),
+    }
+}
+
+fn file(title: &str, number: &str, mb: u64, place: Place, from: Source, must: bool) -> File {
+    let mut sha512 = [0; 64];
+    for (at, byte) in title.bytes().enumerate() {
+        sha512[at % 64] ^= byte;
+    }
+    File {
+        place,
+        name: match place {
+            Place::Mod => format!("{}.jar", title.trim_end_matches(".jar")),
+            _ => format!("{title}.zip"),
+        },
+        title: title.into(),
+        number: Some(number.into()),
+        size: mb * MB,
+        sha512,
+        must,
+        from,
+    }
+}
+
+fn modrinth() -> Source {
+    Source::Modrinth {
+        url: String::new(),
+        project: String::new(),
+        version: String::new(),
+    }
+}
+
+fn lab_files() -> Vec<File> {
+    let mods = |title, number, mb, must| file(title, number, mb, Place::Mod, modrinth(), must);
+    vec![
+        mods("Fabric API", "0.141.0", 2, true),
+        mods("Create", "6.2.1", 18, true),
+        mods("Simple Voice Chat", "2.6.6", 4, true),
+        mods("Sodium", "0.8.2", 1, true),
+        mods("Mod Menu", "15.0.0", 1, false),
+        file("겨울도우미.jar", "1.2", 2, Place::Mod, Source::Host, true),
+        file(
+            "Fresh Animations",
+            "1.10",
+            142,
+            Place::ResourcePack,
+            modrinth(),
+            false,
+        ),
+        file("Complementary", "5.5", 14, Place::Shader, modrinth(), false),
+    ]
+}
+
+fn oak_files() -> Vec<File> {
+    let sign = "마을 간판";
+    vec![file(
+        sign,
+        "1.2",
+        3,
+        Place::ResourcePack,
+        Source::Host,
+        true,
+    )]
+}
+
+/// The file of the draft that only comes from a page.
+fn boss() -> File {
+    let from = Source::Web {
+        page: "https://www.curseforge.com/minecraft/mc-mods/bossarena".into(),
+    };
+    file("BossArena", "3.2", 3, Place::Mod, from, true)
+}
+
+fn pack(files: Vec<File>, memory_mb: u32) -> Arc<Pack> {
+    Arc::new(Pack {
+        list: 1,
+        memory_mb,
+        jvm: vec!["-XX:+UseZGC".into()],
+        modpack: None,
+        files,
+        left_out: 0,
+        left_out_needed: false,
+    })
+}
+
+fn plan(ask: Ask, fetch: Vec<File>) -> Files {
+    let from_host = fetch.iter().filter(|file| file.from == Source::Host);
+    Files::Known(Known {
+        game_bytes: Some(428 * MB),
+        plan: Plan {
+            bytes: fetch.iter().map(|file| file.size).sum(),
+            gone: Vec::new(),
+            by_hand: Vec::new(),
+            from_host: from_host.map(|file| file.sha512).collect(),
+            ask,
+            lacking: false,
+            fetch,
+        },
+    })
+}
+
+fn server(id: &str, name: &str, kind: Kind, colour: u8, state: State, online: u32) -> Server {
+    let loader = (kind == Kind::Fabric).then_some(Loader {
+        kind: LoaderKind::Fabric,
+        version: None,
+    });
+    let card = ServerCard {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        game: "26.4.1".into(),
+        loader,
+        state,
+        online,
+        address: None,
+        ports: Vec::new(),
+        list: 1,
+        let_in: Some(true),
+        max: 20,
+    };
+    Server {
+        id: card.id.clone(),
+        name: card.name.clone(),
+        kind,
+        game: card.game.clone(),
+        color: Some(colour),
+        card: Some(card),
+    }
+}
+
+/// The servers of the draft, of which nothing is lacking.
+fn ready() -> Shown {
+    let servers = vec![
+        server("lab", "모드 실험실", Kind::Fabric, 1, State::On, 3),
+        server("oak", "참나무 마을", Kind::Paper, 0, State::Off, 0),
+    ];
+    let of = |files, memory_mb, folder: &str| Of {
+        fitted: true,
+        pack: Some(pack(files, memory_mb)),
+        files: plan(Ask::Nothing, Vec::new()),
+        folder: PathBuf::from("games").join(folder),
+        ..Of::default()
+    };
+    Shown {
+        managers: vec![Manager {
+            host: HOST,
+            reach: Reach::There { relayed: false },
+            servers,
+            unsaved: false,
+        }],
+        player: Some(Player {
+            name: "oli_friend".into(),
+            id: uuid::Uuid::from_u128(1),
+        }),
+        login: Login::In,
+        update: Update::Newest,
+        of: [
+            (id("lab"), of(lab_files(), 6144, "01010101-lab")),
+            (id("oak"), of(oak_files(), 4096, "01010101-oak")),
+        ]
+        .into(),
+        last: Some(id("lab")),
+        memory_mb: 16384,
+        ..Shown::default()
+    }
+}
+
+/// 38 more, as the draft has them.
+fn many(shown: &mut Shown) {
+    let names = [
+        "생존",
+        "건축",
+        "겨울 서버",
+        "하늘섬",
+        "미니게임",
+        "마을",
+        "탐험",
+        "모드 연습",
+    ];
+    let kinds = [
+        (Kind::Paper, "26.4.1"),
+        (Kind::Fabric, "26.4.1"),
+        (Kind::NeoForge, "1.21.1"),
+        (Kind::Paper, "1.20.1"),
+    ];
+    for at in 0..38 {
+        let state = match at {
+            7 => State::Starting,
+            _ if at % 5 == 1 => State::On,
+            _ => State::Off,
+        };
+        let online = if state == State::On {
+            1 + at as u32 % 7
+        } else {
+            0
+        };
+        let (kind, game) = kinds[at % 4];
+        let name = format!("{} {}기", names[at % 8], 1 + at / 8);
+        let place = format!("s{at}");
+        let colour = ((at + 2) % 5) as u8;
+        let mut one = server(&place, &name, kind, colour, state, online);
+        one.game = game.into();
+        one.card.as_mut().expect("it has one").game = game.into();
+        shown.managers[0].servers.push(one);
+        let mut of = shown.of[&id("oak")].clone();
+        if at % 3 == 0 {
+            (of.fitted, of.files) = (false, plan(Ask::First, oak_files()));
+        }
+        shown.of.insert(id(&place), of);
+    }
+}
+
+fn long_names(shown: &mut Shown) {
+    let servers = &mut shown.managers[0].servers;
+    let names = [
+        "우리 동네 친구들이 주말마다 모여서 천천히 짓는 아주 커다란 모드 실험실 서버",
+        "참나무마을참나무마을참나무마을참나무마을참나무마을참나무마을",
+    ];
+    for (server, name) in servers.iter_mut().zip(names) {
+        server.name = name.into();
+        server.card.as_mut().expect("it has one").name = name.into();
+    }
+    let mut files = lab_files();
+    files[0].title = "Fabric API and a very long name of a mod that nobody has ever seen in one \
+                      line of any list before, not even in the widest of all windows"
+        .into();
+    of(shown).pack = Some(pack(files, 6144));
+}
+
+/// What is known of the first server.
+fn of(shown: &mut Shown) -> &mut Of {
+    shown.of.get_mut(&id("lab")).expect("it is there")
+}
+
+fn state(shown: &mut Shown, state: State) {
+    let card = shown.managers[0].servers[0].card.as_mut();
+    let card = card.expect("it has one");
+    (card.state, card.online) = (state, 0);
+}
+
+fn reach(shown: &mut Shown, reach: Reach) {
+    shown.managers[0].reach = reach;
+    if !matches!(reach, Reach::There { .. }) {
+        for server in &mut shown.managers[0].servers {
+            server.card = None;
+        }
+    }
+}
+
+/// As before anything of the first server was fetched.
+fn not_fetched(shown: &mut Shown) {
+    let of = of(shown);
+    of.fitted = false;
+    of.files = plan(Ask::First, lab_files());
+}
+
+fn out(shown: &mut Shown, login: Login) {
+    not_fetched(shown);
+    shown.player = None;
+    shown.login = login;
+}
+
+fn doing(shown: &mut Shown, server: &str, step: Step) {
+    shown.doing = Some(Doing {
+        id: id(server),
+        step,
+        plays: true,
+        by_door: false,
+    });
+}
+
+fn playing<'a>(shown: &'a mut Shown, server: &str) -> &'a mut Playing {
+    shown.playing.insert(Playing {
+        id: Some(id(server)),
+        by_door: true,
+        ..Playing::default()
+    })
+}
+
+fn so_much() -> Bytes {
+    Bytes {
+        done: 228 * MB,
+        total: 598 * MB,
+        left: Some(Duration::from_secs(110)),
+    }
+}
+
+fn by_hand(shown: &mut Shown, stage: Option<Stage>) {
+    not_fetched(shown);
+    let boss = boss();
+    let mut files = lab_files();
+    files.insert(0, boss.clone());
+    let of = of(shown);
+    of.pack = Some(pack(files, 6144));
+    of.hand = stage.map(|stage| Hand {
+        sha512: boss.sha512,
+        stage,
+    });
+    if let Files::Known(known) = &mut of.files {
+        known.plan.by_hand.push(Web {
+            title: boss.title,
+            page: String::new(),
+            sha512: boss.sha512,
+            size: boss.size,
+            must: true,
+        });
+    }
+}
+
+fn new_mod(shown: &mut Shown) {
+    let new = file("눈싸움.jar", "1.0", 3, Place::Mod, Source::Host, true);
+    let mut files = lab_files();
+    files.insert(0, new.clone());
+    let of = of(shown);
+    of.pack = Some(pack(files, 6144));
+    of.files = plan(Ask::NewFromHost(vec![new.title.clone()]), vec![new]);
+}
+
+fn failed(shown: &mut Shown, failed: Failed) {
+    of(shown).failed = Some(failed);
+}
+
+/// All variants of `--demo`, beside those that only open another page.
+pub const VARIANTS: &[&str] = &[
+    "home",
+    "ready",
+    "set",
+    "app",
+    "login",
+    "browser",
+    "loginfail",
+    "notowned",
+    "noname",
+    "xbox",
+    "nonet",
+    "first",
+    "size",
+    "unchecked",
+    "down",
+    "broken",
+    "disk",
+    "web",
+    "waiting",
+    "came",
+    "missing",
+    "new",
+    "check",
+    "start",
+    "starts",
+    "play",
+    "relayed",
+    "voice",
+    "quit",
+    "crash",
+    "shutout",
+    "stopped",
+    "off",
+    "early",
+    "starting",
+    "away",
+    "offline",
+    "connecting",
+    "link",
+    "white",
+    "update",
+    "updating",
+    "updatefail",
+    "updated",
+    "cannotupdate",
+    "oldhost",
+    "elsewhere-play",
+    "elsewhere-down",
+    "elsewhere-check",
+    "elsewhere-start",
+    "fetched",
+    "0",
+    "1",
+    "40",
+    "long",
+    "long-home",
+    "long-line",
+    "set-aside",
+    "none-visible",
+    "app-out",
+];
+
+fn of_variant(variant: &str) -> Shown {
+    let mut shown = ready();
+    let it = &mut shown;
+    match variant {
+        "login" | "app-out" => out(it, Login::Out(None)),
+        "browser" => out(it, Login::Asking),
+        "loginfail" => out(it, Login::Out(Some(Out::NotSignedIn))),
+        "notowned" => out(it, Login::Out(Some(Out::NotOwned))),
+        "noname" => out(it, Login::Out(Some(Out::NoName))),
+        "xbox" => out(it, Login::Out(Some(Out::XboxRefused))),
+        "nonet" => it.login = Login::Out(Some(Out::NoNet)),
+        "first" => not_fetched(it),
+        "size" => {
+            not_fetched(it);
+            if let Files::Known(known) = &mut of(it).files {
+                known.game_bytes = None;
+            }
+        }
+        "unchecked" => {
+            not_fetched(it);
+            of(it).files = Files::Failed;
+        }
+        "down" => {
+            not_fetched(it);
+            doing(it, "lab", Step::Fetching(so_much()));
+        }
+        "broken" => {
+            not_fetched(it);
+            failed(it, Failed::Broken(so_much()));
+        }
+        "disk" => {
+            not_fetched(it);
+            failed(it, Failed::Disk(Some(1_288_490_189)));
+        }
+        "web" => by_hand(it, None),
+        "waiting" => by_hand(it, Some(Stage::Waiting)),
+        "came" => by_hand(it, Some(Stage::Came("BossArena-26.4.1-3.2.jar".into()))),
+        "missing" => by_hand(it, Some(Stage::Missing)),
+        "new" => new_mod(it),
+        "check" => doing(it, "lab", Step::Checking),
+        "start" => doing(it, "lab", Step::Preparing),
+        "starts" => doing(it, "lab", Step::Starting),
+        "play" | "quit" => _ = playing(it, "lab"),
+        "relayed" => {
+            reach(it, Reach::There { relayed: true });
+            playing(it, "lab");
+        }
+        "voice" => playing(it, "lab").taken = Some(Some("discord.exe".into())),
+        "crash" => failed(it, Failed::Crash),
+        "shutout" => failed(it, Failed::ShutOut),
+        "stopped" => {
+            state(it, State::Off);
+            playing(it, "lab");
+        }
+        "off" => state(it, State::Off),
+        "early" => {
+            state(it, State::Off);
+            not_fetched(it);
+        }
+        "starting" => state(it, State::Starting),
+        "away" => reach(it, Reach::Away),
+        "offline" => {
+            reach(it, Reach::Away);
+            it.offline = true;
+        }
+        "connecting" => reach(it, Reach::Connecting),
+        "link" => reach(it, Reach::Refused),
+        "white" => {
+            not_fetched(it);
+            let card = it.managers[0].servers[0].card.as_mut();
+            card.expect("it has one").let_in = Some(false);
+        }
+        "update" | "updating" | "updatefail" | "cannotupdate" => {
+            reach(it, Reach::Outdated(Who::Launcher));
+            let new = "0.4.0".to_string();
+            it.update = match variant {
+                "update" => Update::New(new),
+                "updating" => Update::Fetching(new),
+                "updatefail" => Update::Failed(new),
+                _ => Update::Never,
+            };
+        }
+        "updated" => it.update = Update::Done("0.4.0".into()),
+        "oldhost" => reach(it, Reach::Outdated(Who::Manager)),
+        "elsewhere-play" => _ = playing(it, "oak"),
+        "elsewhere-down" => doing(it, "oak", Step::Fetching(so_much())),
+        "elsewhere-check" => doing(it, "oak", Step::Checking),
+        "elsewhere-start" => doing(it, "oak", Step::Preparing),
+        "fetched" => it.fetched = vec![id("lab")],
+        "0" => *it = nobody(),
+        "set-aside" => {
+            *it = nobody();
+            it.set_aside = true;
+        }
+        "none-visible" => it.managers[0].servers.clear(),
+        "1" => it.managers[0].servers.truncate(1),
+        "40" => many(it),
+        "long" | "long-home" => long_names(it),
+        "long-line" => {
+            long_names(it);
+            let oak = &mut it.managers[0].servers[1];
+            oak.name = oak.name.repeat(4);
+            playing(it, "oak");
+        }
+        _ => {}
+    }
+    shown
+}
+
+/// The launcher as it is started for the first time.
+fn nobody() -> Shown {
+    Shown {
+        memory_mb: 16384,
+        update: Update::Newest,
+        ..Shown::default()
+    }
 }
 
 impl Demo {
     pub fn new(variant: &str) -> Demo {
-        let set_aside = variant == "set-aside";
-        let managers = match variant {
-            "empty" | "set-aside" => Vec::new(),
-            _ => vec![manager(match variant {
-                "relayed" => Reach::There { relayed: true },
-                "connecting" => Reach::Connecting,
-                "away" => Reach::Away,
-                "refused" => Reach::Refused,
-                "outdated" => Reach::Outdated(Who::Launcher),
-                _ => Reach::There { relayed: false },
-            })],
-        };
         Demo {
-            shown: watch::Sender::new(managers),
-            set_aside,
+            shown: watch::Sender::new(of_variant(variant)),
+            variant: variant.into(),
         }
     }
-}
 
-/// The servers of the draft, of which something is said now only while there.
-fn manager(reach: Reach) -> Manager {
-    let server = |id: &str, name: &str, kind, color, state, online| {
-        let card = ServerCard {
-            id: id.into(),
-            name: name.into(),
-            kind,
-            game: "26.4.1".into(),
-            loader: None,
-            state,
-            online,
-            address: None,
-            ports: Vec::new(),
-            list: 1,
-            let_in: None,
-            max: 0,
-        };
-        Server {
-            id: card.id.clone(),
-            name: card.name.clone(),
-            kind,
-            game: card.game.clone(),
-            color: Some(color),
-            card: matches!(reach, Reach::There { .. }).then_some(card),
+    /// Opens the page that the variant is about.
+    pub fn stage(&self, launcher: &mut Launcher, cx: &mut Context<Launcher>) {
+        match self.variant.as_str() {
+            "home" | "0" | "1" | "40" | "long-home" | "set-aside" | "none-visible" => {
+                launcher.open(Page::Home, cx);
+            }
+            "app" | "app-out" | "updated" => launcher.open(Page::Settings, cx),
+            "set" => launcher.choose(Tab::Settings, cx),
+            "quit" => launcher.quit_requested(cx),
+            _ => {}
         }
-    };
-    Manager {
-        host: [1; 32],
-        reach,
-        unsaved: false,
-        servers: vec![
-            server("lab", "모드 실험실", Kind::Fabric, 1, State::On, 3),
-            server("oak", "참나무 마을", Kind::Paper, 0, State::Off, 0),
-        ],
+    }
+
+    /// Changes what is shown, as something from outside would.
+    pub fn change(&self, change: impl FnOnce(&mut Shown)) {
+        self.shown.send_modify(change);
+    }
+
+    /// Tells something once.
+    pub fn tell(&self, text: &str, front: bool, open: Option<Goto>) {
+        self.change(|shown| {
+            let number = shown.notices.last().map_or(1, |last| last.number + 1);
+            shown.notices.push(Notice {
+                number,
+                text: text.into(),
+                front,
+                open,
+            });
+        });
+    }
+
+    fn of(&self, id: &Id, change: impl FnOnce(&mut Of)) {
+        self.change(|shown| {
+            if let Some(of) = shown.of.get_mut(id) {
+                change(of);
+            }
+        });
     }
 }
 
 #[async_trait]
-impl Backend for Demo {
-    fn managers(&self) -> watch::Receiver<Vec<Manager>> {
+impl Desk for Demo {
+    fn shown(&self) -> watch::Receiver<Shown> {
         self.shown.subscribe()
     }
 
-    fn list_set_aside(&self) -> bool {
-        self.set_aside
+    fn look(&self, _: &Id) {}
+
+    fn press(&self, id: &Id, big: Big, _: Option<&Consent>) {
+        self.change(|shown| match big {
+            Big::SignIn => shown.login = Login::Asking,
+            Big::Get { .. } => doing(shown, &id.server, Step::Fetching(so_much())),
+            Big::Play => doing(shown, &id.server, Step::Checking),
+            Big::Busy(_) | Big::Dead => {}
+        });
     }
 
-    async fn add(&self, invite: Invite) -> Result<()> {
-        self.shown.send_modify(
-            |list| match list.iter_mut().find(|one| one.host == invite.host) {
-                Some(one) => one.reach = Reach::Connecting,
-                None => list.push(Manager {
-                    host: invite.host,
-                    reach: Reach::Connecting,
-                    servers: Vec::new(),
-                    unsaved: false,
-                }),
-            },
-        );
+    fn act(&self, id: &Id, act: &Act) {
+        match act {
+            Act::Cancel => self.cancel(),
+            Act::StopSignIn => self.stop_sign_in(),
+            Act::OtherAccount => self.sign_in(),
+            Act::OpenProfile | Act::OpenXbox => self.change(|shown| shown.helped = true),
+            Act::Update => self.update(),
+            Act::OpenPage => self.change(|shown| by_hand(shown, Some(Stage::Waiting))),
+            Act::PutIn => self.put_in(id, None),
+            Act::Again => self.change(|shown| {
+                if shown.managers[0].reach == Reach::Away {
+                    shown.managers[0].reach = Reach::Connecting;
+                }
+            }),
+            _ => {}
+        }
+    }
+
+    fn cancel(&self) {
+        self.change(|shown| shown.doing = None);
+    }
+
+    fn put_in(&self, id: &Id, _: Option<PathBuf>) {
+        self.of(id, |of| {
+            of.hand = None;
+            if let Files::Known(known) = &mut of.files {
+                known.plan.by_hand.clear();
+            }
+        });
+    }
+
+    fn turn(&self, id: &Id, place: Place, name: &str, on: bool) {
+        self.of(id, |of| {
+            of.own.off.retain(|(at, off)| *at != place || off != name);
+            if !on {
+                of.own.off.push((place, name.into()));
+            }
+        });
+    }
+
+    fn set_memory(&self, id: &Id, mb: Option<u32>) {
+        self.of(id, |of| of.own.memory_mb = mb);
+    }
+
+    fn set_jvm(&self, id: &Id, options: Option<String>) {
+        self.of(id, |of| of.own.jvm = options);
+    }
+
+    async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved {
+        self.of(id, |of| of.own.folder = Some(folder));
+        Moved::LeftSome
+    }
+
+    fn open_folder(&self, _: &Id) {}
+
+    fn take_out(&self, id: &Id, bin: bool) {
+        self.change(|shown| {
+            let servers = &mut shown.managers[0].servers;
+            servers.retain(|server| server.id != id.server);
+        });
+        if bin {
+            self.tell("게임 폴더를 휴지통으로 보냈습니다", false, None);
+        }
+    }
+
+    fn put_back(&self, _: &Id) {
+        let servers = of_variant(&self.variant).managers[0].servers.clone();
+        self.change(|shown| shown.managers[0].servers = servers);
+    }
+
+    async fn add(&self, _: Invite) -> Result<()> {
+        self.change(|shown| {
+            if shown.managers.is_empty() {
+                (shown.managers, shown.of) = (ready().managers, ready().of);
+            }
+        });
         Ok(())
     }
 
-    async fn remove(&self, host: [u8; 32]) -> Result<()> {
-        self.shown
-            .send_modify(|list| list.retain(|one| one.host != host));
-        Ok(())
+    async fn log(&self, _: &Id) -> String {
+        "20:14:07 Loading 9 mods\n20:14:12 java.lang.NoSuchMethodError: 인벤토리 정리.jar".into()
     }
 
-    async fn close(&self) {}
+    fn sign_in(&self) {
+        self.change(|shown| shown.login = Login::Asking);
+    }
+
+    fn stop_sign_in(&self) {
+        self.change(|shown| shown.login = Login::Out(None));
+    }
+
+    fn sign_out(&self) {
+        self.change(|shown| {
+            shown.player = None;
+            shown.login = Login::Out(None);
+        });
+    }
+
+    fn look_for_update(&self) {}
+
+    fn update(&self) {
+        self.change(|shown| shown.update = Update::Fetching("0.4.0".into()));
+    }
+
+    fn saw_fetched(&self) {
+        self.change(|shown| shown.fetched.clear());
+    }
+
+    fn told_tray(&self) {
+        self.change(|shown| shown.told_tray = true);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::servers::tests::invite;
+    use crate::line::line;
 
-    fn shown(demo: &Demo) -> Vec<Manager> {
-        demo.managers().borrow().clone()
-    }
-
-    fn names(demo: &Demo) -> Vec<String> {
-        let all = shown(demo).into_iter().flat_map(|one| one.servers);
-        all.map(|server| server.name).collect()
-    }
-
+    /// So that none is missing in the list the pictures are taken by.
     #[test]
-    fn the_demo_has_the_two_servers_of_the_draft() {
-        let demo = Demo::new("");
-        assert_eq!(names(&demo), ["모드 실험실", "참나무 마을"]);
-        let servers = &shown(&demo)[0].servers;
-        let state = |at: usize| servers[at].card.as_ref().unwrap().state;
-        assert_eq!((state(0), state(1)), (State::On, State::Off));
-        assert!(!demo.list_set_aside());
-    }
-
-    #[test]
-    fn each_state_of_the_draft_has_its_variant() {
-        for (variant, reach) in [
-            ("", Reach::There { relayed: false }),
-            ("relayed", Reach::There { relayed: true }),
-            ("connecting", Reach::Connecting),
-            ("away", Reach::Away),
-            ("refused", Reach::Refused),
-            ("outdated", Reach::Outdated(Who::Launcher)),
-        ] {
-            let demo = Demo::new(variant);
-            assert_eq!(shown(&demo)[0].reach, reach, "{variant}");
-            // What was told is there while it is not, without what is said of it now.
-            assert_eq!(names(&demo).len(), 2, "{variant}");
-            let live = shown(&demo)[0].servers.iter().all(|one| one.card.is_some());
-            assert_eq!(live, matches!(reach, Reach::There { .. }), "{variant}");
+    fn no_two_states_of_a_server_look_the_same() {
+        let own_page = |variant: &&&str| {
+            let elsewhere = [
+                "home",
+                "set",
+                "app",
+                "app-out",
+                "quit",
+                "0",
+                "1",
+                "40",
+                "long",
+                "long-home",
+                "set-aside",
+                "none-visible",
+                "updated",
+                "fetched",
+                "relayed",
+            ];
+            !elsewhere.contains(variant)
+        };
+        let mut seen: Vec<(crate::line::Line, &str)> = Vec::new();
+        for variant in VARIANTS.iter().filter(own_page) {
+            let now = line(&of_variant(variant), &id("lab"));
+            if let Some((_, other)) = seen.iter().find(|(one, _)| *one == now) {
+                panic!("{variant} looks as {other}");
+            }
+            seen.push((now, variant));
         }
-        assert!(shown(&Demo::new("empty")).is_empty());
-        let aside = Demo::new("set-aside");
-        assert!(aside.list_set_aside() && shown(&aside).is_empty());
     }
 
-    #[tokio::test]
-    async fn a_link_and_taking_a_manager_out_work_as_with_the_real_one() {
-        let demo = Demo::new("empty");
-        demo.add(invite(1, 2)).await.unwrap();
-        demo.add(invite(1, 3)).await.unwrap();
-        assert_eq!(shown(&demo).len(), 1);
-        assert_eq!(shown(&demo)[0].reach, Reach::Connecting);
-        demo.remove([1; 32]).await.unwrap();
-        assert!(shown(&demo).is_empty());
-        demo.close().await;
+    #[test]
+    fn the_size_that_the_draft_tells_is_the_sum_of_what_is_fetched() {
+        let now = line(&of_variant("first"), &id("lab"));
+        assert_eq!(now.big, Big::Get { early: false });
+        assert!(
+            now.aside.starts_with("1개는 서버 주인이 보냄, 모두 "),
+            "{}",
+            now.aside
+        );
     }
 }

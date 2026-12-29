@@ -6,13 +6,17 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, WAIT_OBJECT_0,
+    ERROR_INVALID_PARAMETER, FILETIME, HWND, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+};
+use windows_sys::core::BOOL;
 
 /// A process among all there ever are: Windows gives a number again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +64,33 @@ impl Process {
         // One that does not tell has not ended well.
         Some(if told == 0 { u32::MAX } else { code })
     }
+}
+
+/// Whether a process shows a window that can be seen.
+pub(super) fn has_window(number: u32) -> bool {
+    struct Looked {
+        number: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn look(window: HWND, to: LPARAM) -> BOOL {
+        // SAFETY: it is the `Looked` below, which outlives the call and is no one
+        // else's meanwhile.
+        let looked = unsafe { &mut *(to as *mut Looked) };
+        let mut owner = 0;
+        // SAFETY: Windows gave the window, and `owner` outlives the call.
+        unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        // SAFETY: as above.
+        looked.found |= owner == looked.number && unsafe { IsWindowVisible(window) } != 0;
+        BOOL::from(!looked.found)
+    }
+    let mut looked = Looked {
+        number,
+        found: false,
+    };
+    // SAFETY: `look` is as Windows wants it, and gets the address of `looked`, which it
+    // uses only during the call.
+    unsafe { EnumWindows(Some(look), &raw mut looked as isize) };
+    looked.found
 }
 
 /// The memory the PC has.

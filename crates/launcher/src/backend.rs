@@ -1,22 +1,22 @@
 //! What the screens ask of the managers. [`Real`] holds a connection to each;
 //! tests and `--demo` use [`crate::demo::Demo`].
 //!
-//! The screens never wait for anything here but the two changes, which run on tokio
-//! whoever awaits them. What a later part of the launcher asks of a manager, such as
-//! its list of files or its ports, goes through the connection that [`Real`] holds
-//! for it (Tasks 7 to 10).
+//! The screens never wait for anything here but the changes, which run on tokio
+//! whoever awaits them. The list of files of a server, its files and its ports are
+//! asked through the connection that [`Real`] holds for its manager, see
+//! [`Real::friends`].
 
 use std::{
     collections::HashMap,
     io::ErrorKind,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use mcsm_core::store::{read_up_to, write_atomic};
-use mcsm_link::{Invite, Key, Kind, Linked, Net, ServerCard, Told, Way, Who};
+use mcsm_link::{Friend, Invite, Key, Kind, Linked, Net, ServerCard, Told, Way, Who};
 use tokio::{
     runtime::Handle,
     sync::watch,
@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Error, Result,
+    account::Player,
     paths::Paths,
     servers::{Kept, Known, Servers, put_aside},
 };
@@ -40,6 +41,8 @@ const KEY: &str = "key";
 const LEAVE: Duration = Duration::from_secs(2);
 /// Of that, what is left for the endpoint however long a watcher holds on.
 const LAST: Duration = Duration::from_millis(500);
+/// How long a connection that is left is waited for by who still asks through it.
+const LET_GO: Duration = Duration::from_secs(1);
 
 /// How it stands with a manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +84,17 @@ pub struct Manager {
     pub unsaved: bool,
 }
 
+/// What came of a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    /// Its manager was not there.
+    New,
+    /// A new link of one that is there.
+    Changed,
+    /// The very link that is there.
+    Same,
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync + 'static {
     /// The managers in the order they were added, as they are now.
@@ -89,8 +103,14 @@ pub trait Backend: Send + Sync + 'static {
     fn list_set_aside(&self) -> bool;
     /// Adds the manager of a link, or takes a new link of one that is there.
     /// Nothing is fetched or started by it.
-    async fn add(&self, invite: Invite) -> Result<()>;
+    async fn add(&self, invite: Invite) -> Result<Added>;
     async fn remove(&self, host: [u8; 32]) -> Result<()>;
+    /// Looks for a manager anew that is not reached, without waiting for the next
+    /// time. What went through the connection to it ends.
+    async fn again(&self, host: [u8; 32]);
+    /// Says to all managers who plays here, `None` for nobody, now and on each
+    /// connection that is made from here on.
+    fn tell_me(&self, player: Option<Player>);
     /// Takes leave of the managers, which so know at once. From here on no work
     /// is taken: what was begun on what is kept is finished before this returns,
     /// and nothing is written after.
@@ -114,6 +134,25 @@ struct Inner {
     /// The connections, by the number of the manager. Held over each change, so
     /// that one is done at a time. `None` once closing: no change is taken then.
     links: tokio::sync::Mutex<Option<HashMap<[u8; 32], Link>>>,
+    friends: Friends,
+    /// Who plays here.
+    me: watch::Sender<Option<Player>>,
+}
+
+/// The connections as they are now, for what is asked through them. Whoever asks
+/// takes one for no longer than that.
+#[derive(Clone, Default)]
+pub struct Friends(Arc<Mutex<HashMap<[u8; 32], Weak<Friend>>>>);
+
+impl Friends {
+    /// `None` if there is no such manager any more.
+    pub fn of(&self, host: &[u8; 32]) -> Option<Arc<Friend>> {
+        self.lock().get(host)?.upgrade()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<[u8; 32], Weak<Friend>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The task that keeps the connection to one manager.
@@ -144,6 +183,8 @@ impl Real {
             set_aside: servers.set_aside(),
             servers: Mutex::new(servers),
             links: tokio::sync::Mutex::default(),
+            friends: Friends::default(),
+            me: watch::Sender::new(None),
         });
         let follows = kept
             .into_iter()
@@ -153,6 +194,11 @@ impl Real {
             handle: Handle::current(),
             inner,
         })
+    }
+
+    /// For what is asked of the managers beside this.
+    pub fn friends(&self) -> Friends {
+        self.inner.friends.clone()
     }
 }
 
@@ -194,7 +240,7 @@ impl Backend for Real {
         self.inner.set_aside
     }
 
-    async fn add(&self, invite: Invite) -> Result<()> {
+    async fn add(&self, invite: Invite) -> Result<Added> {
         let inner = self.inner.clone();
         let done = self.handle.spawn(async move { add(&inner, invite).await });
         done.await.map_err(|_| Error::NotWritten)?
@@ -215,6 +261,28 @@ impl Backend for Real {
             Ok(())
         });
         done.await.map_err(|_| Error::NotWritten)?
+    }
+
+    async fn again(&self, host: [u8; 32]) {
+        let inner = self.inner.clone();
+        let done = self.handle.spawn(async move {
+            let mut links = inner.links.lock().await;
+            let Some(links) = links.as_mut() else {
+                return;
+            };
+            let Some(old) = links.remove(&host) else {
+                return;
+            };
+            let invite = old.invite.clone();
+            old.end().await;
+            links.insert(host, follow(&inner, invite));
+        });
+        let _ = done.await;
+    }
+
+    fn tell_me(&self, player: Option<Player>) {
+        // Also what was said before is said again: the answer may have changed.
+        self.inner.me.send_replace(player);
     }
 
     async fn close(&self) {
@@ -253,13 +321,15 @@ impl Backend for Real {
 
 /// The same link again leaves the connection, and the game that goes through it,
 /// as it is.
-async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<()> {
+async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<Added> {
     let mut links = inner.links.lock().await;
     let links = links.as_mut().ok_or(Error::Closed)?;
     let host = invite.host;
-    if links.get(&host).is_some_and(|link| link.invite == invite) {
-        return Ok(());
-    }
+    let added_as = match links.get(&host) {
+        Some(link) if link.invite == invite => return Ok(Added::Same),
+        Some(_) => Added::Changed,
+        None => Added::New,
+    };
     let added = invite.clone();
     let kept = inner
         .change(move |servers| {
@@ -280,7 +350,7 @@ async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<()> {
             None => list.push(shown),
         });
     links.insert(host, follow(inner, invite));
-    Ok(())
+    Ok(added_as)
 }
 
 /// How a manager looks before anything is heard of it.
@@ -312,6 +382,15 @@ fn live(card: &ServerCard) -> Server {
     }
 }
 
+/// Says who plays here to a manager. The connection says it again by itself each
+/// time it is made anew.
+fn say(friend: &Friend, me: Option<&Player>) {
+    friend.tell_me(me.map(|me| mcsm_link::Player {
+        name: me.name.clone(),
+        id: me.id.into_bytes(),
+    }));
+}
+
 /// Connects to a manager, and shows what comes of it until it is told to stop.
 /// Within the runtime.
 fn follow(inner: &Arc<Inner>, invite: Invite) -> Link {
@@ -322,7 +401,11 @@ fn follow(inner: &Arc<Inner>, invite: Invite) -> Link {
 
 async fn watch(inner: Arc<Inner>, invite: Invite, stop: CancellationToken) {
     let host = invite.host;
-    let friend = inner.way.dial(invite);
+    let friend = Arc::new(inner.way.dial(invite));
+    inner.friends.lock().insert(host, Arc::downgrade(&friend));
+    let mut me = inner.me.subscribe();
+    let who = me.borrow_and_update().clone();
+    say(&friend, who.as_ref());
     let mut state = friend.state();
     let mut told = friend.servers();
     let kept = inner.change(move |servers| {
@@ -380,10 +463,30 @@ async fn watch(inner: Arc<Inner>, invite: Invite, stop: CancellationToken) {
             () = stop.cancelled() => break,
             changed = state.changed() => if changed.is_err() { break },
             changed = told.changed() => if changed.is_err() { break },
+            // The one who tells lives as long as this.
+            _ = me.changed() => {
+                let who = me.borrow_and_update().clone();
+                say(&friend, who.as_ref());
+            }
             () = &mut connecting, if !waited => waited = true,
         }
     }
-    friend.close().await;
+    inner.friends.lock().remove(&host);
+    leave(friend).await;
+}
+
+/// Takes leave of a manager once nobody asks through the connection any more.
+async fn leave(mut friend: Arc<Friend>) {
+    let until = Instant::now() + LET_GO;
+    loop {
+        match Arc::try_unwrap(friend) {
+            Ok(friend) => return friend.close().await,
+            // It ends with the last who holds it.
+            Err(_) if Instant::now() >= until => return,
+            Err(held) => friend = held,
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The key of this PC, made once. One that cannot be read is put aside.

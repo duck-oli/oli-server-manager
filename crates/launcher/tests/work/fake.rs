@@ -1,0 +1,661 @@
+//! Managers and hands that only remember what was asked of them, and can be made to
+//! wait or to fail at any point.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use mcsm_core::install::{Progress, Step as Stage};
+use mcsm_launcher::{
+    Error, Result,
+    account::{Out, Player, Session, Token},
+    backend::{Added, Backend, Manager, Reach, Server},
+    choices::Choices,
+    desk::{Desk as _, Moved},
+    fit::{self, Ask, Plan},
+    hands::{Came, Coming, Hands, Look, Runs, Set, Site, Way},
+    line::{Line, line},
+    loaders::LoaderVersion,
+    logs::Ran,
+    paths::Paths,
+    play::Sizes,
+    shown::{Id, Shown},
+    start::Ended,
+    work::Work,
+};
+use mcsm_link::{Invite, Kind, NetError, Pack, Secret, ServerCard, State};
+use tokio::{
+    sync::{mpsc::UnboundedSender, watch},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+pub const MB: u64 = 1 << 20;
+const LONG: Duration = Duration::from_secs(3600);
+
+pub fn id(server: &str) -> Id {
+    Id {
+        host: [1; 32],
+        server: server.into(),
+    }
+}
+
+pub fn invite(host: u8, secret: u8) -> Invite {
+    Invite {
+        host: [host; 32],
+        secret: Secret::new([secret; 32]),
+    }
+}
+
+pub fn player(name: &str) -> Player {
+    Player {
+        name: name.into(),
+        id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+    }
+}
+
+pub fn token() -> Token {
+    serde_json::from_str("\"SECRET-0123\"").unwrap()
+}
+
+pub fn server(id: &str, name: &str, state: State) -> Server {
+    Server {
+        id: id.into(),
+        name: name.into(),
+        kind: Kind::Fabric,
+        game: "26.4.1".into(),
+        color: None,
+        card: Some(ServerCard {
+            id: id.into(),
+            name: name.into(),
+            kind: Kind::Fabric,
+            game: "26.4.1".into(),
+            loader: None,
+            state,
+            online: 3,
+            address: None,
+            ports: Vec::new(),
+            list: 1,
+            let_in: None,
+            max: 20,
+        }),
+    }
+}
+
+pub fn manager(host: u8, servers: Vec<Server>) -> Manager {
+    Manager {
+        host: [host; 32],
+        reach: Reach::There { relayed: false },
+        servers,
+        unsaved: false,
+    }
+}
+
+pub fn pack() -> Pack {
+    Pack {
+        list: 1,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: Vec::new(),
+        left_out: 0,
+        left_out_needed: false,
+    }
+}
+
+pub fn plan(ask: Ask, bytes: u64, from_host: Vec<[u8; 64]>) -> Plan {
+    Plan {
+        fetch: Vec::new(),
+        bytes,
+        gone: Vec::new(),
+        by_hand: Vec::new(),
+        ask,
+        from_host,
+        lacking: false,
+    }
+}
+
+pub struct Managers {
+    pub list: watch::Sender<Vec<Manager>>,
+    pub added: Mutex<Added>,
+    /// How long a link takes to be added, and a manager to be removed.
+    pub slow: Mutex<Duration>,
+    /// What is done as the managers are told who plays.
+    pub on_me: Mutex<Option<Box<dyn Fn() + Send>>>,
+    pub calls: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Backend for Managers {
+    fn managers(&self) -> watch::Receiver<Vec<Manager>> {
+        self.list.subscribe()
+    }
+
+    fn list_set_aside(&self) -> bool {
+        false
+    }
+
+    async fn add(&self, _: Invite) -> Result<Added> {
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
+        Ok(*self.added.lock().unwrap())
+    }
+
+    async fn remove(&self, host: [u8; 32]) -> Result<()> {
+        self.note(format!("remove {}", host[0]));
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
+        self.list
+            .send_modify(|list| list.retain(|one| one.host != host));
+        Ok(())
+    }
+
+    async fn again(&self, host: [u8; 32]) {
+        self.note(format!("again {}", host[0]));
+    }
+
+    fn tell_me(&self, player: Option<Player>) {
+        let name = player.map_or("nobody".to_string(), |player| player.name);
+        self.note(format!("me {name}"));
+        if let Some(on_me) = &*self.on_me.lock().unwrap() {
+            on_me();
+        }
+    }
+
+    async fn close(&self) {}
+}
+
+impl Managers {
+    fn note(&self, what: String) {
+        self.calls.lock().unwrap().push(what);
+    }
+
+    /// What was asked since this was called last.
+    pub fn took(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    pub fn change(&self, server: &str, change: impl FnOnce(&mut Server)) {
+        self.list.send_modify(|list| {
+            let mut all = list.iter_mut().flat_map(|one| &mut one.servers);
+            change(all.find(|one| one.id == server).unwrap());
+        });
+    }
+}
+
+type Refusal = Box<dyn Fn() -> Error + Send>;
+
+#[derive(Default)]
+pub struct Told {
+    pub calls: Vec<String>,
+    pub player: Option<Player>,
+    /// What comes of the next signings in, and of the next sessions.
+    pub signs: VecDeque<Result<Player, Out>>,
+    pub sessions: VecDeque<Out>,
+    pub packs: VecDeque<NetError>,
+    /// The number of the lists that come, where it is not that of [`pack`].
+    pub list: Option<u64>,
+    /// A fit goes on however it is stopped.
+    pub deaf: bool,
+    /// By the id of the server.
+    pub plans: HashMap<String, Plan>,
+    pub refusals: HashMap<&'static str, Refusal>,
+    pub fitted: Vec<String>,
+    pub taken: Option<Option<String>>,
+    pub came: Vec<Came>,
+    pub right: Vec<PathBuf>,
+    pub offline: bool,
+    pub kept: Option<Pack>,
+    /// The server whose game runs before the launcher does.
+    pub earlier: Option<String>,
+    /// The lists that were kept, by their numbers.
+    pub keeps: Vec<(String, u64)>,
+    /// The modpack is none that is read.
+    pub unread: bool,
+    /// Where the games were sent to.
+    pub went: Vec<SocketAddr>,
+    /// The plans that were fitted.
+    pub fits: Vec<Plan>,
+}
+
+pub struct Fake {
+    pub told: Arc<Mutex<Told>>,
+    /// The points that wait until they are let on.
+    held: watch::Sender<Vec<&'static str>>,
+    pub game: watch::Sender<Look>,
+    pub earlier: Mutex<Option<PathBuf>>,
+    folders: PathBuf,
+    /// The door that is open.
+    pub door: Arc<()>,
+    /// Held by each request for a list that is under way.
+    pub asking: Arc<()>,
+}
+
+impl Fake {
+    pub fn told<T>(&self, tell: impl FnOnce(&mut Told) -> T) -> T {
+        tell(&mut self.told.lock().unwrap())
+    }
+
+    pub fn hold(&self, point: &'static str) {
+        self.held.send_modify(|held| held.push(point));
+    }
+
+    pub fn let_on(&self) {
+        self.held.send_modify(Vec::clear);
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.told(|told| told.calls.clone())
+    }
+
+    pub fn took(&self) -> Vec<String> {
+        self.told(|told| std::mem::take(&mut told.calls))
+    }
+
+    async fn pass(&self, point: &'static str, of: &str) -> Result<()> {
+        self.told(|told| told.calls.push(format!("{point} {of}").trim().to_string()));
+        let mut held = self.held.subscribe();
+        let _ = held.wait_for(|held| !held.contains(&point)).await;
+        match self.told(|told| told.refusals.get(point).map(|refuse| refuse())) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The game of a test, which is as the test says.
+struct Game(watch::Receiver<Look>);
+
+#[async_trait]
+impl Runs for Game {
+    async fn look(&mut self) -> Look {
+        self.0.borrow().clone()
+    }
+}
+
+#[async_trait]
+impl Hands for Fake {
+    fn player(&self) -> Option<Player> {
+        self.told(|told| told.player.clone())
+    }
+
+    async fn sign_in(&self, cancel: &CancellationToken) -> Result<Player, Out> {
+        let _ = cancel.run_until_cancelled(self.pass("sign_in", "")).await;
+        if cancel.is_cancelled() {
+            return Err(Out::NotSignedIn);
+        }
+        self.told(|told| told.signs.pop_front())
+            .unwrap_or_else(|| Ok(player("oli_friend")))
+    }
+
+    async fn session(&self) -> Result<Session, Out> {
+        let _ = self.pass("session", "").await;
+        match self.told(|told| told.sessions.pop_front()) {
+            Some(out) => Err(out),
+            None => Ok(Session {
+                player: player("oli_friend"),
+                token: token(),
+                unsaved: false,
+            }),
+        }
+    }
+
+    async fn sign_out(&self) -> Result<(), Out> {
+        let _ = self.pass("sign_out", "").await;
+        Ok(())
+    }
+
+    fn folder(&self, site: &Site) -> PathBuf {
+        let own = self.folders.join(&site.id.server);
+        site.own.folder.clone().unwrap_or(own)
+    }
+
+    async fn was_fitted(&self, site: &Site) -> bool {
+        self.told(|told| told.fitted.contains(&site.id.server))
+    }
+
+    async fn pack(&self, id: &Id) -> Result<Pack, NetError> {
+        let _asking = self.asking.clone();
+        let _ = self.pass("pack", &id.server).await;
+        match self.told(|told| (told.packs.pop_front(), told.list)) {
+            (Some(error), _) => Err(error),
+            (None, list) => Ok(Pack {
+                list: list.unwrap_or(pack().list),
+                ..pack()
+            }),
+        }
+    }
+
+    fn keep_pack(&self, id: &Id, pack: &Pack) {
+        self.told(|told| told.keeps.push((id.server.clone(), pack.list)));
+    }
+
+    async fn kept_pack(&self, _: &Id) -> Option<Pack> {
+        self.told(|told| told.kept.clone())
+    }
+
+    async fn plan(&self, site: &Site, _: &Pack) -> Result<Plan> {
+        self.pass("plan", &site.id.server).await?;
+        let plan = self.told(|told| told.plans.get(&site.id.server).cloned());
+        Ok(plan.unwrap_or_else(|| self::plan(Ask::Nothing, 0, Vec::new())))
+    }
+
+    async fn fit(&self, site: &Site, _: &Pack, plan: Plan, job: &fit::Job) -> Result<fit::Fitted> {
+        self.told(|told| told.fits.push(plan.clone()));
+        if plan.bytes > 0 {
+            (job.on)(plan.bytes / 2, plan.bytes);
+            // As when a file is begun anew.
+            (job.on)(plan.bytes / 4, plan.bytes);
+        }
+        let passed = self.pass("fit", &site.id.server);
+        let cancel = match self.told(|told| told.deaf) {
+            true => CancellationToken::new(),
+            false => job.cancel.clone(),
+        };
+        match cancel.run_until_cancelled(passed).await {
+            None => return Err(mcsm_core::Error::Cancelled.into()),
+            Some(passed) => passed?,
+        }
+        // From here on nothing is to be asked.
+        self.told(|told| {
+            let by_hand = told.plans.remove(&site.id.server);
+            drop(by_hand);
+            told.fitted.push(site.id.server.clone());
+        });
+        Ok(fit::Fitted {
+            pack_unread: self.told(|told| told.unread),
+        })
+    }
+
+    async fn take(&self, site: &Site, _: &Pack, from: &Path) -> Result<bool> {
+        self.pass("take", &site.id.server).await?;
+        let right = self.told(|told| told.right.iter().any(|one| one == from));
+        if right {
+            self.told(|told| {
+                let plan = told.plans.get_mut(&site.id.server).unwrap();
+                plan.by_hand.remove(0);
+            });
+        }
+        Ok(right)
+    }
+
+    async fn is_it(&self, file: &Path, _: [u8; 64]) -> bool {
+        self.told(|told| told.right.iter().any(|one| one == file))
+    }
+
+    fn coming(&self) -> Option<Coming> {
+        // What has come is what is told by then.
+        let told = self.told.clone();
+        Some(Box::new(move || told.lock().unwrap().came.clone()))
+    }
+
+    async fn sizes(
+        &self,
+        site: &Site,
+        _: &ServerCard,
+        _: &Pack,
+        _: &CancellationToken,
+    ) -> Result<Sizes> {
+        self.pass("sizes", &site.id.server).await?;
+        Ok(Sizes {
+            loader: 8 * MB,
+            game: 400 * MB,
+            java: 20 * MB,
+        })
+    }
+
+    async fn loader(
+        &self,
+        server: &ServerCard,
+        _: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<LoaderVersion>> {
+        let passed = self.pass("loader", &server.id);
+        let passed = cancel.run_until_cancelled(passed).await;
+        passed.unwrap_or(Err(mcsm_core::Error::Cancelled.into()))?;
+        Ok(None)
+    }
+
+    async fn ready(
+        &self,
+        site: &Site,
+        _: &ServerCard,
+        _: &Pack,
+        _: Option<LoaderVersion>,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Set> {
+        let _ = tx.send(Progress::Step(Stage::Download));
+        let bytes = |done| Progress::Bytes {
+            done,
+            total: Some(400 * MB),
+        };
+        let _ = tx.send(bytes(200 * MB));
+        let passed = self.pass("ready", &site.id.server);
+        let passed = cancel.run_until_cancelled(passed).await;
+        passed.unwrap_or(Err(mcsm_core::Error::Cancelled.into()))?;
+        let _ = tx.send(Progress::Step(Stage::Finish));
+        Ok(Set(Box::new(())))
+    }
+
+    async fn way(&self, id: &Id, _: &ServerCard) -> Result<Way, NetError> {
+        let passed = self.pass("way", &id.server).await;
+        passed.map_err(|_| NetError::Away)?;
+        Ok(Way {
+            address: "127.0.0.1:5123".parse().unwrap(),
+            door: Some(Box::new(self.door.clone())),
+            taken: self.told(|told| told.taken.clone()),
+        })
+    }
+
+    async fn go(&self, _: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
+        self.told(|told| told.went.push(to));
+        self.pass("go", &session.player.name).await?;
+        Ok(Box::new(Game(self.game.subscribe())))
+    }
+
+    fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)> {
+        let folder = self.earlier.lock().unwrap().clone()?;
+        Some((folder, Box::new(Game(self.game.subscribe()))))
+    }
+
+    async fn log(&self, ran: Ran) -> String {
+        let folder = ran.folder.file_name().unwrap().to_string_lossy();
+        let report = ran.report.map(|it| it.display().to_string());
+        let (player, knows) = (ran.player, ran.token.is_some());
+        format!("{folder} {report:?} {knows} {player:?} {:?}", ran.addresses)
+    }
+
+    async fn to_bin(&self, site: &Site) -> Result<()> {
+        self.pass("to_bin", &site.id.server).await
+    }
+
+    async fn can_hold(&self, folder: &Path) -> Moved {
+        match folder.file_name().and_then(|name| name.to_str()) {
+            Some("full") => Moved::No,
+            Some("closed") => Moved::Closed,
+            _ => Moved::Done,
+        }
+    }
+
+    async fn holds_something(&self, folder: &Path) -> bool {
+        folder.ends_with("lab")
+    }
+
+    async fn offline(&self) -> bool {
+        self.told(|told| told.offline)
+    }
+
+    fn browse(&self, address: &str) {
+        self.told(|told| told.calls.push(format!("browse {address}")));
+    }
+
+    fn open_folder(&self, folder: &Path) {
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        self.told(|told| told.calls.push(format!("open {name}")));
+    }
+}
+
+/// Hands that put the games under these paths.
+pub fn hands(paths: &Paths, mut told: Told) -> Arc<Fake> {
+    let earlier = told.earlier.take().map(|name| paths.games.join(name));
+    Arc::new(Fake {
+        told: Arc::new(Mutex::new(told)),
+        held: watch::Sender::default(),
+        game: watch::Sender::new(Look {
+            window: false,
+            shut_out: None,
+            ended: None,
+        }),
+        earlier: Mutex::new(earlier),
+        folders: paths.games.clone(),
+        door: Arc::default(),
+        asking: Arc::default(),
+    })
+}
+
+/// A launcher over all that.
+pub struct World {
+    pub work: Work,
+    pub fake: Arc<Fake>,
+    pub managers: Arc<Managers>,
+    pub paths: Paths,
+    _temp: tempfile::TempDir,
+}
+
+pub fn two() -> Vec<Manager> {
+    vec![manager(
+        1,
+        vec![
+            server("lab", "모드 실험실", State::On),
+            server("oak", "참나무 마을", State::On),
+        ],
+    )]
+}
+
+/// With two servers that are on and were played on before, and someone signed in.
+pub async fn world() -> World {
+    world_with(two(), |told| {
+        told.fitted = vec!["lab".into(), "oak".into()];
+    })
+    .await
+}
+
+pub async fn world_with(list: Vec<Manager>, tell: impl FnOnce(&mut Told)) -> World {
+    world_after(list, tell, |_| {}).await
+}
+
+pub async fn world_after(
+    list: Vec<Manager>,
+    tell: impl FnOnce(&mut Told),
+    choose: impl FnOnce(&mut Choices),
+) -> World {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    let mut told = Told {
+        player: Some(player("oli_friend")),
+        ..Told::default()
+    };
+    tell(&mut told);
+    let fake = hands(&paths, told);
+    let managers = Arc::new(Managers {
+        list: watch::Sender::new(list),
+        added: Mutex::new(Added::New),
+        slow: Mutex::default(),
+        on_me: Mutex::default(),
+        calls: Mutex::default(),
+    });
+    let mut choices = Choices::open(&paths).unwrap();
+    choose(&mut choices);
+    let work = Work::open(managers.clone(), fake.clone(), None, choices, 16 * 1024);
+    let world = World {
+        work,
+        fake,
+        managers,
+        paths,
+        _temp: temp,
+    };
+    world.rest().await;
+    world
+}
+
+impl World {
+    pub fn now(&self) -> Shown {
+        self.work.shown().borrow().clone()
+    }
+
+    pub fn line(&self, server: &str) -> Line {
+        line(&self.now(), &id(server))
+    }
+
+    pub fn text(&self, server: &str) -> String {
+        self.line(server).text
+    }
+
+    /// Presses the big button as it is.
+    pub fn press(&self, server: &str) {
+        self.press_as(server, &self.now());
+    }
+
+    /// The same by who saw what was shown then.
+    pub fn press_as(&self, server: &str, seen: &Shown) {
+        let id = id(server);
+        let agreed = seen.consent(&id);
+        self.work.press(&id, line(seen, &id).big, agreed.as_ref());
+    }
+
+    /// Waits until what is shown is as asked.
+    pub async fn until(&self, asked: impl Fn(&Shown) -> bool) -> Shown {
+        let mut shown = self.work.shown();
+        let found = timeout(LONG, shown.wait_for(asked)).await;
+        found.expect("it does not come").unwrap().clone()
+    }
+
+    /// Waits until this was asked of the hands.
+    pub async fn called(&self, what: &str) {
+        let asked = async {
+            while !self.fake.calls().iter().any(|call| call == what) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let asked = timeout(Duration::from_secs(60), asked).await;
+        asked.unwrap_or_else(|_| panic!("{what} is not asked for: {:?}", self.fake.calls()));
+    }
+
+    /// Lets all that can go on do so, for less than a second.
+    pub async fn rest(&self) {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn game(&self, change: impl FnOnce(&mut Look)) {
+        self.fake.game.send_modify(change);
+    }
+
+    /// Plays on a server until its game is there.
+    pub async fn plays(&self, server: &str) {
+        self.press(server);
+        self.called("go oli_friend").await;
+        self.game(|look| look.window = true);
+        self.until(|shown| shown.plays(&id(server))).await;
+    }
+
+    pub async fn ends(&self, ended: Ended) {
+        self.game(|look| look.ended = Some(ended));
+        self.until(|shown| shown.playing.is_none()).await;
+        self.game(|look| (look.window, look.ended) = (false, None));
+        self.rest().await;
+    }
+
+    pub fn notices(&self) -> Vec<String> {
+        let notices = self.now().notices.into_iter();
+        notices.map(|notice| notice.text).collect()
+    }
+}

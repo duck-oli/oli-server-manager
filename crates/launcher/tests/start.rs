@@ -1087,7 +1087,14 @@ async fn what_the_friend_has_is_copied_if_it_fits_and_stays_as_it_was() {
     fetched.sort();
     assert_eq!(world.fake.asked(), fetched);
     let bytes = (log4j.len() + "a text".len() + "<Configuration/>".len()) as u64;
-    assert_eq!(told, Need { bytes, files: 3 });
+    assert_eq!(
+        told,
+        Need {
+            bytes,
+            files: 3,
+            java: 0
+        }
+    );
     let ours = world.minecraft().join("libraries").join(log4j);
     assert_eq!(fs::read_to_string(ours).unwrap(), log4j);
 }
@@ -1105,7 +1112,11 @@ async fn what_is_there_is_not_fetched_again_and_what_broke_is() {
     assert_eq!(all_asked, once);
     assert_eq!(
         world.need(&launch).await.unwrap(),
-        Need { bytes: 0, files: 0 }
+        Need {
+            bytes: 0,
+            files: 0,
+            java: 0
+        }
     );
     world.ready(&launch).await.unwrap();
     assert_eq!(world.fake.asked(), [MANIFEST, MANIFEST]);
@@ -1490,6 +1501,23 @@ async fn an_address_of_the_new_family_is_written_as_each_way_wants_it() {
 }
 
 #[tokio::test]
+async fn where_a_game_goes_can_be_told_after_it_was_made_ready() {
+    let mut world = World::with(&["26.4.1", "1.16.5"]);
+    for (game, told) in [
+        ("26.4.1", "--quickPlayMultiplayer\n10.0.0.7:1234"),
+        ("1.16.5", "--server\n10.0.0.7\n--port\n1234"),
+    ] {
+        world.orders("args\nexit=0");
+        let mut ready = world.ready(&world.launch(game)).await.unwrap();
+        ready.join("10.0.0.7:1234".parse().unwrap());
+        let mut running = world.start().start(&ready, &session()).await.unwrap();
+        assert_eq!(running.ended().await, Ended::Fine);
+        let args = fs::read_to_string(world.game().join("args.txt")).unwrap();
+        assert!(args.ends_with(told), "{args}");
+    }
+}
+
+#[tokio::test]
 async fn without_an_address_no_server_is_joined() {
     let mut world = World::with(&["26.4.1", "1.16.5"]);
     for (game, end) in [
@@ -1796,7 +1824,14 @@ mod real {
             began.elapsed().as_secs_f64(),
         );
         let left = need(&launch, &home, &job).await.unwrap();
-        assert_eq!(left, Need { bytes: 0, files: 0 });
+        assert_eq!(
+            left,
+            Need {
+                bytes: 0,
+                files: 0,
+                java: 0
+            }
+        );
         assert!(!all(&world.root).keys().any(|path| {
             path.extension().is_some_and(|it| it == "part") || path.starts_with(world.theirs())
         }));

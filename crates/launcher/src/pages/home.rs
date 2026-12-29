@@ -1,0 +1,389 @@
+//! Home: every server in a line, which opens it. Its button plays where nothing stands in
+//! the way.
+
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    base::Button, div, prelude::FluentBuilder as _,
+};
+use mcsm_link::Who;
+use mcsm_ui::{
+    BtnStyle, Dot, IconName, InputState, Surface, button, card,
+    fields::InputEvent,
+    focus_mark, icon, keyed_focus, segmented, status_dot, text_input,
+    tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
+};
+
+use crate::{
+    app::Page,
+    backend::Reach,
+    line::{AWAY, Big, OFFLINE, OLD_LAUNCHER, OLD_MANAGER, REFUSED, kind_and_version, line},
+    parts::{chip, colour_of, cut, header, said, state_of, tile},
+    rail::key,
+    shell::{Shell, go_on_at},
+    shown::{Id, Shown},
+};
+
+/// From so many servers on they can be searched.
+const MANY: usize = 8;
+
+pub(crate) struct Home {
+    search: Entity<InputState>,
+    only_on: bool,
+    scroll: ScrollHandle,
+    _typed: Subscription,
+}
+
+impl Home {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Home {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("이름, 종류, 버전으로 찾기"));
+        let typed = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        Home {
+            search,
+            only_on: false,
+            scroll: ScrollHandle::new(),
+            _typed: typed,
+        }
+    }
+}
+
+/// What a line of home shows.
+struct Row {
+    id: Id,
+    name: String,
+    kind: String,
+    ground: gpui_kit::Rgba,
+    dot: Option<Dot>,
+    word: &'static str,
+    players: String,
+    act: Act,
+    /// The server that was played on last.
+    is_last: bool,
+}
+
+enum Act {
+    Play,
+    /// It opens the server, and says this.
+    Open(&'static str),
+}
+
+/// Without spaces and capitals.
+fn folded(text: &str) -> String {
+    let small = text.to_lowercase();
+    small.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// What home says while there is no server to show, and whether it offers to add a link.
+fn no_server(shown: &Shown) -> (&'static str, bool) {
+    let any = |reach: fn(Reach) -> bool| shown.managers.iter().any(|one| reach(one.reach));
+    if shown.managers.is_empty() {
+        ("아직 서버가 없습니다", true)
+    } else if any(|reach| reach == Reach::Connecting) {
+        ("연결하는 중", false)
+    } else if any(|reach| matches!(reach, Reach::There { .. })) {
+        ("보이는 서버가 없습니다", true)
+    } else if any(|reach| reach == Reach::Away) {
+        (if shown.offline { OFFLINE } else { AWAY }, false)
+    } else if any(|reach| reach == Reach::Refused) {
+        (REFUSED, true)
+    } else if any(|reach| reach == Reach::Outdated(Who::Launcher)) {
+        (OLD_LAUNCHER, false)
+    } else {
+        (OLD_MANAGER, false)
+    }
+}
+
+fn rows(shown: &Shown) -> Vec<Row> {
+    let servers = shown.servers().enumerate();
+    let row = |(number, (id, manager, server)): (usize, (Id, &_, &_))| {
+        let (dot, word) = state_of(manager, server);
+        let now = line(shown, &id);
+        let act = match now.big {
+            // What went wrong the last time is told on the page.
+            Big::Play if now.acts.is_empty() => Act::Play,
+            Big::Busy(word) if shown.does(&id) || shown.plays(&id) => Act::Open(word),
+            _ => Act::Open("열기"),
+        };
+        let online = server.card.as_ref().filter(|_| dot == Some(Dot::Run));
+        let players = online.map(|card| match card.max {
+            0 => card.online.to_string(),
+            max => format!("{} / {max}", card.online),
+        });
+        Row {
+            is_last: shown.last.as_ref() == Some(&id),
+            id,
+            name: server.name.clone(),
+            kind: kind_and_version(server),
+            ground: colour_of(number, server),
+            dot,
+            word,
+            players: players.unwrap_or_default(),
+            act,
+        }
+    };
+    servers.map(row).collect()
+}
+
+impl Shell {
+    pub(crate) fn home_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.shown(cx);
+        let rows = rows(shown);
+        if rows.is_empty() {
+            let (text, offers) = no_server(shown);
+            return self.no_server_page(text, offers, cx);
+        }
+        let there = shown
+            .managers
+            .iter()
+            .any(|one| matches!(one.reach, Reach::There { .. }));
+        let on = rows.iter().filter(|row| row.dot == Some(Dot::Run)).count();
+        let count = match there {
+            true => format!("{}개, 켜짐 {on}", rows.len()),
+            false => format!("{}개", rows.len()),
+        };
+        let title = div().text(text::TITLE).child(said("title", "서버"));
+        let head = header(
+            title,
+            Some(chip("home-count", None, count)),
+            None::<AnyElement>,
+        );
+
+        let many = rows.len() >= MANY;
+        let wanted = match many {
+            true => folded(&self.home.search.read(cx).value()),
+            false => String::new(),
+        };
+        let only_on = many && self.home.only_on;
+        let fits = |row: &Row| {
+            (!only_on || row.dot == Some(Dot::Run))
+                && folded(&format!("{} {}", row.name, row.kind)).contains(&wanted)
+        };
+        let lines: Vec<AnyElement> = rows
+            .into_iter()
+            .filter(fits)
+            .map(|row| self.home_row(row, window, cx))
+            .collect();
+        let list = if lines.is_empty() {
+            div()
+                .py(size::FOUND_NONE_PAD_Y)
+                .flex()
+                .justify_center()
+                .text_color(color::DIM)
+                .child(said("home-none", "맞는 서버가 없습니다"))
+                .into_any_element()
+        } else {
+            let list = div()
+                .id("home-list")
+                .test_support()
+                .overflow_y_scroll()
+                .track_scroll(&self.home.scroll)
+                .children(lines);
+            let list = with_scrollbar(list, "home-scroll", &self.home.scroll, Pixels::ZERO);
+            card()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .p(size::HOME_LIST_PAD)
+                .child(list)
+                .into_any_element()
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(head)
+            .when(many, |this| this.child(self.home_search(cx)))
+            .child(list)
+            .into_any_element()
+    }
+
+    fn no_server_page(
+        &self,
+        text: &'static str,
+        offers: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(size::DIALOG_PAD)
+            .child(div().text(text::SERVER_NAME).child(said("empty", text)))
+            .when(offers, |this| {
+                this.child(
+                    button("home-add", "링크로 추가", BtnStyle::Primary)
+                        .icon(IconName::Plus)
+                        .on_click(cx.listener(|shell, _, window, cx| shell.ask_link(window, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn home_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let shell = cx.entity().downgrade();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(size::HOME_SEARCH_GAP)
+            .mb(size::HOME_SEARCH_BELOW)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        let search = &shell.home.search;
+                        if event.keystroke.key == "escape" && !search.read(cx).value().is_empty() {
+                            cx.stop_propagation();
+                            search.update(cx, |input, cx| input.set_value("", window, cx));
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        text_input(&self.home.search, "서버 찾기", Surface::Main)
+                            .icon(IconName::Search),
+                    ),
+            )
+            .child(
+                segmented(
+                    "home-filter",
+                    &["전체", "켜짐"],
+                    usize::from(self.home.only_on),
+                )
+                .name("보기")
+                .on(Surface::Main)
+                .on_select(move |at, _, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.home.only_on = at == 1;
+                        cx.notify();
+                    });
+                }),
+            )
+    }
+
+    fn home_row(&self, row: Row, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let of = key(&row.id);
+        let part = |what: &str| SharedString::from(format!("home-{what}-{of}"));
+        let open_id = part("open");
+        let focus = keyed_focus(&open_id.clone().into(), window, cx);
+        let spoken = [&row.name, &row.kind, row.word, &row.players]
+            .iter()
+            .filter(|text| !text.is_empty())
+            .map(|text| text.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let state = div()
+            .w(size::HOME_STATE)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(size::HOME_META_GAP)
+            .children(row.dot.map(status_dot))
+            .child(row.word);
+        let players = div()
+            .w(size::HOME_PLAYERS)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(size::HOME_META_GAP)
+            .tabular()
+            .when(!row.players.is_empty(), |this| {
+                this.child(icon(IconName::Users, size::HOME_META_ICON, color::DIM))
+                    .child(row.players.clone())
+            });
+        let to = row.id.clone();
+        let named = focus.is_focused(window) && window.last_input_was_keyboard();
+        let opens = Button::new(open_id)
+            .track_focus(&focus)
+            .accessibility_label(spoken)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(size::HOME_ROW)
+            .justify_start()
+            .gap(size::HOME_ROW_GAP)
+            .rounded(radius::CONTROL)
+            .cursor_pointer()
+            .child(tile(&row.name, row.ground, size::HOME_TILE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .text_left()
+                    .child(cut(part("name"), row.name.clone(), text::LABEL, named))
+                    .child(
+                        div()
+                            .text(text::CAPTION)
+                            .text_color(color::DIM)
+                            .truncate()
+                            .child(row.kind.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(size::HOME_ROW_GAP)
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(state)
+                    .child(players),
+            )
+            .children(focus_mark(&focus, radius::CONTROL, window))
+            .on_click(cx.listener(move |shell, event, window, cx| {
+                shell.open(Page::Server(to.clone()), cx);
+                go_on_at(&shell.server.go, event, window, cx);
+            }));
+        let to = row.id.clone();
+        let (word, plays) = match row.act {
+            Act::Play => ("플레이", true),
+            Act::Open(word) => (word, false),
+        };
+        let style = match plays && row.is_last {
+            true => BtnStyle::Primary,
+            false => BtnStyle::Secondary,
+        };
+        // What it does is part of its id, so a press that began on [열기] does nothing once
+        // [플레이] is there.
+        let acts = button(part(if plays { "play" } else { "go" }), word, style)
+            .name(format!("{} {word}", row.name))
+            .compact()
+            .width(size::LAUNCHER_ROW_BUTTON)
+            .on_click(cx.listener(move |shell, event, window, cx| {
+                let to = to.clone();
+                match plays {
+                    true => shell
+                        .launcher
+                        .update(cx, |launcher, cx| launcher.play_at(to, cx)),
+                    false => shell.open(Page::Server(to), cx),
+                }
+                go_on_at(&shell.server.go, event, window, cx);
+            }));
+        div()
+            .id(part("row"))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(size::HOME_ROW_GAP)
+            .pl(size::HOME_ROW_PAD_X)
+            // The scroll bar lies beside the button.
+            .pr(size::HOME_ROW_GAP)
+            .rounded(radius::CONTROL)
+            .hover(|row| row.bg(color::RAIL))
+            .child(opens)
+            .child(acts)
+            .into_any_element()
+    }
+}

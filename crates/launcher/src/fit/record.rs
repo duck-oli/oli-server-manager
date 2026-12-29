@@ -225,6 +225,18 @@ pub(super) fn write(game: &Game, now: State, coming: Option<Coming>) -> Result<(
     Ok(write_atomic(&file, &bytes)?)
 }
 
+/// Removes the record, unless it is of another game.
+pub(super) fn forget(game: &Game) -> Result<()> {
+    if read(game)?.is_none() {
+        return Ok(());
+    }
+    let file = file_of(game);
+    match std::fs::remove_file(&file) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(&file)(error).into()),
+        _ => Ok(()),
+    }
+}
+
 /// Brings an exchange that was broken off to its end or takes it back, as its
 /// own record says, and then notes which of the two the folder is. Whoever calls
 /// it has seen that no game runs from the folder.

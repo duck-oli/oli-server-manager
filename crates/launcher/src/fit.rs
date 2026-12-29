@@ -118,7 +118,8 @@ pub trait Outside: Send + Sync {
 
 /// The manager of a link and Modrinth itself.
 pub struct Real {
-    pub friend: Arc<Friend>,
+    /// The connection to the manager, if there is one now.
+    pub friend: Arc<dyn Fn() -> Option<Arc<Friend>> + Send + Sync>,
     pub http: Arc<Http>,
     /// Whether a game runs from a folder, as who starts the games knows.
     pub runs: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
@@ -132,7 +133,8 @@ impl Outside for Real {
         from: u64,
     ) -> mcsm_core::Result<Box<dyn AsyncRead + Send + Unpin>> {
         // Why it is not there is told by how the manager is reached.
-        let coming = self.friend.bytes(sha512, from).await;
+        let friend = (self.friend)().ok_or(CoreError::Offline)?;
+        let coming = friend.bytes(sha512, from).await;
         Ok(Box::new(coming.map_err(|_| CoreError::Offline)?))
     }
 
@@ -273,12 +275,13 @@ pub struct Web {
 pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
     let wanted = check::wanted(game, pack)?;
     let (game, pack) = (game.clone(), pack.clone());
+    // Waited for by who asks: one that is gone by then does nothing there.
+    let turn = turn(&game.folder).await;
     to_its_end(async move {
-        let _turn = turn(&game.folder).await;
-        let runs = game.outside.runs(&game.folder);
+        let _turn = turn;
         blocking(move || {
             // Nothing is moved under a game that runs.
-            if !runs {
+            if !game.outside.runs(&game.folder) {
                 record::settle(&game)?;
             }
             let looked = look::look(&game, &wanted)?;
@@ -287,6 +290,13 @@ pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
         .await
     })
     .await
+}
+
+/// What came of a [`fit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fitted {
+    /// The file of the modpack is none that is read: nothing of it is there.
+    pub pack_unread: bool,
 }
 
 /// Fetches what is lacking and then changes the folder of the game at once. While
@@ -302,7 +312,7 @@ pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
 ///
 /// It has the turn of the folder from its first look to its end, and goes on to
 /// that end also when nobody waits for it any more: only `job.cancel` stops it.
-pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<()> {
+pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<Fitted> {
     let wanted = check::wanted(game, pack)?;
     let (game, job) = (game.clone(), job.clone());
     to_its_end(async move {
@@ -315,14 +325,43 @@ pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<()> 
     .await
 }
 
+/// Whether something was fitted for this game once. Reads the disk.
+pub fn was_fitted(game: &Game) -> bool {
+    record::read(game).is_ok_and(|record| record.is_some())
+}
+
+/// Has `to_bin` take the folder of a game away, and forgets what was laid there: what
+/// comes there next is asked for as the first time. In the turn of the folder all the
+/// while, and before anything moves is looked whether it is this game's and none runs
+/// from it. Goes on to its end also when nobody waits for it any more.
+pub async fn take_away(
+    game: &Game,
+    to_bin: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let game = game.clone();
+    to_its_end(async move {
+        let _turn = turn(&game.folder).await;
+        blocking(move || {
+            if game.outside.runs(&game.folder) {
+                return Err(CoreError::AlreadyRunning(game.name.clone()).into());
+            }
+            record::read(&game)?;
+            to_bin(&game.folder)?;
+            record::forget(&game)
+        })
+        .await
+    })
+    .await
+}
+
 /// The work of [`fit`], for whoever has the turn of the folder.
-async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<()> {
-    if game.outside.runs(&game.folder) {
-        return Err(CoreError::AlreadyRunning(game.name.clone()).into());
-    }
+async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<Fitted> {
     let looked = {
         let (game, wanted) = (game.clone(), wanted.clone());
         blocking(move || {
+            if game.outside.runs(&game.folder) {
+                return Err(CoreError::AlreadyRunning(game.name.clone()).into());
+            }
             record::settle(&game)?;
             let looked = look::look(&game, &wanted)?;
             let fetches = looked.fetches(&game.store);
@@ -357,7 +396,11 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<()
     }
     let (game, cancel) = (game.clone(), job.cancel.clone());
     let agreed = plan.from_host;
-    blocking(move || lay::lay(&game, &wanted, own, &agreed, &cancel)).await
+    let fitted = Fitted {
+        pack_unread: own.as_ref().is_some_and(|own| !own.read),
+    };
+    blocking(move || lay::lay(&game, &wanted, own, &agreed, &cancel)).await?;
+    Ok(fitted)
 }
 
 /// Takes a file the friend downloaded into the store, if it is one that the list

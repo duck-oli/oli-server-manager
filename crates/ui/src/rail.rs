@@ -22,7 +22,7 @@ pub struct ServerTile {
     id: SharedString,
     letter: SharedString,
     color: Rgba,
-    dot: Dot,
+    dot: Option<Dot>,
     selected: bool,
     name: SharedString,
     image: Option<Arc<Image>>,
@@ -49,7 +49,7 @@ pub fn server_tile(
         id: id.into(),
         letter: letter.into(),
         color,
-        dot,
+        dot: Some(dot),
         selected,
         name: name.into(),
         image: None,
@@ -66,6 +66,12 @@ impl ServerTile {
     /// The `server-icon.png` of the server, in place of the letter.
     pub fn image(mut self, image: Option<Arc<Image>>) -> Self {
         self.image = image;
+        self
+    }
+
+    /// Without a dot, while nobody knows its state.
+    pub fn unknown(mut self, unknown: bool) -> Self {
+        self.dot = self.dot.filter(|_| !unknown);
         self
     }
 
@@ -239,7 +245,7 @@ impl RenderOnce for ServerTile {
                     .relative()
                     .size(size::SERVER_TILE)
                     .child(button)
-                    .child(dot_on_ring(self.dot, behind)),
+                    .children(self.dot.map(|dot| dot_on_ring(dot, behind))),
             )
     }
 }

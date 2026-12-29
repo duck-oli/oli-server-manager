@@ -2,24 +2,30 @@
 //!
 //! Its one argument is a link, `oli-launcher:...` or the page's address, which
 //! adds the servers of a manager. `--demo` shows the states of the draft and
-//! touches no disk, no network and no server: `--demo empty` has no manager,
-//! `relayed`, `connecting`, `away`, `refused` and `outdated` show how it stands
-//! with the manager, and `set-aside` a list that could not be read.
+//! touches no disk, no network, no account and no server: `--demo first` is a server
+//! that nothing was fetched of, `--demo 40` has forty, and so on for all that are named
+//! in `demo::VARIANTS`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{panic::Location, path::Path, sync::Arc, time::Duration};
+use std::{panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
 
-use gpui_kit::{AppContext as _, QuitMode};
+use gpui_kit::{AppContext as _, Context, QuitMode};
 use mcsm_core::logfile::LogFile;
 use mcsm_launcher::{
     Error,
     account::{Account, Ends},
-    app::{Launcher, open_window},
-    backend::{Backend, Real},
+    app::{Desktop, Launcher, NoDesktop, open_window},
+    backend::{Backend as _, Real},
+    choices::Choices,
     demo::Demo,
+    desk::Desk,
+    hands,
     one::{self, Heard, Instance, Start},
     paths::{APP_ID, APP_NAME, Paths},
+    tray::{Tray, TrayEvent},
+    win,
+    work::Work,
 };
 use mcsm_link::{Invite, Net};
 use mcsm_ui::system::{animations_enabled, message_box};
@@ -45,7 +51,11 @@ fn main() {
     match one::read_args(std::env::args_os().skip(1)) {
         Start::Demo(variant) => {
             let (_nobody, heard) = unbounded_channel();
-            run(Arc::new(Demo::new(&variant)), None, heard);
+            let demo = Arc::new(Demo::new(&variant));
+            let stage = demo.clone();
+            run(demo, false, heard, move |launcher, cx| {
+                stage.stage(launcher, cx);
+            });
         }
         Start::Real(link) => real(link),
     }
@@ -83,16 +93,28 @@ fn real(link: Option<Invite>) {
     let opened = Paths::detect().and_then(|paths| {
         paths.make()?;
         log = log_to(&paths);
-        let backend = runtime.block_on(Real::open(&paths, Net::Real { relay: None }))?;
-        Ok((backend, Account::open(&paths.state, Ends::real())))
+        let backend = Arc::new(runtime.block_on(Real::open(&paths, Net::Real { relay: None }))?);
+        let account = Arc::new(Account::open(&paths.state, Ends::real()));
+        let hands = hands::Real::new(account.clone(), backend.friends(), &paths)?;
+        let choices = Choices::open(&paths)?;
+        // All that it begins runs on the runtime.
+        let _within = runtime.enter();
+        let (shown, hands) = (backend.clone(), Arc::new(hands));
+        let work = Arc::new(Work::open(shown, hands, None, choices, win::memory_mb()));
+        Ok((backend, account, work))
     });
     match opened {
-        Ok((backend, account)) => {
-            let backend = Arc::new(backend);
-            run(backend.clone(), link, heard);
+        Ok((backend, account, work)) => {
+            run(work.clone(), true, heard, move |launcher, cx| {
+                if let Some(invite) = link {
+                    launcher.add(invite, cx);
+                }
+            });
             // What is still owed to the disk comes before the managers, who may take
             // their time: Windows can end the launcher meanwhile.
             account.close();
+            runtime.block_on(work.close());
+            drop(work);
             // The managers know at once that this friend is gone, and nothing is
             // written any more. Waited for however long the disk takes: only
             // then may the next one read what is kept.
@@ -146,20 +168,47 @@ fn place(at: &Location) -> String {
     format!("{}:{}:{}", file.to_string_lossy(), at.line(), at.column())
 }
 
-/// The window, until it is closed. `link` is what it was started with, and
-/// `heard` what later starts say.
-fn run(backend: Arc<dyn Backend>, link: Option<Invite>, mut heard: UnboundedReceiver<Heard>) {
+/// The launcher, until it is quit. `heard` is what later starts say, and `first` what is
+/// done once it is there. Only with an `icon` it stays without a window.
+fn run(
+    desk: Arc<dyn Desk>,
+    icon: bool,
+    mut heard: UnboundedReceiver<Heard>,
+    first: impl FnOnce(&mut Launcher, &mut Context<Launcher>) + 'static,
+) {
     let app = gpui_kit::application()
         .with_assets(mcsm_ui::assets())
-        .with_quit_mode(QuitMode::LastWindowClosed);
+        .with_quit_mode(QuitMode::Explicit);
     app.run(move |cx| {
         mcsm_ui::init(cx);
         cx.set_reduce_motion(!animations_enabled());
-        let launcher = cx.new(|cx| Launcher::new(backend, cx));
+        let (events, mut asked) = unbounded_channel();
+        let tray = icon.then(|| Tray::new(events).ok()).flatten();
+        let desktop: Rc<dyn Desktop> = match tray {
+            Some(tray) => Rc::new(tray),
+            None => Rc::new(NoDesktop { goes_on: icon }),
+        };
+        let leaving = desktop.clone();
+        cx.on_app_quit(move |_| {
+            leaving.leave();
+            async {}
+        })
+        .detach();
+        let launcher = cx.new(|cx| Launcher::new(desk, desktop, cx));
         open_window(&launcher, cx);
-        if let Some(invite) = link {
-            launcher.update(cx, |launcher, cx| launcher.add(invite, cx));
-        }
+        launcher.update(cx, first);
+        let of = launcher.clone();
+        cx.spawn(async move |cx| {
+            while let Some(event) = asked.recv().await {
+                cx.update(|cx| {
+                    of.update(cx, |launcher, cx| match event {
+                        TrayEvent::Open | TrayEvent::Lost => launcher.show(cx),
+                        TrayEvent::Quit => launcher.quit_requested(cx),
+                    });
+                });
+            }
+        })
+        .detach();
         cx.spawn(async move |cx| {
             while let Some(said) = heard.recv().await {
                 cx.update(|cx| {

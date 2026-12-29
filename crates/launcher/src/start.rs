@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ const MAX_NOTE: u64 = 64 * 1024;
 /// The file in the folder of the game that Java reads its arguments from.
 const ARGUMENTS: &str = "oli-launcher.args";
 /// Where in that folder goes what the game prints, and how much of it.
-const OUTPUT: &str = "oli-launcher.log";
+pub(crate) const OUTPUT: &str = "oli-launcher.log";
 const MAX_OUTPUT: u64 = 64 << 20;
 /// What stands there for the token.
 const HIDDEN: &[u8] = b"***";
@@ -65,7 +65,9 @@ pub trait Start: Send + Sync {
 }
 
 /// The launcher itself starts it.
-pub struct Direct {
+pub struct Direct(Arc<Inner>);
+
+struct Inner {
     note: PathBuf,
     /// The last game, should the note not have been written. Held during a start.
     last: Mutex<Option<Note>>,
@@ -82,12 +84,14 @@ struct Note {
 impl Direct {
     /// `state` is the folder of what the launcher keeps.
     pub fn new(state: &Path) -> Direct {
-        Direct {
+        Direct(Arc::new(Inner {
             note: state.join(NOTE),
             last: Mutex::default(),
-        }
+        }))
     }
+}
 
+impl Inner {
     fn running_of(&self, last: &Option<Note>) -> Option<Running> {
         let note = last.clone().or_else(|| {
             let text = read_up_to(&self.note, MAX_NOTE).ok()?;
@@ -107,11 +111,9 @@ impl Direct {
         }
         Ok(write_atomic(&self.note, &text)?)
     }
-}
 
-#[async_trait]
-impl Start for Direct {
-    async fn start(&self, ready: &Ready, session: &Session) -> Result<Running> {
+    /// Waits for the disk.
+    fn start(&self, ready: &Ready, session: &Session) -> Result<Running> {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if self.running_of(&last).is_some() {
             return Err(Error::GameOpen);
@@ -181,10 +183,19 @@ impl Start for Direct {
             output: Some(output),
         })
     }
+}
+
+#[async_trait]
+impl Start for Direct {
+    async fn start(&self, ready: &Ready, session: &Session) -> Result<Running> {
+        let (inner, ready, session) = (self.0.clone(), ready.clone(), session.clone());
+        let started = tokio::task::spawn_blocking(move || inner.start(&ready, &session));
+        started.await.map_err(|_| Error::Closed)?
+    }
 
     fn running(&self) -> Option<Running> {
-        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        self.running_of(&last)
+        let last = self.0.last.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.running_of(&last)
     }
 }
 
@@ -200,6 +211,16 @@ impl Running {
     /// The number of its process.
     pub fn number(&self) -> u32 {
         self.note.id.number
+    }
+
+    /// The folder of its game.
+    pub fn folder(&self) -> &Path {
+        &self.note.game_dir
+    }
+
+    /// Whether it shows a window by now.
+    pub fn has_window(&self) -> bool {
+        pc::has_window(self.number())
     }
 
     /// The code it ended with, `None` while it runs.
@@ -221,18 +242,22 @@ impl Running {
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let report = self.report();
+        let note = self.note.clone();
+        let report = tokio::task::spawn_blocking(move || note.report());
+        let report = report.await.ok().flatten();
         // Some versions end well after they have written one.
         match (code, report) {
             (0, None) => Ended::Fine,
             (_, report) => Ended::Failed { report },
         }
     }
+}
 
+impl Note {
     /// The newest report of a crash that was written since the game was started.
     fn report(&self) -> Option<PathBuf> {
-        let since = self.note.id.started?;
-        std::fs::read_dir(self.note.game_dir.join("crash-reports"))
+        let since = self.id.started?;
+        std::fs::read_dir(self.game_dir.join("crash-reports"))
             .ok()?
             .flatten()
             .filter_map(|entry| {
