@@ -48,7 +48,7 @@ const ACE_DENIED: u8 = 1;
 /// What a volume says that keeps access lists.
 const FILE_PERSISTENT_ACLS: u32 = 0x8;
 /// What others may be allowed. Everything else changes something.
-const READING: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+pub(crate) const READING: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
 /// The entry with which every account of the PC may read a folder and all in it.
 const OTHERS_READ: &str = "(A;OICI;0x1200a9;;;BU)";
 /// Who installs Windows itself, and owns most of what is among the programs.
