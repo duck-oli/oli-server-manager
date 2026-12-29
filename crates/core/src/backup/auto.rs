@@ -5,9 +5,10 @@
 //! ends, what is there is whole backups and perhaps pieces that no list uses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -172,7 +173,6 @@ impl List {
             cause: self.cause.clone(),
             kind: self.kind,
             game: self.game.clone(),
-            all_read: self.all_read,
             new_bytes: self.new_bytes,
             whole_bytes: self.whole_bytes(),
         }
@@ -215,7 +215,6 @@ struct Head {
     cause: Cause,
     kind: ServerKind,
     game: String,
-    all_read: u64,
     new_bytes: u64,
     whole_bytes: u64,
 }
@@ -395,30 +394,34 @@ impl Home {
         }
         let at = to_millis(at);
         let mut used = HashSet::new();
+        // The latest of the lists, with its files: only this one is held with them,
+        // out of the one reading of all, in which each that is later takes the
+        // place of the one before.
+        let mut latest: Option<(String, List)> = None;
+        // What is there goes for a backup that is put back, so this one is the
+        // only copy of it: all is read anew, and what is stored of it too.
+        let keeps_one = cause != Cause::BeforeRestore;
         let Lists {
             readable: heads,
             ids,
             unreadable,
             ..
-        } = self.scan(|_, list| used.extend(list.pieces()))?;
-        let id = free_id(at, &ids)?;
-        let path = self.list_path(&id);
-        let previous = heads
-            .iter()
+        } = self.scan(|head, list| {
+            used.extend(list.pieces());
+            let is_later =
+                |(id, other): &(String, List)| (list.at, order(&head.id)) > (other.at, order(id));
             // One from later than now, by a clock that was wrong, would stay the
             // previous one for good.
-            .filter(|head| head.at <= at)
-            .max_by_key(|head| (head.at, order(&head.id)))
-            .filter(|head| {
-                let passed = at.checked_sub(head.all_read).map(Duration::from_millis);
-                passed.is_some_and(|passed| passed < LOOK_AGAIN)
-            })
-            // What is there goes for a backup that is put back, so this one is the
-            // only copy of it: all is read anew, and what is stored of it too.
-            .filter(|_| cause != Cause::BeforeRestore)
-            // Only this one is held with its files. If it cannot be read a second
-            // time, all is read anew.
-            .and_then(|head| self.read(&head.id).ok());
+            if keeps_one && list.at <= at && latest.as_ref().is_none_or(is_later) {
+                latest = Some((head.id.clone(), list));
+            }
+        })?;
+        let id = free_id(at, &ids)?;
+        let path = self.list_path(&id);
+        let previous = latest.map(|(_, list)| list).filter(|list| {
+            let passed = at.checked_sub(list.all_read).map(Duration::from_millis);
+            passed.is_some_and(|passed| passed < LOOK_AGAIN)
+        });
         let previous = previous.as_ref();
         let numbers = heads.iter().filter_map(|head| head.number);
         // A list that cannot be read now may have a number that none of the
@@ -554,6 +557,10 @@ impl Home {
     /// back counts as kept, as in `weight`: it stays however old it is.
     pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
         let heads = self.scan(|_, _| {})?.readable;
+        Ok(self.weigh_heads(&heads.iter().collect::<Vec<_>>()))
+    }
+
+    fn weigh_heads(&self, heads: &[&Head]) -> Vec<Weighed> {
         let weighed = heads
             .iter()
             .map(|head| head.weighed(self.is_kept(&head.id)));
@@ -563,7 +570,7 @@ impl Home {
         for at in last_before_restore(&all, &before_restore) {
             all[at].kept = true;
         }
-        Ok(all)
+        all
     }
 
     /// What a limit of the room decides by. `None` while a list cannot be read:
@@ -754,15 +761,26 @@ impl Home {
         if lists.unreadable > 0 || !self.lists_dir().is_dir() {
             return Ok(freed);
         }
+        let is_used = |piece: &PieceId| used.contains(piece);
+        self.remove_unused(&is_used, lists.unfinished, &mut freed)?;
+        Ok(freed)
+    }
+
+    /// Removes the pieces that are there now and of which `is_used` says that no
+    /// list uses them, and what unfinished backups left, among the pieces and
+    /// `unfinished` among the lists. Adds what that freed to `freed`.
+    fn remove_unused(
+        &self,
+        is_used: &dyn Fn(&PieceId) -> bool,
+        unfinished: Vec<(PathBuf, u64)>,
+        freed: &mut u64,
+    ) -> Result<()> {
         let found = pieces::look(&self.pieces_dir())?;
-        let unused = found
-            .pieces
-            .into_iter()
-            .filter(|piece| !used.contains(&piece.id));
+        let unused = found.pieces.into_iter().filter(|piece| !is_used(&piece.id));
         let to_go: Vec<(PathBuf, u64)> = unused
             .map(|piece| (piece.path, piece.bytes))
             .chain(found.unfinished)
-            .chain(lists.unfinished)
+            .chain(unfinished)
             .collect();
         let sizes: HashMap<&Path, u64> = to_go
             .iter()
@@ -771,7 +789,7 @@ impl Home {
         // Each in its folder, which is held while they go.
         remove_held(to_go.iter().map(|(path, _)| path.clone()), |path, gone| {
             match gone {
-                true => freed += sizes.get(path).copied().unwrap_or(0),
+                true => *freed += sizes.get(path).copied().unwrap_or(0),
                 // It goes the next time. The rest need not wait for it.
                 false => {
                     let name = name_of(path);
@@ -780,7 +798,7 @@ impl Home {
             }
             reached(Moment::PieceDeleted);
         });
-        Ok(freed)
+        Ok(())
     }
 
     pub(super) fn change(&self) -> MutexGuard<'_, ()> {
@@ -862,8 +880,16 @@ impl Home {
     }
 
     /// Looks at all lists, one at a time: `each` is given every one that can be
-    /// read, and only its head stays.
-    fn scan(&self, mut each: impl FnMut(&Head, &List)) -> Result<Lists> {
+    /// read, and only its head stays unless `each` keeps the list.
+    fn scan(&self, mut each: impl FnMut(&Head, List)) -> Result<Lists> {
+        let (lists, paths) = self.listed()?;
+        Ok(read_listed(lists, paths, |_, head, list| each(head, list)))
+    }
+
+    /// What is in the folder of the lists by the names of its files, of which
+    /// none is read yet, and the paths of those that are named as lists, by
+    /// their ids.
+    fn listed(&self) -> Result<(Lists, HashMap<String, Vec<PathBuf>>)> {
         self.refuse_links()?;
         let mut lists = Lists::default();
         let mut paths = HashMap::<String, Vec<PathBuf>>::new();
@@ -886,22 +912,383 @@ impl Home {
                 Named::Unknown => lists.unreadable += 1,
             }
         }
-        for (id, paths) in paths {
-            // A row is addressed by its ID, which cannot distinguish these paths.
+        Ok((lists, paths))
+    }
+
+    /// The newest automatic backup whose list can be read, as
+    /// [`Home::auto_listing`] has it first, with what its list says of each file.
+    ///
+    /// For that not all lists are read. The app names each by its moment, so
+    /// they are tried from the latest name on, and the first that can be read
+    /// and holds the moment of its name is the newest. One that cannot be
+    /// read, or of whose id there are two, is passed over as in every reading.
+    /// If a name is none that the app gives, or the list holds another moment
+    /// than its name says, the names tell nothing and all are read as before.
+    /// Only a list further down that was given the name of an earlier moment
+    /// than it holds is not found out: then one that is not the newest is taken
+    /// for it, which has a backup made that could be spared, or more room asked
+    /// for than is needed, and never the other way round.
+    pub(super) fn newest(&self) -> Result<Option<Newest>> {
+        let (_, paths) = self.listed()?;
+        let mut named = Vec::new();
+        for (id, paths) in &paths {
             let [path] = paths.as_slice() else {
-                lists.unreadable += paths.len();
                 continue;
             };
-            match read_list(path, &id) {
-                Ok(list) => {
-                    let head = list.head(id);
-                    each(&head, &list);
-                    lists.readable.push(head);
+            let Some(at) = moment_of(id) else {
+                return self.newest_of_all();
+            };
+            named.push((at, id, path));
+        }
+        named.sort_by(|a, b| (b.0, order(b.1)).cmp(&(a.0, order(a.1))));
+        for (at, id, path) in named {
+            let Ok(list) = read_list(path, id) else {
+                continue;
+            };
+            if list.at != at {
+                return self.newest_of_all();
+            }
+            return Ok(Some(Newest { list }));
+        }
+        Ok(None)
+    }
+
+    /// [`Home::newest`] by reading every list.
+    fn newest_of_all(&self) -> Result<Option<Newest>> {
+        let mut newest: Option<(String, List)> = None;
+        self.scan(|head, list| {
+            let is_later =
+                |(id, other): &(String, List)| (list.at, order(&head.id)) > (other.at, order(id));
+            if newest.as_ref().is_none_or(is_later) {
+                newest = Some((head.id.clone(), list));
+            }
+        })?;
+        Ok(newest.map(|(_, list)| Newest { list }))
+    }
+
+    /// The files among the lists as they are now, by their names, and the
+    /// unfinished ones apart, with their sizes.
+    fn stamps(&self) -> Result<(Stamps, Vec<(PathBuf, u64)>)> {
+        self.refuse_links()?;
+        let (mut stamps, mut unfinished) = (Stamps::new(), Vec::new());
+        for (path, bytes) in pieces::entries(&self.lists_dir())? {
+            let name = path.file_name().unwrap_or_default();
+            if matches!(Named::of(name), Named::Unfinished) {
+                unfinished.push((path, bytes));
+                continue;
+            }
+            // Asked of the file itself: its folder can have an old size and time
+            // of it.
+            let stamp = std::fs::symlink_metadata(&path).map(|meta| {
+                (
+                    meta.file_size(),
+                    meta.last_write_time(),
+                    meta.creation_time(),
+                )
+            });
+            stamps.insert(name.to_os_string(), stamp.ok());
+        }
+        Ok((stamps, unfinished))
+    }
+
+    /// Reads all lists once, for [`Known`].
+    fn read_all(&self) -> Result<AllRead> {
+        // Before the first is read: what changes from here on is found out.
+        let (stamps, _) = self.stamps()?;
+        let (lists, paths) = self.listed()?;
+        let words = paths.len().div_ceil(64).max(1);
+        let mut places: HashMap<PieceId, usize> = HashMap::new();
+        let mut users: Vec<u64> = Vec::new();
+        let lists = read_listed(lists, paths, |at, _, list| {
+            for piece in list.pieces() {
+                let next = users.len() / words;
+                let place = *places.entry(piece).or_insert(next);
+                if place == next {
+                    users.resize(users.len() + words, 0);
                 }
-                Err(_) => lists.unreadable += 1,
+                users[place * words + at / 64] |= 1 << (at % 64);
+            }
+        });
+        Ok(AllRead {
+            gone: vec![false; lists.readable.len()],
+            lists,
+            stamps,
+            places,
+            users,
+            words,
+        })
+    }
+
+    /// Sees to it that `known` is of the lists as they are now: if the folder
+    /// of the lists is not as it was when they were read, all are read again.
+    /// Also gives the unfinished files that are among them now.
+    fn make_sure<'a>(&self, known: &'a mut Known) -> Result<(&'a AllRead, Vec<(PathBuf, u64)>)> {
+        let (now, unfinished) = self.stamps()?;
+        let read = match known.read.take() {
+            Some(read) if is_as_stamped(&read.stamps, &now) => read,
+            _ => self.read_all()?,
+        };
+        Ok((known.read.insert(read), unfinished))
+    }
+
+    /// [`Home::weigh_readable`] by what `known` has read of the lists.
+    pub fn weigh_readable_known(&self, known: &mut Known) -> Result<Vec<Weighed>> {
+        let (read, _) = self.make_sure(known)?;
+        Ok(self.weigh_heads(&read.there().map(|(_, head)| head).collect::<Vec<_>>()))
+    }
+
+    /// [`Home::sweep`] by what `known` has read of the lists: a piece goes if
+    /// none of the lists that were read and are still there uses it. The rules
+    /// are those of `sweep`, and what is among the pieces is looked at now.
+    pub fn sweep_known(&self, known: &mut Known) -> Result<u64> {
+        let _changing = self.change();
+        // The pieces are tidied whatever is wrong with the folder of the whole ones.
+        let mut freed = self.remove_unfinished_whole().unwrap_or_else(|_| {
+            tracing::warn!("cannot tidy the folder of the whole backups");
+            0
+        });
+        let _held = self.hold_auto()?;
+        // With the folders held, and last before anything goes.
+        let (read, unfinished) = self.make_sure(known)?;
+        if read.lists.unreadable > 0 || !self.lists_dir().is_dir() {
+            return Ok(freed);
+        }
+        let there = read.there_words();
+        let is_used = |piece: &PieceId| {
+            let users = read.users_of(piece).unwrap_or_default();
+            users
+                .iter()
+                .zip(&there)
+                .any(|(users, there)| users & there != 0)
+        };
+        self.remove_unused(&is_used, unfinished, &mut freed)?;
+        Ok(freed)
+    }
+
+    /// [`Home::weight`] of all there are and without one that is made next, by
+    /// what `known` has read of the lists: none is read for it again. What the
+    /// pieces take is looked at now.
+    pub fn weight_known(&self, known: &mut Known) -> Result<Option<Weight>> {
+        let found = pieces::look(&self.pieces_dir())?.pieces;
+        let (read, _) = self.make_sure(known)?;
+        if read.lists.unreadable > 0 {
+            return Ok(None);
+        }
+        let mut all: Vec<Weighed> = Vec::new();
+        let (mut marked, mut before_restore) = (Vec::new(), Vec::new());
+        // Where the list at each place of those that were read is in `all`.
+        let mut at_of: Vec<Option<usize>> = vec![None; read.lists.readable.len()];
+        for (place, head) in read.there() {
+            let kept = self.is_kept(&head.id);
+            at_of[place] = Some(all.len());
+            if head.cause == Cause::BeforeRestore {
+                before_restore.push(all.len());
+            }
+            all.push(head.weighed(kept));
+            marked.push(kept);
+        }
+        for at in last_before_restore(&all, &before_restore) {
+            all[at].kept = true;
+        }
+        let may_go = removable(&all);
+        let place_of = |id: &str| may_go.iter().position(|backup| backup.id == id);
+        let places: Vec<Option<usize>> = all.iter().map(|backup| place_of(&backup.id)).collect();
+        // The pieces of one that stays, by its mark or for another reason, stay.
+        let stays = |at: usize| marked[at] || places[at].is_none();
+        let mut frees = vec![0; may_go.len()];
+        let mut bytes = 0;
+        for piece in &found {
+            let users = read.users_of(&piece.id).unwrap_or_default();
+            let (mut last, mut piece_stays) = (None::<usize>, false);
+            for at in bits(users).filter_map(|place| at_of[place]) {
+                piece_stays |= stays(at);
+                if last.is_none_or(|last| later(&all[at]) > later(&all[last])) {
+                    last = Some(at);
+                }
+            }
+            let Some(last) = last else {
+                continue;
+            };
+            bytes += piece.bytes;
+            if let (false, Some(place)) = (piece_stays, places[last]) {
+                frees[place] += piece.bytes;
             }
         }
-        Ok(lists)
+        Ok(Some(Weight {
+            bytes,
+            latest: all.iter().map(|backup| backup.at).max(),
+            may_go: may_go
+                .into_iter()
+                .zip(frees)
+                .map(|(backup, frees)| MayGo {
+                    id: backup.id.clone(),
+                    at: backup.at,
+                    frees,
+                })
+                .collect(),
+        }))
+    }
+}
+
+/// Reads the lists at `paths`, one at a time, into `lists`: `each` is given every
+/// one that can be read, with the place its head gets among the readable ones,
+/// and only its head stays unless `each` keeps the list.
+fn read_listed(
+    mut lists: Lists,
+    paths: HashMap<String, Vec<PathBuf>>,
+    mut each: impl FnMut(usize, &Head, List),
+) -> Lists {
+    for (id, paths) in paths {
+        // A row is addressed by its ID, which cannot distinguish these paths.
+        let [path] = paths.as_slice() else {
+            lists.unreadable += paths.len();
+            continue;
+        };
+        match read_list(path, &id) {
+            Ok(list) => {
+                let head = list.head(id);
+                each(lists.readable.len(), &head, list);
+                lists.readable.push(head);
+            }
+            Err(_) => lists.unreadable += 1,
+        }
+    }
+    lists
+}
+
+/// The newest automatic backup, with its list.
+pub(super) struct Newest {
+    list: List,
+}
+
+impl Newest {
+    pub(super) fn at(&self) -> SystemTime {
+        from_millis(self.list.at)
+    }
+
+    /// The size and the time of each file in it, by its path. `None` of one whose
+    /// paths cannot be together, which [`Home::auto_contents`] does not give out.
+    pub(super) fn files(&self) -> Option<HashMap<&str, (u64, SystemTime)>> {
+        if self.list.clashing().is_some() {
+            return None;
+        }
+        let files = self.list.files.iter();
+        Some(
+            files
+                .map(|file| (file.path.as_str(), (file.size, from_ticks(file.modified))))
+                .collect(),
+        )
+    }
+}
+
+/// The moment the id of a backup names, if it is written as `free_id` writes it.
+fn moment_of(id: &str) -> Option<u64> {
+    let (moment, number) = id.split_once('-')?;
+    let at: u64 = moment.parse().ok()?;
+    let number: u64 = number.parse().ok()?;
+    (format!("{at:013}-{number}") == id).then_some(at)
+}
+
+/// What the files among the lists were when they were looked at, by their names:
+/// how large each was, when it was written and when it was made. `None` of one
+/// that could not be asked, which is like nothing, also not like itself.
+type Stamps = BTreeMap<OsString, Option<(u64, u64, u64)>>;
+
+fn is_as_stamped(then: &Stamps, now: &Stamps) -> bool {
+    let mut both = then.iter().zip(now);
+    then.len() == now.len()
+        && both
+            .all(|((name, stamp), (other, now))| name == other && stamp.is_some() && stamp == now)
+}
+
+/// The places of the bits that are set in `words`.
+fn bits(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    words.iter().enumerate().flat_map(|(at, word)| {
+        let mut left = *word;
+        std::iter::from_fn(move || {
+            let bit = (left != 0).then(|| left.trailing_zeros() as usize)?;
+            left &= left - 1;
+            Some(at * 64 + bit)
+        })
+    })
+}
+
+/// What all the lists of a server said when they were read once, for a tidying
+/// that decides by it more than once: which are too old, which pieces nobody
+/// uses, which go for the room. Empty until the first of these asks.
+///
+/// Each of these first looks through the folder of the lists again, by the
+/// names, the sizes and the times of its files, with the folders held where
+/// something is deleted. If that is not as it was just before the lists were
+/// read, but for the backups that whoever has this deleted and said so
+/// ([`Known::deleted`]), a list has come, gone or been written to, and all are
+/// read again: then it is as if each of these had read them itself, as they
+/// did before. A list that changed without its size or its times showing it
+/// is not found out. What was read of it before is then what counts, so the
+/// pieces it needed when it could be read stay.
+#[derive(Default)]
+pub struct Known {
+    read: Option<AllRead>,
+}
+
+impl Known {
+    /// The automatic backup `id` was deleted by whoever has this, and is not
+    /// among them any more.
+    pub fn deleted(&mut self, id: &str) {
+        let place = self.read.as_ref().and_then(|read| {
+            let mut heads = read.lists.readable.iter();
+            heads.position(|head| head.id == id)
+        });
+        let Some(place) = place else {
+            // Not one that was read: nothing is known of what is there now.
+            self.read = None;
+            return;
+        };
+        if let Some(read) = &mut self.read {
+            read.gone[place] = true;
+            read.stamps
+                .retain(|name, _| !matches!(Named::of(name), Named::List(of) if of == id));
+        }
+    }
+}
+
+struct AllRead {
+    lists: Lists,
+    /// The files among the lists as they were before the first was read, but the
+    /// unfinished ones, and without those of the backups that are gone.
+    stamps: Stamps,
+    /// Whether the backup at this place of `lists.readable` was deleted since.
+    gone: Vec<bool>,
+    /// Where in `users` it is noted who uses each piece.
+    places: HashMap<PieceId, usize>,
+    /// For each piece `words` words: the bit at the place a list has in
+    /// `lists.readable` is set if it uses the piece. A large world has very many
+    /// pieces, and most are used by nearly all lists.
+    users: Vec<u64>,
+    words: usize,
+}
+
+impl AllRead {
+    /// The lists that were read and are still there, with their places.
+    fn there(&self) -> impl Iterator<Item = (usize, &Head)> {
+        let heads = self.lists.readable.iter().enumerate();
+        heads.filter(|(place, _)| !self.gone[*place])
+    }
+
+    /// As the users of a piece are noted: the bits of the lists that are still
+    /// there.
+    fn there_words(&self) -> Vec<u64> {
+        let mut words = vec![0; self.words];
+        for (place, _) in self.there() {
+            words[place / 64] |= 1 << (place % 64);
+        }
+        words
+    }
+
+    /// Which of the lists that were read use a piece. `None` if none did.
+    fn users_of(&self, piece: &PieceId) -> Option<&[u64]> {
+        let at = self.places.get(piece)? * self.words;
+        self.users.get(at..at + self.words)
     }
 }
 
@@ -978,6 +1365,12 @@ fn list_within(path: &Path, name: &str, limit: u64) -> Result<Vec<u8>> {
     List::from_bytes(&bytes).map(|_| bytes).ok_or_else(damaged)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many lists this thread has read, or tried to, for tests that count it.
+    pub(super) static LISTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_list(path: &Path, id: &str) -> Result<List> {
     read_list_within(path, id, MAX_LIST)
 }
@@ -985,6 +1378,8 @@ fn read_list(path: &Path, id: &str) -> Result<List> {
 /// A file of more than `limit` bytes is no list of ours and is not read into
 /// memory: it counts as one that cannot be read.
 fn read_list_within(path: &Path, id: &str, limit: u64) -> Result<List> {
+    #[cfg(test)]
+    LISTS_READ.with(|read| read.set(read.get() + 1));
     let damaged = || Error::BackupDamaged(format!("{id}.json"));
     let bytes = match pieces::read_within(path, limit) {
         Ok(bytes) => bytes,
@@ -1483,8 +1878,271 @@ impl Home {
 
 #[cfg(test)]
 mod tests {
+    use super::super::keep::too_old;
     use super::*;
     use crate::model::{JavaChoice, LaunchSpec, ServerConfig};
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    /// A server with a world of one small file, in `root`.
+    fn a_server(root: &Path) -> Server {
+        let server = Server {
+            dir: root.join("server"),
+            config: ServerConfig {
+                schema: 1,
+                id: "a".to_string(),
+                name: "oak".to_string(),
+                kind: ServerKind::Paper,
+                loader: None,
+                game: "26.4.1".to_string(),
+                build: String::new(),
+                java: JavaChoice::Auto,
+                java_major: 25,
+                memory_mb: 1024,
+                jvm_args: String::new(),
+                launch: LaunchSpec::Jar {
+                    file: "server.jar".to_string(),
+                },
+                color: 0,
+                settings_ready: true,
+            },
+        };
+        let world = server.dir.join("world");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), "level").unwrap();
+        server
+    }
+
+    /// How many lists `work` reads, or tries to.
+    fn reads(work: impl FnOnce()) -> usize {
+        let before = LISTS_READ.get();
+        work();
+        LISTS_READ.get() - before
+    }
+
+    fn piece(number: u8) -> PieceId {
+        PieceId::of(&[number])
+    }
+
+    /// Six backups that were never made, in `root`: three of long ago, of which
+    /// the second is kept, and three of the last days. Each shares a piece with
+    /// the one before it and the one after it. All their pieces are there, and
+    /// one more that nobody uses.
+    fn made_up(root: &Path, now: SystemTime) -> (Home, Vec<String>) {
+        let home = Home::create(&root.join("backups"), &a_server(root)).unwrap();
+        let ages = [20 * DAY, 19 * DAY, 18 * DAY, 2 * DAY, DAY, HOUR];
+        let ids: Vec<String> = (1..=6u8)
+            .map(|number| {
+                let files = vec![(
+                    format!("world/region/r.{number}.0.mca"),
+                    vec![piece(number), piece(number + 1)],
+                )];
+                let at = now - ages[usize::from(number) - 1];
+                home.make_up(at, u64::from(number), files)
+            })
+            .collect();
+        (0..=7).for_each(|number| home.make_up_piece(piece(number)));
+        home.keep_auto(&ids[1], true).unwrap();
+        (home, ids)
+    }
+
+    /// The names of the lists and of the pieces that are there.
+    fn there(home: &Home) -> (Vec<String>, Vec<String>) {
+        let lists = pieces::entries(&home.lists_dir()).unwrap();
+        let mut lists: Vec<String> = lists.iter().map(|(path, _)| name_of(path)).collect();
+        lists.sort();
+        let found = pieces::look(&home.pieces_dir()).unwrap().pieces;
+        let mut found: Vec<String> = found.iter().map(|piece| piece.id.to_string()).collect();
+        found.sort();
+        (lists, found)
+    }
+
+    fn pieces_of(numbers: &[u8]) -> Vec<String> {
+        let names = numbers.iter().map(|number| piece(*number).to_string());
+        let mut pieces: Vec<String> = names.collect();
+        pieces.sort();
+        pieces
+    }
+
+    #[test]
+    fn the_newest_is_found_by_reading_one_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let (home, ids) = made_up(dir.path(), now);
+        let newest = |expected: usize| {
+            let mut newest = None;
+            let read = reads(|| newest = home.newest().unwrap());
+            assert_eq!(read, expected);
+            let listed = home.auto_listing().unwrap().backups;
+            assert_eq!(
+                newest.map(|newest| newest.at()),
+                listed.first().map(|one| one.at)
+            );
+            listed.first().map(|one| one.id.clone())
+        };
+        assert_eq!(newest(1).as_ref(), Some(&ids[5]));
+        // One that cannot be read is passed over, as in every reading.
+        std::fs::write(home.list_path(&ids[5]), "{}").unwrap();
+        assert_eq!(newest(2).as_ref(), Some(&ids[4]));
+        // A name that the app does not give says nothing of the moment: all are read.
+        std::fs::rename(home.list_path(&ids[4]), home.list_path("copy")).unwrap();
+        assert_eq!(newest(6).as_deref(), Some("copy"));
+        // Nor does one that holds another moment than its name says, which is
+        // found out when it is read first.
+        let later = format!("{:013}-1", to_millis(now + HOUR));
+        std::fs::rename(home.list_path("copy"), home.list_path(&later)).unwrap();
+        assert_eq!(newest(1 + 6), Some(later));
+
+        let empty = tempfile::tempdir().unwrap();
+        let home = Home::create(&empty.path().join("backups"), &a_server(empty.path())).unwrap();
+        assert!(home.newest().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_backup_reads_each_list_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = a_server(dir.path());
+        let home = Home::create(&dir.path().join("backups"), &server).unwrap();
+        let worlds = world::find(&server.dir, "world").unwrap();
+        let progress = Progress {
+            on: &|_, _| {},
+            cancel: &CancellationToken::new(),
+        };
+        let now = SystemTime::now();
+        let back_up = |before: u64| {
+            let (at, cause) = (now - Duration::from_secs(before), (Cause::Manual, true));
+            let made = home.back_up_with(&server, &worlds, cause, at, &progress, File::sync_all);
+            made.unwrap().info
+        };
+        for before in [3, 2, 1] {
+            back_up(before);
+        }
+        let mut last = None;
+        // Also the one before it, of which the files are needed.
+        assert_eq!(reads(|| last = Some(back_up(0))), 3);
+        assert_eq!(last.unwrap().new_bytes, 0);
+        assert_eq!(home.auto_listing().unwrap().backups.len(), 4);
+    }
+
+    /// As tidying did it before: each step reads the lists for itself.
+    fn tidy_each_reading(home: &Home, now: SystemTime, limit: u64) -> (u64, Option<Weight>) {
+        for id in too_old(&home.weigh_readable().unwrap(), now, 14) {
+            home.delete_auto(&id).unwrap();
+        }
+        let mut freed = home.sweep().unwrap();
+        let weight = home.weight(&HashSet::new(), None).unwrap();
+        if let Some(weight) = &weight {
+            for id in weight.over(0, limit) {
+                home.delete_auto(&id).unwrap();
+            }
+            freed += home.sweep().unwrap();
+        }
+        (freed, weight)
+    }
+
+    /// As it does now: by one reading that is handed on.
+    fn tidy_known(home: &Home, now: SystemTime, limit: u64) -> (u64, Option<Weight>) {
+        let mut known = Known::default();
+        for id in too_old(&home.weigh_readable_known(&mut known).unwrap(), now, 14) {
+            home.delete_auto(&id).unwrap();
+            known.deleted(&id);
+        }
+        let mut freed = home.sweep_known(&mut known).unwrap();
+        let weight = home.weight_known(&mut known).unwrap();
+        if let Some(weight) = &weight {
+            for id in weight.over(0, limit) {
+                home.delete_auto(&id).unwrap();
+                known.deleted(&id);
+            }
+            freed += home.sweep_known(&mut known).unwrap();
+        }
+        (freed, weight)
+    }
+
+    #[test]
+    fn tidying_by_one_reading_leaves_what_tidying_by_many_left() {
+        let now = SystemTime::now();
+        // What a piece that is made up takes.
+        let bytes = 2;
+        // No limit that anything is over, one that the oldest goes for, and one
+        // for which all go that may.
+        for limit in [u64::MAX, 5 * bytes, 0] {
+            let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (old, ids) = made_up(before.path(), now);
+            let (new, same) = made_up(after.path(), now);
+            assert_eq!(same, ids);
+            let mut expected = None;
+            let many = reads(|| expected = Some(tidy_each_reading(&old, now, limit)));
+            let mut tidied = None;
+            let once = reads(|| tidied = Some(tidy_known(&new, now, limit)));
+            assert_eq!(tidied, expected, "{limit}");
+            assert_eq!(there(&new), there(&old), "{limit}");
+            // Each of the six once, where they were read three times and more.
+            assert_eq!(once, 6, "{limit}");
+            assert!(many >= 6 + 4 + 4, "{many}");
+
+            // The first and the third were too old, and the one that is kept stays.
+            let (lists, pieces) = there(&new);
+            let stays = |id: &String| lists.contains(&format!("{id}.json"));
+            assert!(!stays(&ids[0]) && stays(&ids[1]) && !stays(&ids[2]) && stays(&ids[5]));
+            match limit {
+                u64::MAX => assert_eq!(pieces, pieces_of(&[2, 3, 4, 5, 6, 7])),
+                0 => assert_eq!(pieces, pieces_of(&[2, 3, 6, 7])),
+                _ => assert_eq!(pieces, pieces_of(&[2, 3, 5, 6, 7])),
+            }
+        }
+    }
+
+    /// A piece that a backup needs is not deleted by what was read before the
+    /// backup came, and what is wrong with a list keeps all pieces as before.
+    #[test]
+    fn what_comes_goes_or_is_damaged_after_the_reading_is_found_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let (home, ids) = made_up(dir.path(), now);
+        let has = |number: u8| there(&home).1.contains(&piece(number).to_string());
+        let mut known = Known::default();
+        let read = reads(|| assert!(home.weigh_readable_known(&mut known).is_ok()));
+        assert_eq!(read, 6);
+
+        // One comes that alone uses a piece.
+        let files = vec![("world/region/r.0.0.mca".to_string(), vec![piece(0)])];
+        let came = home.make_up(now - HOUR / 2, 7, files);
+        let mut freed = 0;
+        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 7);
+        assert!(freed == 0 && has(0));
+        // Nothing changed since: nothing is read.
+        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 0);
+        assert_eq!(freed, 0);
+
+        // It goes again, without a word.
+        std::fs::remove_file(home.list_path(&came)).unwrap();
+        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 6);
+        assert!(freed == 2 && !has(0));
+
+        // One is deleted by whoever tidies, who says so: nothing is read for it.
+        home.delete_auto(&ids[0]).unwrap();
+        known.deleted(&ids[0]);
+        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 0);
+        assert!(freed == 2 && !has(1) && has(2));
+        let mut weight = None;
+        assert_eq!(reads(|| weight = home.weight_known(&mut known).unwrap()), 0);
+        assert_eq!(weight, home.weight(&HashSet::new(), None).unwrap());
+
+        // One is damaged: while it cannot be read nothing goes, whatever was
+        // read of it before.
+        home.make_up_piece(piece(9));
+        std::fs::write(home.list_path(&ids[2]), "{}").unwrap();
+        assert_eq!(reads(|| freed = home.sweep_known(&mut known).unwrap()), 5);
+        assert!(freed == 0 && has(9));
+        assert_eq!(home.weight_known(&mut known).unwrap(), None);
+        // And one that is deleted without the lists having been read at all.
+        let mut unread = Known::default();
+        unread.deleted(&ids[3]);
+        assert_eq!(home.sweep_known(&mut unread).unwrap(), 0);
+        assert!(has(9));
+    }
 
     #[test]
     fn a_list_that_may_not_be_on_the_disk_is_no_success_and_stays() {
