@@ -371,8 +371,16 @@ pub fn choice_label(field: &Field, stored: &str) -> Option<&'static str> {
 }
 
 /// Whether a server of this version of the game goes by the old words for a
-/// type of world: the releases before 1.19.
+/// type of world: the releases before 1.19, and the weekly snapshots before
+/// 22w11a.
 fn takes_old_words(game: &str) -> bool {
+    // A weekly snapshot is its year, a "w", its week and a letter.
+    if let Some((year, rest)) = game.split_once('w')
+        && let Ok(year) = year.parse::<u32>()
+        && let Some(Ok(week)) = rest.get(..2).map(str::parse::<u32>)
+    {
+        return (year, week) < (22, 11);
+    }
     let mut parts = game.split(['.', '-', ' ', '_']);
     let mut number = || parts.next().and_then(|part| part.parse::<u32>().ok());
     matches!(number().zip(number()), Some((1, ..19)))
@@ -587,6 +595,18 @@ mod tests {
                 "minecraft:large_biomes",
                 "1.19",
                 "large_biomes",
+            ),
+            // Weekly snapshots go by their year and week, and a trial of a
+            // release as the release.
+            ("flat", "minecraft:large_biomes", "21w44a", "largeBiomes"),
+            ("flat", "minecraft:large_biomes", "22w10a", "largeBiomes"),
+            ("flat", "minecraft:large_biomes", "22w11a", "large_biomes"),
+            ("flat", "minecraft:large_biomes", "22w24a", "large_biomes"),
+            (
+                "flat",
+                "minecraft:large_biomes",
+                "1.18.2-pre1",
+                "largeBiomes",
             ),
             // None of the four, or nothing: by the version, but a namespace
             // stays.
