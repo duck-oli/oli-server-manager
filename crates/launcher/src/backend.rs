@@ -17,7 +17,12 @@ use std::{
 use async_trait::async_trait;
 use mcsm_core::store::{read_up_to, write_atomic};
 use mcsm_link::{Invite, Key, Kind, Linked, Net, ServerCard, Told, Way, Who};
-use tokio::{runtime::Handle, sync::watch, task::JoinHandle, time::timeout};
+use tokio::{
+    runtime::Handle,
+    sync::watch,
+    task::JoinHandle,
+    time::{Instant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -33,6 +38,8 @@ const CONNECTING: Duration = Duration::from_secs(10);
 const KEY: &str = "key";
 /// How long leave of the managers is waited for at the end.
 const LEAVE: Duration = Duration::from_secs(2);
+/// Of that, what is left for the endpoint however long a watcher holds on.
+const LAST: Duration = Duration::from_millis(500);
 
 /// How it stands with a manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +77,8 @@ pub struct Manager {
     pub host: [u8; 32],
     pub reach: Reach,
     pub servers: Vec<Server>,
+    /// What it told last could not be saved.
+    pub unsaved: bool,
 }
 
 #[async_trait]
@@ -213,16 +222,24 @@ impl Backend for Real {
         let done = self.handle.spawn(async move {
             // After the change that is being made: each that comes later is refused.
             let links = inner.links.lock().await.take().unwrap_or_default();
-            let mut ending = tokio::task::JoinSet::new();
-            for (_, link) in links {
-                ending.spawn(link.end());
+            // All are told at once, so that none goes on while another is waited
+            // for.
+            for link in links.values() {
+                link.stop.cancel();
             }
             // Not for good: a manager that does not hear it notices by itself.
-            let _ = timeout(LEAVE, async {
-                ending.join_all().await;
-                inner.way.close().await;
-            })
-            .await;
+            let until = Instant::now() + LEAVE;
+            let watchers = async {
+                for link in links.into_values() {
+                    let _ = link.task.await;
+                }
+            };
+            let _ = timeout_at(until - LAST, watchers).await;
+            // Begun also where one holds on, as while it saves: the managers hear
+            // of the end, and nothing is dialled any more.
+            let way = inner.way.clone();
+            let closed = tokio::spawn(async move { way.close().await });
+            let _ = timeout_at(until, closed).await;
             // The disk however is waited for, and nothing is written after.
             let sealed = inner.change(|servers| {
                 servers.close();
@@ -272,6 +289,7 @@ fn waiting(kept: &Kept) -> Manager {
         host: kept.invite.host,
         reach: Reach::Connecting,
         servers: kept.servers.iter().map(away).collect(),
+        unsaved: false,
     }
 }
 
@@ -313,6 +331,8 @@ async fn watch(inner: Arc<Inner>, invite: Invite, stop: CancellationToken) {
         Ok(one.map(|one| one.servers.clone()).unwrap_or_default())
     });
     let mut kept: Vec<Known> = kept.await.unwrap_or_default();
+    // Whether what was told last is not on the disk.
+    let mut unsaved = false;
     let mut waited = false;
     let connecting = tokio::time::sleep(CONNECTING);
     tokio::pin!(connecting);
@@ -323,16 +343,21 @@ async fn watch(inner: Arc<Inner>, invite: Invite, stop: CancellationToken) {
         let heard: Option<Told> = told.borrow_and_update().clone();
         if let Some(heard) = &heard {
             let now: Vec<Known> = heard.servers.iter().map(Known::from).collect();
-            if now != kept {
+            if now == kept {
+                unsaved = false;
+            } else {
                 let cards = heard.servers.clone();
                 let saved = inner
                     .change(move |servers| servers.keep(host, &cards))
                     .await;
                 match saved {
-                    Ok(()) => kept = now,
+                    Ok(()) => (kept, unsaved) = (now, false),
                     // It is told again the next time.
                     Err(Error::Closed) => {}
-                    Err(_) => tracing::warn!("what a manager told is not kept"),
+                    Err(_) => {
+                        unsaved = true;
+                        tracing::warn!("what a manager told is not kept");
+                    }
                 }
             }
         }
@@ -348,6 +373,7 @@ async fn watch(inner: Arc<Inner>, invite: Invite, stop: CancellationToken) {
                 host,
                 reach: now,
                 servers,
+                unsaved,
             },
         );
         tokio::select! {
@@ -395,12 +421,17 @@ fn reach(linked: Linked, waited: bool) -> Reach {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
+    use super::common::{self, LONG};
     use super::*;
     use crate::servers::tests::invite;
-    use tokio::time::sleep;
+    use mcsm_link::State;
+    use tokio::time::{sleep, timeout};
 
-    const LONG: Duration = Duration::from_secs(20);
     const SHORT: Duration = Duration::from_millis(300);
 
     async fn launcher(temp: &tempfile::TempDir) -> (Paths, Arc<Real>) {
@@ -487,5 +518,51 @@ mod tests {
                 Reach::There { relayed: true }
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manager_is_left_though_its_watcher_does_not_end_in_time() {
+        let servers = vec![common::card("lab", "모드 실험실", State::On)];
+        let (door, host, key) = common::manager(servers).await;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        paths.make().unwrap();
+        let net = Net::Here { host: host.port() };
+        let real = Arc::new(Real::open(&paths, net).await.unwrap());
+        let link = Invite {
+            host: key.id(),
+            secret: *door.secret.lock().unwrap(),
+        };
+        real.add(link).await.unwrap();
+        let mut list = real.managers();
+        let there = list.wait_for(|list| matches!(list[0].reach, Reach::There { .. }));
+        timeout(LONG, there).await.unwrap().unwrap();
+        common::in_house(&host, 1).await;
+        // The one who watches is held where it saves what is told anew.
+        let release = writing(&real);
+        let new = vec![common::card("lab", "새 이름", State::On)];
+        door.told.send_replace(common::told(new));
+        sleep(SHORT).await;
+        let closing = closing(&real);
+        common::in_house(&host, 0).await;
+        assert!(!closing.is_finished(), "closed while the list was written");
+        release.send(()).unwrap();
+        timeout(LONG, closing).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_with_a_second_name_is_not_taken() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        paths.make().unwrap();
+        let key = paths.state.join("key");
+        std::fs::write(&key, [9; 32]).unwrap();
+        std::fs::hard_link(&key, temp.path().join("elsewhere")).unwrap();
+        let opened = Real::open(&paths, Net::Here { host: 1 }).await;
+        assert!(matches!(
+            opened.map(drop),
+            Err(Error::Core(mcsm_core::Error::UnsafeFolder(_)))
+        ));
+        assert_eq!(std::fs::read(&key).unwrap(), [9; 32]);
     }
 }

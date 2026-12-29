@@ -520,4 +520,20 @@ pub(crate) mod tests {
         assert!(matches!(servers.remove([1; 32]), Err(Error::Closed)));
         assert_eq!(hosts(&Servers::open(&paths).unwrap()), [1]);
     }
+
+    #[test]
+    fn a_list_with_a_second_name_is_not_taken() {
+        let (temp, paths) = folder();
+        let mut servers = Servers::open(&paths).unwrap();
+        servers.add(invite(1, 2)).unwrap();
+        let file = paths.state.join("servers.json");
+        fs::hard_link(&file, temp.path().join("elsewhere")).unwrap();
+        let kept = fs::read(&file).unwrap();
+        let opened = Servers::open(&paths);
+        assert!(matches!(
+            opened,
+            Err(Error::Core(mcsm_core::Error::UnsafeFolder(_)))
+        ));
+        assert_eq!(fs::read(&file).unwrap(), kept);
+    }
 }

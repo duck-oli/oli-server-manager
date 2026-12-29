@@ -65,6 +65,7 @@ fn manager(reach: Reach) -> Manager {
     Manager {
         host: [1; 32],
         reach,
+        unsaved: false,
         servers: vec![
             server("lab", "모드 실험실", Kind::Fabric, 1, State::On, 3),
             server("oak", "참나무 마을", Kind::Paper, 0, State::Off, 0),
@@ -90,6 +91,7 @@ impl Backend for Demo {
                     host: invite.host,
                     reach: Reach::Connecting,
                     servers: Vec::new(),
+                    unsaved: false,
                 }),
             },
         );

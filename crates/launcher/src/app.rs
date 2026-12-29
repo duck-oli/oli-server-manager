@@ -96,12 +96,15 @@ impl Launcher {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let added = backend.add(invite).await;
-            // One that came while closing is not answered: the second start then
-            // tries again. All else is the user's to see here.
-            if let Some(taken) = taken
-                && !matches!(added, Err(Error::Closed))
-            {
-                taken.answer();
+            if let Some(taken) = taken {
+                match &added {
+                    Ok(()) => taken.answer(),
+                    // One that came while closing is not answered: the second
+                    // start then tries again.
+                    Err(Error::Closed) => {}
+                    // The user reads why in this window.
+                    Err(_) => taken.refuse(),
+                }
             }
             let Err(error) = added else {
                 return;
@@ -252,13 +255,10 @@ impl Launcher {
             .px(sizes::PAGE_PAD_X)
             .pb(sizes::PAGE_PAD_BOTTOM)
             .when(self.backend.list_set_aside(), |this| {
-                this.child(
-                    card()
-                        .flex_none()
-                        .p(sizes::CARD_GAP)
-                        .text_color(color::WAIT)
-                        .child(line("set-aside", SET_ASIDE)),
-                )
+                this.child(warning("set-aside", SET_ASIDE))
+            })
+            .when(self.managers.iter().any(|one| one.unsaved), |this| {
+                this.child(warning("unsaved", NOT_ADDED))
             })
             .when(!empty, |this| {
                 this.child(
@@ -379,6 +379,15 @@ fn state_of(server: &Server) -> (Dot, &'static str) {
         Some(State::Starting) => (Dot::Wait, "켜는 중"),
         Some(State::Off) | None => (Dot::Off, "꺼짐"),
     }
+}
+
+/// What went wrong with what is kept, above all else at home.
+fn warning(id: &'static str, text: &'static str) -> impl IntoElement {
+    card()
+        .flex_none()
+        .p(sizes::CARD_GAP)
+        .text_color(color::WAIT)
+        .child(line(id, text))
 }
 
 /// A text that is read aloud as it is written.

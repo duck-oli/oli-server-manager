@@ -53,8 +53,13 @@ impl Paths {
 
     /// Makes the folders that are not there. The app's own is made so that no other
     /// account of the PC gets into it: the secrets of the managers are in it. One
-    /// that is there already is held to the same, as `rights::keep_closed` says.
+    /// that is there already is held to the same, as `rights::keep_closed` says,
+    /// which also refuses a drive that keeps no rights.
     pub fn make(&self) -> Result<()> {
+        self.make_with(mcsm_core::rights::keep_closed)
+    }
+
+    fn make_with(&self, keep_closed: impl Fn(&Path) -> mcsm_core::Result<()>) -> Result<()> {
         let failed = |path: &Path| {
             let path = path.to_path_buf();
             move |source| mcsm_core::Error::Io { path, source }
@@ -63,10 +68,12 @@ impl Paths {
             std::fs::create_dir_all(above).map_err(failed(above))?;
         }
         match mcsm_core::rights::make_private(&self.root) {
-            // As it was made before, or by the user.
-            Ok(()) | Err(mcsm_core::Error::Exists { .. }) => keep(&self.root)?,
+            // Or as it was made before, or by the user.
+            Ok(()) | Err(mcsm_core::Error::Exists { .. }) => {}
             Err(error) => return Err(error.into()),
         }
+        // Also a new one: a drive that keeps no rights has not closed it.
+        keep(&self.root, &keep_closed)?;
         let folders = [
             &self.state,
             &self.games,
@@ -78,9 +85,10 @@ impl Paths {
         for folder in folders {
             match std::fs::create_dir(folder) {
                 Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => keep(folder)?,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(failed(folder)(error).into()),
             }
+            keep(folder, &keep_closed)?;
         }
         Ok(())
     }
@@ -102,15 +110,15 @@ impl Paths {
     }
 }
 
-/// Holds a folder that was there to what a new one is.
-fn keep(folder: &Path) -> Result<()> {
+/// Holds a folder to what a new one is.
+fn keep(folder: &Path, keep_closed: impl Fn(&Path) -> mcsm_core::Result<()>) -> Result<()> {
     let file = std::fs::symlink_metadata(folder).is_ok_and(|found| found.is_file());
     if file {
         let path = folder.to_path_buf();
         let source = ErrorKind::NotADirectory.into();
         return Err(mcsm_core::Error::Io { path, source }.into());
     }
-    Ok(mcsm_core::rights::keep_closed(folder)?)
+    Ok(keep_closed(folder)?)
 }
 
 #[cfg(test)]
@@ -251,5 +259,45 @@ mod tests {
             // Nothing was made through it.
             assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         }
+    }
+
+    /// A drive that keeps no rights cannot keep other accounts out, also where the
+    /// folder has only just been made on it.
+    #[test]
+    fn what_cannot_be_closed_is_refused_the_first_time_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        let refused = |folder: &Path| Err(mcsm_core::Error::UnsafeFolder(folder.into()));
+        let error = paths.make_with(refused).unwrap_err();
+        assert!(
+            matches!(error, crate::Error::Core(mcsm_core::Error::UnsafeFolder(_))),
+            "{error:?}"
+        );
+        assert!(!paths.state.exists());
+    }
+
+    /// It is not mended, and what is to be made in it says so.
+    #[test]
+    fn a_folder_its_owner_may_only_read_is_an_error_where_something_is_to_be_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        std::fs::create_dir(&paths.root).unwrap();
+        let icacls = |rights: &[&str]| {
+            let done = std::process::Command::new("icacls")
+                .arg(&paths.root)
+                .args(rights)
+                .arg("/Q")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        let me = mcsm_core::rights::user_sid().unwrap();
+        icacls(&["/inheritance:r", "/grant:r", &format!("*{me}:(OI)(CI)RX")]);
+        let made = paths.make();
+        icacls(&["/reset"]);
+        assert!(
+            matches!(made, Err(crate::Error::Core(mcsm_core::Error::Io { .. }))),
+            "{made:?}"
+        );
     }
 }

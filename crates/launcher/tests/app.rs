@@ -13,7 +13,7 @@ use mcsm_launcher::{
     app::{Launcher, open_window},
     backend::{Backend, Manager, Reach},
     demo::Demo,
-    one::Taken,
+    one::{Answer as Said, Taken},
 };
 use mcsm_link::{Invite, Secret, Who};
 use tokio::sync::watch;
@@ -23,6 +23,7 @@ use tokio::sync::watch;
 enum Answer {
     Added,
     Full,
+    Unsaved,
     Closing,
 }
 
@@ -77,6 +78,7 @@ impl Backend for Asked {
         match self.answer {
             Answer::Added => self.demo.add(invite).await,
             Answer::Full => Err(Error::TooMany),
+            Answer::Unsaved => Err(Error::NotWritten),
             Answer::Closing => Err(Error::Closed),
         }
     }
@@ -342,6 +344,7 @@ fn bare(reaches: &[Reach]) -> Vec<Manager> {
         host: [at as u8; 32],
         reach: *reach,
         servers: Vec::new(),
+        unsaved: false,
     };
     reaches.iter().enumerate().map(manager).collect()
 }
@@ -414,7 +417,38 @@ fn a_link_of_a_second_start_is_answered_once_it_is_added(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     assert_eq!(run.backend.added(), [invite(5)]);
-    assert_eq!(answered.try_recv(), Ok(()));
+    assert_eq!(answered.try_recv(), Ok(Said::Added));
+}
+
+/// The second start then ends: the user reads why in this window.
+#[gpui_kit::test]
+fn a_link_of_a_second_start_that_cannot_be_added_is_refused_and_told(cx: &mut TestAppContext) {
+    for (answer, said) in [
+        (Answer::Full, "서버를 더 추가할 수 없습니다"),
+        (Answer::Unsaved, "저장하지 못했습니다"),
+    ] {
+        let run = launch_on(cx, Asked::new("empty", answer));
+        let (taken, mut answered) = Taken::pair();
+        cx.update(|cx| {
+            run.launcher
+                .update(cx, |launcher, cx| launcher.take(invite(5), taken, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(answered.try_recv(), Ok(Said::Refused), "{said}");
+        assert!(run.shows(cx, said), "{said}");
+    }
+}
+
+#[gpui_kit::test]
+fn what_of_a_manager_could_not_be_saved_is_said_as_long_as_it_is_so(cx: &mut TestAppContext) {
+    let mut unsaved = bare(&[Reach::There { relayed: false }]);
+    unsaved[0].unsaved = true;
+    let run = launch_on(cx, Asked::telling(unsaved));
+    assert!(run.shows(cx, "저장하지 못했습니다"));
+    let told = run.backend.told.as_ref().unwrap();
+    told.send_replace(bare(&[Reach::There { relayed: false }]));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "저장하지 못했습니다"));
 }
 
 /// The second start then tries again, as the first.

@@ -66,6 +66,8 @@ fn real(link: Option<Invite>) {
     let first = match one::acquire(APP_ID, link.as_ref(), runtime.handle(), said) {
         Ok(Instance::First(first)) => first,
         Ok(Instance::Second) => return,
+        // The first one shows why.
+        Ok(Instance::Refused) => std::process::exit(1),
         Ok(Instance::Unheard) => {
             message_box(APP_NAME, NOT_TAKEN);
             // Not as if all were well: the link is nowhere.
