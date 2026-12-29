@@ -18,7 +18,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::watch,
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::{Instant, sleep, sleep_until, timeout},
 };
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
@@ -45,6 +45,8 @@ const MAX_CONNECTIONS: usize = 32;
 const QUIET: Duration = Duration::from_secs(60);
 /// How long a flow that was refused is not asked for again.
 const REFUSED: Duration = Duration::from_secs(1);
+/// How long a flow goes on before Windows is asked again whose its socket is.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// How long a flow may take to open, up to the manager's answer.
 const OPENING: Duration = Duration::from_secs(10);
 /// More than the largest datagram there is.
@@ -190,15 +192,18 @@ fn bind(kind: Type, port: u16) -> io::Result<Socket> {
     Ok(socket)
 }
 
+type Ours = fn(SocketAddr, SocketAddr, Proto) -> bool;
+
 /// Which server, and how to get there at this moment.
 struct Way {
     id: String,
     servers: watch::Receiver<Option<Told>>,
     line: watch::Receiver<Option<Line>>,
     quiet: Duration,
-    /// Whether what came from there is a program of this Windows user: nobody else
-    /// on this PC goes through. The tests have their own.
-    ours: fn(SocketAddr, Proto) -> bool,
+    /// Whether what came from the first address to the second, which is the
+    /// launcher's, is a program of this Windows user: nobody else on this PC goes
+    /// through. The tests have their own.
+    ours: Ours,
 }
 
 impl Way {
@@ -239,7 +244,8 @@ async fn listen(way: Arc<Way>, listener: TcpListener, extra: Option<u16>) {
         tcp.set_zero_linger().ok();
         // Another account of this PC gets to 127.0.0.1 too: it is not let through to
         // the server with what this user was let in for.
-        if connections.len() >= MAX_CONNECTIONS || !(way.ours)(from, Proto::Tcp) {
+        let ours = |to| (way.ours)(from, to, Proto::Tcp);
+        if connections.len() >= MAX_CONNECTIONS || !tcp.local_addr().is_ok_and(ours) {
             continue;
         }
         let way = way.clone();
@@ -340,6 +346,9 @@ impl Room {
 /// One of the server's UDP ports: a flow for each program that sends to it.
 async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     let socket = Arc::new(socket);
+    let Ok(here) = socket.local_addr() else {
+        return;
+    };
     let mut flows: HashMap<SocketAddr, Inlet> = HashMap::new();
     // Who was refused, and when: not asked about again for each datagram.
     let mut strangers: HashMap<SocketAddr, Instant> = HashMap::new();
@@ -367,14 +376,15 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
         if let Some(inlet) = flows.get(&from) {
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
         } else if flows.len() < MAX_FLOWS {
-            // Whose the program is, is asked of Windows once: here, for its first
-            // datagram. Its port can be another program's a moment later.
+            // Whose the program is, is asked of Windows here, for its first
+            // datagram, and again while its flow carries anything, see `Looks`: its
+            // port can be another program's a moment later.
             let now = Instant::now();
             strangers.retain(|_, since| now.duration_since(*since) < REFUSED);
             if strangers.contains_key(&from) {
                 continue;
             }
-            if !(way.ours)(from, Proto::Udp) {
+            if !(way.ours)(from, here, Proto::Udp) {
                 if strangers.len() < MAX_FLOWS {
                     strangers.insert(from, now);
                 }
@@ -383,7 +393,8 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
             let (inlet, outlet) = udp::queue(&waiting);
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
             flows.insert(from, inlet);
-            tasks.spawn(flow(way.clone(), socket.clone(), from, port, outlet));
+            let looks = Looks::new(way.ours, from, here);
+            tasks.spawn(flow(way.clone(), socket.clone(), looks, port, outlet));
         }
     }
 }
@@ -398,15 +409,73 @@ fn reap(flows: &mut HashMap<SocketAddr, Inlet>, ended: Option<SocketAddr>) {
     }
 }
 
+/// Looks again whose the socket of a flow is, while the flow carries anything. A
+/// flow is let in for the socket that its first datagram came from: once that is
+/// closed, Windows can give its address to a program of another account, which
+/// would go on with what the user was let in for.
+struct Looks {
+    ours: Ours,
+    program: SocketAddr,
+    /// The launcher's port that the program sends to.
+    here: SocketAddr,
+    /// When Windows was last asked.
+    last: Instant,
+    /// What is asked now, on a thread of its own: the datagrams of a voice chat
+    /// do not wait for Windows.
+    looking: Option<JoinHandle<bool>>,
+}
+
+impl Looks {
+    /// For a program that was just looked at.
+    fn new(ours: Ours, program: SocketAddr, here: SocketAddr) -> Looks {
+        Looks {
+            ours,
+            program,
+            here,
+            last: Instant::now(),
+            looking: None,
+        }
+    }
+
+    /// To be told of every datagram that is carried, either way: Windows is asked
+    /// again if it was not for `LOOK_AGAIN`.
+    fn carried(&mut self) {
+        let now = Instant::now();
+        if self.looking.is_none() && now.duration_since(self.last) >= LOOK_AGAIN {
+            self.last = now;
+            let (ours, program, here) = (self.ours, self.program, self.here);
+            let look = move || ours(program, here, Proto::Udp);
+            self.looking = Some(tokio::task::spawn_blocking(look));
+        }
+    }
+
+    /// Ends once the socket is gone or another account's. Never, as long as it is
+    /// the user's.
+    async fn lost(&mut self) {
+        loop {
+            let Some(looking) = &mut self.looking else {
+                return std::future::pending().await;
+            };
+            // A look that did not come to its end has not said that it is the user's.
+            let ours = looking.await.unwrap_or(false);
+            self.looking = None;
+            if !ours {
+                return;
+            }
+        }
+    }
+}
+
 /// Returns whose it was.
 async fn flow(
     way: Arc<Way>,
     socket: Arc<UdpSocket>,
-    program: SocketAddr,
+    mut looks: Looks,
     port: u16,
     mut outlet: Outlet,
 ) -> SocketAddr {
-    let gone = go(&way, &socket, program, port, &mut outlet).await;
+    let program = looks.program;
+    let gone = go(&way, &socket, &mut looks, port, &mut outlet).await;
     ended(gone, outlet).await;
     program
 }
@@ -425,10 +494,11 @@ async fn ended(gone: NetResult<()>, outlet: Outlet) {
 async fn go(
     way: &Way,
     socket: &UdpSocket,
-    program: SocketAddr,
+    looks: &mut Looks,
     port: u16,
     outlet: &mut Outlet,
 ) -> NetResult<()> {
+    let program = looks.program;
     let line = way.line()?;
     let ask = Ask::Udp {
         id: way.id.clone(),
@@ -460,10 +530,15 @@ async fn go(
             Some(datagram) = outlet.next() => {
                 flow.send(&datagram);
                 last = Instant::now();
+                looks.carried();
             }
             Some(datagram) = flow.next() => {
                 socket.send_to(&datagram, program).await.ok();
+                looks.carried();
             }
+            // Nothing goes either way any more: the flow ends, and with it the one
+            // at the manager.
+            () = looks.lost() => return Err(NetError::NotThere),
             () = sleep_until(last + way.quiet) => return Ok(()),
             _ = stream.recv.read(&mut more) => return Err(NetError::NotThere),
         }
@@ -500,7 +575,7 @@ mod tests {
     }
 
     /// A way to nowhere, on which `ours` says who may go.
-    fn way(ours: fn(SocketAddr, Proto) -> bool) -> Arc<Way> {
+    fn way(ours: Ours) -> Arc<Way> {
         let (_, servers) = watch::channel(None);
         let (_, line) = watch::channel(None);
         Arc::new(Way {
@@ -515,9 +590,9 @@ mod tests {
     #[tokio::test]
     async fn a_tcp_connection_is_asked_about_before_anything_is_carried() {
         use std::sync::Mutex;
-        static ASKED: Mutex<Vec<(SocketAddr, Proto)>> = Mutex::new(Vec::new());
-        fn stranger(from: SocketAddr, proto: Proto) -> bool {
-            ASKED.lock().unwrap().push((from, proto));
+        static ASKED: Mutex<Vec<(SocketAddr, SocketAddr, Proto)>> = Mutex::new(Vec::new());
+        fn stranger(from: SocketAddr, to: SocketAddr, proto: Proto) -> bool {
+            ASKED.lock().unwrap().push((from, to, proto));
             false
         }
         let listener = TcpListener::from_std(bind(Type::STREAM, 0).unwrap().into()).unwrap();
@@ -527,7 +602,8 @@ mod tests {
         let from = other.local_addr().unwrap();
         // Reset, and never as if all were said.
         assert!(other.read(&mut [0; 1]).await.is_err());
-        assert_eq!(*ASKED.lock().unwrap(), [(from, Proto::Tcp)]);
+        // About the connection between the two, not about a port alone.
+        assert_eq!(*ASKED.lock().unwrap(), [(from, to, Proto::Tcp)]);
     }
 
     #[tokio::test]
@@ -535,16 +611,16 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         static ASKED: AtomicUsize = AtomicUsize::new(0);
         static STRANGERS: AtomicUsize = AtomicUsize::new(0);
-        fn known(_: SocketAddr, proto: Proto) -> bool {
+        fn known(_: SocketAddr, _: SocketAddr, proto: Proto) -> bool {
             assert_eq!(proto, Proto::Udp);
             ASKED.fetch_add(1, SeqCst);
             true
         }
-        fn stranger(_: SocketAddr, _: Proto) -> bool {
+        fn stranger(_: SocketAddr, _: SocketAddr, _: Proto) -> bool {
             STRANGERS.fetch_add(1, SeqCst);
             false
         }
-        for (ours, asked) in [(known as fn(_, _) -> _, &ASKED), (stranger, &STRANGERS)] {
+        for (ours, asked) in [(known as Ours, &ASKED), (stranger, &STRANGERS)] {
             let socket = UdpSocket::from_std(bind(Type::DGRAM, 0).unwrap().into()).unwrap();
             let to = socket.local_addr().unwrap();
             let _gathering = tokio::spawn(gather(way(ours), socket, to.port()));
@@ -556,6 +632,46 @@ mod tests {
             sleep(Duration::from_millis(300)).await;
             assert_eq!(asked.load(SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_flow_ends_once_its_socket_is_no_longer_the_users() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static OURS: AtomicBool = AtomicBool::new(true);
+        fn ours(from: SocketAddr, to: SocketAddr, proto: Proto) -> bool {
+            assert_eq!((from.port(), to.port(), proto), (5, 6, Proto::Udp));
+            ASKED.fetch_add(1, SeqCst);
+            OURS.load(SeqCst)
+        }
+        let at = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut looks = Looks::new(ours, at(5), at(6));
+        let lost = async |looks: &mut Looks| timeout(LOOK_AGAIN / 4, looks.lost()).await.is_ok();
+        // It was looked at when it was let in: not again for each datagram.
+        for _ in 0..100 {
+            looks.carried();
+        }
+        assert!(!lost(&mut looks).await);
+        assert_eq!(ASKED.load(SeqCst), 0);
+        // A flow that carries nothing asks nothing.
+        sleep(LOOK_AGAIN).await;
+        assert!(!lost(&mut looks).await);
+        assert_eq!(ASKED.load(SeqCst), 0);
+        // Once, however many datagrams go meanwhile.
+        for _ in 0..100 {
+            looks.carried();
+        }
+        assert!(!lost(&mut looks).await);
+        assert_eq!(ASKED.load(SeqCst), 1);
+        // The socket is closed, and another account has its address.
+        OURS.store(false, SeqCst);
+        looks.carried();
+        assert!(!lost(&mut looks).await);
+        assert_eq!(ASKED.load(SeqCst), 1);
+        sleep(LOOK_AGAIN).await;
+        looks.carried();
+        assert!(lost(&mut looks).await);
+        assert_eq!(ASKED.load(SeqCst), 2);
     }
 
     #[test]
