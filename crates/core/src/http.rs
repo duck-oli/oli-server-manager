@@ -42,6 +42,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the size of a file may take to learn: without it the progress shows
 /// no full size, and nothing else is lost.
 const SIZE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much is written to a file in one piece, if so much is there.
+const AT_ONCE: usize = 256 * 1024;
 /// How often a request may be sent on to another address.
 const MAX_REDIRECTS: usize = 10;
 /// The longest answer that is read into memory. The longest list there is has a few
@@ -111,7 +113,7 @@ impl Hash {
     }
 
     /// A new digest of this kind, and the hex text it has to produce.
-    fn digest(&self) -> (Box<dyn DynDigest + Send>, &str) {
+    fn digest(&self) -> (Digest, &str) {
         match self {
             Hash::Md5(hex) => (Box::new(Md5::default()), hex),
             Hash::Sha1(hex) => (Box::new(Sha1::default()), hex),
@@ -203,7 +205,13 @@ impl Http {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let part = Part::open(dest, a.size)?;
+        let failed =
+            |error: tokio::task::JoinError| write_error(dest, a.size, io::Error::other(error));
+        let part = {
+            let (dest, size) = (dest.to_path_buf(), a.size);
+            let open = tokio::task::spawn_blocking(move || Part::open(&dest, size));
+            Arc::new(open.await.map_err(failed)??)
+        };
         let attempts = async {
             let mut delays = self.retry_delays.iter();
             loop {
@@ -215,10 +223,10 @@ impl Http {
                 }
             }
         };
-        cancel
-            .run_until_cancelled(attempts)
-            .await
-            .unwrap_or(Err(Error::Cancelled))?;
+        let ended = cancel.run_until_cancelled(attempts).await;
+        // What is still being written then ends first, so that the file can go.
+        drop(part.writing.clone().lock_owned().await);
+        ended.unwrap_or(Err(Error::Cancelled))?;
         // The name is in the journal of the file system at once, the bytes may
         // be only in memory: they go to the disk before it is given. Off the
         // threads of the network, which go on with other files meanwhile. A
@@ -226,15 +234,17 @@ impl Http {
         let settle = self.settle.clone();
         let settling =
             tokio::task::spawn_blocking(move || (put_on_disk(&*settle.0, &part.file), part));
-        let (settled, part) = settling
-            .await
-            .map_err(|error| write_error(dest, a.size, io::Error::other(error)))?;
+        let (settled, part) = settling.await.map_err(failed)?;
         settled.map_err(|source| write_error(dest, a.size, source))?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        part.publish(dest)
-            .map_err(|source| write_error(dest, a.size, source))
+        let part = Arc::into_inner(part)
+            .ok_or_else(|| write_error(dest, a.size, io::Error::other("it is still written to")))?;
+        let to = dest.to_path_buf();
+        let published = tokio::task::spawn_blocking(move || part.publish(&to));
+        let published = published.await.map_err(failed)?;
+        published.map_err(|source| write_error(dest, a.size, source))
     }
 
     /// The size of a file before it is downloaded, if the publisher tells.
@@ -253,7 +263,7 @@ impl Http {
     async fn attempt(
         &self,
         a: &Artifact,
-        part: &Part,
+        part: &Arc<Part>,
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<()> {
         let mut response = self.send(self.client.get(&a.url)).await?;
@@ -264,15 +274,22 @@ impl Http {
         let total = a.size.or(response.content_length());
 
         let failed = |source| write_error(&part.path, total, source);
-        // Writes are blocking ones: nothing is left running if this future is
-        // dropped, so the file can be removed at once.
-        let mut file = &part.file;
-        // A retry starts over.
-        file.set_len(0).map_err(failed)?;
-        file.rewind().map_err(failed)?;
-        let mut digest = a.hash.as_ref().map(Hash::digest);
+        let (mut digest, wanted) = a.hash.as_ref().map(Hash::digest).unzip();
         let mut done = 0u64;
-        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        // What came and is not written yet.
+        let mut came = Vec::new();
+        let mut is_first = true;
+        let mut goes_on = true;
+        while goes_on {
+            // All that is there by now goes in one piece, for which nothing is waited.
+            let chunk = tokio::select! {
+                biased;
+                chunk = response.chunk() => Some(chunk.map_err(request_error)?),
+                () = std::future::ready(()), if !came.is_empty() => None,
+            };
+            goes_on = !matches!(chunk, Some(None));
+            let is_there = chunk.is_some();
+            let chunk = chunk.flatten().unwrap_or_default();
             // More than was promised is the wrong file, and could fill the disk. So
             // could one of which nothing was promised.
             if done + chunk.len() as u64 > a.size.unwrap_or(self.max_file) {
@@ -283,17 +300,26 @@ impl Http {
                     None => too_long(&a.url),
                 });
             }
-            file.write_all(&chunk).map_err(failed)?;
-            if let Some((digest, _)) = &mut digest {
-                digest.update(&chunk);
-            }
             done += chunk.len() as u64;
-            on(done, total);
+            came.extend_from_slice(&chunk);
+            if goes_on && is_there && came.len() < AT_ONCE {
+                continue;
+            }
+            let has_more = !came.is_empty();
+            // Also where nothing came: what an attempt before has left goes.
+            if has_more || is_first {
+                (came, digest) = part.write(came, digest, is_first).await.map_err(failed)?;
+                is_first = false;
+            }
+            if has_more {
+                on(done, total);
+            }
         }
 
         let right_size = a.size.is_none_or(|size| size == done);
-        let right_hash =
-            digest.is_none_or(|(digest, wanted)| is_hex_of(wanted, &digest.finalize()));
+        let right_hash = digest
+            .zip(wanted)
+            .is_none_or(|(digest, wanted)| is_hex_of(wanted, &digest.finalize()));
         if !(right_size && right_hash) {
             return Err(Error::HashMismatch {
                 file: a.file_name.clone(),
@@ -459,7 +485,11 @@ struct Part {
     path: PathBuf,
     file: File,
     published: bool,
+    /// Held while something is written, which goes on where nobody waits for it.
+    writing: Arc<tokio::sync::Mutex<()>>,
 }
+
+type Digest = Box<dyn DynDigest + Send>;
 
 impl Part {
     /// Creates the file, takes over an ordinary leftover file, or replaces a
@@ -484,7 +514,41 @@ impl Part {
             path,
             file,
             published: false,
+            writing: Arc::default(),
         })
+    }
+
+    /// Writes `came` behind what is there, or in its place if it is the `first` of an
+    /// attempt, and gives it back empty. Off the threads of the network, on which the
+    /// voice and the game go on: they never wait for the disk.
+    async fn write(
+        self: &Arc<Part>,
+        mut came: Vec<u8>,
+        mut digest: Option<Digest>,
+        first: bool,
+    ) -> io::Result<(Vec<u8>, Option<Digest>)> {
+        let writing = self.writing.clone().lock_owned().await;
+        let part = self.clone();
+        let write = move || {
+            #[cfg(test)]
+            tests::writes(&part.path);
+            let mut file = &part.file;
+            let written = match first {
+                true => file.set_len(0).and_then(|()| file.rewind()),
+                false => Ok(()),
+            };
+            let written = written.and_then(|()| file.write_all(&came));
+            if let Some(digest) = &mut digest {
+                digest.update(&came);
+            }
+            came.clear();
+            // Whoever waits for the turn has the file for itself then.
+            drop(part);
+            drop(writing);
+            written.map(|()| (came, digest))
+        };
+        let written = tokio::task::spawn_blocking(write).await;
+        written.map_err(io::Error::other)?
     }
 
     fn publish(mut self, dest: &Path) -> io::Result<()> {
@@ -518,6 +582,47 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    /// Which thread wrote to which file.
+    static WRITERS: Mutex<Vec<(PathBuf, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+
+    pub(super) fn writes(path: &Path) {
+        let mut writers = WRITERS.lock().unwrap();
+        writers.push((path.to_path_buf(), std::thread::current().id()));
+    }
+
+    /// The voice and the game go through the threads of the network meanwhile: a disk
+    /// that takes its time must not hold them.
+    #[tokio::test]
+    async fn no_thread_of_the_network_waits_for_the_disk() {
+        let body = vec![7; 3 << 20];
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("a.jar");
+        let artifact = Artifact {
+            url: server.uri(),
+            file_name: "a.jar".to_string(),
+            hash: None,
+            size: None,
+        };
+        let http = Http::new(&Paths::with_roots(temp.path(), temp.path())).unwrap();
+        let cancel = CancellationToken::new();
+        let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+        download.await.unwrap();
+
+        assert!(std::fs::read(&dest).unwrap() == body);
+        let writers = WRITERS.lock().unwrap();
+        let of_it = writers.iter().filter(|(path, _)| *path == part_name(&dest));
+        let threads: Vec<_> = of_it.map(|(_, thread)| *thread).collect();
+        assert!(!threads.is_empty());
+        // All of this test but the disk is on one thread.
+        let here = std::thread::current().id();
+        assert!(!threads.contains(&here), "of {} writes", threads.len());
+    }
 
     #[test]
     fn retries_wait_one_two_and_four_seconds() {

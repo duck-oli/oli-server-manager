@@ -20,18 +20,22 @@ use mcsm_core::http::{Artifact, Hash};
 use mcsm_link::Source;
 use sha2::Digest;
 use tokio::io::AsyncReadExt;
+use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use super::record::{is_link, plain_folder};
 use super::{Fetch, Game, IDLE, blocking, failed, tidy};
 use crate::Result;
+use crate::count::{Does, count};
 
 /// How the name of a file ends that the manager is still sending.
 const COMING: &str = ".coming";
 /// And of one that is copied in from the friend's downloads.
 const TAKEN: &str = ".taken";
 const CHUNK: usize = 64 * 1024;
+/// How much is written in one piece, if so much is there.
+const AT_ONCE: usize = 256 * 1024;
 
 /// One fetches a hash at a time, whichever servers lack it.
 static FETCHING: LazyLock<Mutex<HashMap<[u8; 64], Turn>>> = LazyLock::new(Default::default);
@@ -120,9 +124,10 @@ pub(super) async fn fetch(
         let mut fetching = FETCHING.lock().unwrap_or_else(PoisonError::into_inner);
         fetching.entry(file.sha512.0).or_default().clone()
     };
-    let Some(_turn) = cancel.run_until_cancelled(turn.lock()).await else {
+    let Some(turn) = cancel.run_until_cancelled(turn.lock_owned()).await else {
         return Err(CoreError::Cancelled.into());
     };
+    let turn = Arc::new(turn);
     let store = &game.store;
     let is_there = {
         let (store, sha512, size, name) =
@@ -152,7 +157,7 @@ pub(super) async fn fetch(
             let (store, sha512, name) = (store.clone(), file.sha512, file.name.clone());
             blocking(move || checked(&store, &sha512, &name).map(drop)).await
         }
-        Source::Host => from_manager(game, file, on, cancel).await,
+        Source::Host => from_manager(game, file, &turn, on, cancel).await,
         // The friend brings it, see `take`.
         Source::Web { .. } => Ok(()),
     }
@@ -191,54 +196,97 @@ fn open_part(path: &Path, size: u64) -> Result<(File, sha2::Sha512, u64)> {
     Ok((file, digest, have))
 }
 
+/// Bytes are written, and files put in their places, off the threads of the network: the
+/// voice and the game go on there. Each such work holds the `turn` of the file, as it goes
+/// on where nobody waits for it any more.
 async fn from_manager(
     game: &Game,
     file: &Fetch,
+    turn: &Arc<OwnedMutexGuard<()>>,
     on: &(dyn Fn(u64) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<()> {
     let part = coming(&game.store, &file.sha512);
-    let (path, size) = (part.clone(), file.size);
-    let (mut out, mut digest, mut have) = blocking(move || open_part(&path, size)).await?;
+    let (path, size, held) = (part.clone(), file.size, turn.clone());
+    let opened = blocking(move || {
+        let _held = held;
+        open_part(&path, size)
+    });
+    let (mut out, mut digest, mut have) = opened.await?;
     let began = have;
     // One of which all came before it was looked at is only looked at.
     if have < file.size {
         let sent = game.outside.sent_by_manager(file.sha512.0, have);
         let mut sent = patient(cancel, sent).await??;
-        let mut buffer = vec![0u8; CHUNK];
-        loop {
-            // What came stays for the next time, however it ends.
-            let read = match patient(cancel, sent.read(&mut buffer)).await? {
-                Err(_) => return Err(CoreError::Offline.into()),
-                Ok(0) => break,
-                Ok(read) => read,
-            };
+        let mut buffer = vec![0u8; AT_ONCE];
+        let mut ended = None;
+        while ended.is_none() {
+            let mut came = 0;
+            // All that is there by now goes in one piece, for which nothing is waited.
+            while came < buffer.len() && ended.is_none() {
+                let more = sent.read(&mut buffer[came..]);
+                let read = match came {
+                    0 => patient(cancel, more).await,
+                    _ => tokio::select! {
+                        biased;
+                        read = more => Ok(read),
+                        () = std::future::ready(()) => break,
+                    },
+                };
+                match read {
+                    Ok(Ok(0)) => ended = Some(Ok(())),
+                    Ok(Ok(read)) => came += read,
+                    Ok(Err(_)) => ended = Some(Err(CoreError::Offline.into())),
+                    Err(stop) => ended = Some(Err(stop)),
+                }
+            }
             // More than the list says is another file, and could fill the disk.
-            if have + read as u64 > file.size {
-                drop(out);
-                let _ = std::fs::remove_file(&part);
+            if have + came as u64 > file.size {
+                let held = turn.clone();
+                let gone = blocking(move || {
+                    let _held = held;
+                    drop(out);
+                    let _ = std::fs::remove_file(&part);
+                    Ok(())
+                });
+                gone.await?;
                 return Err(mismatch(&file.name));
             }
-            // A blocking write: nothing is left running if this is dropped.
-            out.write_all(&buffer[..read]).map_err(failed(&part))?;
-            digest.update(&buffer[..read]);
-            have += read as u64;
+            if came == 0 {
+                continue;
+            }
+            // What came stays for the next time, however it ends.
+            let (path, held) = (part.clone(), turn.clone());
+            let written = blocking(move || {
+                let _held = held;
+                count(Does::Puts, &path);
+                out.write_all(&buffer[..came]).map_err(failed(&path))?;
+                digest.update(&buffer[..came]);
+                Ok((out, digest, buffer))
+            });
+            (out, digest, buffer) = written.await?;
+            have += came as u64;
             on(have - began);
         }
+        ended.unwrap_or(Ok(()))?;
     }
     if have < file.size {
         return Err(CoreError::Offline.into());
     }
-    let whole = digest.finalize()[..] == file.sha512.0;
-    let kept = out.sync_all();
-    drop(out);
-    if !whole {
-        let _ = std::fs::remove_file(&part);
-        return Err(mismatch(&file.name));
-    }
-    kept.map_err(failed(&part))?;
     let dest = self::path(&game.store, &file.sha512);
-    Ok(std::fs::rename(&part, &dest).map_err(failed(&dest))?)
+    let (wanted, name, held) = (file.sha512, file.name.clone(), turn.clone());
+    let kept = blocking(move || {
+        let _held = held;
+        if digest.finalize()[..] != wanted.0 {
+            drop(out);
+            let _ = std::fs::remove_file(&part);
+            return Err(mismatch(&name));
+        }
+        out.sync_all().map_err(failed(&part))?;
+        drop(out);
+        Ok(std::fs::rename(&part, &dest).map_err(failed(&dest))?)
+    });
+    kept.await
 }
 
 /// Takes the file at `from`, which the app made itself in the folder of the

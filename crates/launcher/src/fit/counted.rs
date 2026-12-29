@@ -13,7 +13,8 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use super::{Game, Job, OnBytes, Outside, before_start, fit, plan};
-use crate::count::tests::taken;
+use crate::count::Does;
+use crate::count::tests::{taken, threads};
 use crate::own::{self, Change, Turn};
 use crate::paths::Paths;
 
@@ -186,4 +187,14 @@ async fn a_jar_that_was_exchanged_is_opened_again_and_no_other() {
     let planned = plan(&world.game, &world.pack, &cancel).await.unwrap();
     assert!(!planned.settled);
     assert_eq!(taken(world.temp.path())[1], 1);
+}
+
+#[tokio::test]
+async fn what_a_manager_sends_is_not_written_by_a_thread_of_the_network() {
+    let world = world(3);
+    world.start().await;
+    let puts = threads(&world.game.store, Does::Puts);
+    assert_eq!(puts.len(), 3);
+    // All of this test but the disk is on one thread.
+    assert!(!puts.contains(&std::thread::current().id()));
 }
