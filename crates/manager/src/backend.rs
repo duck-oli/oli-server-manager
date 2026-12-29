@@ -33,7 +33,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
-        self, Auto, BackupJob, Backups, Cause, Tab, TakenBack, What, full::FullMade,
+        self, Auto, BackupJob, Backups, Cause, Tab, TakenBack, What, full::FullMade, keep::Doomed,
         place::BadPlace,
     },
     catalog::{Cached, Catalog},
@@ -801,8 +801,8 @@ pub trait Backend: 'static {
         what: What,
         may_stop: bool,
     ) -> Fut<Result<()>>;
-    /// How many automatic backups would go with this plan.
-    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>>;
+    /// Which automatic backups would go with this plan, the oldest first.
+    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<Vec<Doomed>>>;
     fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>>;
     fn set_backup_plan(&self, id: &str, plan: BackupPlan, take_along: bool) -> Fut<Result<()>>;
     /// Shows a whole backup in Explorer, selected in its folder: only one that
@@ -819,9 +819,9 @@ pub trait Backend: 'static {
 
     /// What the backups of all servers take.
     fn total_backup_bytes(&self) -> Fut<Result<u64>>;
-    /// How many automatic backups go after the next one that is made if those of
-    /// all servers may take `limit_gb` together.
-    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>>;
+    /// Which automatic backups go after the next one that is made if those of
+    /// all servers may take `limit_gb` together, the oldest first.
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<Vec<Doomed>>>;
 
     // The core of a server
     /// Whether the core of a server can be changed to this, and what is to
@@ -2998,9 +2998,11 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {
+    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<Vec<Doomed>>> {
         let id = id.to_string();
-        self.with_backups(move |backups| async move { backups.would_delete(&id, &plan).await })
+        self.with_backups(
+            move |backups| async move { backups.would_delete_which(&id, &plan).await },
+        )
     }
 
     fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>> {
@@ -3077,8 +3079,8 @@ impl Backend for CoreBackend {
         self.with_backups(|backups| async move { Ok(backups.total_bytes().await) })
     }
 
-    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>> {
-        self.with_backups(move |backups| async move { backups.total_deletes(limit_gb).await })
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<Vec<Doomed>>> {
+        self.with_backups(move |backups| async move { backups.total_doomed(limit_gb).await })
     }
 
     // The core of a server

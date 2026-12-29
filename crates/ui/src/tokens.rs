@@ -681,6 +681,8 @@ pub mod size {
     pub const BACKUP_SIZE_COL: Pixels = px(76.);
     /// Above and below the rows of the settings of the backups.
     pub const BACKUP_SETTINGS_PAD: Pixels = px(4.);
+    /// How high the list of what a limit deletes is at most, in its question.
+    pub const BACKUP_DOOMED_LIST: Pixels = px(236.);
 
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);

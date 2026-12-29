@@ -4,6 +4,7 @@
 //! restoring. The settings of the backups are in `settings`.
 
 mod dialogs;
+pub(crate) mod doomed;
 mod settings;
 pub(crate) mod text;
 
@@ -236,11 +237,16 @@ impl BackupPage {
         let page = cx.entity().downgrade();
         let delete = {
             let (page, info) = (page.clone(), info.clone());
-            menu_entry("backup-delete", "지우기", IconName::Trash, move |window, cx| {
-                let _ = page.update(cx, |page, cx| {
-                    page.confirm_delete(tab, &info, window, cx);
-                });
-            })
+            menu_entry(
+                "backup-delete",
+                "지우기",
+                IconName::Trash,
+                move |window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.confirm_delete(tab, &info, window, cx);
+                    });
+                },
+            )
             .danger()
         };
         let menu = context_menu(at);
@@ -288,11 +294,16 @@ impl BackupPage {
                 };
                 let note = {
                     let (page, info) = (page.clone(), info.clone());
-                    menu_entry("backup-note", "메모", IconName::Pencil, move |window, cx| {
-                        let _ = page.update(cx, |page, cx| {
-                            page.open_note_dialog(&info, window, cx);
-                        });
-                    })
+                    menu_entry(
+                        "backup-note",
+                        "메모",
+                        IconName::Pencil,
+                        move |window, cx| {
+                            let _ = page.update(cx, |page, cx| {
+                                page.open_note_dialog(&info, window, cx);
+                            });
+                        },
+                    )
                 };
                 menu.entry(show).entry(note).split().entry(delete)
             }
@@ -653,10 +664,7 @@ impl BackupPage {
                         }
                     })
             });
-            div()
-                .w(size::ICON_BUTTON_SMALL)
-                .flex_none()
-                .children(lock)
+            div().w(size::ICON_BUTTON_SMALL).flex_none().children(lock)
         });
 
         let restore_info = info.clone();

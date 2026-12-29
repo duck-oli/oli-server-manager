@@ -34,6 +34,20 @@ pub struct Weight {
     pub may_go: Vec<MayGo>,
 }
 
+/// An automatic backup that goes with a limit, to be shown before it is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doomed {
+    /// The id of its server.
+    pub server: String,
+    pub id: String,
+    pub at: SystemTime,
+}
+
+/// The oldest first, in an order that does not change from one look to the next.
+pub(super) fn oldest_first(doomed: &mut [Doomed]) {
+    doomed.sort_by(|a, b| (a.at, &a.server, &a.id).cmp(&(b.at, &b.server, &b.id)));
+}
+
 /// A backup that may go for the room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MayGo {

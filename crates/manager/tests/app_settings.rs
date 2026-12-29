@@ -16,8 +16,10 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::keep::Doomed,
     model::JavaVendor,
     run::RunState,
+    schedule::{Clock as _, Local, WindowsClock},
     store::{CloseBehavior, Pace},
 };
 use mcsm_manager::{
@@ -1003,6 +1005,96 @@ fn lowering_the_total_asks_how_many_go(cx: &mut TestAppContext) {
     assert_eq!(limit_of(&run), None);
     assert!(!run.checked(cx, LIMIT));
     assert_eq!(run.value(cx, LIMIT_GB), "");
+}
+
+/// A backup of a server that a limit deletes, made at three in the morning.
+fn doomed(server: &str, day: u8) -> Doomed {
+    let local = Local {
+        year: 2025,
+        month: 1,
+        day,
+        hour: 3,
+        minute: 0,
+        second: 0,
+        weekday: 0,
+    };
+    Doomed {
+        server: server.to_string(),
+        id: format!("{server}-{day}"),
+        at: WindowsClock.system(&local).expect("a time there is"),
+    }
+}
+
+const SEE_DOOMED: &str = "지울 백업 보기";
+const CHANGED: &str = "그사이 지울 백업이 바뀌었습니다.";
+
+#[gpui_kit::test]
+fn what_the_total_deletes_is_seen_by_server_and_date(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.set_total_backup_doomed(vec![doomed("lab", 3), doomed("oak", 6), doomed("oak", 5)]);
+    let run = app_settings_at(cx, backend, "백업");
+    run.click(cx, LIMIT);
+    assert!(run.shows(cx, &goes(3)));
+    let early = "2025년 1월 5일 03:00";
+    assert!(!run.has(cx, early), "only when it is asked for");
+
+    run.click(cx, SEE_DOOMED);
+    let tops = run.step(cx, |window, _| {
+        let names = [
+            "참나무 마을",
+            early,
+            "2025년 1월 6일 03:00",
+            "모드 실험실",
+            "2025년 1월 3일 03:00",
+        ];
+        names.map(|name| {
+            let of_dialog = window
+                .find_all_by_label(name)
+                .into_iter()
+                .find(|found| format!("{:?}", found.path()).contains("dialog-"));
+            let found = of_dialog.unwrap_or_else(|| panic!("the window has no {name}"));
+            f32::from(found.bounds().top())
+        })
+    });
+    // By server, as they stand at the left, and the oldest of each first.
+    assert!(tops.windows(2).all(|two| two[0] < two[1]), "{tops:?}");
+
+    run.click(cx, SEE_DOOMED);
+    assert!(!run.has(cx, early));
+}
+
+#[gpui_kit::test]
+fn a_total_that_would_delete_other_backups_by_now_is_asked_again(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.set_total_backup_doomed(vec![doomed("oak", 5)]);
+    let run = app_settings_at(cx, backend, "백업");
+    run.click(cx, LIMIT);
+    run.click(cx, SEE_DOOMED);
+    assert!(!run.shows(cx, CHANGED));
+
+    // Another goes with it by the time the answer comes.
+    run.backend
+        .set_total_backup_doomed(vec![doomed("oak", 5), doomed("oak", 6)]);
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    assert_eq!(limit_of(&run), None, "not what was agreed to");
+    assert!(run.shows(cx, CHANGED), "{:?}", run.names(cx));
+    assert!(run.shows(cx, &goes(2)));
+    assert!(run.has(cx, "2025년 1월 6일 03:00"), "the list stays open");
+    // The same again: kept.
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    assert_eq!(limit_of(&run), Some(100));
+    assert!(!run.shows(cx, "지워집니다"));
+
+    // Where nothing goes any more, it is kept without asking.
+    run.backend.set_total_backup_doomed(vec![doomed("oak", 6)]);
+    type_limit(&run, cx, "50");
+    run.backend.set_total_backup_doomed(Vec::new());
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    assert_eq!(limit_of(&run), Some(50));
+    assert!(!run.shows(cx, "지워집니다"));
 }
 
 #[gpui_kit::test]

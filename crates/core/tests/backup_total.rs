@@ -552,6 +552,37 @@ async fn nothing_goes_after_a_backup_that_failed() {
     assert_eq!(b[1], before);
 }
 
+/// Which of which server, the oldest first: just those go.
+#[tokio::test]
+async fn total_doomed_names_what_then_goes() {
+    let world = World::new();
+    let servers = ["a", "b"];
+    for id in servers {
+        world.fill(id, 4).await;
+    }
+    let all = world.backups.total_bytes().await;
+    // Between where two go and where three do: the small backup after which
+    // they go does not matter.
+    let limit = u32::try_from(all - 3 * REGION as u64 / 2).unwrap();
+    let doomed = world.backups.total_doomed(limit).await.unwrap();
+    assert!(!doomed.is_empty());
+    assert!(doomed.windows(2).all(|two| two[0].at <= two[1].at));
+    assert_eq!(
+        doomed.len(),
+        world.backups.total_deletes(limit).await.unwrap()
+    );
+    let before: Vec<_> = [world.ids("a").await, world.ids("b").await].concat();
+    assert!(doomed.iter().all(|one| before.contains(&one.id)));
+
+    world.limit(Some(limit));
+    world.trigger("new").await;
+    for one in &doomed {
+        let left = world.ids(&one.server).await;
+        assert!(!left.contains(&one.id), "{one:?} is left");
+    }
+    assert_eq!(world.count(&servers).await, before.len() - doomed.len());
+}
+
 #[tokio::test]
 async fn total_deletes_tells_what_then_goes() {
     let world = World::new();

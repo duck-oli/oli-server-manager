@@ -21,7 +21,7 @@ use mcsm_core::{
     Error,
     backup::{
         BackupInfo, BackupJob, Cause, Listing, Overview as BackupOverview, Stage, Tab, What, Work,
-        place::BadPlace,
+        keep::Doomed, place::BadPlace,
     },
     jobs::JobState,
     model::ServerKind,
@@ -1108,6 +1108,47 @@ fn lowering_the_limit_asks_how_many_go(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_a_lower_limit_deletes_is_seen_and_asked_again_when_it_changes(cx: &mut TestAppContext) {
+    let doomed = |day: u8| {
+        let local = Local {
+            year: 2025,
+            month: 1,
+            day,
+            hour: 3,
+            minute: 0,
+            second: 0,
+            weekday: 0,
+        };
+        Doomed {
+            server: OAK.to_string(),
+            id: format!("a{day}"),
+            at: WindowsClock.system(&local).expect("a time there is"),
+        }
+    };
+    let backend = backend_with_backups();
+    backend.set_plan_doomed(vec![doomed(5), doomed(6)]);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    run.click(cx, "7일, 오래된 자동 백업 지우기");
+    assert!(run.shows(cx, "자동 백업 2개가 지워집니다. 바꿀까요?"));
+    assert!(!run.has(cx, "2025년 1월 5일 03:00"));
+    run.click(cx, "지울 백업 보기");
+    assert!(run.in_dialog(cx, "2025년 1월 5일 03:00"));
+    assert!(run.in_dialog(cx, "2025년 1월 6일 03:00"));
+
+    run.backend
+        .set_plan_doomed(vec![doomed(5), doomed(6), doomed(7)]);
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.saved_plans(), [], "not what was agreed to");
+    assert!(run.shows(cx, "그사이 지울 백업이 바뀌었습니다."));
+    assert!(run.shows(cx, "자동 백업 3개가 지워집니다. 바꿀까요?"));
+    assert!(run.in_dialog(cx, "2025년 1월 7일 03:00"));
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.saved_plans().len(), 1);
+    assert!(!run.shows(cx, "지워집니다"));
+}
+
+#[gpui_kit::test]
 fn a_manual_backup_over_the_limit_asks_first(cx: &mut TestAppContext) {
     let mut over = sample_overview();
     over.limit = Some(5 * GIB);
@@ -1501,7 +1542,10 @@ fn what_a_backup_does_not_hold_is_told_before_all_is_put_back(cx: &mut TestAppCo
     run.click(cx, "오늘 13:20, 되살리기");
     // The note alone, without the count that stands behind it in the line.
     assert!(run.in_dialog(cx, "네더 원정 전"));
-    assert!(!run.shows_in_dialog(cx, "파일 2개"), "the worlds are asked for");
+    assert!(
+        !run.shows_in_dialog(cx, "파일 2개"),
+        "the worlds are asked for"
+    );
     run.click(cx, "서버 전체");
     assert!(run.in_dialog(cx, SAID));
     run.click(cx, "월드만");
@@ -1512,7 +1556,10 @@ fn what_a_backup_does_not_hold_is_told_before_all_is_put_back(cx: &mut TestAppCo
     let second = second.iter().find(|name| name.ends_with("20:00, 되살리기"));
     run.click(cx, second.expect("the second manual backup"));
     run.click(cx, "서버 전체");
-    assert!(!run.shows_in_dialog(cx, "빠진 파일"), "nothing is left out of it");
+    assert!(
+        !run.shows_in_dialog(cx, "빠진 파일"),
+        "nothing is left out of it"
+    );
 }
 
 fn restores(run: &Run) -> Vec<(String, bool)> {
@@ -1638,7 +1685,10 @@ fn the_controls_of_a_row_stay_with_its_backup(cx: &mut TestAppContext) {
     run.backend.set_backups(OAK, sample_overview());
     cx.run_until_parked();
     let at = run.step(cx, |window, _| {
-        window.find_by_label("오늘 18:00, 되살리기").bounds().center()
+        window
+            .find_by_label("오늘 18:00, 되살리기")
+            .bounds()
+            .center()
     });
     let window = run.open(cx);
     let mut visual = VisualTestContext::from_window(window, cx);

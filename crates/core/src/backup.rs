@@ -23,6 +23,7 @@ pub(crate) mod restore;
 pub mod service;
 pub mod world;
 
+pub use keep::Doomed;
 pub use pieces::PieceId;
 pub use restore::{TakenBack, What, is_newer};
 pub use service::{BackupJob, Backups, Overview, Stage, Tab, Work};

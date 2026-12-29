@@ -339,8 +339,7 @@ impl BackupPage {
                     })
                     // All of the folder is asked for, and this is not all of it.
                     .when(selected == 1 && left_out > 0, |this| {
-                        let said =
-                            format!("이 백업에 빠진 파일 {left_out}개는 되살리지 않습니다.");
+                        let said = format!("이 백업에 빠진 파일 {left_out}개는 되살리지 않습니다.");
                         this.child(
                             div()
                                 .text_color(color::WAIT)
