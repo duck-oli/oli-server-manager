@@ -511,6 +511,59 @@ fn a_list_that_was_begun_before_the_server_was_hidden_is_not_sent() {
     world.block(friend.close());
 }
 
+/// The ways a whitelist changes all end in the files of the server, which are read at
+/// each look: the button of the manager, a command in the console or of a player, an
+/// edit by hand, the whitelist switched off, with the server on or off.
+#[test]
+fn however_the_whitelist_changes_a_friend_who_is_on_is_told_within_two_seconds() {
+    let world = World::new();
+    let dir = world.add("a", "vanilla", "white-list=true\n");
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    friend.tell_me(player("Steve", STEVE));
+    world.told(&friend, |told| let_in(told, "a") == Some(false));
+    let list = format!(r#"[{{"uuid":"{STEVE}","name":"Steve"}}]"#);
+    let ways: [(&str, &str, Option<bool>); 4] = [
+        ("whitelist.json", &list, Some(true)),
+        ("whitelist.json", "[]", Some(false)),
+        ("server.properties", "white-list=false\n", Some(true)),
+        ("server.properties", "white-list=true\n", Some(false)),
+    ];
+    for (file, content, so) in ways {
+        let began = Instant::now();
+        std::fs::write(dir.join(file), content).unwrap();
+        world.told(&friend, |told| let_in(told, "a") == so);
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(2), "{file} {so:?}: {took:?}");
+    }
+    world.block(friend.close());
+}
+
+/// What was told can be missed: who says the same again is told how it stands.
+#[test]
+fn a_friend_who_says_the_same_name_again_is_told_anew() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let mut told = door.servers([9; 32], 1);
+    let steve = player("Steve", STEVE);
+    door.me([9; 32], 1, 1, steve.as_ref());
+    let not_in = |told: &watch::Receiver<Told>| let_in(&told.borrow(), "a") == Some(false);
+    until("the name is heard", || not_in(&told));
+    std::thread::sleep(Duration::from_millis(1500));
+    told.mark_unchanged();
+    door.me([9; 32], 1, 2, steve.as_ref());
+    until("it is told again", || told.has_changed().unwrap());
+    assert!(not_in(&told));
+    // Asked ever so often, it is no more than a look at a time.
+    told.mark_unchanged();
+    for number in 3..200 {
+        door.me([9; 32], 1, number, steve.as_ref());
+    }
+    until("it is told again", || told.has_changed().unwrap());
+}
+
 #[test]
 fn a_new_connection_begins_without_a_name() {
     let world = World::new();
