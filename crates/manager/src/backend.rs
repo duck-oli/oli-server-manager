@@ -907,9 +907,10 @@ fn ports_of(server: &Server, kept: &Kept, supervisor: &Supervisor) -> Vec<Port> 
     ports
 }
 
-/// The Java of the server that the firewall can be told of: none before it was
-/// ever fetched.
-fn java_of(ctx: &CoreCtx, server: &Server) -> Option<PathBuf> {
+/// The Java a start of the server would take now: the one the user picked, or
+/// else its vendor's, or another's that stands in for that. None before one
+/// was ever fetched.
+fn java_of_a_start(ctx: &CoreCtx, server: &Server) -> Option<PathBuf> {
     let config = &server.config;
     if let JavaChoice::Custom { path } = &config.java {
         // Asked first: the page is as before a Java was fetched for one that is
@@ -919,21 +920,16 @@ fn java_of(ctx: &CoreCtx, server: &Server) -> Option<PathBuf> {
     }
     let default = ctx.store.settings().java_vendor;
     let vendor = java::resolve(&config.java, default, config.java_major).unwrap_or(default);
-    let found = ctx.java.find(vendor, config.java_major, JavaNeed::Run);
+    let found = ctx.java.may_run_with(vendor, config.java_major);
     found.map(|java| java.exe)
 }
 
-/// The Java a start of the server could run with now: the one the user picked,
-/// or else also another vendor's that stands in for its own.
-fn java_of_a_start(ctx: &CoreCtx, server: &Server) -> Option<PathBuf> {
-    let config = &server.config;
-    let default = ctx.store.settings().java_vendor;
-    match java::resolve(&config.java, default, config.java_major) {
-        Some(vendor) => {
-            let found = ctx.java.may_run_with(vendor, config.java_major);
-            found.map(|java| java.exe)
-        }
-        None => java_of(ctx, server),
+/// The Java of the server that the firewall can be told of: the one it runs
+/// with, as far as that is told, or else that of a start.
+fn java_of(ctx: &CoreCtx, supervisor: &Supervisor, server: &Server) -> Option<PathBuf> {
+    match supervisor.runs_with(server) {
+        RunsWith::Program(java) => Some(java),
+        RunsWith::Nothing | RunsWith::Unsure => java_of_a_start(ctx, server),
     }
 }
 
@@ -955,18 +951,23 @@ fn needless(
         let Listed::Ok(server) = listed else {
             return Vec::new();
         };
-        let Some(java) = java_of_a_start(ctx, &server) else {
+        // What it runs with now, and what its next start would take.
+        let now = java_of(ctx, supervisor, &server);
+        let next = java_of_a_start(ctx, &server);
+        if now.is_none() && next.is_none() {
             continue;
-        };
+        }
         let Ok(kept) = ctx.reach.read(&server.config.id) else {
             return Vec::new();
         };
         // As it listens now, and as it will after its next start.
         let mut ports = ports_of(&server, &kept, supervisor);
         ports.extend(reach::ports(&server.dir, &kept));
-        let needs = Asked::of(&java, &ports);
-        if needs.is_same_java(asked) {
-            left.retain(|port| !needs.ports().contains(port));
+        for java in [now, next].into_iter().flatten() {
+            let needs = Asked::of(&java, &ports);
+            if needs.is_same_java(asked) {
+                left.retain(|port| !needs.ports().contains(port));
+            }
         }
     }
     left
@@ -1002,7 +1003,7 @@ fn needless_at_rest(
 fn asked_now(ctx: &CoreCtx, supervisor: &Supervisor, id: &str, seen: &Asked) -> Result<Asked> {
     let server = server_of(&ctx.store, id)?;
     let ports = ports_of(&server, &ctx.reach.get(id), supervisor);
-    let asked = java_of(ctx, &server).map(|java| Asked::of(&java, &ports));
+    let asked = java_of(ctx, supervisor, &server).map(|java| Asked::of(&java, &ports));
     asked
         .filter(|asked| asked.is_same_java(seen))
         .ok_or(Error::Firewall(NotAllowed::Changed))
@@ -1027,7 +1028,7 @@ fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Con
         .checked(server_port)
         .is_some_and(|checked| checked.java != Answer::Open);
     let left = !kept.closed().is_empty() || !kept.taken_out().is_empty();
-    let asked = java_of(ctx, &server).map(|java| Asked::of(&java, &ports));
+    let asked = java_of(ctx, supervisor, &server).map(|java| Asked::of(&java, &ports));
     let look = asked.as_ref().filter(|_| looks || left);
     let look = look.map(|asked| (asked, firewall::look(asked)));
     let mut left_open = look.as_ref().map_or_else(Vec::new, |(asked, look)| {
@@ -1134,7 +1135,7 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let ports = ports_of(&server, &kept, supervisor);
     let server_port = ports.first().map_or(25565, |port| port.number);
     let says = ServerSays::of(&server.dir);
-    let java = java_of(ctx, &server);
+    let java = java_of(ctx, supervisor, &server);
     let wall = java.map(|java| firewall::look(&Asked::of(&java, &ports)).wall);
     let blocked = matches!(wall, Some(Wall::Blocked { .. }));
     Ok(Asks {
@@ -4654,7 +4655,7 @@ mod tests {
                 dir: dir.to_path_buf(),
                 config,
             };
-            java_of(&backend.ctx, &server)
+            java_of_a_start(&backend.ctx, &server)
         };
 
         assert_eq!(java(&dir, &elsewhere), Some(elsewhere.clone()));
@@ -7340,6 +7341,53 @@ mod tests {
         // With its own vendor's installed, a start takes no other.
         install("mojang-25-jre");
         assert_eq!(left(), [tcp(25571)]);
+    }
+
+    /// What the firewall is told of is what runs, or else what a start would
+    /// take.
+    #[test]
+    fn the_java_of_a_server_is_that_of_its_run_or_of_its_next_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let paths = paths_in(&temp);
+        let chosen = temp.path().join("chosen").join("java.exe");
+        let fallback = paths.java.join("adoptium-25-jre").join("bin/java.exe");
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        for (id, port) in [("a", 25570), ("b", 25571)] {
+            let dir = temp.path().join(id);
+            add(&backend, &dir, id);
+            let properties = format!("server-port={port}\n");
+            std::fs::write(dir.join("server.properties"), properties).unwrap();
+        }
+        let mojang = |config: &mut ServerConfig| {
+            config.java = JavaChoice::Vendor(JavaVendor::Mojang);
+        };
+        backend.ctx.store.change("a", mojang).unwrap();
+        with_java(&backend, "b", &chosen);
+        std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        std::fs::write(&fallback, "").unwrap();
+        drop(backend);
+        // The server "b" was left running by an earlier run: it is this process.
+        let record = serde_json::json!([{
+            "server_id": "b", "pid": std::process::id(), "started": own_start(),
+        }]);
+        std::fs::write(paths.state.join("run.json"), record.to_string()).unwrap();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        let ctx = &backend.ctx;
+
+        let asked = |id| {
+            let shown = gpui_kit::block_on(backend.connection(id)).unwrap();
+            shown.asked.unwrap()
+        };
+        assert!(asked("a").is_program(&fallback));
+        let runs = std::env::current_exe().unwrap();
+        assert!(asked("b").is_program(&runs));
+        // Its rule stays for the Java it runs with and for that of its next start.
+        for java in [&runs, &chosen] {
+            let asked = Asked::of(java, &[]);
+            let left = needless(ctx, &backend.supervisor, &asked, &[tcp(25571)]);
+            assert_eq!(left, [], "{java:?}");
+        }
     }
 
     /// When this process was started, as Windows counts.
