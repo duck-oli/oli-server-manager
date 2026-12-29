@@ -1962,3 +1962,30 @@ async fn a_java_that_is_damaged_is_got_anew_before_the_game() {
     web.java(17, &|_, _| {}, &cancel).await.unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }
+
+/// The options that Mojang lists for one version of Java would keep another one from
+/// starting.
+#[tokio::test]
+async fn a_java_that_says_another_version_is_none_for_the_game() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    let core = paths.core();
+    // Nobody has another one, and nobody can be asked.
+    let nobody = "http://127.0.0.1:1/no";
+    let store = JavaStore::new(&core).with_sources(nobody, nobody);
+    let http = Http::new(&core).unwrap();
+    let http = http.with_retry_delays([std::time::Duration::ZERO; 3]);
+    let web = Web::new(Arc::new(http), Arc::new(store));
+    let there = core.java.join("mojang-17-jre/bin/java.exe");
+    fs::create_dir_all(there.parent().unwrap()).unwrap();
+    fs::write(&there, fs::read(&*JAVA).unwrap()).unwrap();
+    let cancel = CancellationToken::new();
+    web.look_at_java(17, &cancel).await;
+    assert_eq!(web.java(17, &|_, _| {}, &cancel).await.unwrap(), there);
+
+    fs::write(there.with_file_name("is-16"), "").unwrap();
+
+    web.look_at_java(17, &cancel).await;
+    assert!(web.java(17, &|_, _| {}, &cancel).await.is_err());
+}

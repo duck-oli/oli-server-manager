@@ -413,9 +413,9 @@ impl Outside for Web {
             Some((_, asked)) => self.java.fetch(&self.http, &asked, on, cancel).await?,
             None => {
                 let (vendor, need) = (vendor_of(major), JavaNeed::Run);
-                let java = &self.java;
-                java.ensure(&self.http, vendor, major, need, on, cancel)
-                    .await?
+                let (java, http) = (&self.java, &self.http);
+                let asked = java.prepare_to_run(http, vendor, major, need, cancel);
+                java.fetch(http, &asked.await?, on, cancel).await?
             }
         };
         Ok(java.exe)

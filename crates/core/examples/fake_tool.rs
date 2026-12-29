@@ -45,7 +45,14 @@ fn main() {
         .position(|arg| !arg.starts_with("-D"))
         .unwrap_or(0);
     match args.get(at).map(String::as_str) {
-        Some("-version") => eprintln!("openjdk version \"25.0.5\" 2026-10-20"),
+        Some("-version") => {
+            // Of the version that its folder says, such as `mojang-25-jre`.
+            let exe = std::env::current_exe().unwrap();
+            let folder = exe.ancestors().nth(2).and_then(|home| home.file_name());
+            let folder = folder.map(|name| name.to_string_lossy().into_owned());
+            let major = folder.and_then(|name| name.split('-').nth(1)?.parse::<u32>().ok());
+            eprintln!("openjdk version \"{}.0.5\" 2026-10-20", major.unwrap_or(25));
+        }
         Some("--keep") => {
             let _file = alone(Path::new(&args[1])).unwrap();
             forever();

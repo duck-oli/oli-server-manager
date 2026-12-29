@@ -34,7 +34,8 @@
 //! - `-version` prints what Java prints for it, and nothing else is done. With an
 //!   agent it fails if there is a file `refuses-agents` beside the program. With a
 //!   file `no-version` there it fails without a word, with `slow-version` it does
-//!   not answer, and with `writes-at-version` it writes `left-by-version`.
+//!   not answer, with `is-21` it is a Java 21, and with `writes-at-version` it
+//!   writes `left-by-version`.
 //!
 //! On its console, besides `stop`:
 //!
@@ -159,7 +160,16 @@ fn main() {
         if beside("writes-at-version") {
             std::fs::write(exe.with_file_name("left-by-version"), "").unwrap();
         }
-        eprintln!("openjdk version \"25.0.1\"");
+        // Of the version that its folder says, such as `mojang-25-jre`.
+        let folder = exe.ancestors().nth(2).and_then(|home| home.file_name());
+        let folder = folder.map(|name| name.to_string_lossy().into_owned());
+        let major = folder.and_then(|name| name.split('-').nth(1)?.parse::<u32>().ok());
+        let major = if beside("is-21") {
+            21
+        } else {
+            major.unwrap_or(25)
+        };
+        eprintln!("openjdk version \"{major}.0.1\"");
         exit(0);
     }
     if has("--wrap") {

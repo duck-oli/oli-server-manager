@@ -1784,6 +1784,75 @@ async fn two_starts_get_a_broken_java_anew_once() {
     assert_eq!(world.requests_for("/zip/").await, 1);
 }
 
+impl World {
+    /// Puts a Java there that says it is of version 21, whatever its folder says.
+    fn another(&self, folder: &str) {
+        write(&self.java_exe(folder), fake_server());
+        write(&self.java_exe(folder).with_file_name("is-21"), b"");
+    }
+}
+
+/// What it says itself counts, not the name of its folder.
+#[tokio::test]
+async fn a_java_of_another_version_is_got_anew() {
+    let world = World::new().await;
+    world.another("adoptium-25-jre");
+    world.adoptium(25, "jre", &whole_zip()).await;
+
+    let java = world.to_run().await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(world.requests_for("/zip/").await, 1);
+    assert!(!java.exe.with_file_name("is-21").exists());
+}
+
+#[tokio::test]
+async fn where_a_java_of_another_version_cannot_be_got_anew_the_next_source_is_taken() {
+    // The publisher cannot be asked, and has another version again.
+    for asks in [true, false] {
+        let world = World::new().await;
+        world.another("adoptium-25-jre");
+        write(&world.java_exe("mojang-25-jre"), fake_server());
+        if asks {
+            let zip = zip_of(&[
+                ("jdk-25/bin/java.exe", fake_server()),
+                ("jdk-25/bin/is-21", b""),
+            ]);
+            world.adoptium(25, "jre", &zip).await;
+        }
+
+        let java = world.to_run().await.unwrap();
+
+        assert_eq!(java.exe, world.java_exe("mojang-25-jre"), "{asks}");
+        let got = world.requests_for("/zip/").await;
+        world.to_run().await.unwrap();
+        assert_eq!((got, world.requests_for("/zip/").await), (got, got));
+    }
+
+    // Where nobody has another one, there is none: it is not started with this one.
+    let world = World::new().await;
+    world.another("adoptium-25-jre");
+    assert!(world.to_run().await.is_err());
+}
+
+#[tokio::test]
+async fn a_java_that_comes_as_another_version_is_not_taken() {
+    let world = World::new().await;
+    let zip = zip_of(&[
+        ("jdk-25/bin/java.exe", fake_server()),
+        ("jdk-25/bin/is-21", b""),
+    ]);
+    world.adoptium(25, "jre", &zip).await;
+    write(&world.java_exe("mojang-25-jre"), fake_server());
+
+    let java = world.to_run().await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("mojang-25-jre"));
+    assert_eq!(world.java_folder(), ["mojang-25-jre"]);
+    world.to_run().await.unwrap();
+    assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
 /// A virus scanner or a busy PC says nothing about the Java: the server is
 /// started with it, as it was before.
 #[tokio::test]

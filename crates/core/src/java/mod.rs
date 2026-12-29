@@ -3,7 +3,8 @@
 //!
 //! One Java is the folder `<java>/<vendor>-<major>-<jre|jdk>`. It is made in
 //! `<name>.tmp` beside it and gets its name only once it is whole. One that does
-//! not run when a server is to have it is made again the same way.
+//! not run when a server is to have it, or says that it is of another version, is
+//! made again the same way.
 
 mod adoptium;
 mod arg_file;
@@ -102,6 +103,7 @@ impl Image {
 /// A Java a publisher has: the folder it goes to and the file it starts from.
 struct Package {
     folder: String,
+    major: u32,
     source: Source,
 }
 
@@ -116,13 +118,15 @@ enum Source {
 enum Choice {
     Installed(JavaHome),
     Download(JavaVendor, Package),
-    /// The installed one does not run, and this is what takes its place.
-    Anew(JavaHome, Package),
+    /// The installed one is of no use, and this is what takes its place.
+    Anew(JavaHome, Package, Fault),
 }
 
 /// A Java that `JavaStore::prepare` found or asked its publisher about.
 pub struct Prepared {
     choice: Choice,
+    /// Whose Java was asked for, the first choice first.
+    vendors: &'static [JavaVendor],
     major: u32,
     need: JavaNeed,
     size: u64,
@@ -157,6 +161,9 @@ pub struct JavaStore {
     /// The folders whose Java was got anew and did not run either: something of
     /// this PC is in the way, which the next download would meet too.
     hopeless: Mutex<HashSet<String>>,
+    /// The folders whose publisher sent a Java of another version. It is not
+    /// asked again.
+    others: Mutex<HashSet<String>>,
 }
 
 impl JavaStore {
@@ -168,6 +175,7 @@ impl JavaStore {
             adoptium_api: ADOPTIUM_API.to_string(),
             downloads: Downloads::default(),
             hopeless: Mutex::default(),
+            others: Mutex::default(),
         }
     }
 
@@ -243,8 +251,16 @@ impl JavaStore {
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<JavaHome> {
-        let choice = self.choose(http, vendor, major, need, cancel).await?;
-        self.meet(http, &choice, major, need, on, cancel).await
+        let vendors = vendors_of(need, vendor);
+        let choice = self.choose(http, vendors, major, need, cancel).await?;
+        let found = Prepared {
+            choice,
+            vendors,
+            major,
+            need,
+            size: 0,
+        };
+        self.fetch(http, &found, on, cancel).await
     }
 
     /// The first half of `ensure`: finds the Java or asks its publisher, and
@@ -257,15 +273,28 @@ impl JavaStore {
         need: JavaNeed,
         cancel: &CancellationToken,
     ) -> Result<Prepared> {
-        let mut choice = self.choose(http, vendor, major, need, cancel).await?;
+        let vendors = vendors_of(need, vendor);
+        self.prepare_of(http, vendors, major, need, cancel).await
+    }
+
+    async fn prepare_of(
+        &self,
+        http: &Http,
+        vendors: &'static [JavaVendor],
+        major: u32,
+        need: JavaNeed,
+        cancel: &CancellationToken,
+    ) -> Result<Prepared> {
+        let mut choice = self.choose(http, vendors, major, need, cancel).await?;
         let size = match &mut choice {
             Choice::Installed(_) => 0,
-            Choice::Download(_, package) | Choice::Anew(_, package) => {
+            Choice::Download(_, package) | Choice::Anew(_, package, _) => {
                 self.size_of(http, package, cancel).await?
             }
         };
         Ok(Prepared {
             choice,
+            vendors,
             major,
             need,
             size,
@@ -274,7 +303,9 @@ impl JavaStore {
 
     /// `prepare` for a Java that a server is about to be started or made with:
     /// an installed one that does not run is to be got anew. While a program runs
-    /// from it, or where no new one can be had, it is left and used as it is.
+    /// from it, or where no new one can be had, it is left and used as it is. But
+    /// one that says it is of another version is never used: the next vendor's is
+    /// taken then.
     pub async fn prepare_to_run(
         &self,
         http: &Http,
@@ -283,17 +314,41 @@ impl JavaStore {
         need: JavaNeed,
         cancel: &CancellationToken,
     ) -> Result<Prepared> {
-        let mut prepared = self.prepare(http, vendor, major, need, cancel).await?;
-        if let Choice::Installed(java) = &prepared.choice
-            && let Some((package, size)) = self.anew(http, java, cancel).await?
-        {
-            prepared.choice = Choice::Anew(java.clone(), package);
-            prepared.size = size;
-        }
-        Ok(prepared)
+        let vendors = vendors_of(need, vendor);
+        self.prepare_of_to_run(http, vendors, major, need, cancel)
+            .await
     }
 
-    /// What takes the place of `java`, and its size, if it does not run.
+    async fn prepare_of_to_run(
+        &self,
+        http: &Http,
+        mut vendors: &'static [JavaVendor],
+        major: u32,
+        need: JavaNeed,
+        cancel: &CancellationToken,
+    ) -> Result<Prepared> {
+        loop {
+            let mut prepared = self.prepare_of(http, vendors, major, need, cancel).await?;
+            let Choice::Installed(java) = &prepared.choice else {
+                return Ok(prepared);
+            };
+            let java = java.clone();
+            let Some(fault) = fault(home_of(&java.exe), major).await else {
+                return Ok(prepared);
+            };
+            if let Some((package, size)) = self.anew(http, &java, cancel).await? {
+                prepared.choice = Choice::Anew(java, package, fault);
+                prepared.size = size;
+                return Ok(prepared);
+            }
+            if fault == Fault::DoesNotRun {
+                return Ok(prepared);
+            }
+            vendors = after(vendors, java.vendor);
+        }
+    }
+
+    /// What takes the place of `java`, which is of no use, and its size.
     async fn anew(
         &self,
         http: &Http,
@@ -306,10 +361,11 @@ impl JavaStore {
             false => (folder(java.vendor, java.major, Image::Jre), JavaNeed::Run),
         };
         let home = self.root.join(&name);
-        if !broken(&home).await || lock(&self.hopeless).contains(&name) || in_use(&home) {
+        let known = lock(&self.hopeless).contains(&name) || lock(&self.others).contains(&name);
+        if known || in_use(&home) {
             return Ok(None);
         }
-        tracing::warn!(folder = %name, "a Java does not run and is got anew");
+        tracing::warn!(folder = %name, "a Java is of no use and is got anew");
         let asked = async {
             let package = self.package(http, java.vendor, java.major, need).await?;
             // Only what takes the same place: `find` would give the broken one.
@@ -326,7 +382,7 @@ impl JavaStore {
         match asked {
             Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(error) => {
-                tracing::warn!(kind = error.kind(), "a Java that does not run stays");
+                tracing::warn!(kind = error.kind(), "a Java of no use stays");
                 Ok(None)
             }
             found => found,
@@ -361,19 +417,13 @@ impl JavaStore {
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<JavaHome> {
-        let Prepared {
-            choice,
-            major,
-            need,
-            ..
-        } = prepared;
-        self.meet(http, choice, *major, *need, on, cancel).await
+        self.meet(http, prepared, &Progress::new(on), cancel).await
     }
 
     async fn choose(
         &self,
         http: &Http,
-        vendor: JavaVendor,
+        vendors: &'static [JavaVendor],
         major: u32,
         need: JavaNeed,
         cancel: &CancellationToken,
@@ -381,7 +431,6 @@ impl JavaStore {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let vendors = vendors_of(need, vendor);
         for &vendor in vendors {
             if let Some(java) = self.find(vendor, major, need) {
                 return Ok(Choice::Installed(java));
@@ -391,8 +440,10 @@ impl JavaStore {
                 .await
                 .ok_or(Error::Cancelled)?;
             match asked {
-                Ok(Some(package)) => return Ok(Choice::Download(vendor, package)),
-                Ok(None) => {}
+                Ok(Some(package)) if !lock(&self.others).contains(&package.folder) => {
+                    return Ok(Choice::Download(vendor, package));
+                }
+                Ok(_) => {}
                 // An installed Java of these vendors will do, and nothing is
                 // downloaded: the network may be all that failed. It may be one
                 // another call finished meanwhile, `vendor`'s own or, to build
@@ -413,33 +464,50 @@ impl JavaStore {
     async fn meet(
         &self,
         http: &Http,
-        choice: &Choice,
-        major: u32,
-        need: JavaNeed,
-        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        found: &Prepared,
+        progress: &Progress<'_>,
         cancel: &CancellationToken,
     ) -> Result<JavaHome> {
-        match choice {
-            Choice::Installed(java) => Ok(java.clone()),
+        let (major, need) = (found.major, found.need);
+        let (vendor, error) = match &found.choice {
+            Choice::Installed(java) => return Ok(java.clone()),
             Choice::Download(vendor, package) => {
-                self.install(http, package, false, &Progress::new(on), cancel)
-                    .await?;
-                self.find(*vendor, major, need)
-                    .ok_or(Error::NoJava { major })
+                match self.install(http, package, false, progress, cancel).await {
+                    Ok(()) => {
+                        return self
+                            .find(*vendor, major, need)
+                            .ok_or(Error::NoJava { major });
+                    }
+                    Err(error) if !lock(&self.others).contains(&package.folder) => {
+                        return Err(error);
+                    }
+                    Err(error) => (*vendor, error),
+                }
             }
             // The new one takes the name of the old one. Where it cannot, the
-            // old one is what there is.
-            Choice::Anew(java, package) => {
-                let progress = Progress::new(on);
-                match self.install(http, package, true, &progress, cancel).await {
+            // old one is what there is, if it is of the right version.
+            Choice::Anew(java, package, fault) => {
+                match self.install(http, package, true, progress, cancel).await {
+                    Ok(()) => return Ok(java.clone()),
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(error) => {
-                        tracing::warn!(kind = error.kind(), "a Java that does not run stays");
+                        tracing::warn!(kind = error.kind(), "a Java of no use stays");
+                        if *fault == Fault::DoesNotRun {
+                            return Ok(java.clone());
+                        }
+                        (java.vendor, error)
                     }
-                    Ok(()) => {}
                 }
-                Ok(java.clone())
             }
+        };
+        let rest = after(found.vendors, vendor);
+        match self
+            .prepare_of_to_run(http, rest, major, need, cancel)
+            .await
+        {
+            Ok(next) => Box::pin(self.meet(http, &next, progress, cancel)).await,
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(_) => Err(error),
         }
     }
 
@@ -458,6 +526,7 @@ impl JavaStore {
                 let manifest = mojang::manifest(&self.mojang_list, &list, major)?;
                 Ok(manifest.map(|manifest| Package {
                     folder: folder(vendor, major, Image::Jre),
+                    major,
                     source: Source::Mojang(manifest, None),
                 }))
             }
@@ -471,6 +540,7 @@ impl JavaStore {
                     if let Some(zip) = adoptium::package(&url, &answer)? {
                         return Ok(Some(Package {
                             folder: folder(vendor, major, image),
+                            major,
                             source: Source::Adoptium(zip),
                         }));
                     }
@@ -481,7 +551,7 @@ impl JavaStore {
     }
 
     /// Downloads the package, or waits for whoever does. `anew`: in place of an
-    /// installed one that does not run.
+    /// installed one that is of no use.
     async fn install(
         &self,
         http: &Http,
@@ -500,7 +570,8 @@ impl JavaStore {
                     };
                     // Another call may have finished it since this one looked.
                     let target = self.root.join(&package.folder);
-                    let there = java_exe(&target).is_file() && !(anew && broken(&target).await);
+                    let there = java_exe(&target).is_file()
+                        && !(anew && fault(&target, package.major).await.is_some());
                     let result = if there {
                         Ok(())
                     } else {
@@ -565,26 +636,54 @@ impl JavaStore {
         };
         // Before the new one is run: what it writes then is none of its files.
         stage.list_files()?;
-        // The one that is there goes only for one that does run.
-        if anew && !runs(&java_exe(&stage.home)).await {
-            lock(&self.hopeless).insert(package.folder.clone());
+        // The one that is there goes only for one that does run, and none is of use
+        // that is of another version.
+        let known = match version_of(&java_exe(&stage.home)).await {
+            Ok(Answer::Version(major)) if major == package.major => None,
+            Ok(Answer::Version(_)) => Some(&self.others),
+            _ if anew => Some(&self.hopeless),
+            _ => None,
+        };
+        if let Some(known) = known {
+            lock(known).insert(package.folder.clone());
             return Err(Error::NotJava(java_exe(&stage.target)));
         }
         stage.publish(url, cancel).await
     }
 }
 
-/// Whether the Java of the app in the folder `home` is broken: a file of its
-/// list is missing, it ran and showed no version, or Windows says that its
-/// `java.exe` is no program. One that could not be started just now, or did not
-/// answer in time, has shown nothing.
-async fn broken(home: &Path) -> bool {
-    lacks_a_file(home)
-        || match version_of(&java_exe(home)).await {
-            Ok(answer) => matches!(answer, Answer::NotJava),
-            Err(Error::Io { source, .. }) => is_no_program(&source),
-            Err(_) => false,
-        }
+/// Why a Java that is there is of no use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    DoesNotRun,
+    /// It says that it is of another version.
+    OtherVersion,
+}
+
+/// What is wrong with the Java of the app in the folder `home`, which is to be of
+/// version `major`: it says another one, a file of its list is missing, it ran and
+/// showed no version, or Windows says that its `java.exe` is no program. One that
+/// could not be started just now, or did not answer in time, has shown nothing.
+async fn fault(home: &Path, major: u32) -> Option<Fault> {
+    let broken = match version_of(&java_exe(home)).await {
+        Ok(Answer::Version(of)) if of != major => return Some(Fault::OtherVersion),
+        Ok(answer) => matches!(answer, Answer::NotJava),
+        Err(Error::Io { source, .. }) => is_no_program(&source),
+        Err(_) => false,
+    };
+    (broken || lacks_a_file(home)).then_some(Fault::DoesNotRun)
+}
+
+/// The folder of the Java whose `java.exe` this is.
+fn home_of(java_exe: &Path) -> &Path {
+    let bin = java_exe.parent().unwrap_or(java_exe);
+    bin.parent().unwrap_or(bin)
+}
+
+/// Those that come after `vendor`.
+fn after(vendors: &'static [JavaVendor], vendor: JavaVendor) -> &'static [JavaVendor] {
+    let at = vendors.iter().position(|it| *it == vendor);
+    &vendors[at.map_or(vendors.len(), |at| at + 1)..]
 }
 
 /// Whether Windows says that a file is no program this PC can run. That does not
@@ -605,10 +704,6 @@ fn lacks_a_file(home: &Path) -> bool {
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         })
     })
-}
-
-async fn runs(java_exe: &Path) -> bool {
-    matches!(version_of(java_exe).await, Ok(Answer::Version(_)))
 }
 
 /// What the Java of the app at `java_exe` does when it is asked for its version.

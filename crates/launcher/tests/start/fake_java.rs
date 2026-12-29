@@ -1,7 +1,7 @@
 //! Stands in for `java.exe` in the tests of starting the game: does what the lines of
 //! `orders`, in the folder it is started in, tell it. Uses nothing but the standard
 //! library, so that the tests can build it by themselves. Asked for its version alone,
-//! it tells one.
+//! it tells one: 16 where there is a file `is-16` beside it.
 //!
 //! - `args` writes down its arguments in `args.txt`, one a line, those of an argument
 //!   file in its place, as Java reads it.
@@ -62,7 +62,9 @@ fn words(text: &[u8]) -> Vec<String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["-version"] {
-        eprintln!("openjdk version \"17.0.8\"");
+        let other = std::env::current_exe().unwrap().with_file_name("is-16");
+        let version = if other.exists() { "16.0.2" } else { "17.0.8" };
+        eprintln!("openjdk version \"{version}\"");
         return;
     }
     let orders = std::fs::read_to_string("orders").unwrap_or_default();
