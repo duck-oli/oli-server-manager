@@ -32,6 +32,9 @@ const MAX_VALUE: usize = 4096;
 /// What the game takes a file without a version for is older than the names of
 /// the keys: this is that of 1.13.
 const FIRST_NAMED: &str = "1519";
+/// The game leaves this line out where it is set to "Current", so a line that is
+/// gone is a choice too: it is kept as the empty value.
+const LEFT_OUT: &str = "fullscreenResolution";
 
 /// One at a time reads and writes these files.
 static ONE: Mutex<()> = Mutex::new(());
@@ -230,7 +233,13 @@ fn take_from(state: &Path, started: &Started) -> bool {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_millis() as u64);
-    let changed: Vec<(String, String, String)> = shared_of(&text, started.of_pack)
+    let mut now = shared_of(&text, started.of_pack);
+    // Only of a file that the game wrote, one that knows the key.
+    let is_gone = text.get(LEFT_OUT).is_none() && text.get("version").is_some();
+    if is_gone && version.has_named_keys() && started.values.contains_key(LEFT_OUT) {
+        now.insert(LEFT_OUT.to_string(), String::new());
+    }
+    let changed: Vec<(String, String, String)> = now
         .into_iter()
         .filter(|(key, value)| started.values.get(key) != Some(value))
         .filter_map(|(key, value)| {
@@ -308,6 +317,10 @@ fn put(shared: &Shared, writes: Writes, of_pack: bool, lines: &mut Lines) {
             || newest.value.contains(['\r', '\n'])
             || key.contains([':', '\r', '\n'])
         {
+            continue;
+        }
+        if key == LEFT_OUT && newest.value.is_empty() {
+            lines.remove(key);
             continue;
         }
         lines.set(key, &newest.value);

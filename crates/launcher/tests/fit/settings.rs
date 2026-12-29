@@ -493,6 +493,99 @@ async fn of_a_server_of_a_modpack_only_the_language_and_the_volumes_are_shared()
 }
 
 #[tokio::test]
+async fn the_picture_settings_of_newer_versions_are_shared_too() {
+    let picture = [
+        ("graphicsPreset", "\"custom\""),
+        ("fancyGraphics", "false"),
+        ("clouds", "false"),
+        ("anisotropicFiltering", "4"),
+        ("maxAnisotropyBit", "3"),
+        ("textureFiltering", "2"),
+        ("chunkSectionFadeInTime", "0.0"),
+        ("cutoutLeaves", "false"),
+        ("improvedFog", "false"),
+        ("improvedTransparency", "true"),
+        ("vignette", "false"),
+        ("weatherRadius", "5"),
+        ("cloudRange", "64"),
+        ("inactivityFpsLimit", "\"minimized\""),
+        ("exclusiveFullscreen", "true"),
+        ("preferredGraphicsBackend", "\"opengl\""),
+        ("preferDXGIPresent", "true"),
+        ("debugGuiScale", "1"),
+        ("menuBackgroundBlurriness", "0"),
+        ("panoramaScrollSpeed", "0.5"),
+        ("highContrastBlockOutline", "true"),
+        ("hideLightningFlashes", "true"),
+        ("darkMojangStudiosBackground", "true"),
+        ("hideSplashTexts", "true"),
+        ("showAutosaveIndicator", "false"),
+        ("japaneseGlyphVariants", "true"),
+    ];
+    // Those of one PC's folder or of one server.
+    let own = [
+        ("lastServer", "play.example"),
+        ("startedCleanly", "false"),
+        ("telemetryOptInExtra", "true"),
+        ("tutorialStep", "none"),
+        ("joinedFirstServer", "true"),
+        ("overrideWidth", "800"),
+    ];
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "26.4"), server(&world, TWO, "26.4"));
+    let list = pack(Vec::new());
+    one.start(&list).await;
+    for (key, value) in picture.iter().chain(&own) {
+        one.changes(key, value);
+    }
+    ended(&world).await;
+
+    two.start(&list).await;
+
+    for (key, value) in picture {
+        assert_eq!(two.value(key).as_deref(), Some(value), "{key}");
+    }
+    for (key, _) in own {
+        assert_eq!(two.value(key), None, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_resolution_that_is_set_back_is_so_on_the_others() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let old = server(&world, "abcd1234-old", "1.12.2");
+    let list = pack(Vec::new());
+    one.writes("version:3955\n");
+    one.start(&list).await;
+    one.changes("fullscreenResolution", "2560x1440@165:24");
+    ended(&world).await;
+    two.writes("version:3955\n");
+    two.start(&list).await;
+    assert_eq!(
+        two.value("fullscreenResolution").unwrap(),
+        "2560x1440@165:24"
+    );
+    // A game that does not know it leaves it out, which says nothing.
+    old.writes("version:1343\nfullscreenResolution:800x600@60:24\n");
+    ended(&world).await;
+    old.start(&list).await;
+    old.writes("version:1343\n");
+    ended(&world).await;
+    one.start(&list).await;
+    assert!(one.value("fullscreenResolution").is_some());
+    ended(&world).await;
+
+    // Set to "Current", the game writes no line.
+    two.start(&list).await;
+    two.writes("version:3955\n");
+    ended(&world).await;
+    one.start(&list).await;
+
+    assert_eq!(one.value("fullscreenResolution"), None);
+}
+
+#[tokio::test]
 async fn values_go_only_between_games_that_write_them_alike() {
     let world = World::new();
     let new = server(&world, ONE, "1.21.1");
