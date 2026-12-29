@@ -1,11 +1,16 @@
 //! How much goes through on this PC, to be compared before and after a change. It
 //! proves nothing, so it is run by hand:
 //! `cargo test -p mcsm-link --release --test measure -- --ignored --nocapture --test-threads 1`
+//! `MCSM_MEASURE_RATES` (as `50,1000`) and `MCSM_MEASURE_ROUNDS` say which and how often.
 
 mod common;
 
 use std::{
     net::UdpSocket as StdSocket,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +22,13 @@ use tokio::{io::AsyncReadExt, net::UdpSocket};
 const PACKET: usize = 160;
 const SECONDS: u64 = 5;
 const ROUNDS: usize = 3;
+
+/// A list of numbers the one who runs it has set, or these.
+fn set(name: &str, or: &[u64]) -> Vec<u64> {
+    let set = std::env::var(name).ok();
+    let set = set.map(|set| set.split(',').flat_map(str::parse).collect());
+    set.unwrap_or_else(|| or.to_vec())
+}
 
 /// Sends so many a second to `to` and tells how many came back, and after how long
 /// each: the middle one and the one that 99 of 100 are faster than, in microseconds.
@@ -67,21 +79,34 @@ async fn how_much_voice_goes_through() {
     let host = open(&door).await;
     let friend = join(2, &door, &host).await;
     let _carried = friend.carry("one").await.unwrap();
+    // How many came to the server, and how many of them it could send back.
+    let (there, answered) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counts = (there.clone(), answered.clone());
     tokio::spawn(async move {
         let mut buffer = vec![0; 65536];
         loop {
             if let Ok((length, from)) = server.recv_from(&mut buffer).await {
-                server.send_to(&buffer[..length], from).await.ok();
+                counts.0.fetch_add(1, Ordering::SeqCst);
+                if server.send_to(&buffer[..length], from).await.is_ok() {
+                    counts.1.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }
     });
-    for rate in [50, 1000] {
-        for round in 0..ROUNDS {
+    let rounds = set("MCSM_MEASURE_ROUNDS", &[ROUNDS as u64])[0];
+    for rate in set("MCSM_MEASURE_RATES", &[50, 1000]) {
+        for round in 0..rounds {
+            let before = (
+                there.load(Ordering::SeqCst),
+                answered.load(Ordering::SeqCst),
+            );
             let run = tokio::task::spawn_blocking(move || voice(port, rate));
             let (sent, came, middle, slow) = run.await.unwrap();
-            let each_second = came as u64 / SECONDS;
+            let there = there.load(Ordering::SeqCst) - before.0;
+            let answered = answered.load(Ordering::SeqCst) - before.1;
             println!(
-                "voice {rate}/s round {round}: sent {sent}, back {came} ({each_second}/s), \
+                "voice {rate}/s round {round}: sent {sent}, at the server {there}, \
+                 answered {answered}, back {came}, \
                  delay {middle} us in the middle, {slow} us for 99 of 100"
             );
         }
