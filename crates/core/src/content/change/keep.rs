@@ -34,13 +34,23 @@ impl Contents {
     /// app starts.
     pub fn expire(&self) {
         let now = SystemTime::now();
-        let is_old = |file: &Path| {
-            let written = std::fs::symlink_metadata(file).and_then(|meta| meta.modified());
-            written.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > KEPT_FOR))
-        };
         // What waits is not taken away from under it.
         let mut needed = HashSet::new();
-        for id in self.store.ids() {
+        // What is noted of a server that was taken off the list goes after as
+        // long, and waits for it until then.
+        let mut off = Vec::new();
+        for (id, mark) in self.unlisted() {
+            let back = self.store.if_listed(&id, || std::fs::remove_file(&mark));
+            if back.is_none() {
+                self.forget_left(&id, &mark);
+                if mark.exists() {
+                    off.push(id);
+                }
+            }
+        }
+        // Looked at after the marks: one that was added again meanwhile is in
+        // the list or among those.
+        for id in self.store.ids().into_iter().chain(off) {
             let held = self.held(&id);
             let Some(next) = self.read_next(&id, &held) else {
                 continue;
@@ -53,7 +63,7 @@ impl Contents {
         let expire = |folder: &Path, at: Place| {
             for file in own_files(folder, at) {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
-                if is_old(&file) && !needed.contains(&*name) {
+                if is_old(&file, now) && !needed.contains(&*name) {
                     let _ = std::fs::remove_file(&file);
                 }
             }
@@ -73,6 +83,20 @@ impl Contents {
         {
             expire(&cache, Place::Cache);
         }
+    }
+
+    /// Drops what a server that was taken off the list left, if that was
+    /// long enough ago. Both are asked right at the deleting: it may have been
+    /// added again since the clean-up began, and taken off again.
+    fn forget_left(&self, id: &str, mark: &Path) {
+        // The turn to write first: who writes a record asks the list in it.
+        let writing = lock(&self.writing);
+        // No server gets the id until this is done.
+        self.store.unless_has(id, || {
+            if is_old(mark, SystemTime::now()) {
+                self.forget_held(&writing, id);
+            }
+        });
     }
 
     /// Notes of the records that what was kept is gone, and drops a last
@@ -222,6 +246,12 @@ impl Contents {
     }
 }
 
+/// Whether a file was written longer ago than what is kept is kept for.
+fn is_old(file: &Path, now: SystemTime) -> bool {
+    let written = std::fs::symlink_metadata(file).and_then(|meta| meta.modified());
+    written.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > KEPT_FOR))
+}
+
 /// Copies a file that goes to where it is kept, under its hash. A folder is
 /// not kept: it is only ever moved, or sent to the Recycle Bin.
 pub(super) fn keep(root: &Path, was: &Thing, old: &Path) -> Result<()> {
@@ -283,7 +313,9 @@ fn is_own_name(name: &str, at: Place) -> bool {
         (None, Place::Cache) => Some(own),
         (None, Place::Kept) => None,
     });
-    is_hash || own.is_some_and(|own| own.len() == 36 && Uuid::parse_str(own).is_ok())
+    // Earlier versions fetched what is at an address under the short form.
+    let length = |own: &str| own.len() == 36 || own.len() == 32 && at == Place::Cache;
+    is_hash || own.is_some_and(|own| length(own) && Uuid::parse_str(own).is_ok())
 }
 
 /// Notes that a file was used now.
@@ -374,10 +406,89 @@ pub(super) fn own_files(folder: &Path, at: Place) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::modrinth::Modrinth;
+    use crate::http::Http;
+    use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+    use crate::paths::Paths;
+    use crate::store::Store;
     use sha2::Digest;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn sha512(bytes: &[u8]) -> Sha512 {
         Sha512(sha2::Sha512::digest(bytes).into())
+    }
+
+    #[test]
+    fn the_names_of_both_forms_are_the_apps_own() {
+        let compact = "own-0123456789abcdef0123456789abcdef";
+        let long = "own-01234567-89ab-cdef-0123-456789abcdef";
+        for name in [compact, long] {
+            assert!(is_own_name(name, Place::Cache), "{name}");
+            assert!(is_own_name(&format!("{name}.part"), Place::Cache), "{name}");
+        }
+        assert!(is_own_name(&format!("{long}.part"), Place::Kept));
+        // Nothing of the cache is given that name where kept files are.
+        assert!(!is_own_name(&format!("{compact}.part"), Place::Kept));
+        for name in [
+            "own-notes",
+            "own-0123456789abcdef",
+            "own-{0123456789abcdef}",
+        ] {
+            assert!(!is_own_name(name, Place::Cache), "{name}");
+        }
+    }
+
+    /// The server may be listed again, or taken off a second time, between
+    /// the look at its mark and the deleting.
+    #[test]
+    fn what_a_server_off_the_list_left_goes_only_while_it_is_still_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let store = Arc::new(Store::open(&paths).unwrap());
+        let http = Arc::new(Http::new(&paths).unwrap());
+        let modrinth = Modrinth::at(http.clone(), "http://127.0.0.1:1".to_string());
+        let contents = Contents::new(&paths, store.clone(), http, modrinth);
+        let config = ServerConfig {
+            schema: 1,
+            id: "a".to_string(),
+            name: "a".to_string(),
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "1.21.1".to_string(),
+            build: "7".to_string(),
+            java: JavaChoice::Auto,
+            java_major: 21,
+            memory_mb: 2048,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: false,
+        };
+        store.add(&paths.servers.join("a"), &config).unwrap();
+        let record = paths.state.join("content").join("a.json");
+        let mark = record.with_extension("unlisted");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        std::fs::write(&mark, "a").unwrap();
+        let age = || {
+            let then = SystemTime::now() - KEPT_FOR - Duration::from_secs(60);
+            let file = std::fs::OpenOptions::new().write(true).open(&mark);
+            file.unwrap().set_modified(then).unwrap();
+        };
+
+        age();
+        contents.forget_left("a", &mark);
+        assert!(record.is_file(), "listed again");
+        store.forget("a").unwrap();
+        std::fs::write(&mark, "a").unwrap();
+        contents.forget_left("a", &mark);
+        assert!(record.is_file(), "taken off again");
+        age();
+        contents.forget_left("a", &mark);
+        assert!(!record.exists() && !mark.exists());
     }
 
     #[test]

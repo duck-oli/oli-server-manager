@@ -262,8 +262,8 @@ impl PutWindow {
             true => "월드 폴더나 zip 파일을 여기에 놓으세요",
             false => "파일을 여기에 놓으세요",
         };
-        // A world can be a folder, and so can a data pack.
-        let folders = matches!(self.tab, Tab::Worlds | Tab::DataPacks);
+        // A world can be a folder. Nothing else that is taken is one.
+        let folders = self.tab == Tab::Worlds;
         let busy = self.receiving.is_some();
         div()
             .id("put-zone")

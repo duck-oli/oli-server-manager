@@ -29,6 +29,8 @@ const ID: &str = "a";
 
 struct World {
     server: PathBuf,
+    /// Where the app keeps what waits.
+    state: PathBuf,
     contents: Arc<Contents>,
     _dir: TempDir,
 }
@@ -46,6 +48,7 @@ impl World {
         let contents = Contents::new(&paths, store, http.clone(), modrinth(http));
         World {
             server,
+            state: paths.state.clone(),
             contents,
             _dir: dir,
         }
@@ -1395,4 +1398,67 @@ async fn no_other_version_is_chosen_for_a_file_that_is_gone_or_of_nothing_known(
             "{refused:?}"
         );
     }
+}
+
+/// Writes down what waits for the next start, as the app does.
+fn waits(world: &World, steps: Value) {
+    let folder = world.state.join("content");
+    fs::create_dir_all(&folder).unwrap();
+    let next = json!({ "schema": 1, "change": "c", "steps": steps });
+    fs::write(folder.join(format!("{ID}.next.json")), next.to_string()).unwrap();
+}
+
+/// What is at `path` in a step that waits, of the file of the version `id`.
+fn thing(path: &str, id: &str) -> Value {
+    json!({ "path": path, "sha512": hex(&jar(id)) })
+}
+
+#[tokio::test]
+async fn what_is_needed_is_looked_at_as_it_will_be_once_all_that_waits_is_done() {
+    let shop = modrinth(Shop {
+        versions: vec![
+            needs(version("a", "a1", "release", 1), &["b"]),
+            version("b", "b1", "release", 1),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    // One that is to be taken out or turned off is turned on again.
+    let was = thing("plugins/b.jar", "b1");
+    let off = thing("plugins/b.jar.disabled", "b1");
+    for then in [Value::Null, off] {
+        let world = World::new(ServerKind::Paper, &shop);
+        world.put("plugins/b.jar", &jar("b1"));
+        waits(
+            &world,
+            json!([{ "kind": "plugin", "title": "B", "was": was, "then": then }]),
+        );
+        let choice = world.choose(Kind::Plugin, "a").await;
+        assert_eq!(ids(&choice), ["a1"], "{then}");
+        assert_eq!(turned_on(&choice), ["plugins/b.jar"], "{then}");
+        assert_eq!(choice.along, ["B"], "{then}");
+    }
+
+    // One that is off and waits to be turned on is there.
+    let world = World::new(ServerKind::Paper, &shop);
+    world.put("plugins/b.jar.disabled", &jar("b1"));
+    let off = thing("plugins/b.jar.disabled", "b1");
+    waits(
+        &world,
+        json!([{ "kind": "plugin", "title": "B", "was": off, "then": was }]),
+    );
+    let choice = world.choose(Kind::Plugin, "a").await;
+    assert_eq!((ids(&choice), turned_on(&choice)), (vec!["a1"], vec![]));
+
+    // And so is one that waits to be put in.
+    let world = World::new(ServerKind::Paper, &shop);
+    let mut new = thing("plugins/b.jar", "b1");
+    new["known"] = json!({ "size": 0, "modified": 0, "sha512": hex(&jar("b1")), "project": "b" });
+    waits(
+        &world,
+        json!([{ "kind": "plugin", "title": "B", "was": null, "then": new }]),
+    );
+    let choice = world.choose(Kind::Plugin, "a").await;
+    assert_eq!((ids(&choice), turned_on(&choice)), (vec!["a1"], vec![]));
+    assert!(choice.missing.is_empty(), "{choice:?}");
 }

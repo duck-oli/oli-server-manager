@@ -254,6 +254,14 @@ fn dialog_gone(model: &Entity<AppModel>, cx: &mut App) {
     model.update(cx, |_, cx| cx.notify());
 }
 
+/// How the form follows the rows of "더 보기".
+struct Follow {
+    /// Where the form was at the press.
+    from: Pixels,
+    /// When the first frame was drawn after it.
+    since: Option<Instant>,
+}
+
 pub struct AddServerPage {
     model: Entity<AppModel>,
     form: Entity<AddForm>,
@@ -264,8 +272,8 @@ pub struct AddServerPage {
     shown_name: String,
     memory: Option<MemoryField>,
     more: bool,
-    /// Since when "더 보기" opens, while it does: the form stays at its end.
-    follows_more: Option<Instant>,
+    /// While "더 보기" opens: the form stays at its end.
+    follows_more: Option<Follow>,
     /// How much of what is below the ways of adding a server has arrived.
     arrived: f32,
     builds_open: bool,
@@ -360,6 +368,38 @@ impl AddServerPage {
                 page.form.update(cx, |form, cx| form.set_memory(mb, cx));
             },
         );
+    }
+
+    /// Keeps the form at its end while "더 보기" opens, until the user scrolls.
+    fn follow_more(&mut self, cx: &mut Context<Self>) {
+        let Some(follow) = self.follows_more.take() else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        // The rows begin to open in the first frame, which can be late.
+        let since = follow.since.unwrap_or(now);
+        // A frame longer than they open, so that the last of it is followed.
+        if now - since > motion::ENTER + motion::QUICK {
+            return;
+        }
+        // Where the last frame left it: at its end, or before the first one
+        // where it was at the press.
+        let at = self.scroll.offset().y;
+        let left_at = match follow.since {
+            Some(_) => -self.scroll.max_offset().y,
+            None => follow.from,
+        };
+        if (at - left_at).abs() > Pixels::from(1.) {
+            return;
+        }
+        self.scroll.scroll_to_bottom();
+        // Without animations all of it is there.
+        if !cx.reduce_motion() {
+            self.follows_more = Some(Follow {
+                since: Some(since),
+                ..follow
+            });
+        }
     }
 
     /// Scrolls the form to the row the keyboard moved to.
@@ -681,7 +721,10 @@ impl AddServerPage {
                     page.update(cx, |page, cx| {
                         page.more = !page.more;
                         // What it holds is at the end of the form.
-                        page.follows_more = page.more.then(|| cx.background_executor().now());
+                        page.follows_more = page.more.then(|| Follow {
+                            from: page.scroll.offset().y,
+                            since: None,
+                        });
                         cx.notify();
                     });
                 }),
@@ -1261,20 +1304,7 @@ impl AddServerPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.follow_focus(window, cx);
-        if let Some(since) = self.follows_more {
-            let passed = cx.background_executor().now() - since;
-            // After the first frame it is at the end, unless the user scrolled.
-            let left = self.scroll.offset().y + self.scroll.max_offset().y;
-            if !passed.is_zero() && left > Pixels::from(1.) {
-                self.follows_more = None;
-            } else {
-                self.scroll.scroll_to_bottom();
-                // By now all of it is there.
-                if cx.reduce_motion() || passed >= motion::ENTER {
-                    self.follows_more = None;
-                }
-            }
-        }
+        self.follow_more(cx);
         let arrived = self.arrived;
         let form = self.form.read(cx);
         let mode = form.mode;

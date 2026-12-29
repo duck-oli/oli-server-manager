@@ -16,6 +16,7 @@ use mcsm_core::{
     Error,
     content::{
         Edit, From, Item, ItemId, Kind, Left, Looked, Told, Why,
+        facts::Facts,
         modrinth::{Found, Query, Sort},
         worlds::FolderId,
     },
@@ -476,6 +477,22 @@ fn what_another_needs_is_asked_about_before_it_is_turned_off(cx: &mut TestAppCon
     assert!(run.shows(cx, "Terralith를 뺄까요?"));
     run.answer(cx, "빼기");
     assert_eq!(run.changes().last().unwrap(), &["out Terralith"]);
+}
+
+#[gpui_kit::test]
+fn one_that_waits_to_be_turned_on_and_is_needed_is_asked_about(cx: &mut TestAppContext) {
+    let mut library = own("plugins/lib.jar", "Lib");
+    library.on = false;
+    library.needed_by = vec!["Needy".to_string()];
+    let backend = DemoBackend::content_mockup();
+    backend.set_content(OAK, vec![(Kind::Plugin, library)]);
+    let run = shown(cx, backend);
+    // It waits to be turned on, and is turned off again.
+    run.click(cx, "Lib 켜기");
+    assert!(!run.shows(cx, "Needy에 필요합니다."));
+    run.click(cx, "Lib 켜기");
+    assert!(run.shows(cx, "Needy에 필요합니다."));
+    assert_eq!(run.changes(), [["on Lib"]]);
 }
 
 #[gpui_kit::test]
@@ -1351,6 +1368,10 @@ fn looked(name: &str, kinds: Vec<Kind>) -> Looked {
         fits: true,
         page: None,
         curseforge: false,
+        sha512: None,
+        has_sha512: None,
+        facts: Facts::default(),
+        coming: None,
     }
 }
 
@@ -1484,18 +1505,153 @@ fn files_are_chosen_with_the_buttons_of_the_window(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_data_pack_that_is_a_folder_can_be_chosen_too(cx: &mut TestAppContext) {
+fn a_folder_is_not_taken_as_a_data_pack(cx: &mut TestAppContext) {
     let run = known_owner(cx);
     run.click(cx, "데이터팩");
     run.click(cx, "파일 넣기");
+    assert!(!run.has(cx, "폴더 고르기"));
+    run.answer(cx, "닫기");
+
     run.backend.set_folders(&["지형"]);
-    run.click(cx, "폴더 고르기");
-    cx.simulate_path_prompt_response(|options: &PathPromptOptions| {
-        assert!(options.directories && !options.files);
-        Some(vec![PathBuf::from(r"D:\받은 것\지형")])
+    drop_on(&run, cx, "데이터팩 목록", &["지형"]);
+    assert!(run.shows(cx, "지형: 모드, 플러그인, 데이터팩이 아닙니다."));
+    assert!(run.shows(cx, "jar나 zip 파일을 고르세요."));
+    assert!(run.changes().is_empty());
+    assert_eq!(run.count_of(|call| matches!(call, Call::LookAt(..))), 0);
+}
+
+/// What a jar of a plugin that calls itself `called` is taken for.
+fn plugin_called(name: &str, called: &str) -> Looked {
+    Looked {
+        title: called.to_string(),
+        facts: Facts {
+            name: Some(called.to_string()),
+            ..Facts::default()
+        },
+        ..looked(name, vec![Kind::Plugin])
+    }
+}
+
+#[gpui_kit::test]
+fn of_two_files_of_one_plugin_the_later_is_asked_about_as_one_that_replaces(
+    cx: &mut TestAppContext,
+) {
+    for replaces in [true, false] {
+        let run = known_owner(cx);
+        run.backend
+            .set_looked("v1.jar", plugin_called("v1.jar", "Vein"));
+        run.backend
+            .set_looked("v2.jar", plugin_called("v2.jar", "vein"));
+        drop_on(&run, cx, "플러그인 목록", &["v1.jar", "v2.jar"]);
+        assert!(run.shows(cx, "Vein을 바꿀까요?"));
+        run.answer(cx, if replaces { "바꾸기" } else { "취소" });
+        let put = if replaces { "put v2.jar" } else { "put v1.jar" };
+        assert_eq!(run.changes(), [[put]], "replaces: {replaces}");
+    }
+}
+
+#[gpui_kit::test]
+fn one_that_waits_to_be_put_in_is_asked_about_as_one_that_is_there(cx: &mut TestAppContext) {
+    for replaces in [true, false] {
+        let run = known_owner(cx);
+        let coming = Looked {
+            coming: Some("a.jar".to_string()),
+            ..looked("b.jar", vec![Kind::Plugin])
+        };
+        run.backend.set_looked("b.jar", coming);
+        drop_on(&run, cx, "플러그인 목록", &["b.jar"]);
+        assert!(run.shows(cx, "a.jar를 바꿀까요?"));
+        run.answer(cx, if replaces { "바꾸기" } else { "취소" });
+        assert_eq!(run.changes().len(), usize::from(replaces));
+    }
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_another_by_then_is_looked_at_anew(cx: &mut TestAppContext) {
+    // Once, and not for ever where it is another again.
+    for again in [false, true] {
+        let run = known_owner(cx);
+        let changed = || Error::Changed {
+            name: "new.jar".to_string(),
+        };
+        run.backend.fail_content_change(changed());
+        if again {
+            run.backend.fail_content_change(changed());
+        }
+        drop_on(&run, cx, "플러그인 목록", &["new.jar"]);
+        assert_eq!(run.changes(), [["put new.jar"], ["put new.jar"]]);
+        assert_eq!(run.count_of(|call| matches!(call, Call::LookAt(..))), 2);
+        assert_eq!(run.shows(cx, "넣지 못했습니다"), again, "again: {again}");
+    }
+}
+
+/// A server that is off, so that what is asked for is done or left at once.
+fn stopped(cx: &mut TestAppContext) -> Run {
+    let backend = DemoBackend::content_mockup();
+    backend.set_warned(OAK);
+    backend.set_state(OAK, RunState::Stopped);
+    shown(cx, backend)
+}
+
+/// The next change leaves these, which are told of by name.
+fn leave(run: &Run, names: &[&str]) {
+    let left = names.iter().map(|name| Left {
+        title: name.to_string(),
+        why: Why::NoRecycleBin,
     });
-    cx.run_until_parked();
-    assert_eq!(run.changes(), [["put 지형"]]);
+    let at = names
+        .iter()
+        .map(|name| ItemId::stand_in(&format!("plugins/{name}")));
+    run.backend
+        .leave_of_content_change(left.collect(), at.collect());
+}
+
+#[gpui_kit::test]
+fn what_was_left_is_not_told_as_done(cx: &mut TestAppContext) {
+    // All of it, and then one of two.
+    let run = stopped(cx);
+    leave(&run, &["new.jar"]);
+    drop_on(&run, cx, "플러그인 목록", &["new.jar"]);
+    assert!(run.shows(cx, "이 드라이브에는 휴지통이 없습니다."));
+    assert!(!run.shows(cx, "new를 넣었습니다"));
+    assert!(!run.has(cx, "되돌리기"));
+
+    let run = stopped(cx);
+    leave(&run, &["b.jar"]);
+    drop_on(&run, cx, "플러그인 목록", &["a.jar", "b.jar"]);
+    assert!(run.shows(cx, "a를 넣었습니다"));
+    assert!(run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn what_could_not_be_taken_out_is_not_told_as_taken_out(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    let at = ItemId::stand_in("plugins/worldedit-7.4.0.jar");
+    let left = Left {
+        title: "WorldEdit".to_string(),
+        why: Why::NoRecycleBin,
+    };
+    run.backend.leave_of_content_change(vec![left], vec![at]);
+    run.click(cx, "WorldEdit 메뉴");
+    run.click(cx, "빼기");
+    assert_eq!(run.changes(), [["out WorldEdit"]]);
+    assert!(!run.shows(cx, "WorldEdit를 휴지통으로 보냈습니다"));
+    assert!(!run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_came_and_was_left_stays_among_what_was_found(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, "플러그인 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar"]);
+    leave(&run, &["a.jar"]);
+    run.click(cx, "a.jar 넣기");
+    assert_eq!(run.changes(), [["put a.jar"]]);
+    run.answer(cx, "닫기");
+    assert!(run.has(cx, "a.jar 넣기"));
+    assert!(!run.has(cx, "되돌리기"));
 }
 
 #[gpui_kit::test]

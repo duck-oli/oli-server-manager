@@ -2289,7 +2289,8 @@ impl Backend for CoreBackend {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
             open_anew(&files, &id);
-            contents.forget(&id);
+            // Its folder stays, and may be added again.
+            contents.unlist(&id);
             Ok(())
         })
     }
@@ -5112,6 +5113,27 @@ mod tests {
         let now = names();
         assert!(now.contains(&"two.txt".to_string()), "{now:?}");
         assert!(!now.contains(&"one.txt".to_string()), "{now:?}");
+    }
+
+    #[test]
+    fn what_is_noted_of_the_contents_stays_off_the_list_and_goes_to_the_bin() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        let content = backend.ctx.paths.state.join("content");
+        std::fs::create_dir_all(&content).unwrap();
+        let record = content.join("a.json");
+        std::fs::write(&record, "{}").unwrap();
+        gpui_kit::block_on(backend.forget("a")).unwrap();
+        assert!(record.is_file());
+
+        // A folder that is gone is only unlisted: nothing goes to the Recycle
+        // Bin of this PC.
+        std::fs::remove_file(dir.join("server.json")).unwrap();
+        add(&backend, &dir, "a");
+        std::fs::remove_dir_all(&dir).unwrap();
+        gpui_kit::block_on(backend.trash("a")).unwrap();
+        assert!(!record.exists());
     }
 
     #[test]
