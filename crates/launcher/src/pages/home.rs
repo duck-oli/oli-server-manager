@@ -7,7 +7,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     base::Button, div, prelude::FluentBuilder as _,
 };
-use mcsm_core::update::LAUNCHER_RELEASES;
+use mcsm_core::update::LAUNCHER_SETUP;
 use mcsm_link::Who;
 use mcsm_ui::{
     BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, clearing,
@@ -313,7 +313,7 @@ impl Shell {
                 let desk = shell.launcher.read(cx).desk().clone();
                 match act {
                     line::Act::AddLink => shell.ask_link(window, cx),
-                    line::Act::GetSetup => cx.open_url(LAUNCHER_RELEASES),
+                    line::Act::GetSetup => cx.open_url(LAUNCHER_SETUP),
                     line::Act::Again => desk.reach_again(host),
                     line::Act::Update | line::Act::UpdateAgain => desk.update(),
                     line::Act::StopUpdate => desk.stop_update(),

@@ -688,10 +688,12 @@ fn home_without_a_server_has_the_way_on_from_each_failure(cx: &mut TestAppContex
     let run = launch(cx, "none-cannotupdate");
     assert!(run.shows(cx, "런처를 다시 설치해야 합니다"));
     run.click(cx, "설치 파일 받기");
-    assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
+    assert_eq!(cx.opened_url().as_deref(), Some(SETUP));
 }
 
-const RELEASES: &str = "https://github.com/duck-oli/oli-launcher/releases";
+/// The setup itself, and no page of releases to choose from.
+const SETUP: &str =
+    "https://github.com/duck-oli/oli-launcher/releases/latest/download/oli-launcher-setup.exe";
 
 #[gpui_kit::test]
 fn home_says_why_each_server_is_not_reached(cx: &mut TestAppContext) {
@@ -713,7 +715,7 @@ fn home_says_why_each_server_is_not_reached(cx: &mut TestAppContext) {
 fn a_launcher_that_cannot_update_itself_leads_to_its_setup(cx: &mut TestAppContext) {
     let run = launch(cx, "cannotupdate");
     run.click(cx, "설치 파일 받기");
-    assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
+    assert_eq!(cx.opened_url().as_deref(), Some(SETUP));
     run.click_id(cx, "settings");
     assert!(run.shows(cx, "런처를 다시 설치해야 합니다"));
     assert!(run.shows(cx, "설치 파일 받기"));

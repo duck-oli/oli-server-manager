@@ -9,7 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::update::LAUNCHER_RELEASES;
+use mcsm_core::update::LAUNCHER_SETUP;
 use mcsm_link::Place;
 use mcsm_ui::{
     BtnStyle, Dot, IconName, Rise as _, TabItem, arriving_in, button, card, dialog, focus_mark,
@@ -368,7 +368,7 @@ impl Shell {
                 toast("기록을 복사했습니다. 서버 주인에게 보내 주세요").show(window, cx);
             }),
             Act::ShowLog => self.read_log(id, act, window, cx, show_log),
-            Act::GetSetup => cx.open_url(LAUNCHER_RELEASES),
+            Act::GetSetup => cx.open_url(LAUNCHER_SETUP),
             Act::ChangeFolder => {
                 // Where it is told why a folder cannot be the one.
                 self.launcher
