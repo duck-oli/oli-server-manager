@@ -9,16 +9,17 @@ use std::{
 
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, InputEvent as _,
-    InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, Rgba, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, TestAppContext, TestSupportExt as _, Window,
+    InteractiveElement as _, IntoElement, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Rgba, ScrollDelta,
+    ScrollEvent, ScrollHandle, StatefulInteractiveElement as _, Styled as _, TestAppContext,
+    TestSupportExt as _, Window,
     base::Root,
     div, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, Rise as _, Surface, TabItem, arriving, button, context_menu, dialog, glide,
-    menu_entry, newcomers, popover, reveal, segmented, select, tabs, toast,
+    BtnStyle, IconName, Rise as _, Surface, TabItem, arriving, arriving_in, button, context_menu,
+    dialog, glide, menu_entry, newcomers, popover, reveal, segmented, select, tabs, toast,
     tokens::{color, motion, size as sizes},
 };
 
@@ -539,18 +540,12 @@ fn a_dialog_comes_up_to_the_place_it_has_without_animations(cx: &mut TestAppCont
     assert_eq!(coming, stands + sizes::ARRIVE);
     assert!(!stage.moves(cx));
 
-    // It can be answered on its way, and goes quicker than it came.
+    // It goes at once, also if it is answered on its way.
     stage.click(cx, "dialog-cancel");
-    stage.wait(cx, HALF);
-    assert!(stage.there(cx, "dialog-title"));
-    stage.wait(cx, HALF);
-    stage.step(cx, |window, _| window.refresh());
     assert!(!stage.there(cx, "dialog-title"));
-
     show(cx);
+    stage.wait(cx, HALF);
     stage.click(cx, "dialog-cancel");
-    stage.wait(cx, motion::LEAVE);
-    stage.step(cx, |window, _| window.refresh());
     assert!(!stage.there(cx, "dialog-title"));
 
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -632,4 +627,238 @@ fn a_closed_part_and_a_mark_give_a_list_nothing_to_scroll_to(cx: &mut TestAppCon
     });
     let max = stage.step(cx, |_, _| scroll.max_offset());
     assert_eq!(max, point(px(0.), px(0.)));
+}
+
+/// Whether the control `id` has the focus.
+fn focused(stage: &Stage, cx: &mut TestAppContext, id: &'static str) -> bool {
+    stage.step(cx, |window, _| {
+        window.try_find(id).and_then(|found| found.focused()) == Some(true)
+    })
+}
+
+#[gpui_kit::test]
+fn the_keyboard_is_out_of_a_part_from_the_first_frame_it_goes_in(cx: &mut TestAppContext) {
+    let shown = Rc::new(Cell::new(false));
+    let (inside, told_inside) = counted();
+    let (below, told_below) = counted();
+    let stage = open(cx, {
+        let shown = shown.clone();
+        move |_, _| {
+            let part = |id: &'static str, name: &'static str| {
+                let told = told_inside.clone();
+                reveal(id, shown.get().then_some(()), move |(), _, _| {
+                    button(name, name, BtnStyle::Secondary)
+                        .on_click(move |_, _, _| told.set(told.get() + 1))
+                })
+            };
+            let (parts, below) = ([part("a", "in-a"), part("b", "in-b")], told_below.clone());
+            div()
+                .child(button("opener", "열기", BtnStyle::Secondary))
+                .children(parts)
+                .child(
+                    button("below", "아래", BtnStyle::Secondary)
+                        .on_click(move |_, _, _| below.set(below.get() + 1)),
+                )
+        }
+    });
+    let press = |cx: &mut TestAppContext, key: &'static str| {
+        stage.step(cx, move |window, cx| window.press(key, cx));
+    };
+    press(cx, "tab");
+    assert!(focused(&stage, cx, "opener"));
+    shown.set(true);
+    stage.step(cx, |window, _| window.refresh());
+    stage.wait(cx, motion::ENTER);
+    press(cx, "tab");
+    press(cx, "tab");
+    assert!(focused(&stage, cx, "in-b"), "past what goes with it");
+
+    shown.set(false);
+    let at_once = cx.update_window(stage.window, |_, window, cx| {
+        window.refresh();
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.try_find("in-b").map(|found| found.focused())
+    });
+    assert_eq!(
+        at_once.unwrap(),
+        Some(Some(false)),
+        "seen, without the focus"
+    );
+    assert!(focused(&stage, cx, "opener"));
+    // No frame is waited for between the keys.
+    cx.update_window(stage.window, |_, window, cx| {
+        window.press("tab", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert_eq!((inside.get(), below.get()), (0, 1));
+    assert!(stage.there(cx, "in-b"), "it is still going");
+    cx.update_window(stage.window, |_, window, cx| {
+        let shift = |modifiers| ModifiersChangedEvent {
+            modifiers,
+            ..Default::default()
+        };
+        window.dispatch_event(shift(Modifiers::shift()).to_platform_input(), cx);
+        window.press("shift-tab", cx);
+        window.dispatch_event(shift(Modifiers::none()).to_platform_input(), cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert_eq!((inside.get(), below.get()), (0, 1));
+    assert!(focused(&stage, cx, "opener"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_is_out_of_a_popup_and_a_notice_that_go(cx: &mut TestAppContext) {
+    let (inside, told_inside) = counted();
+    let (after, told_after) = counted();
+    let stage = open(cx, move |_, _| {
+        let (inside, after) = (told_inside.clone(), told_after.clone());
+        div()
+            .child(popover(
+                "popup",
+                button("open", "열기", BtnStyle::Secondary),
+                move |_, _| {
+                    let inside = inside.clone();
+                    button("in-popup", "안", BtnStyle::Secondary)
+                        .on_click(move |_, _, _| inside.set(inside.get() + 1))
+                },
+            ))
+            .child(
+                button("after", "다음", BtnStyle::Secondary)
+                    .on_click(move |_, _, _| after.set(after.get() + 1)),
+            )
+    });
+    let keys = |cx: &mut TestAppContext, keys: &'static [&'static str]| {
+        cx.update_window(stage.window, |_, window, cx| {
+            keys.iter().for_each(|key| window.press(key, cx));
+        })
+        .unwrap();
+    };
+    stage.click(cx, "open");
+    stage.wait(cx, motion::ENTER);
+    keys(cx, &["tab", "escape", "tab", "enter"]);
+    assert!(stage.there(cx, "in-popup"), "it is still going");
+    assert_eq!((inside.get(), after.get()), (0, 1));
+    stage.wait(cx, motion::LEAVE);
+
+    let (undone, told) = counted();
+    stage.step(cx, move |window, cx| {
+        toast("지웠습니다")
+            .action("되돌리기", move |_, _| told.set(told.get() + 1))
+            .show(window, cx);
+    });
+    stage.wait(cx, motion::ENTER);
+    keys(cx, &["tab"]);
+    assert!(focused(&stage, cx, "toast-action"));
+    keys(cx, &["enter", "enter", "tab", "enter"]);
+    assert!(stage.there(cx, "toast"), "it is still going");
+    assert_eq!(undone.get(), 1);
+    assert!(!focused(&stage, cx, "toast-action"));
+}
+
+#[gpui_kit::test]
+fn what_was_under_a_dialog_can_be_pressed_and_scrolled_once_it_is_closed(cx: &mut TestAppContext) {
+    let (under, told) = counted();
+    let stage = open(cx, move |_, _| {
+        let (pressed, turned) = (told.clone(), told.clone());
+        div()
+            .id("under")
+            .size_full()
+            .on_click(move |_, _, _| pressed.set(pressed.get() + 1))
+            .on_scroll(move |_, _, _| turned.set(turned.get() + 10))
+    });
+    for on_its_way in [false, true] {
+        under.set(0);
+        stage.step(cx, |window, cx| {
+            dialog("물음").text("정말요?").open(window, cx);
+        });
+        if !on_its_way {
+            stage.wait(cx, motion::ENTER);
+        }
+        let at = stage.bounds(cx, "dialog-title").center();
+        stage.click(cx, "dialog-cancel");
+        stage.press_at(cx, at);
+        stage.step(cx, |window, cx| {
+            let turned = ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                ..Default::default()
+            };
+            window.dispatch_event(turned.to_platform_input(), cx);
+        });
+        assert_eq!(under.get(), 11);
+    }
+}
+
+#[gpui_kit::test]
+fn a_menu_that_is_opened_again_takes_the_place_of_the_one_that_goes(cx: &mut TestAppContext) {
+    let stage = open(cx, |_, _| div());
+    let show = |cx: &mut TestAppContext| {
+        stage.step(cx, |window, cx| {
+            context_menu("메뉴")
+                .entry(menu_entry("one", "하나", IconName::Copy, |_, _| ()))
+                .open(point(px(100.), px(100.)), window, cx);
+        });
+    };
+    show(cx);
+    stage.wait(cx, motion::ENTER);
+    show(cx);
+    stage.wait(cx, HALF);
+    // Whatever of it is to be seen yet.
+    let menus = stage.step(cx, |window, _| {
+        let width = sizes::CONTEXT_MENU * window.scale_factor();
+        let quads = window.painted_quads();
+        let mut menus: Vec<_> = quads.iter().map(|quad| quad.bounds).collect();
+        menus.retain(|bounds| (bounds.size.width.0 - f32::from(width)).abs() < 1.);
+        menus.dedup();
+        menus.len()
+    });
+    assert_eq!(menus, 1);
+}
+
+#[gpui_kit::test]
+fn a_tab_arrives_and_stands_when_the_page_around_it_is_another(cx: &mut TestAppContext) {
+    let at = Rc::new(Cell::new(("a", 0)));
+    let seen = Rc::new(Cell::new(1.));
+    let stage = open(cx, {
+        let (at, seen) = (at.clone(), seen.clone());
+        move |window, cx| {
+            let (of, tab) = at.get();
+            seen.set(arriving_in("tab", of, tab, window, cx));
+            div()
+        }
+    });
+    let to = |cx: &mut TestAppContext, now| {
+        at.set(now);
+        stage.step(cx, |window, _| window.refresh());
+        seen.get()
+    };
+    assert_eq!(to(cx, ("a", 1)), 0., "another tab");
+    assert_eq!(to(cx, ("b", 0)), 1., "another page, on the way");
+    assert_eq!(to(cx, ("b", 1)), 0.);
+}
+
+#[gpui_kit::test]
+fn what_was_ended_by_turning_animations_off_does_not_go_on(cx: &mut TestAppContext) {
+    let page = Rc::new(Cell::new(0));
+    let seen = Rc::new(Cell::new((1., 1.)));
+    let stage = open(cx, {
+        let (page, seen) = (page.clone(), seen.clone());
+        move |window, cx| {
+            let part = arriving("page", page.get(), window, cx);
+            let lines = newcomers("list", "a", 0..=page.get(), window, cx);
+            seen.set((part, lines[&page.get()]));
+            div()
+        }
+    });
+    page.set(1);
+    stage.step(cx, |window, _| window.refresh());
+    assert_eq!(seen.get(), (0., 0.));
+    for off in [true, false] {
+        cx.update(|cx| cx.set_reduce_motion(off));
+        stage.step(cx, |window, _| window.refresh());
+        assert_eq!(seen.get(), (1., 1.));
+    }
 }

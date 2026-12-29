@@ -21,7 +21,7 @@ use mcsm_ui::{
     BtnStyle, IconName, RingState, button as ui_button, coming_or_going, focus_mark, icon,
     icon_button, keyed_focus, progress_bar, progress_ring,
     tokens::{self, StyledText as _, color, radius, size, text},
-    untouched,
+    usable,
 };
 
 use crate::{
@@ -506,10 +506,11 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
                 })
                 .children(entries),
         );
+    let panel = usable("downloads", open, panel, window, cx).into_any_element();
+    // What it was over can be pressed as soon as it goes.
     if open {
-        vec![backdrop, panel.into_any_element()]
+        vec![backdrop, panel]
     } else {
-        // What it was over can be pressed already.
-        vec![untouched(panel).into_any_element()]
+        vec![panel]
     }
 }

@@ -25,8 +25,8 @@ pub(crate) fn apply(cx: &mut App) {
         // Whether there is more is seen without scrolling.
         theme.scrollbar_mode = ScrollbarMode::Always;
         theme.motion.duration_fast = motion::QUICK;
-        // Of a dialog, which takes its longer time to come for itself.
-        theme.motion.duration_normal = motion::LEAVE;
+        // Of a dialog, which comes with it and goes at once.
+        theme.motion.duration_normal = motion::ENTER;
         theme.motion.duration_slow = motion::QUICK;
         theme.motion.easing_enter = crate::motion::slowing();
         // The kit has a dialog come down; ours comes up.

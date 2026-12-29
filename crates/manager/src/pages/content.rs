@@ -34,8 +34,8 @@ use mcsm_core::{
     web_files,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, Reveal, Rise as _, TabItem, ToastId, arriving, button, card, close_toast,
-    context_menu,
+    BtnStyle, IconName, Reveal, Rise as _, TabItem, ToastId, arriving_in, button, card,
+    close_toast, context_menu,
     controls::Btn,
     dialog, focus_mark, icon_button, keyed_focus, layer_open, menu_entry, reveal, switch,
     tabs as tab_row, toast,
@@ -1143,6 +1143,7 @@ impl ContentPage {
                 page.notice_card(id, words, action)
             })
         })
+        .came_by_itself()
     }
 
     fn waiting_card(&self, cx: &mut Context<Self>) -> Reveal<String> {
@@ -1605,8 +1606,8 @@ impl ContentPage {
     /// The tabs and the list of the one in front.
     fn lists_view(&self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let kind = text::kind_of_tab(tab);
-        let shown = (self.server.clone(), text::tab_name(tab));
-        let arrived = arriving("content-tab", shown, window, cx);
+        let (server, name) = (self.server.clone(), text::tab_name(tab));
+        let arrived = arriving_in("content-tab", server, name, window, cx);
         let updates = kind.map(|_| self.updates_card(cx));
         let list = match kind {
             Some(kind) => self.list(kind, window, cx),
@@ -1641,7 +1642,8 @@ impl Render for ContentPage {
         let Some(tab) = self.tab(cx) else {
             return div().into_any_element();
         };
-        let arrived = arriving("content-finds", self.finding.is_some(), window, cx);
+        let (server, finds) = (self.server.clone(), self.finding.is_some());
+        let arrived = arriving_in("content-finds", server, finds, window, cx);
         let shown = match self.finding_view(window, cx) {
             Some(finding) => finding,
             None => self.lists_view(tab, window, cx),

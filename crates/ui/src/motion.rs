@@ -11,10 +11,10 @@
 use std::{cell::Cell, collections::HashMap, hash::Hash, rc::Rc, time::Instant};
 
 use gpui_kit::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, Div, Element, ElementId, Entity,
-    FocusHandle, GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement,
-    LayoutId, ParentElement as _, Pixels, Point, Position, RenderOnce, Rgba, SharedString,
-    Stateful, Style, Styled, Window, anchored,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, Element, ElementId, Entity,
+    FocusHandle, Global, GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement,
+    LayoutId, ParentElement as _, Pixels, Point, Position, RenderOnce, Rgba, SharedString, Style,
+    Styled, WeakFocusHandle, Window, anchored,
     base::{
         Easing, ElementExt as _, TOP_PRIORITY, Transition, TransitionState,
         motion::Interpolate as _, transition,
@@ -123,10 +123,13 @@ pub fn arriving<K: PartialEq + Clone + 'static>(
         what: what.clone(),
         since: None,
     });
-    // Without animations it is over at once, also if they are turned on now.
+    // Without animations it is over at once, and for good: also if they are
+    // turned on again now.
     let now = (!cx.reduce_motion()).then(|| cx.background_executor().now());
     if state.read(cx).what != what {
         state.update(cx, |state, _| *state = Arrived { what, since: now });
+    } else if now.is_none() {
+        state.update(cx, |state, _| state.since = None);
     }
     let since = state.read(cx).since;
     since.map_or(1., |since| way(since, window, cx))
@@ -164,6 +167,7 @@ pub fn newcomers<K: Eq + Hash + Clone + 'static>(
         let mut since: HashMap<K, Option<Instant>> = HashMap::new();
         for key in keys {
             let came = listed.since.get(&key).copied();
+            let came = came.map(|came| came.filter(|_| now.is_some()));
             let came = came.unwrap_or(now.filter(|_| !stands));
             since.insert(key, came);
         }
@@ -177,6 +181,142 @@ pub fn newcomers<K: Eq + Hash + Clone + 'static>(
         .collect()
 }
 
+/// The same inside of a page of `of`, such as a server: with another one the
+/// page around it arrives, so this stands.
+pub fn arriving_in<O, K>(
+    id: impl Into<ElementId>,
+    of: O,
+    what: K,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32
+where
+    O: PartialEq + 'static,
+    K: PartialEq + Clone + 'static,
+{
+    let id = id.into();
+    let kept = window.use_keyed_state((id.clone(), "of"), cx, |_, _| (None::<O>, 0usize));
+    let turn = kept.update(cx, |(before, turn), _| {
+        if before.as_ref() != Some(&of) {
+            (*before, *turn) = (Some(of), *turn + 1);
+        }
+        *turn
+    });
+    arriving((id, turn.to_string()), what, window, cx)
+}
+
+// The keyboard in what goes
+
+/// The parts of the screen that are not there any more, whether or not they are
+/// still seen.
+#[derive(Default)]
+struct Gone(Vec<WeakFocusHandle>);
+
+impl Global for Gone {}
+
+/// Keeps the keyboard out of a part of the screen from the first frame that it
+/// goes in. What is painted is in the order of Tab, so Tab is sent on from
+/// there before the next key is heard.
+pub(crate) struct Keys {
+    part: FocusHandle,
+    /// What had the focus when it opened, which is what opened it.
+    before: Option<WeakFocusHandle>,
+    gone: bool,
+}
+
+impl Keys {
+    pub(crate) fn new(cx: &App) -> Keys {
+        Keys {
+            part: cx.focus_handle(),
+            before: None,
+            gone: false,
+        }
+    }
+
+    /// To be asked whenever the part is drawn, and in the frame after it.
+    pub(crate) fn follow(&mut self, there: bool, window: &mut Window, cx: &mut App) {
+        let inside = self.part.contains_focused(window, cx);
+        if there {
+            if std::mem::take(&mut self.gone) {
+                let part = self.part.downgrade();
+                cx.default_global::<Gone>().0.retain(|gone| *gone != part);
+                self.before = window.focused(cx).map(|focus| focus.downgrade());
+            }
+            return;
+        }
+        let first = !std::mem::replace(&mut self.gone, true);
+        if first {
+            let gone = &mut cx.default_global::<Gone>().0;
+            gone.retain(|gone| gone.upgrade().is_some());
+            gone.push(self.part.downgrade());
+        }
+        if !inside {
+            return;
+        }
+        let back = first || window.modifiers().shift;
+        if first {
+            let before = self.before.take().and_then(|before| before.upgrade());
+            match before.filter(|before| before.is_rendered(window)) {
+                Some(before) => before.focus(window, cx),
+                // The page or the dialog hears of it and says where to.
+                None => window.blur(cx),
+            }
+        }
+        // Several can go at once.
+        let mut passed = Vec::new();
+        while is_in_what_goes(window, cx) {
+            let at = window.focused(cx);
+            if passed.contains(&at) {
+                window.blur(cx);
+                break;
+            }
+            passed.push(at);
+            if back {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+        }
+        // What was drawn before this does not show it yet.
+        window.defer(cx, |window, _| window.refresh());
+    }
+}
+
+fn is_in_what_goes(window: &Window, cx: &App) -> bool {
+    let gone = cx.try_global::<Gone>();
+    gone.is_some_and(|gone| {
+        let mut parts = gone.0.iter().filter_map(WeakFocusHandle::upgrade);
+        parts.any(|part| part.contains_focused(window, cx))
+    })
+}
+
+/// `child`, a part of the screen that is still seen for a moment when it is not
+/// `there` any more: then the mouse goes through it, no key reaches it, and the
+/// focus goes to what opened it.
+pub fn usable(
+    id: impl Into<ElementId>,
+    there: bool,
+    child: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    // It is kept from when it opens.
+    let keys = window.use_keyed_state((id.into(), "keys"), cx, |_, cx| Keys {
+        gone: true,
+        ..Keys::new(cx)
+    });
+    let part = keys.update(cx, |keys, cx| {
+        keys.follow(there, window, cx);
+        keys.part.clone()
+    });
+    Part {
+        child: child.into_any_element(),
+        cut: false,
+        untouched: !there,
+        part,
+    }
+}
+
 // A part of a column that comes and goes
 
 /// What a [`Reveal`] keeps from frame to frame.
@@ -184,7 +324,7 @@ struct Kept<T> {
     /// What it showed last, which it goes on showing while it closes.
     last: Option<T>,
     height: Rc<Cell<Pixels>>,
-    leaving: FocusHandle,
+    keys: Keys,
 }
 
 type Build<T> = Box<dyn FnOnce(T, &mut Window, &mut App) -> AnyElement>;
@@ -195,6 +335,9 @@ pub struct Reveal<T: Clone + 'static> {
     shown: Option<T>,
     build: Build<T>,
     gap: Pixels,
+    /// Whether it is seen going.
+    closes: bool,
+    came_by_itself: bool,
 }
 
 /// A part of a column that is there because of a choice, or not: its height
@@ -215,23 +358,34 @@ pub fn reveal<T: Clone + 'static, E: IntoElement>(
         shown,
         build: Box::new(move |shown, window, cx| build(shown, window, cx).into_any_element()),
         gap: Pixels::ZERO,
+        closes: true,
+        came_by_itself: false,
     }
 }
 
 /// [`reveal`] for a part that is drawn already, and cannot be drawn once more
-/// when it is over: its place closes without it.
+/// when it is over: it opens, and goes at once.
 pub fn reveal_drawn(id: impl Into<ElementId>, part: Option<impl IntoElement>) -> Reveal<()> {
     let part = part.map(IntoElement::into_any_element);
     let shown = part.is_some().then_some(());
-    reveal(id, shown, move |(), _, _| {
+    let mut part = reveal(id, shown, move |(), _, _| {
         part.unwrap_or_else(|| gpui_kit::Empty.into_any_element())
-    })
+    });
+    part.closes = false;
+    part
 }
 
 impl<T: Clone + 'static> Reveal<T> {
     /// The gap of the column it stands in, which opens and closes with it.
     pub fn gap(mut self, gap: Pixels) -> Self {
         self.gap = gap;
+        self
+    }
+
+    /// Nothing opened it, so a focus in it is lost when it goes: for a page that
+    /// says itself where such a focus is to go.
+    pub fn came_by_itself(mut self) -> Self {
+        self.came_by_itself = true;
         self
     }
 }
@@ -243,14 +397,22 @@ impl<T: Clone + 'static> RenderOnce for Reveal<T> {
         let kept = window.use_keyed_state((self.id.clone(), "kept"), cx, |_, cx| Kept {
             last: None,
             height: Rc::default(),
-            leaving: cx.focus_handle(),
+            keys: Keys::new(cx),
         });
-        let gone = !open && part <= 0.;
-        let (last, height, leaving) = kept.update(cx, |kept, _| {
+        let gone = !open && (part <= 0. || !self.closes);
+        let (last, height, keys) = kept.update(cx, |kept, cx| {
+            kept.keys.follow(open, window, cx);
+            if self.came_by_itself {
+                kept.keys.before = None;
+            }
             if open || gone {
                 kept.last = self.shown;
             }
-            (kept.last.clone(), kept.height.clone(), kept.leaving.clone())
+            (
+                kept.last.clone(),
+                kept.height.clone(),
+                kept.keys.part.clone(),
+            )
         });
         let Some(last) = last else {
             // Out of the column, so that it has no gap, but inside of its
@@ -285,30 +447,15 @@ impl<T: Clone + 'static> RenderOnce for Reveal<T> {
                     .mb(-self.gap * (1. - part))
                     .opacity(part)
             })
-            .when(!open, |this| unfocused(this, &leaving, window, cx))
             .child(inside);
         Part {
             child: part.into_any_element(),
             cut: !still,
             untouched: !open,
+            part: keys,
         }
         .into_any_element()
     }
-}
-
-/// `part` of the screen as it is while it goes: it takes no key and keeps no
-/// focus, which would be lost with it, as it is without animations.
-pub(crate) fn unfocused(
-    part: Stateful<Div>,
-    leaving: &FocusHandle,
-    window: &mut Window,
-    cx: &mut App,
-) -> Stateful<Div> {
-    if leaving.contains_focused(window, cx) {
-        window.blur(cx);
-    }
-    part.track_focus(leaving)
-        .capture_key_down(|_, _, cx| cx.stop_propagation())
 }
 
 /// Its child, cut above and below at its own edges, but not at its sides, where
@@ -317,6 +464,8 @@ struct Part {
     child: AnyElement,
     cut: bool,
     untouched: bool,
+    /// By which the focus is found in it, see [`Keys`].
+    part: FocusHandle,
 }
 
 impl Part {
@@ -360,6 +509,7 @@ impl Element for Part {
         window: &mut Window,
         cx: &mut App,
     ) {
+        window.set_focus_handle(&self.part, cx);
         // Where the mouse meets something is noted here together with what it
         // is cut to. Painting has a mask of its own.
         let mask = match self.untouched {
@@ -658,7 +808,7 @@ struct Passed {
     seen: TransitionState<f32>,
     /// Its place, once it stands.
     at: Rc<Cell<Bounds<Pixels>>>,
-    leaving: FocusHandle,
+    keys: Keys,
 }
 
 pub(crate) fn passing(
@@ -672,7 +822,7 @@ pub(crate) fn passing(
         kept: window.use_keyed_state((id.into(), "passed"), cx, |_, cx| Passed {
             seen: TransitionState::default(),
             at: Rc::default(),
-            leaving: cx.focus_handle(),
+            keys: Keys::new(cx),
         }),
         panel: Rc::new(Cell::new(Some(panel))),
         from,
@@ -686,17 +836,24 @@ impl Passing {
         let Some(panel) = self.panel.take() else {
             return gpui_kit::Empty.into_any_element();
         };
-        let (seen, at) = {
-            let kept = self.kept.read(cx);
-            (kept.seen.clone(), kept.at.clone())
-        };
+        let (seen, at, keys) = self.kept.update(cx, |kept, cx| {
+            kept.keys.follow(true, window, cx);
+            let part = kept.keys.part.clone();
+            (kept.seen.clone(), kept.at.clone(), part)
+        });
         let part = seen.sample(1., coming(true), window, cx).value;
         let away = point(Pixels::ZERO, self.from * (1. - part));
-        div()
+        let panel = div()
             .risen(part, self.from)
             .on_prepaint(move |bounds, _, _| at.set(bounds - away))
-            .child(panel(window, cx))
-            .into_any_element()
+            .child(panel(window, cx));
+        Part {
+            child: panel.into_any_element(),
+            cut: false,
+            untouched: false,
+            part: keys,
+        }
+        .into_any_element()
     }
 
     /// Goes around the button, whose place it leaves as it is.
@@ -718,18 +875,26 @@ impl RenderOnce for AroundTrigger {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // The kit has drawn it by now if it is open.
         let going = self.passing.panel.take().and_then(|panel| {
-            let (seen, at, leaving) = {
-                let kept = self.passing.kept.read(cx);
-                (kept.seen.clone(), kept.at.get(), kept.leaving.clone())
-            };
+            let (seen, at, keys) = self.passing.kept.update(cx, |kept, cx| {
+                kept.keys.follow(false, window, cx);
+                let part = kept.keys.part.clone();
+                (kept.seen.clone(), kept.at.get(), part)
+            });
             let part = seen.sample(0., coming(false), window, cx).value;
             (part > 0.).then(|| {
-                let panel = unfocused(div().id("passing"), &leaving, window, cx)
+                let panel = div()
+                    .id("passing")
                     .w(at.size.width)
                     .h(at.size.height)
                     .risen(part, self.passing.from)
                     .child(panel(window, cx));
-                deferred(anchored().position(at.origin).child(untouched(panel)))
+                let panel = Part {
+                    child: panel.into_any_element(),
+                    cut: false,
+                    untouched: true,
+                    part: keys,
+                };
+                deferred(anchored().position(at.origin).child(panel))
                     .with_priority(TOP_PRIORITY - 1)
                     .into_any_element()
             })
@@ -738,15 +903,6 @@ impl RenderOnce for AroundTrigger {
             child: self.trigger,
             going,
         }
-    }
-}
-
-/// `child` as the mouse goes through it, for something that is going.
-pub fn untouched(child: impl IntoElement) -> impl IntoElement {
-    Part {
-        child: child.into_any_element(),
-        cut: false,
-        untouched: true,
     }
 }
 

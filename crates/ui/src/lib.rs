@@ -31,8 +31,8 @@ pub use curve::{BLEND_STEPS, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use motion::{
-    Glide, Reveal, Rise, arriving, coming_or_going, glide, mix, newcomers, reveal, reveal_drawn,
-    turn, untouched,
+    Glide, Reveal, Rise, arriving, arriving_in, coming_or_going, glide, mix, newcomers, reveal,
+    reveal_drawn, turn, usable,
 };
 pub use overlay::{
     ContextMenu, Dialog, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,

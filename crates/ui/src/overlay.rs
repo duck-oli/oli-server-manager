@@ -10,7 +10,7 @@ use gpui_kit::{
     anchored,
     base::{Button, Popover, Root, RootPlugin, Selectable, TOP_PRIORITY, TransitionState},
     component::{
-        ActiveTheme as _, Theme, WindowExt as _,
+        WindowExt as _,
         dialog::{DialogEntrance, DialogId},
     },
     deferred, div,
@@ -20,7 +20,7 @@ use gpui_kit::{
 use crate::{
     controls::{Btn, BtnStyle, SwitchHandler, button, tip},
     icons::{IconName, icon},
-    motion::{Rise as _, coming, passing, unfocused, untouched, way},
+    motion::{Rise as _, coming, passing, usable, way},
     tokens::{self, StyledText as _, color, motion, radius, size, text},
 };
 
@@ -431,9 +431,12 @@ impl Dialog {
         // An answer may open the next dialog, so each one closes itself and
         // not whichever is on top.
         let own_id = Rc::new(Cell::new(None));
+        // It has come, or it goes.
+        let stands = Rc::new(Cell::new(false));
         let close = {
-            let own_id = own_id.clone();
+            let (own_id, stands) = (own_id.clone(), stands.clone());
             move |window: &mut Window, cx: &mut App| {
+                stands.set(true);
                 if let Some(id) = own_id.get() {
                     window.close_dialog_by_id(id, cx);
                 }
@@ -445,19 +448,15 @@ impl Dialog {
         let cancel_focus = (starts_on_cancel || actions.iter().any(|action| action.consent))
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
-        let is_new = Cell::new(true);
         let id = window.open_dialog(cx, move |dialog, window, cx| {
-            // The kit has one length for both ways. It asks for it right after
-            // this, and keeps what it was told when the dialog came.
-            let length = if is_new.take() {
-                motion::ENTER
+            let part = if stands.get() {
+                1.
             } else {
-                motion::LEAVE
+                way(came, window, cx)
             };
-            if cx.theme().motion.duration_normal != length {
-                Theme::global_mut(cx).motion.duration_normal = length;
+            if part >= 1. {
+                stands.set(true);
             }
-            let part = way(came, window, cx);
             let confirm = actions
                 .iter()
                 .find(|action| action.style == BtnStyle::Primary && !action.consent)
@@ -546,7 +545,14 @@ impl Dialog {
                 .text(text::SERVER_NAME)
                 .child(title.clone());
             dialog
-                .entrance(DialogEntrance::FadeSlide)
+                // One that goes would keep what is under it from the mouse until
+                // it is gone, so it goes at once: the kit has no way out for one
+                // that has no way in.
+                .entrance(if part < 1. {
+                    DialogEntrance::FadeSlide
+                } else {
+                    DialogEntrance::None
+                })
                 // Without the fade, which the kit has for all of it.
                 .when(part < 1., |dialog| {
                     dialog.relative().top(size::ARRIVE * (1. - part))
@@ -693,7 +699,7 @@ impl ContextMenu {
             focus.focus(window, cx);
         }
         host.update(cx, |host, cx| {
-            host.menus += 1;
+            host.layers += 1;
             host.show(Layer::Menu {
                 name: self.name,
                 lines: self.lines,
@@ -716,6 +722,7 @@ pub fn open_panel(view: impl Into<AnyView>, at: Point<Pixels>, window: &mut Wind
     let view = view.into();
     host.update(cx, |host, cx| {
         host.close(window, cx);
+        host.layers += 1;
         host.show(Layer::Panel { view, at });
         cx.notify();
     });
@@ -768,12 +775,14 @@ struct LayerHost {
     seen: TransitionState<f32>,
     /// What was taken away last, while it goes, and how much there is of it.
     going: Option<(Layer, TransitionState<f32>)>,
-    /// How many menus have been opened.
-    menus: usize,
+    /// How many of them have been opened.
+    layers: usize,
 }
 
 impl LayerHost {
     fn show(&mut self, layer: Layer) {
+        // It takes the place of one that is still going.
+        self.going = None;
         self.open = Some(layer);
         self.is_new = true;
         self.seen = TransitionState::default();
@@ -865,9 +874,9 @@ impl LayerHost {
         // Each menu has keys of its own: a press that began on an entry of one
         // does nothing on that of another.
         let id = if open {
-            ("context-menu", self.menus)
+            ("context-menu", self.layers)
         } else {
-            ("context-menu-going", self.menus)
+            ("context-menu-going", self.layers)
         };
         div()
             .id(id)
@@ -905,7 +914,7 @@ impl LayerHost {
         layer: &Layer,
         open: bool,
         part: f32,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (at, content) = match layer {
@@ -919,11 +928,7 @@ impl LayerHost {
             } => (*at, self.menu(name, lines, items, open, window, cx)),
         };
         let content = div().risen(part, -size::OPENING).child(content);
-        let content = if open {
-            content.into_any_element()
-        } else {
-            untouched(content).into_any_element()
-        };
+        let content = usable(("layer", self.layers), open, content, window, cx);
         deferred(
             anchored()
                 .position(at)
@@ -1090,7 +1095,6 @@ struct ToastHost {
     /// The one that was drawn last, which is what is seen going.
     last: Option<Toast>,
     seen: TransitionState<f32>,
-    leaving: Option<FocusHandle>,
     /// How many notices were shown.
     shown: u64,
     hide: Option<Task<()>>,
@@ -1156,18 +1160,7 @@ impl Render for ToastHost {
             .child(div().min_w_0().child(message))
             .children(action)
             .risen(part, size::ARRIVE);
-        let notice = if there {
-            notice.into_any_element()
-        } else {
-            let leaving = self.leaving.get_or_insert_with(|| cx.focus_handle());
-            untouched(unfocused(
-                div().id("going").child(notice),
-                leaving,
-                window,
-                cx,
-            ))
-            .into_any_element()
-        };
+        let notice = usable("notice", there, notice, window, cx);
         deferred(
             div()
                 .absolute()

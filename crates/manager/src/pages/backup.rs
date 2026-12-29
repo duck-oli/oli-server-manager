@@ -24,7 +24,7 @@ use mcsm_core::{
     plans::AUTO_BACKUP,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, Rise as _, TabItem, arriving, button, card, icon_button, moving_bar,
+    BtnStyle, IconName, Rise as _, TabItem, arriving_in, button, card, icon_button, moving_bar,
     newcomers, progress_bar, tabs,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_scrollbar,
@@ -666,7 +666,8 @@ impl Render for BackupPage {
         let Some(server) = self.server.clone() else {
             return div().into_any_element();
         };
-        let place = arriving("backup-place", self.settings, window, cx);
+        let of = server.clone();
+        let place = arriving_in("backup-place", of, self.settings, window, cx);
         if self.settings {
             let settings = self.settings_view(&server, window, cx);
             return column()
@@ -838,7 +839,7 @@ impl Render for BackupPage {
             Tab::Manual => &overview.manual.backups,
         };
         let shown = format!("{server}-{selected_tab}");
-        let arrived = arriving("backup-tab", shown.clone(), window, cx);
+        let arrived = arriving_in("backup-tab", server.clone(), selected_tab, window, cx);
         let ids = items.iter().map(|info| info.id.clone());
         let came = newcomers("backup-came", shown, ids, window, cx);
         let list_card: AnyElement = if items.is_empty() {
