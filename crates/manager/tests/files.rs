@@ -1168,6 +1168,11 @@ fn files_are_found_by_name(cx: &mut TestAppContext) {
     run.type_text(cx, "없는 이름");
     run.later(cx, 500);
     assert!(run.shows(cx, "찾는 이름이 없습니다"));
+    // The way out of it stands with the words, and the search stays.
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    run.later(cx, 500);
+    assert!(!run.shows(cx, "찾는 이름이 없습니다"));
+    assert!(run.has(cx, "찾기 닫기"));
     run.press(cx, "escape");
     assert!(run.has(cx, "paper-global.yml"));
 }

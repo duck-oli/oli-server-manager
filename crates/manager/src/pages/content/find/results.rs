@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, Context, EventEmitter, FocusHandle, Image, ImageFormat, InteractiveElement as _,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Image, ImageFormat, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, Role,
     ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Task, TestSupportExt as _, UniformListScrollHandle, Window, base::Button, div, img,
@@ -19,13 +19,18 @@ use mcsm_core::{
     content::modrinth::{Found, Query},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, focus_mark_within, icon, spinner,
+    BtnStyle, IconName, InputState, button, card, focus_mark_within, icon, spinner,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_scrollbar,
 };
 
 use super::super::text;
-use crate::{backend::Backend, messages::kind_of, shell::line};
+use crate::{
+    backend::Backend,
+    messages::kind_of,
+    pages::{clearing, nothing_found},
+    shell::line,
+};
 
 /// After how long a question that was one too many is asked once more.
 const AGAIN_AFTER: Duration = Duration::from_secs(3);
@@ -65,6 +70,7 @@ pub(crate) struct Results {
     /// The categories that are shown, by Modrinth's name and as each is called.
     tags: &'static [(&'static str, &'static str)],
     lead: Option<Lead>,
+    search_box: Option<Entity<InputState>>,
     query: Option<Query>,
     hits: Vec<Found>,
     /// How many there are on all pages, as far as the first one told.
@@ -116,6 +122,7 @@ impl Results {
             words,
             tags,
             lead: None,
+            search_box: None,
             query: None,
             hits: Vec::new(),
             total: None,
@@ -129,6 +136,12 @@ impl Results {
             scroll: UniformListScrollHandle::new(),
             pictures: Pictures::default(),
         }
+    }
+
+    /// The box whose words these are the results of: what finds nothing offers
+    /// to empty it.
+    pub(crate) fn set_search_box(&mut self, input: Entity<InputState>) {
+        self.search_box = Some(input);
     }
 
     pub(crate) fn set_lead(&mut self, lead: Lead, cx: &mut Context<Self>) {
@@ -578,10 +591,9 @@ impl Render for Results {
         let unreached = self.failed.then(|| self.unreached(cx));
         if self.hits.is_empty() {
             let nothing = (self.total.is_some() && !self.asking).then(|| {
-                card().p(size::CONTENT_CARD_PAD_LEFT).child(line(
-                    "found-none",
-                    "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요.",
-                ))
+                let words = "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요.";
+                let clear = self.search_box.as_ref().and_then(|input| clearing(input, cx));
+                nothing_found("found-none", words, clear)
             });
             return div()
                 .size_full()

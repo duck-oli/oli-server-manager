@@ -115,6 +115,8 @@ impl PackView {
             icon: None,
         };
         let results = cx.new(|cx| Results::new(backend, words, &PACK_CATEGORIES, cx));
+        let input = search.read(cx).input();
+        results.update(cx, |results, _| results.set_search_box(input));
         let page = cx.entity().downgrade();
         search.update(cx, |search, _| {
             search.set_between(move || source_switch(page.clone(), false));

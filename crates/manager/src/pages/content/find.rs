@@ -96,6 +96,8 @@ impl ContentPage {
             icon: Some(IconName::Plus),
         };
         let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, cx));
+        let input = search.read(cx).input();
+        results.update(cx, |results, _| results.set_search_box(input));
         let told = [
             cx.subscribe(&search, |page, _, _: &Searched, cx| page.search_anew(cx)),
             cx.subscribe(&filters, |page, _, _: &Narrowed, cx| page.search_anew(cx)),

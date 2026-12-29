@@ -682,6 +682,9 @@ fn search_covers_every_file(cx: &mut TestAppContext) {
 
     run.fill(cx, "설정 찾기", "qqqq");
     assert!(run.shows(cx, "찾는 설정이 없습니다"));
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    assert!(!run.shows(cx, "찾는 설정이 없습니다"));
+    run.fill(cx, "설정 찾기", "qqqq");
     // Escape gives the tab back.
     run.press(cx, "escape");
     assert!(!run.shows(cx, "찾는 설정이 없습니다"));

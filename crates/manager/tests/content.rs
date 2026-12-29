@@ -805,6 +805,11 @@ fn a_server_of_another_kind_has_its_own_tab(cx: &mut TestAppContext) {
     assert!(run.has(cx, "플러그인"));
     assert!(run.has(cx, "데이터팩"));
     assert!(run.shows(cx, "모드가 없습니다"));
+    // Nothing there yet stands in the middle of its room, as on every page.
+    let (words, page) = run.step(cx, |window, _| {
+        (window.find("content-none").bounds(), window.viewport_size())
+    });
+    assert!((words.center().y - page.height / 2.).abs() < page.height / 5., "{words:?}");
 }
 
 /// A server that is off has `items`, and its page of contents is in front.
@@ -2208,6 +2213,9 @@ fn what_is_typed_is_searched_once_after_a_moment(cx: &mut TestAppContext) {
         cx,
         "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요."
     ));
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    run.wait(cx, Duration::from_millis(300));
+    assert_eq!(run.searched().text, "");
 }
 
 #[gpui_kit::test]

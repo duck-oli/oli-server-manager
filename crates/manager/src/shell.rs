@@ -863,25 +863,16 @@ impl Shell {
         }
         if none {
             let to_add = self.model.clone();
-            return main.items_center().justify_center().child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(size::DIALOG_PAD)
-                    .child(
-                        div()
-                            .text(text::SERVER_NAME)
-                            .child(line("empty", "아직 서버가 없습니다")),
-                    )
-                    .child(
-                        button("empty-add", "서버 추가", BtnStyle::Primary)
-                            .icon(IconName::Plus)
-                            .on_click(move |_, _, cx| {
-                                to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
-                            }),
-                    ),
-            );
+            let add = button("empty-add", "서버 추가", BtnStyle::Primary)
+                .icon(IconName::Plus)
+                .on_click(move |_, _, cx| {
+                    to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                });
+            return main.child(crate::pages::nothing_yet(
+                "empty",
+                "아직 서버가 없습니다",
+                [add.into_any_element()],
+            ));
         }
         if let Some(name) = going {
             return main.child(self.header(name.into(), cx)).child(

@@ -667,7 +667,7 @@ pub mod size {
     pub const HOME_ACTION: Pixels = px(92.);
     pub const HOME_META_GAP: Pixels = px(7.);
     pub const HOME_META_ICON: Pixels = px(14.);
-    pub const HOME_EMPTY_PAD_Y: Pixels = px(26.);
+    pub const FOUND_NONE_PAD_Y: Pixels = px(26.);
 
     // The menu of the right button, and the field of a name beside a tile
     pub const CONTEXT_MENU: Pixels = px(188.);

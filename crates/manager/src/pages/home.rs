@@ -21,7 +21,7 @@ use mcsm_ui::{
 
 use crate::{
     app::{AppModel, Content, HomeDemo, Page, ServerItem, WAITS, Wanted},
-    pages::settings::AskFirst,
+    pages::{clearing, nothing_found, settings::AskFirst},
     put_off,
     server_menu::{
         Ended, MenuAt, NameField, Named, Open, Rename, Side, ask_delete, group_menu, menu_area,
@@ -869,14 +869,12 @@ impl Render for HomePage {
         let arrived = arriving("home-filtered", self.only_running, window, cx);
         let sections = self.sections(cx);
         let content: AnyElement = if sections.is_empty() {
-            div()
-                .w_full()
-                .py(size::HOME_EMPTY_PAD_Y)
-                .flex()
-                .justify_center()
-                .text_color(color::DIM)
-                .child(line("home-empty", "찾는 서버가 없습니다"))
-                .into_any_element()
+            nothing_found(
+                "home-empty",
+                "찾는 서버가 없습니다",
+                clearing(&self.search, cx),
+            )
+            .into_any_element()
         } else {
             let items: Vec<AnyElement> =
                 sections

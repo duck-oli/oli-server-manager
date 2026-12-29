@@ -23,7 +23,7 @@ use crate::{
     app::{AppModel, Page},
     backend::Backend,
     messages::{Notice, explain, kind_of},
-    pages::Left,
+    pages::{Left, clearing, nothing_found},
 };
 
 mod bars;
@@ -648,7 +648,12 @@ impl Render for SettingsPage {
         let arrived = arriving_in("settings-tab", self.server.clone(), shown, window, cx);
         let body = if !query.is_empty() {
             let items = search::items(&self.tabs, &self.raws, &query, cx);
-            self.list_view(format!("?{query}"), items, cx)
+            if items.is_empty() {
+                let clear = clearing(&self.search, cx);
+                nothing_found("settings-none", "찾는 설정이 없습니다", clear).into_any_element()
+            } else {
+                self.list_view(format!("?{query}"), items, cx)
+            }
         } else if let Some(path) = self.open_path().map(str::to_string) {
             if self.raws.contains_key(&path) {
                 self.raw_view(&path, cx)

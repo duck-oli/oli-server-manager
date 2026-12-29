@@ -32,7 +32,7 @@ use crate::{
     backend::{FilesApi, Removed},
     messages::{Notice, explain, kind_of},
     open::Place,
-    pages::Left,
+    pages::{Left, clearing, nothing_found, nothing_yet},
     shell::line,
 };
 
@@ -957,7 +957,7 @@ impl FilesPage {
     }
 
     /// What the card says when there is no line to show.
-    fn nothing(&self) -> Option<AnyElement> {
+    fn nothing(&self, cx: &App) -> Option<AnyElement> {
         let said = |id: &'static str, what: String| {
             div()
                 .p(size::FILE_EMPTY_PAD)
@@ -975,18 +975,20 @@ impl FilesPage {
                 return Some(failed(why));
             }
             let answered = search.answered.is_some();
-            return (answered && search.results.is_empty())
-                .then(|| said("empty-search", "찾는 이름이 없습니다".into()).into_any_element());
+            return (answered && search.results.is_empty()).then(|| {
+                let clear = clearing(&search.input, cx);
+                nothing_found("empty-search", "찾는 이름이 없습니다", clear).into_any_element()
+            });
         }
         if let Some(why) = &self.unreadable {
             return Some(failed(why));
         }
         (self.loaded && self.entries.is_empty()).then(|| {
-            said(
-                "empty-folder",
-                "빈 폴더입니다. 파일을 끌어다 놓으면 들어갑니다.".into(),
-            )
-            .into_any_element()
+            let words = "빈 폴더입니다. 파일을 끌어다 놓으면 들어갑니다.";
+            // The list is no column: the words are given its whole height.
+            nothing_yet("empty-folder", words, [])
+                .size_full()
+                .into_any_element()
         })
     }
 
@@ -1019,7 +1021,7 @@ impl FilesPage {
         .track_scroll(&self.scroll);
         // The list shows the focus where no line can.
         let marked = !self.cursor_seen();
-        let nothing = self.nothing();
+        let nothing = self.nothing(cx);
         let listed = nothing.is_none();
         let list = div()
             .id("file-list")

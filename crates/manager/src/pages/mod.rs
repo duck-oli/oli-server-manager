@@ -1,12 +1,22 @@
 //! One file per page. The shell draws the title and the server's buttons; the
 //! page draws what is below.
 
-use gpui_kit::{AnyElement, App, AppContext as _, Entity, IntoElement, SharedString, Window};
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Div, Entity, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, prelude::FluentBuilder as _,
+};
 use mcsm_core::{Error, model::JavaVendor, rights::Need};
+use mcsm_ui::{
+    BtnStyle, InputState, button,
+    tokens::{StyledText as _, color, size, text},
+};
 
 use crate::{
     app::{AppModel, Page},
     messages::explain,
+    shell::line,
 };
 
 /// What is done once a page has asked about its text that is not saved:
@@ -33,6 +43,68 @@ fn vendor_name(vendor: JavaVendor) -> &'static str {
         JavaVendor::Mojang => "Mojang",
         JavaVendor::Adoptium => "Adoptium",
     }
+}
+
+/// Nothing there yet: the words in the middle of their room and, where the page
+/// has no button for it beside them, what to do next.
+pub(crate) fn nothing_yet(
+    id: &'static str,
+    words: impl Into<SharedString>,
+    steps: impl IntoIterator<Item = AnyElement>,
+) -> Div {
+    let steps: Vec<_> = steps.into_iter().collect();
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(size::DIALOG_PAD)
+        .child(div().text(text::SERVER_NAME).child(line(id, words)))
+        .when(!steps.is_empty(), |this| {
+            this.child(div().flex().gap(size::CONTROL_GAP).children(steps))
+        })
+}
+
+/// Nothing found: the words below what was searched with, and with them the way
+/// out of the search while there is one.
+pub(crate) fn nothing_found(
+    id: &'static str,
+    words: impl Into<SharedString>,
+    clear: Option<Clear>,
+) -> Div {
+    div()
+        .w_full()
+        .py(size::FOUND_NONE_PAD_Y)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(size::CONTROL_GAP)
+        .child(div().text_color(color::DIM).child(line(id, words)))
+        .when_some(clear, |this, clear| {
+            this.child(
+                button("found-none-clear", "검색어 지우기", BtnStyle::Secondary)
+                    .on_click(move |_, window, cx| clear(window, cx)),
+            )
+        })
+}
+
+/// Takes the words of a search away.
+pub(crate) type Clear = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Clears `input` as typing does, so that who filters hears of it, and leaves
+/// the cursor in it. `None` while it holds nothing.
+pub(crate) fn clearing(input: &Entity<InputState>, cx: &App) -> Option<Clear> {
+    let input = input.clone();
+    (!input.read(cx).value().is_empty()).then(|| {
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            input.update(cx, |input, cx| {
+                input.clean(window, cx);
+                input.focus(window, cx);
+            });
+        }) as Clear
+    })
 }
 
 /// The particle after a number or a name, as it is read: "25가", "17이",

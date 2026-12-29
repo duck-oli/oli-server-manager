@@ -48,7 +48,7 @@ use crate::{
     app::{AppModel, ContentDemo, Page, Press, WAITS, Wanted},
     backend::{Fut, Settings},
     messages::{Notice, explain, kind_of},
-    pages::{files::pointer_is_back, object, toward},
+    pages::{files::pointer_is_back, nothing_yet, object, toward},
     put_off,
     shell::line,
 };
@@ -1533,14 +1533,7 @@ impl ContentPage {
             }
             let name = text::kind_name(kind);
             let none = format!("{name}{} 없습니다", crate::pages::subject(name));
-            return div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .py(size::CONTENT_CARD_PAD_LEFT)
-                .text_color(color::DIM)
-                .child(line("content-none", none))
-                .into_any_element();
+            return nothing_yet("content-none", none, []).into_any_element();
         }
         let rows = uniform_list(
             "content-rows",

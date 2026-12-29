@@ -35,6 +35,7 @@ use crate::{
     app::{WAITS, Wanted},
     messages::{Notice, explain, explain_open_entry, kind_of},
     open::Place,
+    pages::nothing_yet,
     shell::line,
 };
 
@@ -655,14 +656,7 @@ impl ContentPage {
         };
         let count = list.len();
         if count == 0 {
-            return div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .py(size::CONTENT_CARD_PAD_LEFT)
-                .text_color(color::DIM)
-                .child(line("content-none", "월드가 없습니다"))
-                .into_any_element();
+            return nothing_yet("content-none", "월드가 없습니다", []).into_any_element();
         }
         let rows = uniform_list(
             "world-rows",

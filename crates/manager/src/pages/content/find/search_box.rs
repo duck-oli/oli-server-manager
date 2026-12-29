@@ -65,6 +65,11 @@ impl SearchBox {
         self.between = Some(Rc::new(between));
     }
 
+    /// The field that is typed in.
+    pub(crate) fn input(&self) -> Entity<InputState> {
+        self.input.clone()
+    }
+
     pub(crate) fn text(&self) -> &str {
         &self.text
     }

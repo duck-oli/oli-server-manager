@@ -699,6 +699,10 @@ fn home_finds_by_name_kind_and_version(cx: &mut TestAppContext) {
     search("없는서버", cx);
     assert!(run.shows(cx, "찾는 서버가 없습니다"));
     assert!(!run.has_row(cx, "s1"));
+    // The way out of it stands with the words.
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    assert!(run.has_row(cx, "s1"));
+    assert!(!run.shows(cx, "찾는 서버가 없습니다"));
 }
 
 #[gpui_kit::test]

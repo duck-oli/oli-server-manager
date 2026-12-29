@@ -34,6 +34,7 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, Line, Page, PeopleDemo},
     messages::{Notice, explain, kind_of},
+    pages::nothing_yet,
     shell::line,
 };
 
@@ -737,14 +738,7 @@ impl PeoplePage {
             if self.is_unknown(self.tab()) {
                 return div().into_any_element();
             }
-            return div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .py(size::CONTENT_CARD_PAD_LEFT)
-                .text_color(color::DIM)
-                .child(line("user-none", "아무도 없습니다"))
-                .into_any_element();
+            return nothing_yet("user-none", "아무도 없습니다", []).into_any_element();
         }
         // The list shows the focus where no line can.
         let marked = !self.cursor_seen(&lines);
