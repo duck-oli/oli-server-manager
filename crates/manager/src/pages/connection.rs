@@ -153,7 +153,7 @@ impl ConnectionPage {
         {
             match told {
                 Told::Cancelled => toast(CANCELLED).show(window, cx),
-                Told::RuleBlocks => self.ask_to_switch_off(&of, window, cx),
+                Told::RuleBlocks(asked) => self.ask_to_switch_off(&of, asked, window, cx),
             }
         }
         cx.notify();
@@ -248,10 +248,18 @@ impl ConnectionPage {
                     };
                     page.ask_web_map(&server, key, window, cx);
                 }
-                ReachDemo::Block => page.ask_to_switch_off(&server, window, cx),
-                ReachDemo::Allowing => page.model.update(cx, |model, cx| {
-                    model.allow_in_firewall(&server, false, None, cx);
-                }),
+                ReachDemo::Block | ReachDemo::Allowing => {
+                    let Some(asked) = page.connection().and_then(|read| read.asked.clone()) else {
+                        return;
+                    };
+                    if demo == ReachDemo::Block {
+                        page.ask_to_switch_off(&server, asked, window, cx);
+                        return;
+                    }
+                    page.model.update(cx, |model, cx| {
+                        model.allow_in_firewall(&server, asked, false, None, cx);
+                    });
+                }
             });
         })
         .detach();

@@ -619,8 +619,13 @@ fn explain_firewall(why: NotAllowed) -> Notice {
             "이 서버의 Java가 있는 곳은 방화벽 규칙에 넣을 수 없습니다.",
             "이 PC의 드라이브에 있고 폴더 이름에 %가 없는 Java로 바꾼 뒤 다시 시도하세요.",
         ),
+        // The page shows it anew and says nothing.
+        NotAllowed::Changed => n(
+            "그동안 서버의 Java나 포트가 바뀌었습니다.",
+            "다시 시도하세요.",
+        ),
         NotAllowed::Failed => n(
-            "Windows 방화벽에 규칙을 넣지 못했습니다.",
+            "Windows 방화벽 규칙을 바꾸지 못했습니다.",
             "잠시 뒤 다시 시도하세요.",
         ),
     }

@@ -27,8 +27,8 @@ use mcsm_core::paths::Paths;
 use mcsm_core::places::{self, Kind};
 use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
-    Supervisor, command_line, split_args,
+    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, RunsWith, StartError,
+    Step, Supervisor, command_line, split_args,
 };
 use mcsm_core::store::{Listed, Pace, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -976,6 +976,27 @@ async fn a_server_that_does_not_know_the_slash_can_still_be_stopped() {
         .unwrap()
         .unwrap();
     assert_eq!(world.now("a"), RunState::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_runs_with_the_program_of_its_process_and_a_prepared_one_with_any() {
+    let (world, gate) = World::held_at(Step::Preparing).await;
+    world.add("a", "");
+    let Some(Listed::Ok(server)) = world.ctx.store.servers().first().cloned() else {
+        panic!("there is one");
+    };
+    let supervisor = world.supervisor.clone();
+    assert_eq!(supervisor.runs_with(&server), RunsWith::Nothing);
+    let starting = tokio::spawn(async move { supervisor.start("a", false).await });
+    gate.wait();
+    assert_eq!(world.supervisor.runs_with(&server), RunsWith::Unsure);
+    gate.open();
+    starting.await.unwrap().unwrap();
+    let RunsWith::Program(java) = world.supervisor.runs_with(&server) else {
+        panic!("it runs");
+    };
+    assert!(java.is_file(), "{java:?}");
+    world.supervisor.kill("a").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

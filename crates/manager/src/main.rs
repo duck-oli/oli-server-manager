@@ -46,7 +46,8 @@
 //! `--demo reach-ok`, `-bad`, `-moved`, `-unknown`, `-cached`, `-lan`, `-off`,
 //! `-anyone` and `-allowing` how it looks then, and `--demo reach-ask`,
 //! `-guide`, `-domain`, `-add`, `-menu`, `-web` and `-block` its windows and
-//! menu.
+//! menu. In `--demo reach-left` the firewall lets in two ports that are not to be
+//! open any more.
 //! `--demo reach-news`, `-news-domain` and `-news-home` show what a start found
 //! of the address, `--demo reach-taken` the question before a start whose ports
 //! are taken, and `--demo reach-switch` the switch of that look in the app's
@@ -82,7 +83,7 @@
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 //!
 //! `--allow-in-firewall` is for the app itself, see `reach/firewall.rs` of the
-//! core.
+//! core, and so is `--gave-up-rights`, see `elevated/desktop.rs` there.
 //!
 //! `--tray` is how Windows starts the app if the user wants that: without a window,
 //! in the notification area.
@@ -91,6 +92,7 @@
 
 use std::{
     cell::Cell,
+    ffi::OsString,
     rc::Rc,
     sync::{Arc, PoisonError},
     time::SystemTime,
@@ -104,14 +106,14 @@ use mcsm_core::{
     APP_ID, APP_NAME, Error,
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
-    elevated,
+    elevated::{self, Before, Begun},
     jobs::JobState,
     model::ServerKind,
     packs::PackChanged,
     paths::Paths,
     people::lists::List,
     places::{self, Kind},
-    reach::{Answer, Astray, Held, Holder, News, Proto, Wall},
+    reach::{Answer, Astray, Held, Holder, News, OwnPort, PortKey, Proto, Wall},
     rights::{Need, Never, Use},
     run::RunState,
 };
@@ -124,7 +126,7 @@ use mcsm_manager::{
     explain, installer,
     logfile::LogFile,
     messages::kind_of,
-    open_main_window,
+    open_main_window_then,
     pages::settings::{CopyDemo, SettingsDemo, show_copy_demo},
     session::SessionStop,
     single::{self, Instance},
@@ -221,10 +223,27 @@ fn main() {
     if let Some(code) = installer::answer(std::env::args_os().skip(1)) {
         std::process::exit(code);
     }
-    let mut args = std::env::args().skip(1);
-    let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
-    let origin = Origin::of(std::env::args().skip(1));
-    let in_tray = autostart::in_tray(std::env::args().skip(1));
+    // Started as an administrator, it starts again as the user, so that no server
+    // has those rights. Nothing was opened by now. A new version is watched by the
+    // one before, which would take its end for a failure: it goes on, and the next
+    // start is as the user. The one before waits until this one is up, and goes on
+    // itself if this one ends without having said so.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let watched = matches!(Origin::of(texts(&args)), Origin::Updated(_));
+    let busy = || single::runs(APP_ID);
+    let (args, with_rights, before) = match elevated::begin(args, watched, busy) {
+        Begun::Elsewhere => return,
+        Begun::Here {
+            args,
+            with_rights,
+            before,
+        } => (args, with_rights, before.map(Rc::new)),
+    };
+    let mut first = texts(&args);
+    let demo =
+        (first.next().as_deref() == Some("--demo")).then(|| first.next().unwrap_or_default());
+    let origin = Origin::of(texts(&args));
+    let in_tray = autostart::in_tray(texts(&args));
     let (events, heard) = unbounded_channel();
 
     // The demo has no servers to guard.
@@ -238,9 +257,14 @@ fn main() {
             Ok(Instance::Second) => {
                 // One is up, which is all the version before wants to know.
                 origin.say_up();
+                if let Some(before) = &before {
+                    before.say_up();
+                }
                 return;
             }
             Ok(Instance::First(guard)) => Some(guard),
+            // The one before goes on, and says what is wrong if it cannot either.
+            Err(_) if waited_for(&before) => return,
             Err(_) => {
                 win::message_box(
                     APP_NAME,
@@ -254,13 +278,29 @@ fn main() {
     };
 
     match demo.as_deref() {
-        Some(variant) => try_out(variant, events, heard),
+        Some(variant) => {
+            if let Some(before) = &before {
+                before.say_up();
+            }
+            try_out(variant, events, heard);
+        }
         None => {
-            if let (Some(after), Some(guard)) = (real(origin, in_tray, events, heard), instance) {
+            let after = real(origin, in_tray, with_rights, before.clone(), events, heard);
+            if let (Some(after), Some(guard)) = (after, instance) {
                 after.go(guard);
             }
         }
     }
+}
+
+/// Whether the one that started this one goes on if this one ends.
+fn waited_for(before: &Option<Rc<Before>>) -> bool {
+    before.as_ref().is_some_and(|before| before.waits())
+}
+
+/// The arguments as text: those of the app are nothing else.
+fn texts(args: &[OsString]) -> impl Iterator<Item = String> {
+    args.iter().map(|arg| arg.to_string_lossy().into_owned())
 }
 
 fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
@@ -707,7 +747,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             }
         });
     };
-    run(backend, false, events, heard, || {}, first);
+    run(backend, false, events, heard, || {}, first, |_, _| {});
 }
 
 /// The folder of `--demo rights-never`.
@@ -856,6 +896,21 @@ fn reach_demo(variant: &str) -> DemoBackend {
             backend.set_wall("oak", Wall::Blocked { by_rule: true });
             backend.found_before("oak", Answer::Closed, moment);
         }
+        "reach-left" => {
+            backend.found_before("oak", Answer::Open, moment);
+            let key = |number, proto| PortKey { number, proto };
+            let (voice, own) = (key(24454, Proto::Udp), key(8123, Proto::Tcp));
+            backend.set_ours("oak", vec![voice, own]);
+            backend.change_kept("oak", |kept| {
+                kept.add_port(OwnPort {
+                    name: "지도".to_string(),
+                    number: own.number,
+                    proto: own.proto,
+                });
+                kept.remove_port(own);
+                kept.set_open(voice, false);
+            });
+        }
         "reach-moved" => {
             backend.found_before("oak", Answer::Open, moment);
             backend.change_kept("oak", |kept| kept.moved = Some(SystemTime::now()));
@@ -999,6 +1054,10 @@ fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
 fn real(
     origin: Origin,
     in_tray: bool,
+    // As an administrator, which could not be given up.
+    with_rights: bool,
+    // The one that started this one, without those rights.
+    before: Option<Rc<Before>>,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
 ) -> Option<After> {
@@ -1008,6 +1067,10 @@ fn real(
             tracing::error!(kind = kind_of(error), "this new version cannot start");
             return;
         }
+        if waited_for(&before) {
+            tracing::error!(kind = kind_of(error), "the app cannot start as the user");
+            return;
+        }
         let notice = explain(error);
         win::message_box(APP_NAME, &format!("{}\n\n{}", notice.what, notice.fix));
     };
@@ -1015,6 +1078,9 @@ fn real(
         .enable_all()
         .build()
     else {
+        if waited_for(&before) {
+            return None;
+        }
         win::message_box(
             APP_NAME,
             "구동기를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
@@ -1028,6 +1094,9 @@ fn real(
     let mut log = None;
     let backend = Paths::detect().and_then(|paths| {
         log = log_to(&paths);
+        if with_rights {
+            tracing::warn!("the app goes on with administrator rights, and its servers too");
+        }
         let paths = places::open(&paths)?;
         CoreBackend::open(&paths, runtime.handle().clone())
     });
@@ -1043,9 +1112,20 @@ fn real(
     match backend {
         Ok(backend) => {
             let told = backend.armed();
+            let before = before.clone();
+            let stands = move |stands: bool, cx: &mut App| match &before {
+                Some(before) if stands => before.say_up(),
+                // Of no use to anyone: the other one goes on.
+                Some(before) if before.waits() => {
+                    tracing::error!("the app has no window as the user");
+                    cx.quit();
+                }
+                _ => {}
+            };
             let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
             let backend = Rc::new(backend);
-            run(backend, in_tray, events, heard, written.clone(), first);
+            let log = written.clone();
+            run(backend, in_tray, events, heard, log, first, stands);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
         }
         Err(error) => failed(&error),
@@ -1115,8 +1195,10 @@ fn run(
     mut heard: UnboundedReceiver<TrayEvent>,
     // Writes the rest of the log, before the process may be gone.
     written: impl Fn() + Clone + 'static,
-    // What to do once the window is there.
+    // What to do once the model is there. The window opens later.
     first: impl FnOnce(&Entity<AppModel>, &mut App) + 'static,
+    // Told whether there is a window, or an icon to open one with, once that is known.
+    stands: impl FnOnce(bool, &mut App) + 'static,
 ) {
     let app = gpui_kit::application()
         .with_assets(mcsm_ui::assets())
@@ -1144,8 +1226,9 @@ fn run(
         let model = AppModel::launch(backend.clone(), desktop, cx);
         if hidden {
             model.update(cx, |model, cx| model.started_hidden(cx));
+            stands(true, cx);
         } else {
-            open_main_window(&model, cx);
+            open_main_window_then(&model, cx, stands);
         }
         first(&model, cx);
 

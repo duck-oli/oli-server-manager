@@ -2819,9 +2819,20 @@ impl AppModel {
 
 /// Opens the window of the app, or brings the one there is forward.
 pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
+    open_main_window_then(model, cx, |_, _| {});
+}
+
+/// The same, and then runs `then` with whether there is a window. It opens only once
+/// the app gets to it, after what is under way now.
+pub fn open_main_window_then(
+    model: &Entity<AppModel>,
+    cx: &mut App,
+    then: impl FnOnce(bool, &mut App) + 'static,
+) {
     if let Some(window) = model.read(cx).window {
-        let _ = window.update(cx, |_, window, _| window.activate_window());
+        let there = window.update(cx, |_, window, _| window.activate_window());
         cx.activate(true);
+        then(there.is_ok(), cx);
         return;
     }
     let bounds = Bounds::centered(None, size(sizes::WINDOW.0, sizes::WINDOW.1), cx);
@@ -2831,7 +2842,7 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
         titlebar.title = Some(APP_NAME.into());
     }
     let model = model.clone();
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let handle = window.window_handle();
         model.update(cx, |model, cx| {
             model.window = Some(handle);
@@ -2849,6 +2860,13 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
             false
         });
         cx.new(|cx| Shell::new(model.clone(), window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        if opened.is_err() {
+            tracing::error!("the window cannot be opened");
+        }
+        cx.update(|cx| then(opened.is_ok(), cx));
     })
     .detach();
     cx.activate(true);

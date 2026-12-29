@@ -154,6 +154,15 @@ enum Phase {
     Live(Live),
 }
 
+/// What a slot has, for whoever asks from outside.
+pub(super) enum Has {
+    Nothing,
+    /// A start is under way, and there is no process yet.
+    Preparation,
+    /// The process with this number.
+    Process(u32),
+}
+
 struct Live {
     /// Which run of the server this is.
     run: u64,
@@ -232,6 +241,15 @@ impl Slot {
     /// Whether it has a process.
     pub(super) fn is_live(&self) -> bool {
         matches!(*self.lock(), Phase::Live(_))
+    }
+
+    /// What it has now.
+    pub(super) fn holds(&self) -> Has {
+        match &*self.lock() {
+            Phase::Idle => Has::Nothing,
+            Phase::Preparing { .. } => Has::Preparation,
+            Phase::Live(live) => Has::Process(live.process.pid()),
+        }
     }
 
     /// Whether this is the process it has.

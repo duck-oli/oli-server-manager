@@ -2,9 +2,10 @@
 //! of the ones that belong to servers.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -342,6 +343,12 @@ fn table_rows<const N: usize>(read: impl Fn(*mut c_void, *mut u32) -> u32) -> Ve
 /// The name of the file a process runs, without the folders above it. `None` if
 /// Windows does not tell, as of its own processes.
 pub(crate) fn program_name(pid: u32) -> Option<String> {
+    let path = program_path(pid)?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The file a process runs. `None` if Windows does not tell.
+pub(crate) fn program_path(pid: u32) -> Option<PathBuf> {
     let process = Process::open(pid, false).ok()??;
     let mut path = [0u16; 1024];
     let mut length = path.len() as u32;
@@ -357,9 +364,7 @@ pub(crate) fn program_name(pid: u32) -> Option<String> {
     if done == 0 {
         return None;
     }
-    let path = String::from_utf16_lossy(path.get(..length as usize)?);
-    let name = Path::new(&path).file_name()?;
-    Some(name.to_string_lossy().into_owned())
+    Some(OsString::from_wide(path.get(..length as usize)?).into())
 }
 
 /// A time as Windows counts, for the rest of the app. Nothing of it is lost.

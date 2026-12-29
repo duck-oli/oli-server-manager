@@ -31,6 +31,7 @@ pub use app::{
     AppModel, BackupDemo, CloseAction, Content, ContentDemo, CoreDemo, CoreOp, Desktop, HomeDemo,
     Instead, Notification, PackChange, PackDemo, Page, Part, PeopleDemo, Question, ReachDemo,
     ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
+    open_main_window_then,
 };
 pub use backend::{
     Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreBackend, CoreSeen, FilesApi,

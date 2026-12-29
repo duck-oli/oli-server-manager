@@ -1258,6 +1258,10 @@ fn a_port_is_added_once_and_only_one_that_was_added_can_be_removed() {
     kept.remove_port(key);
     assert_eq!(kept.extra, vec![own(8100, Proto::Udp)]);
     assert!(kept.closed().is_empty());
+    // The firewall may let it in still, as long as it is not one of them again.
+    assert_eq!(kept.taken_out(), [key]);
+    assert!(kept.add_port(own(8100, Proto::Tcp)));
+    assert!(kept.taken_out().is_empty());
 }
 
 #[test]

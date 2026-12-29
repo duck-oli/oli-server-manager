@@ -67,10 +67,11 @@ use mcsm_core::{
     provider::{Build, GameVersion},
     reach::{
         self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
-        OwnPort, Port, PortKey, ServerSays, Started, Wall, firewall,
+        OwnPort, Port, PortKey, ServerSays, Started, Wall,
+        firewall::{self, Asked},
     },
     rights::{self, Need, Use},
-    run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
+    run::{ConsoleLine, Orphan, RunSnapshot, RunState, RunsWith, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
@@ -356,10 +357,17 @@ pub struct Connection {
     /// The addresses of this PC at home and of its router.
     pub lan: Option<Ipv4Addr>,
     pub gateway: Option<Ipv4Addr>,
-    /// Whether there is a Java of this server that the firewall can be told of.
-    pub java: bool,
+    /// What the firewall can be asked for: the Java of this server, if there is one,
+    /// and the ports that are to be open.
+    pub asked: Option<Asked>,
     /// What the firewall does, where the page asks: `None` otherwise.
     pub wall: Option<Wall>,
+    /// The ports that the user does not want open or took out of the list, and that
+    /// a rule of the app's own still lets in. None that another server needs.
+    pub left_open: Vec<PortKey>,
+    /// Those of them that a server with this Java listens at now: they cannot be
+    /// closed before it is off.
+    pub left_in_use: Vec<PortKey>,
 }
 
 /// What the start of a server found that the user is to be told of its address.
@@ -396,11 +404,26 @@ pub trait Backend: 'static {
     fn note_check(&self, id: &str, found: FoundOutside) -> Fut<Result<()>>;
     fn change_connection(&self, id: &str, change: ConnectionChange) -> Fut<Result<()>>;
     /// Lets the server's Java through the firewall of Windows, which asks the
-    /// user, in front of the window `owner`.
+    /// user, in front of the window `owner`. The app's own rules for this Java that
+    /// no server needs any more go with it.
+    ///
+    /// `asked` is what the user saw. If the server has another Java or other ports
+    /// by now, it is [`NotAllowed::Changed`] and Windows is not asked.
     fn allow_in_firewall(
         &self,
         id: &str,
+        asked: Asked,
         over_block: bool,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>>;
+    /// Takes away the app's own rule for one of [`Connection::left_open`], as above.
+    /// It is [`NotAllowed::Changed`] too if a server needs the port by now or listens
+    /// there.
+    fn close_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        port: PortKey,
         owner: Option<isize>,
     ) -> Fut<Result<()>>;
     /// What the starts of servers found of their addresses, from now on.
@@ -888,6 +911,77 @@ fn java_of(ctx: &CoreCtx, config: &ServerConfig) -> Option<PathBuf> {
     found.map(|java| java.exe)
 }
 
+/// Those of `ours`, the ports that rules of the app let the Java of `asked` be
+/// reached at, that no server in the list needs any more. None, if that cannot be
+/// told of every server.
+fn needless(
+    ctx: &CoreCtx,
+    supervisor: &Supervisor,
+    asked: &Asked,
+    ours: &[PortKey],
+) -> Vec<PortKey> {
+    let mut left = ours.to_vec();
+    left.retain(|port| !asked.ports().contains(port));
+    if left.is_empty() {
+        return left;
+    }
+    for listed in ctx.store.servers() {
+        let Listed::Ok(server) = listed else {
+            return Vec::new();
+        };
+        let Some(java) = java_of(ctx, &server.config) else {
+            continue;
+        };
+        let Ok(kept) = ctx.reach.read(&server.config.id) else {
+            return Vec::new();
+        };
+        // As it listens now, and as it will after its next start.
+        let mut ports = ports_of(&server, &kept, supervisor);
+        ports.extend(reach::ports(&server.dir, &kept));
+        let needs = Asked::of(&java, &ports);
+        if needs.is_same_java(asked) {
+            left.retain(|port| !needs.ports().contains(port));
+        }
+    }
+    left
+}
+
+/// The same, for a run that is not about these ports: none, as long as a server runs
+/// with this Java, or may, or is being prepared for its start. It can listen where its
+/// files do not say so any more.
+fn needless_at_rest(
+    ctx: &CoreCtx,
+    supervisor: &Supervisor,
+    asked: &Asked,
+    ours: &[PortKey],
+) -> Vec<PortKey> {
+    let mut left = needless(ctx, supervisor, asked, ours);
+    let busy = ctx.store.servers().iter().any(|listed| match listed {
+        Listed::Ok(server) => match supervisor.runs_with(server) {
+            RunsWith::Nothing => false,
+            RunsWith::Program(java) => asked.is_program(&java),
+            RunsWith::Unsure => true,
+        },
+        _ => true,
+    });
+    if busy {
+        return Vec::new();
+    }
+    // Such as one that a server started and left behind.
+    left.retain(|port| !asked.listens_at(*port));
+    left
+}
+
+/// What the firewall can be asked for now, if it is still about the Java of `seen`.
+fn asked_now(ctx: &CoreCtx, supervisor: &Supervisor, id: &str, seen: &Asked) -> Result<Asked> {
+    let server = server_of(&ctx.store, id)?;
+    let ports = ports_of(&server, &ctx.reach.get(id), supervisor);
+    let asked = java_of(ctx, &server.config).map(|java| Asked::of(&java, &ports));
+    asked
+        .filter(|asked| asked.is_same_java(seen))
+        .ok_or(Error::Firewall(NotAllowed::Changed))
+}
+
 /// Reads what is shown of a connection. Files and Windows are asked: not for
 /// the thread that draws.
 fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Connection> {
@@ -906,16 +1000,30 @@ fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Con
     let looks = kept
         .checked(server_port)
         .is_some_and(|checked| checked.java != Answer::Open);
-    let java = java_of(ctx, &server.config);
-    let wall = java.as_deref().filter(|_| looks);
-    let wall = wall.map(|java| firewall::look(java, &ports));
+    let left = !kept.closed().is_empty() || !kept.taken_out().is_empty();
+    let asked = java_of(ctx, &server.config).map(|java| Asked::of(&java, &ports));
+    let look = asked.as_ref().filter(|_| looks || left);
+    let look = look.map(|asked| (asked, firewall::look(asked)));
+    let mut left_open = look.as_ref().map_or_else(Vec::new, |(asked, look)| {
+        needless(ctx, supervisor, asked, &look.ours)
+    });
+    // Of others, this page has nothing to say.
+    left_open.retain(|key| {
+        let is_it = |port: &Port| (port.number, port.proto) == (key.number, key.proto);
+        ports.iter().any(is_it) || kept.taken_out().contains(key)
+    });
+    let mut left_in_use = left_open.clone();
+    left_in_use.retain(|key| asked.as_ref().is_some_and(|asked| asked.listens_at(*key)));
+    let wall = look.filter(|_| looks).map(|(_, look)| look.wall);
     Ok(Connection {
         says: ServerSays::of(&server.dir),
         bedrock: reach::bedrock_ping(&server.dir),
         lan: lan_ip(),
         gateway: reach::gateway(),
-        java: java.is_some(),
+        asked,
         wall,
+        left_open,
+        left_in_use,
         taken,
         ports,
         kept,
@@ -1001,8 +1109,8 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let server_port = ports.first().map_or(25565, |port| port.number);
     let says = ServerSays::of(&server.dir);
     let java = java_of(ctx, &server.config);
-    let blocked =
-        java.is_some_and(|java| matches!(firewall::look(&java, &ports), Wall::Blocked { .. }));
+    let wall = java.map(|java| firewall::look(&Asked::of(&java, &ports)).wall);
+    let blocked = matches!(wall, Some(Wall::Blocked { .. }));
     Ok(Asks {
         shut_here: says.only_here || blocked,
         port: kept.asked_port(server_port),
@@ -1611,17 +1719,37 @@ impl Backend for CoreBackend {
     fn allow_in_firewall(
         &self,
         id: &str,
+        asked: Asked,
         over_block: bool,
         owner: Option<isize>,
     ) -> Fut<Result<()>> {
         let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
         let id = id.to_string();
         result(&self.runtime, move || {
-            let server = server_of(&ctx.store, &id)?;
-            let java = java_of(&ctx, &server.config).ok_or(Error::Firewall(NotAllowed::Failed))?;
-            let kept = ctx.reach.get(&id);
-            let ports = ports_of(&server, &kept, &supervisor);
-            firewall::allow(&java, &ports, over_block, owner)
+            if asked_now(&ctx, &supervisor, &id, &asked)? != asked {
+                return Err(Error::Firewall(NotAllowed::Changed));
+            }
+            let needless = |ours: &[PortKey]| needless_at_rest(&ctx, &supervisor, &asked, ours);
+            firewall::allow(&asked, needless, over_block, owner)
+        })
+    }
+
+    fn close_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        port: PortKey,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            let now = asked_now(&ctx, &supervisor, &id, &asked)?;
+            let needed = needless(&ctx, &supervisor, &now, &[port]).is_empty();
+            if needed || now.listens_at(port) {
+                return Err(Error::Firewall(NotAllowed::Changed));
+            }
+            firewall::close(&now, port, owner)
         })
     }
 
@@ -6874,7 +7002,7 @@ mod tests {
         assert!(!shown.says.answers);
         assert_eq!(shown.taken, [None, None]);
         // Nothing is known of it outside, so the firewall is not looked at.
-        assert_eq!((shown.wall, shown.java), (None, false));
+        assert_eq!((shown.wall, shown.asked), (None, None));
     }
 
     #[test]
@@ -6947,8 +7075,206 @@ mod tests {
         // Without a Java there is nothing the firewall can be told of, and
         // Windows is not asked for anything.
         server_with(&backend, &temp.path().join("a"), "");
-        let allowed = gpui_kit::block_on(backend.allow_in_firewall("a", false, None));
-        assert!(matches!(allowed, Err(Error::Firewall(_))), "{allowed:?}");
+        let none = Asked::of(Path::new(""), &[]);
+        let allowed = gpui_kit::block_on(backend.allow_in_firewall("a", none, false, None));
+        assert!(is_changed(&allowed), "{allowed:?}");
+    }
+
+    fn is_changed(told: &Result<()>) -> bool {
+        matches!(told, Err(Error::Firewall(NotAllowed::Changed)))
+    }
+
+    /// Gives the server a Java of its own, which is none: no rule is about it.
+    fn with_java(backend: &CoreBackend, id: &str, java: &Path) {
+        std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+        if !java.exists() {
+            std::fs::write(java, "").unwrap();
+        }
+        let store = &backend.ctx.store;
+        let path = java.to_path_buf();
+        let custom = |config: &mut ServerConfig| {
+            config.java = JavaChoice::Custom { path: path.clone() };
+        };
+        store.change(id, custom).unwrap();
+    }
+
+    const fn tcp(number: u16) -> PortKey {
+        PortKey {
+            number,
+            proto: Proto::Tcp,
+        }
+    }
+
+    /// No question of Windows can come in a test: nobody has noted the file of the
+    /// app, see `elevated::note_app`.
+    #[test]
+    fn what_changed_since_the_question_is_not_let_through_the_firewall() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        server_with(&backend, &dir, "server-port=25570\n");
+        let java = temp.path().join("one").join("java.exe");
+        with_java(&backend, "a", &java);
+        let seen = || {
+            let shown = gpui_kit::block_on(backend.connection("a")).unwrap();
+            shown.asked.unwrap()
+        };
+        let allow = |asked| gpui_kit::block_on(backend.allow_in_firewall("a", asked, true, None));
+        let before = seen();
+        assert_eq!(before.ports(), [tcp(25570)]);
+
+        // Another port, written by whoever can write to the folder.
+        std::fs::write(dir.join("server.properties"), "server-port=25571\n").unwrap();
+        assert!(is_changed(&allow(before)));
+        // Asked again, it is about what is there now.
+        let before = seen();
+        assert_eq!(before.ports(), [tcp(25571)]);
+
+        // One more port.
+        let own = OwnPort {
+            name: "지도".to_string(),
+            number: 8100,
+            proto: Proto::Tcp,
+        };
+        let add = ConnectionChange::AddPort(own);
+        gpui_kit::block_on(backend.change_connection("a", add)).unwrap();
+        assert!(is_changed(&allow(before)));
+
+        // Another file at the same place, and another Java.
+        let before = seen();
+        std::fs::rename(&java, java.with_file_name("before.exe")).unwrap();
+        std::fs::write(&java, "").unwrap();
+        assert!(is_changed(&allow(before)));
+        let before = seen();
+        with_java(&backend, "a", &temp.path().join("two").join("java.exe"));
+        assert!(is_changed(&allow(before)));
+    }
+
+    #[test]
+    fn only_a_rule_that_no_server_with_this_java_needs_is_needless() {
+        let (temp, _runtime, backend) = core();
+        let java = temp.path().join("one").join("java.exe");
+        for (id, properties) in [("a", "server-port=25570\n"), ("b", "server-port=25571\n")] {
+            let dir = temp.path().join(id);
+            add(&backend, &dir, id);
+            std::fs::write(dir.join("server.properties"), properties).unwrap();
+            with_java(&backend, id, &java);
+        }
+        let ctx = &backend.ctx;
+        let asked = || {
+            let shown = gpui_kit::block_on(backend.connection("a")).unwrap();
+            shown.asked.unwrap()
+        };
+        let ours = [tcp(25570), tcp(25571), tcp(8100)];
+        let left = || needless(ctx, &backend.supervisor, &asked(), &ours);
+        assert_eq!(left(), [tcp(8100)]);
+
+        // The other one has a port of its own there, until it is not to be open.
+        let own = OwnPort {
+            name: "지도".to_string(),
+            number: 8100,
+            proto: Proto::Tcp,
+        };
+        let change = |change| gpui_kit::block_on(backend.change_connection("b", change)).unwrap();
+        change(ConnectionChange::AddPort(own));
+        assert_eq!(left(), []);
+        let close = || {
+            let close = backend.close_in_firewall("a", asked(), tcp(8100), None);
+            gpui_kit::block_on(close)
+        };
+        assert!(is_changed(&close()));
+        change(ConnectionChange::OpenPort(tcp(8100), false));
+        assert_eq!(left(), [tcp(8100)]);
+        // There is no such rule for this file, so nothing is left to do.
+        close().unwrap();
+
+        // With another Java it needs none of these.
+        with_java(&backend, "b", &temp.path().join("two").join("java.exe"));
+        assert_eq!(left(), [tcp(25571), tcp(8100)]);
+        // What cannot be read may need any of them.
+        let record = ctx.paths.state.join("connection").join("b.json");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert_eq!(left(), []);
+    }
+
+    /// When this process was started, as Windows counts.
+    fn own_start() -> u64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut times = [FILETIME::default(); 4];
+        let [started, ended, kernel, user] = &mut times;
+        // SAFETY: the handle of this process needs no closing, and the times outlive
+        // the call.
+        let done = unsafe { GetProcessTimes(GetCurrentProcess(), started, ended, kernel, user) };
+        assert_ne!(done, 0);
+        u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime)
+    }
+
+    #[test]
+    fn old_rules_stay_while_a_server_with_this_java_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let paths = paths_in(&temp);
+        let (one, two) = (temp.path().join("one"), temp.path().join("two"));
+        let (one, two) = (one.join("java.exe"), two.join("java.exe"));
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        for id in ["a", "b"] {
+            add(&backend, &temp.path().join(id), id);
+            with_java(&backend, id, &one);
+        }
+        drop(backend);
+        // The server "b" was left running by an earlier run: it is this process.
+        let record = serde_json::json!([{
+            "server_id": "b", "pid": std::process::id(), "started": own_start(),
+        }]);
+        std::fs::write(paths.state.join("run.json"), record.to_string()).unwrap();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        let ctx = &backend.ctx;
+        let left = |java: &Path| {
+            let asked = Asked::of(java, &[]);
+            needless_at_rest(ctx, &backend.supervisor, &asked, &[tcp(8100)])
+        };
+        assert!(!backend.supervisor.state("b").borrow().state.is_off());
+        // It is the Java of its run that counts, whatever its settings say.
+        let runs = std::env::current_exe().unwrap();
+        for settings in [&one, &two] {
+            with_java(&backend, "b", settings);
+            assert_eq!(left(&runs), []);
+            assert_eq!(left(&one), [tcp(8100)]);
+        }
+    }
+
+    #[test]
+    fn a_port_that_a_server_with_this_java_listens_at_is_not_closed() {
+        let (temp, _runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        // This process stands for the server that runs, whatever its files say.
+        let java = std::env::current_exe().unwrap();
+        with_java(&backend, "a", &java);
+        let asked = Asked::of(&java, &[]);
+        let listens = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp(listens.local_addr().unwrap().port());
+        let udp = PortKey {
+            proto: Proto::Udp,
+            ..port
+        };
+        assert!(asked.listens_at(port) && !asked.listens_at(udp));
+        let other = temp.path().join("java.exe");
+        std::fs::write(&other, "").unwrap();
+        assert!(!Asked::of(&other, &[]).listens_at(port));
+
+        let ctx = &backend.ctx;
+        let at_rest = || needless_at_rest(ctx, &backend.supervisor, &asked, &[port]);
+        assert_eq!(at_rest(), []);
+        let close = || {
+            let close = backend.close_in_firewall("a", asked.clone(), port, None);
+            gpui_kit::block_on(close)
+        };
+        assert!(is_changed(&close()));
+        drop(listens);
+        assert_eq!(at_rest(), [port]);
+        // It gets as far as the rules now, which this file can have none of.
+        assert!(!is_changed(&close()));
     }
 
     // The look at the address when a server starts, and the ports before it
