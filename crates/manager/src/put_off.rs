@@ -1,7 +1,11 @@
 //! What puts those on a server off it, such as [끄기] and [다시 시작]: with
 //! anyone on, the user is asked first, wherever it was pressed.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    rc::Rc,
+};
 
 use gpui_kit::{
     App, Entity, ParentElement as _, SharedString, Styled as _, Window, component::WindowExt as _,
@@ -29,9 +33,35 @@ pub(crate) fn players_line(online: u32) -> Option<String> {
     (online > 0).then(|| format!("{online}명이 접속해 있습니다"))
 }
 
+/// Holds a server while it is looked up or asked about, so that there is one
+/// question of it at a time.
+struct Held {
+    all: Rc<RefCell<HashSet<String>>>,
+    id: String,
+}
+
+impl Held {
+    /// `None` while the server is held already.
+    fn take(all: &Rc<RefCell<HashSet<String>>>, id: &str) -> Option<Self> {
+        let free = all.borrow_mut().insert(id.to_string());
+        free.then(|| Held {
+            all: all.clone(),
+            id: id.to_string(),
+        })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.all.borrow_mut().remove(&self.id);
+    }
+}
+
 /// Does `then` for the server `id`: at once if nobody is on it or the number is
-/// not known, and else once the user has said so. It is given once. The number
-/// follows who comes and goes while it is asked.
+/// not known, and else once the user has said so. It is given once, and only
+/// while the run that it was pressed for goes on. The number follows who comes
+/// and goes while it is asked. A press is not heard while another of the same
+/// server is looked up or asked about.
 pub(crate) fn ask_if_anyone(
     model: &Entity<AppModel>,
     id: &str,
@@ -46,6 +76,16 @@ pub(crate) fn ask_if_anyone(
         then(window, cx);
         return;
     }
+    let Some(held) = Held::take(&read.asking, id) else {
+        return;
+    };
+    let state = read.backend().state(id);
+    let run = state.borrow().run;
+    let then = move |window: &mut Window, cx: &mut App| {
+        if state.borrow().run == run {
+            then(window, cx);
+        }
+    };
     // Asked anew: what the model has of a server that no page shows is old.
     let overview = read.backend().overview(id);
     window
@@ -53,19 +93,20 @@ pub(crate) fn ask_if_anyone(
             let mut overview = overview.await;
             let online = Rc::new(Cell::new(overview.borrow_and_update().players.online));
             let watched = Rc::downgrade(&online);
-            let opened = cx.update(|window, cx| {
-                if online.get() == 0 {
+            let opened = cx.update(move |window, cx| {
+                // Another window has opened meanwhile: nothing is done behind it.
+                if window.has_active_dialog(cx) {
+                } else if online.get() == 0 {
                     then(window, cx);
-                } else if !window.has_active_dialog(cx) {
-                    // A second press finds the question there.
-                    ask(asked, online, then, window, cx);
+                } else {
+                    ask(asked, online, held, then, window, cx);
                 }
             });
             if opened.is_err() {
                 return;
             }
             // Until the question, which holds the number, is gone.
-            while overview.changed().await.is_ok() {
+            while watched.strong_count() > 0 && overview.changed().await.is_ok() {
                 let Some(online) = watched.upgrade() else {
                     break;
                 };
@@ -81,6 +122,7 @@ pub(crate) fn ask_if_anyone(
 fn ask(
     asked: PutOff,
     online: Rc<Cell<u32>>,
+    held: Held,
     then: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -89,6 +131,8 @@ fn ask(
     let done = Cell::new(false);
     dialog(title)
         .body(move |_, _| {
+            // The question keeps the server until it is gone.
+            let _held = &held;
             let players = players_line(online.get());
             let more = more.clone().filter(|_| players.is_some());
             div()

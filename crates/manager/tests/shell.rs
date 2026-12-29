@@ -2410,3 +2410,71 @@ fn an_answer_for_a_server_that_is_off_by_then_does_nothing(cx: &mut TestAppConte
     answer(&run, cx);
     assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
 }
+
+/// The server ends and is run anew.
+fn run_anew(run: &Run, cx: &mut TestAppContext) {
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, OAK, running());
+}
+
+#[gpui_kit::test]
+fn a_yes_stops_or_restarts_no_later_run_than_the_one_asked_about(cx: &mut TestAppContext) {
+    let run = running_with(cx, 4);
+    run.click_id(cx, "power");
+    run_anew(&run, cx);
+    answer(&run, cx);
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+
+    // The answer let the server go, so the next press is heard.
+    run.click_id(cx, "restart");
+    assert!(run.has(cx, ASK_RESTART));
+    run_anew(&run, cx);
+    answer(&run, cx);
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_while_who_is_on_is_looked_up_is_left_alone(cx: &mut TestAppContext) {
+    let run = running_with(cx, 0);
+    run.backend.hold_overview();
+    run.click_id(cx, "power");
+    run_anew(&run, cx);
+    run.backend.release_overview();
+    cx.run_until_parked();
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn a_second_press_while_who_is_on_is_looked_up_does_nothing(cx: &mut TestAppContext) {
+    let run = running_with(cx, 0);
+    run.backend.hold_overview();
+    run.click_id(cx, "power");
+    run.click_id(cx, "power");
+    run.click_id(cx, "restart");
+    run.backend.release_overview();
+    cx.run_until_parked();
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
+    assert_eq!(run.count(&Call::Restart(OAK.into())), 0);
+}
+
+#[gpui_kit::test]
+fn a_window_opened_meanwhile_leaves_the_server_alone(cx: &mut TestAppContext) {
+    for online in [0, 4] {
+        let run = running_with(cx, online);
+        run.backend.hold_overview();
+        run.click_id(cx, "power");
+        run.step(cx, |window, cx| {
+            mcsm_ui::dialog("다른 창").cancel_first().open(window, cx)
+        });
+        run.backend.release_overview();
+        cx.run_until_parked();
+        assert!(!run.has(cx, ASK_STOP));
+        assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+
+        // Nothing is left waiting: the next press is heard.
+        run.click_id(cx, "dialog-cancel");
+        run.click_id(cx, "power");
+        assert_eq!(run.has(cx, ASK_STOP), online > 0);
+        assert_eq!(run.count(&Call::Stop(OAK.into())), usize::from(online == 0));
+    }
+}

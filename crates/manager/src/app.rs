@@ -40,7 +40,7 @@ pub use schedule::ScheduleDemo;
 pub use update::Update;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     net::Ipv4Addr,
     path::PathBuf,
@@ -517,6 +517,8 @@ pub struct AppModel {
     /// How often [끄기] was pressed of each server: what waits to be started
     /// goes by it.
     stops_pressed: HashMap<String, Rc<Cell<u64>>>,
+    /// Of which servers [끄기] or [다시 시작] is looked up or asked about.
+    pub(crate) asking: Rc<RefCell<HashSet<String>>>,
     /// Overdue stops the user chose to wait for, by when they began.
     waiting: HashMap<String, SystemTime>,
     /// What waits for an answer, each with the number it is answered by.
@@ -642,6 +644,7 @@ impl AppModel {
                 retried: HashSet::new(),
                 starting: HashMap::new(),
                 stops_pressed: HashMap::new(),
+                asking: Rc::default(),
                 waiting: HashMap::new(),
                 questions: VecDeque::new(),
                 numbered: 0,
