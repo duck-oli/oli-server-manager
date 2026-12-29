@@ -601,10 +601,9 @@ fn the_way_back_says_what_is_lost(cx: &mut TestAppContext) {
     run.click(cx, "모드팩 메뉴");
     run.click(cx, "1.8.4로 되돌리기");
     assert!(run.shows(cx, "1.8.4로 되돌릴까요?"));
-    assert!(run.shows(
-        cx,
-        "업데이트한 뒤 플레이한 내용이 사라집니다. 지금 상태는 먼저 백업합니다."
-    ));
+    // What is lost has a line of its own, which is written as a warning.
+    assert!(run.has(cx, "업데이트한 뒤 플레이한 내용이 사라집니다."));
+    assert!(run.has(cx, "지금 상태는 먼저 백업합니다."));
     run.answer(cx, "취소");
     assert!(run.backend.pack_undos().is_empty());
 

@@ -817,10 +817,19 @@ impl ContentPage {
         let model = self.model.clone();
         dialog(title)
             .body(move |_, _| {
-                div().text_color(color::DIM).child(line(
-                    "pack-lost",
-                    "업데이트한 뒤 플레이한 내용이 사라집니다. 지금 상태는 먼저 백업합니다.",
-                ))
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .child(warning(
+                        "pack-lost",
+                        "업데이트한 뒤 플레이한 내용이 사라집니다.",
+                    ))
+                    .child(
+                        div()
+                            .text_color(color::DIM)
+                            .child(line("pack-first", "지금 상태는 먼저 백업합니다.")),
+                    )
             })
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {

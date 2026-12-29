@@ -432,24 +432,29 @@ impl SettingsPage {
         let title = format!("{core}{} 되돌릴까요?", toward(&undo.game));
         let said = format!("{core}{} 되돌렸습니다", toward(&undo.game));
         let when = format_backup_time(undo.at, SystemTime::now());
-        let back = format!(
-            "서버 전체가 {when}, 코어를 바꾸기 전으로 돌아갑니다. 그 뒤에 플레이한 내용은 사라집니다."
-        );
+        let back = format!("서버 전체가 {when}, 코어를 바꾸기 전으로 돌아갑니다.");
         let button_ = stops(&self.model, &server, "끄고 되돌리기", "되돌리기");
         let (model, of) = (self.model.clone(), server.clone());
         let done_model = self.model.clone();
         dialog(title)
             .body(move |_, cx| {
-                let mut said = vec![
-                    ("core-undo-back", back.clone()),
-                    ("core-undo-first", BACKUP_NOW.to_string()),
-                ];
+                let mut rest = vec![("core-undo-first", BACKUP_NOW.to_string())];
                 let model = model.read(cx);
                 let players = players_on(model, &of);
-                said.extend(players.map(|players| ("core-undo-players", players)));
+                rest.extend(players.map(|players| ("core-undo-players", players)));
                 let why = unheld(model, &of);
-                said.extend(why.map(|why| ("core-unheld", why.to_string())));
-                lines(said)
+                rest.extend(why.map(|why| ("core-unheld", why.to_string())));
+                // What is lost stands apart from what is only so.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .child(lines(vec![("core-undo-back", back.clone())]))
+                    .child(warning(
+                        "core-undo-lost",
+                        "그 뒤에 플레이한 내용은 사라집니다.",
+                    ))
+                    .child(lines(rest))
             })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
                 let done = done_model.update(cx, |model, cx| {

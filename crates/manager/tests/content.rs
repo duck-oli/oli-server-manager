@@ -2091,9 +2091,11 @@ fn the_world_in_use_has_no_delete(cx: &mut TestAppContext) {
 
     run.click(cx, "하늘섬 메뉴");
     run.click(cx, "삭제");
-    assert!(run.shows(cx, "'하늘섬' 월드를 삭제할까요?"));
+    assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보낼까요?"));
     assert_eq!(run.count_of(|call| matches!(call, Call::TrashWorld(..))), 0);
-    run.answer(cx, "삭제");
+    // It can be had back: the button is the blue one, not that of a loss.
+    assert!(run.step(cx, |window, _| common::is_blue(window, "휴지통으로 보내기")));
+    run.answer(cx, "휴지통으로 보내기");
     let trashed = Call::TrashWorld(OAK.to_string(), "하늘섬".to_string());
     assert_eq!(run.count(&trashed), 1);
     assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보냈습니다"));
@@ -2322,7 +2324,7 @@ fn the_worlds_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     // "탐색기로 열기" first, then "삭제".
     run.press(cx, "down");
     run.press(cx, "enter");
-    assert!(run.shows(cx, "'하늘섬' 월드를 삭제할까요?"));
+    assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보낼까요?"));
     run.press(cx, "escape");
     run.tab_to(cx, "하늘섬 월드로 바꾸기");
     run.press(cx, "enter");
@@ -3460,7 +3462,7 @@ fn a_world_that_became_another_while_asked_is_not_deleted(cx: &mut TestAppContex
     run.backend.set_worlds(OAK, sized.collect());
     run.backend.tell_contents_changed();
     cx.run_until_parked();
-    run.answer(cx, "삭제");
+    run.answer(cx, "휴지통으로 보내기");
 
     assert_eq!(listed().len(), 2, "nothing is deleted");
     assert!(run.shows(cx, "월드를 삭제하지 못했습니다"));

@@ -597,7 +597,8 @@ fn undoing_asks_and_the_button_goes_after(cx: &mut TestAppContext) {
     assert!(run.has(cx, "Vanilla 26.3으로 되돌릴까요?"));
     assert!(run.shows(cx, "서버 전체가 어제 "));
     assert!(run.shows(cx, "코어를 바꾸기 전으로 돌아갑니다"));
-    assert!(run.shows(cx, "그 뒤에 플레이한 내용은 사라집니다."));
+    // What is lost has a line of its own, which is written as a warning.
+    assert!(run.has(cx, "그 뒤에 플레이한 내용은 사라집니다."));
     assert!(run.shows(cx, "지금 상태는 먼저 백업합니다."));
     assert!(run.shows(cx, "4명이 접속해 있습니다"));
     assert!(run.focused(cx, "취소"));

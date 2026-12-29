@@ -318,8 +318,9 @@ impl ContentPage {
             return;
         };
         let page = cx.entity().downgrade();
-        dialog(format!("'{name}' 월드를 삭제할까요?"))
-            .careful_action("삭제", BtnStyle::Primary, move |window, cx| {
+        // It goes to the Recycle Bin: no loss, so not in the colour of one.
+        dialog(format!("'{name}' 월드를 휴지통으로 보낼까요?"))
+            .careful_action("휴지통으로 보내기", BtnStyle::Primary, move |window, cx| {
                 let _ = page.update(cx, |page, cx| {
                     if page.server.as_ref() == Some(&server) {
                         page.trash_world(world.clone(), window, cx);
