@@ -135,6 +135,8 @@ pub struct Managers {
     /// What is done as the managers are told who plays.
     pub on_me: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub calls: Mutex<Vec<String>>,
+    /// Which managers were to be looked for at once, `None` for all of them.
+    pub hurried: Mutex<Vec<Option<u8>>>,
 }
 
 #[async_trait]
@@ -166,6 +168,11 @@ impl Backend for Managers {
         self.note(format!("again {}", host[0]));
     }
 
+    fn hurry(&self, host: Option<[u8; 32]>) {
+        let host = host.map(|host| host[0]);
+        self.hurried.lock().unwrap().push(host);
+    }
+
     fn tell_me(&self, player: Option<Player>) {
         let name = player.map_or("nobody".to_string(), |player| player.name);
         self.note(format!("me {name}"));
@@ -185,6 +192,11 @@ impl Managers {
     /// What was asked since this was called last.
     pub fn took(&self) -> Vec<String> {
         std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    /// The same of what was to be looked for at once.
+    pub fn took_hurried(&self) -> Vec<Option<u8>> {
+        std::mem::take(&mut *self.hurried.lock().unwrap())
     }
 
     pub fn change(&self, server: &str, change: impl FnOnce(&mut Server)) {
@@ -217,6 +229,10 @@ pub struct Told {
     pub came: Vec<Came>,
     pub right: Vec<PathBuf>,
     pub offline: bool,
+    /// Tells that the net is another.
+    pub net: watch::Sender<u64>,
+    /// What the clock tells, and for how long the PC was awake.
+    pub clocks: (Duration, Duration),
     pub kept: Option<Pack>,
     /// The server whose game runs before the launcher does.
     pub earlier: Option<String>,
@@ -653,6 +669,14 @@ impl Hands for Fake {
         self.told(|told| told.offline)
     }
 
+    fn net_changes(&self) -> watch::Receiver<u64> {
+        self.told(|told| told.net.subscribe())
+    }
+
+    fn clocks(&self) -> (Duration, Duration) {
+        self.told(|told| told.clocks)
+    }
+
     fn browse(&self, address: &str) {
         self.told(|told| told.calls.push(format!("browse {address}")));
     }
@@ -732,6 +756,7 @@ pub async fn world_after(
         slow: Mutex::default(),
         on_me: Mutex::default(),
         calls: Mutex::default(),
+        hurried: Mutex::default(),
     });
     let mut choices = Choices::open(&paths).unwrap();
     choose(&mut choices);

@@ -1166,6 +1166,21 @@ async fn the_number_of_a_flow_is_not_used_again_at_once() {
     assert!(after < Duration::from_secs(8), "{after:?}");
 }
 
+/// The manager takes a while to look at the server once more after it has said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_sent_as_soon_as_a_flow_is_said_to_be_open_is_taken() {
+    let (voice, _voices) = echo_udp().await;
+    let door = TestDoor::with(vec![udp(voice)]);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    door.slow.store(true, Ordering::SeqCst);
+    let (_send, mut recv) = stranger.say(&flow(voice, 7)).await;
+    recv.read_exact(&mut [0; 1]).await.unwrap();
+    send_parts(&stranger, 7, 1, b"first");
+    let back = timeout(Duration::from_secs(3), read_parts(&stranger, 7, 5)).await;
+    assert_eq!(back.expect("the first is lost"), b"first");
+}
+
 /// The router is not asked for a port: what could do so is not in the program.
 #[test]
 fn nothing_that_maps_ports_is_compiled_in() {

@@ -419,6 +419,7 @@ impl Launcher {
 
     /// Brings the window to the front, or opens it.
     pub fn show(&mut self, cx: &mut Context<Self>) {
+        self.desk.window_shown();
         match self.window {
             Some(window) => {
                 // Not now: it may be the one that asks.

@@ -1,7 +1,11 @@
 //! The launcher's end: it finds the manager, and finds it again when it was gone.
 
 use std::{
+    collections::hash_map::RandomState,
+    future::pending,
+    hash::{BuildHasher, Hasher},
     io,
+    mem::{Discriminant, discriminant},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -36,6 +40,13 @@ const ATTEMPT: Duration = Duration::from_secs(3);
 const FIRST_ATTEMPT: Duration = Duration::from_secs(10);
 /// Between two attempts.
 const AGAIN: Duration = Duration::from_millis(2500);
+/// After so many in a row that reached no manager it is one that is off, or a PC
+/// without a net: each wait is twice the one before from then on, up to `SELDOM`.
+const SOON: u32 = 4;
+const SELDOM: Duration = Duration::from_secs(30);
+/// By which part such a wait is shorter or longer, by chance: so that not all of them
+/// look for it at the same moment for ever.
+const CHANCE: f64 = 0.1;
 /// The same after `REFUSALS` in a row. It may be that only the house is full, so it is
 /// not given up.
 const REFUSED_AGAIN: Duration = Duration::from_secs(10);
@@ -52,12 +63,47 @@ fn limit(linked_before: bool) -> Duration {
     }
 }
 
-/// How long to wait after so many refusals in a row.
-fn pause(ended: Linked, refusals: u32) -> Duration {
+/// How long to wait after so many attempts in a row that ended like this. `chance`
+/// is one of 0 to 1.
+fn pause(ended: Linked, row: u32, chance: f64) -> Duration {
     match ended {
         Linked::Outdated { .. } => OUTDATED_AGAIN,
-        Linked::Refused if refusals >= REFUSALS => REFUSED_AGAIN,
+        Linked::Refused if row >= REFUSALS => REFUSED_AGAIN,
+        Linked::Away if row > SOON => {
+            let twice = AGAIN.saturating_mul(1 << (row - SOON).min(8));
+            twice
+                .min(SELDOM)
+                .mul_f64(1.0 - CHANCE + 2.0 * CHANCE * chance)
+        }
         _ => AGAIN,
+    }
+}
+
+/// One of 0 to 1, another each time.
+fn chance() -> f64 {
+    // What the tables of the standard library are kept apart by.
+    let bits = RandomState::new().build_hasher().finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// How the attempts have ended since the last link, or since it was hurried.
+#[derive(Default)]
+struct Tries {
+    last: Option<Discriminant<Linked>>,
+    /// How many ended like the last, in a row.
+    row: u32,
+}
+
+impl Tries {
+    /// How long to wait after one more, which ended like this.
+    fn pause_after(&mut self, ended: Linked, chance: f64) -> Duration {
+        let kind = Some(discriminant(&ended));
+        self.row = match self.last == kind {
+            true => self.row.saturating_add(1),
+            false => 1,
+        };
+        self.last = kind;
+        pause(ended, self.row, chance)
     }
 }
 
@@ -65,15 +111,22 @@ fn pause(ended: Linked, refusals: u32) -> Duration {
 fn after_a_link(began: Instant, ended: Linked) -> Instant {
     match ended {
         // It was told just now, however long the link had held.
-        Linked::Outdated { .. } => Instant::now() + pause(ended, 0),
-        _ => began + pause(ended, 0),
+        Linked::Outdated { .. } => Instant::now() + pause(ended, 0, 0.5),
+        _ => began + pause(ended, 0, 0.5),
+    }
+}
+
+/// Until it is asked to look for the manager now.
+async fn asked_for(hurry: &mut watch::Receiver<()>) {
+    if hurry.changed().await.is_err() {
+        pending::<()>().await;
     }
 }
 
 /// How it stands with the manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linked {
-    /// Not reached. It is tried on and on.
+    /// Not reached. It is tried on and on, more and more rarely.
     Away,
     /// The link does not hold any more, or too many are in: that is not told.
     Refused,
@@ -124,6 +177,9 @@ struct Shared {
     key: Key,
     net: Net,
     end: Mutex<End>,
+    /// How often an attempt has asked for the endpoint.
+    #[cfg(test)]
+    asked: std::sync::atomic::AtomicUsize,
 }
 
 enum End {
@@ -136,8 +192,13 @@ enum End {
 impl Way {
     /// The same `key` each time, by which the managers know this friend again.
     pub fn new(key: Key, net: Net) -> Way {
-        let end = Mutex::new(End::Unmade);
-        Way(Arc::new(Shared { key, net, end }))
+        Way(Arc::new(Shared {
+            key,
+            net,
+            end: Mutex::new(End::Unmade),
+            #[cfg(test)]
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        }))
     }
 
     /// Keeps a connection to the manager of a link. Within a tokio runtime.
@@ -146,8 +207,10 @@ impl Way {
         let (servers, told) = watch::channel(None);
         let (line, lines) = watch::channel(None);
         let me = watch::Sender::new(None);
+        let hurry = watch::Sender::new(());
         let stop = CancellationToken::new();
         let dialer = Dialer {
+            hurry: hurry.subscribe(),
             way: self.clone(),
             invite,
             state,
@@ -163,6 +226,7 @@ impl Way {
             servers: told,
             line: lines,
             me,
+            hurry,
             stop,
             tasks,
             own: None,
@@ -179,6 +243,10 @@ impl Way {
     }
 
     async fn endpoint(&self) -> Option<Endpoint> {
+        #[cfg(test)]
+        self.0
+            .asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut end = self.0.end.lock().await;
         if let End::Unmade = *end {
             let made = self.0.net.endpoint(&self.0.key, Side::Friend).await;
@@ -198,6 +266,7 @@ pub struct Friend {
     line: watch::Receiver<Option<Line>>,
     /// Who plays here, for each link there is.
     me: watch::Sender<Option<Ask>>,
+    hurry: watch::Sender<()>,
     stop: CancellationToken,
     /// Ended with this.
     tasks: JoinSet<()>,
@@ -265,6 +334,14 @@ impl Friend {
         });
     }
 
+    /// Looks for a manager that is not reached now, not at the next time, and soon
+    /// again from then on: the friend wants to go there, or this PC's net is another.
+    /// An attempt that is being made gives way to a new one, which then runs to its
+    /// end whatever is asked. Nothing happens to a link there is.
+    pub fn hurry(&self) {
+        self.hurry.send_replace(());
+    }
+
     /// Takes leave of the manager, which so knows at once.
     pub async fn close(mut self) {
         self.stop.cancel();
@@ -315,6 +392,7 @@ struct Dialer {
     servers: watch::Sender<Option<Told>>,
     line: watch::Sender<Option<Line>>,
     me: watch::Receiver<Option<Ask>>,
+    hurry: watch::Receiver<()>,
     stop: CancellationToken,
 }
 
@@ -332,30 +410,41 @@ impl Dialer {
     }
 
     async fn dial(&self) {
+        let mut hurry = self.hurry.clone();
         let mut linked = false;
-        let mut refusals = 0;
+        let mut tries = Tries::default();
         loop {
-            let began = Instant::now();
-            let begun = timeout(limit(linked), self.begin()).await;
+            let mut began = Instant::now();
+            // An attempt that is on gives way to one that is asked for: it was begun
+            // on another net, or is not worth being waited for. That one runs to its
+            // end or its limit, whatever is asked meanwhile, which begins the next at
+            // once: so those that are asked for one after the other keep none from it.
+            let begun = tokio::select! {
+                begun = timeout(limit(linked), self.begin()) => begun,
+                () = asked_for(&mut hurry) => {
+                    tries = Tries::default();
+                    began = Instant::now();
+                    timeout(limit(linked), self.begin()).await
+                }
+            };
             let (ended, wait) = match begun.unwrap_or(Err(Linked::Away)) {
                 Ok((line, told)) => {
                     linked = true;
-                    refusals = 0;
+                    tries = Tries::default();
                     let ended = self.stay(line, told).await;
+                    // What was asked for while it held was there.
+                    hurry.mark_unchanged();
                     // A line that is lost is looked for at once, if it has held.
                     (ended, after_a_link(began, ended))
                 }
-                Err(ended) => {
-                    refusals = match ended {
-                        Linked::Refused => refusals + 1,
-                        _ => 0,
-                    };
-                    (ended, Instant::now() + pause(ended, refusals))
-                }
+                Err(ended) => (ended, Instant::now() + tries.pause_after(ended, chance())),
             };
             self.line.send_replace(None);
             self.become_(ended);
-            sleep_until(wait).await;
+            tokio::select! {
+                () = sleep_until(wait) => {}
+                () = asked_for(&mut hurry) => tries = Tries::default(),
+            }
         }
     }
 
@@ -425,7 +514,7 @@ impl Dialer {
                 stream.end();
             }
         }
-        std::future::pending().await
+        pending().await
     }
 
     fn address(&self) -> Option<EndpointAddr> {
@@ -516,15 +605,76 @@ mod tests {
         assert_eq!(limit(false), Duration::from_secs(10));
         assert_eq!(limit(true), Duration::from_secs(3));
         let ms = Duration::from_millis;
-        assert_eq!(pause(Linked::Away, 0), ms(2500));
-        for refusals in 1..4 {
-            assert_eq!(pause(Linked::Refused, refusals), ms(2500));
+        for chance in [0.0, 0.5, 1.0] {
+            for row in 0..=4 {
+                assert_eq!(pause(Linked::Away, row, chance), ms(2500));
+            }
+            for refusals in 1..4 {
+                assert_eq!(pause(Linked::Refused, refusals, chance), ms(2500));
+            }
+            assert_eq!(pause(Linked::Refused, 4, chance), ms(10_000));
+            assert_eq!(pause(Linked::Refused, 9, chance), ms(10_000));
+            let who = Who::Manager;
+            assert_eq!(pause(Linked::Outdated { who }, 9, chance), ms(30_000));
         }
-        assert_eq!(pause(Linked::Refused, 4), ms(10_000));
-        assert_eq!(pause(Linked::Refused, 9), ms(10_000));
-        let who = Who::Manager;
-        assert_eq!(pause(Linked::Outdated { who }, 0), ms(30_000));
         assert_eq!(VERSION, 1);
+    }
+
+    #[test]
+    fn a_manager_that_is_not_there_is_looked_for_more_and_more_rarely() {
+        let ms = Duration::from_millis;
+        let mut tries = Tries::default();
+        let waits: Vec<_> = (0..10)
+            .map(|_| tries.pause_after(Linked::Away, 0.5).as_millis())
+            .collect();
+        let seldom = [5000, 10_000, 20_000, 30_000, 30_000, 30_000];
+        assert_eq!(waits[..4], [2500; 4]);
+        assert_eq!(waits[4..], seldom);
+        // A little by chance, and never much longer than half a minute.
+        assert_eq!(pause(Linked::Away, 5, 0.0), ms(4500));
+        assert_eq!(pause(Linked::Away, 5, 1.0), ms(5500));
+        assert_eq!(pause(Linked::Away, u32::MAX, 0.0), ms(27_000));
+        assert_eq!(pause(Linked::Away, u32::MAX, 1.0), ms(33_000));
+        let chances: Vec<f64> = (0..50).map(|_| chance()).collect();
+        assert!(chances.iter().all(|chance| (0.0..1.0).contains(chance)));
+        assert!(chances.iter().any(|chance| *chance != chances[0]));
+        // Another end begins the row anew, and so does the same again after it.
+        assert_eq!(tries.pause_after(Linked::Refused, 0.5), ms(2500));
+        assert_eq!(tries.pause_after(Linked::Away, 0.5), ms(2500));
+    }
+
+    /// Each attempt fails at once here: the end is closed.
+    #[tokio::test(start_paused = true)]
+    async fn it_is_looked_for_at_once_when_that_is_asked_for() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let way = Way::new(Key::new([2; 32]), Net::Here { host: 1 });
+        way.close().await;
+        let host = common::host_key().id();
+        let secret = crate::Secret::new([9; 32]);
+        let friend = way.dial(Invite { host, secret });
+        let attempts = || way.0.asked.load(SeqCst);
+        let second = Duration::from_secs(1);
+        // At once, and after 2.5, 5, 7.5 and 10 seconds.
+        tokio::time::sleep(11 * second).await;
+        assert_eq!(attempts(), 5);
+        // 1,440 of them in an hour before.
+        tokio::time::sleep(3600 * second).await;
+        let in_an_hour = attempts();
+        assert!((105..=140).contains(&in_an_hour), "{in_an_hour}");
+        friend.hurry();
+        tokio::time::sleep(second / 10).await;
+        assert_eq!(attempts(), in_an_hour + 1);
+        // And soon again from then on.
+        tokio::time::sleep(11 * second).await;
+        assert_eq!(attempts(), in_an_hour + 5);
+        // Asked for twice while it waits is once.
+        tokio::time::sleep(600 * second).await;
+        let before = attempts();
+        friend.hurry();
+        friend.hurry();
+        tokio::time::sleep(second / 10).await;
+        assert_eq!(attempts(), before + 1);
+        assert_eq!(*friend.state().borrow(), Linked::Away);
     }
 
     #[tokio::test(start_paused = true)]
@@ -568,6 +718,37 @@ mod tests {
         common::wait("it is still held", || line.datagrams.count() == 0).await;
         let after = began.elapsed().as_secs();
         assert!((9..12).contains(&after), "{after}");
+    }
+
+    /// Nobody answers at that port, so an attempt takes its ten seconds.
+    #[tokio::test]
+    async fn an_attempt_that_is_on_gives_way_to_one_that_is_asked_for() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host = silent.local_addr().unwrap().port();
+        let way = Way::new(Key::new([2; 32]), Net::Here { host });
+        let secret = crate::Secret::new([9; 32]);
+        let host = common::host_key().id();
+        let friend = way.dial(Invite { host, secret });
+        common::wait("no attempt", || way.0.asked.load(SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(way.0.asked.load(SeqCst), 1);
+        let began = Instant::now();
+        friend.hurry();
+        common::wait("no new one", || way.0.asked.load(SeqCst) == 2).await;
+        assert!(began.elapsed() < Duration::from_secs(2));
+        // Asked for again and again, that one is still made to its end: ten seconds.
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            friend.hurry();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(way.0.asked.load(SeqCst), 2);
+        // And what was asked meanwhile begins the next at once after it.
+        common::wait("no third", || way.0.asked.load(SeqCst) == 3).await;
+        let after = began.elapsed().as_secs();
+        assert!((9..12).contains(&after), "{after}");
+        friend.close().await;
     }
 
     /// A relay knows an end by its number: two ends of one number push one another

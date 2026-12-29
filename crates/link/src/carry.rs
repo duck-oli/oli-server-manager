@@ -47,6 +47,10 @@ const QUIET: Duration = Duration::from_secs(60);
 const REFUSED: Duration = Duration::from_secs(1);
 /// How long a flow may take to open, up to the manager's answer.
 const OPENING: Duration = Duration::from_secs(10);
+/// More than the largest datagram there is.
+const ROOM: usize = 65536;
+/// How long it is waited after a socket told of something amiss.
+pub(crate) const AMISS: Duration = Duration::from_millis(1);
 
 /// A port that another program of this PC has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,24 +303,31 @@ async fn broken(recv: &mut RecvStream) {
     }
 }
 
-/// The next datagram of a socket. That another port is closed is told as an error
-/// here, and is none.
-pub(crate) async fn read_datagram(socket: &UdpSocket) -> Bytes {
-    read_datagram_from(socket).await.0
+/// Until a datagram may be there.
+pub(crate) async fn datagram_comes(socket: &UdpSocket) {
+    while socket.readable().await.is_err() {
+        sleep(AMISS).await;
+    }
 }
 
-async fn read_datagram_from(socket: &UdpSocket) -> (Bytes, SocketAddr) {
-    loop {
-        // Room only for one that is there, not for every flow that waits.
-        if socket.readable().await.is_ok() {
-            let mut datagram = Vec::with_capacity(65536);
-            match socket.try_recv_buf_from(&mut datagram) {
-                Ok((_, from)) => return (Bytes::copy_from_slice(&datagram), from),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(_) => {}
-            }
+/// The room that datagrams are read into, one after the other: each is used, or
+/// copied as long as it is, before the next one is read. Nothing is taken from the
+/// memory before the first comes.
+#[derive(Default)]
+pub(crate) struct Room(Vec<u8>);
+
+impl Room {
+    /// The datagram that is there, and where from. `None` if there is none after
+    /// all. That another port is closed is told as an error here, and is none: after
+    /// one it is waited for `AMISS`.
+    pub fn take(&mut self, socket: &UdpSocket) -> io::Result<Option<(&[u8], SocketAddr)>> {
+        self.0.clear();
+        self.0.reserve(ROOM);
+        match socket.try_recv_buf_from(&mut self.0) {
+            Ok((_, from)) => Ok(Some((&self.0, from))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
         }
-        sleep(Duration::from_millis(1)).await;
     }
 }
 
@@ -325,33 +336,65 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     let socket = Arc::new(socket);
     let mut flows: HashMap<SocketAddr, Inlet> = HashMap::new();
     let mut tasks = JoinSet::new();
+    let mut room = Room::default();
+    // How much waits of all programs at this port.
+    let waiting = udp::Count::default();
     loop {
-        let (datagram, from) = tokio::select! {
-            Some(_) = tasks.join_next() => {
-                flows.retain(|_, inlet| !inlet.is_closed());
+        tokio::select! {
+            Some(ended) = tasks.join_next() => {
+                reap(&mut flows, ended.ok());
                 continue;
             }
-            read = read_datagram_from(&socket) => read,
+            () = datagram_comes(&socket) => {}
+        }
+        let (datagram, from) = match room.take(&socket) {
+            Ok(Some(taken)) => taken,
+            Ok(None) => continue,
+            Err(_) => {
+                sleep(AMISS).await;
+                continue;
+            }
         };
+        // Only what waits has a piece of the memory of its own, as long as it is.
         if let Some(inlet) = flows.get(&from) {
-            inlet.put(Instant::now(), datagram);
+            inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
         } else if flows.len() < MAX_FLOWS {
-            let (inlet, outlet) = udp::queue();
-            inlet.put(Instant::now(), datagram);
+            let (inlet, outlet) = udp::queue(&waiting);
+            inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
             flows.insert(from, inlet);
             tasks.spawn(flow(way.clone(), socket.clone(), from, port, outlet));
         }
     }
 }
 
+/// Forgets the flow of the program whose task has ended, and no other: one that
+/// rests after a refusal takes nothing either, and is still not asked for again.
+/// `None` for a task that did not come to its end.
+fn reap(flows: &mut HashMap<SocketAddr, Inlet>, ended: Option<SocketAddr>) {
+    match ended {
+        Some(program) => drop(flows.remove(&program)),
+        None => flows.retain(|_, inlet| !inlet.is_closed()),
+    }
+}
+
+/// Returns whose it was.
 async fn flow(
     way: Arc<Way>,
     socket: Arc<UdpSocket>,
     program: SocketAddr,
     port: u16,
     mut outlet: Outlet,
-) {
-    if go(&way, &socket, program, port, &mut outlet).await.is_err() {
+) -> SocketAddr {
+    let gone = go(&way, &socket, program, port, &mut outlet).await;
+    ended(gone, outlet).await;
+    program
+}
+
+/// What waited for a flow counts no longer as soon as the flow has ended, however it
+/// did. Apart from that, one that was refused or did not open rests.
+async fn ended(gone: NetResult<()>, outlet: Outlet) {
+    drop(outlet);
+    if gone.is_err() {
         // The program goes on sending. It would be asked for each datagram.
         sleep(REFUSED).await;
     }
@@ -380,8 +423,15 @@ async fn go(
         answer.map_err(|_| NetError::NotThere)?;
         Ok::<_, NetError>(stream)
     };
+    // Nothing is sent meanwhile: what becomes too old for it is let go.
+    let opened = tokio::select! {
+        opened = timeout(OPENING, open) => opened,
+        never = outlet.shed() => match never {},
+    };
     // The flow is free again if it does not open.
-    let mut stream = timeout(OPENING, open).await.map_err(|_| NetError::Away)??;
+    let mut stream = opened.map_err(|_| NetError::Away)??;
+    // Only now can the manager send anything for it.
+    flow.allow();
     let mut more = [0; 1];
     let mut last = Instant::now();
     loop {
@@ -395,6 +445,82 @@ async fn go(
             }
             () = sleep_until(last + way.quiet) => return Ok(()),
             _ = stream.recv.read(&mut more) => return Err(NetError::NotThere),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counted;
+
+    #[tokio::test]
+    async fn what_comes_to_a_socket_is_read_into_one_room() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let program = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = socket.local_addr().unwrap();
+        let mut room = Room::default();
+        let before = counted::large();
+        assert!(room.take(&socket).unwrap().is_none());
+        assert_eq!(counted::large() - before, 1);
+        for number in 0..50 {
+            program.send_to(&[number; 200], to).await.unwrap();
+            datagram_comes(&socket).await;
+            let (datagram, from) = room.take(&socket).unwrap().unwrap();
+            assert_eq!(datagram[..], [number; 200]);
+            assert_eq!(from, program.local_addr().unwrap());
+        }
+        // The largest there is has room, too.
+        program.send_to(&[7; 65_507], to).await.unwrap();
+        datagram_comes(&socket).await;
+        let (datagram, _) = room.take(&socket).unwrap().unwrap();
+        assert_eq!(datagram.len(), 65_507);
+        assert_eq!(counted::large() - before, 1);
+    }
+
+    #[test]
+    fn the_end_of_one_flow_takes_away_nothing_of_another_that_rests() {
+        let waiting = udp::Count::default();
+        let program = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut flows = HashMap::new();
+        let mut outlets = Vec::new();
+        for port in 1..=3 {
+            let (inlet, outlet) = udp::queue(&waiting);
+            flows.insert(program(port), inlet);
+            outlets.push(outlet);
+        }
+        // The first was refused and rests, the second has ended.
+        outlets.drain(..2);
+        reap(&mut flows, Some(program(2)));
+        let mut left: Vec<u16> = flows.keys().map(SocketAddr::port).collect();
+        left.sort_unstable();
+        assert_eq!(left, [1, 3]);
+        reap(&mut flows, Some(program(1)));
+        assert_eq!(flows.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_that_was_refused_lets_go_at_once_and_rests_apart_from_that() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let waiting = udp::Count::default();
+        for (gone, rests) in [(Err(NetError::NotThere), true), (Ok(()), false)] {
+            let (inlet, outlet) = udp::queue(&waiting);
+            for _ in 0..4 {
+                inlet.put(Instant::now(), Bytes::from_static(&[0; 65_507]));
+            }
+            assert_eq!(waiting.load(SeqCst), 4 * 65_507);
+            let began = Instant::now();
+            let mut ended = std::pin::pin!(ended(gone, outlet));
+            let at_once = timeout(Duration::from_millis(1), &mut ended).await;
+            assert_eq!(at_once.is_err(), rests);
+            assert_eq!(waiting.load(SeqCst), 0);
+            // What the program sends on meanwhile is not held either.
+            inlet.put(Instant::now(), Bytes::from_static(&[0; 100]));
+            assert_eq!(waiting.load(SeqCst), 0);
+            if rests {
+                ended.await;
+                assert_eq!(began.elapsed(), REFUSED);
+            }
         }
     }
 }

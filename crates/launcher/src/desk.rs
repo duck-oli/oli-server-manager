@@ -40,6 +40,9 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>);
     /// A button of the line is pressed.
     fn act(&self, id: &Id, act: &Act);
+    /// The window is opened or brought to the front: a manager that is not reached
+    /// is looked for now.
+    fn window_shown(&self) {}
     /// Ends what is done now, unless the game is there already.
     fn cancel(&self);
 
