@@ -20,7 +20,7 @@ use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use super::{Account, Ends, Out, Player};
+use super::{Account, Ends, Out, Player, lock};
 use crate::paths::Paths;
 
 const TOKEN: &str = "/consumers/oauth2/v2.0/token";
@@ -927,6 +927,19 @@ async fn signing_out_does_not_wait_for_who_is_asking() {
     assert_eq!(fake.beside(), [""; 0]);
 }
 
+/// Signing out can come just between the look at whether it has and the asking.
+#[tokio::test]
+async fn who_asked_before_signing_out_does_not_get_the_next_account() {
+    let fake = Fake::new().await;
+    let account = fake.signed_in().await;
+    let before = lock(&account.state).signed.clone();
+    account.sign_out().await.unwrap();
+    fake.now(PROFILE, profile("Alex")).await;
+    sign_in(&account).await.unwrap();
+    assert_eq!(account.ask(&before).await.unwrap_err(), Out::NotSignedIn);
+    assert_eq!(account.session().await.unwrap().player.name, "Alex");
+}
+
 #[tokio::test]
 async fn the_account_has_a_closed_folder_of_its_own() {
     let temp = tempfile::tempdir().unwrap();
@@ -1033,6 +1046,13 @@ async fn a_token_that_has_run_out_is_not_handed_out() {
         .mount(&fake.server)
         .await;
     assert_eq!(fake.open().session().await.unwrap_err(), Out::Broken);
+    // And that of a write that has to wait for the disk.
+    fake.now(GAME, game(61)).await;
+    let account = fake.open();
+    fs::remove_file(fake.file()).unwrap();
+    fs::create_dir(fake.file()).unwrap();
+    assert_eq!(account.session().await.unwrap_err(), Out::Broken);
+    fs::remove_dir(fake.file()).unwrap();
     // Who it is has been seen all the same.
     fake.now(GAME, game(0)).await;
     let account = fake.open();

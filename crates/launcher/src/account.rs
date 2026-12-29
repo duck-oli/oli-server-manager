@@ -311,6 +311,10 @@ impl Account {
         let _turn = self.turn.lock().await;
         let mut kept = {
             let mut state = lock(&self.state);
+            // What is in memory may be the next account's by now.
+            if signed.is_cancelled() {
+                return Err(Out::NotSignedIn);
+            }
             self.save(&mut state);
             if let Some(live) = &state.live
                 && live.lasts(ENOUGH)
@@ -332,15 +336,16 @@ impl Account {
             kept.player = live.session.player.clone();
             self.keep(signed, &kept)?;
         }
-        if !live.lasts(LEAST) {
-            tracing::warn!("signing in: the token for the game has run out already");
-            return Err(Out::Broken);
-        }
         let mut state = lock(&self.state);
         if signed.is_cancelled() {
             return Err(Out::NotSignedIn);
         }
         self.save(&mut state);
+        // Last, as a write may have waited for the disk.
+        if !live.lasts(LEAST) {
+            tracing::warn!("signing in: the token for the game has run out already");
+            return Err(Out::Broken);
+        }
         let session = state.session(&live);
         state.live = Some(live);
         Ok(session)
