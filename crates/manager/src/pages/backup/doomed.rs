@@ -20,6 +20,8 @@ use mcsm_ui::{
 use super::text::{format_backup_time_among, shared_minutes};
 use crate::shell::line;
 
+/// The answer that lowers a limit, in both questions.
+pub(crate) const SHRINK: &str = "지우고 줄이기";
 const SEE: &str = "지울 백업 보기";
 /// Why the question is there again.
 const CHANGED: &str = "그사이 지울 백업이 바뀌었습니다.";

@@ -1452,7 +1452,7 @@ fn a_typed_name_gets_op_only_after_the_question(cx: &mut TestAppContext) {
         }
         run.answer(cx, "추가");
         assert!(run.asks(cx, TITLE), "{tab}");
-        assert!(run.has(cx, "서버의 모든 명령어를 쓸 수 있습니다."), "{tab}");
+        assert!(run.has(cx, "관리자 명령어를 쓸 수 있습니다."), "{tab}");
         assert!(run.focused(cx, "취소"), "{tab}");
         assert!(!run.has(cx, NAME), "the window for the name is gone: {tab}");
         run.press(cx, "enter");
@@ -1885,7 +1885,7 @@ fn op_is_given_only_after_a_question(cx: &mut TestAppContext) {
     run.menu(cx, "gorani_22");
     run.entry(cx, "OP 주기");
     assert!(run.has(cx, "gorani_22에게 OP를 줄까요?"));
-    assert!(run.has(cx, "서버의 모든 명령어를 쓸 수 있습니다."));
+    assert!(run.has(cx, "관리자 명령어를 쓸 수 있습니다."));
     assert!(run.focused(cx, "취소"));
     // A stray Enter gives nothing.
     run.press(cx, "enter");

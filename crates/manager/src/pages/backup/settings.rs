@@ -22,7 +22,10 @@ use mcsm_ui::{
     tokens::{StyledText as _, color, radius, size, text},
 };
 
-use super::{BackupPage, doomed::DoomedView};
+use super::{
+    BackupPage,
+    doomed::{DoomedView, SHRINK},
+};
 use crate::{
     app::{AppModel, WAITS, Wanted},
     messages::{Notice, explain, kind_of},
@@ -212,7 +215,7 @@ impl BackupPage {
         let body = see.clone();
         let asked = dialog(title)
             .body(move |_, _| body.clone())
-            .careful_action("바꾸기", BtnStyle::Primary, move |window, cx| {
+            .careful_action(SHRINK, BtnStyle::Danger, move |window, cx| {
                 let _ = page.update(cx, |page, cx| {
                     let (server, see) = (server.clone(), see.clone());
                     page.agreed(server, change, see, doomed.clone(), window, cx);

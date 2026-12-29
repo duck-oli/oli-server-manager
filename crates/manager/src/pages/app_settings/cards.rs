@@ -18,7 +18,10 @@ use super::{AppSettingsPage, setting_row};
 use crate::{
     app::{AppModel, Part},
     messages::{explain, kind_of},
-    pages::backup::{doomed::DoomedView, text::format_backup_size},
+    pages::backup::{
+        doomed::{DoomedView, SHRINK},
+        text::format_backup_size,
+    },
     shell::line,
 };
 
@@ -30,7 +33,6 @@ const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작�
 
 const LIMIT: &str = "모든 서버의 백업 용량 제한";
 const LIMIT_GB: &str = "모든 서버의 백업 용량 제한, GB";
-const SHRINK: &str = "지우고 줄이기";
 /// The most that can be chosen as the limit of all backups, and the first choice.
 const MOST_GB: u32 = 100_000;
 const FIRST_GB: u32 = 100;

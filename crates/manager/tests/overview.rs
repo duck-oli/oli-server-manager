@@ -712,6 +712,20 @@ fn a_server_that_is_prepared_says_why_no_command_goes(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx), "");
 }
 
+/// What is typed there does not make the reason an error: red is for a command
+/// that was refused.
+#[gpui_kit::test]
+fn a_draft_leaves_the_reason_as_it_is(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.click(cx, INPUT);
+    run.type_text(cx, "say hi");
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(run.value(cx), "say hi");
+    let said = ["command-off", "command-refused"]
+        .map(|id| run.step(cx, |window, _| window.try_find(id).is_some()));
+    assert_eq!(said, [true, false]);
+}
+
 #[gpui_kit::test]
 fn keyboard_walks_the_curve(cx: &mut TestAppContext) {
     let run = mockup(cx);

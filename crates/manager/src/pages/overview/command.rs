@@ -165,15 +165,13 @@ impl OverviewPage {
         let kept = self.server.as_deref().and_then(|id| model.command_line(id));
         let waiting = kept.is_some_and(CommandLine::is_waiting);
         let off = command.typing != Typing::Yes;
-        // Why what is there was not taken or cannot go, or that it is on its way.
+        // That it is on its way, why it was not taken, or why none goes.
         let said = if kept.is_some_and(CommandLine::takes_long) {
             Some(("command-waiting", WAITING.to_string(), color::DIM))
         } else {
             let refusal = kept.and_then(CommandLine::refusal).map(str::to_string);
-            let cannot = off && !waiting && kept.is_some_and(|kept| !kept.text().is_empty());
             let why = command.typing.why().map(str::to_string);
             refusal
-                .or_else(|| why.clone().filter(|_| cannot))
                 .map(|why| ("command-refused", why, color::FAIL))
                 .or_else(|| why.map(|why| ("command-off", why, color::DIM)))
         };

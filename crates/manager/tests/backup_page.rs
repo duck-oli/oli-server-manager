@@ -687,6 +687,17 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
     run.click(cx, "취소");
 }
 
+/// The lock goes with the keeping: the keyboard stays on its line.
+#[gpui_kit::test]
+fn the_focus_of_a_lock_that_goes_stays_on_its_line(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    run.tab_to(cx, "어제 23:48, 지킴 해제");
+    run.press(cx, "enter");
+    assert!(!run.has(cx, "어제 23:48, 지킴 해제"));
+    assert!(run.focused(cx, "어제 23:48, 되살리기"));
+}
+
 #[gpui_kit::test]
 fn a_kept_backup_cannot_be_deleted(cx: &mut TestAppContext) {
     let run = launch(cx, backend_with_backups());
@@ -1052,7 +1063,7 @@ fn lowering_the_limit_asks_how_many_go(cx: &mut TestAppContext) {
     assert!(run.checked(cx, "14일, 오래된 자동 백업 지우기"));
     assert_eq!(run.saved_plans(), []);
     run.click(cx, "7일, 오래된 자동 백업 지우기");
-    run.answer(cx, "바꾸기");
+    run.answer(cx, "지우고 줄이기");
     assert_eq!(run.saved_plans(), [(week.clone(), false)]);
     assert!(run.checked(cx, "7일, 오래된 자동 백업 지우기"));
 
@@ -1070,7 +1081,7 @@ fn lowering_the_limit_asks_how_many_go(cx: &mut TestAppContext) {
     assert_eq!(run.saved_plans().len(), 1);
     run.type_in(cx, "전체 용량 제한, GB", "5");
     run.press(cx, "enter");
-    run.answer(cx, "바꾸기");
+    run.answer(cx, "지우고 줄이기");
     let lower = BackupPlan {
         limit_gb: Some(5),
         ..week
@@ -1089,7 +1100,7 @@ fn lowering_the_limit_asks_how_many_go(cx: &mut TestAppContext) {
     assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, None);
     run.click(cx, "전체 용량 제한 켜기");
     assert!(run.shows(cx, question));
-    run.answer(cx, "바꾸기");
+    run.answer(cx, "지우고 줄이기");
     assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, Some(40));
 
     // Where nothing would go, a lower limit is just saved.
@@ -1138,12 +1149,12 @@ fn what_a_lower_limit_deletes_is_seen_and_asked_again_when_it_changes(cx: &mut T
 
     run.backend
         .set_plan_doomed(vec![doomed(5), doomed(6), doomed(7)]);
-    run.answer(cx, "바꾸기");
+    run.answer(cx, "지우고 줄이기");
     assert_eq!(run.saved_plans(), [], "not what was agreed to");
     assert!(run.shows(cx, "그사이 지울 백업이 바뀌었습니다."));
     assert!(run.shows(cx, "자동 백업 3개가 지워집니다. 바꿀까요?"));
     assert!(run.in_dialog(cx, "2025년 1월 7일 03:00"));
-    run.answer(cx, "바꾸기");
+    run.answer(cx, "지우고 줄이기");
     assert_eq!(run.saved_plans().len(), 1);
     assert!(!run.shows(cx, "지워집니다"));
 }

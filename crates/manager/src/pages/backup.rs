@@ -33,7 +33,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{
     BtnStyle, IconName, Rise as _, TabItem, arriving_in, button, card, context_menu, icon_button,
-    menu_entry, moving_bar, newcomers, progress_bar, tabs,
+    keyed_focus, menu_entry, moving_bar, newcomers, progress_bar, tabs,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_scrollbar,
 };
@@ -626,6 +626,7 @@ impl BackupPage {
         info: &BackupInfo,
         now: SystemTime,
         shared: &HashSet<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let at = format_backup_time_among(info.at, now, shared);
@@ -647,6 +648,14 @@ impl BackupPage {
         );
         let key = |part: &str| SharedString::from(format!("backup-{part}/{of}"));
 
+        // The keyboard of a lock that is gone, with the keeping, stays on its
+        // line.
+        let lock_focus = keyed_focus(&key("keep").into(), window, cx);
+        let restore_focus = keyed_focus(&key("restore").into(), window, cx);
+        if !info.kept && lock_focus.is_focused(window) {
+            restore_focus.focus(window, cx);
+        }
+
         // Where it is kept the lock is seen, and takes it off. All else is in
         // the menu, by name.
         let lock = (tab == Tab::Auto).then(|| {
@@ -657,6 +666,7 @@ impl BackupPage {
                     .small()
                     .description("지킨 백업")
                     .selected(true)
+                    .track_focus(&lock_focus)
                     .on_click(move |_, _, cx| {
                         if let Some(server) = &server {
                             model.update(cx, |model, cx| {
@@ -672,6 +682,7 @@ impl BackupPage {
         let of_server = self.server.clone().unwrap_or_default();
         let restore_btn = button(key("restore"), "되살리기", BtnStyle::Secondary)
             .small()
+            .track_focus(&restore_focus)
             .name(format!("{at}, 되살리기"))
             .on_click(cx.listener(move |page, _, window, cx| {
                 let asked_for = Restore {
@@ -955,7 +966,7 @@ impl Render for BackupPage {
             let rows: Vec<AnyElement> = items
                 .iter()
                 .map(|info| {
-                    let row = self.backup_row(self.tab, info, now, &shared, cx);
+                    let row = self.backup_row(self.tab, info, now, &shared, window, cx);
                     let part = came.get(&info.id).copied().unwrap_or(1.);
                     div()
                         .flex_none()

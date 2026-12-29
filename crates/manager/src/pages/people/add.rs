@@ -216,10 +216,11 @@ impl Question for Op {
             .flex()
             .flex_col()
             .gap(size::DIALOG_GAP)
-            .child(div().text_color(color::DIM).child(line(
-                "people-op-text",
-                "서버의 모든 명령어를 쓸 수 있습니다.",
-            )))
+            .child(
+                div()
+                    .text_color(color::DIM)
+                    .child(line("people-op-text", "관리자 명령어를 쓸 수 있습니다.")),
+            )
             .children(asked.unfound.clone().map(|why| {
                 div()
                     .text_color(color::FAIL)
