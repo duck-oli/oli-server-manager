@@ -1848,8 +1848,9 @@ fn the_keyboard_scrolls_what_is_only_read(cx: &mut TestAppContext) {
     };
     let run = launch_sized(cx, with_folder(Folder::Saved(config)), px(940.), px(600.));
     run.add_folder(cx, OLD);
-    let java = r"C:\somewhere\java.exe";
-    assert!(!inside(&run, cx, java, Some("add-form")));
+    // The name stands after all that is run, so it starts out of sight.
+    let name = saved_config().name;
+    assert!(!inside(&run, cx, &name, Some("add-form")));
     // Tab to the region itself, then to its end.
     let reach = |cx: &mut TestAppContext, name: &str| {
         for _ in 0..30 {
@@ -1869,7 +1870,7 @@ fn the_keyboard_scrolls_what_is_only_read(cx: &mut TestAppContext) {
     run.click(cx, "서버 불러오기");
     reach(cx, "저장된 설정");
     run.press(cx, "end");
-    assert!(inside(&run, cx, java, Some("add-form")));
+    assert!(inside(&run, cx, &name, Some("add-form")));
     run.press(cx, "home");
     assert!(inside(&run, cx, "폴더 고르기", Some("add-form")));
 
@@ -2265,9 +2266,9 @@ fn what_a_saved_folder_runs_is_in_rows_like_the_others(cx: &mut TestAppContext) 
     assert!(options.size.width > half, "{options:?}");
     assert!(options.size.height > px(30.), "{options:?}");
     // At the top, one below the other.
-    assert!(options.top() > launch_.bottom());
-    assert!(path.top() > options.bottom());
-    assert!(path.top() < name.top());
+    assert!(path.top() > launch_.bottom());
+    assert!(options.top() > path.bottom());
+    assert!(options.bottom() < name.top());
     assert!(!run.shows(cx, "실행 설정"));
 }
 
@@ -2808,4 +2809,51 @@ fn the_columns_of_a_folder_are_even(cx: &mut TestAppContext) {
     });
     assert_eq!(jar.left() - launch_.right(), sizes::FORM_GAP);
     assert_eq!(jar.center().y, launch_.center().y);
+}
+
+/// Both files that are run are seen in the smallest window without scrolling,
+/// however long the options that follow them.
+#[gpui_kit::test]
+fn the_java_file_of_a_saved_folder_is_seen_without_scrolling(cx: &mut TestAppContext) {
+    const JAVA: &str = r"C:\somewhere\java.exe";
+    let config = ServerConfig {
+        jvm_args: (1..40)
+            .map(|n| format!("-Dnumber{n}=1"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        java: JavaChoice::Custom {
+            path: PathBuf::from(JAVA),
+        },
+        ..saved_config()
+    };
+    let demo = with_folder(Folder::Saved(config));
+    let run = launch_sized(cx, demo, px(940.), px(600.));
+    run.add_folder(cx, OLD);
+    for name in ["server.jar", JAVA] {
+        assert!(
+            inside(&run, cx, name, Some("add-form")),
+            "{name} is in view"
+        );
+    }
+}
+
+/// Where the line of the Java can be out of sight, that of Mojang being old is
+/// said below the card too.
+#[gpui_kit::test]
+fn an_old_java_of_mojang_is_said_below_a_card_that_scrolls(cx: &mut TestAppContext) {
+    const WARNING: &str =
+        "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.choose(cx, "버전", "1.16.5");
+    run.choose(cx, "Java", "Mojang");
+    let said = |cx: &mut TestAppContext| {
+        let names = run.names(cx);
+        names.iter().filter(|name| name.contains(WARNING)).count()
+    };
+    assert_eq!(said(cx), 1, "in its row, which is in sight");
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(600.)));
+    cx.run_until_parked();
+    assert_eq!(said(cx), 2);
 }

@@ -139,6 +139,11 @@ fn warning(id: impl Into<SharedString>, text_: impl Into<SharedString>) -> Div {
     caption(id, text_).text_color(color::WAIT)
 }
 
+/// Whether Mojang's Java 8 is to run the server, which has no security fixes.
+fn old_java(form: &AddForm) -> bool {
+    form.java().choice == JavaChoice::Vendor(JavaVendor::Mojang) && form.java_needed() == Some(8)
+}
+
 /// A [`warning`] below a control, that is there or not.
 fn warns(id: &'static str, said: Option<impl Into<SharedString>>) -> Reveal<SharedString> {
     reveal(id, said.map(Into::into), move |said, _, _| {
@@ -734,7 +739,7 @@ impl AddServerPage {
         options.push("이 PC의 Java 고르기".into());
         let last = options.len() - 1;
 
-        let old = java.choice == JavaChoice::Vendor(JavaVendor::Mojang) && needed == Some(8);
+        let old = old_java(form);
         let custom = match &java.choice {
             JavaChoice::Custom { path } => Some(path.display().to_string()),
             _ => None,
@@ -903,6 +908,11 @@ impl AddServerPage {
             cx,
             as_is("실행 파일", "saved-launch"),
         );
+        let path = config.and_then(|config| match &config.java {
+            JavaChoice::Custom { path } => Some(path.display().to_string()),
+            _ => None,
+        });
+        self.comes(rows, "path-is", path, cx, as_is("Java 파일", "saved-path"));
         let options = config
             .filter(|config| !config.jvm_args.trim().is_empty())
             .map(|config| config.jvm_args.clone());
@@ -913,11 +923,6 @@ impl AddServerPage {
             cx,
             as_is("Java 옵션", "saved-options"),
         );
-        let path = config.and_then(|config| match &config.java {
-            JavaChoice::Custom { path } => Some(path.display().to_string()),
-            _ => None,
-        });
-        self.comes(rows, "path-is", path, cx, as_is("Java 파일", "saved-path"));
         let who = config.map(|config| {
             let kind = format!("{} {}", kind_name(config.kind), config.game);
             (config.name.clone(), kind)
@@ -1020,6 +1025,7 @@ impl AddServerPage {
         // new server it is also what keeps the button off.
         let out_of_sight = form.java_too_old().filter(|_| self.scrolls);
         let too_old = out_of_sight.map(|too_old| said_too_old(too_old).into());
+        let old = old_java(form) && self.scrolls;
         // What kept the last press from doing anything, unless it is said of
         // the chosen folder already.
         let noted = (form.mode == Mode::New)
@@ -1043,6 +1049,7 @@ impl AddServerPage {
             warns("folder-changed", changed.then(|| FOLDER_CHANGED.into())).into_any_element(),
             self.with_other_folder(said.then_some(of_folder), default, mode),
             warns("java-too-old", too_old).into_any_element(),
+            warns("java-old", old.then(|| OLD_JAVA_8.into())).into_any_element(),
             fails("rights-refused", refused).into_any_element(),
         ];
         // What is run is the folder's own, whoever made it.

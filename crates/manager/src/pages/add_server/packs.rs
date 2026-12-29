@@ -681,6 +681,14 @@ impl AddServerPage {
             Look::Read(pack, _) if chosen.project().is_none() => pack.name.clone(),
             _ => chosen.title.clone(),
         };
+        // While there are no rows yet, or none to come, the card below says
+        // why; with them it is said beside the pack.
+        let has_rows = !chosen.versions.is_empty() || chosen.pack().is_some();
+        let (beside, within) = if has_rows {
+            (Some(said), None)
+        } else {
+            (None, Some(said))
+        };
         let head = card()
             .id("pack-head")
             .test_support()
@@ -704,35 +712,45 @@ impl AddServerPage {
                             .truncate()
                             .child(line("pack-title", title)),
                     )
-                    .child(said),
+                    .children(beside),
             );
 
         let can = read.request().is_some();
-        let rows = self.pack_rows(form, window, cx);
-        let has_rows = rows.is_some();
-        let came = arriving("pack-rows", has_rows, window, cx).min(arrived);
+        // The card stands from the start; its lines come into it.
+        let came = arriving("pack-rows", has_rows, window, cx);
+        let rows = self.pack_rows(form, came, window, cx);
         let read = form.read(cx);
         let Some(chosen) = read.chosen() else {
             return div().into_any_element();
         };
-        let rows = rows.map(|rows| {
-            let view = self.packs.as_ref().expect("made above");
-            let list = card()
-                .id("pack-form")
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&view.scroll)
-                .flex()
-                .flex_col()
-                .px(size::FORM_PAD_X)
-                .py(size::FORM_PAD_Y)
-                .children(rows);
-            with_scrollbar(filled(list), "pack-form-bar", &view.scroll, Pixels::ZERO)
-                .flex_1()
-                .risen(came, size::ARRIVE)
-        });
+        let ground = card()
+            .id("pack-form")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .px(size::FORM_PAD_X)
+            .py(size::FORM_PAD_Y);
+        let below = match rows {
+            Some(rows) => {
+                let view = self.packs.as_ref().expect("made above");
+                let list = ground
+                    .overflow_y_scroll()
+                    .track_scroll(&view.scroll)
+                    .children(rows);
+                with_scrollbar(filled(list), "pack-form-bar", &view.scroll, Pixels::ZERO)
+                    .flex_1()
+                    .risen(arrived, size::ARRIVE)
+                    .into_any_element()
+            }
+            None => ground
+                .items_center()
+                .justify_center()
+                .children(within)
+                .risen(arrived, size::ARRIVE)
+                .into_any_element(),
+        };
         // Nothing can be made before the pack is read.
         let refused = read
             .refused()
@@ -804,7 +822,7 @@ impl AddServerPage {
             .child(header)
             .child(failed)
             .child(head.risen(arrived, size::ARRIVE))
-            .children(rows)
+            .child(below)
             .children(make)
             .into_any_element()
     }
@@ -813,6 +831,7 @@ impl AddServerPage {
     fn pack_rows(
         &self,
         form: &Entity<PackForm>,
+        came: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<AnyElement>> {
@@ -931,7 +950,7 @@ impl AddServerPage {
             (true, first.into_any_element()),
             (
                 second.is_some(),
-                second.map_or_else(div, |line| line).into_any_element(),
+                second.unwrap_or_else(div).into_any_element(),
             ),
         ];
         // Each in a place that knows when the keyboard is in it, with the room
@@ -940,7 +959,8 @@ impl AddServerPage {
         let mut above = false;
         for (at, ((there, line), focus)) in lines.into_iter().zip(&self.rows).enumerate() {
             rows.push(spread(("pack-room", at), there && above).into_any_element());
-            rows.push(div().track_focus(focus).child(line).into_any_element());
+            let line = div().track_focus(focus).child(line);
+            rows.push(line.risen(came, size::ARRIVE).into_any_element());
             above |= there;
         }
         Some(rows)
