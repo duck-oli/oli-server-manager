@@ -1000,21 +1000,22 @@ impl CoreWindow {
     }
 
     /// What is to be known before it is pressed.
-    fn warnings(&self, cx: &App) -> Vec<Div> {
+    /// What is to be looked at before the change, each with the place it has.
+    fn warnings(&self, cx: &App) -> Vec<(&'static str, SharedString)> {
         // Nothing else is of any use while the app cannot stop the server.
         if let Some(why) = unheld(self.model.read(cx), &self.server) {
-            return vec![warning("core-unheld", why)];
+            return vec![("core-unheld", why.into())];
         }
-        let pack = self.of_pack.then(|| warning("core-pack", PACK_MAY_NOT_FIT));
+        let pack = self.of_pack.then(|| ("core-pack", PACK_MAY_NOT_FIT.into()));
         let of_the_wish = match &self.answer {
             Answer::Asking => Vec::new(),
-            Answer::No(why) => vec![warning("core-refused", format!("{} {}", why.what, why.fix))],
+            Answer::No(why) => vec![("core-refused", format!("{} {}", why.what, why.fix).into())],
             Answer::Yes { concerns, .. } => concerns
                 .iter()
                 .map(|concern| match concern {
-                    Concern::ContentStops => warning("core-content", self.content_stops()),
-                    Concern::OlderVersion => warning("core-older", OLDER),
-                    Concern::JavaDoesNotFit => warning("core-java", JAVA),
+                    Concern::ContentStops => ("core-content", self.content_stops().into()),
+                    Concern::OlderVersion => ("core-older", OLDER.into()),
+                    Concern::JavaDoesNotFit => ("core-java", JAVA.into()),
                 })
                 .collect(),
         };
@@ -1107,6 +1108,32 @@ fn field(name: &'static str, control: impl IntoElement) -> Div {
         .child(div().flex_1().min_w_0().child(control))
 }
 
+/// The places a warning of the change can stand in, from the top.
+const WARNINGS: [(&str, &str); 6] = [
+    ("core-unheld", "core-unheld-place"),
+    ("core-pack", "core-pack-place"),
+    ("core-refused", "core-refused-place"),
+    ("core-content", "core-content-place"),
+    ("core-older", "core-older-place"),
+    ("core-java", "core-java-place"),
+];
+
+/// The warnings, which open and close with the choice that they are of.
+fn said_first(
+    warnings: Vec<(&'static str, SharedString)>,
+) -> Reveal<Vec<(&'static str, SharedString)>> {
+    let any = (!warnings.is_empty()).then_some(warnings);
+    reveal("core-warnings", any, |warnings, _, _| {
+        let places = WARNINGS.map(|(id, place)| {
+            let said = warnings.iter().find(|(of, _)| *of == id);
+            let said = said.map(|(_, said)| said.clone());
+            reveal(place, said, move |said, _, _| warning(id, said)).gap(size::FORM_GAP)
+        });
+        div().flex().flex_col().gap(size::FORM_GAP).children(places)
+    })
+    .gap(size::DIALOG_GAP)
+}
+
 /// Something to look at before going on.
 pub(crate) fn warning(id: &'static str, said: impl Into<SharedString>) -> Div {
     div()
@@ -1127,15 +1154,7 @@ impl Render for CoreWindow {
             .child(self.loaders(cx))
             .child(self.versions(cx))
             .child(self.builds(cx))
-            .when(!warnings.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(size::FORM_GAP)
-                        .children(warnings),
-                )
-            })
+            .child(said_first(warnings))
             .child(
                 div()
                     .text_color(color::DIM)

@@ -22,8 +22,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Dot, IconName, Rise as _, WindowButtons, arriving, button, card, dialog,
-    glide, icon_button, nav_item, nav_menu, status_dot,
+    Badge, BtnStyle, Dot, IconName, Reveal, Rise as _, WindowButtons, arriving, button, card,
+    dialog, glide, icon_button, nav_item, nav_menu, reveal, spinner, status_dot,
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
@@ -90,6 +90,34 @@ pub(crate) fn line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> i
         .aria_label(text.clone())
         // Read as it is written, and wrapped between its words.
         .child(whole_words(text))
+}
+
+/// The body below the head, as much of it as has come.
+fn came(arrived: f32, body: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .risen(arrived, size::ARRIVE)
+        .child(body)
+}
+
+/// The ring of a wait whose length nobody knows, with what goes on.
+pub(crate) fn waiting(id: &'static str, said: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(size::CHIP_GAP)
+        .text_color(color::DIM)
+        .child(spinner())
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Status)
+                .aria_label(said)
+                .child(said),
+        )
 }
 
 pub(crate) fn kind_name(kind: ServerKind) -> &'static str {
@@ -812,11 +840,15 @@ impl Shell {
 
     /// Below the header of each page of a server that was left running: why it cannot
     /// be stopped as others are.
-    fn left_note(&self, cx: &App) -> Option<Div> {
+    fn left_note(&self, cx: &App) -> Reveal<()> {
         let model = self.model.read(cx);
-        let state = model.selected().and_then(|item| model.status(item));
+        let item = model.selected();
+        let state = item.and_then(|item| model.status(item));
         let left = matches!(state, Some(RunState::Left { .. })) && model.page().of_a_server();
-        left.then(|| {
+        // Of each page and server its own, so that none closes on another.
+        let server = item.map_or("", |item| item.id.as_str());
+        let id = format!("left-{:?}-{server}", model.page());
+        reveal(id, left.then_some(()), |(), _, _| {
             div()
                 .flex_none()
                 .mb(size::HEADER_BELOW)
@@ -874,7 +906,7 @@ impl Shell {
             .pb(size::PAGE_PAD_BOTTOM);
 
         if nothing_yet {
-            return main;
+            return main.child(waiting("starting", "불러오는 중").flex_1());
         }
         if none {
             let to_add = self.model.clone();
@@ -883,18 +915,22 @@ impl Shell {
                 .on_click(move |_, _, cx| {
                     to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
                 });
-            return main.child(crate::pages::nothing_yet(
-                "empty",
-                "아직 서버가 없습니다",
-                [add.into_any_element()],
+            return main.child(came(
+                arrived,
+                crate::pages::nothing_yet(
+                    "empty",
+                    "아직 서버가 없습니다",
+                    [add.into_any_element()],
+                ),
             ));
         }
         if let Some(name) = going {
-            return main.child(self.header(name.into(), cx)).child(
+            return main.child(self.header(name.into(), cx)).child(came(
+                arrived,
                 card()
                     .p(size::DIALOG_PAD)
                     .child(line("removing", "서버를 삭제하고 있습니다")),
-            );
+            ));
         }
         if let Some((id, name, notice)) = broken {
             let ask_first = Shell::asks_first(cx);
@@ -902,8 +938,9 @@ impl Shell {
             let buttons = settings::broken_buttons(model, &id, &name, &notice, &ask_first, cx);
             return main
                 .child(self.header(name.into(), cx))
-                .children(self.left_note(cx))
-                .child(
+                .child(self.left_note(cx))
+                .child(came(
+                    arrived,
                     card()
                         .p(size::DIALOG_PAD)
                         .flex()
@@ -916,7 +953,7 @@ impl Shell {
                                 .child(line("broken-fix", notice.fix)),
                         )
                         .child(buttons),
-                );
+                ));
         }
         // A server that is being made heads its own page.
         let title = match model.watching() {
@@ -924,16 +961,8 @@ impl Shell {
             None => SharedString::from(Pages::title(page)),
         };
         main.child(self.header(title, cx))
-            .children(self.left_note(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .risen(arrived, size::ARRIVE)
-                    .child(self.pages.view(page)),
-            )
+            .child(self.left_note(cx))
+            .child(came(arrived, self.pages.view(page)).flex_1().min_h_0())
     }
 
     /// While the servers stop before the app ends, or its folders are moved, nothing

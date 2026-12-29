@@ -30,7 +30,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend},
     open_main_window,
 };
-use mcsm_ui::tokens::{color, motion, radius};
+use mcsm_ui::tokens::{color, motion, radius, size as sizes};
 
 mod common;
 
@@ -3838,4 +3838,64 @@ fn what_curseforge_has_going_stays_while_modrinth_is_looked_at(cx: &mut TestAppC
     run.click(cx, "콘텐츠");
     run.click(cx, "CurseForge");
     assert!(!run.has(cx, "a.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn another_source_comes_up_below_a_head_that_stays(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let top = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().top())
+    };
+    let head = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds())
+    };
+    let (filters, switch) = (top(cx, "found-filters"), head(cx));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(top(cx, "found-filters"), filters, "what is there stands");
+    run.click(cx, "CurseForge");
+    let first = top(cx, "web-list");
+    assert_eq!(head(cx), switch);
+    cx.executor().advance_clock(motion::MOVE);
+    assert_eq!(first, top(cx, "web-list") + sizes::ARRIVE);
+    run.click(cx, "Modrinth");
+    assert_eq!(top(cx, "found-filters"), filters + sizes::ARRIVE);
+    assert_eq!(head(cx), switch);
+    cx.executor().advance_clock(motion::MOVE);
+    assert_eq!(top(cx, "found-filters"), filters);
+}
+
+#[gpui_kit::test]
+fn a_file_that_comes_fades_in_as_the_wait_for_it_closes(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(motion::MOVE);
+        run.step(cx, |_, _| ());
+    };
+    let asks_for_frames = |cx: &mut TestAppContext| {
+        let window = run.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    };
+    let card = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find(("web-title", 0usize)).bounds().top()
+        })
+    };
+    wait(cx);
+    run.came(cx, &["Shop-1.0.jar"]);
+    let first = card(cx);
+    wait(cx);
+    assert!(first > card(cx), "the waiting words close above it");
+    wait(cx);
+    assert!(!asks_for_frames(cx));
+    run.came(cx, &["Shop-1.0.jar", "Chairs-2.0.jar"]);
+    assert!(asks_for_frames(cx), "only the new one fades in");
+    wait(cx);
+    assert!(!asks_for_frames(cx));
 }

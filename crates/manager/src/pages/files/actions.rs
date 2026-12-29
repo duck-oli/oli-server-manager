@@ -5,7 +5,7 @@
 //! change of a server runs at a time.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -14,8 +14,9 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, AsyncWindowContext, Context, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, component::input::InputEvent, div,
+    AppContext as _, AsyncWindowContext, Context, FocusHandle, InteractiveElement as _,
+    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, component::input::InputEvent, div,
 };
 use mcsm_core::{
     Error, Result,
@@ -1268,8 +1269,21 @@ impl FilesPage {
             .map(|(at, choice)| (choice.name.clone(), taken.comes_from(at)))
             .collect();
         let shown = picked.clone();
+        // The list goes after the line the keyboard is in.
+        let scroll = ScrollHandle::new();
+        let lines_of: Rc<[FocusHandle]> = rows.iter().map(|_| cx.focus_handle()).collect();
+        let stood = Cell::new(None);
         dialog("같은 이름이 있습니다. 어떻게 넣을까요?")
-            .body(move |_, _| {
+            .body(move |window, cx| {
+                let focused = lines_of
+                    .iter()
+                    .position(|line| line.contains_focused(window, cx));
+                if stood.replace(focused) != focused
+                    && let Some(at) = focused
+                    && window.last_input_was_keyboard()
+                {
+                    scroll.scroll_to_item(at);
+                }
                 let lines = rows.iter().enumerate().map(|(ix, (name, from))| {
                     let (picked, rows) = (shown.clone(), Rc::clone(&rows));
                     let replace = usize::from(shown.borrow()[ix]);
@@ -1279,21 +1293,19 @@ impl FilesPage {
                         None => name.clone(),
                     };
                     div()
+                        .track_focus(&lines_of[ix])
                         .flex()
+                        // As high as its words, also where the list scrolls.
+                        .flex_none()
                         .items_center()
                         .gap(size::CONTROL_GAP)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .child(line(("files-line", ix), name.clone())),
-                                )
+                                .child(line(("files-line", ix), name.clone()))
                                 .children(from.map(|from| {
                                     div()
-                                        .truncate()
                                         .text(text::CAPTION)
                                         .text_color(color::DIM)
                                         .child(line(("files-from", ix), from))
@@ -1335,8 +1347,10 @@ impl FilesPage {
                     .child(
                         div()
                             .id("taken")
+                            .test_support()
                             .max_h(size::MENU_MAX)
                             .overflow_y_scroll()
+                            .track_scroll(&scroll)
                             .flex()
                             .flex_col()
                             .gap(size::CONTROL_GAP)

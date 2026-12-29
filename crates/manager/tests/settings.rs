@@ -3995,3 +3995,35 @@ fn the_latest_look_for_worlds_counts(cx: &mut TestAppContext) {
         run.names(cx)
     );
 }
+
+#[gpui_kit::test]
+fn what_became_of_a_save_opens_above_the_buttons(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, COMMON);
+    run.fill(cx, "최대 인원", "30");
+    run.backend.fail_next_save(
+        OAK,
+        PROPERTIES,
+        Error::Io {
+            path: PathBuf::from(PROPERTIES),
+            source: std::io::ErrorKind::PermissionDenied.into(),
+        },
+    );
+    let top = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().top())
+    };
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let count = top(cx, "settings-count");
+    run.click(cx, "저장");
+    // The line is where it opens from, and what is below it stays.
+    let first = run.step(cx, |window, _| {
+        window.find(("settings-failure", 0usize)).bounds().top()
+    });
+    assert_eq!(top(cx, "settings-count"), count);
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::ENTER);
+    let stands = run.step(cx, |window, _| {
+        window.find(("settings-failure", 0usize)).bounds().top()
+    });
+    assert!(first > stands, "{first:?} {stands:?}");
+    assert_eq!(top(cx, "settings-count"), count);
+}
