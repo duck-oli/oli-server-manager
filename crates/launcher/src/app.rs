@@ -45,6 +45,17 @@ pub trait Desktop {
     }
 }
 
+/// What `--demo` opens of a server once that is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShowsMenu {
+    /// The menu at its tile in the rail.
+    Rail,
+    /// The menu at its line on home.
+    Home,
+    /// The question whether it goes, and whether the box in it is ticked.
+    Delete { bin: bool },
+}
+
 /// Without the notification area.
 pub struct NoDesktop {
     /// The launcher has something to go on with. That of `--demo` has not, and ends.
@@ -140,6 +151,8 @@ pub struct Launcher {
     asks_to_quit: bool,
     /// The window is to begin to look for something, as `--demo` shows it.
     asks_to_find: Option<Find>,
+    /// What `--demo` shows of the menu of a server, and of which.
+    pub(crate) shows_menu: Option<(Id, ShowsMenu)>,
     quits: bool,
     /// Whether a new version waits, by who fetches it: what is shown of it can lag.
     update_waits: Box<dyn Fn() -> bool>,
@@ -182,6 +195,7 @@ impl Launcher {
             since: cx.background_executor().now(),
             asks_to_quit: false,
             asks_to_find: None,
+            shows_menu: None,
             quits: false,
             update_waits: Box::new(|| false),
             unsaid: None,

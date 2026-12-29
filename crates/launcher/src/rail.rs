@@ -15,7 +15,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::Page,
+    app::{Page, ShowsMenu},
     pages::settings::TITLE,
     parts::{colour_of, first_letter, state_of},
     shell::Shell,
@@ -121,7 +121,8 @@ impl Shell {
                 }));
                 let area = SharedString::from(format!("rail-area-{}", key(&tile.id)));
                 let menu = self.server_menu(&tile.id, cx);
-                let shown = menu_area(area, Side::Beside, shown, menu);
+                let demo = self.menu_demo(ShowsMenu::Rail, &tile.id, cx);
+                let shown = menu_area(area, Side::Beside, shown, menu).demo(demo);
                 div().flex_none().risen(part, Pixels::ZERO).child(shown)
             })
             .collect();

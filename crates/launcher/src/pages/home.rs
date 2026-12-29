@@ -20,7 +20,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::Page,
+    app::{Page, ShowsMenu},
     backend::Reach,
     line::{self, Big, Mark, kind_and_version, line, of_manager, so_far},
     parts::{chip, colour_of, cut, header, nothing_here, said, state_of, tile},
@@ -514,10 +514,15 @@ impl Shell {
             .child(acts)
             .child(more);
         let menu = self.server_menu(&row.id, cx);
+        let demo = self.menu_demo(ShowsMenu::Home, &row.id, cx);
         div()
             .flex_none()
             .risen(came, Pixels::ZERO)
-            .child(menu_area(part("area"), Side::Below, line, menu).full())
+            .child(
+                menu_area(part("area"), Side::Below, line, menu)
+                    .full()
+                    .demo(demo),
+            )
             .into_any_element()
     }
 }

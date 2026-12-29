@@ -1,11 +1,13 @@
 //! What can be done with one server: the menu of the right button, by the menu key and by
 //! Shift+F10, in the rail and on home, made as that of the manager.
 
+use std::rc::Rc;
+
 use gpui_kit::{App, Context, Entity, Window};
-use mcsm_ui::{IconName, MenuAt, context_menu, menu_entry};
+use mcsm_ui::{IconName, MenuAt, Open, context_menu, menu_entry};
 
 use crate::{
-    app::{Page, Tab},
+    app::{Page, ShowsMenu, Tab},
     line::{Big, Mark, line},
     pages::own::busy,
     shell::Shell,
@@ -85,6 +87,28 @@ impl Shell {
         move |at, window, cx| open(&shell, &id, at, window, cx)
     }
 
+    /// What `--demo` does at this `place` of a server once it is drawn.
+    pub(crate) fn menu_demo(
+        &self,
+        place: ShowsMenu,
+        id: &Id,
+        cx: &mut Context<Self>,
+    ) -> Option<Open> {
+        let (of, shows) = self.launcher.read(cx).shows_menu.as_ref()?;
+        match *shows {
+            _ if of != id => None,
+            // The question is asked once, from the rail.
+            ShowsMenu::Delete { bin } if place == ShowsMenu::Rail => {
+                let (shell, id) = (cx.entity(), id.clone());
+                Some(Rc::new(move |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.ask_to_delete(&id, bin, window, cx));
+                }))
+            }
+            shows if shows == place => Some(Rc::new(self.server_menu(id, cx))),
+            _ => None,
+        }
+    }
+
     /// The server can be another than when the menu opened: it is looked at again, and an
     /// entry that does not fit any more does nothing.
     fn use_entry(&mut self, id: &Id, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -114,7 +138,7 @@ impl Shell {
                     .update(cx, |launcher, cx| launcher.choose(Tab::Settings, cx));
             }
             Entry::Explorer => desk.open_folder(id),
-            Entry::Delete => self.ask_to_delete(id, window, cx),
+            Entry::Delete => self.ask_to_delete(id, false, window, cx),
         }
     }
 }

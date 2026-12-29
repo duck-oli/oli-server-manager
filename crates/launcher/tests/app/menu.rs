@@ -334,3 +334,39 @@ fn the_right_button_beside_the_tiles_does_nothing(cx: &mut TestAppContext) {
     mouse.simulate_mouse_up(below, gpui_kit::MouseButton::Right, none);
     assert!(entries(&run, cx).is_empty());
 }
+
+/// The states the pictures are taken of.
+#[gpui_kit::test]
+fn the_menu_and_the_question_can_be_shown_by_a_demo(cx: &mut TestAppContext) {
+    let dim = |entries: &[(String, Option<String>)]| {
+        let dim = entries.iter().filter(|(_, why)| why.is_some());
+        dim.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+    };
+    for (variant, off) in [
+        ("menu", vec![]),
+        ("menu-home", vec![]),
+        ("menu-play", vec!["게임 중", "삭제"]),
+        ("menu-new", vec!["탐색기로 열기"]),
+    ] {
+        let run = small(cx, variant);
+        let all = entries(&run, cx);
+        assert_eq!(all.len(), 4, "{variant}");
+        assert_eq!(dim(&all), off, "{variant}");
+        run.press(cx, "escape");
+        assert!(entries(&run, cx).is_empty(), "{variant}: opens once");
+    }
+    for (variant, answer) in [
+        ("delete", "삭제"),
+        ("delete-bin", "삭제하고 휴지통으로 보내기"),
+    ] {
+        let run = small(cx, variant);
+        assert!(run.shows(cx, "'모드 실험실'을 삭제할까요?"), "{variant}");
+        let word = run.step(cx, |window, _| {
+            let action = window.find(("dialog-action", 0usize));
+            action.label().map(str::to_string)
+        });
+        assert_eq!(word.as_deref(), Some(answer), "{variant}");
+        run.press(cx, "escape");
+        assert!(!run.shows(cx, "삭제할까요?"), "{variant}: asks once");
+    }
+}

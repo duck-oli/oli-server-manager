@@ -375,7 +375,7 @@ impl Shell {
         let folder = setting(said("folder", "게임 폴더"), below, Some(folder_buttons));
         let take_out = reasoned(button("take-out", DELETE, BtnStyle::Secondary).on_click(
             cx.listener(move |shell, _, window, cx| {
-                shell.ask_to_delete(&out, window, cx);
+                shell.ask_to_delete(&out, false, window, cx);
             }),
         ));
         let take_out = setting("서버 삭제", why("take-out-why"), Some(take_out));
@@ -438,8 +438,15 @@ impl Shell {
         .detach();
     }
 
-    /// Asks whether the server goes: from its settings and from its menu.
-    pub(crate) fn ask_to_delete(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks whether the server goes: from its settings and from its menu. `bin` is whether
+    /// the box for its folder is ticked at first.
+    pub(crate) fn ask_to_delete(
+        &self,
+        id: &Id,
+        bin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = self.shown(cx).name(id).to_string();
         // The one that is asked about, whichever it is once it is answered.
         let shown = self.shown(cx);
@@ -447,7 +454,7 @@ impl Shell {
         let folder = of.map(|of| of.folder.clone());
         let path = of.map(|of| shown_folder(of, &shown.place));
         let path: SharedString = path.unwrap_or_default().into();
-        let bin = cx.new(|_| false);
+        let bin = cx.new(|_| bin);
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
         let (seen, of_seen) = (self.launcher.clone(), id.clone());

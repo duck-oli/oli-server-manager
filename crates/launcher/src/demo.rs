@@ -31,7 +31,7 @@ use tokio::sync::watch;
 use crate::{
     Result,
     account::{Out, Player},
-    app::{Find, Launcher, Page, Tab},
+    app::{Find, Launcher, Page, ShowsMenu, Tab},
     backend::{Manager, Reach, Server},
     desk::{Desk, Moved},
     fit::{Ask, Plan, Web},
@@ -632,6 +632,12 @@ pub const VARIANTS: &[&str] = &[
     "find-waiting",
     "find-came",
     "find-missing",
+    "menu",
+    "menu-home",
+    "menu-play",
+    "menu-new",
+    "delete",
+    "delete-bin",
 ];
 
 fn of_variant(variant: &str) -> Shown {
@@ -666,7 +672,7 @@ fn of_variant(variant: &str) -> Shown {
         "noxbox" => out(it, Login::Out(Some(Out::NoXbox))),
         "child" => out(it, Login::Out(Some(Out::Child))),
         "age" => out(it, Login::Out(Some(Out::Age))),
-        "first" => not_fetched(it),
+        "first" | "menu-new" => not_fetched(it),
         "size" => {
             not_fetched(it);
             if let Files::Known(known) = &mut of(it).files {
@@ -715,7 +721,7 @@ fn of_variant(variant: &str) -> Shown {
             doing(it, "lab", Step::Starting);
             it.doing.as_mut().expect("it is there").slow = true;
         }
-        "play" | "quit" => _ = playing(it, "lab"),
+        "play" | "quit" | "menu-play" => _ = playing(it, "lab"),
         "relayed" => {
             reach(it, Reach::There { relayed: true });
             playing(it, "lab");
@@ -870,7 +876,16 @@ impl Demo {
 
     /// Opens the page that the variant is about.
     pub fn stage(&self, launcher: &mut Launcher, cx: &mut Context<Launcher>) {
+        let shows = match self.variant.as_str() {
+            "menu" | "menu-play" | "menu-new" => Some(ShowsMenu::Rail),
+            "menu-home" => Some(ShowsMenu::Home),
+            "delete" => Some(ShowsMenu::Delete { bin: false }),
+            "delete-bin" => Some(ShowsMenu::Delete { bin: true }),
+            _ => None,
+        };
+        launcher.shows_menu = shows.map(|shows| (id("lab"), shows));
         match self.variant.as_str() {
+            _ if shows.is_some() => launcher.open(Page::Home, cx),
             "home" | "0" | "1" | "40" | "long-home" | "set-aside" => {
                 launcher.open(Page::Home, cx);
             }
@@ -1238,7 +1253,7 @@ mod tests {
                 "listing",
                 "unlisted",
             ];
-            let begins = ["find", "app-", "none-"];
+            let begins = ["find", "app-", "none-", "menu", "delete"];
             !elsewhere.contains(variant) && !begins.iter().any(|one| variant.starts_with(one))
         };
         let mut seen: Vec<(crate::line::Line, &str)> = Vec::new();
