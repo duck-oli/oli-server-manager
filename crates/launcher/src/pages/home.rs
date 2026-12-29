@@ -84,11 +84,7 @@ fn folded(text: &str) -> String {
 fn no_server(shown: &Shown) -> (&'static str, bool) {
     let any = |reach: fn(Reach) -> bool| shown.managers.iter().any(|one| reach(one.reach));
     if shown.managers.is_empty() {
-        let said = match shown.set_aside {
-            true => "서버 목록을 읽지 못했습니다",
-            false => "아직 서버가 없습니다",
-        };
-        (said, true)
+        ("아직 서버가 없습니다", true)
     } else if any(|reach| reach == Reach::Connecting) {
         ("연결하는 중", false)
     } else if any(|reach| matches!(reach, Reach::There { .. })) {

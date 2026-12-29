@@ -94,6 +94,7 @@ impl Shell {
             .label(name)
             .dot(dot)
             .selected(self.downloads.open)
+            .expanded(self.downloads.open)
             .on_click(cx.listener(|shell, _: &ClickEvent, window, cx| {
                 shell.toggle_downloads(window, cx);
             }))

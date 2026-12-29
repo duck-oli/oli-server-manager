@@ -179,6 +179,15 @@ impl Shell {
                 Some(div().flex_1().child(bar).into_any_element())
             }
         };
+        // Words are told stronger than numbers.
+        let style = match now.mark {
+            Mark::Players | Mark::Bar(_) => text::BODY,
+            _ => text::HEADING,
+        };
+        let (first, rest) = match now.name {
+            0 => (now.text.clone(), String::new()),
+            name => (now.text[..name].to_string(), now.text[name..].to_string()),
+        };
         let text = div()
             .id("line")
             .test_support()
@@ -189,14 +198,17 @@ impl Shell {
             .min_w_0()
             .items_center()
             .gap(size::FILE_NAME_GAP)
-            // Words are told stronger than numbers.
-            .text(match now.mark {
-                Mark::Players | Mark::Bar(_) => text::BODY,
-                _ => text::HEADING,
-            })
+            .text(style)
             .tabular()
             .children(mark)
-            .child(div().min_w_0().truncate().child(now.text));
+            .child(
+                // Of a sentence that begins with a name only that is cut.
+                div()
+                    .flex()
+                    .min_w_0()
+                    .child(cut("line-name", first, style, false).of(now.text.clone()))
+                    .child(div().id("line-end").test_support().flex_none().child(rest)),
+            );
         let acts = now.acts.into_iter().enumerate().map(|(at, act)| {
             let is_main = at == 0 && first_is_main;
             self.line_button(id, act, is_main, cx)
@@ -311,9 +323,14 @@ impl Shell {
         then: impl FnOnce(String, &mut Window, &mut App) + 'static,
     ) {
         let (desk, id) = (self.launcher.read(cx).desk().clone(), id.clone());
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |shell, cx| {
             let log = desk.log(&id).await;
-            let _ = cx.update(|window, cx| then(log, window, cx));
+            let _ = shell.update_in(cx, |shell, window, cx| {
+                // The friend may be elsewhere by now.
+                if *shell.launcher.read(cx).page() == Page::Server(id) {
+                    then(log, window, cx);
+                }
+            });
         })
         .detach();
     }

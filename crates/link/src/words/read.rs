@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 use super::{
     Ask, Error, File, Kind, Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_MEMORY_MB, MAX_OPTIONS,
     MAX_PORTS, MAX_SERVERS, MIN_MEMORY_MB, Modpack, Pack, Place, Port, Proto, Result, ServerCard,
-    Source, State, Told, VERSION, hex, outdated, unturned,
+    Source, State, Told, VERSION, hex, outdated, seen,
 };
 use crate::jvm;
 use crate::names::is_short_name;
@@ -47,7 +47,8 @@ impl Told {
             left_out,
         };
         for card in &mut told.servers {
-            card.name = unturned(&card.name);
+            // The id is the name of a folder, and can always be read.
+            card.name = seen(&card.name).unwrap_or_else(|| card.id.clone());
         }
         told.check()?;
         Ok(told)
@@ -308,8 +309,8 @@ fn modpack(raw: &RawValue) -> Result<Option<Modpack>> {
     };
     let parts: Parts = entry(raw)?;
     Ok(Some(Modpack {
-        title: unturned(&parts.title),
-        number: parts.number.as_deref().map(unturned),
+        title: seen(&parts.title).unwrap_or_default(),
+        number: parts.number.as_deref().and_then(seen),
         size: parts.size,
         sha512: parts.sha512,
         from,
@@ -341,9 +342,9 @@ fn file(raw: &RawValue) -> Result<Option<File>> {
     let parts: Parts = entry(raw)?;
     Ok(Some(File {
         place,
+        title: seen(&parts.title).unwrap_or_else(|| parts.name.clone()),
         name: parts.name,
-        title: unturned(&parts.title),
-        number: parts.number.as_deref().map(unturned),
+        number: parts.number.as_deref().and_then(seen),
         size: parts.size,
         sha512: parts.sha512,
         must: parts.must,

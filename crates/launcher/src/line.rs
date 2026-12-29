@@ -113,6 +113,9 @@ pub struct Line {
     pub big: Big,
     pub mark: Mark,
     pub text: String,
+    /// How much of the text, from its beginning, is a name: that is cut where there is no
+    /// room, and not what is said of it.
+    pub name: usize,
     /// At the right, before the buttons.
     pub aside: String,
     pub acts: Vec<Act>,
@@ -124,9 +127,16 @@ impl Line {
             big,
             mark: Mark::None,
             text: text.into(),
+            name: 0,
             aside: String::new(),
             acts: Vec::new(),
         }
+    }
+
+    /// The text begins with this name.
+    fn named(mut self, name: &str) -> Line {
+        self.name = self.text.find(name).map_or(0, |at| at + name.len());
+        self
     }
 
     fn mark(mut self, mark: Mark) -> Line {
@@ -372,11 +382,14 @@ impl At<'_> {
         Some(match stage.map(|hand| &hand.stage) {
             None => {
                 let text = format!("{} 웹 페이지에서 받아야 합니다", with(title, "은", "는"));
-                Line::new(Big::Dead, text).acts([Act::OpenPage])
+                Line::new(Big::Dead, text)
+                    .named(title)
+                    .acts([Act::OpenPage])
             }
             Some(Stage::Waiting) => {
                 let text = format!("{} 기다리는 중", with(title, "을", "를"));
                 Line::new(Big::Dead, text)
+                    .named(title)
                     .mark(Mark::Turns)
                     .acts([Act::OpenPage])
             }
@@ -430,8 +443,8 @@ impl At<'_> {
                 Failed::Files => unchecked(),
                 Failed::LoaderTooOld => failed("이 버전의 Forge는 런처로 켤 수 없습니다".into()),
                 Failed::Differs(name) => {
-                    let name = with(name, "이", "가");
-                    failed(format!("{name} 달라서 켤 수 없습니다")).acts([Act::OpenFolder])
+                    let text = format!("{} 달라서 켤 수 없습니다", with(name, "이", "가"));
+                    failed(text).named(name).acts([Act::OpenFolder])
                 }
                 Failed::Folder => failed("이 폴더 이름으로는 게임을 켤 수 없습니다".into()),
                 Failed::TooLong => {
@@ -497,6 +510,7 @@ impl At<'_> {
             let big = Big::Busy("게임 중");
             return Some(match &playing.id {
                 Some(id) => Line::new(big, format!("'{}'에서 게임 중", self.shown.name(id)))
+                    .named(self.shown.name(id))
                     .acts([Act::OpenServer(id.clone())]),
                 None => Line::new(big, "다른 서버에서 게임 중"),
             });
@@ -511,8 +525,9 @@ impl At<'_> {
             Step::Fetching(_) => ("받는 중", "받는 중"),
             Step::Preparing | Step::Starting => ("켜는 중", "게임 켜는 중"),
         };
-        let text = format!("'{}' {what}", self.shown.name(&doing.id));
-        Some(Line::new(Big::Busy(big), text).acts([Act::OpenServer(doing.id.clone())]))
+        let name = self.shown.name(&doing.id);
+        let line = Line::new(Big::Busy(big), format!("'{name}' {what}")).named(name);
+        Some(line.acts([Act::OpenServer(doing.id.clone())]))
     }
 
     /// How the game ended.

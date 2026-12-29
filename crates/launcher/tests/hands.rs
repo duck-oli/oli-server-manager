@@ -10,6 +10,7 @@ use mcsm_core::{http::Http, java::JavaStore};
 use mcsm_launcher::{
     account::{Account, Ends},
     backend::{Backend, Reach, Real as Managers},
+    desk::Moved,
     game::Home,
     hands::{Hands, Real, Site, overlap},
     loaders::Web,
@@ -128,14 +129,14 @@ async fn only_an_empty_folder_can_hold_a_game() {
     let world = world().await;
     let empty = world.temp.path().join("empty");
     fs::create_dir(&empty).unwrap();
-    assert!(world.hands.can_hold(&empty).await);
+    assert_eq!(world.hands.can_hold(&empty).await, Moved::Done);
     assert!(!world.hands.holds_something(&empty).await);
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0, "nothing is left");
     fs::write(empty.join("world"), "").unwrap();
-    assert!(!world.hands.can_hold(&empty).await);
+    assert_eq!(world.hands.can_hold(&empty).await, Moved::No);
     assert!(world.hands.holds_something(&empty).await);
     for none in [world.temp.path().join("none"), "relative".into()] {
-        assert!(!world.hands.can_hold(&none).await);
+        assert_eq!(world.hands.can_hold(&none).await, Moved::No);
     }
     world.managers.close().await;
 }

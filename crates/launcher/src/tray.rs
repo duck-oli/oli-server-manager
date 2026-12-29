@@ -34,6 +34,8 @@ use crate::{app::Desktop, paths::APP_NAME, win::wide};
 pub enum TrayEvent {
     Open,
     Quit,
+    /// The icon is gone, and there is no other way back.
+    Lost,
 }
 
 /// The message the icon sends about itself.
@@ -171,7 +173,10 @@ unsafe extern "system" fn procedure(
         return 0;
     }
     if message == state.taskbar_created && state.wanted.get() {
-        let _ = (state.add.get())(window);
+        if (state.add.get())(window).is_err() {
+            state.wanted.set(false);
+            let _ = state.events.send(TrayEvent::Lost);
+        }
         return 0;
     }
     // SAFETY: the message is passed on as it came.
@@ -306,6 +311,20 @@ mod tests {
         assert!(!tray.stay());
         // Explorer starts again: nothing is wanted there.
         send(&tray, tray.state.taskbar_created, 0);
+        assert!(!tray.state.wanted.get());
+    }
+
+    #[test]
+    fn an_icon_that_cannot_be_put_back_is_told() {
+        let (events, mut heard) = unbounded_channel();
+        let tray = Tray::new(events).unwrap();
+        tray.state.add.set(|_| Ok(()));
+        assert!(tray.stay());
+        send(&tray, tray.state.taskbar_created, 0);
+        assert!(heard.try_recv().is_err(), "it is there again");
+        tray.state.add.set(refuses);
+        send(&tray, tray.state.taskbar_created, 0);
+        assert_eq!(heard.try_recv(), Ok(TrayEvent::Lost));
         assert!(!tray.state.wanted.get());
     }
 }

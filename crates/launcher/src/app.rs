@@ -34,10 +34,19 @@ pub trait Desktop {
     fn leave(&self);
     /// A notice beside the icon.
     fn notify(&self, text: &str);
+    /// Makes the window small in place of closing it, where there can be no icon. `false`
+    /// if it is to be closed all the same.
+    fn make_small(&self, window: &Window) -> bool {
+        window.minimize_window();
+        true
+    }
 }
 
-/// For `--demo`, which leaves nothing there.
-pub struct NoDesktop;
+/// Without the notification area.
+pub struct NoDesktop {
+    /// The launcher has something to go on with. That of `--demo` has not, and ends.
+    pub goes_on: bool,
+}
 
 impl Desktop for NoDesktop {
     fn stay(&self) -> bool {
@@ -47,6 +56,13 @@ impl Desktop for NoDesktop {
     fn leave(&self) {}
 
     fn notify(&self, _: &str) {}
+
+    fn make_small(&self, window: &Window) -> bool {
+        if self.goes_on {
+            window.minimize_window();
+        }
+        self.goes_on
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +96,8 @@ pub struct Launcher {
     page: Page,
     tab: Tab,
     window: Option<AnyWindowHandle>,
+    /// The window is being made.
+    opens: bool,
     /// The last notice that was followed, and the last that was shown.
     followed: u64,
     told: u64,
@@ -113,6 +131,7 @@ impl Launcher {
             page: Page::Home,
             tab: Tab::ALL[0],
             window: None,
+            opens: false,
             followed: 0,
             told: 0,
             big: None,
@@ -197,18 +216,22 @@ impl Launcher {
             .as_ref()
             .and_then(|playing| playing.id.clone());
         let id = before.doing.as_ref().map(|doing| doing.id.clone()).or(game);
-        let has_to_say = id.is_some_and(|id| {
-            let failed = self.shown.of.get(&id).is_some_and(|of| of.failed.is_some());
-            let line = line(&self.shown, &id);
+        let has_to_say = id.filter(|id| {
+            let failed = self.shown.of.get(id).is_some_and(|of| of.failed.is_some());
+            let line = line(&self.shown, id);
             failed
                 || self.shown.login != Login::In
                 || !line.acts.is_empty()
                 || matches!(line.big, Big::Get { .. })
         });
-        match has_to_say {
-            true => self.show(cx),
-            false => self.quit(cx),
+        let Some(id) = has_to_say else {
+            return self.quit(cx);
+        };
+        // Whatever page was left in front.
+        if self.shown.find(&id).is_some() {
+            self.open(Page::Server(id), cx);
         }
+        self.show(cx);
     }
 
     fn tell_that_it_stays(&mut self) {
@@ -365,11 +388,31 @@ impl Launcher {
         }
     }
 
-    /// The window is to be closed. While something goes on the launcher stays.
+    /// A game or a download is there that the launcher stays for.
+    fn goes_on(&self) -> bool {
+        self.shown.playing.is_some() || self.shown.doing.is_some()
+    }
+
+    /// The window could not be made. The launcher ends with that only if it has nothing to
+    /// stay for, or nothing to come back by.
+    pub fn window_failed(&mut self, cx: &mut Context<Self>) {
+        self.opens = false;
+        if !self.goes_on() || !self.desktop.stay() {
+            self.quit(cx);
+        }
+    }
+
+    /// The window is to be closed. While something goes on the launcher stays: without the
+    /// window if there is an icon to come back by, and else with a small one.
     pub fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let goes_on = self.shown.playing.is_some() || self.shown.doing.is_some();
-        if !goes_on || !self.desktop.stay() {
+        if !self.goes_on() {
             return self.quit_requested(cx);
+        }
+        if !self.desktop.stay() {
+            if !self.desktop.make_small(window) {
+                self.quit_requested(cx);
+            }
+            return;
         }
         self.window = None;
         window.remove_window();
@@ -400,7 +443,11 @@ impl Launcher {
 
 /// Opens the one window of the launcher.
 pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
-    if launcher.read(cx).window.is_some() {
+    let is_new = launcher.update(cx, |launcher, _| {
+        launcher.window.is_none() && !std::mem::replace(&mut launcher.opens, true)
+    });
+    // One that is being made is as good as there.
+    if !is_new {
         return;
     }
     let at = size(sizes::WINDOW.0, sizes::WINDOW.1);
@@ -414,6 +461,7 @@ pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
         let handle = window.window_handle();
         of.update(cx, |launcher, _| {
             launcher.window = Some(handle);
+            launcher.opens = false;
             launcher.desktop.leave();
         });
         let closing = of.clone();
@@ -428,7 +476,7 @@ pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
     cx.spawn(async move |cx| {
         if opening.await.is_err() {
             tracing::error!("the window cannot be opened");
-            cx.update(|cx| launcher.update(cx, |launcher, cx| launcher.quit(cx)));
+            cx.update(|cx| launcher.update(cx, |launcher, cx| launcher.window_failed(cx)));
         }
     })
     .detach();

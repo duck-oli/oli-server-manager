@@ -155,6 +155,7 @@ pub(crate) struct Cut {
     text: SharedString,
     style: TextStyle,
     focused: bool,
+    whole: Option<SharedString>,
     on_cut: Option<OnCut>,
 }
 
@@ -169,11 +170,19 @@ pub(crate) fn cut(
         text: text.into(),
         style,
         focused,
+        whole: None,
         on_cut: None,
     }
 }
 
 impl Cut {
+    /// It is the beginning of a sentence, all of which is shown in its place, and which is
+    /// read aloud by what it is in.
+    pub(crate) fn of(mut self, whole: impl Into<SharedString>) -> Cut {
+        self.whole = Some(whole.into());
+        self
+    }
+
     /// Hears whether there is no room for all of it, once that is another than before.
     pub(crate) fn on_cut(mut self, heard: impl Fn(bool, &mut App) + 'static) -> Cut {
         self.on_cut = Some(Box::new(heard));
@@ -244,7 +253,8 @@ impl RenderOnce for Cut {
                 .top_full()
                 .child(deferred(over).with_priority(1))
         });
-        let name = self.text.clone();
+        let is_part = self.whole.is_some();
+        let name = self.whole.unwrap_or_else(|| self.text.clone());
         div()
             .relative()
             .min_w_0()
@@ -253,8 +263,9 @@ impl RenderOnce for Cut {
                 div()
                     .id(self.id)
                     .test_support()
-                    .role(Role::Label)
-                    .aria_label(self.text.clone())
+                    .when(!is_part, |this| {
+                        this.role(Role::Label).aria_label(self.text.clone())
+                    })
                     .relative()
                     .min_w_0()
                     .truncate()

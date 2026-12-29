@@ -18,6 +18,8 @@ use crate::{
 pub enum Moved {
     /// It is none a game can be put into.
     No,
+    /// Nothing can be written to it.
+    Closed,
     Done,
     /// And what is in the folder of before stays there.
     LeftSome,

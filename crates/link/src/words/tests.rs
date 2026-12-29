@@ -791,6 +791,23 @@ fn what_turns_the_direction_of_writing_is_not_shown() {
         ("ab", Some("ab"))
     );
 
+    // Nor what is not drawn at all.
+    let unseen =
+        "\u{200b}a\u{ad}\u{200d}\u{2060}\u{feff}\u{3164}\u{115f}\u{180e}\u{fe0f}\u{e0041}b";
+    let read = told_with("/servers/0/name", json!(unseen)).unwrap();
+    assert_eq!(read.servers[0].name, "ab");
+    // Of a name that nothing is left of its own id or file tells.
+    for nothing in ["\u{202e}", " \u{200b}\u{3164} ", ""] {
+        let read = told_with("/servers/0/name", json!(nothing)).unwrap();
+        assert_eq!(read.servers[0].name, read.servers[0].id);
+        let mut json = json_of(pack().frame());
+        *json.pointer_mut("/files/0/title").unwrap() = json!(nothing);
+        *json.pointer_mut("/files/0/number").unwrap() = json!(nothing);
+        let read = read_pack(&json).unwrap();
+        assert_eq!(read.files[0].title, read.files[0].name);
+        assert_eq!(read.files[0].number, None);
+    }
+
     // A name of a file or an id is used as it is, so it cannot be changed.
     for name in ["a\u{202e}raj.exe", "a\u{200f}.jar", "a\u{2067}.jar"] {
         let read = pack_with("/files/0/name", json!(name));

@@ -838,6 +838,7 @@ async fn another_folder_has_to_be_empty_and_the_old_one_stays() {
     let lab = id("lab");
     let set = |to: &str| world.work.set_folder(&lab, to.into());
     assert_eq!(set("X:/full").await, Moved::No);
+    assert_eq!(set("X:/closed").await, Moved::Closed);
     assert_eq!(world.now().of[&id("lab")].own.folder, None);
     assert_eq!(set("X:/new").await, Moved::LeftSome);
     assert_eq!(world.now().of[&id("lab")].folder, PathBuf::from("X:/new"));

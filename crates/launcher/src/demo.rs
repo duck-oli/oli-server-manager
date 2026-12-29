@@ -416,6 +416,7 @@ pub const VARIANTS: &[&str] = &[
     "40",
     "long",
     "long-home",
+    "long-line",
     "set-aside",
     "none-visible",
     "app-out",
@@ -518,6 +519,12 @@ fn of_variant(variant: &str) -> Shown {
         "1" => it.managers[0].servers.truncate(1),
         "40" => many(it),
         "long" | "long-home" => long_names(it),
+        "long-line" => {
+            long_names(it);
+            let oak = &mut it.managers[0].servers[1];
+            oak.name = oak.name.repeat(4);
+            playing(it, "oak");
+        }
         _ => {}
     }
     shown

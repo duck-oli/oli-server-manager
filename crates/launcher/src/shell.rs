@@ -31,6 +31,8 @@ use crate::{
     win,
 };
 
+const SET_ASIDE: &str =
+    "저장해 둔 서버 목록을 읽지 못해 따로 두었습니다. 초대 링크를 다시 넣어 주세요.";
 const NOT_A_LINK: &str = "초대 링크가 아닙니다";
 
 pub struct Shell {
@@ -174,6 +176,15 @@ impl Shell {
     fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let unsaved = self.shown(cx).managers.iter().any(|one| one.unsaved);
         let page = self.launcher.read(cx).page().clone();
+        let set_aside = page == Page::Home && self.shown(cx).set_aside;
+        let warning = |id: &'static str, text: &'static str| {
+            card()
+                .flex_none()
+                .p(size::CARD_GAP)
+                .mb(size::CARD_GAP)
+                .text_color(color::WAIT)
+                .child(said(id, text))
+        };
         let page = match page {
             Page::Home => self.home_page(window, cx),
             Page::Server(id) => self.server_page(&id, window, cx),
@@ -190,16 +201,10 @@ impl Shell {
             .pt(size::PAGE_PAD_TOP)
             .px(size::PAGE_PAD_X)
             .pb(size::PAGE_PAD_BOTTOM)
-            .when(unsaved, |this| {
-                this.child(
-                    card()
-                        .flex_none()
-                        .p(size::CARD_GAP)
-                        .mb(size::CARD_GAP)
-                        .text_color(color::WAIT)
-                        .child(said("unsaved", NOT_KEPT)),
-                )
+            .when(set_aside, |this| {
+                this.child(warning("set-aside", SET_ASIDE))
             })
+            .when(unsaved, |this| this.child(warning("unsaved", NOT_KEPT)))
             .child(page)
             .into_any_element()
     }

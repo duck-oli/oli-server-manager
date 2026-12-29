@@ -1568,11 +1568,12 @@ impl Desk for Work {
         let (inner, id) = (self.0.clone(), id.clone());
         let set = self.0.handle.spawn(async move {
             let _one = inner.folders.lock().await;
-            if inner.is_busy(&id)
-                || !inner.hands.can_hold(&folder).await
-                || inner.is_of_another(&id, folder.clone()).await
-            {
+            if inner.is_busy(&id) || inner.is_of_another(&id, folder.clone()).await {
                 return Moved::No;
+            }
+            let can = inner.hands.can_hold(&folder).await;
+            if can != Moved::Done {
+                return can;
             }
             let before = inner.hands.folder(&inner.site(&id));
             let left = inner.hands.holds_something(&before).await;

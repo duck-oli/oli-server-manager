@@ -186,7 +186,7 @@ fn run(
         let tray = icon.then(|| Tray::new(events).ok()).flatten();
         let desktop: Rc<dyn Desktop> = match tray {
             Some(tray) => Rc::new(tray),
-            None => Rc::new(NoDesktop),
+            None => Rc::new(NoDesktop { goes_on: icon }),
         };
         let leaving = desktop.clone();
         cx.on_app_quit(move |_| {
@@ -202,7 +202,7 @@ fn run(
             while let Some(event) = asked.recv().await {
                 cx.update(|cx| {
                     of.update(cx, |launcher, cx| match event {
-                        TrayEvent::Open => launcher.show(cx),
+                        TrayEvent::Open | TrayEvent::Lost => launcher.show(cx),
                         TrayEvent::Quit => launcher.quit_requested(cx),
                     });
                 });

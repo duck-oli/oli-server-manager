@@ -53,8 +53,12 @@ pub(crate) struct Settings {
 struct Fields {
     of: Id,
     memory: Entity<SliderState>,
+    /// It is being dragged.
+    slides: bool,
     jvm: Entity<InputState>,
     unclosed: bool,
+    /// What the manager recommended when the fields were filled last.
+    recommended: (u32, String),
     _heard: [Subscription; 2],
 }
 
@@ -116,7 +120,7 @@ impl Shell {
         };
         let has = self.server.settings.fields.as_ref();
         if has.is_some_and(|fields| fields.of == id) {
-            return;
+            return self.follow_the_manager(&id, window, cx);
         }
         self.server.settings.moved = None;
         let shown = launcher.shown();
@@ -138,14 +142,21 @@ impl Shell {
                 .step(STEP as f32)
                 .default_value(memory as f32)
         });
-        let typed = own.jvm.unwrap_or_else(|| as_typed(&pack.jvm));
+        let recommended = (pack.memory_mb, as_typed(&pack.jvm));
+        let typed = own.jvm.unwrap_or_else(|| recommended.1.clone());
         let jvm = cx.new(|cx| InputState::new(window, cx).default_value(typed));
         let of = id.clone();
         let slid = cx.subscribe(&slider, move |shell, _, event: &SliderEvent, cx| {
             // While it is dragged only the number beside it follows.
-            if let SliderEvent::Release(value) = event {
-                let mb = value.end().round() as u32;
-                let own = (mb != pack.memory_mb).then_some(mb);
+            let released = match event {
+                SliderEvent::Release(value) => Some(value.end().round() as u32),
+                _ => None,
+            };
+            if let Some(fields) = &mut shell.server.settings.fields {
+                fields.slides = released.is_none();
+            }
+            if let Some(mb) = released {
+                let own = (Some(mb) != shell.recommended(&of, cx).map(|it| it.0)).then_some(mb);
                 shell.launcher.read(cx).desk().set_memory(&of, own);
             }
             cx.notify();
@@ -162,23 +173,60 @@ impl Shell {
             }
             if !unclosed {
                 let desk = shell.launcher.read(cx).desk().clone();
-                let recommended = shell.recommended_jvm(&of, cx);
-                desk.set_jvm(&of, (typed != recommended).then_some(typed));
+                let recommended = shell.recommended(&of, cx).map(|it| it.1);
+                let own = (Some(&typed) != recommended.as_ref()).then_some(typed);
+                desk.set_jvm(&of, own);
             }
             cx.notify();
         });
         self.server.settings.fields = Some(Fields {
             of: id,
             memory: slider,
+            slides: false,
             jvm,
             unclosed: false,
+            recommended,
             _heard: [slid, written],
         });
     }
 
-    fn recommended_jvm(&self, id: &Id, cx: &App) -> String {
-        let pack = self.shown(cx).of.get(id).and_then(|of| of.pack.as_ref());
-        pack.map(|pack| as_typed(&pack.jvm)).unwrap_or_default()
+    /// What the manager recommends now: the memory, and the options as one would type
+    /// them.
+    fn recommended(&self, id: &Id, cx: &App) -> Option<(u32, String)> {
+        let pack = self.shown(cx).of.get(id)?.pack.as_ref()?;
+        Some((pack.memory_mb, as_typed(&pack.jvm)))
+    }
+
+    /// Fills the fields that the friend has not touched with what is recommended now.
+    fn follow_the_manager(&mut self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(now) = self.recommended(id, cx) else {
+            return;
+        };
+        let shown = self.shown(cx);
+        let own = shown.of.get(id).map(|of| of.own.clone());
+        let own = own.unwrap_or_default();
+        let max = most(shown.memory_mb).max(now.0);
+        let Some(fields) = &mut self.server.settings.fields else {
+            return;
+        };
+        if fields.recommended == now {
+            return;
+        }
+        let before = std::mem::replace(&mut fields.recommended, now.clone());
+        if own.memory_mb.is_none() && !fields.slides && before.0 != now.0 {
+            fields.memory.update(cx, |slider, cx| {
+                slider.set_min(LEAST.min(now.0) as f32, window, cx);
+                slider.set_max(max as f32, window, cx);
+                slider.set_value(now.0 as f32, window, cx);
+            });
+        }
+        // One that is typed at and cannot be taken yet is touched, too.
+        let is_as_before = fields.jvm.read(cx).value().trim() == before.1;
+        if own.jvm.is_none() && is_as_before && before.1 != now.1 {
+            fields
+                .jvm
+                .update(cx, |input, cx| input.set_value(now.1, window, cx));
+        }
     }
 
     pub(crate) fn own_settings(
@@ -256,6 +304,10 @@ impl Shell {
         let moved = moved.filter(|(of, _)| of == id).map(|(_, moved)| *moved);
         let said_of_it = match moved {
             Some(Moved::No) => Some(("빈 폴더를 고르세요", color::FAIL)),
+            Some(Moved::Closed) => Some((
+                "이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요",
+                color::FAIL,
+            )),
             Some(Moved::LeftSome) => Some(("전에 쓰던 폴더의 파일은 그대로 남습니다", color::DIM)),
             Some(Moved::Done) | None => None,
         };

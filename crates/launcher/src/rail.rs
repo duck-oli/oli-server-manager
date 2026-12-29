@@ -157,9 +157,6 @@ impl Shell {
 
 /// What tells a server from all others, in the id of a part of the window.
 pub(crate) fn key(id: &Id) -> String {
-    let host: String = id.host[..4]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let host: String = id.host.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("{host}-{}", id.server)
 }

@@ -40,6 +40,7 @@ use crate::{
     Error, Result,
     account::{Account, Out, Player, Session},
     backend::Friends,
+    desk::Moved,
     fit::{self, Game, Plan},
     game::Ready,
     loaders::LoaderVersion,
@@ -169,8 +170,8 @@ pub trait Hands: Send + Sync + 'static {
     /// it is another's or a game runs from it.
     async fn to_bin(&self, site: &Site) -> Result<()>;
     /// Whether the folder is one a game can be put into: an empty one that can be
-    /// written to.
-    async fn can_hold(&self, folder: &Path) -> bool;
+    /// written to. `Done` if it is.
+    async fn can_hold(&self, folder: &Path) -> Moved;
     /// Whether there is anything in it.
     async fn holds_something(&self, folder: &Path) -> bool;
     /// Whether this PC is on no net at all.
@@ -515,17 +516,23 @@ impl Hands for Real {
         fit::take_away(&self.game(site)?, to_bin).await
     }
 
-    async fn can_hold(&self, folder: &Path) -> bool {
+    async fn can_hold(&self, folder: &Path) -> Moved {
         let folder = folder.to_path_buf();
-        // A whole drive is no folder that could be sent to the Recycle Bin.
         let can = move || {
-            folder.is_absolute()
+            // A whole drive is no folder that could be sent to the Recycle Bin.
+            let is_one = folder.is_absolute()
                 && folder.parent().is_some()
-                && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
-                && std::fs::read_dir(&folder).is_ok_and(|mut found| found.next().is_none())
-                && tempfile::tempfile_in(&folder).is_ok()
+                && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
+            if !is_one {
+                return Moved::No;
+            }
+            match std::fs::read_dir(&folder).map(|mut found| found.next().is_none()) {
+                Ok(false) => Moved::No,
+                Ok(true) if tempfile::tempfile_in(&folder).is_ok() => Moved::Done,
+                _ => Moved::Closed,
+            }
         };
-        blocking(can).await == Some(true)
+        blocking(can).await.unwrap_or(Moved::No)
     }
 
     async fn holds_something(&self, folder: &Path) -> bool {

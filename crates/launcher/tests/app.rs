@@ -22,7 +22,7 @@ use mcsm_launcher::{
     desk::{Desk, Moved},
     line::{Act, Big},
     one::{Answer as Said, Taken},
-    shown::{Consent, Goto, Id, Shown, Step},
+    shown::{Consent, Files, Goto, Id, Shown, Step},
 };
 use mcsm_link::{Invite, Place, Secret, State};
 use tokio::sync::watch;
@@ -44,6 +44,8 @@ struct Asked {
     answer: Answer,
     /// What comes of another folder.
     moved: Moved,
+    /// The record of the last game is still being read.
+    reads: watch::Sender<bool>,
 }
 
 impl Asked {
@@ -128,6 +130,8 @@ impl Desk for Asked {
     }
 
     async fn log(&self, id: &Id) -> String {
+        let mut reads = self.reads.subscribe();
+        let _ = reads.wait_for(|reads| !reads).await;
         self.demo.log(id).await
     }
 
@@ -167,15 +171,17 @@ impl Desk for Asked {
 /// A notification area that may take an icon.
 #[derive(Default)]
 struct Corner {
-    takes: bool,
+    takes: std::cell::Cell<bool>,
     there: RefCell<bool>,
+    /// How often the window was made small.
+    small: std::cell::Cell<u32>,
     notices: RefCell<Vec<String>>,
 }
 
 impl Desktop for Corner {
     fn stay(&self) -> bool {
-        *self.there.borrow_mut() = self.takes;
-        self.takes
+        *self.there.borrow_mut() = self.takes.get();
+        self.takes.get()
     }
 
     fn leave(&self) {
@@ -184,6 +190,11 @@ impl Desktop for Corner {
 
     fn notify(&self, text: &str) {
         self.notices.borrow_mut().push(text.into());
+    }
+
+    fn make_small(&self, _: &Window) -> bool {
+        self.small.set(self.small.get() + 1);
+        true
     }
 }
 
@@ -221,9 +232,10 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         asked: Mutex::default(),
         answer,
         moved,
+        reads: watch::Sender::default(),
     });
     let corner = Rc::new(Corner {
-        takes: true,
+        takes: true.into(),
         ..Corner::default()
     });
     let (shown, desktop) = (desk.clone(), corner.clone());
@@ -481,15 +493,6 @@ fn from_eight_servers_on_home_can_be_searched(cx: &mut TestAppContext) {
 fn without_a_manager_home_says_so_and_offers_the_link(cx: &mut TestAppContext) {
     let run = launch(cx, "0");
     assert!(run.shows(cx, "아직 서버가 없습니다"));
-    run.click_id(cx, "home-add");
-    assert!(run.shows(cx, "초대 링크"));
-}
-
-#[gpui_kit::test]
-fn a_list_that_was_put_aside_is_told_above_the_button_for_a_link(cx: &mut TestAppContext) {
-    let run = launch(cx, "set-aside");
-    assert!(run.shows(cx, "서버 목록을 읽지 못했습니다"));
-    assert!(!run.shows(cx, "아직 서버가 없습니다"));
     run.click_id(cx, "home-add");
     assert!(run.shows(cx, "초대 링크"));
 }
@@ -1082,7 +1085,11 @@ fn a_file_that_is_not_found_is_picked(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_link_that_is_no_longer_good_asks_for_another(cx: &mut TestAppContext) {
     let run = launch(cx, "link");
-    run.click_id(cx, "act-01010101-lab-링크로 추가");
+    // The whole number, as two can begin alike.
+    let button = format!("act-{}-lab-링크로 추가", "01".repeat(32));
+    run.step(cx, |window, cx| {
+        window.click(gpui_kit::SharedString::from(button), cx);
+    });
     assert!(run.shows(cx, "초대 링크"));
 }
 
@@ -1222,6 +1229,10 @@ fn the_keyboard_sets_the_memory(cx: &mut TestAppContext) {
 fn another_folder_is_taken_if_it_is_empty_and_what_was_left_is_told(cx: &mut TestAppContext) {
     for (moved, said) in [
         (Moved::No, Some("빈 폴더를 고르세요")),
+        (
+            Moved::Closed,
+            Some("이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요"),
+        ),
         (Moved::Done, None),
         (
             Moved::LeftSome,
@@ -1233,7 +1244,7 @@ fn another_folder_is_taken_if_it_is_empty_and_what_was_left_is_told(cx: &mut Tes
         cx.simulate_path_prompt_response(|_| Some(vec!["D:/games/lab".into()]));
         cx.run_until_parked();
         assert_eq!(run.asked(), ["folder lab D:/games/lab"]);
-        let lines = ["빈 폴더를 고르세요", "전에 쓰던 폴더의"];
+        let lines = ["폴더를 고르세요", "전에 쓰던 폴더의"];
         match said {
             Some(said) => assert!(run.shows(cx, said), "{said}"),
             None => assert!(lines.iter().all(|line| !run.shows(cx, line))),
@@ -1283,6 +1294,65 @@ fn the_folder_and_the_server_are_left_alone_while_something_goes_on(cx: &mut Tes
         let out = run.step(cx, |window, _| window.find("take-out").disabled());
         assert_eq!(out == Some(true), off, "{variant}");
     }
+}
+
+fn recommend(run: &Run, cx: &mut TestAppContext, memory_mb: u32, jvm: &str) {
+    run.change(cx, |shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        let mut pack = (**of.pack.as_ref().unwrap()).clone();
+        pack.memory_mb = memory_mb;
+        pack.jvm = vec![jvm.into()];
+        of.pack = Some(Arc::new(pack));
+    });
+}
+
+fn typed(run: &Run, cx: &mut TestAppContext) -> String {
+    let field = run.find(cx, "JVM 옵션");
+    field.value().unwrap_or_default().to_string()
+}
+
+#[gpui_kit::test]
+fn what_the_friend_did_not_set_follows_the_manager(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    assert_eq!(typed(&run, cx), "-XX:+UseZGC");
+    recommend(&run, cx, 8192, "-XX:+UseSerialGC");
+    assert!(run.shows(cx, "추천 8 GB"));
+    let now = |run: &Run, cx: &mut TestAppContext, text: &str| {
+        run.names(cx).iter().any(|name| name == text)
+    };
+    assert!(now(&run, cx, "8 GB"));
+    assert_eq!(typed(&run, cx), "-XX:+UseSerialGC");
+    assert!(run.asked().is_empty(), "nobody has set anything");
+    // Asked of what is recommended now.
+    for _ in 0..12 {
+        run.press(cx, "tab");
+        if run.has_focus(cx, "메모리") {
+            break;
+        }
+    }
+    run.press(cx, "right");
+    run.press(cx, "left");
+    assert_eq!(run.asked(), ["memory lab Some(8704)", "memory lab None"]);
+    // What was set stays.
+    run.press(cx, "right");
+    run.click(cx, "JVM 옵션");
+    run.input(cx, "-Da=b");
+    run.asked();
+    let mine = typed(&run, cx);
+    recommend(&run, cx, 4096, "-XX:+UseG1GC");
+    assert!(now(&run, cx, "8.5 GB"));
+    assert_eq!(typed(&run, cx), mine);
+    assert!(run.shows(cx, "추천 4 GB"));
+}
+
+#[gpui_kit::test]
+fn what_is_typed_and_not_taken_yet_stays(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    run.click(cx, "JVM 옵션");
+    run.input(cx, " \"-Da");
+    let mine = typed(&run, cx);
+    recommend(&run, cx, 8192, "-XX:+UseSerialGC");
+    assert_eq!(typed(&run, cx), mine);
 }
 
 // The downloads
@@ -1505,4 +1575,176 @@ fn signing_in_brings_the_window_to_the_front(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(run.has_window(cx).is_some());
     assert!(run.shows(cx, "oli_friend로 로그인했습니다"));
+}
+
+#[gpui_kit::test]
+fn two_that_ask_for_the_window_get_one(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.close(cx);
+    assert_eq!(cx.windows().len(), 0);
+    // A second start of the launcher with a link asks twice.
+    cx.update(|cx| {
+        run.launcher.update(cx, |launcher, cx| {
+            launcher.show(cx);
+            launcher.show(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui_kit::test]
+fn the_window_comes_back_with_the_server_that_has_something_to_tell(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.click(cx, "참나무 마을, 꺼짐");
+    run.close(cx);
+    let crash = Demo::new("crash").shown().borrow().clone();
+    run.change(cx, |shown| *shown = crash);
+    assert!(run.has_window(cx).is_some());
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+}
+
+#[gpui_kit::test]
+fn a_record_that_comes_late_opens_nothing_elsewhere(cx: &mut TestAppContext) {
+    let run = launch(cx, "crash");
+    run.desk.reads.send_replace(true);
+    run.click(cx, "기록 보기");
+    run.click(cx, "참나무 마을, 꺼짐");
+    run.desk.reads.send_replace(false);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "게임 기록"));
+}
+
+#[gpui_kit::test]
+fn a_list_that_could_not_be_read_is_told_above_home(cx: &mut TestAppContext) {
+    let said = "저장해 둔 서버 목록을 읽지 못해 따로 두었습니다. 초대 링크를 다시 넣어 주세요.";
+    let run = launch(cx, "set-aside");
+    assert!(run.shows(cx, said));
+    assert!(run.shows(cx, "아직 서버가 없습니다"));
+    run.click_id(cx, "home-add");
+    assert!(run.shows(cx, "초대 링크"));
+    run.press(cx, "escape");
+    // Also once there is a server again.
+    run.change(cx, |shown| {
+        *shown = Demo::new("home").shown().borrow().clone();
+        shown.set_aside = true;
+    });
+    let top = |run: &Run, cx: &mut TestAppContext, name: &str| run.find(cx, name).bounds().top();
+    assert!(top(&run, cx, said) < top(&run, cx, "서버"));
+}
+
+/// The words of the button are the same, and what it agrees to is not.
+#[gpui_kit::test]
+fn a_press_that_began_on_another_offer_is_no_answer(cx: &mut TestAppContext) {
+    let run = launch(cx, "first");
+    let at = run.find(cx, "받고 플레이").bounds().center();
+    let window = run.window(cx);
+    let none = gpui_kit::Modifiers::default();
+    let left = gpui_kit::MouseButton::Left;
+    let press = |run: &Run, cx: &mut TestAppContext, changes: bool| {
+        VisualTestContext::from_window(window, cx).simulate_mouse_down(at, left, none);
+        if changes {
+            run.change(cx, |shown| {
+                let of = shown.of.get_mut(&id("lab")).unwrap();
+                let Files::Known(known) = &mut of.files else {
+                    unreachable!()
+                };
+                known.plan.from_host = vec![[9; 64]];
+            });
+            run.wait(cx, 600);
+        }
+        run.step(cx, |_, _| ());
+        VisualTestContext::from_window(window, cx).simulate_mouse_up(at, left, none);
+        cx.run_until_parked();
+    };
+    press(&run, cx, true);
+    assert!(run.shows(cx, "받고 플레이"));
+    assert!(run.asked().is_empty());
+    press(&run, cx, false);
+    assert_eq!(run.asked(), ["press lab 받고 플레이"]);
+}
+
+#[gpui_kit::test]
+fn a_window_that_could_not_be_made_can_be_asked_for_again(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.close(cx);
+    cx.update(|cx| {
+        run.launcher.update(cx, |launcher, cx| {
+            launcher.window_failed(cx);
+            launcher.show(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(!run.quits(cx) && run.has_window(cx).is_some());
+    // With nothing to stay for the launcher ends, as nobody could see it.
+    run.change(cx, |shown| shown.playing = None);
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.window_failed(cx));
+    });
+    assert!(run.quits(cx));
+}
+
+#[gpui_kit::test]
+fn without_an_icon_the_window_is_made_small_and_not_closed(cx: &mut TestAppContext) {
+    for variant in ["down", "play"] {
+        let run = launch(cx, variant);
+        run.corner.takes.set(false);
+        run.close(cx);
+        assert!(!run.quits(cx) && run.has_window(cx).is_some(), "{variant}");
+        assert_eq!(run.corner.small.get(), 1);
+        // Once nothing goes on it is closed as ever.
+        run.change(cx, |shown| (shown.doing, shown.playing) = (None, None));
+        run.close(cx);
+        assert!(run.quits(cx));
+    }
+}
+
+#[gpui_kit::test]
+fn the_downloads_say_whether_they_are_open(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    let expanded = |run: &Run, cx: &mut TestAppContext| {
+        run.names(cx);
+        run.step(cx, |window, _| {
+            let tree = window.debug_a11y_tree_json().unwrap();
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            told_of(&tree, "다운로드").map(|aria| aria["expanded"].clone())
+        })
+    };
+    assert_eq!(expanded(&run, cx), Some(false.into()));
+    run.click_id(cx, "downloads");
+    assert_eq!(expanded(&run, cx), Some(true.into()));
+}
+
+/// What is told of the part of this name.
+fn told_of(value: &serde_json::Value, name: &str) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let own = map.get("aria").filter(|aria| aria["label"] == name);
+            own.cloned()
+                .or_else(|| map.values().find_map(|value| told_of(value, name)))
+        }
+        Value::Array(list) => list.iter().find_map(|value| told_of(value, name)),
+        _ => None,
+    }
+}
+
+/// The name is cut, and not what is said of it.
+#[gpui_kit::test]
+fn a_long_name_in_the_line_leaves_the_sentence_its_end(cx: &mut TestAppContext) {
+    let run = launch(cx, "elsewhere-play");
+    run.resize(cx, 940., 600.);
+    run.change(cx, |shown| {
+        shown.managers[0].servers[1].name = "참나무 마을 ".repeat(20);
+    });
+    let (line, end) = run.step(cx, |window, _| {
+        let of = |id: &'static str| window.find(id).bounds();
+        (of("line"), of("line-end"))
+    });
+    assert!(end.size.width > gpui_kit::px(40.));
+    assert!(
+        end.right() <= line.right() + gpui_kit::px(1.),
+        "{end:?} {line:?}"
+    );
 }

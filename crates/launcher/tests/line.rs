@@ -591,3 +591,18 @@ fn of_all_that_stands_in_the_way_the_first_is_told() {
         "게임이 오류로 끝났습니다"
     );
 }
+
+#[test]
+fn a_name_at_the_beginning_is_told_apart_from_what_is_said_of_it() {
+    for (put, name) in [
+        (put().playing("oak"), "'참나무 마을"),
+        (put().doing("oak", Step::Checking), "'참나무 마을"),
+        (put().by_hand(), "BossArena"),
+        (put().hand(Stage::Waiting), "BossArena"),
+        (put().failed(Failed::Differs("a.jar".into())), "a.jar"),
+        (put().state(State::Off), ""),
+    ] {
+        let line = put.line();
+        assert_eq!(&line.text[..line.name], name);
+    }
+}

@@ -16,7 +16,7 @@ use mcsm_launcher::{
     account::{Out, Player, Session, Token},
     backend::{Added, Backend, Manager, Reach, Server},
     choices::Choices,
-    desk::Desk as _,
+    desk::{Desk as _, Moved},
     fit::{self, Ask, Plan},
     hands::{Came, Coming, Hands, Look, Runs, Set, Site, Way},
     line::{Line, line},
@@ -468,8 +468,12 @@ impl Hands for Fake {
         self.pass("to_bin", &site.id.server).await
     }
 
-    async fn can_hold(&self, folder: &Path) -> bool {
-        !folder.ends_with("full")
+    async fn can_hold(&self, folder: &Path) -> Moved {
+        match folder.file_name().and_then(|name| name.to_str()) {
+            Some("full") => Moved::No,
+            Some("closed") => Moved::Closed,
+            _ => Moved::Done,
+        }
     }
 
     async fn holds_something(&self, folder: &Path) -> bool {
