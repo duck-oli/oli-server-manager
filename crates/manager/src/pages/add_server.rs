@@ -1038,9 +1038,11 @@ impl AddServerPage {
             reveal((id, mode), said, move |said, _, _| warning(id, said))
         };
         let fails = |id: &'static str, said: Option<String>| {
-            reveal((id, mode), said.map(Into::into), move |said, _, _| {
-                caption(id, said).text_color(color::FAIL)
-            })
+            reveal(
+                (id, mode),
+                said.map(SharedString::from),
+                move |said, _, _| caption(id, said).text_color(color::FAIL),
+            )
         };
         let no_picker = form.picker_error().then(|| NO_PICKER.into());
         let changed = form.folder_changed && form.mode == Mode::Existing;
@@ -1056,12 +1058,22 @@ impl AddServerPage {
         let refused = form.refused(form.mode);
         let refused = refused.map(|why| format!("{} {}", why.what, why.fix));
         let refused = refused.filter(|said| noted.as_deref() != Some(said.as_str()));
+        // Of a new server it is the folder that Windows refused.
+        let (of_new, refused) = match form.mode {
+            Mode::New => (refused, None),
+            Mode::Existing => (None, refused),
+        };
+        let of_folder = (parent_note.flatten(), of_new);
+        let said = of_folder.0.is_some() || of_folder.1.is_some();
+        let default = drawn
+            .as_ref()
+            .and_then(|drawn| drawn.default_parent.clone());
         let mut notes = vec![
-            warns("no-picker", no_picker),
-            warns("folder-changed", changed.then(|| FOLDER_CHANGED.into())),
-            warns("parent-mark", parent_note.flatten()),
-            warns("java-too-old", too_old),
-            fails("rights-refused", refused),
+            warns("no-picker", no_picker).into_any_element(),
+            warns("folder-changed", changed.then(|| FOLDER_CHANGED.into())).into_any_element(),
+            self.with_other_folder(said.then_some(of_folder), default, mode),
+            warns("java-too-old", too_old).into_any_element(),
+            fails("rights-refused", refused).into_any_element(),
         ];
         // What is run is the folder's own, whoever made it.
         let added = match form.folder.as_ref().map(|chosen| &chosen.look) {
@@ -1077,8 +1089,8 @@ impl AddServerPage {
             let why = explain_warning(&InstallWarning::OldLog4j);
             format!("{} {}", why.what, why.fix).into()
         });
-        notes.push(warns("old-log4j", hole));
-        notes.push(warns("trust", added.map(|_| TRUST.into())));
+        notes.push(warns("old-log4j", hole).into_any_element());
+        notes.push(warns("trust", added.map(|_| TRUST.into())).into_any_element());
         let mut relist_failed = None;
         let button_ = match form.mode {
             Mode::New => drawn.map(|drawn| self.make_button(drawn, cx)),
@@ -1100,7 +1112,7 @@ impl AddServerPage {
             },
         };
         let relist_failed = relist_failed.map(|why| format!("{} {}", why.what, why.fix));
-        notes.push(fails("action-failed", relist_failed));
+        notes.push(fails("action-failed", relist_failed).into_any_element());
         Some(
             div()
                 .flex()
@@ -1112,6 +1124,44 @@ impl AddServerPage {
                 .child(div().flex_1().min_w_0().children(notes))
                 .children(button_.map(|button_| div().flex_none().child(button_))),
         )
+    }
+
+    /// What is said of the folder for new servers, and right beside it the way
+    /// to another.
+    fn with_other_folder(
+        &self,
+        said: Option<(Option<SharedString>, Option<String>)>,
+        default: Option<PathBuf>,
+        mode: usize,
+    ) -> AnyElement {
+        let to = self.form.clone();
+        reveal(("folder-said", mode), said, move |(note, refused), _, _| {
+            let refused =
+                refused.map(|said| caption("rights-refused", said).text_color(color::FAIL));
+            div()
+                .flex()
+                .items_center()
+                .gap(size::FORM_GAP)
+                .child(
+                    div()
+                        .min_w_0()
+                        .children(note.map(|note| warning("parent-mark", note)))
+                        .children(refused),
+                )
+                .child(
+                    div().flex_none().child(
+                        button("other-folder", "폴더 고르기", BtnStyle::Secondary)
+                            .small()
+                            .on_click(move |_, _, cx| {
+                                let default = default.clone();
+                                pick(true, Field::Parent, &to, cx, move |form, dir, _, cx| {
+                                    form.set_parent(dir, default.as_deref(), cx);
+                                });
+                            }),
+                    ),
+                )
+        })
+        .into_any_element()
     }
 
     fn make_button(&self, drawn: NewServerView, cx: &App) -> AnyElement {

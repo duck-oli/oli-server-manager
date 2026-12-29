@@ -118,6 +118,39 @@ fn failed_card(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Option<
     )
 }
 
+/// Whether trying the same again cannot help: something has to be chosen anew
+/// first. What can pass, such as no connection or a full disk, is not of these.
+fn needs_change(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BadValue { .. }
+            | Error::AlreadyListed(_)
+            | Error::Nested { .. }
+            | Error::ConfigExists(_)
+            | Error::UnknownVersion(_)
+            | Error::UnknownBuild { .. }
+            | Error::NoBuild(_)
+            | Error::MissingLoader
+            | Error::NoJava { .. }
+            | Error::JavaTooOld { .. }
+            | Error::NotJava(_)
+            | Error::BadPack
+            | Error::PackWithoutMods
+            | Error::PackKindUnknown
+            | Error::BuildGone
+            | Error::PackOfAnother
+            | Error::BadName(_)
+            | Error::Exists { .. }
+            | Error::FolderNotWritable(_)
+            | Error::PathTooLong(_)
+            | Error::NotAServer(_)
+            | Error::UnsuitableFolder(_)
+            | Error::BackupFolder { .. }
+            | Error::OwnFolder(_)
+            | Error::NoRights(_)
+    )
+}
+
 /// What has to be said of a job beside how it ended.
 fn warnings(job: &JobView) -> impl Iterator<Item = Div> {
     job.warnings.iter().enumerate().map(|(ix, warning)| {
@@ -209,6 +242,14 @@ pub(super) fn view(
             }
         }
         JobState::Failed(_) | JobState::Cancelled => {
+            let restores_pack = page.model.read(cx).pack_form().read(cx).can_restore(id);
+            // Blue is the button that helps.
+            let changes = matches!(&job.state, JobState::Failed(error) if needs_change(error))
+                && (can_restore || restores_pack);
+            let (retry_style, change_style) = match changes {
+                true => (BtnStyle::Secondary, BtnStyle::Primary),
+                false => (BtnStyle::Primary, BtnStyle::Secondary),
+            };
             body = body.children(warnings(job));
             if let JobState::Failed(error) = &job.state {
                 let notice = page.model.read(cx).job_failure(job.id, error);
@@ -219,7 +260,7 @@ pub(super) fn view(
             let model = page.model.clone();
             let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
             actions = actions.child(
-                button("job-retry", retry_label(job), BtnStyle::Secondary)
+                button("job-retry", retry_label(job), retry_style)
                     .turns(waits, WAITS)
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| model.retry_job(id, cx));
@@ -233,7 +274,7 @@ pub(super) fn view(
                 } else {
                     "고쳐서 다시 만들기"
                 };
-                actions = actions.child(button("job-change", label, BtnStyle::Primary).on_click(
+                actions = actions.child(button("job-change", label, change_style).on_click(
                     move |_, _, cx| {
                         // Opened before the tab is chosen: opening begins at a new server.
                         model.update(cx, |model, cx| model.open(Page::AddServer, cx));
@@ -249,9 +290,9 @@ pub(super) fn view(
                 ));
             }
             let model = page.model.clone();
-            if model.read(cx).pack_form().read(cx).can_restore(id) {
+            if restores_pack {
                 actions = actions.child(
-                    button("job-change", "고쳐서 다시 만들기", BtnStyle::Primary).on_click(
+                    button("job-change", "고쳐서 다시 만들기", change_style).on_click(
                         move |_, _, cx| {
                             model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                             let packs = model.read(cx).pack_form().clone();

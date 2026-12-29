@@ -3576,11 +3576,11 @@ impl Backend for DemoBackend {
     }
 
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
-        ready(self.dropped_waiting(id))
+        self.dropped_waiting(id)
     }
 
     fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
-        ready(self.dropped_asked(id, asked))
+        self.dropped_asked(id, asked)
     }
 
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
@@ -3650,8 +3650,8 @@ impl Backend for DemoBackend {
         self.world_used(id, name, may_stop)
     }
 
-    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
-        self.world_trashed(id, name)
+    fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>> {
+        self.world_trashed(id, &world)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

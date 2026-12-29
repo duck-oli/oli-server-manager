@@ -6,21 +6,22 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, Rgba, Role, ScrollDelta, Styled as _,
-    TestAppContext, VisualTestContext, Window, WindowVisibility,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Rgba,
+    Role, ScrollDelta, Styled as _, TestAppContext, TestSupportExt as _, VisualTestContext, Window,
+    WindowVisibility,
     base::Root,
     div, point, px, size,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
     SideItem, SideMark, SideRow, Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar,
-    breadcrumb, button, card, checkbox, choice_chips, controls, dialog, icon_button, link,
-    moving_bar, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring, radio_rows,
-    ring_arc, segmented, select, server_tile, side_list, slider, split_bar, status_dot, switch,
-    tabs, text_input, title_bar, title_bar_in, toast,
+    breadcrumb, button, card, checkbox, choice_chips, context_menu, controls, dialog, icon_button,
+    link, menu_entry, moving_bar, nav_item, nav_menu, number_input, popover, progress_bar,
+    progress_ring, radio_rows, ring_arc, segmented, select, server_tile, side_list, slider,
+    split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
     tokens::{self, color, motion, radius, size as sizes},
     usage_curve,
 };
@@ -2968,4 +2969,127 @@ fn the_side_list_looks_as_its_draft(cx: &mut TestAppContext) {
             assert_eq!(dots[0].center().y, row.center().y);
         }
     });
+}
+
+// Tooltips
+
+/// The tooltip there is once the pointer has rested, if there is one.
+fn rested(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<Bounds<Pixels>> {
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    step(cx, window, |window, _| {
+        window.try_find("tip").map(|tip| tip.bounds())
+    })
+}
+
+fn point_at(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+    step(cx, window, |window, cx| window.hover(id, cx));
+}
+
+/// An icon button, a tile and a folder, apart from each other.
+fn tipped(cx: &mut TestAppContext) -> AnyWindowHandle {
+    open(cx, |_, _| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(200.))
+            .p(px(100.))
+            .child(icon_button("more", IconName::Ellipsis, "메뉴"))
+            .child(server_tile(
+                "server-a",
+                "참",
+                color::RUN,
+                Dot::Run,
+                false,
+                "참나무 마을, 켜짐",
+            ))
+            .child(div().id("away").test_support().size(px(36.)))
+    })
+}
+
+#[gpui_kit::test]
+fn a_tooltip_stays_away_after_a_click_until_the_pointer_has_left(cx: &mut TestAppContext) {
+    let window = tipped(cx);
+    for id in ["more", "server-a"] {
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_some(), "{id}");
+        step(cx, window, |window, cx| window.click(id, cx));
+        assert!(rested(cx, window).is_none(), "{id} clicked");
+        // A move within it brings none either.
+        step(cx, window, |window, cx| {
+            let at = window.find(id).bounds().origin + point(px(3.), px(3.));
+            window.pointer_move(at, None, cx);
+        });
+        assert!(rested(cx, window).is_none(), "{id} moved within");
+        point_at(cx, window, "away");
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_some(), "{id} come back to");
+        point_at(cx, window, "away");
+        assert!(rested(cx, window).is_none(), "{id} left");
+    }
+}
+
+#[gpui_kit::test]
+fn the_tooltip_of_a_tile_stands_to_its_right(cx: &mut TestAppContext) {
+    let window = tipped(cx);
+    point_at(cx, window, "server-a");
+    let tip = rested(cx, window).expect("a tooltip");
+    let tile = step(cx, window, |window, _| window.find("server-a").bounds());
+    assert!(tip.left() >= tile.right(), "{tip:?} {tile:?}");
+    let off = (tip.center().y - tile.center().y).abs();
+    assert!(off <= px(1.), "{tip:?} {tile:?}");
+}
+
+#[gpui_kit::test]
+fn no_tooltip_while_the_popup_of_the_button_is_open(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .flex()
+            .gap(px(200.))
+            .p(px(100.))
+            .child(popover(
+                "popup",
+                icon_button("more", IconName::Ellipsis, "메뉴"),
+                |_, _| div().child(button("cancel", "취소", BtnStyle::Secondary)),
+            ))
+            .child(div().id("away").test_support().size(px(36.)))
+    });
+    step(cx, window, |window, cx| window.click("more", cx));
+    point_at(cx, window, "away");
+    point_at(cx, window, "more");
+    step(cx, window, |window, _| {
+        assert!(
+            window.try_find_by_label("취소").is_some(),
+            "the popup is open"
+        );
+    });
+    assert!(rested(cx, window).is_none());
+}
+
+#[gpui_kit::test]
+fn no_tooltip_while_a_menu_is_open(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .flex()
+            .gap(px(200.))
+            .p(px(100.))
+            .child(
+                icon_button("more", IconName::Ellipsis, "메뉴").on_click(|_, window, cx| {
+                    context_menu("메뉴")
+                        .entry(menu_entry("one", "하나", IconName::Copy, |_, _| {}))
+                        .open(point(px(600.), px(400.)), window, cx);
+                }),
+            )
+            .child(div().id("away").test_support().size(px(36.)))
+    });
+    step(cx, window, |window, cx| window.click("more", cx));
+    point_at(cx, window, "away");
+    point_at(cx, window, "more");
+    step(cx, window, |window, _| {
+        assert!(
+            window.try_find_by_label("하나").is_some(),
+            "the menu is open"
+        );
+    });
+    assert!(rested(cx, window).is_none());
 }

@@ -43,6 +43,7 @@ use crate::{
         backup::text::format_backup_time,
         subject, toward,
     },
+    put_off::players_line,
     server_menu::{CHECKING, LEFT},
     shell::{kind_name, line},
 };
@@ -133,7 +134,7 @@ fn players_on(model: &AppModel, id: &str) -> Option<String> {
     }
     let item = model.servers().iter().find(|item| item.id == id)?;
     let online = item.view()?.overview.players.online;
-    (online > 0).then(|| format!("{online}명이 접속해 있습니다"))
+    players_line(online)
 }
 
 /// The button that goes on, which stops a server that is on.

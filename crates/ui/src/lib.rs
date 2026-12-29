@@ -16,6 +16,7 @@ pub mod overlay;
 pub mod rail;
 pub mod ring;
 pub mod theme;
+mod tips;
 pub mod title_bar;
 pub mod tokens;
 pub mod usage_curve;

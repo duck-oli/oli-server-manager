@@ -23,7 +23,7 @@ use mcsm_core::backup::{BackupInfo, Cause};
 use mcsm_core::content::OnBytes;
 use mcsm_core::content::worlds::{FoundWorld, World, world_size, worlds, worlds_in};
 use mcsm_core::core_change::Why;
-use mcsm_core::model::{Server, ServerConfig, ServerKind};
+use mcsm_core::model::{JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::run::RunState;
 use mcsm_core::store::Listed;
 use tempfile::TempDir;
@@ -129,6 +129,19 @@ impl Sandbox {
 
     fn worlds(&self, id: &str) -> Vec<World> {
         worlds(&self.server(id)).unwrap()
+    }
+
+    /// The world `name` as it is listed now, as the question about deleting it
+    /// keeps it.
+    fn shown(&self, id: &str, name: &str) -> World {
+        let mut worlds = self.worlds(id).into_iter();
+        let shown = worlds.find(|world| world.name.eq_ignore_ascii_case(name));
+        shown.unwrap_or_else(|| panic!("{name} is not listed"))
+    }
+
+    async fn trash(&self, id: &str, name: &str) -> mcsm_core::Result<()> {
+        let shown = self.shown(id, name);
+        self.place.backups.trash_world(id, &shown).await
     }
 
     fn names(&self, id: &str) -> Vec<String> {
@@ -747,29 +760,30 @@ async fn the_world_in_use_cannot_be_deleted() {
 
     // Off: the one the settings name.
     write(&dir, "world/level.dat", b"the world");
-    in_use(backups.trash_world("a", "world").await);
+    in_use(sandbox.trash("a", "world").await);
 
     // On: the one it was started with, and the one the settings name by now.
     sandbox.run("a", &dir).await;
     names_world(&dir, "New");
-    in_use(backups.trash_world("a", "world").await);
-    in_use(backups.trash_world("a", "new").await);
+    in_use(sandbox.trash("a", "world").await);
+    in_use(sandbox.trash("a", "new").await);
     // And one that something else has open.
     let lock = File::options()
         .write(true)
         .open(dir.join("plugged/session.lock"))
         .unwrap();
     lock.try_lock().unwrap();
-    in_use(backups.trash_world("a", "plugged").await);
+    in_use(sandbox.trash("a", "plugged").await);
     drop(lock);
     assert_eq!(fs::read_dir(&sandbox.bin).unwrap().count(), 0);
 
     // Any other goes, with what is beside it, also while the server is on.
-    backups.trash_world("a", "spare").await.unwrap();
+    let spare = sandbox.shown("a", "spare");
+    backups.trash_world("a", &spare).await.unwrap();
     assert!(!dir.join("spare").exists() && !dir.join("spare_nether").exists());
     assert_eq!(fs::read_dir(&sandbox.bin).unwrap().count(), 2);
     assert!(matches!(sandbox.state("a"), RunState::Running { .. }));
-    let gone = backups.trash_world("a", "spare").await;
+    let gone = backups.trash_world("a", &spare).await;
     assert!(matches!(gone, Err(Error::Changed { .. })), "{gone:?}");
 
     // One can be put in while it is on, and takes nothing of what it uses.
@@ -783,8 +797,156 @@ async fn the_world_in_use_cannot_be_deleted() {
     write(&other, "real/level.dat", b"the world behind the link");
     junction(&other.join("current"), &other.join("real"));
     names_world(&other, "current");
-    in_use(backups.trash_world("b", "real").await);
+    in_use(sandbox.trash("b", "real").await);
     assert!(other.join("real/level.dat").is_file());
+}
+
+/// A server whose launch is in folders that also look like worlds.
+fn started_from_worlds(sandbox: &Sandbox, launch: LaunchSpec, jvm_args: &str, java: JavaChoice) {
+    let dir = sandbox.place.add(&ServerConfig {
+        launch,
+        java,
+        ..config("a", jvm_args)
+    });
+    for folder in [
+        "jar", "args", "options", "library", "classes", "fabric", "linked", "runtime", "spare",
+    ] {
+        write(&dir, &format!("{folder}/level.dat"), b"a level");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_holds_what_the_server_is_started_from_is_no_world() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.place.dir("a");
+    let launch = LaunchSpec::ArgFiles {
+        files: vec!["args/win_args.txt".to_string()],
+    };
+    // The Java the user chose may be one that lies with the server.
+    let java = JavaChoice::Custom {
+        path: dir.join("runtime/bin/java.exe"),
+    };
+    started_from_worlds(&sandbox, launch, "@options/more.txt", java);
+    write(&dir, "runtime/bin/java.exe", b"a java");
+    // What the files of arguments name: a library, a folder of classes, and the
+    // jar that is started through a link.
+    let args = "-p library/one.jar;library/two.jar\n-cp classes\n-jar linked-to/server.jar\n";
+    write(&dir, "args/win_args.txt", args.as_bytes());
+    write(&dir, "options/more.txt", b"-Dfile=fabric/server.jar\n");
+    write(&dir, "library/one.jar", b"a library");
+    write(&dir, "fabric/server.jar", b"the jar");
+    write(&dir, "linked/server.jar", b"the jar behind the link");
+    junction(&dir.join("linked-to"), &dir.join("linked"));
+
+    assert_eq!(sandbox.names("a"), ["jar", "spare"]);
+    assert!(dir.join("args/level.dat").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_jar_of_the_server_takes_with_it_is_no_world() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.place.dir("a");
+    let launch = LaunchSpec::Jar {
+        file: "jar/server.jar".to_string(),
+    };
+    started_from_worlds(&sandbox, launch, "", JavaChoice::Auto);
+    let manifest = b"Manifest-Version: 1.0\nClass-Path: ../library/one.jar\n  ../classes/\n\n";
+    write(
+        &dir,
+        "jar/server.jar",
+        &zipped(&[("META-INF/MANIFEST.MF", manifest)]),
+    );
+    write(&dir, "library/one.jar", b"a library");
+    write(&dir, "classes/A.class", b"a class");
+    // What Fabric's launcher is told to start.
+    write(&dir, "jar/fabric-server-launcher.properties", b"");
+    write(
+        &dir,
+        "fabric-server-launcher.properties",
+        b"serverJar=fabric/server.jar\n",
+    );
+    write(&dir, "fabric/server.jar", b"the game");
+
+    assert_eq!(
+        sandbox.names("a"),
+        ["args", "linked", "options", "runtime", "spare"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dimension_folder_that_holds_what_is_started_is_no_part_of_the_world() {
+    let sandbox = Sandbox::new();
+    let launch = LaunchSpec::Jar {
+        file: "spare_nether/server.jar".to_string(),
+    };
+    let dir = sandbox.place.add(&ServerConfig {
+        launch,
+        ..config("a", "")
+    });
+    write(&dir, "server.properties", b"level-name=other\n");
+    write(&dir, "spare/level.dat", b"a level");
+    write(&dir, "spare_nether/DIM-1/region/r.mca", b"its nether");
+    write(&dir, "spare_nether/server.jar", b"the jar");
+
+    assert_eq!(sandbox.shown("a", "spare").folders, ["spare"]);
+    sandbox.trash("a", "spare").await.unwrap();
+    assert!(dir.join("spare_nether/server.jar").is_file());
+}
+
+/// What the server is started from can change after the list was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_world_that_the_server_is_started_from_by_now_is_not_deleted() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.place.add(&config("a", "@more.txt"));
+    write(&dir, "more.txt", b"-Xss1M\n");
+    write(&dir, "server.properties", b"motd=oak\n");
+    write(&dir, "spare/level.dat", b"a level");
+    write(&dir, "spare_nether/DIM-1/region/r.mca", b"its nether");
+    let shown = sandbox.shown("a", "spare");
+    // Written there by hand while the question was open.
+    write(&dir, "spare_nether/server.jar", b"the jar");
+    write(&dir, "more.txt", b"-jar spare_nether/server.jar\n");
+
+    let deleted = sandbox.place.backups.trash_world("a", &shown).await;
+    assert!(matches!(deleted, Err(Error::Changed { .. })), "{deleted:?}");
+    assert!(dir.join("spare/level.dat").is_file());
+    assert!(dir.join("spare_nether/server.jar").is_file());
+    assert_eq!(fs::read_dir(&sandbox.bin).unwrap().count(), 0);
+}
+
+/// The user agreed to the folders they were asked about, and to no others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_world_that_is_another_by_now_is_not_deleted() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add("a", ServerKind::Paper);
+    write(&dir, "spare/level.dat", b"a level");
+    write(&dir, "spare_nether/DIM-1/region/r.mca", b"its nether");
+    let refused = |deleted: mcsm_core::Result<()>| {
+        assert!(matches!(deleted, Err(Error::Changed { .. })), "{deleted:?}");
+    };
+    let backups = &sandbox.place.backups;
+
+    // Another world under the same name.
+    let shown = sandbox.shown("a", "spare");
+    fs::rename(dir.join("spare"), dir.join("kept")).unwrap();
+    write(&dir, "spare/level.dat", b"another level");
+    refused(backups.trash_world("a", &shown).await);
+
+    // Another Nether under the same name.
+    let shown = sandbox.shown("a", "spare");
+    fs::rename(dir.join("spare_nether"), dir.join("kept_nether")).unwrap();
+    write(&dir, "spare_nether/DIM-1/region/r.mca", b"another nether");
+    refused(backups.trash_world("a", &shown).await);
+
+    // An End that was not there when it was asked.
+    let shown = sandbox.shown("a", "spare");
+    write(&dir, "spare_the_end/DIM1/region/r.mca", b"an end");
+    refused(backups.trash_world("a", &shown).await);
+
+    assert!(dir.join("spare/level.dat").is_file());
+    assert_eq!(fs::read_dir(&sandbox.bin).unwrap().count(), 0);
+    sandbox.trash("a", "spare").await.unwrap();
+    assert_eq!(fs::read_dir(&sandbox.bin).unwrap().count(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -870,7 +1032,7 @@ async fn a_world_whose_lock_cannot_be_looked_at_is_not_deleted() {
     write(&dir, "odd/level.dat", &level_dat("1.21.4"));
     // A folder, which cannot be opened as the lock is.
     write(&dir, "odd/session.lock/in-it", b"x");
-    let deleted = sandbox.place.backups.trash_world("a", "odd").await;
+    let deleted = sandbox.trash("a", "odd").await;
     assert!(
         matches!(deleted, Err(Error::Io { .. } | Error::InUse { .. })),
         "{deleted:?}"
@@ -1047,7 +1209,7 @@ async fn a_folder_beside_a_world_is_of_it_only_as_the_games_make_one() {
 
     // Deleting one takes nothing of the other with it.
     let backups = &sandbox.place.backups;
-    backups.trash_world("a", "apart").await.unwrap();
+    sandbox.trash("a", "apart").await.unwrap();
     assert!(dir.join("apart_nether/level.dat").is_file());
 
     // A folder that only shares the name is a world that can be used.
@@ -1179,7 +1341,14 @@ async fn what_is_logged_of_a_world_that_stays_in_the_bin_names_neither_it_nor_a_
     let server = place.add(&config("srv-7", ""));
     write(&server, "secretsauce/level.dat", &level_dat("1.21.4"));
     write(&server, "secretsauce_nether/DIM-1/r.mca", b"nether");
-    let deleted = place.backups.trash_world("srv-7", "secretsauce").await;
+    let listed = place.ctx.store.servers().into_iter();
+    let servers = listed.filter_map(|listed| match listed {
+        Listed::Ok(server) => Some(server),
+        _ => None,
+    });
+    let server = servers.into_iter().next().unwrap();
+    let shown = worlds(&server).unwrap().remove(0);
+    let deleted = place.backups.trash_world("srv-7", &shown).await;
     assert!(
         matches!(deleted, Err(Error::LeftInRecycleBin { .. })),
         "{deleted:?}"

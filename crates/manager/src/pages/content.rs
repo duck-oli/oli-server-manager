@@ -49,6 +49,7 @@ use crate::{
     backend::{Fut, Settings},
     messages::{Notice, explain, kind_of},
     pages::{files::pointer_is_back, object, toward},
+    put_off,
     shell::line,
 };
 
@@ -658,9 +659,8 @@ impl ContentPage {
         cx: &mut Context<Self>,
         work: impl Fn() -> Fut<mcsm_core::Result<T>> + 'static,
     ) -> Task<(mcsm_core::Result<T>, Press)> {
-        let wanted = Wanted::Content(server.to_string());
         self.model
-            .update(cx, |model, cx| model.with_rights(wanted, work, cx))
+            .update(cx, |model, cx| model.change_contents(server, work, cx))
     }
 
     /// Tells what did not work, by the name of its server if another one is in
@@ -1164,9 +1164,9 @@ impl ContentPage {
                     .name("다시 시작해 적용")
                     .icon(IconName::RotateCw)
                     .compact()
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         if let Some(server) = &server {
-                            model.update(cx, |model, cx| model.restart(server, cx));
+                            put_off::restart(&model, server, window, cx);
                         }
                     })
             })

@@ -3625,6 +3625,7 @@ fn world(name: &str, in_use: bool) -> World {
     World {
         name: name.to_string(),
         folders: vec![name.to_string()],
+        ids: Vec::new(),
         in_use,
         last_played: None,
         version: None,

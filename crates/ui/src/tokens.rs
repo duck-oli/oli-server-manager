@@ -730,6 +730,8 @@ pub mod motion {
     /// The least time between two frames of a moving curve. It draws at the
     /// first refresh of the screen after that: 60 to 80 times a second.
     pub const CURVE_FRAME: Duration = Duration::from_millis(10);
+    /// How long the pointer rests on a control before its tooltip comes.
+    pub const TIP: Duration = Duration::from_millis(500);
     /// How long a notice stays.
     pub const TOAST: Duration = Duration::from_secs(6);
     /// How long after a dialog came its button that agrees to something does

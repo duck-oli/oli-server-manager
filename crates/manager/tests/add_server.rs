@@ -2666,3 +2666,67 @@ fn the_form_in_front_keeps_its_tab_once_the_watched_job_is_cleared(cx: &mut Test
     run.add_page(cx);
     assert_eq!(way(&run, cx), "서버 불러오기");
 }
+
+/// Whether the button of this name is the blue one.
+fn blue(run: &Run, cx: &mut TestAppContext, name: &str) -> bool {
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let frame = window.find_by_label(name).bounds();
+        let accent = gpui_kit::Background::from(color::ACCENT);
+        window.painted_quads().iter().any(|quad| {
+            quad.background == accent && quad.bounds.map(|part| px(part.0 / scale)) == frame
+        })
+    })
+}
+
+/// A new server that could not be made for `error`.
+fn failed_for(cx: &mut TestAppContext, error: Error) -> Run {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.fail_job(job, error);
+    cx.run_until_parked();
+    run
+}
+
+#[gpui_kit::test]
+fn the_blue_button_of_a_failure_that_can_pass_tries_again(cx: &mut TestAppContext) {
+    let run = failed_for(cx, Error::Offline);
+    assert!(blue(&run, cx, "다시 시도"));
+    assert!(!blue(&run, cx, "고쳐서 다시 만들기"));
+}
+
+#[gpui_kit::test]
+fn the_blue_button_of_a_failure_that_needs_a_change_changes(cx: &mut TestAppContext) {
+    let run = failed_for(cx, Error::UnknownVersion("1.0".to_string()));
+    assert!(!blue(&run, cx, "다시 시도"));
+    assert!(blue(&run, cx, "고쳐서 다시 만들기"));
+}
+
+#[gpui_kit::test]
+fn the_way_to_another_folder_stands_beside_what_is_wrong_with_it(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_parent(
+        r"C:\Users\me\MinecraftServers",
+        ParentFolder {
+            writable: false,
+            one_drive: false,
+            own: false,
+            rights: mcsm_core::rights::Need::Nothing,
+        },
+    );
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    assert!(run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
+    run.click(cx, "폴더 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"D:\mc")]));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
+    assert!(!run.has(cx, "폴더 고르기"), "nothing is wrong any more");
+    assert!(!run.has(cx, "만들 폴더 바꾸기"), "더 보기 stays closed");
+    run.make(cx);
+    assert_eq!(run.installs()[0].parent_dir, Some(PathBuf::from(r"D:\mc")));
+}

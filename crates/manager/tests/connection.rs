@@ -1121,6 +1121,28 @@ fn blocked(by_rule: bool) -> (DemoBackend, Wall) {
 }
 
 #[gpui_kit::test]
+fn a_new_version_waits_while_windows_asks_about_the_firewall(cx: &mut TestAppContext) {
+    let (backend, _) = blocked(false);
+    let run = page_of(cx, backend);
+    run.click(cx, "확인");
+    run.backend.hold_allows();
+    run.click(cx, "허용하기");
+    // Nothing else holds it: no server is on and no page with windows is in front.
+    run.set_state(cx, RunState::Stopped);
+    run.backend.set_jobs(Vec::new());
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Overview, cx))
+    });
+    cx.run_until_parked();
+    let holds = |cx: &mut TestAppContext| cx.update(|cx| run.model.read(cx).holds_update(cx));
+    assert_eq!(holds(cx), Some("하던 일이 끝나면 바꿉니다"));
+    run.backend.release_allows();
+    cx.run_until_parked();
+    assert_eq!(holds(cx), None);
+}
+
+#[gpui_kit::test]
 fn allowing_asks_windows_once_and_the_page_stays_usable_meanwhile(cx: &mut TestAppContext) {
     let (backend, _) = blocked(false);
     let run = page_of(cx, backend);

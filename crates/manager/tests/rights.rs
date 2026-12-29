@@ -343,6 +343,10 @@ fn saying_no_keeps_what_was_written_and_says_so(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx, "이름"), "겨울 서버");
     assert!(run.shows(cx, DECLINED));
     assert!(run.shows(cx, DECLINED_FIX));
+    assert!(
+        run.has(cx, "폴더 고르기"),
+        "beside what is said of the folder"
+    );
     assert!(!run.disabled(cx, "서버 만들기"));
     // Trying once more asks once more, and what was said of the last try goes.
     run.backend.answer_rights(RightsAnswer::Given);
@@ -1072,6 +1076,25 @@ fn a_retry_among_the_downloads_turns_while_windows_is_asked(cx: &mut TestAppCont
     assert_eq!(run.backend.prompts().len(), 1);
     assert!(run.has(cx, WAITS));
     assert!(run.disabled(cx, retry));
+}
+
+/// The new version does not come while the prompt of Windows is open: that holds
+/// the program of the app, and the answer would find no one.
+#[gpui_kit::test]
+fn a_new_version_waits_while_windows_asks_for_rights(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new().with_server(OAK, NAME));
+    let holds = |cx: &mut TestAppContext| cx.update(|cx| run.model.read(cx).holds_update(cx));
+    assert_eq!(holds(cx), None);
+    run.backend.need_rights(r"D:\java", Use::Java);
+    run.backend.hold_rights();
+    cx.update(|cx| {
+        run.model.update(cx, |model, cx| {
+            model.move_place(Kind::Java, PathBuf::from(r"D:\java"), cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert_eq!(holds(cx), Some("하던 일이 끝나면 바꿉니다"));
 }
 
 // A press that was overtaken

@@ -10,9 +10,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    controls::{ClickHandler, Dot, expandable, focus_mark, keyed_focus, status_dot_sized, tip},
+    controls::{ClickHandler, Dot, expandable, focus_mark, keyed_focus, status_dot_sized},
     icons::{IconName, icon},
     motion::{Glide, glide},
+    tips::{Tip, tipped},
     tokens::{self, StyledText as _, color, radius, size, text},
 };
 
@@ -201,21 +202,21 @@ impl RenderOnce for ServerTile {
         let focus = self
             .focus
             .unwrap_or_else(|| keyed_focus(&element, window, cx));
-        let name = self.name.clone();
-        let quiet = self.quiet;
+        let wanted = Tip {
+            name: self.name.clone(),
+            beside: true,
+            quiet: self.quiet,
+        };
         let behind = if self.in_folder {
             color::RAISED
         } else {
             color::RAIL
         };
-        let button = Button::new(element)
+        let button = Button::new(element.clone())
             .track_focus(&focus)
             .accessibility_label(self.name)
             // Windows offers no press of a button that is called selected.
             .when(self.selected, |this| this.aria_description("고른 서버"))
-            .when(!quiet, |this| {
-                this.tooltip(move |window, cx| tip(name.clone(), window, cx))
-            })
             .relative()
             .flex_none()
             .size(size::SERVER_TILE)
@@ -229,6 +230,7 @@ impl RenderOnce for ServerTile {
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
+        let button = tipped(button, &element, wanted, window, cx);
 
         row(&self.id, size::SERVER_TILE, self.selected, self.mark)
             .when(self.dragged, |this| this.opacity(tokens::DRAGGED_OPACITY))
@@ -401,15 +403,16 @@ impl RenderOnce for FolderTile {
             .focus
             .unwrap_or_else(|| keyed_focus(&element, window, cx));
         let (open, height) = (self.open, head_height(self.open));
-        let tipped = self.tip.clone();
+        let wanted = Tip {
+            name: self.tip.clone(),
+            beside: true,
+            quiet: self.quiet,
+        };
         let handler = self.on_click;
-        let button = Button::new(element)
+        let button = Button::new(element.clone())
             .track_focus(&focus)
             .accessibility_label(self.name)
             .when(self.chosen, |this| this.aria_description("고른 서버"))
-            .when(!self.quiet, |this| {
-                this.tooltip(move |window, cx| tip(tipped.clone(), window, cx))
-            })
             .map(|this| match handler.clone() {
                 Some(handler) => expandable(this, open, move |window, cx| {
                     handler(&ClickEvent::default(), window, cx);
@@ -432,6 +435,7 @@ impl RenderOnce for FolderTile {
             .when_some(handler, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
+        let button = tipped(button, &element, wanted, window, cx);
         let dot = self.dot.filter(|_| !open);
 
         row(&self.id, height, self.chosen, self.mark)

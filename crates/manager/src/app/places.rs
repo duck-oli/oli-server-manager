@@ -94,7 +94,10 @@ impl AppModel {
         ) {
             return Some("업데이트가 끝나면 바꿀 수 있습니다");
         }
-        if !self.removing.is_empty() || Rc::strong_count(&self.at_work) > 1 {
+        if !self.removing.is_empty()
+            || Rc::strong_count(&self.at_work) > 1
+            || self.changing_contents()
+        {
             return Some("하던 일이 끝나면 바꿀 수 있습니다");
         }
         // The app starts again, and what is typed there would go.
