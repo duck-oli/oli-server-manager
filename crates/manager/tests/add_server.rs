@@ -2417,3 +2417,50 @@ fn a_job_taller_than_its_page_has_a_scroll_bar(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(thumb(&run, cx, "job-view"));
 }
+
+#[gpui_kit::test]
+fn the_row_of_the_loader_opens_and_closes_and_the_form_works_meanwhile(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    let at = |cx: &mut TestAppContext, name: &'static str| {
+        run.step(cx, |window, _| window.find_by_label(name).bounds())
+    };
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    let closed = at(cx, "버전").top();
+    run.click(cx, "Arclight");
+    let open = at(cx, "버전").top();
+    let loader = at(cx, "NeoForge 로더");
+    assert!(open > closed);
+    run.click(cx, "Paper");
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    run.click(cx, "Arclight");
+    wait(cx, 40);
+    let between = at(cx, "버전").top();
+    assert!(between > closed && between < open, "{between:?}");
+    // On its way it can be chosen from, as far as it is seen.
+    wait(cx, 60);
+    run.click(cx, "NeoForge 로더");
+    let form = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let form = run.model.read(cx).add_form().read(cx);
+            (form.kind(), form.loader())
+        })
+    };
+    let neo = Some(ArclightLoader::NeoForge);
+    assert_eq!(form(cx), (Some(ServerKind::Arclight), neo));
+    wait(cx, 200);
+    assert_eq!(at(cx, "버전").top(), open, "as without animations");
+    assert_eq!(at(cx, "NeoForge 로더"), loader);
+
+    run.click(cx, "Paper");
+    wait(cx, 40);
+    assert!(run.has(cx, "NeoForge 로더"), "it is seen going");
+    wait(cx, 120);
+    assert!(!run.has(cx, "NeoForge 로더"));
+    assert_eq!(at(cx, "버전").top(), closed);
+}
