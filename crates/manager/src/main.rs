@@ -136,6 +136,7 @@ use mcsm_manager::{
     win,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt as _};
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
@@ -1124,6 +1125,8 @@ fn real(
     match backend {
         Ok(backend) => {
             let told = backend.armed();
+            // Waited for once the window is gone.
+            let leave = backend.close_link();
             let before = before.clone();
             let stands = move |stands: bool, cx: &mut App| match &before {
                 Some(before) if stands => before.say_up(),
@@ -1139,6 +1142,8 @@ fn real(
             let log = written.clone();
             run(backend, in_tray, events, heard, log, first, stands);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
+            // So that friends who are on know at once.
+            runtime.block_on(leave);
         }
         Err(error) => failed(&error),
     }
@@ -1184,13 +1189,19 @@ fn came_up(origin: Origin, model: &Entity<AppModel>, cx: &mut App) {
     .detach();
 }
 
+/// The log, without what `may_log` keeps out of it: iroh writes addresses and
+/// the numbers of PCs at every level.
+fn subscriber(log: Arc<LogFile>) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::fmt()
+        .with_writer(log)
+        .with_max_level(tracing::Level::INFO)
+        .finish()
+        .with(filter_fn(|line| mcsm_link::may_log(line.target())))
+}
+
 fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {
     let log = Arc::new(LogFile::new(paths.logs.clone()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(log.clone())
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).ok()?;
+    tracing::subscriber::set_global_default(subscriber(log.clone())).ok()?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "the app starts");
     let last = log.clone();
     // Only where it happened: the message can hold a path.
@@ -1280,4 +1291,25 @@ fn run(
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// iroh writes addresses and the numbers of PCs at every level.
+    #[test]
+    fn what_the_connection_writes_of_others_stays_out_of_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(LogFile::new(dir.path().to_path_buf()));
+        tracing::subscriber::with_default(subscriber(log.clone()), || {
+            tracing::info!(target: "iroh::socket", "203.0.113.7");
+            tracing::warn!(target: "noq_udp", "203.0.113.8");
+            tracing::info!("a friend is connected");
+        });
+        log.flush_within(Duration::from_secs(5));
+        let written = std::fs::read_to_string(dir.path().join("app.log")).unwrap();
+        assert!(written.contains("a friend is connected"), "{written}");
+        assert!(!written.contains("203.0.113"), "{written}");
+    }
 }

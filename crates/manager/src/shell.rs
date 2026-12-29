@@ -340,6 +340,12 @@ impl Shell {
                     Some(("취소하고 끝내기", BtnStyle::Secondary)),
                 )
             }
+            Question::Friends(friends) => (
+                "구동기를 끝낼까요?".to_string(),
+                vec![format!("친구 {friends}명의 접속이 끊깁니다.")],
+                "취소",
+                Some(("끝내기", BtnStyle::Secondary)),
+            ),
             Question::Orphans(orphans) => {
                 let names = names(&mut orphans.iter().map(|o| o.server_id.as_str()));
                 (

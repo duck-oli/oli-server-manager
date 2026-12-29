@@ -4,6 +4,7 @@
 //! `state\friends\<id>\`, named by their SHA-512. What a friend needs of a
 //! server as a whole is put together by [`crate::content::Contents::for_friends`].
 
+mod link;
 mod pack;
 
 use std::io::{ErrorKind, Read, Write};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
 
+pub use link::{Asked, Keys, Noted};
 pub use pack::recommended_memory;
 pub(crate) use pack::{Listing, calls_server_only};
 
@@ -251,6 +253,11 @@ impl Friends {
     pub(crate) fn forget(&self, id: &str) -> Result<()> {
         let _editing = editing();
         let _writing = writing();
+        // Who waits for a server that is gone waits for nothing. What cannot be
+        // written is dropped after its time.
+        if let Err(error) = self.forget_asked(id) {
+            tracing::warn!(kind = error.kind(), "who came is not forgotten");
+        }
         self.discard(id)
     }
 

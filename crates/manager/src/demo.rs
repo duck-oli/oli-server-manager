@@ -15,6 +15,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+// The firewall has an `Asked` of its own.
+use mcsm_core::friends::Asked as Unlisted;
 use mcsm_core::{
     Error, Result,
     backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade},
@@ -71,6 +73,7 @@ use crate::{
 mod config;
 mod content;
 mod files;
+mod link;
 mod own;
 mod packs;
 mod people;
@@ -572,6 +575,7 @@ pub struct DemoBackend {
     refuses_starts: AtomicBool,
     backups_changed: watch::Sender<u64>,
     backup_work: watch::Sender<usize>,
+    friends: link::DemoLink,
 }
 
 fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
@@ -794,6 +798,7 @@ impl DemoBackend {
             refuses_starts: AtomicBool::new(false),
             backups_changed: watch::Sender::new(0),
             backup_work: watch::Sender::new(0),
+            friends: Default::default(),
         }
     }
 
@@ -3890,6 +3895,31 @@ impl Backend for DemoBackend {
             held
         });
         past(gate, Ok(inner.cards.total_deletes))
+    }
+
+    fn invite_link(&self) -> Fut<Result<String>> {
+        ready(Ok(self.friends.link()))
+    }
+
+    fn renew_link(&self) -> Fut<Result<String>> {
+        ready(Ok(self.friends.renew()))
+    }
+
+    fn friends(&self) -> watch::Receiver<usize> {
+        self.friends.count.subscribe()
+    }
+
+    fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {
+        ready(self.friends.asked(id))
+    }
+
+    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        self.friends.forget(id, name);
+        ready(Ok(()))
+    }
+
+    fn link_trouble(&self) -> Fut<Option<Error>> {
+        ready(self.friends.trouble())
     }
 }
 

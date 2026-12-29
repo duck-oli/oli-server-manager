@@ -162,7 +162,7 @@ fn profile_of(answer: &[u8], asked: &str) -> Option<Account> {
 
 /// What numbers a server now knows its players by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Numbers {
+pub(super) enum Numbers {
     /// Those of their accounts, which are of version 4.
     Accounts,
     /// Those it makes of their names, as [`offline_uuid`] does.
@@ -172,7 +172,7 @@ enum Numbers {
 }
 
 impl Numbers {
-    fn of(server_dir: &Path, online_mode: bool) -> Numbers {
+    pub(super) fn of(server_dir: &Path, online_mode: bool) -> Numbers {
         let behind_proxy = || {
             PROXY_SWITCHES
                 .iter()

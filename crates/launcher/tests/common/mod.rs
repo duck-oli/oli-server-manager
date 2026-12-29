@@ -4,14 +4,15 @@
 use std::{
     collections::HashMap,
     fs,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use mcsm_link::{
-    Door, Host, Key, Kind, Net, Pack, Reachable, Secret, ServerCard, State, Told, VERSION,
+    Door, Host, Key, Kind, Net, Pack, Player, Proto, Reachable, Secret, ServerCard, State, Told,
+    VERSION,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -30,15 +31,25 @@ impl Door for Manage {
         *self.secret.lock().unwrap()
     }
 
-    fn servers(&self) -> watch::Receiver<Told> {
+    fn servers(&self, _: [u8; 32], _: u64) -> watch::Receiver<Told> {
         self.told.subscribe()
+    }
+
+    fn me(&self, _: [u8; 32], _: u64, _: u64, _: Option<&Player>) {}
+
+    async fn shows(&self, _: &str) -> bool {
+        true
+    }
+
+    async fn reaches(&self, _: &str, _: u64, _: SocketAddr, _: SocketAddr, _: Proto) -> bool {
+        true
     }
 
     async fn pack(&self, _: &str) -> Option<Pack> {
         None
     }
 
-    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
+    fn bytes(&self, _: [u8; 64]) -> Option<(fs::File, String)> {
         None
     }
 
@@ -67,6 +78,8 @@ pub fn card(id: &str, name: &str, state: State) -> ServerCard {
         address: None,
         ports: Vec::new(),
         list: 1,
+        let_in: None,
+        max: 0,
     }
 }
 

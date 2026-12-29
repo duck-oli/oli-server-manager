@@ -1,0 +1,869 @@
+//! Friends on this PC, over `127.0.0.1` alone, and a manager on folders of the
+//! tests. No server is started: what stands for its states does so by hand.
+
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant, SystemTime},
+};
+
+use mcsm_core::{
+    Error,
+    friends::Friends,
+    model::ServerConfig,
+    paths::Paths,
+    people::Account,
+    run::{RunSnapshot, RunState},
+};
+use mcsm_link::{
+    Friend, Invite, Key, Kind, Linked, Net, NetError, Player, Port, Proto, ServerCard, State, Told,
+};
+use tokio::{runtime::Runtime, sync::watch, time::timeout};
+use uuid::Uuid;
+
+use super::Link;
+use crate::backend::{Backend as _, CoreBackend};
+
+/// Longer than anything here takes on a busy PC.
+const LONG: Duration = Duration::from_secs(40);
+const STEVE: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
+const ALEX: Uuid = Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_2222);
+
+struct World {
+    temp: tempfile::TempDir,
+    paths: Paths,
+    runtime: Runtime,
+    backend: CoreBackend,
+}
+
+impl World {
+    fn new() -> World {
+        World::in_folder(tempfile::tempdir().unwrap())
+    }
+
+    /// The app as it is started on what `temp` holds.
+    fn in_folder(temp: tempfile::TempDir) -> World {
+        let paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        World {
+            temp,
+            paths,
+            runtime,
+            backend,
+        }
+    }
+
+    /// Lists a server with a folder of its own that has these settings.
+    fn add(&self, id: &str, kind: &str, properties: &str) -> PathBuf {
+        let dir = self.temp.path().join(id);
+        let config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "schema": 1, "id": id, "name": id, "kind": kind, "loader": null,
+            "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+            "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+            "color": 0
+        }))
+        .unwrap();
+        self.backend.store().add(&dir, &config).unwrap();
+        std::fs::write(dir.join("server.properties"), properties).unwrap();
+        dir
+    }
+
+    fn block<T>(&self, work: impl Future<Output = T>) -> T {
+        let done = self.runtime.block_on(async { timeout(LONG, work).await });
+        done.expect("it never ended")
+    }
+
+    fn invite(&self) -> Invite {
+        let link = self.block(self.backend.invite_link()).unwrap();
+        Invite::read(&link).unwrap()
+    }
+
+    fn dial(&self, seed: u8, invite: &Invite) -> Friend {
+        let net = Net::Here {
+            host: self.backend.link_port(),
+        };
+        let _within = self.runtime.enter();
+        Friend::dial(Key::new([seed; 32]), invite.clone(), net)
+    }
+
+    /// A friend who is in.
+    fn join(&self, seed: u8, invite: &Invite) -> Friend {
+        let friend = self.dial(seed, invite);
+        self.state(&friend, Linked::Direct);
+        friend
+    }
+
+    fn state(&self, friend: &Friend, wanted: Linked) {
+        let mut state = friend.state();
+        self.block(async {
+            state.wait_for(|state| *state == wanted).await.unwrap();
+        });
+    }
+
+    /// The first list that is as `wanted`.
+    fn told(&self, friend: &Friend, wanted: impl Fn(&Told) -> bool) -> Told {
+        let mut servers = friend.servers();
+        let found = self.runtime.block_on(async {
+            let as_wanted = servers.wait_for(|told| told.as_ref().is_some_and(&wanted));
+            timeout(LONG, as_wanted)
+                .await
+                .map(|told| told.unwrap().clone().unwrap())
+        });
+        let last = friend.servers().borrow().clone();
+        found.unwrap_or_else(|_| panic!("never told so: {last:?}"))
+    }
+
+    fn asked(&self, id: &str) -> Vec<String> {
+        let asked = self.block(self.backend.asked(id));
+        asked.into_iter().map(|one| one.name).collect()
+    }
+
+    fn friends(&self) -> usize {
+        *self.backend.friends().borrow()
+    }
+
+    fn record(&self) -> PathBuf {
+        self.paths.state.join("friends.json")
+    }
+}
+
+fn until(what: &str, mut so: impl FnMut() -> bool) {
+    let end = Instant::now() + LONG;
+    while !so() {
+        assert!(Instant::now() < end, "never: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn card<'a>(told: &'a Told, id: &str) -> Option<&'a ServerCard> {
+    told.servers.iter().find(|card| card.id == id)
+}
+
+fn player(name: &str, number: Uuid) -> Option<Player> {
+    Some(Player {
+        name: name.to_string(),
+        id: number.into_bytes(),
+    })
+}
+
+/// A server of the test on this PC, which sends back what it is sent, and tells
+/// of each connection.
+fn echo() -> (u16, mpsc::Receiver<()>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (came, comes) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in server.incoming().flatten() {
+            came.send(()).ok();
+            std::thread::spawn(move || {
+                let mut back = stream.try_clone().unwrap();
+                let mut from = stream;
+                std::io::copy(&mut from, &mut back).ok();
+            });
+        }
+    });
+    (port, comes)
+}
+
+/// Sends through the port that is carried here and takes what comes back.
+fn ask(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(b"hello")?;
+    stream.read_exact(&mut [0; 5])
+}
+
+/// Whether a stream that is open ends now, without anything more.
+fn ends(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match stream.read(&mut [0; 1]) {
+        Ok(read) => read == 0,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+/// The server `id` as one that runs, as the process of this test.
+fn runs_here(world: &World, id: &str) {
+    let states = watch::Sender::new(running());
+    world.backend.stand_in(id, states.subscribe());
+    world.backend.stand_in_process(id, std::process::id());
+}
+
+/// A connection within this process, as an opening makes one to a server: the
+/// two ends of it, and their addresses, ours first.
+fn connected() -> ([TcpStream; 2], SocketAddr, SocketAddr) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    let (theirs, _) = server.accept().unwrap();
+    let (from, to) = (ours.local_addr().unwrap(), ours.peer_addr().unwrap());
+    ([ours, theirs], from, to)
+}
+
+/// Writes nothing can be written to the record of friends until this is called.
+fn hold_record(world: &World) -> impl FnOnce() + use<> {
+    // A folder in the record's place.
+    let (record, aside) = (world.record(), world.record().with_extension("aside"));
+    std::fs::rename(&record, &aside).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    move || {
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::rename(&aside, &record).unwrap();
+    }
+}
+
+/// A note that `name` came to `server`, as a look makes it, which could not be
+/// written and waits.
+fn left_waiting(link: &Link, server: &str, name: &str) {
+    let writes = link.writes();
+    link.note_later(|noted| {
+        let who = Account {
+            name: name.to_string(),
+            uuid: ALEX,
+        };
+        noted.came(server, [1; 32], &who, SystemTime::now());
+    });
+    until("it was tried", || link.writes() > writes);
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+fn running() -> RunSnapshot {
+    RunSnapshot {
+        state: RunState::Running {
+            since: std::time::SystemTime::now(),
+        },
+        run: Some(1),
+        last_run: Some(1),
+        killed: false,
+        asked: false,
+    }
+}
+
+/// A friend who has the game port of the server `a` of the test, which runs
+/// as the process `pid`.
+struct Playing {
+    world: World,
+    states: watch::Sender<RunSnapshot>,
+    friend: Friend,
+    carried: mcsm_link::Carried,
+    came: mpsc::Receiver<()>,
+}
+
+impl Playing {
+    fn new(pid: u32) -> Playing {
+        let (port, came) = echo();
+        let world = World::new();
+        world.add("a", "vanilla", &format!("server-port={port}\n"));
+        let states = watch::Sender::new(running());
+        world.backend.stand_in("a", states.subscribe());
+        world.backend.stand_in_process("a", pid);
+        let invite = world.invite();
+        let friend = world.join(2, &invite);
+        world.told(&friend, |told| {
+            card(told, "a").is_some_and(|a| a.state == State::On)
+        });
+        let carried = world.block(friend.carry("a")).unwrap();
+        Playing {
+            world,
+            states,
+            friend,
+            carried,
+            came,
+        }
+    }
+
+    /// A new connection of the game, if it gets through.
+    fn connect(&self) -> std::io::Result<TcpStream> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.carried.port()))?;
+        ask(&mut stream)?;
+        Ok(stream)
+    }
+
+    fn close(self) {
+        drop(self.carried);
+        self.world.block(self.friend.close());
+    }
+}
+
+fn let_in(told: &Told, id: &str) -> Option<bool> {
+    card(told, id).and_then(|card| card.let_in)
+}
+
+#[test]
+fn without_a_link_nothing_is_opened() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+
+    assert!(world.block(world.backend.link_trouble()).is_none());
+
+    assert_eq!(world.backend.link_port(), 0, "no socket");
+    assert_eq!(world.friends(), 0);
+    assert!(!world.record().exists(), "no key and no secret");
+}
+
+#[test]
+fn a_friend_with_the_link_is_told_of_the_servers_but_not_of_hidden_ones() {
+    let world = World::new();
+    world.add("a", "vanilla", "server-port=25601\nmax-players=8\n");
+    world.add("b", "fabric", "");
+    Friends::open(&world.paths).show("b", false).unwrap();
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+
+    let told = world.told(&friend, |told| card(told, "a").is_some_and(|a| a.list > 0));
+
+    assert_eq!(told.servers.len(), 1, "{told:?}");
+    let a = &told.servers[0];
+    assert_eq!((a.name.as_str(), a.kind), ("a", Kind::Vanilla));
+    assert_eq!((a.game.as_str(), &a.loader), ("26.4.1", &None));
+    assert_eq!((a.state, a.online, a.max), (State::Off, 0, 8));
+    let game = Port {
+        number: 25601,
+        proto: Proto::Tcp,
+    };
+    assert_eq!(a.ports, [game]);
+    assert_eq!((a.let_in, &a.address), (None, &None));
+    let pack = world.block(friend.pack("a")).unwrap();
+    assert_eq!(pack.list, a.list);
+    let hidden = world.block(friend.pack("b"));
+    assert!(matches!(hidden, Err(NetError::NotThere)), "{hidden:?}");
+
+    let friends = Friends::open(&world.paths);
+    friends.show("b", true).unwrap();
+    world.told(&friend, |told| card(told, "b").is_some());
+    friends.show("a", false).unwrap();
+    world.told(&friend, |told| card(told, "a").is_none());
+    world.block(friend.close());
+}
+
+#[test]
+fn a_new_link_puts_out_who_came_by_the_old_one() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    until("the friend is counted", || world.friends() == 1);
+    assert_eq!(world.invite(), invite, "the same until a new one is made");
+
+    let link = world.block(world.backend.renew_link()).unwrap();
+    let new = Invite::read(&link).unwrap();
+
+    assert_eq!(new.host, invite.host);
+    assert!(new.secret != invite.secret);
+    let kept = Friends::open(&world.paths).keys().unwrap().unwrap();
+    assert!(kept.secret == new.secret, "it was saved");
+    world.state(&friend, Linked::Refused);
+    let again = world.dial(3, &invite);
+    world.state(&again, Linked::Refused);
+    until("nobody is in", || world.friends() == 0);
+    let with_new = world.join(4, &new);
+    until("the new one is counted", || world.friends() == 1);
+    for friend in [friend, again, with_new] {
+        world.block(friend.close());
+    }
+}
+
+#[test]
+fn each_friend_is_told_whether_they_can_join_and_who_cannot_is_noted() {
+    let world = World::new();
+    let dir = world.add("a", "vanilla", "white-list=true\n");
+    world.add("b", "vanilla", "white-list=false\n");
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    world.told(&friend, |told| {
+        told.servers.len() == 2 && told.servers.iter().all(|card| card.let_in.is_none())
+    });
+
+    friend.tell_me(player("Steve", STEVE));
+
+    world.told(&friend, |told| {
+        let_in(told, "a") == Some(false) && let_in(told, "b") == Some(true)
+    });
+    until("who cannot join is noted", || world.asked("a") == ["Steve"]);
+    assert!(world.asked("b").is_empty());
+
+    // Another login on the same launcher: only the last one waits.
+    friend.tell_me(player("Alex", ALEX));
+    until("the last name only", || world.asked("a") == ["Alex"]);
+
+    // Put on the list: they are told anew, and wait no longer.
+    let list = format!(r#"[{{"uuid":"{ALEX}","name":"Alex"}}]"#);
+    std::fs::write(dir.join("whitelist.json"), list).unwrap();
+    world.told(&friend, |told| let_in(told, "a") == Some(true));
+    until("they wait no longer", || world.asked("a").is_empty());
+    let kept = Friends::open(&world.paths);
+    until("nor in the record", || {
+        kept.asked("a", std::time::SystemTime::now())
+            .unwrap()
+            .is_empty()
+    });
+
+    // [지우기]: not noted again until they come again.
+    friend.tell_me(player("Steve", STEVE));
+    until("they are noted", || world.asked("a") == ["Steve"]);
+    world
+        .block(world.backend.forget_asked("a", "Steve"))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(world.asked("a").is_empty());
+    world.block(friend.close());
+}
+
+#[test]
+fn a_game_is_carried_only_to_a_server_that_runs() {
+    let playing = Playing::new(std::process::id());
+    let mut game = playing.connect().unwrap();
+
+    playing.states.send_replace(RunSnapshot::STOPPED);
+
+    assert!(ends(&mut game), "the open one goes on");
+    assert!(playing.connect().is_err(), "it does not run");
+    playing.close();
+}
+
+#[test]
+fn a_port_that_another_program_has_carries_nothing() {
+    // What runs the server is not what listens at its port: the test does.
+    let mut other = Command::new("cmd")
+        .args(["/c", "pause"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let playing = Playing::new(other.id());
+
+    let carried = playing.connect();
+
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(carried.is_err(), "another program was reached");
+    assert!(playing.came.try_recv().is_err(), "it was even connected to");
+    playing.close();
+}
+
+#[test]
+fn a_server_that_is_hidden_takes_no_new_game_and_loses_the_open_one() {
+    let playing = Playing::new(std::process::id());
+    let mut game = playing.connect().unwrap();
+
+    Friends::open(&playing.world.paths)
+        .show("a", false)
+        .unwrap();
+
+    // At once: not only when the servers are looked at again.
+    assert!(playing.connect().is_err(), "a new game was carried");
+    assert!(ends(&mut game), "the open one goes on");
+    playing.close();
+}
+
+#[test]
+fn a_list_that_was_begun_before_the_server_was_hidden_is_not_sent() {
+    let world = World::new();
+    world.add("a", "fabric", "");
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    world.told(&friend, |told| card(told, "a").is_some());
+    let friends = Friends::open(&world.paths);
+    world
+        .backend
+        .link()
+        .after_next_list(move || friends.show("a", false).unwrap());
+
+    let pack = world.block(friend.pack("a"));
+
+    assert!(matches!(pack, Err(NetError::NotThere)), "{pack:?}");
+    world.block(friend.close());
+}
+
+#[test]
+fn a_new_connection_begins_without_a_name() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=false\n");
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    friend.tell_me(player("Steve", STEVE));
+    world.told(&friend, |told| let_in(told, "a") == Some(true));
+    // Nobody is signed in there any more.
+    friend.tell_me(None);
+    world.told(&friend, |told| {
+        card(told, "a").is_some() && let_in(told, "a").is_none()
+    });
+    friend.tell_me(player("Steve", STEVE));
+    world.told(&friend, |told| let_in(told, "a") == Some(true));
+    world.block(friend.close());
+
+    // The same launcher again, which says nothing of who plays.
+    let again = world.join(2, &invite);
+
+    let told = world.told(&again, |told| card(told, "a").is_some());
+    assert_eq!(let_in(&told, "a"), None);
+    world.block(again.close());
+}
+
+#[test]
+fn what_is_noted_goes_to_the_record_through_one_writer() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+
+    for n in 0..200u8 {
+        door.keep_address([n; 32], Ipv4Addr::new(127, 9, 0, n + 1));
+    }
+
+    let friends = Friends::open(&world.paths);
+    until("all addresses are kept", || {
+        friends.addresses().unwrap().len() == 200
+    });
+    let writes = link.writes();
+    assert!((1..=5).contains(&writes), "written {writes} times");
+}
+
+#[test]
+fn what_is_too_old_is_gone_from_the_record_once_the_app_starts() {
+    let world = World::new();
+    world.invite();
+    world.block(world.backend.close_link());
+    let World {
+        temp,
+        paths,
+        runtime,
+        backend,
+    } = world;
+    drop(backend);
+    drop(runtime);
+    let long_ago = SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+    let who = Account {
+        name: "Longago".to_string(),
+        uuid: STEVE,
+    };
+    let friends = Friends::open(&paths);
+    friends.came("a", [1; 32], &who, long_ago).unwrap();
+    let written = || std::fs::read_to_string(paths.state.join("friends.json")).unwrap();
+    assert!(written().contains("Longago"));
+
+    let world = World::in_folder(temp);
+
+    assert!(world.block(world.backend.link_trouble()).is_none());
+    assert!(!written().contains("Longago"));
+}
+
+#[test]
+fn what_waits_is_written_before_the_host_is_closed() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    let (saw, sees) = mpsc::channel();
+    let friends = Friends::open(&world.paths);
+    link.before_the_host_closes(move || {
+        saw.send(friends.addresses().unwrap().len()).unwrap();
+    });
+    door.keep_address([1; 32], Ipv4Addr::new(127, 9, 0, 1));
+
+    world.block(world.backend.close_link());
+
+    assert_eq!(sees.recv_timeout(Duration::from_secs(5)), Ok(1));
+}
+
+#[test]
+fn what_could_not_be_written_goes_with_what_comes_next() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    // A folder in the record's place, so that nothing can be written to it.
+    let (record, aside) = (world.record(), world.record().with_extension("aside"));
+    std::fs::rename(&record, &aside).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    door.keep_address([1; 32], Ipv4Addr::new(127, 9, 0, 1));
+    until("it was tried", || link.writes() >= 1);
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::rename(&aside, &record).unwrap();
+    door.keep_address([2; 32], Ipv4Addr::new(127, 9, 0, 2));
+
+    let friends = Friends::open(&world.paths);
+    until("the later one is kept", || {
+        friends.addresses().unwrap().contains_key(&[2; 32])
+    });
+    assert_eq!(friends.addresses().unwrap().len(), 2);
+}
+
+#[test]
+fn notes_of_a_server_that_is_removed_meanwhile_are_not_written_back() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.add("b", "vanilla", "white-list=true\n");
+    world.invite();
+    let link = world.backend.link();
+    world.backend.store().forget("a").unwrap();
+
+    // As a look had found it just before.
+    link.note_later(|noted| {
+        for (id, who) in [("a", STEVE), ("b", ALEX)] {
+            let who = Account {
+                name: id.to_string(),
+                uuid: who,
+            };
+            noted.came(id, [1; 32], &who, SystemTime::now());
+        }
+    });
+
+    assert_eq!(world.asked("b"), ["b"]);
+    let friends = Friends::open(&world.paths);
+    assert!(friends.asked("a", SystemTime::now()).unwrap().is_empty());
+}
+
+#[test]
+fn a_login_that_comes_late_does_not_undo_what_was_said_after_it() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=false\n");
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let told = door.servers([9; 32], 1);
+    let let_in = || told.borrow().servers.first().and_then(|card| card.let_in);
+    let steve = player("Steve", STEVE);
+
+    door.me([9; 32], 1, 2, steve.as_ref());
+    until("the name is heard", || let_in() == Some(true));
+    door.me([9; 32], 1, 3, None);
+    until("that nobody is there is heard", || let_in().is_none());
+    // Said before that, and come after it.
+    door.me([9; 32], 1, 2, steve.as_ref());
+
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(let_in(), None);
+}
+
+#[test]
+fn a_file_goes_on_only_while_its_server_is_shown_and_there() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let shows = |id: &str| world.block(door.shows(id));
+    assert!(shows("a") && shows("b"));
+
+    Friends::open(&world.paths).show("a", false).unwrap();
+    world.backend.store().forget("b").unwrap();
+
+    assert!(!shows("a"), "it is hidden");
+    assert!(!shows("b"), "it is gone");
+}
+
+#[test]
+fn many_openings_at_once_share_one_question_to_windows() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    runs_here(&world, "a");
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    let before = link.questions();
+
+    world.block(async {
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            let door = door.clone();
+            let at = SocketAddr::from(([127, 0, 0, 1], 1));
+            all.spawn(async move { door.reaches("a", 1, at, at, Proto::Tcp).await });
+        }
+        while all.join_next().await.is_some() {}
+    });
+
+    let asked = link.questions() - before;
+    assert!((1..=3).contains(&asked), "asked {asked} times");
+}
+
+#[test]
+fn a_server_that_is_slow_to_be_read_holds_up_no_other_opening() {
+    let world = World::new();
+    for id in ["a", "b"] {
+        world.add(id, "vanilla", "");
+        runs_here(&world, id);
+    }
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let (_ends, from, to) = connected();
+    let slow = Arc::new(Mutex::new(()));
+    world.backend.slow_to_be_read("b", slow.clone());
+    let held = slow.lock().unwrap();
+    let of_b = door.clone();
+    world
+        .runtime
+        .spawn(async move { of_b.reaches("b", 1, from, to, Proto::Tcp).await });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let of_a = world.runtime.block_on(async {
+        let asked = door.reaches("a", 1, from, to, Proto::Tcp);
+        timeout(Duration::from_secs(3), asked).await
+    });
+
+    drop(held);
+    assert_eq!(of_a.ok(), Some(true), "its own folder is not slow");
+}
+
+#[test]
+fn an_opening_does_not_wait_for_windows_without_end() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    runs_here(&world, "a");
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    let (_ends, from, to) = connected();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_windows(slow.clone());
+    let held = slow.lock().unwrap();
+
+    let reached = world.runtime.block_on(async {
+        let asked = door.reaches("a", 1, from, to, Proto::Tcp);
+        timeout(Duration::from_secs(9), asked).await
+    });
+
+    drop(held);
+    assert_eq!(reached.ok(), Some(false), "it is refused");
+    // What held it up is over: the next one is answered.
+    assert!(world.block(door.reaches("a", 1, from, to, Proto::Tcp)));
+}
+
+#[test]
+fn a_request_that_is_deleted_is_not_brought_back_by_what_waited() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.invite();
+    let link = world.backend.link();
+    let free = hold_record(&world);
+    left_waiting(&link, "a", "Alex");
+
+    // Not even where the record cannot be written now.
+    let _ = world.block(world.backend.forget_asked("a", "Alex"));
+    free();
+
+    assert!(world.asked("a").is_empty());
+}
+
+#[test]
+fn what_waited_of_a_removed_server_is_not_of_one_that_is_added_again() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.invite();
+    let link = world.backend.link();
+    let free = hold_record(&world);
+    left_waiting(&link, "a", "Alex");
+
+    world.block(world.backend.forget("a")).unwrap();
+    // Another one by the same id, in a folder that is empty again.
+    std::fs::remove_dir_all(world.temp.path().join("a")).unwrap();
+    world.add("a", "vanilla", "white-list=true\n");
+    free();
+
+    assert!(world.asked("a").is_empty());
+}
+
+#[test]
+fn leaving_is_given_two_seconds_for_all_of_it() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    // As while the link is being opened or made anew.
+    let _held = world.runtime.block_on(link.hold());
+    let began = Instant::now();
+
+    world.block(world.backend.close_link());
+
+    let waited = began.elapsed();
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+}
+
+#[test]
+fn a_list_that_cannot_be_made_now_is_given_later() {
+    let world = World::new();
+    world.add("a", "fabric", "");
+    let record = world.paths.state.join("content").join("a.json");
+    // A folder in its place: the record is there and cannot be read.
+    std::fs::create_dir_all(&record).unwrap();
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    world.told(&friend, |told| card(told, "a").is_some());
+
+    let now = world.block(friend.pack("a"));
+    assert!(matches!(now, Err(NetError::NotThere)), "{now:?}");
+
+    std::fs::remove_dir(&record).unwrap();
+    world.told(&friend, |told| card(told, "a").is_some_and(|a| a.list > 0));
+    assert!(world.block(friend.pack("a")).is_ok());
+    world.block(friend.close());
+}
+
+#[test]
+fn the_link_is_open_again_after_the_app_is_started_anew() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    let friends = Friends::open(&world.paths);
+    until("their address is kept", || {
+        friends.addresses().unwrap().len() == 1
+    });
+    let kept = friends.addresses().unwrap();
+    world.block(friend.close());
+    world.block(world.backend.close_link());
+    let World {
+        temp,
+        runtime,
+        backend,
+        ..
+    } = world;
+    drop(backend);
+    drop(runtime);
+
+    let world = World::in_folder(temp);
+
+    assert!(world.block(world.backend.link_trouble()).is_none());
+    assert_ne!(world.backend.link_port(), 0, "friends can come");
+    let friend = world.join(2, &invite);
+    world.told(&friend, |told| card(told, "a").is_some());
+    assert_eq!(Friends::open(&world.paths).addresses().unwrap(), kept);
+    world.block(friend.close());
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_told_and_nothing_opens() {
+    let temp = tempfile::tempdir().unwrap();
+    let record = Path::new("local")
+        .join("mc-server-manager")
+        .join("state")
+        .join("friends.json");
+    let paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
+    assert_eq!(paths.state.join("friends.json"), temp.path().join(record));
+    std::fs::create_dir_all(&paths.state).unwrap();
+    std::fs::write(paths.state.join("friends.json"), "{").unwrap();
+
+    let world = World::in_folder(temp);
+
+    let trouble = world.block(world.backend.link_trouble());
+    assert!(matches!(trouble, Some(Error::Json { .. })), "{trouble:?}");
+    assert_eq!(world.backend.link_port(), 0);
+    for link in [
+        world.block(world.backend.invite_link()),
+        world.block(world.backend.renew_link()),
+    ] {
+        assert!(matches!(link, Err(Error::Json { .. })), "{link:?}");
+    }
+    assert_eq!(std::fs::read_to_string(world.record()).unwrap(), "{");
+}

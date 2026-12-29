@@ -16,6 +16,8 @@ update-rehearsal = []
 async-trait.workspace = true
 gpui-kit.workspace = true
 mcsm-core = { path = "../core" }
+# What friends come over: the connection itself, with `net`.
+mcsm-link = { path = "../link", features = ["net"] }
 mcsm-ui = { path = "../ui" }
 # Gives up a download.
 tokio-util.workspace = true
@@ -24,6 +26,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "ti
 tracing.workspace = true
 # Writes what `tracing` records into the app's log file.
 tracing-subscriber.workspace = true
+# The number of a friend's account, as their launcher tells it.
+uuid.workspace = true
 # Tray icon, notification, single instance, shutdown and Windows' own settings.
 windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_NetworkManagement_Ndis", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_Time", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 

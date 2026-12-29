@@ -1,5 +1,6 @@
 //! The people of a server: who they are and what they may do on it.
 
+mod gate;
 pub mod lists;
 pub mod live;
 mod who;
@@ -8,6 +9,7 @@ use std::time::SystemTime;
 
 use uuid::Uuid;
 
+pub use gate::{Gate, Standing};
 pub use who::{Found, Names, offline_uuid, people};
 
 use crate::{Error, Result};
