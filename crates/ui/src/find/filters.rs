@@ -7,7 +7,7 @@ use crate::{
     tokens::{StyledText as _, color, radius, size, text as style},
 };
 use gpui_kit::{
-    Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Context, Div, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Toggled, Window, base::Button, div,
     prelude::FluentBuilder as _,
 };
@@ -20,6 +20,8 @@ pub struct Filters {
     tags: &'static [(&'static str, &'static str)],
     /// `true` for one that a result has to have, `false` for one it must not.
     marks: HashMap<&'static str, bool>,
+    /// It stands first in what narrows the search.
+    first: bool,
 }
 
 pub struct Narrowed;
@@ -41,7 +43,14 @@ impl Filters {
             heading: (id, title),
             tags,
             marks: HashMap::new(),
+            first: false,
         }
+    }
+
+    /// For the part that stands first: no room is above its heading.
+    pub fn first(mut self) -> Self {
+        self.first = true;
+        self
     }
 
     /// The categories a result has all of.
@@ -142,7 +151,10 @@ impl Render for Filters {
         div()
             .flex()
             .flex_col()
-            .child(heading(self.heading.0, self.heading.1))
+            .child(
+                heading(self.heading.0, self.heading.1)
+                    .when(!self.first, |this| this.mt(size::FOUND_HEADING_ABOVE)),
+            )
             .child(
                 div()
                     .flex()
@@ -154,9 +166,8 @@ impl Render for Filters {
 }
 
 /// The name of a part of what narrows a search.
-fn heading(id: &'static str, name: &'static str) -> impl IntoElement {
+fn heading(id: &'static str, name: &'static str) -> Div {
     div()
-        .mt(size::FOUND_HEADING_ABOVE)
         .mb(size::CONTROL_GAP)
         .text(style::HEADING)
         .child(line(id, name))

@@ -17,7 +17,7 @@ use zip::ZipArchive;
 use super::facts::{Facts, facts_of, facts_of_folder};
 use super::list::{any_fits, facts_for, known, scan, sha512_as, sha512_of, within, written};
 use super::modrinth::Version;
-use super::{Contents, ItemId, Kind, OnBytes, Sha512, fit, lock, tab, tabs};
+use super::{Contents, Fit, ItemId, Kind, OnBytes, Sha512, fit, lock, tab, tabs};
 use crate::files::handles::{failed, is_link, open_plain};
 use crate::http::{Artifact, may_ask};
 use crate::model::Server;
@@ -628,7 +628,8 @@ fn kinds_of(
     kinds
 }
 
-fn kind_of_loader(loader: &str) -> Option<Kind> {
+/// What a file for this loader of Modrinth's is.
+pub(crate) fn kind_of_loader(loader: &str) -> Option<Kind> {
     match loader {
         "datapack" => Some(Kind::DataPack),
         "bukkit" | "spigot" | "paper" | "purpur" | "folia" => Some(Kind::Plugin),
@@ -651,12 +652,19 @@ fn runs(server: &Server, kind: Kind, facts: &Facts, known: Option<&Version>) -> 
     let Some(fit) = fit(config.kind, config.loader, &config.game, kind) else {
         return true;
     };
+    made_for(&fit, facts, known)
+}
+
+/// Whether, as far as is told, the file is made for this loader and version of
+/// the game: by what Modrinth says of its version, and where Modrinth has none,
+/// by what it says of itself, which names no version of the game.
+pub(crate) fn made_for(fit: &Fit, facts: &Facts, known: Option<&Version>) -> bool {
     match known {
         Some(known) => {
             let game = known.games.is_empty() || known.games.contains(&fit.game);
-            game && any_fits(&known.loaders, &fit)
+            game && any_fits(&known.loaders, fit)
         }
-        None => any_fits(&facts.loaders, &fit),
+        None => any_fits(&facts.loaders, fit),
     }
 }
 

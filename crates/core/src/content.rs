@@ -41,6 +41,7 @@ pub(crate) use list::{Mods, Running, written};
 use change::{Before, Next};
 pub use list::{any_fits, within};
 pub use own::{Looked, Own, read_file};
+pub(crate) use own::{kind_of_loader, made_for};
 pub use player::{Chosen, There, choose_for_player};
 
 use crate::packs::PackNote;

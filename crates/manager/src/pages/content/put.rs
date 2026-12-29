@@ -7,8 +7,8 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    AppContext as _, AsyncWindowContext, Context, ParentElement as _, SharedString, Styled as _,
-    WeakEntity, Window,
+    App, AppContext as _, AsyncWindowContext, Context, ParentElement as _, SharedString,
+    Styled as _, WeakEntity, Window,
     component::{WindowExt as _, dialog::DialogId},
     div,
     prelude::FluentBuilder as _,
@@ -37,6 +37,30 @@ use crate::{
 const PROGRAM: &str = "서버에서 실행되는 프로그램입니다. 믿을 수 있는 것만 넣으세요.";
 const MAY_NOT_RUN: &str = "이 서버에서 켜지지 않을 수 있습니다.";
 const UNFIT: &str = "이 서버에 맞지 않습니다.";
+
+/// Asks, in the words and the window of this page, whether a file that may not
+/// run goes in. An answer comes only if it is yes or the question is closed; the
+/// id closes the window.
+pub(crate) fn ask_if_it_may_not_run(
+    title: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> (DialogId, oneshot::Receiver<Option<(usize, usize)>>) {
+    let (tell, told) = oneshot::channel();
+    let question = Question {
+        title: put_it(title),
+        lines: vec![MAY_NOT_RUN.to_string()],
+        answers: vec!["넣기".into()],
+        choices: Vec::new(),
+    };
+    let tell = Rc::new(RefCell::new(Some(tell)));
+    (open_question(question, tell, window, cx), told)
+}
+
+/// The question of whether the one of this title goes in.
+fn put_it(title: &str) -> String {
+    format!("{title}{} 넣을까요?", object(title))
+}
 
 /// One thing that is to be put in.
 pub(super) enum Source {
@@ -447,10 +471,7 @@ impl Flow {
         if replaces.is_some() || !lines.is_empty() {
             let (title, yes) = match &replaces {
                 Some(name) => (format!("{name}{} 바꿀까요?", object(name)), "바꾸기"),
-                None => (
-                    format!("{}{} 넣을까요?", looked.title, object(&looked.title)),
-                    "넣기",
-                ),
+                None => (put_it(&looked.title), "넣기"),
             };
             let question = Question {
                 title,
@@ -554,7 +575,7 @@ fn open_question(
     question: Question,
     tell: Rc<RefCell<Option<Answer>>>,
     window: &mut Window,
-    cx: &mut Context<ContentPage>,
+    cx: &mut App,
 ) -> DialogId {
     let Question {
         title,

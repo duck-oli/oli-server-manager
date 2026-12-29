@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use mcsm_core::{
     Error, Result,
     content::Sha512,
-    friends::{Added, AddedFrom, Asked, Defaults, InTheWay, NotSent, Unsent},
+    friends::{Added, AddedFrom, Asked, Defaults, InTheWay, NotSent, Unsent, not_for_friends},
     model::ServerKind,
     run::RunState,
 };
@@ -519,9 +519,20 @@ impl DemoBackend {
             from: AddedFrom::Host { modified: 0 },
             mod_id: None,
         };
-        ready(
-            self.friends
-                .change(id, |server| Ok(put_over(server, added))),
+        if self.friends.kept().held_writes.is_none() {
+            let put = |server: &mut DemoFriends| Ok(put_over(server, added));
+            return ready(self.friends.change(id, put));
+        }
+        let id = id.to_string();
+        let put = Put {
+            added: added.clone(),
+            replaced: Vec::new(),
+        };
+        self.friends.write(
+            move |kept| {
+                put_over(kept.servers.entry(id).or_default(), added);
+            },
+            move || Ok(put),
         )
     }
 
@@ -550,6 +561,29 @@ impl DemoBackend {
             self.friends
                 .change(id, |server| Ok(vec![put_over(server, added)])),
         )
+    }
+
+    /// By the rule of the core, of what was set of the file's name. A file of
+    /// which nothing was set says nothing of itself.
+    pub(super) fn unfit_own_file(
+        &self,
+        id: &str,
+        place: Place,
+        file: &Path,
+    ) -> Fut<Result<Option<String>>> {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let looked = self.looked_of(&name);
+        let own = self.friends.server(id, |server| server.own.clone());
+        let loader = self.loader_of(id, &own);
+        let kind = loader.map_or(LoaderKind::Fabric, |loader| loader.kind);
+        let game = self.with_server_mut(id, |server| server.config.game.clone());
+        let game = game.unwrap_or_default();
+        Box::pin(async move {
+            let looked = looked.await;
+            let unfit = looked
+                .filter(|one| not_for_friends(place, kind, &game, &one.facts, one.known.as_ref()));
+            Ok(unfit.map(|one| one.title))
+        })
     }
 
     pub(super) fn unput(&self, id: &str, puts: Vec<Put>) -> Fut<Result<()>> {

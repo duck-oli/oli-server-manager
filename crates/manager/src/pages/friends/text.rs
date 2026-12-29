@@ -203,11 +203,16 @@ pub(super) fn sum(sent: &Sent) -> (String, String) {
             }
         }
     }
-    let mut now = format!("지금 보낼 파일 {sent}개 · {}", format_file_size(bytes));
+    let mut now = format!("친구가 받는 파일 {sent}개, {}", said_size(bytes));
     if by_themselves > 0 {
         now.push_str(&format!(", 직접 받는 파일 {by_themselves}개"));
     }
-    (now, format!("{FROM_PC} {}", format_file_size(here)))
+    (now, format!("{FROM_PC} {}", said_size(here)))
+}
+
+/// A size as the line below the list says it: a whole number is said as one.
+fn said_size(bytes: u64) -> String {
+    format_file_size(bytes).replace(".0 ", " ")
 }
 
 /// What is said once the link is copied: how many servers it shows, or that the
@@ -267,17 +272,15 @@ mod tests {
             file("bb.jar", 3 * 1024 * 1024, web),
         ];
         let (now, here) = sum(&sent(files));
-        assert_eq!(
-            now,
-            format!(
-                "지금 보낼 파일 1개 · {}, 직접 받는 파일 1개",
-                format_file_size(2 * 1024 * 1024)
-            )
-        );
-        assert_eq!(
-            here,
-            format!("{FROM_PC} {}", format_file_size(2 * 1024 * 1024))
-        );
+        assert_eq!(now, "친구가 받는 파일 1개, 2 MB, 직접 받는 파일 1개");
+        assert_eq!(here, "내 PC에서 보냄 2 MB");
+    }
+
+    #[test]
+    fn a_part_of_a_megabyte_is_said_and_a_whole_one_has_no_point() {
+        let (now, here) = sum(&sent(vec![file("a.jar", 5 << 19, Source::Host)]));
+        assert_eq!(now, "친구가 받는 파일 1개, 2.5 MB");
+        assert_eq!(here, "내 PC에서 보냄 2.5 MB");
     }
 
     #[test]

@@ -19,7 +19,10 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use gpui_kit::{
     AnyElement, Bounds, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _,
-    TestSupportExt as _, Window, base::ElementExt as _, component::dialog::DialogId, div,
+    TestSupportExt as _, Window,
+    base::ElementExt as _,
+    component::{WindowExt as _, dialog::DialogId},
+    div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::run::RunState;
@@ -31,7 +34,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{AppModel, Page},
+    app::{AppModel, FriendsDemo, Page},
     link::chosen::{Choices, Sent},
     messages::{Notice, explain, kind_of},
     pages::files::pointer_is_back,
@@ -88,6 +91,10 @@ pub struct FriendsPage {
     places: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     toast: Option<(String, ToastId)>,
     put_window: Option<DialogId>,
+    /// Files are being looked at, asked about or put in.
+    putting: bool,
+    /// The question of whether one of them goes in, which stands open.
+    question: Option<DialogId>,
     finding: Option<find::Finding>,
     defaults: defaults::Card,
 }
@@ -120,6 +127,8 @@ impl FriendsPage {
             places: Rc::default(),
             toast: None,
             put_window: None,
+            putting: false,
+            question: None,
             finding: None,
             defaults,
         };
@@ -139,6 +148,10 @@ impl FriendsPage {
         let other = server != self.server;
         if other || !front {
             self.close_put_window(window, cx);
+            // What it asked about is of the page as it was shown.
+            if let Some(id) = self.question.take() {
+                window.close_dialog_by_id(id, cx);
+            }
         }
         if other {
             self.server = server;
@@ -160,6 +173,9 @@ impl FriendsPage {
                 }
             }
         }
+        if !front {
+            self.leave_web(cx);
+        }
         let opened = front && (other || !self.shown);
         self.shown = front;
         let changed = seen != self.seen;
@@ -167,14 +183,16 @@ impl FriendsPage {
         if opened || (front && changed) {
             self.load(window, cx);
         }
-        if front
-            && self.server.is_some()
-            && self
-                .model
-                .update(cx, |model, _| model.take_friends_demo())
-                .is_some()
-        {
-            self.say(text::copied(true, 2), None, window, cx);
+        if front && self.server.is_some() {
+            match self.model.update(cx, |model, _| model.take_friends_demo()) {
+                Some(FriendsDemo::Copied) => self.say(text::copied(true, 2), None, window, cx),
+                Some(FriendsDemo::Web) => {
+                    self.open_finding(window, cx);
+                    self.choose_source(true, window, cx);
+                    self.watch_web(cx);
+                }
+                None => {}
+            }
         }
         if self.server.is_some() && self.model.update(cx, |model, _| model.take_renewed()) {
             self.say("새 초대 링크를 복사했습니다", None, window, cx);
@@ -284,7 +302,7 @@ impl FriendsPage {
                 div()
                     .truncate()
                     .text(style::CAPTION)
-                    .text_color(color::WAIT)
+                    .text_color(color::DIM)
                     .child(line(
                         "friends-open",
                         "링크가 있으면 누구나 들어올 수 있습니다",
@@ -344,6 +362,7 @@ impl FriendsPage {
                         .min_w_0()
                         .truncate()
                         .text(style::HEADING)
+                        .text_color(color::WAIT)
                         .child(line(id, words)),
                 )
         };

@@ -455,7 +455,14 @@ impl Results {
             .text_color(color::BAR_2)
             .hover(|name| name.underline())
             .child(words)
-            .children(focus_mark(&focus, radius::BADGE, window))
+            // The words of the card begin right below: the line keeps to the
+            // height of the name and goes around it only at its sides.
+            .children(focus_mark(&focus, radius::BADGE, window).map(|mark| {
+                mark.top(Pixels::ZERO)
+                    .bottom(Pixels::ZERO)
+                    .id("found-name-mark")
+                    .test_support()
+            }))
             .on_click(move |_, _, cx| cx.open_url(&page))
             .into_any_element()
     }
@@ -543,6 +550,8 @@ impl Results {
             )
             .child(
                 div()
+                    .id(("found-description", ix))
+                    .test_support()
                     .mb(size::FOUND_DESCRIPTION_BELOW)
                     .text(style::CAPTION)
                     .text_color(color::DIM)

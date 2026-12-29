@@ -4098,6 +4098,15 @@ impl Backend for DemoBackend {
         self.show(id, shown)
     }
 
+    fn unfit_for_friends(
+        &self,
+        id: &str,
+        place: FilePlace,
+        file: PathBuf,
+    ) -> Fut<Result<Option<String>>> {
+        self.unfit_own_file(id, place, &file)
+    }
+
     fn put_for_friends(&self, id: &str, place: FilePlace, file: PathBuf) -> Fut<Result<Put>> {
         self.put_own_file(id, place, &file)
     }
