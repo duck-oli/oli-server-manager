@@ -2439,9 +2439,13 @@ impl Desk for Work {
         let mut state = lock(&self.0.state);
         if closed {
             // What is waited for is given up with the window, also what a wait does
-            // just now.
-            state.waits.clear();
+            // just now. A file that is there goes in all the same, and what comes of it
+            // has to be told: until then its line has no button.
             self.0.change(|shown| {
+                state.waits.retain(|id, _| {
+                    let hand = shown.of.get(id).and_then(|of| of.hand.as_ref());
+                    hand.is_some_and(|hand| matches!(hand.stage, HandStage::Came(_)))
+                });
                 for of in shown.of.values_mut() {
                     of.hand.take_if(|hand| hand.stage == HandStage::Waiting);
                 }
