@@ -27,6 +27,8 @@ use futures_util::future::join_all;
 use tokio::sync::{OwnedMutexGuard, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{self, Change, ConfigFile, Document};
+use crate::files::runs_elsewhere;
 use crate::install::{Log4jFix, log4j_fix, write_log4j_file};
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
@@ -39,9 +41,9 @@ use crate::{CoreCtx, Error, Result};
 
 use ends::Ends;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
-pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port};
+pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port, named_port};
 use process::{Record, time, warn};
-use slot::{Claim, Preparation, Shared, Slot};
+use slot::{Claim, Has, Preparation, Shared, Slot};
 
 use args::fits_windows;
 pub(crate) use args::{arg_files, base_options, launch_args};
@@ -50,7 +52,7 @@ pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
 pub use preflight::Problem;
-pub(crate) use process::{Process, Records, listeners, program_name, udp_sockets};
+pub(crate) use process::{Process, Records, listeners, program_name, program_path, udp_sockets};
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 const LOOK_INTERVAL: Duration = Duration::from_secs(10);
@@ -141,6 +143,17 @@ impl RunSnapshot {
         killed: false,
         asked: false,
     };
+}
+
+/// What a server runs with now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunsWith {
+    /// It is off.
+    Nothing,
+    /// This program, whatever its settings say by now.
+    Program(PathBuf),
+    /// It is being prepared for its start, or runs, and it cannot be told with what.
+    Unsure,
 }
 
 /// Why a server was not started. Its state stays as it was.
@@ -337,6 +350,24 @@ impl Supervisor {
             || self.ctx.store.check_left(id, &server.dir).is_err()
     }
 
+    /// What the process of a server runs, also of one that was left. One that is being
+    /// prepared counts from the first moment on, before its state says so.
+    pub fn runs_with(&self, server: &Server) -> RunsWith {
+        let pid = match self.slot(&server.config.id).holds() {
+            Has::Nothing if !self.in_use(server) => return RunsWith::Nothing,
+            Has::Nothing => {
+                let left = self.shared.records.alive().unwrap_or_default();
+                let mut left = left.into_iter();
+                left.find(|record| record.server_id == server.config.id)
+                    .map(|record| record.pid)
+            }
+            Has::Preparation => None,
+            Has::Process(pid) => Some(pid),
+        };
+        pid.and_then(program_path)
+            .map_or(RunsWith::Unsure, RunsWith::Program)
+    }
+
     /// Runs `work` on the folder of a server, which is neither started nor removed
     /// until that is done. `work` is told whether the server is in use.
     ///
@@ -359,6 +390,43 @@ impl Supervisor {
                 return Err(Error::RunSince(id.to_string()));
             }
             work(server, running)
+        })
+    }
+
+    /// [`config::save`] for the listed server `id`. What says who may come in is
+    /// not written while its world is open elsewhere.
+    pub fn save_config(&self, id: &str, f: &ConfigFile, changes: &[Change]) -> Result<Document> {
+        let of_access = config::changes_access(f, changes);
+        self.write_settings(id, of_access, |dir| config::save(dir, f, changes))
+    }
+
+    /// [`config::save_raw`] in the same way.
+    pub fn save_config_raw(
+        &self,
+        id: &str,
+        f: &ConfigFile,
+        original: &str,
+        edited: &str,
+    ) -> Result<Document> {
+        let of_access = config::text_changes_access(f, original, edited);
+        self.write_settings(id, of_access, |dir| {
+            config::save_raw(dir, f, original, edited)
+        })
+    }
+
+    fn write_settings<T>(
+        &self,
+        id: &str,
+        of_access: bool,
+        work: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        self.ctx.store.with_server_to_write(id, |server| {
+            // One that another program runs keeps what it read at its start, and
+            // writes its own over the files.
+            if of_access && !self.in_use(server) && runs_elsewhere(&server.dir) {
+                return Err(Error::RunsElsewhere(id.to_string()));
+            }
+            work(&server.dir)
         })
     }
 
@@ -390,6 +458,19 @@ impl Supervisor {
     pub async fn stop(&self, id: &str) -> Result<()> {
         self.slot(id).stop().await;
         Ok(())
+    }
+
+    /// Stops the run `of` of a server for whoever starts it again, and gives
+    /// whether too little memory was accepted for it. `None`, with nothing
+    /// touched, if there is nothing to start again: see `Slot::stop_to_restart`,
+    /// which also says what `stopping` is told.
+    pub async fn stop_to_restart(
+        &self,
+        id: &str,
+        of: Option<u64>,
+        stopping: impl FnOnce(bool),
+    ) -> Option<bool> {
+        self.slot(id).stop_to_restart(of, stopping).await
     }
 
     /// Stops a server, if it runs, and starts it. Too little memory that was
@@ -755,18 +836,18 @@ impl Supervisor {
             (_, vendor) => {
                 let vendor = vendor.unwrap_or(default);
                 let (java, major) = (&self.ctx.java, config.java_major);
-                match java.find(vendor, major, JavaNeed::Run) {
-                    Some(java) => java.exe,
-                    None => {
-                        let http = &self.ctx.http;
-                        let java = java
-                            .ensure(http, vendor, major, JavaNeed::Run, &|_, _| {}, cancel)
-                            .await?;
-                        // Much can have changed since.
-                        settings = self.check(server, ignore_low_memory).await?;
-                        java.exe
-                    }
+                let http = &self.ctx.http;
+                // One that does not run is got anew here, not after the server
+                // has ended: that says nothing of its Java.
+                let prepared = java
+                    .prepare_to_run(http, vendor, major, JavaNeed::Run, cancel)
+                    .await?;
+                let java = java.fetch(http, &prepared, &|_, _| {}, cancel).await?;
+                if prepared.downloads() {
+                    // Much can have changed since.
+                    settings = self.check(server, ignore_low_memory).await?;
                 }
+                java.exe
             }
         };
         let shared = self.shared.program_data.as_deref();

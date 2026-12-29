@@ -30,7 +30,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{AppModel, BackupDemo},
+    app::{AppModel, BackupDemo, WAITS, Wanted},
     downloads,
     messages::Notice,
     shell::line,
@@ -358,6 +358,8 @@ impl BackupPage {
                 )
             });
 
+        let asked = Wanted::BackUp(self.server.clone().unwrap_or_default());
+        let waits = self.model.read(cx).asks_rights(&asked);
         let row = match self.tab {
             Tab::Auto => {
                 let last_text = match overview.auto.backups.first() {
@@ -430,6 +432,7 @@ impl BackupPage {
                     .child(
                         button("backup-now", "지금 백업", BtnStyle::Primary)
                             .icon(IconName::Archive)
+                            .turns(waits, WAITS)
                             .on_click(cx.listener(|page, _, window, cx| {
                                 page.ask_manual_backup(window, cx);
                             })),
@@ -735,6 +738,8 @@ impl Render for BackupPage {
         };
 
         if active_job.is_none() && is_empty(&overview) {
+            let asked = Wanted::BackUp(server.clone());
+            let waits = self.model.read(cx).asks_rights(&asked);
             let now = button(
                 "backup-empty-now",
                 "지금 백업",
@@ -745,6 +750,7 @@ impl Render for BackupPage {
                 },
             )
             .icon(IconName::Archive)
+            .turns(waits, WAITS)
             .on_click(cx.listener(|page, _, window, cx| {
                 page.ask_manual_backup(window, cx);
             }));

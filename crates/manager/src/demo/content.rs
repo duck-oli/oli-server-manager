@@ -540,6 +540,7 @@ impl DemoBackend {
                 title: item.name.clone(),
                 slug,
                 icon: item.icon.clone(),
+                terrain: Some(item.makes_terrain),
                 over: Some(at.clone()),
             })
         });

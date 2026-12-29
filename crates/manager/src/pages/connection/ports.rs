@@ -2,7 +2,7 @@
 //! and its menu.
 
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, ClickEvent, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::ElementExt as _, div, point, prelude::FluentBuilder as _,
 };
@@ -10,16 +10,37 @@ use mcsm_core::reach::{Port, PortKey, Proto, What};
 use mcsm_ui::{
     BtnStyle, IconName, button, card, icon_button, keyed_focus, menu_entry,
     tokens::{self, StyledText as _, color, radius, size, text},
+    turning,
 };
 
-use super::{ConnectionPage, state::Now};
-use crate::{backend::ConnectionChange, shell::line};
+use super::{ConnectionPage, address::ASKED, state::Now};
+use crate::{backend::ConnectionChange, shell::line, win};
+
+const LEFT_OPEN: &str = "Windows 방화벽에는 열려 있습니다";
 
 pub(super) fn proto_name(proto: Proto) -> &'static str {
     match proto {
         Proto::Tcp => "TCP",
         Proto::Udp => "UDP",
     }
+}
+
+fn key_of(port: &Port) -> PortKey {
+    PortKey {
+        number: port.number,
+        proto: port.proto,
+    }
+}
+
+/// What is said of a port that is not to be open and that the app's own rule still
+/// lets in.
+fn left_open_words() -> Div {
+    // In a narrow window it takes two lines: it is to be read as a whole.
+    div()
+        .min_w_0()
+        .text(text::CAPTION)
+        .text_color(color::DIM)
+        .child(LEFT_OPEN)
 }
 
 /// The name of the menu of a port: with its number where the name alone is of
@@ -58,6 +79,12 @@ impl ConnectionPage {
         let rows: Vec<AnyElement> = (0..count)
             .filter_map(|ix| self.port_row(now, ix, &server, window, cx))
             .collect();
+        let ports = &now.connection.ports;
+        let gone = now.connection.left_open.iter();
+        let gone = gone.filter(|key| !ports.iter().any(|port| key_of(port) == **key));
+        let gone: Vec<AnyElement> = gone
+            .map(|key| self.gone_row(now, *key, &server, cx))
+            .collect();
         card()
             .flex_none()
             .pt(size::PORTS_PAD_TOP)
@@ -86,8 +113,105 @@ impl ConnectionPage {
                     .aria_label("포트 목록")
                     .flex()
                     .flex_col()
-                    .children(rows),
+                    .children(rows)
+                    .children(gone),
             )
+            .into_any_element()
+    }
+
+    /// Has the app's own rule for a port taken away: none while a server listens
+    /// there. `name` is what the port is called.
+    fn close_button(
+        &self,
+        now: &Now<'_>,
+        key: PortKey,
+        name: &str,
+        server: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let asked = now.connection.asked.clone()?;
+        // It would cut off who is there now.
+        if now.connection.left_in_use.contains(&key) {
+            return None;
+        }
+        let model = self.model.read(cx);
+        let (closing, any) = (model.reach_closing(server, key), model.reach_any_allowing());
+        let id = format!("reach-close-{}-{}", key.number, proto_name(key.proto));
+        let server = server.to_string();
+        let close = button(SharedString::from(id), "닫기", BtnStyle::Secondary)
+            .name(format!("{name} 닫기"))
+            .compact()
+            .disabled(any)
+            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                let (owner, asked) = (win::own_window(), asked.clone());
+                page.model.update(cx, |model, cx| {
+                    model.close_in_firewall(&server, asked, key, owner, cx);
+                });
+            }));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(size::CHIP_GAP)
+                .children(closing.then(|| turning("reach-closing", ASKED)))
+                .child(close)
+                .into_any_element(),
+        )
+    }
+
+    /// The line of a port that was taken out of the list while the app's own rule
+    /// lets it in still.
+    fn gone_row(
+        &self,
+        now: &Now<'_>,
+        key: PortKey,
+        server: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let proto = proto_name(key.proto);
+        let name = format!("{} {proto}", key.number);
+        let close = self.close_button(now, key, &name, server, cx);
+        div()
+            .id(SharedString::from(format!("reach-gone-{name}")))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(SharedString::from(name))
+            .aria_description(LEFT_OPEN)
+            .flex()
+            .items_center()
+            .gap(size::PORT_COLUMNS)
+            .min_h(size::PORT_ROW)
+            .pl(size::PORTS_HEAD_PAD)
+            .pr(size::PORTS_PAD)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(size::PORT_COLUMNS)
+                    .child(left_open_words().flex_1())
+                    .children(close),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(size::PORT_NUMBER)
+                    .tabular()
+                    .child(key.number.to_string()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(size::PORT_PROTO)
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(proto),
+            )
+            // Where the other lines have their state and their menu.
+            .child(div().flex_none().w(size::PORT_STATE))
+            .child(div().flex_none().w(size::ICON_BUTTON_SMALL))
             .into_any_element()
     }
 
@@ -104,9 +228,12 @@ impl ConnectionPage {
         let said = now.port_said(ix);
         let number = port.number.to_string();
         let proto = proto_name(port.proto);
+        let key = key_of(port);
+        let left_open = !port.open && now.connection.left_open.contains(&key);
         let described = [number.as_str(), proto]
             .into_iter()
             .chain(said.as_ref().map(|(said, _)| said.as_str()))
+            .chain(left_open.then_some(LEFT_OPEN))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -136,6 +263,9 @@ impl ConnectionPage {
         });
 
         let off = !port.open;
+        let close = left_open
+            .then(|| self.close_button(now, key, &port.name, server, cx))
+            .flatten();
         let row = div()
             .id(("reach-port", ix))
             .test_support()
@@ -152,12 +282,25 @@ impl ConnectionPage {
             .hover(|row| row.bg(color::RAIL))
             .child(
                 div()
+                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text(text::LABEL)
-                    .when(off, |this| this.opacity(tokens::OFF_OPACITY))
-                    .child(port.name.clone()),
+                    .items_center()
+                    .gap(size::PORT_COLUMNS)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text(text::LABEL)
+                                    .when(off, |this| this.opacity(tokens::OFF_OPACITY))
+                                    .child(port.name.clone()),
+                            )
+                            .children(left_open.then(left_open_words)),
+                    )
+                    .children(close),
             )
             .child(
                 div()
@@ -204,10 +347,7 @@ impl ConnectionPage {
             at.right() - size::CONTEXT_MENU,
             at.bottom() + size::CONTENT_MENU_GAP,
         );
-        let key = PortKey {
-            number: port.number,
-            proto: port.proto,
-        };
+        let key = key_of(port);
         let entry = if port.open {
             let (model, server) = (self.model.clone(), server.to_string());
             menu_entry(

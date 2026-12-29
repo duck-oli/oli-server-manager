@@ -17,7 +17,7 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    reach::{News, NotAllowed},
+    reach::{News, NotAllowed, PortKey, firewall::Asked},
     run::RunState,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -54,8 +54,9 @@ pub enum ReachDemo {
 pub(crate) enum Told {
     /// The user said no to Windows.
     Cancelled,
-    /// A rule blocks the Java, which was not seen before the user pressed.
-    RuleBlocks,
+    /// A rule blocks the Java, which was not seen before the user pressed. With what
+    /// they were asked about.
+    RuleBlocks(Asked),
 }
 
 /// A check that is under way.
@@ -80,6 +81,8 @@ pub(super) struct ReachState {
     waiting: HashMap<String, Waiting>,
     /// The server for which Windows asks the user now. One at a time.
     allowing: Option<String>,
+    /// The same, for a port that a rule of the app is to let in no more.
+    closing: Option<(String, PortKey)>,
     /// The servers whose ports are looked at before they are started.
     looking: HashSet<String>,
     /// Counts what was changed of what is shown.
@@ -270,7 +273,13 @@ impl AppModel {
 
     /// Whether Windows asks the user for any server now.
     pub(crate) fn reach_any_allowing(&self) -> bool {
-        self.reach.allowing.is_some()
+        self.reach.allowing.is_some() || self.reach.closing.is_some()
+    }
+
+    /// Whether Windows asks the user about closing this port of the server now.
+    pub(crate) fn reach_closing(&self, server: &str, port: PortKey) -> bool {
+        let closing = self.reach.closing.as_ref();
+        closing.is_some_and(|(of, closes)| of == server && *closes == port)
     }
 
     /// The page of the connection saw another address at home, or another one
@@ -449,19 +458,23 @@ impl AppModel {
         cx.notify();
     }
 
-    /// Has Windows asked for the rules. A press while it asks does nothing.
+    /// Has Windows asked for the rules, for just what the user was `asked` about. A
+    /// press while it asks does nothing.
     pub(crate) fn allow_in_firewall(
         &mut self,
         server: &str,
+        asked: Asked,
         over_block: bool,
         owner: Option<isize>,
         cx: &mut Context<Self>,
     ) {
-        if self.reach.allowing.is_some() {
+        if self.reach_any_allowing() {
             return;
         }
         self.reach.allowing = Some(server.to_string());
-        let allowed = self.backend.allow_in_firewall(server, over_block, owner);
+        let allowed = self
+            .backend
+            .allow_in_firewall(server, asked.clone(), over_block, owner);
         let server = server.to_string();
         cx.spawn(async move |this, cx| {
             let allowed = allowed.await;
@@ -469,10 +482,11 @@ impl AppModel {
                 model.reach.allowing = None;
                 model.reach.changes += 1;
                 match allowed {
-                    Ok(()) => {}
+                    // What changed meanwhile is shown, and can be asked for again.
+                    Ok(()) | Err(Error::Firewall(NotAllowed::Changed)) => {}
                     Err(Error::Cancelled) => model.reach.told = Some((server, Told::Cancelled)),
                     Err(Error::Firewall(NotAllowed::ThisJava)) if !over_block => {
-                        model.reach.told = Some((server, Told::RuleBlocks));
+                        model.reach.told = Some((server, Told::RuleBlocks(asked)));
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -481,6 +495,45 @@ impl AppModel {
                             "cannot allow through the firewall"
                         );
                         model.fail("허용하지 못했습니다", vec![explain(&error)], cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Has Windows asked for the app's own rule for this port to go. A no changes
+    /// nothing, and nothing is said of it.
+    pub(crate) fn close_in_firewall(
+        &mut self,
+        server: &str,
+        asked: Asked,
+        port: PortKey,
+        owner: Option<isize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reach_any_allowing() {
+            return;
+        }
+        self.reach.closing = Some((server.to_string(), port));
+        let closed = self.backend.close_in_firewall(server, asked, port, owner);
+        let server = server.to_string();
+        cx.spawn(async move |this, cx| {
+            let closed = closed.await;
+            let _ = this.update(cx, |model, cx| {
+                model.reach.closing = None;
+                model.reach.changes += 1;
+                match closed {
+                    Ok(()) | Err(Error::Cancelled | Error::Firewall(NotAllowed::Changed)) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            server = %server,
+                            kind = kind_of(&error),
+                            "cannot take a rule of the firewall away"
+                        );
+                        model.fail("닫지 못했습니다", vec![explain(&error)], cx);
                     }
                 }
                 cx.notify();

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use mcsm_core::store::{read_up_to, write_atomic, write_atomic_if};
+use mcsm_core::store::{read_up_to, write_atomic, write_atomic_unheld};
 use serde_json::{Map, Value, json};
 use windows_sys::Win32::System::SystemInformation::GetSystemTime;
 
@@ -262,7 +262,7 @@ impl Official {
         folders: &[String],
     ) -> Result<bool> {
         let mut refused = None;
-        let saved = write_atomic_if(path, after, || {
+        let saved = write_atomic_unheld(path, after, || {
             refused = self.may_write(folders).err();
             if refused.is_none() && read(path, MAX_LIST)?.as_deref() == before {
                 Ok(())

@@ -35,7 +35,7 @@ use mcsm_manager::{
     AppModel, Backend as _, BrokenWhy, CloseAction, Desktop, Notification, Page, Question,
     demo::{Call, DemoBackend},
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
-    open_main_window,
+    open_main_window, open_main_window_then,
 };
 use mcsm_ui::Dot;
 
@@ -79,6 +79,33 @@ struct Run {
     backend: Rc<DemoBackend>,
     desktop: Rc<FakeDesktop>,
     model: Entity<AppModel>,
+}
+
+#[gpui_kit::test]
+fn whoever_opens_the_window_hears_of_it_once_it_is_there(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let ask = |model: &Entity<AppModel>, cx: &mut App| {
+        let (heard, of) = (heard.clone(), model.clone());
+        open_main_window_then(model, cx, move |opened, cx| {
+            let there = of.read(cx).window().is_some();
+            heard.borrow_mut().push((opened, there));
+        });
+    };
+    let model = cx.update(|cx| {
+        let desktop = Rc::new(FakeDesktop::default());
+        let model = AppModel::launch(Rc::new(DemoBackend::new()), desktop, cx);
+        ask(&model, cx);
+        // Not at once: the app is still at what asked for it.
+        assert_eq!(*heard.borrow(), []);
+        model
+    });
+    cx.run_until_parked();
+    assert_eq!(*heard.borrow(), [(true, true)]);
+    // One that is there already is brought forward.
+    cx.update(|cx| ask(&model, cx));
+    cx.run_until_parked();
+    assert_eq!(*heard.borrow(), [(true, true); 2]);
 }
 
 fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
@@ -428,6 +455,7 @@ fn every_error() -> Vec<Error> {
         Error::MissingLoader,
         Error::NoJava { major: 25 },
         Error::NotJava(path()),
+        Error::JavaTooOld { has: 17, needs: 25 },
         Error::BadName("con".into()),
         Error::NameUnkept("world/a.".into()),
         Error::NamesAlike("world/i.dat".into()),
@@ -560,6 +588,9 @@ fn every_error() -> Vec<Error> {
         Error::RightsNotTaken,
         Error::RightsNotPutBack,
         Error::RightsDeclined,
+        Error::Changing(name()),
+        Error::RunSince(name()),
+        Error::RunsElsewhere(name()),
     ]
     .into_iter()
     .chain(
@@ -671,6 +702,13 @@ fn what_is_said_about_the_rights_of_a_folder_is_the_table_of_the_design() {
         "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다. 다시 시도하거나 다른 폴더를 고르세요."
     );
     assert_ne!(said(Error::RightsDeclined), said(Error::Cancelled));
+}
+
+#[test]
+fn a_schedule_that_failed_for_rights_says_so_in_a_few_words() {
+    let said = mcsm_manager::messages::explain_run_failure;
+    assert_eq!(said("NeedsRights"), "관리자 권한 필요");
+    assert_eq!(said("NoRights"), "쓸 수 없는 폴더");
 }
 
 #[test]
@@ -1248,6 +1286,7 @@ fn a_server_that_is_left_running_stays_so_on_every_page(cx: &mut TestAppContext)
         assert!(run.disabled(cx, "다시 시작"), "{page}");
         assert!(run.has(cx, "강제로 끄기"), "{page}");
     }
+    run.click(cx, "서버 실행");
     assert!(run.disabled(cx, "목록에서 빼기"));
     assert!(run.disabled(cx, "휴지통으로 보내기"));
     run.click(cx, "현황");
@@ -1320,6 +1359,7 @@ fn nothing_is_done_to_a_server_that_is_not_known_yet(cx: &mut TestAppContext) {
     assert!(run.disabled(cx, "켜기"));
     assert!(run.disabled(cx, "다시 시작"));
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     assert!(run.disabled(cx, "목록에서 빼기"));
     assert!(run.disabled(cx, "휴지통으로 보내기"));
     run.set_state(cx, OAK, RunState::Stopped);

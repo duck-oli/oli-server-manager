@@ -24,7 +24,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{AppModel, WorldPut},
+    app::{AppModel, WAITS, Wanted, WorldPut},
     messages::{explain, explain_warning},
     shell::{Shell, line},
 };
@@ -72,6 +72,15 @@ fn amounts(done: u64, total: u64) -> String {
         format!("{:.1} / {:.1} GB", gb(done), gb(total))
     } else {
         format!("{} / {} MB", done / MB, total / MB)
+    }
+}
+
+/// What the button of a job that did not end well says: one that failed for
+/// lack of rights asks for them.
+pub(crate) fn retry_label(job: &JobView) -> &'static str {
+    match &job.state {
+        JobState::Failed(error) if matches!(**error, Error::NeedsRights { .. }) => "권한 허용",
+        _ => "다시 시도",
     }
 }
 
@@ -307,6 +316,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
         .justify_between()
         .gap(size::DOWNLOAD_GAP);
     let model = shell.model().clone();
+    let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
     let element = match &job.state {
         JobState::Active => {
             let fraction = job
@@ -369,12 +379,13 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
             .child(
                 ui_button(
                     SharedString::from(format!("retry-{id}")),
-                    "다시 시도",
+                    retry_label(job),
                     BtnStyle::Secondary,
                 )
                 .small()
                 .on_raised()
-                .name(format!("{title} 다시 시도"))
+                .name(format!("{title} {}", retry_label(job)))
+                .turns(waits, WAITS)
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.retry_job(id, cx));
                 }),

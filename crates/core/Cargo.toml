@@ -28,10 +28,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 trash.workspace = true
 uuid.workspace = true
-# The rules of the firewall.
+# The rules of the firewall, and the shell of the desktop.
 windows.workspace = true
 # What a network card is, and whether it is up.
-windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_NetworkManagement_Ndis", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_NetManagement", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
 zip.workspace = true
 
 [dev-dependencies]

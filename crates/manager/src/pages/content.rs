@@ -18,8 +18,8 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, ExternalPaths,
     FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
-    WeakEntity, Window,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
+    UniformListScrollHandle, WeakEntity, Window,
     base::ElementExt as _,
     component::{WindowExt as _, dialog::DialogId},
     div, point,
@@ -38,12 +38,12 @@ use mcsm_ui::{
     focus_mark, icon_button, keyed_focus, layer_open, menu_entry, switch, tabs as tab_row, toast,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
-    with_scrollbar,
+    turning, with_scrollbar,
 };
 
 use crate::{
-    app::{AppModel, ContentDemo, Page},
-    backend::Settings,
+    app::{AppModel, ContentDemo, Page, Press, WAITS, Wanted},
+    backend::{Fut, Settings},
     messages::{Notice, explain, kind_of},
     pages::{files::pointer_is_back, object, toward},
     shell::line,
@@ -615,9 +615,12 @@ impl ContentPage {
             Said::Added { found, .. } => found.clone(),
             _ => None,
         });
-        let backend = self.model.read(cx).backend().clone();
+        let made = self.asking_rights(&server, cx, {
+            let (backend, of) = (self.model.read(cx).backend().clone(), server.clone());
+            move || backend.change_content(&of, edits.clone())
+        });
         cx.spawn_in(window, async move |page, cx| {
-            let made = backend.change_content(&server, edits).await;
+            let (made, _press) = made.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 match made {
@@ -625,6 +628,8 @@ impl ContentPage {
                         page.put_from_web(&from, cx);
                         page.done(server, done, said, from, window, cx);
                     }
+                    // Pressed while Windows was asked about something else.
+                    Err(mcsm_core::Error::Cancelled) => {}
                     Err(error) => {
                         let title = match said {
                             Said::Updated(..) => "업데이트하지 못했습니다",
@@ -640,6 +645,19 @@ impl ContentPage {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Has `work` done on the contents of `server`, and Windows asked first
+    /// where it takes rights for a folder.
+    fn asking_rights<T: 'static>(
+        &self,
+        server: &str,
+        cx: &mut Context<Self>,
+        work: impl Fn() -> Fut<mcsm_core::Result<T>> + 'static,
+    ) -> Task<(mcsm_core::Result<T>, Press)> {
+        let wanted = Wanted::Content(server.to_string());
+        self.model
+            .update(cx, |model, cx| model.with_rights(wanted, work, cx))
     }
 
     /// Tells what did not work, by the name of its server if another one is in
@@ -727,14 +745,17 @@ impl ContentPage {
         let server = server.to_string();
         self.busy.insert(server.clone(), Vec::new());
         self.working_on(None);
-        let backend = self.model.read(cx).backend().clone();
-        let taken = backend.take_back_content(&server, change);
+        let taken = self.asking_rights(&server, cx, {
+            let (backend, of) = (self.model.read(cx).backend().clone(), server.clone());
+            move || backend.take_back_content(&of, change.clone())
+        });
         cx.spawn_in(window, async move |page, cx| {
-            let taken = taken.await;
+            let (taken, _press) = taken.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 match taken {
                     Ok(_) => page.give_back_to_web(&from, cx),
+                    Err(mcsm_core::Error::Cancelled) => {}
                     Err(error) => page.fail(&server, "되돌리지 못했습니다", &error, cx),
                 }
                 page.load(window, cx);
@@ -1116,7 +1137,10 @@ impl ContentPage {
         let running = matches!(view.state, RunState::Running { .. });
         let restart = running.then(|| {
             let (model, server) = (self.model.clone(), self.server.clone());
+            let asked = Wanted::Restart(server.clone().unwrap_or_default());
+            let waits = self.model.read(cx).asks_rights(&asked);
             button("content-restart", "다시 시작", BtnStyle::Secondary)
+                .turns(waits, WAITS)
                 .name("다시 시작해 적용")
                 .icon(IconName::RotateCw)
                 .compact()
@@ -1191,6 +1215,8 @@ impl ContentPage {
             Tab::Worlds => "월드 넣기",
             _ => "파일 넣기",
         };
+        let asked = Wanted::Content(self.server.clone().unwrap_or_default());
+        let waits = self.model.read(cx).asks_rights(&asked);
         let put = button("content-put", put, BtnStyle::Secondary)
             .icon(IconName::Upload)
             .disabled(self.busy().is_some())
@@ -1216,6 +1242,8 @@ impl ContentPage {
             .min_h(size::CONTROL)
             .mb(size::CONTENT_TABS_BELOW)
             .child(div().flex_1().min_w_0().child(row))
+            // What was pressed for waits while Windows is asked.
+            .children(waits.then(|| turning("content-waits", WAITS)))
             .child(put)
             .children(find)
     }

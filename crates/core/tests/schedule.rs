@@ -372,7 +372,7 @@ impl Hands for FakeHands {
         over.push((id.to_string(), now.is_off()));
     }
 
-    async fn ask_before_stop(&self, id: &str) -> Result<()> {
+    async fn ask_before_stop(&self, id: &str, _: Cause) -> Result<()> {
         self.asked.lock().unwrap().push(id.to_string());
         match self.no_rights.lock().unwrap().contains(id) {
             false => Ok(()),

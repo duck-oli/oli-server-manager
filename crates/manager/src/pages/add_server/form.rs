@@ -16,7 +16,7 @@ use mcsm_core::{
     import::{Folder, Found, ImportRequest, Seen},
     install::InstallRequest,
     jobs::JobView,
-    model::{ArclightLoader, JavaChoice, LaunchSpec, ServerConfig, ServerKind},
+    model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind},
     provider::{Build, default_build},
 };
 
@@ -330,6 +330,8 @@ pub struct AddForm {
     /// How often each form, by [`Mode`], started anew: what was asked for it
     /// before does not count any more.
     resets: [u64; 2],
+    /// How often the folder of a new server was chosen.
+    parents: u64,
     /// The Java whose version is being asked.
     java_pending: Option<Ticket>,
     /// In MB, once Windows was asked.
@@ -352,6 +354,9 @@ pub struct AddForm {
     /// The folder, by `looked`, that is being listed again.
     relisting: Option<u64>,
     pub relist_failed: Option<Notice>,
+    /// What was said of the folder when it was pressed for and could not be
+    /// used for lack of rights, by mode.
+    refused: [Option<Notice>; 2],
     /// The folder was another one than was shown, and was looked into anew.
     pub folder_changed: bool,
     /// A dialog of Windows did not open, for that form.
@@ -398,6 +403,7 @@ impl AddForm {
             looked: 0,
             turns: [0; 4],
             resets: [0; 2],
+            parents: 0,
             java_pending: None,
             memory_total: None,
             parent_seen: None,
@@ -410,6 +416,7 @@ impl AddForm {
             tried: false,
             relisting: None,
             relist_failed: None,
+            refused: [None, None],
             folder_changed: false,
             picker_errors: [false; 2],
             records: HashMap::new(),
@@ -574,6 +581,17 @@ impl AddForm {
         }
     }
 
+    /// The version the chosen Java of this PC says and the one the server needs,
+    /// if it is too old for that. No new server is made then. What a folder needs
+    /// is only inferred, so there it is said and no more.
+    pub fn java_too_old(&self) -> Option<(u32, u32)> {
+        let java = self.java();
+        let own = matches!(java.choice, JavaChoice::Custom { .. });
+        java.major
+            .zip(self.java_needed())
+            .filter(|(has, needs)| own && has < needs)
+    }
+
     /// Whether a chosen Java has not said its version yet.
     pub fn java_checking(&self) -> bool {
         self.java_pending
@@ -639,7 +657,8 @@ impl AddForm {
         let can_make = self.game().is_some()
             && self.memory().is_some()
             && !builds.as_ref().is_some_and(Vec::is_empty)
-            && !self.java_checking();
+            && !self.java_checking()
+            && self.java_too_old().is_none();
         let request = if can_make {
             self.install_request(build.as_ref(), parent.clone())
         } else {
@@ -963,6 +982,7 @@ impl AddForm {
     /// said of it.
     fn reset(&mut self, mode: Mode) {
         self.resets[mode as usize] += 1;
+        self.refused[mode as usize] = None;
         self.java_errors[mode as usize] = None;
         self.picker_errors[mode as usize] = false;
         match mode {
@@ -1036,6 +1056,8 @@ impl AddForm {
     /// is not kept, so that a change of the settings still counts.
     pub fn set_parent(&mut self, parent: PathBuf, default: Option<&Path>, cx: &mut Context<Self>) {
         self.settled(Field::Parent);
+        self.parents += 1;
+        self.refused[Mode::New as usize] = None;
         self.new.parent = Some(parent).filter(|parent| Some(parent.as_path()) != default);
         // Looked at again also if it is the same: it may have changed.
         self.parent_seen = None;
@@ -1058,6 +1080,7 @@ impl AddForm {
         });
         self.jar_outside = false;
         self.relist_failed = None;
+        self.refused[Mode::Existing as usize] = None;
         self.folder_changed = false;
         self.picker_errors[Mode::Existing as usize] = false;
         self.java_errors[Mode::Existing as usize] = None;
@@ -1117,59 +1140,89 @@ impl AddForm {
         cx.notify();
     }
 
-    /// Lists a folder that keeps what it was added with before, as it was shown.
-    pub fn relist(&mut self, cx: &mut Context<Self>) {
-        let Some(chosen) = &self.folder else {
-            return;
+    /// Which folder the form of `mode` is about: another number once another
+    /// is chosen, or the form has started anew.
+    pub(crate) fn choice(&self, mode: Mode) -> (u64, u64) {
+        let chosen = match mode {
+            Mode::New => self.parents,
+            Mode::Existing => self.looked,
         };
+        (self.resets[mode as usize], chosen)
+    }
+
+    /// Why the press for the folder of `mode` did nothing, if for lack of
+    /// rights.
+    pub(crate) fn refused(&self, mode: Mode) -> Option<&Notice> {
+        self.refused[mode as usize].as_ref()
+    }
+
+    pub(crate) fn set_refused(
+        &mut self,
+        mode: Mode,
+        refused: Option<Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        self.refused[mode as usize] = refused;
+        cx.notify();
+    }
+
+    /// The folder that [다시 추가] is about, as it was shown, and the look it is
+    /// of: the folder is being listed from now on. `None` if there is none to
+    /// list or it is being listed already.
+    pub(crate) fn begin_relist(&mut self, cx: &mut Context<Self>) -> Option<(PathBuf, Seen, u64)> {
+        let chosen = self.folder.as_ref()?;
         let Look::Saved(saved) = &chosen.look else {
-            return;
+            return None;
         };
         if self.relisting() {
-            return;
+            return None;
         }
         let (dir, seen) = (chosen.dir.clone(), saved.0.clone());
-        let looked = self.looked;
-        let listed = self.backend.relist(dir.clone(), seen);
-        self.relisting = Some(looked);
+        self.relisting = Some(self.looked);
         self.relist_failed = None;
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let listed = listed.await;
-            let _ = this.update(cx, |form, cx| {
-                if form.relisting == Some(looked) {
-                    form.relisting = None;
+        Some((dir, seen, self.looked))
+    }
+
+    /// What came of listing the folder `dir`, asked for at the look `looked`.
+    pub(crate) fn relisted(
+        &mut self,
+        looked: u64,
+        dir: PathBuf,
+        listed: mcsm_core::Result<Server>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.relisting == Some(looked) {
+            self.relisting = None;
+        }
+        // The user may have gone on to another folder.
+        let still = self.looked == looked;
+        match listed {
+            Ok(server) => {
+                let show = still && self.mode == Mode::Existing;
+                if still {
+                    self.folder = None;
+                    self.reset(Mode::Existing);
                 }
-                // The user may have gone on to another folder.
-                let still = form.looked == looked;
-                match listed {
-                    Ok(server) => {
-                        let show = still && form.mode == Mode::Existing;
-                        if still {
-                            form.folder = None;
-                            form.reset(Mode::Existing);
-                        }
-                        cx.emit(Listed {
-                            id: server.config.id,
-                            show,
-                        });
-                    }
-                    Err(error) => {
-                        tracing::warn!(kind = kind_of(&error), "cannot list a folder again");
-                        let changed =
-                            matches!(error, Error::Changed { .. } | Error::ChangedOnDisk(_));
-                        if still && changed {
-                            form.look_into(dir, cx);
-                            form.folder_changed = true;
-                        } else if still {
-                            form.relist_failed = Some(explain(&error));
-                        }
-                    }
+                cx.emit(Listed {
+                    id: server.config.id,
+                    show,
+                });
+            }
+            // Pressed while Windows was asked about something else.
+            Err(Error::Cancelled) => {}
+            Err(error) => {
+                tracing::warn!(kind = kind_of(&error), "cannot list a folder again");
+                let changed = matches!(error, Error::Changed { .. } | Error::ChangedOnDisk(_));
+                if still && changed {
+                    self.look_into(dir, cx);
+                    self.folder_changed = true;
+                } else if still {
+                    self.relist_failed = Some(explain(&error));
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+        }
+        cx.notify();
     }
 
     /// A dialog of Windows did not open.

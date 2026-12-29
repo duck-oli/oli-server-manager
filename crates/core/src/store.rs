@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Deref;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -14,16 +15,18 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
+use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Storage::FileSystem::DELETE;
 
 use crate::backup::place::BackupFolders;
 use crate::core_change::forget_undo;
 use crate::exchange::is_unfinished;
 use crate::files::{
     STAGE_PREFIX, ServerFiles,
-    handles::{Identity, identity},
+    handles::{Identity, id_of, identity, open_unwritable},
     pin, runs_elsewhere,
 };
-use crate::http::long_path;
+use crate::http::{handle, long_path};
 use crate::import::Seen;
 use crate::install::{HOLDER, forget_core};
 use crate::model::{JavaVendor, Server, ServerConfig};
@@ -143,6 +146,9 @@ pub struct AppSettings {
     /// Whether the address friends use is looked at when a server is started.
     #[serde(default = "yes")]
     pub look_at_address: bool,
+    /// Whether the PC is kept from going to sleep while a server runs.
+    #[serde(default = "yes")]
+    pub keep_awake: bool,
 }
 
 fn yes() -> bool {
@@ -325,10 +331,15 @@ impl NewFolders {
         self.make_by(dir, |folder| std::fs::create_dir(folder))
     }
 
-    /// [`Self::make`] on the way to a folder the user chose: a folder right
-    /// below a drive is made for this user and administrators alone.
-    pub(crate) fn make_chosen(&mut self, paths: &Paths, dir: &Path) -> std::io::Result<()> {
-        self.make_by(dir, |folder| rights::make_folder(paths, folder))
+    /// [`Self::make`] for a folder the user chose, on the way to it too, each with
+    /// the rights [`rights::make_folder`] gives one of this use.
+    pub(crate) fn make_chosen(
+        &mut self,
+        paths: &Paths,
+        dir: &Path,
+        what: rights::Use,
+    ) -> std::io::Result<()> {
+        self.make_by(dir, |folder| rights::make_folder(paths, folder, what))
     }
 
     fn make_by(
@@ -407,6 +418,7 @@ impl Store {
             backups_limit_gb: None,
             asked_outside: false,
             look_at_address: true,
+            keep_awake: true,
         });
         if settings.servers_dir.as_os_str().is_empty() {
             settings.servers_dir = paths.servers.clone();
@@ -512,7 +524,7 @@ impl Store {
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
         check_not_ours(&self.paths, &dir)?;
         let mut made = NewFolders::default();
-        made.make_chosen(&self.paths, &dir)
+        made.make_chosen(&self.paths, &dir, rights::Use::Servers)
             .map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
@@ -527,7 +539,7 @@ impl Store {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(io_error(&file)(error)),
         };
-        write_atomic_if(&file, &to_json(&file, config)?, absent)?;
+        write_atomic_if(&file, Expected::Nothing, &to_json(&file, config)?, absent)?;
         let mut entries = state.entries.clone();
         entries.push(Entry {
             id: config.id.clone(),
@@ -650,7 +662,8 @@ impl Store {
             written.insert("id".to_string(), id.into());
             let after = config_bytes(&file, &written)?;
             let staged = stage_id(&file, &after)?;
-            persist_if(staged, &file, || still(&before)).map_err(io_error(&file))??;
+            persist_unchanged(staged, &file, Expected::File, || still(&before))
+                .map_err(io_error(&file))??;
             let after = with_new_id.insert(after);
             self.adopt_unless(&dir, || still(after))
         })();
@@ -662,7 +675,7 @@ impl Store {
             })
             .inspect_err(|_| {
                 if let Some(after) = &with_new_id
-                    && write_atomic_if(&file, &before, || still(after)).is_err()
+                    && write_atomic_if(&file, Expected::File, &before, || still(after)).is_err()
                 {
                     tracing::warn!(file = SERVER_FILE, "cannot take back the new id");
                 }
@@ -1402,7 +1415,8 @@ fn edit_server_json(
         if !edit(&mut written)? {
             return Ok(());
         }
-        let saved = write_atomic_if(path, &config_bytes(path, &written)?, || {
+        let expected = Expected::of(&before);
+        let saved = write_atomic_if(path, expected, &config_bytes(path, &written)?, || {
             if read_server_json(path)? == before {
                 Ok(())
             } else {
@@ -1442,16 +1456,168 @@ const WRITERS_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+/// What a file that is written is to find in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expected {
+    /// Whatever is there all the same is never replaced.
+    Nothing,
+    File,
+}
+
+impl Expected {
+    /// By what was read there.
+    pub(crate) fn of(before: &Option<Vec<u8>>) -> Expected {
+        match before {
+            Some(_) => Expected::File,
+            None => Expected::Nothing,
+        }
+    }
+}
+
 /// `write_atomic` that asks `check` before every try, and replaces nothing once it
-/// fails.
+/// fails. For a file that another program must be able to write to at any time: it is
+/// not held against that, as `write_atomic_if` does.
 ///
 /// The file is replaced a moment after `check` has said yes, not together with it:
 /// what someone else writes in between is lost. While the file is held by another
 /// program, or `check` fails with [`Error::InUse`] or with the error Windows gives for
 /// such a file, all of it is tried again for a while. So `check` can run many times,
 /// and an error of it does not always come back.
-pub fn write_atomic_if(path: &Path, bytes: &[u8], check: impl FnMut() -> Result<()>) -> Result<()> {
+pub fn write_atomic_unheld(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnMut() -> Result<()>,
+) -> Result<()> {
     persist_if(stage(path, bytes)?, path, check).map_err(io_error(path))?
+}
+
+/// `write_atomic` that only replaces what `check` still finds as it was, see
+/// `persist_unchanged`.
+pub(crate) fn write_atomic_if(
+    path: &Path,
+    expected: Expected,
+    bytes: &[u8],
+    check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    persist_unchanged(stage(path, bytes)?, path, expected, check).map_err(io_error(path))?
+}
+
+/// `persist_if` for a file that is only replaced while `check` finds it as it
+/// was. Nobody can write to it between that look and the replacing: it is held
+/// against that from before the one until after the other, and is still the one
+/// that the path names after the look. A program that itself puts another file
+/// in its place in the instant after that is still written over. Where nothing
+/// is `expected`, nothing is ever replaced.
+///
+/// A drive that does not know how to replace a file that is held says so, and
+/// there it is `persist_if`, with an instant left between the two. That a
+/// program has the file open is never taken for that.
+pub(crate) fn persist_unchanged(
+    mut temp: NamedTempFile,
+    path: &Path,
+    expected: Expected,
+    mut check: impl FnMut() -> Result<()>,
+) -> std::io::Result<Result<()>> {
+    let target = long_path(path)?;
+    let start = Instant::now();
+    loop {
+        let wait = start.elapsed() < PERSIST_LIMIT;
+        let held = match expected {
+            Expected::File => Some(open_unwritable(&target)),
+            Expected::Nothing => None,
+        };
+        #[cfg(test)]
+        at_save::tell(At::Held, path);
+        // Also asked while it cannot be held: what has changed is told at once.
+        match check() {
+            Ok(()) => {
+                #[cfg(test)]
+                at_save::tell(At::Compared, path);
+                let put = match held {
+                    Some(Ok(held)) => match replace_held(&temp, &held, &target) {
+                        Err(error) if handle::is_unknown(&error) => {
+                            drop(held);
+                            return persist_from(start, temp, path, check);
+                        }
+                        put => put,
+                    },
+                    Some(Err(error)) if error.kind() == ErrorKind::NotFound => Err(look_anew()),
+                    Some(Err(error)) => Err(error),
+                    None => match put_new(&temp, &target) {
+                        Err(error) if handle::is_unknown(&error) => {
+                            match temp.persist_noclobber(&target) {
+                                Ok(_) => return Ok(Ok(())),
+                                Err(failed) => {
+                                    temp = failed.file;
+                                    Err(failed.error)
+                                }
+                            }
+                        }
+                        put => put,
+                    },
+                };
+                match put {
+                    Ok(()) => return Ok(Ok(())),
+                    // Something has come there: `check` is to say what of it.
+                    Err(error) if wait && error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) if wait && is_held(&error) => {}
+                    // As Windows says it of replacing by the path.
+                    Err(error) if is_held(&error) => return Err(look_anew()),
+                    Err(error) => return Err(error),
+                }
+                #[cfg(test)]
+                at_save::tell(At::Blocked, path);
+            }
+            // It cannot even be looked at for now.
+            Err(Error::InUse { .. }) if wait => drop(held),
+            Err(Error::Io { source, .. }) if wait && is_held(&source) => drop(held),
+            Err(error) => return Ok(Err(error)),
+        }
+        std::thread::sleep(PERSIST_POLL);
+    }
+}
+
+/// That a file cannot be replaced for now: one of `is_held`.
+fn look_anew() -> std::io::Error {
+    std::io::Error::from_raw_os_error(ACCESS_DENIED)
+}
+
+/// Puts `temp` in the place of the file `held`, unless another one is at
+/// `target` by now: what was looked at by the path can be one that came there
+/// since. Only what the renaming itself says is told as an error of the drive.
+fn replace_held(temp: &NamedTempFile, held: &File, target: &Path) -> std::io::Result<()> {
+    if names_another(held, target) {
+        return Err(look_anew());
+    }
+    #[cfg(test)]
+    at_save::on_this_drive()?;
+    handle::rename_over_open(temp.as_file(), target)
+}
+
+/// Whether `target` is known to name nothing or another file than `held`. Where
+/// that cannot be asked it is not known.
+fn names_another(held: &File, target: &Path) -> bool {
+    let id = id_of(held);
+    #[cfg(test)]
+    let id = at_save::answers(0).and(id);
+    let Ok(held) = id else {
+        return false;
+    };
+    let there = identity(target);
+    #[cfg(test)]
+    let there = at_save::answers(1).map_err(io_error(target)).and(there);
+    match there {
+        Ok(there) => there != held,
+        Err(Error::Io { source, .. }) => source.kind() == ErrorKind::NotFound,
+        Err(_) => false,
+    }
+}
+
+/// Puts `temp` where nothing is.
+fn put_new(temp: &NamedTempFile, target: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    at_save::on_this_drive()?;
+    handle::rename_new(temp.as_file(), target)
 }
 
 /// Puts a file made by `stage` in the place of `path`. While another program has
@@ -1461,26 +1627,41 @@ pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
     persist_if(temp, path, || Ok(()))?.map_err(std::io::Error::other)
 }
 
-/// `persist` for a caller that only replaces what is still as it saw it: `check`
-/// is asked before every try, so that what is written while this waits is not
-/// lost. The outer error is that of replacing, the inner one that of `check`,
-/// after which nothing is replaced.
+/// `persist` that asks `check` before every try, such as whether it is still
+/// wanted. What is written between that and the replacing is lost: see
+/// `persist_unchanged`. The outer error is that of replacing, the inner one that
+/// of `check`, after which nothing is replaced.
 pub(crate) fn persist_if(
+    temp: NamedTempFile,
+    path: &Path,
+    check: impl FnMut() -> Result<()>,
+) -> std::io::Result<Result<()>> {
+    persist_from(Instant::now(), temp, path, check)
+}
+
+/// `persist_if` that has been waiting since `start`.
+fn persist_from(
+    start: Instant,
     mut temp: NamedTempFile,
     path: &Path,
     mut check: impl FnMut() -> Result<()>,
 ) -> std::io::Result<Result<()>> {
     // `tempfile` gives Windows the path as it is, however long.
     let target = long_path(path)?;
-    let start = Instant::now();
     loop {
         let wait = start.elapsed() < PERSIST_LIMIT;
         match check() {
-            Ok(()) => match temp.persist(&target) {
-                Ok(_) => return Ok(Ok(())),
-                Err(failed) if wait && is_held(&failed.error) => temp = failed.file,
-                Err(failed) => return Err(failed.error),
-            },
+            Ok(()) => {
+                #[cfg(test)]
+                at_save::tell(At::Compared, path);
+                match temp.persist(&target) {
+                    Ok(_) => return Ok(Ok(())),
+                    Err(failed) if wait && is_held(&failed.error) => temp = failed.file,
+                    Err(failed) => return Err(failed.error),
+                }
+                #[cfg(test)]
+                at_save::tell(At::Blocked, path);
+            }
             // It cannot even be looked at for now.
             Err(Error::InUse { .. }) if wait => {}
             Err(Error::Io { source, .. }) if wait && is_held(&source) => {}
@@ -1490,14 +1671,16 @@ pub(crate) fn persist_if(
     }
 }
 
+const ACCESS_DENIED: i32 = 5;
+
 /// Whether an error is what Windows says while another program has a file open:
 /// access denied, or a sharing or lock violation.
 fn is_held(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    matches!(error.raw_os_error(), Some(ACCESS_DENIED | 32 | 33))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, ready to be persisted
-/// over it. Dropping the temporary file removes it.
+/// over it, also through its handle. Dropping the temporary file removes it.
 pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     let failed = io_error(path);
     let folder = match path.parent() {
@@ -1505,8 +1688,16 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
         _ => Path::new("."),
     };
     let folder = long_path(folder).map_err(failed)?;
-    let mut temp = NamedTempFile::new_in(folder).map_err(failed)?;
-    temp.write_all(bytes).map_err(failed)?;
+    let mut temp = tempfile::Builder::new()
+        .make_in(folder, |temp| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .access_mode(GENERIC_WRITE | DELETE)
+                .open(temp)
+        })
+        .map_err(failed)?;
+    temp.as_file_mut().write_all(bytes).map_err(failed)?;
     temp.as_file().sync_all().map_err(failed)?;
     Ok(temp)
 }
@@ -1681,6 +1872,98 @@ pub(crate) fn folder_key(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Lets a test do something at a certain moment of the saves on its thread, where
+/// a wait could only guess it.
+#[cfg(test)]
+pub(crate) mod at_save {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        /// The file is held, if it is there, and is looked at next.
+        Held,
+        /// The file was found as it was, and is replaced or removed next.
+        Compared,
+        /// It could not be replaced, and is looked at again next.
+        Blocked,
+    }
+
+    type Act = Box<dyn FnMut(At, &Path)>;
+
+    thread_local! {
+        static ACT: RefCell<Option<Act>> = const { RefCell::new(None) };
+        /// Whether no drive can replace a file that is open.
+        pub(crate) static PLAIN_DRIVE: Cell<bool> = const { Cell::new(false) };
+        /// Whether it cannot be asked which file is held, and which one the path
+        /// names.
+        pub(crate) static NO_ANSWER: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    }
+
+    /// Fails as the calls do that a plain drive does not know.
+    pub(super) fn on_this_drive() -> std::io::Result<()> {
+        known(!PLAIN_DRIVE.get())
+    }
+
+    /// Fails if the question that is the `nth` of `NO_ANSWER` has none.
+    pub(super) fn answers(nth: usize) -> std::io::Result<()> {
+        known(!NO_ANSWER.get()[nth])
+    }
+
+    fn known(is_known: bool) -> std::io::Result<()> {
+        const INVALID_PARAMETER: i32 = 87;
+        match is_known {
+            true => Ok(()),
+            false => Err(std::io::Error::from_raw_os_error(INVALID_PARAMETER)),
+        }
+    }
+
+    /// Until this is dropped it is done.
+    pub(crate) struct Doing;
+
+    impl Drop for Doing {
+        fn drop(&mut self) {
+            ACT.set(None);
+        }
+    }
+
+    pub(crate) fn act(act: impl FnMut(At, &Path) + 'static) -> Doing {
+        ACT.set(Some(Box::new(act)));
+        Doing
+    }
+
+    /// Does `act` once, the first time a save of `file` is at `at`. What it gives
+    /// tells whether that was so.
+    pub(crate) fn once(
+        at: At,
+        file: &Path,
+        act: impl FnOnce() + 'static,
+    ) -> (Doing, std::rc::Rc<Cell<bool>>) {
+        let done = std::rc::Rc::new(Cell::new(false));
+        let (file, told, mut first) = (file.to_path_buf(), done.clone(), Some(act));
+        let doing = self::act(move |now, path| {
+            if now == at
+                && path == file
+                && let Some(act) = first.take()
+            {
+                act();
+                told.set(true);
+            }
+        });
+        (doing, done)
+    }
+
+    pub(crate) fn tell(at: At, path: &Path) {
+        // Taken out meanwhile, as it may save something itself.
+        if let Some(mut act) = ACT.take() {
+            act(at, path);
+            ACT.set(Some(act));
+        }
+    }
+}
+#[cfg(test)]
+use at_save::At;
+
 #[cfg(test)]
 pub(crate) fn write_while_save_waits(file: &Path, newer: Vec<u8>) -> std::thread::JoinHandle<()> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1732,7 +2015,11 @@ mod tests {
     fn resolved(tmp: &TempDir) -> PathBuf {
         let full = std::fs::canonicalize(tmp.path()).unwrap();
         let text = full.to_str().unwrap();
-        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+        // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+        PathBuf::from(
+            text.replacen(r"\\?\UNC\", r"\\", 1)
+                .trim_start_matches(r"\\?\"),
+        )
     }
 
     /// Makes every write of the server list fail until the returned closure runs.
@@ -2039,6 +2326,26 @@ mod tests {
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings(), settings);
         assert_eq!(Store::open(&paths).unwrap().settings(), settings);
+    }
+
+    #[test]
+    fn the_pc_is_kept_awake_unless_that_was_switched_off() {
+        let (_tmp, paths) = sandbox();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::write(paths.state.join(SETTINGS_FILE), "{}").unwrap();
+        let store = Store::open(&paths).unwrap();
+        let mut settings = store.settings();
+        assert!(settings.keep_awake, "a file of before has no such entry");
+
+        settings.keep_awake = false;
+        store.save_settings(&settings).unwrap();
+        assert!(!Store::open(&paths).unwrap().settings().keep_awake);
+
+        std::fs::remove_file(paths.state.join(SETTINGS_FILE)).unwrap();
+        assert!(
+            Store::open(&paths).unwrap().settings().keep_awake,
+            "no file yet"
+        );
     }
 
     #[test]
@@ -3328,5 +3635,222 @@ mod tests {
         assert_eq!(asked, 3);
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Saves "new" over `file` as long as that holds `before`.
+    fn save_over(file: &Path, before: Option<&[u8]>) -> Result<()> {
+        let expected = match before {
+            Some(_) => Expected::File,
+            None => Expected::Nothing,
+        };
+        write_atomic_if(file, expected, b"new", || {
+            match found(file, read_up_to(file, 100))?.as_deref() == before {
+                true => Ok(()),
+                false => Err(Error::ChangedOnDisk(file.to_path_buf())),
+            }
+        })
+    }
+
+    #[test]
+    fn nobody_writes_between_the_last_look_at_a_file_and_its_replacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.json");
+        std::fs::write(&file, "old").unwrap();
+        let theirs = file.clone();
+        let (_doing, done) = at_save::once(At::Compared, &file, move || {
+            let written = std::fs::write(&theirs, "theirs");
+            assert!(written.is_err(), "it was written and is lost");
+        });
+
+        save_over(&file, Some(b"old")).unwrap();
+
+        assert!(done.get());
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_that_comes_after_the_last_look_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.json");
+        let theirs = file.clone();
+        let (_doing, done) = at_save::once(At::Compared, &file, move || {
+            std::fs::write(&theirs, "theirs").unwrap();
+        });
+
+        let saved = save_over(&file, None);
+
+        assert!(done.get());
+        assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_that_another_one_took_the_place_of_is_looked_at_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.json");
+        let other = dir.path().join("other");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::write(&other, "old").unwrap();
+        let mut steps = 0;
+        let _doing = at_save::act(move |at, path| {
+            match at {
+                // An editor puts its own file there, with the same bytes.
+                At::Held if steps == 0 => std::fs::rename(&other, path).unwrap(),
+                // Nobody keeps it from writing to that one.
+                At::Compared if steps == 1 => std::fs::write(path, "theirs").unwrap(),
+                _ => {}
+            }
+            steps += 1;
+        });
+
+        let saved = save_over(&file, Some(b"old"));
+
+        assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn where_nothing_is_expected_nothing_is_replaced_on_any_drive() {
+        for plain in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("server.json");
+            // There for a moment, and gone when it is looked at.
+            std::fs::write(&file, "gone").unwrap();
+            let mut steps = 0;
+            let doing = at_save::act(move |at, path| {
+                match at {
+                    At::Held if steps == 0 => std::fs::remove_file(path).unwrap(),
+                    At::Compared if steps == 1 => std::fs::write(path, "theirs").unwrap(),
+                    _ => {}
+                }
+                steps += 1;
+            });
+
+            at_save::PLAIN_DRIVE.set(plain);
+            let saved = save_over(&file, None);
+            at_save::PLAIN_DRIVE.set(false);
+
+            assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{plain}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+            // And where nothing comes it is written.
+            drop(doing);
+            std::fs::remove_file(&file).unwrap();
+            at_save::PLAIN_DRIVE.set(plain);
+            let saved = save_over(&file, None);
+            at_save::PLAIN_DRIVE.set(false);
+            saved.unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn a_save_waits_no_longer_on_a_drive_that_cannot_replace_an_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.json");
+        std::fs::write(&file, "old").unwrap();
+        let mut reader = OpenOptions::new();
+        let _reader = reader.read(true).share_mode(3).open(&file).unwrap();
+        let tries = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = tries.clone();
+        let _doing = at_save::act(move |at, _| {
+            if at == At::Compared {
+                count.set(count.get() + 1);
+                // All of the time goes by before the drive is found to be one.
+                if count.get() == 1 {
+                    std::thread::sleep(PERSIST_LIMIT);
+                }
+            }
+        });
+
+        at_save::PLAIN_DRIVE.set(true);
+        let saved = save_over(&file, Some(b"old"));
+        at_save::PLAIN_DRIVE.set(false);
+
+        assert!(saved.is_err());
+        // Only one more try is left for the other way, however slow the PC is.
+        assert_eq!(tries.get(), 2);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_file_is_held_also_where_it_cannot_be_asked_which_one_it_is() {
+        for unknown in [[true, false], [false, true]] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("server.json");
+            std::fs::write(&file, "old").unwrap();
+            let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = looks.clone();
+            let _doing = at_save::act(move |at, path| {
+                if at == At::Compared {
+                    count.set(count.get() + 1);
+                    let written = std::fs::write(path, "theirs");
+                    assert!(written.is_err(), "it was written and is lost");
+                }
+            });
+
+            at_save::NO_ANSWER.set(unknown);
+            let saved = save_over(&file, Some(b"old"));
+            at_save::NO_ANSWER.set([false; 2]);
+
+            saved.unwrap();
+            // The other way would have looked once more.
+            assert_eq!(looks.get(), 1, "{unknown:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn a_file_held_for_good_is_never_replaced_and_the_error_stays_the_same() {
+        // Held by one who writes, and by one who only reads.
+        for writes in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("server.json");
+            std::fs::write(&file, "old").unwrap();
+            let mut held = std::fs::OpenOptions::new();
+            // Read and write, but no delete.
+            let held = held.read(true).write(writes).share_mode(3);
+            let held = held.open(&file).unwrap();
+            let start = Instant::now();
+
+            let saved = save_over(&file, Some(b"old"));
+
+            assert!(start.elapsed() >= PERSIST_LIMIT, "{:?}", start.elapsed());
+            assert!(
+                matches!(&saved, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied),
+                "{saved:?}"
+            );
+            drop(held);
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_drive_that_cannot_replace_an_open_file_is_still_saved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.json");
+        std::fs::write(&file, "old").unwrap();
+        at_save::PLAIN_DRIVE.set(true);
+        let saved = save_over(&file, Some(b"old"));
+        assert!(saved.is_ok(), "{saved:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+
+        // There too it is looked at again before each try.
+        let held = File::open(&file).unwrap();
+        let theirs = file.clone();
+        let (_doing, done) = at_save::once(At::Blocked, &file, move || {
+            std::fs::write(&theirs, "theirs").unwrap();
+            drop(held);
+        });
+        let saved = save_over(&file, Some(b"new"));
+        at_save::PLAIN_DRIVE.set(false);
+        assert!(done.get());
+        assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
     }
 }

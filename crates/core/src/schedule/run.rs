@@ -289,7 +289,7 @@ impl Schedules {
                 && !now.state.is_off()
                 && backs_up_before_a_start(&run.schedule.steps[index + 1..])
             {
-                let asked = self.hands.ask_before_stop(&run.server);
+                let asked = self.hands.ask_before_stop(&run.server, run.cause());
                 if let Err(error) = run.unless_stopped(asked).await? {
                     return Err(ended_by(index, &error));
                 }

@@ -1,5 +1,7 @@
 //! Puts a new version of the app in place once this one is over, and brings this
-//! one back if the new one does not come up.
+//! one back if the new one does not come up. Where it cannot be brought back, the
+//! start of the app after it tries again. It goes only once the new one has come
+//! up.
 //!
 //! The version that ends stays for a while without a window: the new one tells it
 //! through an event of Windows that it has come up. One that ends without having
@@ -24,6 +26,7 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    AppModel, autostart,
     messages::kind_of,
     single::{self, Guard, Instance},
     win::wide,
@@ -37,6 +40,9 @@ const UP_LIMIT: Duration = Duration::from_secs(120);
 const TRIAL: Duration = Duration::from_secs(40);
 const UPDATED: &str = "--updated";
 const FAILED: &str = "--update-failed";
+/// Of the new version, which did not come up and could not be taken back. It
+/// tries itself as it starts, see [`take_back_late`].
+const STUCK: &str = "--update-stuck";
 
 /// What is to be put in place once the app is over.
 #[derive(Debug, Clone)]
@@ -150,6 +156,8 @@ pub enum Became {
     Slow,
     /// This version was started again.
     TakenBack,
+    /// It did not come up, and this one could not be put back.
+    Stuck,
 }
 
 /// Puts the new version in place and starts it. Only for when this one has let
@@ -204,17 +212,84 @@ fn exchange_within(
     match became {
         Became::Up => tracing::info!(%version, "the new version is up"),
         Became::Slow => tracing::warn!(%version, "the new version says nothing"),
+        // Found out below, and said there.
+        Became::Stuck => {}
         Became::TakenBack => {
             tracing::error!(%version, "the new version did not come up and is taken back");
-            if let Err(error) = persist(|| places.undo()) {
+            // Noted first: whatever ends this process, a later start can do it.
+            if let Err(error) = places.note_undo(&of.release) {
                 let kind = kind_of(&error);
-                tracing::error!(kind, "the version before cannot be put back");
+                tracing::warn!(kind, "cannot note that a version is to be taken back");
             }
+            let back = persist(|| places.undo());
             drop(again);
-            start(places, &[FAILED]);
+            match back {
+                Ok(()) => {
+                    start(places, &[FAILED]);
+                }
+                Err(error) => {
+                    let kind = kind_of(&error);
+                    tracing::error!(kind, "the version before cannot be put back");
+                    became = Became::Stuck;
+                    // It is not told that it is the one before: it is not.
+                    start(places, &[STUCK]);
+                }
+            }
         }
     }
     became
+}
+
+/// Takes back a version that did not come up, where that could not be done then.
+/// `guard` is that of this process, which `in_tray` says was started into the
+/// tray. `None` once the one before is in place and started: this one has to end
+/// then.
+pub fn take_back_late(places: &Places, in_tray: bool, guard: Guard) -> Option<Guard> {
+    if !places.to_undo() {
+        return Some(guard);
+    }
+    match persist(|| places.undo()) {
+        Ok(()) => {
+            drop(guard);
+            start(places, back_args(in_tray));
+            None
+        }
+        Err(error) => {
+            let kind = kind_of(&error);
+            tracing::error!(kind, "the version before cannot be put back yet");
+            Some(guard)
+        }
+    }
+}
+
+/// What the version before is started with when it is brought back late.
+fn back_args(in_tray: bool) -> &'static [&'static str] {
+    if in_tray {
+        &[FAILED, autostart::TRAY]
+    } else {
+        &[FAILED]
+    }
+}
+
+/// Whether this start of the app has come up: the servers and the settings are
+/// read, and there is a window. Where it began in the notification area there may
+/// be none for days, and it has come up without. That goes by how it did begin,
+/// not by what was asked for: without an icon a window is opened after all.
+pub fn has_come_up(model: &AppModel) -> bool {
+    (model.is_hidden() || model.window().is_some()) && model.loaded() && model.settings().is_some()
+}
+
+/// This version has come up well: the one before is of no more use and goes. One
+/// that could not be taken back and has come up after all stays. Takes its time:
+/// the one before may still wait to hear that this one is up.
+pub fn came_up_well(places: &Places) {
+    places.keep();
+    for _ in 0..10 {
+        if places.clean_old() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 /// Tries a few times what a virus scanner that reads a new file can hinder.
@@ -267,6 +342,8 @@ mod tests {
         assert_eq!(of(&["--updated"]), Origin::User);
         assert_eq!(of(&["--updated", r"Global\x"]), Origin::User);
         assert_eq!(of(&["--update-failed"]), Origin::Failed);
+        // That one is the new version, and is not told that it is the old one.
+        assert_eq!(of(&["--update-stuck"]), Origin::User);
         assert_eq!(of(&["--demo"]), Origin::User);
     }
 
@@ -283,6 +360,22 @@ mod tests {
         (exe, of)
     }
 
+    /// The event is named after this process, so that one test would hear what
+    /// another one says: whoever uses it has it alone.
+    fn event_alone() -> std::sync::MutexGuard<'static, ()> {
+        static EVENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        EVENT.lock().unwrap_or_else(|failed| failed.into_inner())
+    }
+
+    /// `places` with a new version that Windows cannot start.
+    fn cannot_run(dir: &Path) -> (PathBuf, Exchange) {
+        let (exe, mut of) = places(dir);
+        std::fs::write(dir.join("app.exe.update-new"), NO_PROGRAM).unwrap();
+        of.release = Release::made_up("9.0.0".parse().unwrap(), NO_PROGRAM);
+        (exe, of)
+    }
+
+    const NO_PROGRAM: &[u8] = b"no program";
     const LIMITS: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(1)];
 
     fn first(app: &str) -> Guard {
@@ -293,6 +386,7 @@ mod tests {
     }
 
     fn run(of: &Exchange, name: &str) -> Became {
+        let _alone = event_alone();
         let app = format!("mcsm-test-{}-{name}", std::process::id());
         let became = exchange_within(of, first(&app), &app, LIMITS);
         // It is let go of in the end, for whichever version runs.
@@ -303,9 +397,7 @@ mod tests {
     #[test]
     fn a_program_that_cannot_run_is_taken_back() {
         let dir = tempfile::tempdir().unwrap();
-        let (exe, mut of) = places(dir.path());
-        std::fs::write(dir.path().join("app.exe.update-new"), "no program").unwrap();
-        of.release = Release::made_up("9.0.0".parse().unwrap(), b"no program");
+        let (exe, of) = cannot_run(dir.path());
         assert_eq!(run(&of, "cannot-run"), Became::TakenBack);
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     }
@@ -322,18 +414,21 @@ mod tests {
 
     #[test]
     fn a_new_version_the_user_has_started_meanwhile_is_left_alone() {
+        let _alone = event_alone();
         let dir = tempfile::tempdir().unwrap();
-        let (exe, of) = places(dir.path());
+        // It is known at once that it did not come up, however busy the PC is.
+        let (exe, of) = cannot_run(dir.path());
         let app = format!("mcsm-test-{}-meanwhile", std::process::id());
         let ours = first(&format!("{app}-before"));
         let _users = first(&app);
         let became = exchange_within(&of, ours, &app, LIMITS);
         assert_eq!(became, Became::Up);
-        assert_ne!(std::fs::read(&exe).unwrap(), b"old");
+        assert_eq!(std::fs::read(&exe).unwrap(), NO_PROGRAM);
     }
 
     #[test]
     fn one_the_user_has_started_that_ends_too_is_taken_back() {
+        let _alone = event_alone();
         let dir = tempfile::tempdir().unwrap();
         let (exe, of) = places(dir.path());
         let app = format!("mcsm-test-{}-ends-too", std::process::id());
@@ -350,8 +445,91 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     }
 
+    /// The new one does not come up, and something holds it while the one before
+    /// is to have its place back.
+    #[test]
+    fn a_version_that_cannot_be_put_back_is_not_told_as_put_back_and_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        let app = format!("mcsm-test-{}-stuck", std::process::id());
+        let ours = first(&format!("{app}-before"));
+        let users = first(&app);
+        let new = exe.clone();
+        let holds = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            // As a scanner does: others may read and run it, and that is all.
+            let held = std::os::windows::fs::OpenOptionsExt::share_mode(
+                std::fs::OpenOptions::new().read(true),
+                1,
+            )
+            .open(&new)
+            .unwrap();
+            drop(users);
+            held
+        });
+        let limits = [Duration::from_secs(20), Duration::from_secs(15)];
+
+        let became = exchange_within(&of, ours, &app, limits);
+
+        let held = holds.join().unwrap();
+        let before = dir.path().join("app.exe.update-old");
+        assert_eq!(became, Became::Stuck);
+        assert_eq!(std::fs::read(&before).unwrap(), b"old");
+        assert!(of.places.to_undo());
+
+        // At the next start, by then let go of.
+        drop(held);
+        let guard = first(&app);
+        let kept = take_back_late(&of.places, false, guard);
+        assert!(kept.is_none(), "the one before has to be started");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert!(!of.places.to_undo());
+        first(&app);
+    }
+
+    #[test]
+    fn what_was_to_be_taken_back_is_forgotten_once_another_exe_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        std::fs::write(dir.path().join("app.exe.update-old"), "older").unwrap();
+        // The exe there is not the one of the release that did not come up.
+        of.places.note_undo(&of.release).unwrap();
+        let guard = first(&format!("mcsm-test-{}-other", std::process::id()));
+
+        let kept = take_back_late(&of.places, false, guard);
+
+        assert!(kept.is_some());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert!(!of.places.to_undo());
+    }
+
+    #[test]
+    fn the_version_before_is_brought_back_into_the_tray_where_this_one_was_started_there() {
+        for in_tray in [false, true] {
+            let args = back_args(in_tray).iter().map(ToString::to_string);
+            assert_eq!(Origin::of(args.clone()), Origin::Failed);
+            assert_eq!(crate::autostart::in_tray(args), in_tray);
+        }
+    }
+
+    #[test]
+    fn the_version_before_goes_once_this_one_has_come_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        let before = dir.path().join("app.exe.update-old");
+        std::fs::write(&before, "older").unwrap();
+        of.places.note_undo(&of.release).unwrap();
+
+        came_up_well(&of.places);
+
+        assert!(!before.exists());
+        assert!(!of.places.to_undo());
+        assert!(exe.is_file());
+    }
+
     #[test]
     fn one_that_says_it_is_up_is_believed_even_if_it_ends() {
+        let _alone = event_alone();
         let event = Event::new().unwrap();
         Origin::Updated(std::process::id()).say_up();
         let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();

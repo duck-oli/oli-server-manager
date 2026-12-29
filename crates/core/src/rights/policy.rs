@@ -100,6 +100,20 @@ fn below<'a>(path: &'a str, root: &str) -> Option<Vec<&'a str>> {
     }
 }
 
+/// What Windows has right on a drive beside its known folders, or had there, and looks
+/// for: given away, or made for a user, it would do for the user what only an
+/// administrator may.
+const OF_WINDOWS: [&str; 8] = [
+    "system volume information",
+    "recovery",
+    "config.msi",
+    "inetpub",
+    "perflogs",
+    "msocache",
+    "documents and settings",
+    "windows.old",
+];
+
 /// Whether a folder at `path` can be given at all, or why never. `path` is a full
 /// one in the plain spelling, with the names the folders have.
 pub(super) fn place(path: &str, pc: &Pc) -> Result<(), Never> {
@@ -112,7 +126,7 @@ pub(super) fn place(path: &str, pc: &Pc) -> Result<(), Never> {
     }
     // What Windows keeps beside the folders of people on every drive.
     let first = key(names[0]);
-    if first.starts_with('$') || ["system volume information", "recovery"].contains(&&*first) {
+    if first.starts_with('$') || OF_WINDOWS.contains(&&*first) {
         return Err(Never::System);
     }
     if below(path, &pc.windows).is_some() {
@@ -205,7 +219,7 @@ mod tests {
             r"C:\PROGRAM FILES\oli server manager",
             r"C:\program files (X86)\oli",
             // A name that only begins alike is another folder.
-            r"C:\Windows.old",
+            r"C:\Windows.older",
             r"C:\Windows2",
             r"C:\Users2",
             r"C:\Recovery2",
@@ -256,6 +270,13 @@ mod tests {
             (r"D:\$RECYCLE.BIN\new", Never::System),
             (r"D:\System Volume Information", Never::System),
             (r"C:\Recovery", Never::System),
+            (r"C:\Config.Msi", Never::System),
+            (r"D:\config.msi", Never::System),
+            (r"C:\inetpub", Never::System),
+            (r"C:\PerfLogs", Never::System),
+            (r"C:\MSOCache", Never::System),
+            (r"C:\Documents and Settings", Never::System),
+            (r"C:\Windows.old", Never::System),
             // Not a full path on a drive.
             ("", Never::NotThisPc),
             ("C:", Never::NotThisPc),

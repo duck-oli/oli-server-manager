@@ -242,6 +242,7 @@ impl World {
             name: format!("서버 {from} (2)"),
             pick,
             eula_accepted: true,
+            parent_dir: None,
         }
     }
 

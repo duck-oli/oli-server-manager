@@ -77,7 +77,7 @@ pub trait Hands: Send + Sync {
     /// then starts again: fails if that backup could not be made for lack of
     /// rights. Nothing is stopped then, and it is told like a backup that
     /// failed.
-    async fn ask_before_stop(&self, id: &str) -> Result<()>;
+    async fn ask_before_stop(&self, id: &str, cause: Cause) -> Result<()>;
 }
 
 /// A run that goes on.

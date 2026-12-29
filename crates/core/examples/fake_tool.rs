@@ -16,6 +16,7 @@
 //!   which that is.
 //! - `result=<file>:<text>` writes a file in the folder given as `--output-dir`.
 //! - `readonly=<file>` makes a file that cannot be changed.
+//! - `unchangeable=<file>` keeps one as it is from now on.
 //! - `remove=<file>` removes one.
 //! - `args=<file>` writes down the arguments and the current folder.
 //! - `ls=<file>` writes down what lies in the current folder.
@@ -92,6 +93,11 @@ fn obey(order: &str, args: &[String], output: &Path, held: &mut Vec<File>) {
         "result" => write(output, what),
         "readonly" => {
             write(Path::new(""), what);
+            let mut permissions = std::fs::metadata(what).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(what, permissions).unwrap();
+        }
+        "unchangeable" => {
             let mut permissions = std::fs::metadata(what).unwrap().permissions();
             permissions.set_readonly(true);
             std::fs::set_permissions(what, permissions).unwrap();

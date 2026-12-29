@@ -14,7 +14,7 @@ use mcsm_core::{
     model::ServerKind,
 };
 
-use super::{AppModel, Notification, Page};
+use super::{AppModel, Notification, Page, Wanted};
 use crate::{
     backend::CoreSeen,
     messages::{explain, kind_of},
@@ -99,12 +99,14 @@ impl AppModel {
             return Task::ready(CoreDone::Failed);
         }
         tracing::info!(server = %id, kind = ?wish.kind, game = %wish.game, "a change of the core is asked");
-        let done = self.backend.change_core(id, wish, seen, may_stop);
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        let work = move || backend.change_core(&of, wish.clone(), seen.clone(), may_stop);
+        let done = self.with_rights(Wanted::Core(id.to_string()), work, cx);
         self.cores.ops.insert(id.to_string(), CoreOp::Change);
         cx.notify();
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            let done = done.await;
+            let (done, _press) = done.await;
             let ended = this.update(cx, |model, cx| {
                 model.cores.ops.remove(&id);
                 // The list says which core the server has now.

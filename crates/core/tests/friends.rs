@@ -1369,6 +1369,59 @@ async fn what_cannot_be_known_of_an_old_pack_is_said_to_be_missing() {
     }
 }
 
+/// It says what is never sent from this PC, so an empty one must not stand in for it.
+#[tokio::test]
+async fn while_what_is_noted_cannot_be_read_there_is_no_list_and_it_stays_as_it_is() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let world = World::new(ServerKind::Fabric).await;
+    // Something to hash, which is noted then.
+    world.put("mods/menu.jar", &jar("menu"));
+    note_pack(&world, json!({ "number": "1.2" }));
+    let record = world.paths.state.join("content").join("a.json");
+    let before = fs::read(&record).unwrap();
+
+    let alone = File::options().read(true).share_mode(0).open(&record);
+    let alone = alone.unwrap();
+    let contents = world.again();
+    let refused = contents.for_friends(ID).await;
+    assert!(refused.is_err(), "{refused:?}");
+    drop(alone);
+    assert_eq!(fs::read(&record).unwrap(), before);
+
+    // Then the pack is known still, of which something is missing.
+    let pack = pack_of(&contents).await;
+    assert_eq!(names(&pack), ["menu.jar"]);
+    assert_eq!(pack.left_out, 1);
+}
+
+#[tokio::test]
+async fn what_waits_to_be_noted_is_waited_for() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.put("mods/menu.jar", &jar("menu"));
+    let restored = world.paths.state.join("content").join("a.restored.json");
+    let undo = world.paths.state.join("undo");
+    fs::create_dir_all(&undo).unwrap();
+    // Of a core: that is no matter of the contents.
+    let update = undo.join("a.next");
+    fs::write(&update, "{").unwrap();
+    assert_eq!(names(&world.pack().await), ["menu.jar"]);
+    fs::remove_file(&update).unwrap();
+
+    note_pack(&world, json!({ "number": "1.2" }));
+    // What a backup said that was put back, and an update of the pack.
+    for waits in [&restored, &update] {
+        fs::write(waits, "{").unwrap();
+        let contents = world.again();
+        let refused = contents.for_friends(ID).await;
+        assert!(
+            matches!(&refused, Err(Error::PackUnsettled(id)) if id == ID),
+            "{refused:?}"
+        );
+        fs::remove_file(waits).unwrap();
+        assert_eq!(names(&pack_of(&contents).await), ["menu.jar"]);
+    }
+}
+
 #[tokio::test]
 async fn a_name_that_another_has_is_told_as_left_out() {
     let world = World::new(ServerKind::Fabric).await;

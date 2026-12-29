@@ -1,10 +1,13 @@
 //! One file per page. The shell draws the title and the server's buttons; the
 //! page draws what is below.
 
-use gpui_kit::{AnyElement, App, AppContext as _, Entity, IntoElement, Window};
-use mcsm_core::model::JavaVendor;
+use gpui_kit::{AnyElement, App, AppContext as _, Entity, IntoElement, SharedString, Window};
+use mcsm_core::{Error, model::JavaVendor, rights::Need};
 
-use crate::app::{AppModel, Page};
+use crate::{
+    app::{AppModel, Page},
+    messages::explain,
+};
 
 /// What is done once a page has asked about its text that is not saved:
 /// `true` if nothing is lost by leaving it now.
@@ -170,6 +173,20 @@ impl Pages {
 /// Of a folder that servers cannot be made in.
 pub(crate) const OWN_FOLDER: &str =
     "구동기가 쓰는 폴더라 서버를 둘 수 없습니다. 다른 폴더를 고르세요";
+
+/// What a folder for new servers says that cannot be written to: nothing where
+/// it takes rights, which are asked for at the press; why where it is never
+/// given; else `locked`.
+pub(crate) fn said_of_locked(rights: Need, locked: &str) -> Option<SharedString> {
+    match rights {
+        Need::Rights => None,
+        Need::Never(why) => {
+            let why = explain(&Error::NoRights(why));
+            Some(format!("{} {}", why.what, why.fix).into())
+        }
+        Need::Nothing => Some(locked.to_string().into()),
+    }
+}
 
 /// How long ago `seconds` was, as the curves say it: "40초 전", "3분 전",
 /// "3분 10초 전".

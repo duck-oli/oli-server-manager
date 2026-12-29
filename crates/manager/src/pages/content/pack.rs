@@ -26,7 +26,7 @@ use mcsm_ui::{
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
 use crate::{
-    app::{CanPack, PackChange, PackDemo, ServerPack, numbers},
+    app::{CanPack, PackChange, PackDemo, ServerPack, WAITS, Wanted, numbers},
     downloads::backup_doing,
     messages::{explain, kind_of},
     pages::{
@@ -341,10 +341,13 @@ impl ContentPage {
             .and_then(|server| unheld(self.model.read(cx), server));
         let update = newer.filter(|_| doing.is_none()).map(|newer| {
             let page = page.clone();
+            let asked = Wanted::Pack(self.server.clone().unwrap_or_default());
+            let waits = self.model.read(cx).asks_rights(&asked);
             button("pack-update", "업데이트", BtnStyle::Secondary)
                 .name(format!("{name} 업데이트"))
                 .compact()
                 .disabled(busy || held.is_some())
+                .turns(waits, WAITS)
                 .when_some(held, |this, why| this.reason(why))
                 .on_click(move |_, window, cx| {
                     let _ = page.update(cx, |page, cx| {
@@ -706,7 +709,8 @@ impl ContentPage {
         };
         let model = self.model.clone();
         // What is to be said of it first, as before a change of the core.
-        self.model
+        let quieted = self
+            .model
             .update(cx, |model, cx| model.ask_can_update(&server, &to, cx));
         let (said, of, version) = (self.model.clone(), server.clone(), to.id.clone());
         let (closed, of_closed) = (self.model.clone(), server.clone());
@@ -721,7 +725,7 @@ impl ContentPage {
             true => "다른 모드 로더용입니다.",
             false => "다른 모드 로더용입니다. 내 모드는 꺼집니다.",
         };
-        dialog(title)
+        let asked = dialog(title)
             .body(move |_, cx| {
                 let pack = said.read(cx).server_pack(&of);
                 let can = pack.and_then(|pack| pack.can.as_ref());
@@ -771,8 +775,16 @@ impl ContentPage {
                     model.change_pack(&server, change, may_stop, cx);
                 });
                 true
+            });
+        let asked = asked.open(window, cx);
+        // A look that ends quietly takes its question with it.
+        window
+            .spawn(cx, async move |cx| {
+                if quieted.await.is_ok() {
+                    let _ = cx.update(|window, cx| window.close_dialog_by_id(asked, cx));
+                }
             })
-            .open(window, cx);
+            .detach();
     }
 
     fn ask_undo(&mut self, undo: PackUndo, window: &mut Window, cx: &mut Context<Self>) {

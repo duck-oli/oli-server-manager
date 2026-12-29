@@ -544,6 +544,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
             writable: false,
             one_drive: false,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     demo.set_parent(
@@ -552,6 +553,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
             writable: true,
             one_drive: false,
             own: true,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     demo.set_parent(
@@ -560,6 +562,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
             writable: true,
             one_drive: true,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     let run = launch(cx, demo);
@@ -648,13 +651,62 @@ fn a_java_of_this_pc_can_be_chosen(cx: &mut TestAppContext) {
     // The version asks for more than this one is.
     assert!(run.shows(cx, "Java 17입니다. 이 버전에는 Java 25가 필요합니다"));
     run.type_into(cx, "이름", "겨울 서버");
+    assert!(run.disabled(cx, "서버 만들기"));
+
+    // One that will do.
+    run.backend.set_java_major(Some(25));
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk25\bin\java.exe")]));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "필요합니다"));
     run.make(cx);
     assert_eq!(
         run.installs()[0].java,
         JavaChoice::Custom {
-            path: PathBuf::from(r"C:\jdk17\bin\java.exe")
+            path: PathBuf::from(r"C:\jdk25\bin\java.exe")
         }
     );
+}
+
+/// What keeps the button off is said also while the row of the Java is away.
+#[gpui_kit::test]
+fn a_java_that_is_too_old_is_said_beside_the_button_it_keeps_off(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_java_major(Some(17));
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk17\bin\java.exe")]));
+    cx.run_until_parked();
+    run.type_into(cx, "이름", "겨울 서버");
+
+    run.click(cx, "더 보기");
+
+    assert!(run.shows(cx, "Java 17입니다. 이 버전에는 Java 25가 필요합니다"));
+    assert!(run.disabled(cx, "서버 만들기"));
+}
+
+/// What a folder needs is only inferred: it is said, and it is the user's call.
+#[gpui_kit::test]
+fn a_folder_is_added_with_a_java_that_seems_too_old_and_is_told_so(cx: &mut TestAppContext) {
+    let demo = with_folder(Folder::Server(found()));
+    demo.set_java_major(Some(16));
+    let run = launch(cx, demo);
+    run.add_folder(cx, OLD);
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk16\bin\java.exe")]));
+    cx.run_until_parked();
+
+    assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
+
+    // Also with the row of the Java away.
+    run.click(cx, "더 보기");
+    assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
 }
 
 #[gpui_kit::test]
@@ -1889,6 +1941,7 @@ fn an_old_answer_about_a_folder_does_not_count(cx: &mut TestAppContext) {
         writable,
         one_drive: false,
         own: false,
+        rights: mcsm_core::rights::Need::Nothing,
     };
     demo.set_parent(r"D:\a", is(false));
     let run = launch(cx, demo);
@@ -2197,15 +2250,11 @@ fn a_job_gone_before_it_was_seen_leaves_nothing(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
     run.type_into(cx, "이름", "겨울 서버");
-    run.click(cx, "서버 만들기");
-    run.wait_for_dialog(cx);
-    let job = run.step(cx, |window, cx| {
-        click_drawn(window, cx, "동의하고 만들기");
-        let job = run.backend.jobs_now()[0].id;
-        run.backend.fail_job(job, Error::Offline);
-        run.backend.set_jobs(Vec::new());
-        job
-    });
+    run.backend.end_next_job_unseen();
+    run.make(cx);
+    assert_eq!(run.installs().len(), 1);
+    assert!(run.backend.jobs_now().is_empty());
+    let job = run.backend.last_job();
     cx.read(|cx| {
         let form = run.model.read(cx).add_form().read(cx);
         assert!(!form.can_restore(job));

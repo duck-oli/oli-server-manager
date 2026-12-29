@@ -31,7 +31,10 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Instead, PackChange, Page, Question, ServerItem, one_address},
+    app::{
+        AppModel, Content, Instead, PackChange, Page, Question, ServerItem, WAITS, Wanted,
+        one_address,
+    },
     downloads,
     eula::{self, eula_dialog},
     pages::{Pages, connection::words_of_astray, settings, subject},
@@ -368,6 +371,16 @@ impl Shell {
                 "닫기",
                 None,
             ),
+            Question::BackupNeedsRights { title, notices, .. } => (
+                title.clone(),
+                notices
+                    .iter()
+                    .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .filter(|line| !line.is_empty())
+                    .collect(),
+                "닫기",
+                Some(("권한 허용", BtnStyle::Primary)),
+            ),
             Question::NotStarted {
                 title,
                 notices,
@@ -697,10 +710,15 @@ impl Shell {
                 let idle = state.is_off() || state == RunState::Unknown;
                 let stopping = matches!(state, RunState::Stopping { .. });
                 let running = matches!(state, RunState::Running { .. });
+                let waits = self
+                    .model
+                    .read(cx)
+                    .asks_rights(&Wanted::Start(power_id.clone()));
                 let power_button = if idle {
                     button("power", "켜기", BtnStyle::Primary)
                         .icon(IconName::Power)
                         .disabled(state == RunState::Unknown)
+                        .turns(waits, WAITS)
                         .on_click(move |_, _, cx| {
                             power.update(cx, |model, cx| model.press_start(&power_id, cx));
                         })
@@ -719,6 +737,10 @@ impl Shell {
                             power.update(cx, |model, cx| model.stop(&power_id, cx));
                         })
                 };
+                let restart_waits = self
+                    .model
+                    .read(cx)
+                    .asks_rights(&Wanted::Restart(restart_id.clone()));
                 div()
                     .flex()
                     .flex_none()
@@ -728,6 +750,7 @@ impl Shell {
                             button("restart", "다시 시작", BtnStyle::Secondary)
                                 .icon(IconName::RotateCw)
                                 .disabled(!running || starting)
+                                .turns(restart_waits, WAITS)
                                 .on_click(move |_, _, cx| {
                                     restart.update(cx, |model, cx| model.restart(&restart_id, cx));
                                 }),

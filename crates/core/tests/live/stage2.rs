@@ -109,8 +109,8 @@ impl Hands for Joined {
     /// look at no restart that does not come.
     fn restart_over(&self, _id: &str) {}
 
-    async fn ask_before_stop(&self, id: &str) -> mcsm_core::Result<()> {
-        self.backups.check_before_stop(id).await
+    async fn ask_before_stop(&self, id: &str, cause: Cause) -> mcsm_core::Result<()> {
+        self.backups.check_before_stop(id, cause).await
     }
 
     async fn backup(&self, id: &str, cause: Cause) -> mcsm_core::Result<Auto> {

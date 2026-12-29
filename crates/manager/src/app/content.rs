@@ -21,7 +21,7 @@ use mcsm_core::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{AppModel, Notification, Page, Question};
+use super::{AppModel, Notification, Page, Question, Wanted};
 use crate::messages::{Notice, explain, kind_of};
 
 /// How often updates are looked for while the app runs.
@@ -348,11 +348,15 @@ impl AppModel {
             return Task::ready(false);
         }
         tracing::info!(server = %server, "another world is asked");
-        let used = self.backend.use_world(server, name, may_stop);
+        let backend = self.backend.clone();
+        let (of, to) = (server.to_string(), name.to_string());
+        let work = move || backend.use_world(&of, &to, may_stop);
+        let wanted = Wanted::World(server.to_string(), name.to_string());
+        let used = self.with_rights(wanted, work, cx);
         let server = server.to_string();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let used = used.await;
+            let (used, _press) = used.await;
             this.update(cx, |model, cx| {
                 model.content.switching.remove(&server);
                 // Also the folders of data packs follow the world.
@@ -538,9 +542,11 @@ impl AppModel {
         if !self.content.taking.insert(id.clone()) {
             return;
         }
-        let taken = self.backend.take_back_content(&id, change.clone());
+        let (backend, of, back) = (self.backend.clone(), id.clone(), change.clone());
+        let work = move || backend.take_back_content(&of, back.clone());
+        let taken = self.with_rights(Wanted::Content(id.clone()), work, cx);
         cx.spawn(async move |this, cx| {
-            let taken = taken.await;
+            let (taken, _press) = taken.await;
             let _ = this.update(cx, |model, cx| {
                 model.content.taking.remove(&id);
                 match taken {
@@ -551,6 +557,8 @@ impl AppModel {
                         }
                         cx.notify();
                     }
+                    // Pressed while Windows was asked about something else.
+                    Err(Error::Cancelled) => {}
                     Err(error) => {
                         tracing::warn!(
                             server = %id,

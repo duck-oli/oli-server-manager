@@ -199,6 +199,8 @@ pub(crate) struct Said {
 enum Came {
     Back(Changed),
     NoSuchPlayer,
+    /// The name of the row is that of another account by now.
+    OtherAccount,
     /// The number of the name could not be found out.
     NoNumber,
     Failed(Error),
@@ -210,7 +212,9 @@ impl Came {
         match self {
             Came::Back(Changed::Done(_)) => None,
             Came::Back(Changed::NotTaken { .. }) => Some("not taken"),
+            Came::Back(Changed::NewName) => Some("new name"),
             Came::NoSuchPlayer => Some("no such player"),
+            Came::OtherAccount => Some("another account"),
             Came::NoNumber => Some("no number"),
             Came::Failed(error) => Some(kind_of(error)),
         }
@@ -542,6 +546,14 @@ impl AppModel {
         let off = self.view_of(server).is_some_and(|view| view.state.is_off());
         let notices = match came {
             Came::Back(Changed::Done(_)) => return,
+            // In one line: what the server printed tells no one what to do.
+            Came::Back(Changed::NewName) => match kind {
+                Kind::Undo => vec![Notice::new(NEW_NAME, "")],
+                _ => {
+                    title = NEW_NAME;
+                    Vec::new()
+                }
+            },
             Came::Back(Changed::NotTaken { said, sent }) => {
                 let said = said.iter().map(|line| plain(line));
                 let said: Vec<Notice> = said
@@ -568,6 +580,10 @@ impl AppModel {
                         "서버를 끈 뒤 다시 시도하세요.",
                     )]
                 }
+            }
+            Came::OtherAccount => {
+                title = OTHER_ACCOUNT;
+                Vec::new()
             }
             Came::NoSuchPlayer => vec![Notice::new(
                 format!("{NO_SUCH_PLAYER}."),
@@ -602,6 +618,11 @@ impl AppModel {
     }
 }
 
+const NEW_NAME: &str = "처음 들어오는 이름은 서버를 끈 뒤 추가할 수 있습니다";
+
+/// Said where what a row gives would go to another one than the row shows.
+pub(crate) const OTHER_ACCOUNT: &str = "이 이름은 이제 다른 계정입니다. 이름으로 다시 추가하세요";
+
 pub(crate) const NO_SUCH_PLAYER: &str = "그런 이름의 계정이 없습니다";
 
 /// What to do where the number of a name cannot be found out.
@@ -633,7 +654,12 @@ async fn make(backend: &Rc<dyn Backend>, server: &str, act: Act) -> (Vec<WayBack
         }
         Act::Allow { name, known } => {
             let found = match known {
-                Some(who) => Ok(Found::Account(who)),
+                Some(row) => match backend.player_anew(server, row.clone()).await {
+                    Ok(Found::Account(who)) if who.uuid != row.uuid => {
+                        return (Vec::new(), Came::OtherAccount);
+                    }
+                    found => found,
+                },
                 None => backend.find_player(server, name).await,
             };
             match found {

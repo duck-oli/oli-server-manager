@@ -1,4 +1,4 @@
-//! The tab of how a server is started: its name, memory, Java, JVM options and
+//! The page of how a server is started: its name, memory, Java, JVM options and
 //! folder, which are kept in its `server.json`, and removing it.
 
 use std::{collections::HashMap, path::PathBuf};
@@ -22,6 +22,7 @@ use mcsm_ui::{
 
 use super::{SettingsPage, copy::not_copyable};
 use crate::{
+    app::{WAITS, Wanted},
     backend::ServerChanges,
     open::Place,
     pages::memory::{MemoryField, memory_control},
@@ -239,11 +240,11 @@ fn row(focus: &FocusHandle, name: &'static str, notes: Vec<Div>, control: Div) -
             .id(name)
             .track_focus(focus)
             .w_full()
-            .min_h(size::FORM_ROW)
-            .py(size::FORM_ROW_PAD)
+            .min_h(size::SETTINGS_ROW)
+            .py(size::SETTINGS_ROW_PAD)
             .flex()
             .items_center()
-            .gap(size::FORM_ROW_GAP)
+            .gap(size::SETTINGS_ROW_GAP)
             .child(
                 div()
                     .flex_1()
@@ -255,6 +256,24 @@ fn row(focus: &FocusHandle, name: &'static str, notes: Vec<Div>, control: Div) -
     )
 }
 
+/// One line whose control is as wide as the card, under its name.
+fn wide_row(focus: &FocusHandle, name: &'static str, control: impl IntoElement) -> Div {
+    div().child(
+        div()
+            .id(name)
+            .track_focus(focus)
+            .w_full()
+            .min_h(size::SETTINGS_ROW)
+            .py(size::SETTINGS_WIDE_PAD)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(size::SETTINGS_WIDE_GAP)
+            .child(div().text(text::LABEL).child(name))
+            .child(control),
+    )
+}
+
 pub(super) fn note(id: &'static str, said: impl Into<SharedString>) -> Div {
     div()
         .text(text::CAPTION)
@@ -262,9 +281,10 @@ pub(super) fn note(id: &'static str, said: impl Into<SharedString>) -> Div {
         .child(line(id, said))
 }
 
+/// The room of a control at the right of its line.
 pub(super) fn narrow() -> Div {
     div()
-        .w(size::FORM_CONTROL)
+        .w(size::SETTINGS_CONTROL)
         .flex_none()
         .flex()
         .flex_col()
@@ -378,9 +398,11 @@ impl SettingsPage {
 
         let id = self.server.clone().unwrap_or_default();
         let copy_why = not_copyable(self.model.read(cx), &id);
+        let waits = self.model.read(cx).asks_rights(&Wanted::Copy(id.clone()));
         let copy = button("copy-server", "서버 복사", BtnStyle::Secondary)
             .icon(IconName::Copy)
             .disabled(copy_why.is_some())
+            .turns(waits, WAITS)
             .when_some(copy_why.clone(), |button, why| button.reason(why))
             .on_click(cx.listener(|page, _, window, cx| page.ask_copy(window, cx)));
         let open = button("open-folder", "열기", BtnStyle::Secondary)
@@ -401,14 +423,16 @@ impl SettingsPage {
                 "서버 메모리",
                 pc.into_iter().collect(),
                 memory_control(
+                    "서버 메모리",
                     self.run.memory_field.as_ref(),
                     total.map(|_| memory),
                     total,
                     Some(&self.run.memory_focus),
-                ),
+                )
+                .w(size::SETTINGS_CONTROL),
             ),
             row(&rows[3], "Java", Vec::new(), self.java_control(&config, cx)),
-            row(&rows[4], "JVM 옵션", Vec::new(), narrow().child(options)),
+            wide_row(&rows[4], "JVM 옵션", options),
             row(
                 &rows[5],
                 "서버 폴더",
@@ -416,7 +440,12 @@ impl SettingsPage {
                     // Why the server cannot be copied, if it cannot.
                     .chain(copy_why.map(|why| note("copy-note", why)))
                     .collect(),
-                narrow().flex_row().items_start().child(copy).child(open),
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(size::FORM_GAP)
+                    .child(copy)
+                    .child(open),
             ),
             div().child(
                 div()

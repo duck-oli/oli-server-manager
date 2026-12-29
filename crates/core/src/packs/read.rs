@@ -155,7 +155,7 @@ pub(super) fn unpack_from(
 /// what the server is started from.
 pub(crate) fn is_refused(at: &str) -> bool {
     /// Right in the server folder, with all that is in it.
-    const ROOT: [&str; 18] = [
+    const ROOT: [&str; 17] = [
         "EULA.TXT",
         "OPS.JSON",
         "OPS.TXT",
@@ -174,9 +174,7 @@ pub(crate) fn is_refused(at: &str) -> bool {
         "VERSIONS",
         ".FABRIC",
         ".QUILT",
-        // Where the files of the user's are kept that a pack took the place
-        // of, and what a whole backup carries of what is noted.
-        "KEPT-FILES",
+        // The name of what a whole backup holds of what the app notes.
         ".OLI-CONTENTS.JSON",
     ];
     const ENDINGS: [&str; 11] = [
@@ -197,6 +195,9 @@ pub(crate) fn is_refused(at: &str) -> bool {
     let short = |pair: &[u8]| pair[0] == b'~' && pair[1].is_ascii_digit();
     ROOT.contains(&first)
         || first.starts_with("BANNED-")
+        // Where the files of the user's are kept that a pack took the place
+        // of, under whichever number.
+        || super::update::is_kept_name(first)
         || upper.split('/').any(apps)
         || ending(last).is_some_and(|ending| ending == "BAK")
         // A server cannot start with a folder in the place of its settings.

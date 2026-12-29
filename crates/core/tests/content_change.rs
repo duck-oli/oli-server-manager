@@ -5,7 +5,7 @@
 
 mod fake;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,13 +32,14 @@ use mcsm_core::plans::{PlanStore, When};
 use mcsm_core::run::{self, RunState, Supervisor};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error};
+use serde_json::{Value, json};
 use sha2::Digest;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use fake::{Unwritable, config, fake_server, free_port, java_exe};
 
@@ -361,6 +362,7 @@ fn put(kind: Kind, version: Version, over: Option<ItemId>) -> Edit {
         slug: version.project.clone(),
         version,
         icon: None,
+        terrain: None,
         over,
     })
 }
@@ -1039,6 +1041,42 @@ async fn a_change_that_still_waits_is_given_up_when_it_is_taken_back() {
     assert!(files_below(&dir.join("plugins")).is_empty());
 }
 
+/// A restart stops the server and then does what waits: where the backup that
+/// is made first takes rights, that is said before the server is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_next_start_takes_rights_for_is_said_before_the_server_is_stopped() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    world.run(ID).await;
+    let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+    world.change(vec![one]).await.unwrap();
+    assert_eq!(world.contents.waiting(ID), 1);
+    let ask = async || world.contents.ask_before_start(&world.backups, ID).await;
+    // Nothing is in the way while nothing is backed up.
+    ask().await.unwrap();
+
+    let every = |plans: &mut mcsm_core::plans::Plans| {
+        plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+        Ok(())
+    };
+    world.ctx.plans.change(ID, every).unwrap();
+    let locked = world.root.join("locked");
+    let lock = Unwritable::new(&locked);
+    let mut settings = world.ctx.store.settings();
+    settings.servers_dir = locked;
+    world.ctx.store.save_settings(&settings).unwrap();
+    let told = ask().await;
+    assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+    // Told, and not done: no backup failed, and what waits, waits.
+    assert!(world.backups.take_failed().is_empty());
+    assert_eq!(world.contents.waiting(ID), 1);
+    drop(lock);
+    ask().await.unwrap();
+    world.stop(ID).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_worlds_are_backed_up_first_if_the_server_has_automatic_backups() {
     let files = cdn(&[
@@ -1209,6 +1247,7 @@ async fn a_copy_takes_along_what_is_off_and_what_waits() {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx
@@ -2176,6 +2215,7 @@ async fn copy_job(world: &World) -> JobView {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx
@@ -2484,6 +2524,49 @@ async fn a_record_that_cannot_be_written_does_not_lose_the_change() {
     assert_eq!(names(&now), ["alpha-1.jar", "first.jar"]);
     assert_eq!(now["alpha-1.jar"], b"alpha one");
     assert_eq!(world.contents.waiting(ID), 0);
+    assert!(!world.waits_file().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_cannot_be_read_at_a_start_does_not_lose_the_way_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let files = cdn(&[("alpha-2.jar", b"alpha two"), ("first.jar", b"first")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    // So that there is a record.
+    let first = plugin(&uri, "first", "1", "first.jar", b"first");
+    world.change(vec![first]).await.unwrap();
+    let record = world.paths.state.join("content").join(format!("{ID}.json"));
+    // The replacement is done, and waits to be noted.
+    let reading = held(&record);
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let newer = plugin_over(&uri, "2", "alpha-2.jar", b"alpha two", alpha);
+    let done = world.change(vec![newer]).await.unwrap();
+    assert_eq!(done.told, Told::Now);
+    drop(reading);
+
+    // The app is started again while another program has the record to
+    // itself: nothing is noted, and what waits to be stays.
+    let alone = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&record);
+    let alone = alone.unwrap();
+    let world = world.again();
+    world.contents.failed_after(ID);
+    let _ = world.apply().await;
+    assert!(world.waits_file().exists());
+    drop(alone);
+
+    // Once it can be read it is noted, and the change is taken back.
+    assert_eq!(world.contents.failed_after(ID), Some(done.change.clone()));
+    let told = world.contents.take_back(&world.backups, ID, done.change);
+    assert_eq!(told.await.unwrap(), Told::Now);
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["alpha-1.jar", "first.jar"]);
+    assert_eq!(now["alpha-1.jar"], b"alpha one");
     assert!(!world.waits_file().exists());
 }
 
@@ -3343,4 +3426,274 @@ async fn a_change_that_leaves_nothing_waiting_is_not_asked_about() {
     world.change(vec![Edit::On(beta)]).await.unwrap();
 
     assert_eq!(world.contents.waiting(ID), 0);
+}
+
+// ---- Terrain, by Modrinth's categories
+
+/// The projects that a Modrinth of a test lists, each with whether it makes
+/// terrain.
+type Listed = Arc<Mutex<BTreeMap<&'static str, bool>>>;
+
+/// The version of a Fabric mod as Modrinth gives it, whose file at `cdn` holds
+/// its own name.
+fn fabric_version(cdn: &str, project: &str, number: u8, needs: &[&str]) -> Value {
+    let id = format!("{project}-{number}");
+    let needs: Vec<Value> = needs
+        .iter()
+        .map(|project| json!({ "project_id": project, "dependency_type": "required" }))
+        .collect();
+    json!({
+        "id": id,
+        "project_id": project,
+        "version_number": number.to_string(),
+        "version_type": "release",
+        "date_published": format!("2026-12-{number:02}T12:00:00Z"),
+        "game_versions": ["26.4.1"],
+        "loaders": ["fabric"],
+        "environment": "server_only",
+        "dependencies": needs,
+        "files": [{
+            "filename": format!("{id}.jar"),
+            "url": format!("{cdn}/files/{id}.jar"),
+            "hashes": { "sha512": sha512(id.as_bytes()).hex() },
+            "size": id.len(),
+            "primary": true
+        }]
+    })
+}
+
+/// A Modrinth beside the files, which knows these versions, by the number and
+/// what is needed of each. The newest of a project is the last of them.
+async fn modrinth_of(versions: &[(&str, u8, &[&str])], listed: &Listed) -> MockServer {
+    let server = MockServer::start().await;
+    let cdn = server.uri();
+    let all: Vec<Value> = versions
+        .iter()
+        .map(|(project, number, needs)| fabric_version(&cdn, project, *number, needs))
+        .collect();
+    let mut known = HashMap::new();
+    let mut newest = HashMap::new();
+    for version in &all {
+        let id = version["id"].as_str().unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/files/{id}.jar")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(id.as_bytes().to_vec()))
+            .mount(&server)
+            .await;
+        let last = all
+            .iter()
+            .rfind(|other| other["project_id"] == version["project_id"]);
+        known.insert(sha512(id.as_bytes()).hex(), version.clone());
+        newest.insert(sha512(id.as_bytes()).hex(), last.unwrap().clone());
+    }
+    for (at, told) in [
+        ("/v2/version_files", known),
+        ("/v2/version_files/update", newest),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(at))
+            .respond_with(move |request: &Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let asked = body["hashes"].as_array().unwrap().iter();
+                let found = asked.filter_map(|hash| {
+                    let hash = hash.as_str()?;
+                    Some((hash.to_string(), told.get(hash)?.clone()))
+                });
+                ResponseTemplate::new(200).set_body_json(Value::Object(found.collect()))
+            })
+            .mount(&server)
+            .await;
+    }
+    let listed = listed.clone();
+    Mock::given(method("GET"))
+        .and(path("/v2/projects"))
+        .respond_with(move |request: &Request| {
+            let listed = listed.lock().unwrap();
+            let projects: Vec<Value> = ids_asked(request)
+                .iter()
+                .filter_map(|asked| listed.get_key_value(asked.as_str()))
+                .map(|(id, terrain)| {
+                    let categories: &[&str] = if *terrain {
+                        &["worldgen"]
+                    } else {
+                        &["utility"]
+                    };
+                    json!({
+                        "id": id,
+                        "slug": id,
+                        "title": id,
+                        "categories": categories,
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(projects)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v2/project/[^/]+/version$"))
+        .respond_with(move |request: &Request| {
+            let project = request.url.path_segments().unwrap().nth(2).unwrap();
+            let of: Vec<&Value> = all
+                .iter()
+                .filter(|version| version["project_id"] == project)
+                .collect();
+            ResponseTemplate::new(200).set_body_json(of)
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+fn ids_asked(request: &Request) -> Vec<String> {
+    let mut pairs = request.url.query_pairs();
+    let (_, ids) = pairs.find(|(key, _)| key == "ids").unwrap();
+    serde_json::from_str(&ids).unwrap()
+}
+
+/// The projects each question about projects named, in order.
+async fn projects_asked(server: &MockServer) -> Vec<Vec<String>> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|request| request.url.path() == "/v2/projects")
+        .map(|request| {
+            let mut ids = ids_asked(request);
+            ids.sort();
+            ids
+        })
+        .collect()
+}
+
+/// The files of the mods that the list tells to make terrain.
+async fn making_terrain(world: &World) -> Vec<String> {
+    let listed = world.list(Kind::Mod).await.into_iter();
+    let mut files: Vec<String> = listed
+        .filter(|item| item.makes_terrain)
+        .map(|item| item.file)
+        .collect();
+    files.sort();
+    files
+}
+
+/// Puts in what is chosen for each of these versions, by project and number.
+async fn chosen_and_put(world: &World, wanted: &[(&str, u8)]) {
+    let mut edits = Vec::new();
+    for (project, number) in wanted {
+        let version = format!("{project}-{number}");
+        let chosen = world
+            .contents
+            .choose(ID, Kind::Mod, project, Some(&version))
+            .await
+            .unwrap();
+        edits.extend(chosen.puts.into_iter().map(Edit::Put));
+    }
+    world.change(edits).await.unwrap();
+}
+
+/// Updates the mod of this file and gives the change that did it.
+async fn updated(world: &World, file: &str) -> ChangeId {
+    let item = world.item(Kind::Mod, file).await;
+    let chosen = world.contents.choose_updates(ID, &[item]).await.unwrap();
+    let edits = chosen.puts.into_iter().map(Edit::Put).collect();
+    world.change(edits).await.unwrap().change
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_put_in_from_modrinth_is_told_to_make_terrain_by_its_categories() {
+    let listed: Listed = Arc::new(Mutex::new(BTreeMap::from([
+        ("terra", true),
+        ("lib", true),
+        ("plain", false),
+    ])));
+    let versions: [(&str, u8, &[&str]); 4] = [
+        ("terra", 1, &["lib"]),
+        ("terra", 2, &["lib"]),
+        ("lib", 1, &[]),
+        ("plain", 1, &[]),
+    ];
+    let shop = modrinth_of(&versions, &listed).await;
+    let world = World::new(&shop.uri());
+    world.add_as(ID, ServerKind::Fabric);
+
+    // Chosen, and brought along as needed.
+    chosen_and_put(&world, &[("terra", 1), ("plain", 1)]).await;
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-1.jar"]);
+
+    // Updated, and taken back.
+    world.contents.look_for_updates(ID).await.unwrap();
+    let asked = projects_asked(&shop).await.len();
+    let change = updated(&world, "terra-1.jar").await;
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-2.jar"]);
+    assert_eq!(
+        projects_asked(&shop).await.len(),
+        asked + 1,
+        "for its title"
+    );
+    world
+        .contents
+        .take_back(&world.backups, ID, change)
+        .await
+        .unwrap();
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-1.jar"]);
+
+    // Updated when Modrinth lists the project no more: what is known stays.
+    listed.lock().unwrap().remove("terra");
+    updated(&world, "terra-1.jar").await;
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-2.jar"]);
+}
+
+/// Makes the record of the server one that was written when the categories of
+/// what the app put in were not noted with its title.
+fn forget_categories(world: &World) {
+    let file = world.paths.state.join("content").join(format!("{ID}.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for known in record["files"].as_object_mut().unwrap().values_mut() {
+        let known = known.as_object_mut().unwrap();
+        known.insert("terrain".to_string(), false.into());
+        known.remove("terrain_told");
+    }
+    fs::write(&file, record.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_noted_without_its_categories_gets_them_when_modrinth_is_asked_anyway() {
+    let listed: Listed = Arc::new(Mutex::new(BTreeMap::from([
+        ("terra", true),
+        ("plain", false),
+        ("hand", true),
+    ])));
+    let versions: [(&str, u8, &[&str]); 3] =
+        [("terra", 1, &[]), ("plain", 1, &[]), ("hand", 1, &[])];
+    let shop = modrinth_of(&versions, &listed).await;
+    let world = World::new(&shop.uri());
+    let dir = world.add_as(ID, ServerKind::Fabric);
+    chosen_and_put(&world, &[("terra", 1), ("plain", 1)]).await;
+    forget_categories(&world);
+    let before = projects_asked(&shop).await.len();
+
+    // Nothing is asked for this alone.
+    let started = world.again();
+    started.contents.recognise(ID).await.unwrap();
+    assert_eq!(projects_asked(&shop).await.len(), before);
+
+    // A look for updates asks Modrinth anyway.
+    started.contents.look_for_updates(ID).await.unwrap();
+    assert_eq!(making_terrain(&started).await, ["terra-1.jar"]);
+    let asked = projects_asked(&shop).await;
+    assert_eq!(asked[before..], [["plain", "terra"]]);
+
+    // Once told, it is not asked again.
+    let started = world.again();
+    started.contents.look_for_updates(ID).await.unwrap();
+    assert_eq!(projects_asked(&shop).await.len(), before + 1);
+
+    // With a file that has no name yet, one question names all of them.
+    forget_categories(&world);
+    write(&dir, "mods/hand.jar", b"hand-1");
+    let started = world.again();
+    started.contents.recognise(ID).await.unwrap();
+    assert_eq!(making_terrain(&started).await, ["hand.jar", "terra-1.jar"]);
+    let asked = projects_asked(&shop).await;
+    assert_eq!(asked[before + 1..], [["hand", "plain", "terra"]]);
 }

@@ -459,12 +459,22 @@ impl Cores {
                         .set_aside(&mut busy, root, &name, false)
                         .and_then(|old| {
                             aside = old;
-                            move_new(filled, &at)
+                            move_new(filled, &at).inspect_err(|_| {
+                                // The one that was there comes back: without the
+                                // new one it is what there is.
+                                if let Some(old) = &aside
+                                    && move_new(&root.join(&old.name), &at).is_err()
+                                {
+                                    tracing::warn!("a core that was kept is lost");
+                                }
+                            })
                         })
                         .map(|()| list.clone()),
                 }
             };
-            if let Some(aside) = aside {
+            // Only with the new one in its place: otherwise it is back, or stays
+            // where it is until what is left over goes.
+            if let Some(aside) = aside.filter(|_| named.is_ok()) {
                 self.remove_aside(root, aside);
             }
             // Something, such as a virus scanner, may hold a file for a moment.
@@ -1048,6 +1058,33 @@ mod tests {
 
         assert!(matches!(copied, Err(Error::CoreDamaged)), "{copied:?}");
         assert!(home.cores.has(&key("26.4.1"), Some("bb")));
+    }
+
+    #[test]
+    fn the_core_that_was_there_comes_back_if_the_new_one_cannot_take_its_place() {
+        let mut home = home();
+        home.keep("26.4.1", "aa");
+        Arc::get_mut(&mut home.cores).unwrap().limit = Duration::ZERO;
+        let (_held, root) = home.cores.root().unwrap().unwrap();
+        let filled = root.join(format!("{TEMP_PREFIX}filled"));
+        std::fs::create_dir(&filled).unwrap();
+        std::fs::write(filled.join("new"), "").unwrap();
+        // As a virus scanner holds a new file: its folder cannot be renamed.
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().read(true),
+            1,
+        )
+        .open(filled.join("new"))
+        .unwrap();
+        let list = unfilled(&key("26.4.1"), &launch(), 25, Some("bb"));
+
+        let named = home.cores.name(&root, &filled, list);
+
+        assert!(named.is_err(), "{named:?}");
+        assert!(home.cores.has(&key("26.4.1"), Some("aa")));
+        let copied = home.copy("26.4.1", || {});
+        assert!(copied.is_ok(), "{copied:?}");
+        drop(held);
     }
 
     #[test]

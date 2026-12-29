@@ -16,6 +16,7 @@ use super::*;
 use crate::Error;
 use crate::http::handle;
 use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+use crate::store::at_save::{At, PLAIN_DRIVE, once};
 
 /// A Recycle Bin that keeps things in a folder of the test.
 #[derive(Clone)]
@@ -118,10 +119,15 @@ impl RecycleBin for Fake {
 /// An item as the shell shows one, with the place it was in spelled plainly.
 fn item(was: &Path, kept: &Path, when: i64) -> TrashItem {
     let parent = was.parent().unwrap().to_str().unwrap();
+    // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+    let plain = parent
+        .replacen(r"\\?\UNC\", r"\\", 1)
+        .trim_start_matches(r"\\?\")
+        .to_string();
     TrashItem {
         id: kept.as_os_str().to_os_string(),
         name: was.file_name().unwrap().to_os_string(),
-        original_parent: parent.strip_prefix(r"\\?\").unwrap_or(parent).into(),
+        original_parent: plain.into(),
         time_deleted: when,
     }
 }
@@ -1531,7 +1537,10 @@ fn a_file_system_that_cannot_replace_an_open_file_is_still_saved_to() {
     let mut files = sandbox.files(false);
     files.swap = |_, _| Err(ErrorKind::Unsupported.into());
     let read = files.read_text(&rel("a.txt")).unwrap();
-    files.write_text(&rel("a.txt"), &read, "mine").unwrap();
+    PLAIN_DRIVE.set(true);
+    let saved = files.write_text(&rel("a.txt"), &read, "mine");
+    PLAIN_DRIVE.set(false);
+    saved.unwrap();
     assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("mine"));
     assert_eq!(sandbox.names("server"), ["a.txt"]);
     let attributes = path.metadata().unwrap().file_attributes();
@@ -1572,27 +1581,23 @@ fn a_save_that_waits_does_not_overwrite_what_is_newer() {
     let mut files = sandbox.files(false);
     files.swap = |_, _| Err(ErrorKind::Unsupported.into());
     let read = files.read_text(&rel("a.txt")).unwrap();
-    let mut other = None;
-
-    let saved = files.write_text_with(&rel("a.txt"), &read, "mine", || {
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            // Read and write, but no delete.
-            .share_mode(3)
-            .open(&path)
-            .unwrap();
-        let path = path.clone();
-        other = Some(std::thread::spawn(move || {
-            let pause = std::time::Duration::from_millis(100);
-            std::thread::sleep(pause);
-            std::fs::write(&path, "theirs").unwrap();
-            // Still held: the save asks again before it can get through.
-            std::thread::sleep(pause);
-            drop(held);
-        }));
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        // Read and write, but no delete.
+        .share_mode(3)
+        .open(&path)
+        .unwrap();
+    let place = files.place(&rel("a.txt")).unwrap().path;
+    let (_doing, done) = once(At::Blocked, &place, move || {
+        std::fs::write(&path, "theirs").unwrap();
+        drop(held);
     });
 
-    other.unwrap().join().unwrap();
+    PLAIN_DRIVE.set(true);
+    let saved = files.write_text(&rel("a.txt"), &read, "mine");
+    PLAIN_DRIVE.set(false);
+
+    assert!(done.get());
     assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");
     assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("theirs"));
     assert_eq!(sandbox.names("server"), ["a.txt"]);
@@ -1642,11 +1647,4 @@ fn a_junction_on_the_way_is_found_and_a_folder_is_none() {
     assert!(handles::has_link(&root.join("through")).unwrap());
     assert!(handles::has_link(&root.join("through").join("inside")).unwrap());
     std::fs::remove_dir(root.join("through")).unwrap();
-}
-
-#[test]
-fn what_a_whole_backup_carries_of_what_is_noted_is_the_apps_and_not_shown() {
-    let key = [crate::content::CARRIED.to_string()];
-    assert!(is_hidden(&key));
-    assert!(!is_hidden(&["mods".to_string(), key[0].clone()]));
 }

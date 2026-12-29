@@ -131,6 +131,13 @@ pub struct Project {
     pub categories: Vec<String>,
 }
 
+impl Project {
+    /// Whether Modrinth sorts it among what makes terrain.
+    pub(super) fn makes_terrain(&self) -> bool {
+        self.categories.iter().any(|name| name == "worldgen")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {

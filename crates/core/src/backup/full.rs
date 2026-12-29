@@ -31,6 +31,7 @@ use super::place::{BadPlace, Home};
 use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
+use crate::content::CARRIED;
 use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
@@ -96,6 +97,11 @@ struct About {
     /// nothing.
     #[serde(default)]
     left_out: Vec<String>,
+    /// The zip holds, under [`CARRIED`], what the app noted of the contents
+    /// of the server. In a zip that does not say so, a file of that name is
+    /// one of the server's as any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    carried: bool,
     /// Last, so that a change of it that is cut short harms nothing before.
     note: String,
 }
@@ -157,6 +163,11 @@ impl Home {
     /// and gives the worlds as `world::find` does. What a server only appends to,
     /// its logs, is taken as far as it went when it was opened. The progress
     /// counts every byte twice: when it is packed and when it is read back.
+    ///
+    /// `carried` is what the app notes of the contents of the server, which
+    /// the zip holds under a name of its own and says so. Nothing is written
+    /// into the folder, and if the folder has something of that name, that
+    /// goes in instead.
     #[expect(clippy::too_many_arguments)]
     pub fn back_up_whole(
         &self,
@@ -166,6 +177,7 @@ impl Home {
         cause: Cause,
         note: &str,
         at: SystemTime,
+        carried: Option<&[u8]>,
         p: &Progress,
     ) -> Result<FullMade> {
         if server.config.id != self.server {
@@ -191,10 +203,11 @@ impl Home {
             level_name: worlds.level_name.clone(),
             bytes: 0,
             left_out: Vec::new(),
+            carried: false,
             note: shortened(note),
         };
         let left = LeftOut::new(running, &worlds.folders);
-        in_background(|| pack_server(&folder, &root, worlds, left, about, p))
+        in_background(|| pack_server(&folder, &root, worlds, left, about, carried, p))
     }
 
     /// The whole backups, and what they take with what is left of unfinished ones.
@@ -265,6 +278,7 @@ impl Home {
         contents.worlds = about.worlds;
         contents.level_name = about.level_name;
         contents.kind = Some(about.kind);
+        contents.carries = about.carried;
         Ok(Box::new(contents))
     }
 
@@ -466,6 +480,7 @@ fn pack_server(
     worlds: &Worlds,
     mut left: LeftOut,
     mut about: About,
+    carried: Option<&[u8]>,
     p: &Progress,
 ) -> Result<FullMade> {
     let part = part_in(folder, UNFINISHED)?;
@@ -522,6 +537,16 @@ fn pack_server(
     for path in &dirs {
         packing.check()?;
         packing.dir(path)?;
+    }
+    // What the user has under the name of what the app notes is theirs, and
+    // goes in as any other: then nothing that is noted goes with it.
+    // So is a link of that name, which is not followed and not taken.
+    let is_theirs = |path: &String| is_below(&path.to_lowercase(), CARRIED);
+    let there = dirs.iter().chain(packing.put.keys()).chain(&links);
+    let theirs = there.chain(&left.names).any(is_theirs);
+    if let Some(carried) = carried.filter(|_| !theirs) {
+        packing.add(CARRIED, carried, about.at)?;
+        about.carried = true;
     }
     about.worlds = worlds.folders.clone();
     about.bytes = packing.put.values().flatten().sum();
@@ -742,6 +767,17 @@ impl<'a> Packing<'a> {
             .map_err(|error| unzipped(self.path, error))
     }
 
+    /// Puts `bytes` in as the file `path`, which is none of the server folder.
+    fn add(&mut self, path: &str, bytes: &[u8], at: u64) -> Result<()> {
+        self.check()?;
+        self.start(path, bytes.len() as u64, to_ticks(from_millis(at)))?;
+        self.zip
+            .write_all(bytes)
+            .map_err(|error| unwritten(self.path, error))?;
+        self.put.insert(path.to_string(), Some(bytes.len() as u64));
+        Ok(())
+    }
+
     /// Forgets the files that are not among `files` any more, which are there now,
     /// and those of `worlds` that are others by now, to be read again. What else a
     /// server has changes all the time and is left as it was read. The bytes of
@@ -895,6 +931,8 @@ struct ZipContents {
     /// Where each entry is in the zip.
     places: Vec<usize>,
     left_out: Vec<String>,
+    /// It says that it holds what the app noted of the contents.
+    carries: bool,
 }
 
 impl ZipContents {
@@ -963,6 +1001,7 @@ impl ZipContents {
             entries,
             places,
             left_out,
+            carries: false,
         })
     }
 
@@ -991,6 +1030,10 @@ impl Contents for ZipContents {
 
     fn left_out(&self) -> &[String] {
         &self.left_out
+    }
+
+    fn carries(&self) -> bool {
+        self.carries
     }
 
     fn copy(&mut self, entry: usize, to: &mut dyn Write) -> Result<()> {
