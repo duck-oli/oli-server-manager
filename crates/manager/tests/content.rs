@@ -3596,3 +3596,56 @@ fn the_source_switch_ends_at_the_same_edge_on_the_page_of_modpacks(cx: &mut Test
     run.click(cx, "모드팩");
     assert_eq!(end(cx), here);
 }
+
+const LOOKING: &str = "찾는 중";
+const FETCHING: &str = "더 가져오는 중";
+
+#[gpui_kit::test]
+fn a_search_under_way_is_told_and_what_was_found_before_cannot_be_chosen(
+    cx: &mut TestAppContext,
+) {
+    let run = finding(cx);
+    assert!(!run.has(cx, LOOKING));
+    run.backend.hold_content_searches();
+    run.type_into(cx, "플러그인 이름으로 찾기", "blue");
+    run.wait(cx, Duration::from_millis(400));
+    assert!(run.has(cx, LOOKING));
+    // The count of the search before is not said of this one.
+    assert!(!run.has(cx, "4개"));
+    assert!(run.disabled(cx, "BlueMap 넣기"));
+    run.click(cx, "BlueMap 넣기");
+    // Nor by the keyboard.
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "enter");
+    assert!(run.changes().is_empty());
+
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, LOOKING));
+    assert!(!run.disabled(cx, "BlueMap 넣기"));
+}
+
+#[gpui_kit::test]
+fn the_first_search_and_the_next_page_are_told_while_they_are_fetched(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let many = (0..25).map(|n| hit(&format!("P{n:02}"), None)).collect();
+    backend.set_content_results(Kind::Plugin, many);
+    backend.hold_content_searches();
+    let run = finding_with(cx, backend);
+    assert!(run.has(cx, LOOKING));
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, LOOKING) && !run.has(cx, FETCHING));
+
+    run.backend.hold_content_searches();
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "end");
+    assert_eq!(run.searched().offset, 20);
+    assert!(run.has(cx, FETCHING));
+    // What is there is of this search, and can be chosen.
+    assert!(!run.disabled(cx, "P19 넣기"));
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, FETCHING));
+}

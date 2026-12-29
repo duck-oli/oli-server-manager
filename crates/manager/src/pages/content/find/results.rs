@@ -19,7 +19,7 @@ use mcsm_core::{
     content::modrinth::{Found, Query},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, focus_mark_within, icon, spinner,
+    BtnStyle, IconName, button, card, focus_mark_within, icon, reveal, spinner,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_scrollbar,
 };
@@ -75,6 +75,9 @@ pub(crate) struct Results {
     /// dropped.
     asked: u64,
     asking: bool,
+    /// Another search is under way: what is listed is of the one before, and
+    /// cannot be chosen.
+    renewing: bool,
     failed: bool,
     marks: Marks,
     /// The result the keyboard stands at.
@@ -122,6 +125,7 @@ impl Results {
             passed: 0,
             asked: 0,
             asking: false,
+            renewing: false,
             failed: false,
             marks: Marks::default(),
             cursor: 0,
@@ -140,8 +144,9 @@ impl Results {
         self.query.as_ref()
     }
 
+    /// Of the search that is listed: none while another is under way.
     pub(crate) fn total(&self) -> Option<u32> {
-        self.total
+        self.total.filter(|_| !self.renewing)
     }
 
     pub(crate) fn mark(&mut self, marks: Marks, cx: &mut Context<Self>) {
@@ -159,6 +164,7 @@ impl Results {
     /// Another search. What the last one found stays until this is answered.
     pub(crate) fn search(&mut self, query: Query, cx: &mut Context<Self>) {
         self.query = Some(query);
+        self.renewing = true;
         // Nothing more is fetched of what is passed by.
         self.pictures.wanted.clear();
         self.pictures.fetching.clear();
@@ -192,6 +198,7 @@ impl Results {
                     return;
                 }
                 results.asking = false;
+                results.renewing = false;
                 match answer {
                     Ok(page) => results.take(offset, page.hits, page.total, cx),
                     Err(error) => {
@@ -298,7 +305,8 @@ impl Results {
         let Some(hit) = self.hits.get(ix) else {
             return;
         };
-        if !self.marks.busy && !self.marks.held.contains(&hit.project) {
+        let locked = self.marks.busy || self.renewing;
+        if !locked && !self.marks.held.contains(&hit.project) {
             cx.emit(Pressed(hit.clone()));
         }
     }
@@ -369,7 +377,7 @@ impl Results {
             .name(format!("{title} {}", words.add))
             .when_some(words.icon, |button, icon| button.icon(icon))
             .compact()
-            .disabled(self.marks.busy)
+            .disabled(self.marks.busy || self.renewing)
             .tab_stop(ix == self.cursor)
             .on_click(move |_, _, cx| {
                 let _ = results.update(cx, |results, cx| results.press(ix, cx));
@@ -573,6 +581,36 @@ impl Results {
     }
 }
 
+impl Results {
+    /// Says that more is being fetched, or that another search is under way.
+    fn asked_line(&self) -> impl IntoElement + use<> {
+        let words = self.asking.then(|| {
+            match self.renewing || self.hits.is_empty() {
+                true => "찾는 중",
+                false => "더 가져오는 중",
+            }
+        });
+        reveal("found-asking", words, |words, _, _| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(size::CHIP_GAP)
+                .pt(size::FOUND_BETWEEN)
+                .text_color(color::DIM)
+                .child(spinner())
+                .child(
+                    div()
+                        .id("found-asking")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(words)
+                        .child(words),
+                )
+        })
+    }
+}
+
 impl Render for Results {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unreached = self.failed.then(|| self.unreached(cx));
@@ -588,7 +626,8 @@ impl Render for Results {
                 .flex()
                 .flex_col()
                 .children(unreached)
-                .children(nothing);
+                .children(nothing)
+                .child(self.asked_line());
         }
         let lines = uniform_list(
             "found-rows",
@@ -616,7 +655,6 @@ impl Render for Results {
             .size_full()
             .flex()
             .flex_col()
-            .gap(size::FOUND_BETWEEN)
             .child(
                 with_scrollbar(
                     div().size_full().child(area),
@@ -630,7 +668,9 @@ impl Render for Results {
                 // where the box above them does.
                 .mr(-size::BAR_ROOM),
             )
-            .children(unreached)
+            // Each brings its own room above, so that nothing is left of it.
+            .children(unreached.map(|unreached| div().pt(size::FOUND_BETWEEN).child(unreached)))
+            .child(self.asked_line())
     }
 }
 

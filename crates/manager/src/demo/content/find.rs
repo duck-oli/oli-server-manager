@@ -44,6 +44,7 @@ pub(super) struct DemoFind {
     /// The projects of which nothing fits.
     unfit: HashSet<String>,
     held_icons: Option<watch::Sender<bool>>,
+    held_searches: Option<watch::Sender<bool>>,
     icons: Vec<String>,
     /// What every search says there is on all pages, in place of the count of
     /// what it has.
@@ -93,6 +94,17 @@ impl DemoBackend {
         }
     }
 
+    /// Holds back the answers of searches from now on, until they are released.
+    pub fn hold_content_searches(&self) {
+        self.lock().content.find.held_searches = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_content_searches(&self) {
+        if let Some(held) = self.lock().content.find.held_searches.take() {
+            held.send_replace(false);
+        }
+    }
+
     /// Every search says from now on that there are `total` results, also
     /// where its pages end sooner.
     pub fn set_content_total(&self, total: u32) {
@@ -133,7 +145,8 @@ impl DemoBackend {
         } else {
             Ok(page(find, &query))
         };
-        Box::pin(std::future::ready(answer))
+        let gate = find.held_searches.as_ref().map(watch::Sender::subscribe);
+        later(gate, move || answer)
     }
 
     pub(in crate::demo) fn projects_in(&self, id: &str, kind: Kind) -> HashSet<String> {
