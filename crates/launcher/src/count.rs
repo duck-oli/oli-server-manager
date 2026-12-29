@@ -17,6 +17,8 @@ pub(crate) enum Does {
     Looks,
     /// Bytes that came are put into a file.
     Puts,
+    /// It is tried whether a second name of a file goes into a folder.
+    Links,
 }
 
 #[cfg(not(test))]

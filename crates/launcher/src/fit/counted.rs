@@ -198,3 +198,11 @@ async fn what_a_manager_sends_is_not_written_by_a_thread_of_the_network() {
     // All of this test but the disk is on one thread.
     assert!(!puts.contains(&std::thread::current().id()));
 }
+
+#[tokio::test]
+async fn whether_links_go_is_tried_once_for_a_store_and_a_folder() {
+    let world = world(3);
+    world.start().await;
+    let tried = threads(world.temp.path(), Does::Links);
+    assert_eq!(tried.len(), 1);
+}
