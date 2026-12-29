@@ -333,9 +333,9 @@ impl Contents {
             .collect()
             .await;
         if !hashed.is_empty() {
-            lock(&held.memory)
-                .record
-                .get_or_insert_default()
+            // While the record cannot be read this goes into its stand-in, and is
+            // hashed again: as a record it would take the place of that one.
+            self.record(id, &mut lock(&held.memory))
                 .files
                 .extend(hashed);
             self.write(id, held).await;

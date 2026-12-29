@@ -692,6 +692,34 @@ async fn a_record_keeps_what_a_later_version_wrote() {
     assert!(written["files"]["plugins/two.jar"].is_object());
 }
 
+/// What is hashed while the record cannot be read is not the beginning of a
+/// record: written later, it would be all there is, without the modpack.
+#[tokio::test]
+async fn files_hashed_while_the_record_cannot_be_read_do_not_take_its_place() {
+    let (_server, address) = modrinth(Known::default()).await;
+    let world = World::new(ServerKind::Paper, &address);
+    world.put("plugins/a.jar", &plugin("A", "1"));
+    world.contents.recognise(ID).await.unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(world.record()).unwrap()).unwrap();
+    record["pack"] = json!({ "name": "a pack" });
+    fs::write(world.record(), record.to_string()).unwrap();
+
+    let again = world.again(&address);
+    let held = keep_unread(&world.record());
+    world.put("plugins/b.jar", &plugin("B", "1"));
+    again.recognise(ID).await.unwrap();
+    drop(held);
+    world.put("plugins/c.jar", &plugin("C", "1"));
+    again.recognise(ID).await.unwrap();
+
+    let written: Value = serde_json::from_slice(&fs::read(world.record()).unwrap()).unwrap();
+    assert_eq!(written["pack"], record["pack"], "{written}");
+    for file in ["a", "b", "c"] {
+        let file = format!("plugins/{file}.jar");
+        assert!(written["files"][&file].is_object(), "{file}: {written}");
+    }
+}
+
 #[tokio::test]
 async fn what_does_not_fit_the_server_says_so() {
     let (mine, theirs, older) = (
