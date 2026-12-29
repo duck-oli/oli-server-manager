@@ -515,6 +515,112 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
     }
 
+    /// The titles of the windows of a process that can be seen, with their handles.
+    fn windows_of(process: u32) -> Vec<(isize, String)> {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        };
+        struct Found(u32, Vec<(isize, String)>);
+        unsafe extern "system" fn note(window: HWND, found: LPARAM) -> i32 {
+            // SAFETY: it is the one below, which outlives the call of `EnumWindows`.
+            let found = unsafe { &mut *(found as *mut Found) };
+            let (mut process, mut title) = (0, [0u16; 200]);
+            // SAFETY: both outlive the calls, and the title has the length given.
+            let (visible, length) = unsafe {
+                GetWindowThreadProcessId(window, &mut process);
+                (
+                    IsWindowVisible(window) != 0,
+                    GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32),
+                )
+            };
+            if visible && process == found.0 {
+                let title = String::from_utf16_lossy(&title[..length as usize]);
+                found.1.push((window as isize, title));
+            }
+            1
+        }
+        let mut found = Found(process, Vec::new());
+        // SAFETY: `note` is called only during the call.
+        unsafe { EnumWindows(Some(note), &raw mut found as LPARAM) };
+        found.1
+    }
+
+    /// The real app as the second one, without any rights: `MCSM_TRIAL_APP` names the
+    /// exe and `MCSM_TRIAL_DATA` a folder for its data, never the user's own. No other
+    /// app may run. Shows a window for a moment.
+    #[test]
+    #[ignore = "starts the real app on the desktop of the user"]
+    fn the_real_app_says_that_it_is_up_or_ends_and_is_heard() {
+        let app = std::env::var_os("MCSM_TRIAL_APP").unwrap();
+        let data = std::path::PathBuf::from(std::env::var_os("MCSM_TRIAL_DATA").unwrap());
+        let busy = || {
+            let name = wide(OsStr::new(&format!(r"Local\{APP_ID}-running")));
+            // SAFETY: the name ends in a zero.
+            let guard = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+            owned(guard).is_some()
+        };
+        assert!(!busy(), "an app runs already");
+        let start = |number: u32, args: &[&str], home: &Path| {
+            let process = nobody(number);
+            let after = After::expect(process).unwrap();
+            let child = std::process::Command::new(&app)
+                .args(args)
+                .args([GAVE_UP, &process.to_string()])
+                .env("USERPROFILE", home)
+                .env("LOCALAPPDATA", home.join("local"))
+                .env("APPDATA", home.join("roaming"))
+                .spawn()
+                .unwrap();
+            let since = Instant::now();
+            let up = after.is_up_within(LONG, busy);
+            println!("{args:?}: up {up} after {:?}", since.elapsed());
+            (child, up, since.elapsed())
+        };
+        let end = |mut child: std::process::Child| {
+            let _ = child.kill();
+            child.wait().unwrap();
+            let since = Instant::now();
+            while busy() && since.elapsed() < LET_GO {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!busy());
+        };
+        let good = data.join("good");
+        std::fs::create_dir_all(good.join("local")).unwrap();
+        std::fs::create_dir_all(good.join("roaming")).unwrap();
+
+        let (child, up, _) = start(4, &[], &good);
+        let windows = windows_of(child.id());
+        println!("windows: {windows:?}, the guard is held: {}", busy());
+        end(child);
+        assert!(up && windows.iter().any(|(_, title)| title == crate::APP_NAME));
+
+        let (mut child, up, _) = start(5, &["--tray"], &good);
+        let windows = windows_of(child.id());
+        let runs = child.try_wait().unwrap().is_none();
+        println!(
+            "windows: {windows:?}, it runs: {runs}, the guard is held: {}",
+            busy()
+        );
+        end(child);
+        assert!(up && runs && windows.is_empty());
+
+        // A file is where its folder is to be.
+        let bad = data.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("local"), "").unwrap();
+        let (mut child, up, took) = start(6, &[], &bad);
+        std::thread::sleep(Duration::from_secs(1));
+        let ended = child.try_wait().unwrap();
+        println!(
+            "it ended with {ended:?}, windows: {:?}",
+            windows_of(child.id())
+        );
+        end(child);
+        assert!(!up && ended.is_some() && took < LONG / 4);
+    }
+
     /// A process that is none, for the names: the tests run side by side.
     fn nobody(number: u32) -> u32 {
         std::process::id() ^ (number << 28)

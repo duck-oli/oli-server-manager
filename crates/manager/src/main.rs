@@ -120,7 +120,7 @@ use mcsm_manager::{
     explain, installer,
     logfile::LogFile,
     messages::kind_of,
-    open_main_window,
+    open_main_window_then,
     pages::settings::{CopyDemo, show_copy_demo},
     session::SessionStop,
     single::{self, Instance},
@@ -533,7 +533,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let performance = pace.is_some() || pointed || variant == "started";
     let read = backend.clone();
     let spoken = backend.clone();
-    let first = move |model: &Entity<AppModel>, _: bool, cx: &mut App| {
+    let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if performance {
             model.update(cx, |model, cx| model.open(Page::Performance, cx));
         }
@@ -694,7 +694,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             }
         });
     };
-    run(backend, false, events, heard, || {}, first);
+    run(backend, false, events, heard, || {}, first, |_, _| {});
 }
 
 /// The folder of `--demo rights-never`.
@@ -1060,21 +1060,19 @@ fn real(
         Ok(backend) => {
             let told = backend.armed();
             let before = before.clone();
-            let first = move |model: &Entity<AppModel>, stands: bool, cx: &mut App| {
-                match &before {
-                    Some(before) if stands => before.say_up(),
-                    // Of no use to anyone: the other one goes on.
-                    Some(before) if before.waits() => {
-                        tracing::error!("the app has no window as the user");
-                        cx.quit();
-                        return;
-                    }
-                    _ => {}
+            let stands = move |stands: bool, cx: &mut App| match &before {
+                Some(before) if stands => before.say_up(),
+                // Of no use to anyone: the other one goes on.
+                Some(before) if before.waits() => {
+                    tracing::error!("the app has no window as the user");
+                    cx.quit();
                 }
-                came_up(origin, model, cx);
+                _ => {}
             };
+            let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
             let backend = Rc::new(backend);
-            run(backend, in_tray, events, heard, written.clone(), first);
+            let log = written.clone();
+            run(backend, in_tray, events, heard, log, first, stands);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
         }
         Err(error) => failed(&error),
@@ -1144,8 +1142,10 @@ fn run(
     mut heard: UnboundedReceiver<TrayEvent>,
     // Writes the rest of the log, before the process may be gone.
     written: impl Fn() + Clone + 'static,
-    // What to do then, with whether there is a window or an icon to open one with.
-    first: impl FnOnce(&Entity<AppModel>, bool, &mut App) + 'static,
+    // What to do once the model is there. The window opens later.
+    first: impl FnOnce(&Entity<AppModel>, &mut App) + 'static,
+    // Told whether there is a window, or an icon to open one with, once that is known.
+    stands: impl FnOnce(bool, &mut App) + 'static,
 ) {
     let app = gpui_kit::application()
         .with_assets(mcsm_ui::assets())
@@ -1170,11 +1170,11 @@ fn run(
         let model = AppModel::launch(backend.clone(), desktop, cx);
         if hidden {
             model.update(cx, |model, cx| model.started_hidden(cx));
+            stands(true, cx);
         } else {
-            open_main_window(&model, cx);
+            open_main_window_then(&model, cx, stands);
         }
-        let stands = hidden || model.read(cx).window().is_some();
-        first(&model, stands, cx);
+        first(&model, cx);
 
         let of = model.clone();
         cx.spawn(async move |cx| {

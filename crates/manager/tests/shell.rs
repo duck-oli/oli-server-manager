@@ -35,7 +35,7 @@ use mcsm_manager::{
     AppModel, Backend as _, BrokenWhy, CloseAction, Desktop, Notification, Page, Question,
     demo::{Call, DemoBackend},
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
-    open_main_window,
+    open_main_window, open_main_window_then,
 };
 use mcsm_ui::Dot;
 
@@ -79,6 +79,33 @@ struct Run {
     backend: Rc<DemoBackend>,
     desktop: Rc<FakeDesktop>,
     model: Entity<AppModel>,
+}
+
+#[gpui_kit::test]
+fn whoever_opens_the_window_hears_of_it_once_it_is_there(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let ask = |model: &Entity<AppModel>, cx: &mut App| {
+        let (heard, of) = (heard.clone(), model.clone());
+        open_main_window_then(model, cx, move |opened, cx| {
+            let there = of.read(cx).window().is_some();
+            heard.borrow_mut().push((opened, there));
+        });
+    };
+    let model = cx.update(|cx| {
+        let desktop = Rc::new(FakeDesktop::default());
+        let model = AppModel::launch(Rc::new(DemoBackend::new()), desktop, cx);
+        ask(&model, cx);
+        // Not at once: the app is still at what asked for it.
+        assert_eq!(*heard.borrow(), []);
+        model
+    });
+    cx.run_until_parked();
+    assert_eq!(*heard.borrow(), [(true, true)]);
+    // One that is there already is brought forward.
+    cx.update(|cx| ask(&model, cx));
+    cx.run_until_parked();
+    assert_eq!(*heard.borrow(), [(true, true); 2]);
 }
 
 fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
