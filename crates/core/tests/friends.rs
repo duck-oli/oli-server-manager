@@ -18,7 +18,8 @@ use std::time::Duration;
 use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
 use mcsm_core::content::{Contents, Edit, Kind, Sha512 as Hash, Told};
 use mcsm_core::friends::{
-    Defaults, Friends, InTheWay, NotSent, Own, in_the_way, options_not_sent, recommended_memory,
+    Defaults, Friends, InTheWay, LoaderFor, NotSent, Own, in_the_way, options_not_sent,
+    recommended_memory,
 };
 use mcsm_core::http::Http;
 use mcsm_core::model::{ArclightLoader, ServerConfig, ServerKind};
@@ -974,6 +975,7 @@ async fn the_recommended_settings_are_sieved_before_they_are_sent() {
         loader: None,
         memory_mb: Some(100),
         jvm: " -XX:+UseZGC  -javaagent:a.jar\n-XX:-UseNUMA -Xss1M -Xmx9G".to_string(),
+        ..Defaults::default()
     };
     world.friends.set_defaults(ID, chosen.clone()).unwrap();
 
@@ -998,11 +1000,10 @@ async fn the_loader_of_a_server_without_mods_is_fabric_once_friends_are_given_a_
     assert_eq!(of_paper(), None);
     paper.add(Place::Mod, "a.jar", &jar("a"));
     assert_eq!(of_paper(), loader(LoaderKind::Fabric, None));
-    let chosen = Defaults {
-        loader: Some("0.18.4".to_string()),
-        ..Defaults::default()
-    };
-    paper.friends.set_defaults(ID, chosen.clone()).unwrap();
+    paper
+        .friends
+        .set_defaults(ID, chosen_for(LoaderKind::Fabric, "26.4.1", "0.18.4"))
+        .unwrap();
     assert_eq!(of_paper(), loader(LoaderKind::Fabric, Some("0.18.4")));
 
     // A server with mods has its own, of the version it has.
@@ -1015,7 +1016,8 @@ async fn the_loader_of_a_server_without_mods_is_fabric_once_friends_are_given_a_
         let world = World::new(kind).await;
         let found = world.contents.friends_loader(ID).unwrap();
         assert_eq!(found, loader(of_link, Some("7")), "{kind:?}");
-        world.friends.set_defaults(ID, chosen.clone()).unwrap();
+        let chosen = chosen_for(of_link, "26.4.1", "0.18.4");
+        world.friends.set_defaults(ID, chosen).unwrap();
         let found = world.contents.friends_loader(ID).unwrap();
         assert_eq!(found, loader(of_link, Some("0.18.4")), "{kind:?}");
     }
@@ -1025,15 +1027,119 @@ async fn the_loader_of_a_server_without_mods_is_fabric_once_friends_are_given_a_
     assert_eq!(found, loader(LoaderKind::Forge, None));
 }
 
+/// A version of a loader that was chosen for friends, of this game.
+fn chosen_for(kind: LoaderKind, game: &str, version: &str) -> Defaults {
+    Defaults {
+        loader: Some(version.to_string()),
+        loader_for: Some(LoaderFor {
+            kind,
+            game: game.to_string(),
+        }),
+        ..Defaults::default()
+    }
+}
+
+/// Another core for the one server, whose build this is.
+fn change_core(world: &World, kind: ServerKind, game: &str, build: &str) {
+    let change = |config: &mut ServerConfig| {
+        config.kind = kind;
+        config.game = game.to_string();
+        config.build = build.to_string();
+    };
+    world.store.change(ID, change).unwrap();
+}
+
+#[tokio::test]
+async fn a_build_chosen_for_friends_counts_only_for_the_core_it_was_chosen_for() {
+    let world = World::new(ServerKind::Forge).await;
+    change_core(&world, ServerKind::Forge, "1.20.1", "47.4.0");
+    let chosen = Defaults {
+        memory_mb: Some(8192),
+        jvm: "-XX:+UseZGC".to_string(),
+        ..chosen_for(LoaderKind::Forge, "1.20.1", "47.3.0")
+    };
+    world.friends.set_defaults(ID, chosen.clone()).unwrap();
+    let now = || {
+        let loader = world.contents.friends_loader(ID).unwrap().unwrap();
+        (loader.kind, loader.version.unwrap())
+    };
+    assert_eq!(now(), (LoaderKind::Forge, "47.3.0".to_string()));
+
+    // Another kind, another game, and both.
+    for (kind, game, build, of_link) in [
+        (
+            ServerKind::NeoForge,
+            "1.20.1",
+            "47.1.106",
+            LoaderKind::NeoForge,
+        ),
+        (ServerKind::Forge, "26.4.1", "68.0.2", LoaderKind::Forge),
+        (
+            ServerKind::NeoForge,
+            "26.4.1",
+            "26.4.1.5",
+            LoaderKind::NeoForge,
+        ),
+    ] {
+        change_core(&world, kind, game, build);
+        assert_eq!(now(), (of_link, build.to_string()));
+        let pack = world.pack().await;
+        assert_eq!(pack.memory_mb, 8192);
+        assert_eq!(pack.jvm, ["-XX:+UseZGC"]);
+    }
+
+    // Another build of the same core leaves it, and so does the way back.
+    change_core(&world, ServerKind::Forge, "1.20.1", "47.4.1");
+    assert_eq!(now(), (LoaderKind::Forge, "47.3.0".to_string()));
+    assert_eq!(world.friends.defaults(ID).unwrap(), chosen);
+}
+
+#[tokio::test]
+async fn a_build_chosen_before_its_core_was_noted_stays_only_where_it_fits() {
+    use ServerKind::{Fabric, Forge, NeoForge, Quilt};
+    for (kind, game, build, chosen, stays) in [
+        (Fabric, "26.4.1", "0.18.4", "0.18.3", true),
+        (Quilt, "26.4.1", "0.29.2", "0.29.1", true),
+        (Forge, "1.20.1", "47.4.0", "47.3.0", true),
+        (NeoForge, "26.4.1", "26.4.1.5", "26.4.1.4-beta", true),
+        (Fabric, "26.4.1", "0.18.4", "47.3.0", false),
+        (Forge, "26.4.1", "68.0.2", "47.3.0", false),
+        (Forge, "1.20.1", "47.4.0", "0.18.3", false),
+        (NeoForge, "26.4.1", "26.4.1.5", "47.3.0", false),
+        (NeoForge, "26.4.1", "26.4.1.5", "21.1.268", false),
+    ] {
+        let world = World::new(kind).await;
+        change_core(&world, kind, game, build);
+        let old = Defaults {
+            loader: Some(chosen.to_string()),
+            memory_mb: Some(8192),
+            ..Defaults::default()
+        };
+        world.friends.set_defaults(ID, old).unwrap();
+        let now = || {
+            let loader = world.contents.friends_loader(ID).unwrap().unwrap();
+            loader.version.unwrap()
+        };
+
+        let taken = if stays { chosen } else { build };
+        assert_eq!(now(), taken, "{kind:?} {game} {chosen}");
+        // From then on it is one of this core, or gone.
+        let defaults = world.friends.defaults(ID).unwrap();
+        assert_eq!(defaults.loader.is_some(), stays);
+        assert_eq!(defaults.loader_for.is_some(), stays);
+        assert_eq!(defaults.memory_mb, Some(8192));
+        change_core(&world, kind, "1.19.2", "9");
+        assert_eq!(now(), "9");
+    }
+}
+
 #[tokio::test]
 async fn what_is_told_not_to_be_for_friends_is_asked_about_before_it_goes_in() {
     let asked = async |world: &World, place, name: &str, bytes: &[u8]| {
         let file = world.chosen(name, bytes);
-        world
-            .contents
-            .unfit_for_friends(ID, place, file)
-            .await
-            .unwrap()
+        let asks = world.contents.asks_for_friends(ID, place, file).await;
+        let asks = asks.unwrap().filter(|asks| asks.unfit);
+        asks.map(|asks| asks.title)
     };
     let forge = zipped(&[("META-INF/mods.toml", "[[mods]]\nmodId = \"f\"")]);
     let plugin = zipped(&[("plugin.yml", "name: Vault\nversion: 1")]);
@@ -1072,6 +1178,45 @@ async fn what_is_told_not_to_be_for_friends_is_asked_about_before_it_goes_in() {
     assert_eq!(other.as_deref(), Some("known"));
     // Looking puts nothing in.
     assert_eq!(world.friends.own(ID).unwrap(), []);
+}
+
+#[tokio::test]
+async fn what_a_file_would_take_the_place_of_is_told_before_and_stays_required() {
+    let world = World::new(ServerKind::Fabric).await;
+    let friends = &world.friends;
+    world.add(Place::Mod, "sodium.jar", &jar("sodium"));
+    world.add(Place::Mod, "other.jar", &jar("other"));
+    friends.must(ID, Place::Mod, "other.jar", false).unwrap();
+    world.add(
+        Place::ResourcePack,
+        "sodium.zip",
+        &zipped(&[("pack.mcmeta", "{}")]),
+    );
+    let told = async |name: &str, bytes: &[u8]| {
+        let file = world.chosen(name, bytes);
+        let asks = world.contents.asks_for_friends(ID, Place::Mod, file).await;
+        let replaces = asks.unwrap().map(|asks| asks.replaces).unwrap_or_default();
+        let names = replaces.into_iter().map(|one| (one.name, one.must));
+        names.collect::<Vec<_>>()
+    };
+    let sodium = || ("sodium.jar".to_string(), true);
+    let other = || ("other.jar".to_string(), false);
+
+    // By its name, as Windows compares it, and by what the mod calls itself.
+    assert_eq!(told("SODIUM.jar", &jar("new")).await, [sodium()]);
+    assert_eq!(told("sodium-2.jar", &jar("sodium")).await, [sodium()]);
+    assert_eq!(told("new.jar", &jar("new")).await, []);
+    // One of each: what was required stays so, whichever comes first.
+    let both = jar("sodium");
+    assert_eq!(told("other.jar", &both).await, [other(), sodium()]);
+    assert_eq!(friends.own(ID).unwrap().len(), 3, "looking changes nothing");
+
+    world.add(Place::Mod, "other.jar", &both);
+
+    let own = friends.own(ID).unwrap();
+    let mods: Vec<_> = own.iter().filter(|one| one.place == Place::Mod).collect();
+    assert_eq!(mods.len(), 1);
+    assert_eq!((mods[0].name.as_str(), mods[0].must), ("other.jar", true));
 }
 
 #[tokio::test]
@@ -1377,15 +1522,12 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
     // With them what only the pack would have brought.
     assert_eq!((told.left_out, told.left_out_needed), (4, true));
 
-    // The server has another game by now: the mods would not load there.
+    // The server has another game by now: nothing of the pack is for it, so
+    // nothing of it is missing.
     fs::write(folder.join("a.json"), pack("1.20.1").to_string()).unwrap();
     let older = pack_of(&world.again()).await;
-    // Mods of another game would not load: they are not missing.
-    assert_eq!((older.left_out, older.left_out_needed), (2, true));
-    assert_eq!(
-        names(&older),
-        ["optional.jar", "shared.jar", "pretty.zip", "shine.zip"]
-    );
+    assert_eq!((older.left_out, older.left_out_needed), (0, false));
+    assert_eq!(names(&older), ["optional.jar", "shared.jar"]);
 }
 
 /// Writes what is noted of the modpack of the one server.

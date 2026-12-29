@@ -246,9 +246,21 @@ fn the_question_of_the_downloads_is_the_only_one(cx: &mut TestAppContext) {
 
     run.quit_from_tray(cx);
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
+    assert!(run.has(cx, "친구 2명의 접속이 끊깁니다."));
     run.click(cx, "취소하고 끝내기");
 
     assert_eq!(run.question(cx), None, "not one after another");
+}
+
+#[gpui_kit::test]
+fn the_question_of_the_downloads_says_nothing_of_friends_where_none_is_on(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+
+    run.quit_from_tray(cx);
+
+    assert!(run.has(cx, "새로 만들던 서버는 지웁니다."));
+    assert!(!run.has(cx, "친구 0명의 접속이 끊깁니다."));
 }
 
 #[gpui_kit::test]

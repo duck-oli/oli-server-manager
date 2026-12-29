@@ -5,7 +5,7 @@
 use std::{collections::VecDeque, mem::discriminant, time::Duration};
 
 use gpui_kit::{ClipboardItem, Context};
-use mcsm_core::friends::Asked;
+use mcsm_core::friends::{Asked, Defaults};
 use mcsm_link::Place;
 
 use super::{Act, AppModel, Line, Question};
@@ -30,7 +30,7 @@ pub enum FriendsDemo {
     Web,
 }
 
-/// A switch of the page that was pressed, to be saved.
+/// What was changed on the page, to be saved: a switch, or what is recommended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Press {
     Shown(bool),
@@ -39,6 +39,7 @@ pub(crate) enum Press {
         name: String,
         must: bool,
     },
+    Defaults(Defaults),
 }
 
 impl Press {
@@ -68,8 +69,9 @@ pub(super) struct FriendsState {
     number: u64,
     /// What was pressed and waits to be saved, by server, the oldest first.
     pressed: VecDeque<(String, Press)>,
-    /// One is being saved: they are saved one at a time, in the order pressed.
-    saving: bool,
+    /// The server of the one that is being saved: they are saved one at a time,
+    /// in the order pressed.
+    saving: Option<String>,
     /// How often something was pressed or saved.
     changes: u64,
     /// How often an exchange of the link began: what was asked for of the old
@@ -84,7 +86,7 @@ pub(super) struct FriendsState {
 impl FriendsState {
     /// Whether nothing of the page is on its way.
     pub(super) fn settled(&self) -> bool {
-        self.pressed.is_empty() && !self.saving && !self.renewing
+        self.pressed.is_empty() && self.saving.is_none() && !self.renewing
     }
 
     pub(super) fn renewing(&self) -> bool {
@@ -105,8 +107,8 @@ impl AppModel {
         self.backend.launcher_shown()
     }
 
-    /// Saves a switch that was pressed. What is pressed later for the same
-    /// switch takes the place of what still waits.
+    /// Saves what was changed, also once the page is gone. What is pressed later
+    /// for the same switch takes the place of what still waits.
     pub(crate) fn press_switch(&mut self, server: &str, press: Press, cx: &mut Context<Self>) {
         let waits = &mut self.friends.pressed;
         waits.retain(|(of, waiting)| of != server || !waiting.same(&press));
@@ -117,27 +119,32 @@ impl AppModel {
     }
 
     fn save_presses(&mut self, cx: &mut Context<Self>) {
-        if self.friends.saving {
+        if self.friends.saving.is_some() {
             return;
         }
         let Some((server, press)) = self.friends.pressed.pop_front() else {
             return;
         };
-        self.friends.saving = true;
+        self.friends.saving = Some(server.clone());
+        let failed = match press {
+            Press::Defaults(_) => "저장하지 못했습니다",
+            Press::Shown(_) | Press::Must { .. } => "바꾸지 못했습니다",
+        };
         let made = match press {
             Press::Shown(on) => self.backend.show_to_friends(&server, on),
             Press::Must { place, name, must } => {
                 self.backend.friends_must(&server, place, name, must)
             }
+            Press::Defaults(defaults) => self.backend.set_friends_defaults(&server, defaults),
         };
         cx.spawn(async move |model, cx| {
             let made = made.await;
             let _ = model.update(cx, |model, cx| {
-                model.friends.saving = false;
+                model.friends.saving = None;
                 model.friends.changes += 1;
                 if let Err(error) = made {
                     tracing::warn!(kind = kind_of(&error), "cannot change what friends get");
-                    model.fail("바꾸지 못했습니다", vec![explain(&error)], cx);
+                    model.fail(failed, vec![explain(&error)], cx);
                 }
                 model.save_presses(cx);
                 model.leave(cx);
@@ -152,9 +159,11 @@ impl AppModel {
         self.friends.changes
     }
 
-    /// Whether a press is not saved yet: what is read meanwhile can be older.
-    pub(crate) fn friends_saving(&self) -> bool {
-        self.friends.saving || !self.friends.pressed.is_empty()
+    /// Whether a press of this server is not saved yet: what is read of it
+    /// meanwhile can be older.
+    pub(crate) fn friends_saving(&self, server: &str) -> bool {
+        let mut waiting = self.friends.pressed.iter();
+        self.friends.saving.as_deref() == Some(server) || waiting.any(|(of, _)| of == server)
     }
 
     /// Whether a new link is asked about or being made.

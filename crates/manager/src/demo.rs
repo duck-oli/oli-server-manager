@@ -16,7 +16,7 @@ use std::{
 };
 
 // The firewall has an `Asked` of its own.
-use mcsm_core::friends::{Added, Asked as Unlisted, Defaults};
+use mcsm_core::friends::{Added, AskFirst, Asked as Unlisted, Defaults};
 use mcsm_core::{
     Error, Result,
     backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade, keep::Doomed},
@@ -4098,13 +4098,13 @@ impl Backend for DemoBackend {
         self.show(id, shown)
     }
 
-    fn unfit_for_friends(
+    fn asks_for_friends(
         &self,
         id: &str,
         place: FilePlace,
         file: PathBuf,
-    ) -> Fut<Result<Option<String>>> {
-        self.unfit_own_file(id, place, &file)
+    ) -> Fut<Result<Option<AskFirst>>> {
+        self.asks_of_own_file(id, place, &file)
     }
 
     fn put_for_friends(&self, id: &str, place: FilePlace, file: PathBuf) -> Fut<Result<Put>> {

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::{AsyncWindowContext, Context, WeakEntity, Window};
-use mcsm_core::{Result, run::RunState};
+use mcsm_core::{Result, friends::AskFirst, run::RunState};
 use mcsm_link::Place;
 use mcsm_ui::toast;
 
@@ -15,7 +15,7 @@ use crate::{
     link::chosen::Put,
     messages::{explain, kind_of},
     pages::{
-        content::{added, ask_if_it_may_not_run, changed},
+        content::{added, ask_if_it_goes_in, changed},
         object,
     },
 };
@@ -230,7 +230,8 @@ impl FriendsPage {
         }
     }
 
-    /// Puts them in, asking before one that is told not to be for friends.
+    /// Puts them in, asking before one that is told not to be for friends or that
+    /// takes the place of another.
     /// False if nothing was begun.
     fn put_these(
         &mut self,
@@ -256,10 +257,10 @@ impl FriendsPage {
             let mut put_in = Vec::new();
             for file in files {
                 // One after the other: one may take the place of the one before.
-                let looked = backend.unfit_for_friends(&server, place, file.clone());
+                let looked = backend.asks_for_friends(&server, place, file.clone());
                 match looked.await {
-                    Ok(Some(title)) => {
-                        if !Self::may_go_in(&page, &server, place, title, cx).await {
+                    Ok(Some(asks)) => {
+                        if !Self::may_go_in(&page, &server, place, asks, cx).await {
                             continue;
                         }
                     }
@@ -308,15 +309,24 @@ impl FriendsPage {
         true
     }
 
-    /// Asks whether a file that may not run goes in, while the page still shows
-    /// what it was chosen for.
+    /// Asks whether a file goes in that may not run or takes the place of another,
+    /// while the page still shows what it was chosen for.
     async fn may_go_in(
         page: &WeakEntity<Self>,
         server: &str,
         place: Place,
-        title: String,
+        asks: AskFirst,
         cx: &mut AsyncWindowContext,
     ) -> bool {
+        let names: Vec<&str> = asks.replaces.iter().map(|one| &*one.title).collect();
+        let replaces = (!names.is_empty()).then(|| names.join(", "));
+        // No shader is ever required.
+        let stays = (replaces.is_some() && place != Place::Shader).then(|| {
+            match asks.replaces.iter().any(|one| one.must) {
+                true => "계속 필수입니다.",
+                false => "계속 필수가 아닙니다.",
+            }
+        });
         let shows = |page: &Self| {
             page.shown
                 && page.server.as_deref() == Some(server)
@@ -324,7 +334,14 @@ impl FriendsPage {
         };
         let told = page.update_in(cx, |page, window, cx| {
             shows(page).then(|| {
-                let (id, told) = ask_if_it_may_not_run(&title, window, cx);
+                let (id, told) = ask_if_it_goes_in(
+                    &asks.title,
+                    asks.unfit,
+                    replaces.as_deref(),
+                    stays,
+                    window,
+                    cx,
+                );
                 page.question = Some(id);
                 told
             })

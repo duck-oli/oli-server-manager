@@ -543,11 +543,12 @@ async fn what_was_chosen_for_friends_stays_with_the_server_that_is_copied() {
         "the file of a pack",
     );
     let content = state.join("content");
+    let of = world.server("a").config;
     let record = serde_json::json!({ "schema": 1, "pack": {
         "project": null, "slug": null, "name": "Cobble", "version": null,
         "number": null, "files": {}, "curseforge": [hash],
         "players": {
-            "game": "26.4.1", "kind": ServerKind::Fabric, "size": pack.len(),
+            "game": of.game, "kind": of.kind, "size": pack.len(),
             "sha512": hash, "url": null,
         },
     }});

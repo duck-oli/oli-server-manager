@@ -2385,6 +2385,88 @@ mod making {
     }
 
     #[tokio::test]
+    async fn a_pack_for_another_core_than_the_servers_waits_for_that_core() {
+        use mcsm_core::model::ArclightLoader;
+        let world = World::new().await;
+        let both = world.hosted("mods/both.jar", b"both").await;
+        let files = vec![
+            for_sides(both, "required", "required"),
+            for_sides(
+                listed("mods/sodium.jar", b"sodium"),
+                "unsupported",
+                "required",
+            ),
+            for_sides(
+                listed("resourcepacks/pretty.zip", b"pretty"),
+                "unsupported",
+                "required",
+            ),
+        ];
+        let laid: &[(&str, &[u8])] = &[("client-overrides/mods/hud.jar", b"a mod of a player")];
+        let pack = mrpack(&index_for("0.16.9", files), laid);
+        let source = world.file("Cobble.mrpack", &pack);
+        let job = world.make(request(source)).await;
+        let config = world.server(&job).config;
+        let id = config.id.clone();
+        let own = world.paths.state.with_file_name("mine.zip");
+        std::fs::write(&own, zip_of(&[("pack.mcmeta", "{}")])).unwrap();
+        mcsm_core::friends::Friends::open(&world.paths)
+            .put(
+                &id,
+                mcsm_link::Place::ResourcePack,
+                mcsm_core::friends::Own::File(own),
+            )
+            .unwrap();
+        let contents = &world.ctx.contents;
+        let names = |pack: &mcsm_link::Pack| -> Vec<String> {
+            pack.files.iter().map(|file| file.name.clone()).collect()
+        };
+        let whole = contents.for_friends(&id).await.unwrap();
+        assert_eq!(
+            names(&whole),
+            ["both.jar", "sodium.jar", "mine.zip", "pretty.zip"]
+        );
+        let archive = whole.modpack.clone().unwrap().sha512;
+
+        for (kind, game) in [
+            (config.kind, "1.20.1"),
+            (ServerKind::Quilt, config.game.as_str()),
+            (ServerKind::Paper, config.game.as_str()),
+        ] {
+            let change = |config: &mut mcsm_core::model::ServerConfig| {
+                config.kind = kind;
+                config.game = game.to_string();
+            };
+            world.ctx.store.change(&id, change).unwrap();
+            let told = contents.for_friends(&id).await.unwrap();
+            assert_eq!(told.modpack, None, "{kind:?} {game}");
+            let of_pack = |name: &String| name == "sodium.jar" || name == "pretty.zip";
+            assert!(!names(&told).iter().any(of_pack), "{kind:?} {game}");
+            assert!(names(&told).contains(&"mine.zip".to_string()));
+            assert_eq!((told.left_out, told.left_out_needed), (0, false));
+            assert!(contents.friends_bytes(archive).is_none());
+        }
+
+        // The same loader in another server is what the pack is for.
+        let change = |to: &mut mcsm_core::model::ServerConfig| {
+            to.kind = ServerKind::Arclight;
+            to.loader = Some(ArclightLoader::Fabric);
+            to.game = config.game.clone();
+        };
+        world.ctx.store.change(&id, change).unwrap();
+        let told = contents.for_friends(&id).await.unwrap();
+        assert_eq!(told.modpack, whole.modpack);
+
+        // The core it is for is back.
+        let back = |to: &mut mcsm_core::model::ServerConfig| *to = config.clone();
+        world.ctx.store.change(&id, back).unwrap();
+        let told = contents.for_friends(&id).await.unwrap();
+        assert_eq!(names(&told), names(&whole));
+        assert_eq!(told.modpack, whole.modpack);
+        assert!(contents.friends_bytes(archive).is_some());
+    }
+
+    #[tokio::test]
     async fn what_both_sides_need_is_told_as_needed_where_the_pack_cannot_be_sent() {
         let world = World::new().await;
         let need = zip_of(&[("pack.mcmeta", "{}")]);

@@ -23,13 +23,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use super::{Added, AddedFrom, Chosen, Friends, may_be_required, order};
+use super::{Added, AddedFrom, Chosen, Friends, LoaderFor, may_be_required, order};
 use crate::content::facts::Facts;
 use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, written};
 use crate::files::handles::is_link;
 use crate::http::hex;
-use crate::model::{ArclightLoader, Server, ServerKind};
+use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
 use crate::packs::{PackNote, PlayersFile, PlayersNote, is_for_servers, players_dir};
+use crate::provider::neoforge_game;
 use crate::web_files::{curseforge_page, origin, search_for};
 use crate::{Error, Result};
 
@@ -307,29 +308,33 @@ impl Contents {
             .store()
             .with_server(id, |server| Ok(server.config.clone()))?;
         let chosen = Friends::at(self.state()).chosen(id)?;
-        let of_server = match config.kind {
-            ServerKind::Fabric => Some(LoaderKind::Fabric),
-            ServerKind::Quilt => Some(LoaderKind::Quilt),
-            ServerKind::Forge => Some(LoaderKind::Forge),
-            ServerKind::NeoForge => Some(LoaderKind::NeoForge),
-            ServerKind::Arclight => config.loader.map(|loader| match loader {
-                ArclightLoader::Forge => LoaderKind::Forge,
-                ArclightLoader::NeoForge => LoaderKind::NeoForge,
-                ArclightLoader::Fabric => LoaderKind::Fabric,
-            }),
-            _ => None,
-        };
+        let of_server = loader_kind(config.kind, config.loader);
         let has_mods = chosen.own.iter().any(|one| one.place == Place::Mod);
         let (kind, build) = match of_server {
             // The build of Arclight is not that of its mod loader.
             Some(kind) => (
                 kind,
-                (config.kind != ServerKind::Arclight).then_some(config.build),
+                (config.kind != ServerKind::Arclight).then(|| config.build.clone()),
             ),
             None if config.kind != ServerKind::Arclight && has_mods => (LoaderKind::Fabric, None),
             None => return Ok(None),
         };
-        let version = chosen.defaults.loader.or(build);
+        let defaults = &chosen.defaults;
+        let own = match (&defaults.loader, &defaults.loader_for) {
+            (Some(version), None) => {
+                let fits = may_be_for(version, kind, &config);
+                let game = config.game.clone();
+                let settled =
+                    Friends::at(self.state()).settle_loader(id, LoaderFor { kind, game }, fits);
+                if let Err(error) = settled {
+                    let why = error.kind();
+                    tracing::warn!(server = id, "what a loader is for is not noted: {why}");
+                }
+                fits.then_some(version.as_str())
+            }
+            _ => defaults.loader_of(kind, &config.game),
+        };
+        let version = own.map(str::to_string).or(build);
         Ok(Some(Loader {
             kind,
             version: version.filter(|version| is_version(version)),
@@ -374,18 +379,19 @@ impl Contents {
         gathered.end_part();
         let mut unsent = self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
         gathered.end_part();
-        let (for_players, only_in_pack) = of_players(&server, players);
+        // A pack for another game or loader than the server has by now would keep
+        // a friend's game from starting. It is kept for when that core is back,
+        // and nothing of it is missing until then.
+        let waits = players.is_some_and(|note| !is_for(note, config));
+        let for_friends = note.as_ref().filter(|_| !waits);
+        let brings = players.filter(|_| !waits);
+        let (for_players, only_in_pack) = of_players(brings);
         for entry in for_players {
             gathered.add(entry, false);
         }
 
-        let modpack = note
-            .as_ref()
-            .and_then(|note| self.modpack(id, listing, note));
-        if note
-            .as_ref()
-            .is_some_and(|note| lacks_pack(note, modpack.is_some()))
-        {
+        let modpack = for_friends.and_then(|note| self.modpack(id, listing, note));
+        if for_friends.is_some_and(|note| lacks_pack(note, modpack.is_some())) {
             gathered.missing.one(false);
         }
         // Without the pack's own file nobody brings what only it has.
@@ -394,7 +400,7 @@ impl Contents {
                 gathered.missing.one(must);
             }
             // Also what both sides need that is not sent by itself.
-            let both = players.into_iter();
+            let both = brings.into_iter();
             for sha512 in both.flat_map(|note| &note.players.needed_by_both) {
                 let mut listed = gathered.entries.iter();
                 if !listed.any(|one| one.file.sha512 == sha512.0) {
@@ -593,6 +599,44 @@ impl Contents {
     }
 }
 
+/// The mod loader of a server of this kind.
+fn loader_kind(kind: ServerKind, loader: Option<ArclightLoader>) -> Option<LoaderKind> {
+    match kind {
+        ServerKind::Fabric => Some(LoaderKind::Fabric),
+        ServerKind::Quilt => Some(LoaderKind::Quilt),
+        ServerKind::Forge => Some(LoaderKind::Forge),
+        ServerKind::NeoForge => Some(LoaderKind::NeoForge),
+        ServerKind::Arclight => loader.map(|loader| match loader {
+            ArclightLoader::Forge => LoaderKind::Forge,
+            ArclightLoader::NeoForge => LoaderKind::NeoForge,
+            ArclightLoader::Fabric => LoaderKind::Fabric,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the pack is for the game and the mod loader the server has now.
+fn is_for(note: &PlayersNote, config: &ServerConfig) -> bool {
+    let of_server = loader_kind(config.kind, config.loader);
+    note.game == config.game && loader_kind(note.kind, None) == of_server
+}
+
+/// Whether a version of a loader can be one of `kind` for the game of the
+/// server, as far as its numbers tell: those of NeoForge name the game, those of
+/// Forge begin with another one for another game, and only those of Fabric and
+/// Quilt, which are for every game, begin with 0.
+fn may_be_for(version: &str, kind: LoaderKind, config: &ServerConfig) -> bool {
+    let first = |version: &str| version.split('.').next().map(str::to_string);
+    let for_all = version.starts_with("0.");
+    match kind {
+        LoaderKind::Fabric | LoaderKind::Quilt => for_all,
+        LoaderKind::NeoForge => neoforge_game(version).as_ref() == Some(&config.game),
+        // The build of Arclight says nothing of that of its loader.
+        LoaderKind::Forge if config.kind != ServerKind::Forge => !for_all,
+        LoaderKind::Forge => first(version) == first(&config.build),
+    }
+}
+
 /// `pack` with the number that `number` gives it. It is checked as it is sent
 /// first, with the longest number there is: none is given out for a list that
 /// cannot be sent.
@@ -734,18 +778,15 @@ fn of_server(server: &Server, noted: &Noted, one: Running) -> Option<Entry> {
 
 /// What the modpack has for players that no server gets, as far as the list
 /// can name it, and of each file that only the pack's own file brings them,
-/// whether it must be there. Its mods are left out once the server is of another
-/// game or kind than the pack is for: they would not load there.
-fn of_players(server: &Server, players: Option<&PlayersNote>) -> (Vec<Entry>, Vec<bool>) {
+/// whether it must be there.
+fn of_players(players: Option<&PlayersNote>) -> (Vec<Entry>, Vec<bool>) {
     let (mut entries, mut only_in_pack) = (Vec::new(), Vec::new());
     let Some(note) = players else {
         return (entries, only_in_pack);
     };
-    let same = note.game == server.config.game && note.kind == server.config.kind;
     for file in &note.players.files {
-        let of_mods = file.at.split_once('/').is_some_and(|(it, _)| it == "mods");
         // What the players' copy would leave out anyway is not lacking.
-        if (of_mods && !same) || is_for_servers(&file.at) {
+        if is_for_servers(&file.at) {
             continue;
         }
         match listed_for_players(file) {

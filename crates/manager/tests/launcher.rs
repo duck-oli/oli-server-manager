@@ -3,6 +3,7 @@
 //! until the launcher is released.
 
 use std::{
+    cell::Cell,
     path::PathBuf,
     rc::Rc,
     time::{Duration, SystemTime},
@@ -37,10 +38,15 @@ use uuid::Uuid;
 
 const LAB: &str = "lab";
 
-struct FakeDesktop;
+#[derive(Default)]
+struct FakeDesktop {
+    quits: Cell<usize>,
+}
 
 impl Desktop for FakeDesktop {
-    fn quit(&self, _: &mut App) {}
+    fn quit(&self, _: &mut App) {
+        self.quits.set(self.quits.get() + 1);
+    }
     fn notify(&self, _: Notification) {}
     fn set_live(&self, _: usize) {}
     fn has_tray(&self) -> bool {
@@ -51,6 +57,7 @@ impl Desktop for FakeDesktop {
 
 struct Run {
     backend: Rc<DemoBackend>,
+    desktop: Rc<FakeDesktop>,
     model: Entity<AppModel>,
 }
 
@@ -63,13 +70,18 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     cx.update(mcsm_ui::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let backend = Rc::new(backend);
+    let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
-        let model = AppModel::launch(backend.clone(), Rc::new(FakeDesktop), cx);
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
         open_main_window(&model, cx);
         model
     });
     cx.run_until_parked();
-    Run { backend, model }
+    Run {
+        backend,
+        desktop,
+        model,
+    }
 }
 
 impl Run {
@@ -116,6 +128,14 @@ impl Run {
                 .description()
                 .unwrap_or_default()
                 .to_string()
+        })
+    }
+
+    /// What is chosen in the box of this name.
+    fn value(&self, cx: &mut TestAppContext, name: &str) -> String {
+        self.step(cx, |window, _| {
+            let found = window.find_by_label(name);
+            found.value().unwrap_or_default().to_string()
         })
     }
 
@@ -712,6 +732,121 @@ fn the_recommended_settings_are_saved_as_they_are_changed(cx: &mut TestAppContex
     run.press(cx, "right");
     assert_eq!(run.backend.friends_defaults(LAB).memory_mb, Some(8192));
     assert!(run.has(cx, "8 GB"));
+}
+
+/// A recommendation was changed once more while the first change is written.
+fn with_one_that_waits(cx: &mut TestAppContext) -> Run {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    run.backend.hold_friends_writes();
+    run.type_in(cx, "추천 JVM 옵션", "-Xss1M");
+    run.type_in(cx, "추천 JVM 옵션", "-Xss2M");
+    run
+}
+
+/// The close button of the window.
+fn close(run: &Run, cx: &mut TestAppContext) {
+    let window = run.window(cx);
+    let model = run.model.clone();
+    cx.update_window(window, |_, window, cx| {
+        model.update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn let_through_without_a_window(run: &Run, cx: &mut TestAppContext) {
+    while run.backend.release_latest_friends_write() {
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn a_recommendation_that_waits_is_written_after_the_window_is_gone(cx: &mut TestAppContext) {
+    let run = with_one_that_waits(cx);
+    let since = SystemTime::now();
+    run.backend.set_state(LAB, RunState::Running { since });
+    cx.run_until_parked();
+    close(&run, cx);
+    assert!(cx.read(|cx| run.model.read(cx).window()).is_none());
+
+    let_through_without_a_window(&run, cx);
+
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-Xss2M");
+}
+
+#[gpui_kit::test]
+fn the_end_waits_for_a_recommendation_that_is_not_written(cx: &mut TestAppContext) {
+    let run = with_one_that_waits(cx);
+
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+
+    assert_eq!(run.desktop.quits.get(), 0);
+    let_through_without_a_window(&run, cx);
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-Xss2M");
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn an_update_waits_for_a_recommendation_that_is_not_written(cx: &mut TestAppContext) {
+    let run = with_one_that_waits(cx);
+    // The page itself holds an update up as long as it is open.
+    run.click(cx, "현황");
+    let held = |cx: &mut TestAppContext| cx.read(|cx| run.model.read(cx).holds_update(cx));
+
+    assert_eq!(held(cx), Some("잠시 뒤 바꿉니다"));
+    run.let_writes_through(cx);
+
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-Xss2M");
+    assert_eq!(held(cx), None);
+}
+
+#[gpui_kit::test]
+fn a_recommendation_that_cannot_be_saved_is_told_and_not_shown(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    run.backend
+        .fail_next_choice(mcsm_core::Error::UnknownServer(LAB.to_string()));
+
+    run.click(cx, "추천 메모리");
+
+    assert!(run.has(cx, "저장하지 못했습니다"));
+    assert!(run.has(cx, "6 GB"), "what is kept");
+}
+
+#[gpui_kit::test]
+fn the_loader_of_another_core_is_that_of_the_server(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    run.click(cx, "모드 로더");
+    run.click(cx, "Fabric 2.0");
+    assert_eq!(
+        run.backend.friends_defaults(LAB).loader.as_deref(),
+        Some("2.0")
+    );
+    assert_eq!(run.value(cx, "모드 로더"), "Fabric 2.0");
+
+    // The core is changed on its own page.
+    run.click(cx, "현황");
+    run.backend.change_config(LAB, |config| {
+        config.kind = ServerKind::NeoForge;
+        config.game = "1.21.11".to_string();
+    });
+    run.model(cx, |model, cx| model.reload(cx));
+    run.click(cx, "런처");
+    assert_eq!(run.value(cx, "모드 로더"), "NeoForge 0.18.4");
+
+    // What else is recommended is changed, and the way back finds the choice.
+    run.click(cx, "추천 메모리");
+    run.click(cx, "현황");
+    run.backend.change_config(LAB, |config| {
+        config.kind = ServerKind::Fabric;
+        config.game = "26.4.1".to_string();
+    });
+    run.model(cx, |model, cx| model.reload(cx));
+    run.click(cx, "런처");
+    assert_eq!(run.value(cx, "모드 로더"), "Fabric 2.0");
+    assert!(run.has(cx, "7 GB"));
 }
 
 #[gpui_kit::test]
@@ -1358,11 +1493,59 @@ fn a_put_that_takes_the_place_of_one_says_that_it_was_changed(cx: &mut TestAppCo
     let run = on_the_page(cx, draft());
 
     run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\sodium.jar"]);
+    run.answer(cx, "바꾸기");
 
     assert!(run.has(cx, "sodium.jar 1.0으로 바꿨습니다"));
     run.click(cx, "되돌리기");
     assert!(has_own(&run, "Sodium"));
     assert!(!has_own(&run, "sodium.jar"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_takes_the_place_of_one_is_asked_about_first(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    let before = own_names(&run);
+
+    for (file, title, stays) in [
+        ("sodium.jar", "Sodium을 바꿀까요?", "계속 필수입니다."),
+        (
+            "modmenu.jar",
+            "Mod Menu를 바꿀까요?",
+            "계속 필수가 아닙니다.",
+        ),
+    ] {
+        run.drop_on(cx, "서버와 함께", &[file]);
+        assert!(run.has(cx, title), "{title}");
+        assert!(run.has(cx, stays), "{stays}");
+        assert!(!run.has(cx, MAY_NOT_RUN));
+        run.answer(cx, "취소");
+        assert_eq!(own_names(&run), before, "nothing without a yes");
+    }
+
+    run.drop_on(cx, "서버와 함께", &["sodium.jar"]);
+    run.answer(cx, "바꾸기");
+    let now = own_names(&run);
+    assert!(now.contains(&("sodium.jar".to_string(), true)), "{now:?}");
+    assert_eq!(now.len(), 2);
+    // What takes nobody's place goes in as before.
+    run.drop_on(cx, "서버와 함께", &["quiet.jar"]);
+    assert!(has_own(&run, "quiet.jar"));
+}
+
+#[gpui_kit::test]
+fn one_that_may_not_run_and_takes_a_place_is_asked_about_once(cx: &mut TestAppContext) {
+    let backend = draft();
+    backend.set_looked("sodium.jar", made_for("sodium.jar", "forge"));
+    let run = on_the_page(cx, backend);
+
+    run.drop_on(cx, "서버와 함께", &["sodium.jar"]);
+
+    assert!(run.has(cx, "Sodium을 바꿀까요?"));
+    assert!(run.has(cx, MAY_NOT_RUN));
+    assert!(run.has(cx, "계속 필수입니다."));
+    run.answer(cx, "바꾸기");
+    assert!(has_own(&run, "sodium.jar"));
+    assert!(!has_own(&run, "Sodium"));
 }
 
 #[gpui_kit::test]
