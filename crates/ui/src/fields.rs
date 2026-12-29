@@ -53,6 +53,8 @@ pub struct Field {
     invalid: Option<SharedString>,
     disabled: bool,
     read_only: bool,
+    /// A search field without the cross of its own.
+    no_cross: bool,
     /// The width of a short field, and whether it stands at the right end.
     short: Option<(Pixels, bool)>,
 }
@@ -73,6 +75,7 @@ fn field(
         invalid: None,
         disabled: false,
         read_only: false,
+        no_cross: false,
         short: None,
     }
 }
@@ -95,6 +98,12 @@ pub fn number_input(
 impl Field {
     pub fn icon(mut self, icon: IconName) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// For a search field beside which a button closes the search.
+    pub fn no_cross(mut self) -> Self {
+        self.no_cross = true;
         self
     }
 
@@ -148,6 +157,7 @@ impl RenderOnce for Field {
         };
         // A search that has words in it can be taken back in one press.
         let cross = (self.icon == Some(IconName::Search)
+            && !self.no_cross
             && !self.disabled
             && !self.read_only
             && !self.state.read(cx).value().is_empty())

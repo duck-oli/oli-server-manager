@@ -139,10 +139,16 @@ fn faint_letters_can_be_read_on_the_grounds_they_stand_on() {
         0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
     };
     let contrast = |a, b| (light(a) + 0.05) / (light(b) + 0.05);
-    // The page, the menu, a card, and the title bar, rail and a field that has
-    // the cursor. Popups and hovered buttons are lighter still; no faint
-    // letters stand there.
-    for ground in [color::MAIN, color::NAV, color::CARD, color::RAIL] {
+    // The page, the menu, a card, the title bar, rail and a field that has
+    // the cursor, and the placeholder of a field whose value is wrong. Popups
+    // and hovered buttons are lighter still; no faint letters stand there.
+    for ground in [
+        color::MAIN,
+        color::NAV,
+        color::CARD,
+        color::RAIL,
+        color::FAIL_BG,
+    ] {
         let ratio = contrast(color::FAINT, ground);
         assert!(ratio >= 4.5, "{ratio:.2} on {ground:?}");
     }

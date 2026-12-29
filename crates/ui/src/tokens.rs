@@ -59,7 +59,7 @@ pub mod color {
         WAIT "wait" 0xF0B45A;
         FAIL "fail" 0xFF8A80;
         /// Under a delete button and under a wrong value.
-        FAIL_BG "fail-bg" 0x43272A;
+        FAIL_BG "fail-bg" 0x3C2225;
         /// The window's close button under the mouse.
         CLOSE "close" 0xC42B1C;
     }
