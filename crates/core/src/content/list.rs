@@ -26,7 +26,7 @@ use super::{
 use crate::config::world;
 use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
-use crate::model::{Server, ServerKind};
+use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
 use crate::packs::{PackNote, PlayersNote};
 use crate::web_files::curseforge_page;
 use crate::{Error, Result, exchange, files};
@@ -438,12 +438,18 @@ impl Contents {
             .with_server(id, |server| Ok(server.config.clone()))?;
         let found = within(self.modrinth.by_ids(std::slice::from_ref(version))).await?;
         let of_it = |one: &&Version| one.id == *version && one.project == *project;
-        let file = found.iter().find(of_it).and_then(Version::main_file);
-        let Some(file) = file else {
+        let version = found.iter().find(of_it);
+        // By what the version says and not by the server, whose core may have
+        // been changed since. Where neither tells, the note stays as it is.
+        let told = version.and_then(|version| {
+            let (game, kind) = pack_is_for(version, &config)?;
+            Some((game, kind, version.main_file()?))
+        });
+        let Some((game, kind, file)) = told else {
             lock(&held.memory).hold_off([Wait::Pack], UNKNOWN_FOR);
             return Ok(());
         };
-        note.players = Some(PlayersNote::of_modrinth(&config.game, config.kind, file));
+        note.players = Some(PlayersNote::of_modrinth(game, kind, file));
         note.sided = true;
         {
             let mut memory = lock(&held.memory);
@@ -1419,6 +1425,38 @@ fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<
 pub async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     let answered = tokio::time::timeout(QUESTION, question).await;
     answered.unwrap_or(Err(Error::Offline))
+}
+
+/// The game and the kind of server a version of a modpack is for: those the
+/// server has, if the version names them, or else the only ones it names.
+fn pack_is_for<'a>(version: &'a Version, config: &ServerConfig) -> Option<(&'a str, ServerKind)> {
+    let kinds: Vec<ServerKind> = version
+        .loaders
+        .iter()
+        .filter_map(|loader| match loader.as_str() {
+            "fabric" => Some(ServerKind::Fabric),
+            "quilt" => Some(ServerKind::Quilt),
+            "forge" => Some(ServerKind::Forge),
+            "neoforge" => Some(ServerKind::NeoForge),
+            "minecraft" => Some(ServerKind::Vanilla),
+            _ => None,
+        })
+        .collect();
+    let now = match (config.kind, config.loader) {
+        (ServerKind::Arclight, Some(ArclightLoader::Fabric)) => ServerKind::Fabric,
+        (ServerKind::Arclight, Some(ArclightLoader::Forge)) => ServerKind::Forge,
+        (ServerKind::Arclight, Some(ArclightLoader::NeoForge)) => ServerKind::NeoForge,
+        (kind, _) => kind,
+    };
+    let game = match &version.games[..] {
+        [only] => only,
+        games => games.iter().find(|game| **game == config.game)?,
+    };
+    let kind = match kinds[..] {
+        [only] => only,
+        _ => kinds.into_iter().find(|kind| *kind == now)?,
+    };
+    Some((game, kind))
 }
 
 #[cfg(test)]
