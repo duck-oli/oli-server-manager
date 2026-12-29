@@ -3,11 +3,12 @@
 mod change;
 pub mod choose;
 pub mod facts;
-mod icons;
+pub mod icons;
 mod list;
 pub mod modrinth;
 mod own;
 mod picture;
+mod player;
 pub mod worlds;
 
 use std::collections::{BTreeMap, HashMap};
@@ -38,7 +39,9 @@ pub use list::sha512_of;
 pub(crate) use list::{Mods, Running, written};
 
 use change::{Before, Next};
-pub use own::{Looked, Own};
+pub use list::{any_fits, within};
+pub use own::{Looked, Own, read_file};
+pub use player::{Chosen, choose_for_player};
 
 use crate::packs::PackNote;
 
@@ -463,7 +466,7 @@ pub struct Contents {
     /// In place of the Recycle Bin, for tests.
     bin: Mutex<Option<Bin>>,
     modrinth: Modrinth,
-    icons: icons::Icons,
+    icons: Arc<icons::Icons>,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
     /// put an older one in the place of a newer.
@@ -559,7 +562,7 @@ impl Contents {
             http,
             bin: Mutex::default(),
             modrinth,
-            icons: icons::Icons::default(),
+            icons: Arc::default(),
             servers: Mutex::default(),
             writing: Mutex::default(),
             changed: watch::Sender::new(0),

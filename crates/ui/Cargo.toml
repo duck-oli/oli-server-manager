@@ -6,6 +6,10 @@ publish = false
 
 [dependencies]
 gpui-kit.workspace = true
+# What is found on Modrinth, and what is downloaded in the browser.
+mcsm-core = { path = "../core" }
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 # What both apps ask of Windows.
 windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 

@@ -177,6 +177,11 @@ pub mod size {
     pub const LAUNCHER_BUTTON_WIDTH: Pixels = px(128.);
     /// The one line of the launcher that says what stands in the way.
     pub const LAUNCHER_LINE: Pixels = px(52.);
+    /// The words over what the server has in its lists, and over what the friend put in,
+    /// with the room above.
+    pub const LAUNCHER_GROUP: Pixels = px(26.);
+    pub const LAUNCHER_GROUP_ABOVE: Pixels = px(8.);
+    pub const LAUNCHER_GROUP_OWN: Pixels = px(32.);
     /// The button in a line of its home, whatever it says.
     pub const LAUNCHER_ROW_BUTTON: Pixels = px(84.);
     /// The game's own words, in their window.
@@ -561,6 +566,8 @@ pub mod size {
     pub const CONTENT_ROW: Pixels = px(56.);
     pub const CONTENT_ROW_PAD_X: Pixels = px(10.);
     pub const CONTENT_ROW_GAP: Pixels = px(14.);
+    /// Right of the menu of a line.
+    pub const CONTENT_MENU_PAD: Pixels = px(6.);
     pub const CONTENT_TILE: Pixels = px(36.);
     /// The column of the button of a line.
     pub const CONTENT_ACT: Pixels = px(100.);

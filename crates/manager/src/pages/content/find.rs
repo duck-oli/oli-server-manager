@@ -3,10 +3,6 @@
 //! so the screen of modpacks can use them as the page of contents does, whose
 //! own part is here.
 
-mod filters;
-mod results;
-mod search_box;
-
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
@@ -14,19 +10,31 @@ use gpui_kit::{
     ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, TestSupportExt as _, Window, base::Button, div,
 };
-use mcsm_core::content::{
-    Edit, ItemId, Kind, fit,
-    modrinth::{Found, Query, What},
+use mcsm_core::{
+    Result,
+    content::{
+        Edit, ItemId, Kind, fit,
+        modrinth::{Found, Page, Query, What},
+    },
+    web_files::WebFile,
 };
 use mcsm_ui::{
-    IconName, Surface, card, checkbox, focus_mark, icon, keyed_focus, segmented,
+    IconName, Surface, card, checkbox,
+    find::{Finds, Fut},
+    focus_mark, icon, keyed_focus,
+    numbers::grouped,
+    segmented,
     tokens::{StyledText as _, color, radius, size, text as style},
+    web::Downloads,
     with_scrollbar,
 };
 
-pub(crate) use filters::{Filters, Narrowed};
-pub(crate) use results::{Marks, Pressed, Results, Words, modrinth_page};
-pub(crate) use search_box::{SearchBox, Searched, Typed};
+pub(crate) use mcsm_ui::find::{
+    CONTENT_CATEGORIES, Filters, Marks, Narrowed, Pressed, Results, SearchBox, Searched, Typed,
+    Words,
+};
+
+use tokio::sync::watch;
 
 use super::{
     ContentPage, Said,
@@ -35,33 +43,31 @@ use super::{
     web::{self, Chosen, Offer, Web},
 };
 use crate::{
+    backend::Backend,
     messages::{Notice, kind_of},
     pages::{object, toward},
     shell::{kind_name, line},
 };
 
-/// Modrinth's categories of mods, plugins and data packs, as they are called.
-/// Those it has beside these are not shown.
-pub(crate) const CONTENT_CATEGORIES: [(&str, &str); 18] = [
-    ("adventure", "모험"),
-    ("decoration", "장식"),
-    ("economy", "경제"),
-    ("equipment", "장비"),
-    ("food", "음식"),
-    ("game-mechanics", "게임 규칙"),
-    ("library", "라이브러리"),
-    ("magic", "마법"),
-    ("management", "관리"),
-    ("minigame", "미니게임"),
-    ("mobs", "몹"),
-    ("optimization", "최적화"),
-    ("social", "소통"),
-    ("storage", "저장"),
-    ("technology", "기술"),
-    ("transportation", "이동"),
-    ("utility", "편의"),
-    ("worldgen", "월드 생성"),
-];
+impl Finds for dyn Backend {
+    fn search(&self, query: Query) -> Fut<Result<Page>> {
+        self.search_content(query)
+    }
+
+    fn picture(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        self.content_icon(url)
+    }
+}
+
+impl Downloads for dyn Backend {
+    fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
+        self.watch_downloads()
+    }
+
+    fn gone(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        self.gone_files(files)
+    }
+}
 
 /// Finding as the page of contents does it: for its server and its tab.
 pub(super) struct Finding {
@@ -511,10 +517,7 @@ impl ContentPage {
                         div()
                             .text(style::CAPTION)
                             .text_color(color::DIM)
-                            .child(line(
-                                "found-count",
-                                format!("{}개", text::grouped(count.into())),
-                            ))
+                            .child(line("found-count", format!("{}개", grouped(count.into()))))
                     }))
                     .child(sources),
             );
@@ -601,5 +604,81 @@ impl ContentPage {
                 .child(body)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        TestAppContext, VisualTestContext,
+        test::{TestQueryExt as _, TestWindowExt as _},
+    };
+    use mcsm_core::content::{
+        Kind,
+        modrinth::{Sort, What},
+    };
+
+    use std::{rc::Rc, time::SystemTime};
+
+    use super::*;
+    use crate::{backend::Backend, demo::DemoBackend};
+
+    #[gpui_kit::test]
+    fn the_categories_of_a_result_are_called_by_the_table_the_results_were_given(
+        cx: &mut TestAppContext,
+    ) {
+        // One that a modpack has, and nothing else.
+        const TAGS: &[(&str, &str)] = &[("kitchen-sink", "이것저것")];
+        cx.update(mcsm_ui::init);
+        let demo = DemoBackend::content_mockup();
+        demo.set_content_results(
+            Kind::Plugin,
+            vec![Found {
+                project: "pack".to_string(),
+                slug: "pack".to_string(),
+                title: "Pack".to_string(),
+                author: "someone".to_string(),
+                description: "하는 일".to_string(),
+                categories: vec!["kitchen-sink".to_string()],
+                loaders: Vec::new(),
+                games: Vec::new(),
+                downloads: 12,
+                modified: SystemTime::now(),
+                icon: None,
+            }],
+        );
+        let backend: Rc<dyn Backend> = Rc::new(demo);
+        let words = Words {
+            add: "넣기",
+            adding: "넣는 중",
+            added: "넣음",
+            icon: Some(IconName::Plus),
+        };
+        let results = cx.add_window(|_, cx| Results::new(backend, words, TAGS, "modpack", cx));
+        results
+            .update(cx, |results, _, cx| {
+                let query = Query {
+                    text: String::new(),
+                    fit: None,
+                    what: What::Content(Kind::Plugin),
+                    with: Vec::new(),
+                    without: Vec::new(),
+                    sort: Sort::Relevance,
+                    offset: 0,
+                };
+                results.search(query, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        VisualTestContext::from_window(results.into(), cx).simulate_accessibility_activation();
+        cx.run_until_parked();
+        let said = cx
+            .update_window(results.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let card = window.find_by_label("Pack");
+                card.description().unwrap_or_default().to_string()
+            })
+            .unwrap();
+        assert!(said.contains("이것저것"), "{said}");
     }
 }

@@ -474,7 +474,7 @@ fn unless_cancelled(cancel: &CancellationToken) -> Result<()> {
 
 /// What a jar or zip says of itself, and its hash. One that is no zip is refused:
 /// a server does not start with such a jar.
-fn read_file(file: &Path, name: &str, cancel: &CancellationToken) -> Result<(Facts, Sha512)> {
+pub fn read_file(file: &Path, name: &str, cancel: &CancellationToken) -> Result<(Facts, Sha512)> {
     let failed = |source: io::Error| Error::Io {
         path: file.to_path_buf(),
         source,

@@ -7,9 +7,9 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
+    AnyElement, App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Task, TestSupportExt as _,
+    Window,
     component::{WindowExt as _, dialog::DialogId},
     div,
     prelude::FluentBuilder as _,
@@ -27,7 +27,6 @@ use mcsm_ui::{
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
-    whole_words,
 };
 
 use crate::{
@@ -80,17 +79,7 @@ pub struct Shell {
     _tick: Task<()>,
 }
 
-/// A line of text that assistive technology and tests can read.
-pub(crate) fn line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
-    let text: SharedString = text.into();
-    div()
-        .id(id)
-        .test_support()
-        .role(Role::Label)
-        .aria_label(text.clone())
-        // Read as it is written, and wrapped between its words.
-        .child(whole_words(text))
-}
+pub(crate) use mcsm_ui::line;
 
 pub(crate) fn kind_name(kind: ServerKind) -> &'static str {
     match kind {

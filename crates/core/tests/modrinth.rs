@@ -13,6 +13,7 @@ use mcsm_core::content::{Fit, Kind, Sha512, Tab, fit, tabs};
 use mcsm_core::http::Http;
 use mcsm_core::model::{ArclightLoader, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_link::Place;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -1122,5 +1123,51 @@ async fn the_real_service_still_answers_so() {
         page.total,
         versions.len(),
         version.number
+    );
+}
+
+#[tokio::test]
+async fn a_search_for_friends_asks_for_what_runs_in_a_players_game() {
+    let (server, modrinth, _dir) = setup().await;
+    answer(&server, "GET", "/v2/search", found(Vec::new())).await;
+
+    let places = [
+        (Place::Mod, vec!["quilt", "fabric"]),
+        (Place::ResourcePack, Vec::new()),
+        (Place::Shader, Vec::new()),
+    ];
+    for (place, loaders) in places {
+        let friends = What::Friends {
+            place,
+            loaders,
+            game: "1.21.1".to_string(),
+        };
+        modrinth.search(&query(friends, None)).await.unwrap();
+    }
+
+    let requests = requests(&server).await;
+    let facets: Vec<Value> = requests.iter().map(|r| asked_json(r, "facets")).collect();
+    // Client-side ones are what friends are for: only a server's own are not.
+    let players = [
+        json!(["environment!=server_only"]),
+        json!(["environment!=dedicated_server_only"]),
+    ];
+    let of = |kind: &str, loaders: Option<Value>| {
+        let mut all = vec![json!([format!("project_type:{kind}")])];
+        all.extend(loaders);
+        all.push(json!(["versions:1.21.1"]));
+        all.extend(players.clone());
+        Value::from(all)
+    };
+    assert_eq!(
+        facets,
+        [
+            of(
+                "mod",
+                Some(json!(["categories:quilt", "categories:fabric"]))
+            ),
+            of("resourcepack", None),
+            of("shader", None),
+        ]
     );
 }

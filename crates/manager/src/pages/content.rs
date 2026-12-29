@@ -9,7 +9,6 @@ mod put;
 mod put_window;
 mod text;
 mod versions;
-pub(crate) mod web;
 mod worlds;
 
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
@@ -33,6 +32,7 @@ use mcsm_core::{
     run::RunState,
     web_files,
 };
+pub(crate) use mcsm_ui::web;
 use mcsm_ui::{
     BtnStyle, IconName, Reveal, Rise as _, TabItem, ToastId, arriving_in, button, card,
     close_toast, context_menu,

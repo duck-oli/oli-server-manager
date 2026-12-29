@@ -4,7 +4,7 @@
 //! the page of contents does: it takes a word for the button of a file, and
 //! tells [`Chosen`] of the file that is asked for.
 
-use std::{collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
+use std::{collections::HashSet, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AnyElement, Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement,
@@ -13,22 +13,24 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{content::Kind, web_files::WebFile};
-use mcsm_ui::{
+use tokio::sync::watch;
+
+use crate::{
     BtnStyle, IconName,
     bar::format_file_size,
     button, card,
+    find::Fut,
+    line,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_margin_scrollbar,
 };
-
-use crate::{backend::Backend, shell::line};
 
 /// For how long the folder is watched after the page was opened.
 const FOR: Duration = Duration::from_secs(30 * 60);
 
 /// The page of CurseForge with the mods, plugins or data packs, or, for `None`,
 /// with the modpacks.
-pub(crate) fn address(kind: Option<Kind>) -> &'static str {
+pub fn address(kind: Option<Kind>) -> &'static str {
     match kind {
         Some(Kind::Mod) => "https://www.curseforge.com/minecraft/search?class=mc-mods",
         Some(Kind::Plugin) => "https://www.curseforge.com/minecraft/search?class=bukkit-plugins",
@@ -37,8 +39,37 @@ pub(crate) fn address(kind: Option<Kind>) -> &'static str {
     }
 }
 
+/// The folder of downloads, as [`Web`] asks for it.
+pub trait Downloads {
+    /// What has come into it from now on and is whole, the last one first: watched until
+    /// the receiver is dropped. It is closed if the folder cannot be watched.
+    fn watch(&self) -> watch::Receiver<Vec<WebFile>>;
+    /// Which of these files are not there any more.
+    fn gone(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>>;
+}
+
+impl<T: Downloads + ?Sized> Downloads for Arc<T> {
+    fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
+        (**self).watch()
+    }
+
+    fn gone(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        (**self).gone(files)
+    }
+}
+
+impl<T: Downloads + ?Sized> Downloads for Rc<T> {
+    fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
+        (**self).watch()
+    }
+
+    fn gone(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        (**self).gone(files)
+    }
+}
+
 /// How the files that came are offered.
-pub(crate) struct Offer {
+pub struct Offer {
     /// What the button of a file says, and the sign before it, if any.
     pub take: &'static str,
     pub sign: Option<IconName>,
@@ -50,12 +81,12 @@ pub(crate) struct Offer {
 }
 
 /// The file whose button was pressed.
-pub(crate) struct Chosen(pub WebFile);
+pub struct Chosen(pub WebFile);
 
 impl EventEmitter<Chosen> for Web {}
 
-pub(crate) struct Web {
-    backend: Rc<dyn Backend>,
+pub struct Web {
+    downloads: Rc<dyn Downloads>,
     address: &'static str,
     offer: Offer,
     /// While the folder is watched. Dropping it gives the watching up.
@@ -78,8 +109,8 @@ pub(crate) struct Web {
 }
 
 impl Web {
-    pub(crate) fn new(
-        backend: Rc<dyn Backend>,
+    pub fn new(
+        downloads: impl Downloads + 'static,
         address: &'static str,
         offer: Offer,
         window: &mut Window,
@@ -93,7 +124,7 @@ impl Web {
         })
         .detach();
         Web {
-            backend,
+            downloads: Rc::new(downloads),
             address,
             offer,
             watching: None,
@@ -110,9 +141,9 @@ impl Web {
 
     /// Watches the downloads folder from now, for half an hour. Asked while it
     /// is watched, only the half hour begins anew: what has come stays new.
-    pub(crate) fn watch(&mut self, cx: &mut Context<Self>) {
+    pub fn watch(&mut self, cx: &mut Context<Self>) {
         if self.watching.is_none() {
-            let mut told = self.backend.watch_downloads();
+            let mut told = self.downloads.watch();
             self.earlier = self.offered().cloned().collect();
             self.found = told.borrow_and_update().clone();
             self.watching = Some(cx.spawn(async move |this, cx| {
@@ -145,7 +176,7 @@ impl Web {
 
     /// The screen is left: the watching ends, and no name is kept of what was
     /// seen.
-    pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
         self.choosing = None;
         if self.watching.is_none() && self.found.is_empty() && self.earlier.is_empty() {
             return;
@@ -179,12 +210,12 @@ impl Web {
 
     /// Takes the card from each file that is not there any more. A watching
     /// tells only of what came while it runs.
-    pub(crate) fn look(&mut self, cx: &mut Context<Self>) {
+    pub fn look(&mut self, cx: &mut Context<Self>) {
         let files: Vec<PathBuf> = self.offered().map(|file| file.path.clone()).collect();
         if files.is_empty() {
             return;
         }
-        let gone = self.backend.gone_files(files);
+        let gone = self.downloads.gone(files);
         cx.spawn(async move |this, cx| {
             let gone = gone.await;
             let _ = this.update(cx, |this, cx| this.forget(&gone, cx));
@@ -204,7 +235,7 @@ impl Web {
     /// The button of a file was pressed. It is told of only if it is there
     /// still; else its card just goes.
     fn choose(&mut self, file: WebFile, window: &mut Window, cx: &mut Context<Self>) {
-        let gone = self.backend.gone_files(vec![file.path.clone()]);
+        let gone = self.downloads.gone(vec![file.path.clone()]);
         self.choosing = Some(cx.spawn_in(window, async move |this, cx| {
             let gone = gone.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -220,14 +251,14 @@ impl Web {
     }
 
     /// Whether something is under way.
-    pub(crate) fn mark(&mut self, busy: bool, cx: &mut Context<Self>) {
+    pub fn mark(&mut self, busy: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.busy, busy) != busy {
             cx.notify();
         }
     }
 
     /// The putting of these was taken back.
-    pub(crate) fn give_back(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
+    pub fn give_back(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
         for file in files {
             self.taken.remove(file);
         }
@@ -236,12 +267,12 @@ impl Web {
     }
 
     /// These were put in.
-    pub(crate) fn put_in(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
+    pub fn put_in(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
         self.taken.extend(files.iter().cloned());
         cx.notify();
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.open.focus(window, cx);
     }
 

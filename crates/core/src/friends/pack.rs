@@ -707,7 +707,7 @@ fn at_modrinth(url: &str) -> Option<Source> {
 
 /// Whether the file says that only a server needs it, as far as the loaders of
 /// this server read it.
-pub(crate) fn calls_server_only(facts: &Facts, loaders: &[&str]) -> bool {
+pub fn calls_server_only(facts: &Facts, loaders: &[&str]) -> bool {
     let read = loaders.iter().find(|loader| facts.loaders.contains(loader));
     match read {
         Some(loader) => facts.server_only.contains(loader),

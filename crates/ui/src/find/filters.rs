@@ -2,20 +2,18 @@
 
 use std::collections::HashMap;
 
+use crate::{
+    IconName, focus_mark_within, icon, keyed_focus, line, tip,
+    tokens::{StyledText as _, color, radius, size, text as style},
+};
 use gpui_kit::{
     Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Toggled, Window, base::Button, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_ui::{
-    IconName, focus_mark_within, icon, keyed_focus, tip,
-    tokens::{StyledText as _, color, radius, size, text as style},
-};
-
-use crate::shell::line;
 
 /// The categories of a search, each taken in or left out. It tells [`Narrowed`].
-pub(crate) struct Filters {
+pub struct Filters {
     /// What the part is called, and the id of that line.
     heading: (&'static str, &'static str),
     /// Each by Modrinth's name and as it is called.
@@ -24,17 +22,17 @@ pub(crate) struct Filters {
     marks: HashMap<&'static str, bool>,
 }
 
-pub(crate) struct Narrowed;
+pub struct Narrowed;
 
 impl EventEmitter<Narrowed> for Filters {}
 
 impl Filters {
-    pub(crate) fn new(tags: &'static [(&'static str, &'static str)]) -> Self {
+    pub fn new(tags: &'static [(&'static str, &'static str)]) -> Self {
         Filters::titled("found-categories", "분류", tags)
     }
 
     /// For another part than the categories that is narrowed the same way.
-    pub(crate) fn titled(
+    pub fn titled(
         id: &'static str,
         title: &'static str,
         tags: &'static [(&'static str, &'static str)],
@@ -47,12 +45,12 @@ impl Filters {
     }
 
     /// The categories a result has all of.
-    pub(crate) fn with(&self) -> Vec<String> {
+    pub fn with(&self) -> Vec<String> {
         self.marked(true)
     }
 
     /// The categories a result has none of.
-    pub(crate) fn without(&self) -> Vec<String> {
+    pub fn without(&self) -> Vec<String> {
         self.marked(false)
     }
 

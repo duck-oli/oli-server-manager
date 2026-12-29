@@ -5114,7 +5114,10 @@ name = "mcsm-ui"
 version = "1.0.0"
 dependencies = [
  "gpui-kit",
+ "mcsm-core",
  "serde_json",
+ "tokio",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 

@@ -14,8 +14,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use reqwest::Url;
+use tokio::sync::watch;
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use windows_sys::Win32::UI::Shell::FOLDERID_Downloads;
 
@@ -38,6 +40,8 @@ const CURSEFORGE_FILES: &str = "forgecdn.net";
 /// keeps of a download: a few lines.
 const MAX_PAGE: usize = 2000;
 const MAX_STREAM: u64 = 16 * 1024;
+/// How often the downloads folder is looked at while it is watched.
+pub const LOOK: Duration = Duration::from_secs(1);
 
 /// A file that was downloaded while the folder was watched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,4 +261,51 @@ pub(crate) fn curseforge_page(address: &str) -> Option<String> {
     // The front page is no page of a file, and a browser says no more than that
     // of one that another site sends.
     (url.path() != "/" && url.as_str().len() <= MAX_PAGE).then(|| url.into())
+}
+
+/// Those of these that are not there. One that cannot be asked about is taken
+/// to be there.
+pub fn gone_of(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .filter(|file| {
+            matches!(fs::symlink_metadata(file), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        })
+        .collect()
+}
+
+/// Looks at the folder once a second and tells what has come into it, until
+/// nobody listens. Off the threads of the runtime: a drive can be slow or
+/// asleep. Ends at once if the folder cannot be read.
+pub async fn watch_folder(
+    folder: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    tell: watch::Sender<Vec<WebFile>>,
+) {
+    let begun = tokio::task::spawn_blocking(|| Watching::begin(&folder()?).ok());
+    let Ok(Some(mut watching)) = begun.await else {
+        // Not the folder: its path has the user's name.
+        tracing::info!("the downloads folder cannot be watched");
+        return;
+    };
+    loop {
+        tokio::select! {
+            () = tell.closed() => return,
+            () = tokio::time::sleep(LOOK) => {}
+        }
+        let looked = tokio::task::spawn_blocking(move || {
+            let found = watching.new_ones();
+            (watching, found)
+        });
+        let Ok((back, found)) = looked.await else {
+            return;
+        };
+        watching = back;
+        tell.send_if_modified(|told| {
+            let other = *told != found;
+            if other {
+                *told = found;
+            }
+            other
+        });
+    }
 }

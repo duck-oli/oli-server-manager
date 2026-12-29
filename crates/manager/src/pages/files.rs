@@ -9,10 +9,9 @@ use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc,
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    ParentElement as _, PathPromptOptions, PlatformInput, Render, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
-    UniformListScrollHandle, Window, component::input::InputEvent, div, point,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    TestSupportExt as _, UniformListScrollHandle, Window, component::input::InputEvent, div, point,
     prelude::FluentBuilder as _, px, uniform_list,
 };
 use mcsm_core::{
@@ -1112,22 +1111,7 @@ impl FilesPage {
     }
 }
 
-/// While files are dragged in from another window, nothing tells this one that
-/// the pointer is what is used now: after a key it takes nothing as hovered,
-/// and would let the drop pass. A move of the pointer says it.
-pub(super) fn pointer_is_back(window: &mut Window, cx: &mut App) {
-    if !window.last_input_was_keyboard() {
-        return;
-    }
-    window.defer(cx, |window, cx| {
-        let moved = MouseMoveEvent {
-            position: window.mouse_position(),
-            pressed_button: Some(MouseButton::Left),
-            modifiers: window.modifiers(),
-        };
-        window.dispatch_event(PlatformInput::MouseMove(moved), cx);
-    });
-}
+pub(super) use mcsm_ui::pointer_is_back;
 
 impl Render for FilesPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

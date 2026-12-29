@@ -4,11 +4,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+use super::modrinth::Modrinth;
 use super::{Contents, lock, picture};
 use crate::http::{Http, hex};
 use crate::provider::bad_answer;
@@ -19,8 +20,9 @@ const MOST: usize = 1 << 20;
 /// The most that is kept of them all.
 const KEPT: u64 = 200 << 20;
 
+/// The pictures that were fetched, in the folder that is told with each question.
 #[derive(Default)]
-pub(super) struct Icons {
+pub struct Icons {
     /// Asks Modrinth's host and follows nowhere else. Made when first needed.
     http: OnceLock<Http>,
     /// What the kept ones weigh together, once they were counted.
@@ -31,74 +33,70 @@ impl Contents {
     /// The picture at this address of Modrinth's, to be drawn: from the cache,
     /// or fetched and kept there.
     pub async fn icon(&self, url: &str) -> Result<Vec<u8>> {
-        if !self.modrinth.is_ours(url) {
+        let paths = self.paths.clone();
+        // `None` while the folder the user chose for the cache is not there.
+        let folder = move || {
+            let folder = places::at_present(&paths, |now| {
+                now.kind_present(places::Kind::Cache)?;
+                Ok(now.cache.join("icons"))
+            });
+            folder.ok()
+        };
+        self.icons
+            .icon(&self.modrinth, &self.http, folder, url)
+            .await
+    }
+}
+
+impl Icons {
+    /// The picture at this address of Modrinth's, to be drawn: from the folder,
+    /// if there is one, or fetched and kept there.
+    pub async fn icon(
+        self: &Arc<Self>,
+        modrinth: &Modrinth,
+        http: &Http,
+        folder: impl Fn() -> Option<PathBuf> + Clone + Send + 'static,
+        url: &str,
+    ) -> Result<Vec<u8>> {
+        if !modrinth.is_ours(url) {
             return Err(Error::BadAddress);
         }
         let name = hex(&Sha256::digest(url));
-        let had = name.clone();
-        if let Some(kept) = self
-            .blocking(move |contents| contents.kept_icon(&had))
-            .await
-        {
+        let (had, of) = (name.clone(), folder.clone());
+        let kept = blocking(move || kept_icon(&of()?, &had)).await;
+        if let Some(kept) = kept.flatten() {
             return Ok(kept);
         }
-        let bytes = self.icon_http()?.small(url, MOST).await?;
+        let bytes = self.icon_http(modrinth, http)?.small(url, MOST).await?;
         let picture = picture::still(bytes)
             .ok_or_else(|| bad_answer(url, "no picture of a sensible size"))?;
-        let kept = picture.clone();
-        self.blocking(move |contents| contents.keep_icon(&name, &kept))
-            .await;
+        let (icons, kept) = (self.clone(), picture.clone());
+        blocking(move || {
+            if let Some(folder) = folder() {
+                icons.keep_icon(&folder, &name, &kept);
+            }
+        })
+        .await;
         Ok(picture)
     }
 
-    fn icon_http(&self) -> Result<&Http> {
-        if let Some(http) = self.icons.http.get() {
+    fn icon_http(&self, modrinth: &Modrinth, http: &Http) -> Result<&Http> {
+        if let Some(http) = self.http.get() {
             return Ok(http);
         }
-        let http = self.http.only_from(self.modrinth.our_hosts())?;
-        Ok(self.icons.http.get_or_init(|| http))
-    }
-
-    /// `None` while the folder the user chose for the cache is not there.
-    fn icon_folder(&self) -> Option<PathBuf> {
-        let folder = places::at_present(&self.paths, |now| {
-            now.kind_present(places::Kind::Cache)?;
-            Ok(now.cache.join("icons"))
-        });
-        folder.ok()
-    }
-
-    fn kept_icon(&self, name: &str) -> Option<Vec<u8>> {
-        let folder = self.icon_folder()?;
-        if !is_plain_folder(&folder) {
-            return None;
-        }
-        let path = folder.join(name);
-        if !fs::symlink_metadata(&path).ok()?.is_file() {
-            return None;
-        }
-        let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
-        let mut bytes = Vec::new();
-        (&file).take(MOST as u64 + 1).read_to_end(&mut bytes).ok()?;
-        // Anything could have been written there since.
-        let picture = picture::still(bytes).filter(|bytes| bytes.len() <= MOST)?;
-        // It is used, which is what keeps it.
-        let _ = file.set_modified(SystemTime::now());
-        Some(picture)
+        let http = http.only_from(modrinth.our_hosts())?;
+        Ok(self.http.get_or_init(|| http))
     }
 
     /// A picture that cannot be kept is fetched again another time.
-    fn keep_icon(&self, name: &str, bytes: &[u8]) {
-        let Some(folder) = self.icon_folder() else {
-            return;
-        };
-        let written = fs::create_dir_all(&folder).and_then(|()| {
+    fn keep_icon(&self, folder: &Path, name: &str, bytes: &[u8]) {
+        let written = fs::create_dir_all(folder).and_then(|()| {
             // Nothing is written through a link, to wherever that leads.
-            if !is_plain_folder(&folder) {
+            if !is_plain_folder(folder) {
                 return Ok(false);
             }
             // To its place when it is whole.
-            let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+            let mut file = tempfile::NamedTempFile::new_in(folder)?;
             file.write_all(bytes)?;
             file.persist(folder.join(name))?;
             Ok(true)
@@ -112,14 +110,37 @@ impl Contents {
                 return;
             }
         }
-        let mut weight = lock(&self.icons.weight);
+        let mut weight = lock(&self.weight);
         let now = weight.map(|weight| weight + bytes.len() as u64);
         // Counted anew the first time, and whenever they are too much.
         *weight = match now {
             Some(now) if now <= KEPT => Some(now),
-            _ => Some(trim(&folder, KEPT)),
+            _ => Some(trim(folder, KEPT)),
         };
     }
+}
+
+fn kept_icon(folder: &Path, name: &str) -> Option<Vec<u8>> {
+    if !is_plain_folder(folder) {
+        return None;
+    }
+    let path = folder.join(name);
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    let mut bytes = Vec::new();
+    (&file).take(MOST as u64 + 1).read_to_end(&mut bytes).ok()?;
+    // Anything could have been written there since.
+    let picture = picture::still(bytes).filter(|bytes| bytes.len() <= MOST)?;
+    // It is used, which is what keeps it.
+    let _ = file.set_modified(SystemTime::now());
+    Some(picture)
+}
+
+/// Work that waits for the disk. `None` if it broke off.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
 }
 
 fn is_plain_folder(folder: &Path) -> bool {

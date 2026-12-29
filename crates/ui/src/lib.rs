@@ -9,9 +9,12 @@ pub mod bar;
 pub mod controls;
 pub mod curve;
 pub mod fields;
+pub mod find;
 pub mod fonts;
 pub mod icons;
+mod lines;
 pub mod motion;
+pub mod numbers;
 pub mod overlay;
 pub mod rail;
 pub mod ring;
@@ -21,6 +24,7 @@ mod tips;
 pub mod title_bar;
 pub mod tokens;
 pub mod usage_curve;
+pub mod web;
 mod words;
 
 pub use bar::{moving_bar, progress_bar, split_bar};
@@ -34,6 +38,7 @@ pub use controls::{focus_mark, focus_mark_within, keyed_focus, tip};
 pub use curve::{BLEND_STEPS, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
+pub use lines::{Clear, clearing, line, nothing_found, pointer_is_back};
 pub use motion::{
     Glide, Reveal, Rise, arriving, arriving_in, coming_or_going, glide, mix, newcomers, reveal,
     reveal_drawn, turn, usable,

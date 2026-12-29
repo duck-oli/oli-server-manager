@@ -4,6 +4,7 @@
 //! `state\friends\<id>\`, named by their SHA-512. What a friend needs of a
 //! server as a whole is put together by [`crate::content::Contents::for_friends`].
 
+mod choose;
 mod link;
 mod pack;
 
@@ -16,9 +17,11 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
 
+pub use choose::loaders_for;
 pub use link::{Asked, Keys, Noted};
+pub(crate) use pack::Listing;
+pub use pack::calls_server_only;
 pub use pack::recommended_memory;
-pub(crate) use pack::{Listing, calls_server_only};
 
 use crate::content::facts::facts_of;
 use crate::content::modrinth::Version;

@@ -981,7 +981,7 @@ pub(super) fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
 }
 
 /// Whether what a file is made for, as far as told, is what the server takes.
-pub(super) fn any_fits(loaders: &[impl AsRef<str>], fit: &Fit) -> bool {
+pub fn any_fits(loaders: &[impl AsRef<str>], fit: &Fit) -> bool {
     let mut loaders = loaders.iter().map(AsRef::as_ref).peekable();
     loaders.peek().is_none() || loaders.any(|loader| fit.loaders.contains(&loader))
 }
@@ -1416,7 +1416,7 @@ fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<
 }
 
 /// A question to Modrinth that is not waited for without end.
-pub(super) async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
+pub async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     let answered = tokio::time::timeout(QUESTION, question).await;
     answered.unwrap_or(Err(Error::Offline))
 }

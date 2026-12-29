@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
+use crate::{IconName, InputState, Surface, select, text_input, tokens::size};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Task, Window, component::input::InputEvent, div,
 };
 use mcsm_core::content::modrinth::Sort;
-use mcsm_ui::{IconName, InputState, Surface, select, text_input, tokens::size};
 
 const SORTS: [(Sort, &str); 3] = [
     (Sort::Relevance, "관련도순"),
@@ -19,7 +19,7 @@ const AFTER_TYPING: Duration = Duration::from_millis(300);
 
 /// The box a name is typed into, with the order beside it. It tells
 /// [`Searched`] a moment after the last letter, and right away of another order.
-pub(crate) struct SearchBox {
+pub struct SearchBox {
     input: Entity<InputState>,
     name: SharedString,
     text: String,
@@ -28,22 +28,18 @@ pub(crate) struct SearchBox {
     _typed: Subscription,
 }
 
-pub(crate) struct Searched;
+pub struct Searched;
 
 impl EventEmitter<Searched> for SearchBox {}
 
 /// The words in the box changed. Told at once, ahead of the search of them.
-pub(crate) struct Typed;
+pub struct Typed;
 
 impl EventEmitter<Typed> for SearchBox {}
 
 impl SearchBox {
     /// `name` stands in the empty box and is what it is read as.
-    pub(crate) fn new(
-        name: impl Into<SharedString>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(name: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = name.into();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(name.clone()));
         let typed = cx.subscribe(&input, |search, _, event: &InputEvent, cx| {
@@ -63,24 +59,24 @@ impl SearchBox {
     }
 
     /// The field that is typed in.
-    pub(crate) fn input(&self) -> Entity<InputState> {
+    pub fn input(&self) -> Entity<InputState> {
         self.input.clone()
     }
 
-    pub(crate) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         &self.text
     }
 
     /// Whether other words stand in the box than those that are searched.
-    pub(crate) fn outdated(&self, cx: &App) -> bool {
+    pub fn outdated(&self, cx: &App) -> bool {
         self.input.read(cx).value().trim() != self.text
     }
 
-    pub(crate) fn sort(&self) -> Sort {
+    pub fn sort(&self) -> Sort {
         self.sort
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 

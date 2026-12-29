@@ -7,6 +7,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use super::Finds;
+use crate::{
+    BtnStyle, IconName, InputState, button, card, clearing, focus_mark, focus_mark_within, icon,
+    keyed_focus, line, nothing_found, numbers, reveal, spinner,
+    tokens::{StyledText as _, color, radius, size, text as style},
+    with_scrollbar,
+};
 use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Image, ImageFormat,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
@@ -17,20 +24,6 @@ use gpui_kit::{
 use mcsm_core::{
     Error,
     content::modrinth::{Found, Query},
-};
-use mcsm_ui::{
-    BtnStyle, IconName, InputState, button, card, focus_mark, focus_mark_within, icon, keyed_focus,
-    reveal, spinner,
-    tokens::{StyledText as _, color, radius, size, text as style},
-    with_scrollbar,
-};
-
-use super::super::text;
-use crate::{
-    backend::Backend,
-    messages::kind_of,
-    pages::{clearing, nothing_found},
-    shell::line,
 };
 
 /// After how long a question that was one too many is asked once more.
@@ -43,14 +36,14 @@ const PICTURES: usize = 4;
 /// Where Modrinth shows the project of this slug, of which `section` is the
 /// sort, as "plugin". A slug is told by a server on the internet: only one that
 /// is nothing but a name becomes an address.
-pub(crate) fn modrinth_page(section: &str, slug: &str) -> Option<String> {
+pub fn modrinth_page(section: &str, slug: &str) -> Option<String> {
     let plain = |letter: char| letter.is_ascii_alphanumeric() || "-_".contains(letter);
     (!slug.is_empty() && slug.chars().all(plain))
         .then(|| format!("https://modrinth.com/{section}/{slug}"))
 }
 
 /// What a result is pressed for, and what it says while and after.
-pub(crate) struct Words {
+pub struct Words {
     pub add: &'static str,
     pub adding: &'static str,
     pub added: &'static str,
@@ -59,11 +52,11 @@ pub(crate) struct Words {
 }
 
 /// What a card says of a result before its categories.
-pub(crate) type Lead = Rc<dyn Fn(&Found) -> Option<String>>;
+pub type Lead = Rc<dyn Fn(&Found) -> Option<String>>;
 
 /// What the owner of the results knows of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Marks {
+pub struct Marks {
     /// The projects that are there already, and are not offered.
     pub held: HashSet<String>,
     /// The project that is being worked on.
@@ -74,8 +67,8 @@ pub(crate) struct Marks {
 
 /// What a search found, a page at a time. It tells [`Pressed`] of the one that
 /// is asked for.
-pub(crate) struct Results {
-    backend: Rc<dyn Backend>,
+pub struct Results {
+    from: Rc<dyn Finds>,
     words: Words,
     /// Of Modrinth's pages: what sort of thing is found.
     section: &'static str,
@@ -83,6 +76,8 @@ pub(crate) struct Results {
     tags: &'static [(&'static str, &'static str)],
     lead: Option<Lead>,
     search_box: Option<Entity<InputState>>,
+    /// What is said where nothing is found.
+    nothing: &'static str,
     query: Option<Query>,
     hits: Vec<Found>,
     /// How many there are on all pages, as far as the first one told.
@@ -107,7 +102,7 @@ pub(crate) struct Results {
     pictures: Pictures,
 }
 
-pub(crate) struct Pressed(pub Found);
+pub struct Pressed(pub Found);
 
 impl EventEmitter<Pressed> for Results {}
 
@@ -121,8 +116,9 @@ struct Pictures {
 }
 
 impl Results {
-    pub(crate) fn new(
-        backend: Rc<dyn Backend>,
+    /// `from` is asked for the pages and the pictures.
+    pub fn new(
+        from: impl Finds + 'static,
         words: Words,
         tags: &'static [(&'static str, &'static str)],
         section: &'static str,
@@ -136,12 +132,13 @@ impl Results {
         })
         .detach();
         Results {
-            backend,
+            from: Rc::new(from),
             words,
             section,
             tags,
             lead: None,
             search_box: None,
+            nothing: "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요.",
             query: None,
             hits: Vec::new(),
             total: None,
@@ -161,21 +158,26 @@ impl Results {
 
     /// The box whose words these are the results of: what finds nothing offers
     /// to empty it.
-    pub(crate) fn set_search_box(&mut self, input: Entity<InputState>) {
+    pub fn set_search_box(&mut self, input: Entity<InputState>) {
         self.search_box = Some(input);
     }
 
-    pub(crate) fn set_lead(&mut self, lead: Lead, cx: &mut Context<Self>) {
+    /// Where nothing narrows the search but its words.
+    pub fn set_nothing(&mut self, words: &'static str) {
+        self.nothing = words;
+    }
+
+    pub fn set_lead(&mut self, lead: Lead, cx: &mut Context<Self>) {
         self.lead = Some(lead);
         cx.notify();
     }
 
-    pub(crate) fn query(&self) -> Option<&Query> {
+    pub fn query(&self) -> Option<&Query> {
         self.query.as_ref()
     }
 
     /// Of the search that is listed: none while another is under way.
-    pub(crate) fn total(&self) -> Option<u32> {
+    pub fn total(&self) -> Option<u32> {
         self.total.filter(|_| !self.renewing)
     }
 
@@ -186,13 +188,13 @@ impl Results {
     }
 
     /// Whether the box has other words than those that were searched.
-    pub(crate) fn set_outdated(&mut self, outdated: bool, cx: &mut Context<Self>) {
+    pub fn set_outdated(&mut self, outdated: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.outdated, outdated) != outdated {
             cx.notify();
         }
     }
 
-    pub(crate) fn mark(&mut self, marks: Marks, cx: &mut Context<Self>) {
+    pub fn mark(&mut self, marks: Marks, cx: &mut Context<Self>) {
         if self.marks != marks {
             self.marks = marks;
             cx.notify();
@@ -200,12 +202,12 @@ impl Results {
     }
 
     /// The handle of what was found, if anything was: to give it the focus.
-    pub(crate) fn listed(&self) -> Option<FocusHandle> {
+    pub fn listed(&self) -> Option<FocusHandle> {
         (!self.hits.is_empty()).then(|| self.focus.clone())
     }
 
     /// Another search. What the last one found stays until this is answered.
-    pub(crate) fn search(&mut self, query: Query, cx: &mut Context<Self>) {
+    pub fn search(&mut self, query: Query, cx: &mut Context<Self>) {
         self.query = Some(query);
         self.renewing = true;
         // Nothing more is fetched of what is passed by.
@@ -224,9 +226,9 @@ impl Results {
         let asked = self.asked;
         self.asking = true;
         self.failed = false;
-        let backend = self.backend.clone();
+        let from = self.from.clone();
         cx.spawn(async move |results, cx| {
-            let mut answer = backend.search_content(query.clone()).await;
+            let mut answer = from.search(query.clone()).await;
             if matches!(answer, Err(Error::TooManyRequests)) {
                 cx.background_executor().timer(AGAIN_AFTER).await;
                 // Not for a search that was given up meanwhile.
@@ -234,7 +236,7 @@ impl Results {
                 if !matches!(wanted, Ok(true)) {
                     return;
                 }
-                answer = backend.search_content(query).await;
+                answer = from.search(query).await;
             }
             let _ = results.update(cx, |results, cx| {
                 if results.asked != asked {
@@ -245,7 +247,7 @@ impl Results {
                 match answer {
                     Ok(page) => results.take(offset, page.hits, page.total, cx),
                     Err(error) => {
-                        tracing::warn!(kind = kind_of(&error), "cannot search for contents");
+                        tracing::warn!(kind = error.kind(), "cannot search for contents");
                         results.failed = true;
                         if offset == 0 {
                             results.hits.clear();
@@ -328,7 +330,7 @@ impl Results {
             if self.pictures.had.contains_key(&url) || self.pictures.fetching.contains_key(&url) {
                 continue;
             }
-            let fetched = self.backend.content_icon(url.clone());
+            let fetched = self.from.picture(url.clone());
             let of = url.clone();
             let task = cx.spawn(async move |results, cx| {
                 let bytes = fetched.await;
@@ -469,9 +471,9 @@ impl Results {
         });
         let lead = self.lead.as_ref().and_then(|lead| lead(&hit));
         let tags: Vec<String> = lead.into_iter().chain(categories).collect();
-        let count = text::amount(hit.downloads);
+        let count = numbers::amount(hit.downloads);
         let downloads = format!("받은 횟수 {count}");
-        let changed = format!("{} 수정", text::since(hit.modified, SystemTime::now()));
+        let changed = format!("{} 수정", numbers::since(hit.modified, SystemTime::now()));
         let said = [
             hit.author.as_str(),
             hit.description.as_str(),
@@ -683,12 +685,11 @@ impl Render for Results {
         let unreached = self.failed.then(|| self.unreached(cx));
         if self.hits.is_empty() {
             let nothing = (self.total.is_some() && !self.asking).then(|| {
-                let words = "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요.";
                 let clear = self
                     .search_box
                     .as_ref()
                     .and_then(|input| clearing(input, cx));
-                nothing_found("found-none", words, clear)
+                nothing_found("found-none", self.nothing, clear)
             });
             return div()
                 .size_full()
@@ -754,78 +755,4 @@ fn picture(bytes: Vec<u8>) -> Option<Arc<Image>> {
         _ => return None,
     };
     Some(Arc::new(Image::from_bytes(format, bytes)))
-}
-
-#[cfg(test)]
-mod tests {
-    use gpui_kit::{
-        AppContext as _, TestAppContext, VisualTestContext,
-        test::{TestQueryExt as _, TestWindowExt as _},
-    };
-    use mcsm_core::content::{
-        Kind,
-        modrinth::{Sort, What},
-    };
-
-    use super::*;
-    use crate::demo::DemoBackend;
-
-    #[gpui_kit::test]
-    fn the_categories_of_a_result_are_called_by_the_table_the_results_were_given(
-        cx: &mut TestAppContext,
-    ) {
-        // One that a modpack has, and nothing else.
-        const TAGS: &[(&str, &str)] = &[("kitchen-sink", "이것저것")];
-        cx.update(mcsm_ui::init);
-        let demo = DemoBackend::content_mockup();
-        demo.set_content_results(
-            Kind::Plugin,
-            vec![Found {
-                project: "pack".to_string(),
-                slug: "pack".to_string(),
-                title: "Pack".to_string(),
-                author: "someone".to_string(),
-                description: "하는 일".to_string(),
-                categories: vec!["kitchen-sink".to_string()],
-                loaders: Vec::new(),
-                games: Vec::new(),
-                downloads: 12,
-                modified: SystemTime::now(),
-                icon: None,
-            }],
-        );
-        let backend: Rc<dyn Backend> = Rc::new(demo);
-        let words = Words {
-            add: "넣기",
-            adding: "넣는 중",
-            added: "넣음",
-            icon: Some(IconName::Plus),
-        };
-        let results = cx.add_window(|_, cx| Results::new(backend, words, TAGS, "modpack", cx));
-        results
-            .update(cx, |results, _, cx| {
-                let query = Query {
-                    text: String::new(),
-                    fit: None,
-                    what: What::Content(Kind::Plugin),
-                    with: Vec::new(),
-                    without: Vec::new(),
-                    sort: Sort::Relevance,
-                    offset: 0,
-                };
-                results.search(query, cx);
-            })
-            .unwrap();
-        cx.run_until_parked();
-        VisualTestContext::from_window(results.into(), cx).simulate_accessibility_activation();
-        cx.run_until_parked();
-        let said = cx
-            .update_window(results.into(), |_, window, cx| {
-                window.render_frame(cx);
-                let card = window.find_by_label("Pack");
-                card.description().unwrap_or_default().to_string()
-            })
-            .unwrap();
-        assert!(said.contains("이것저것"), "{said}");
-    }
 }
