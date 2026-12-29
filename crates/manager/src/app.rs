@@ -72,7 +72,7 @@ use tokio::sync::broadcast::{
     self,
     error::{RecvError, TryRecvError},
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::{
     backend::{Backend, NoAddress, ServerChanges, ServerEntry},
@@ -97,6 +97,9 @@ const AWAKE_AGAIN: Duration = Duration::from_secs(60);
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
 const CONSOLE_LINES: usize = 5000;
+/// How long a window that comes back from the notification area waits for what
+/// its page shows of the server, before it opens without.
+const OPENS_WITHOUT_READINGS: Duration = Duration::from_millis(250);
 /// How often at most the lines that a server prints are taken over: a line is
 /// on the screen within this, and a server that prints without end has the
 /// window drawn no more often for it.
@@ -351,15 +354,22 @@ struct Readings {
     watch: Option<Task<()>>,
 }
 
+/// The most lines that one turn of the window's thread takes over: as many as
+/// the backend lets wait for a listener.
+const MOST_LINES_A_TURN: usize = 1024;
+
 /// Adds the lines that wait behind `lines`. `false` if some were lost.
 fn take_waiting(lines: &mut Vec<ConsoleLine>, new: &mut broadcast::Receiver<ConsoleLine>) -> bool {
-    loop {
+    // A server can print as fast as this takes: what is over stays where it
+    // waits, in its order, for the next turn.
+    while lines.len() < MOST_LINES_A_TURN {
         match new.try_recv() {
             Ok(line) => lines.push(line),
             Err(TryRecvError::Lagged(_)) => return false,
             Err(TryRecvError::Empty | TryRecvError::Closed) => return true,
         }
     }
+    true
 }
 
 pub enum Content {
@@ -575,6 +585,9 @@ pub struct AppModel {
     window: Option<AnyWindowHandle>,
     /// What the chosen server uses, while a window shows a page of it.
     overview: Option<Readings>,
+    /// Told when the first of them are there, for a window that waits for them
+    /// to open.
+    first_readings: Option<oneshot::Sender<()>>,
     /// The server whose console is held, and what follows it while a window
     /// shows it.
     console: Option<(String, Option<Task<()>>)>,
@@ -692,6 +705,7 @@ impl AppModel {
                 left: false,
                 window: None,
                 overview: None,
+                first_readings: None,
                 console: None,
                 home_overviews: HashMap::new(),
                 hidden: false,
@@ -1784,8 +1798,40 @@ impl AppModel {
             // A folder can have been moved back, or one added elsewhere.
             self.reload(cx);
         }
+        // A window that was gone is opened with what its page shows of the
+        // server by now, and not with what was read before it closed: it waits
+        // for the backend to say so, which takes a moment, and not for long.
+        let asked = self.overview.as_ref();
+        if reopen && asked.is_some_and(|asked| asked.taken && asked.source.is_none()) {
+            let (came, first) = oneshot::channel();
+            self.first_readings = Some(came);
+            cx.spawn(async move |this, cx| {
+                let limit = cx.background_executor().timer(OPENS_WITHOUT_READINGS);
+                tokio::select! {
+                    biased;
+                    _ = first => {}
+                    _ = limit => {}
+                }
+                let _ = this.update(cx, |_, cx| {
+                    let model = cx.entity();
+                    cx.defer(move |cx| open_main_window(&model, cx));
+                });
+            })
+            .detach();
+            return;
+        }
         let model = cx.entity();
         cx.defer(move |cx| open_main_window(&model, cx));
+    }
+
+    /// How many are on a server, if what the model has of it is of the run it
+    /// has now and of now: its page takes the readings and the first have come.
+    /// `None` is not nobody.
+    pub(crate) fn players_known(&self, id: &str) -> Option<u32> {
+        let readings = self.overview.as_ref().filter(|of| of.id == id)?;
+        let view = self.servers.iter().find(|item| item.id == id)?.view()?;
+        let is_now = readings.taken && readings.source.is_some() && view.told.run == view.run;
+        is_now.then_some(view.overview.players.online)
     }
 
     fn begin_quit(&mut self, cancel_jobs: bool, cx: &mut Context<Self>) {
@@ -2407,14 +2453,8 @@ impl AppModel {
             Page::Overview | Page::Performance | Page::Users | Page::Settings
         );
         let taken = shown && !self.minimized;
-        // A minimized window keeps what a server that is on tells, which the
-        // backend reads anyway, to have it when it is back. One that is off is
-        // let go of: the backend looks at it only as long as someone keeps this.
-        let is_on = self.status_of(&id).is_some_and(|state| !state.is_off());
-        if self.minimized && !is_on {
-            self.overview = None;
-            return;
-        }
+        // A minimized window keeps what the backend gave to read them from, also
+        // of a server that is off, to have what there is when it is back.
         if self.overview.as_ref().is_none_or(|of| of.id != id) {
             // What it was told of before is of then, maybe of another run.
             if let Some(view) = self.view_of(&id) {
@@ -2504,6 +2544,9 @@ impl AppModel {
                     let taken = readings.taken;
                     if taken {
                         model.take_overview(&of, now, cx);
+                    }
+                    if let Some(waiting) = model.first_readings.take() {
+                        let _ = waiting.send(());
                     }
                     taken
                 });
@@ -2642,9 +2685,7 @@ impl AppModel {
                 }
             }
         }
-        // Which servers the home page reads goes by their states, and so does
-        // what a minimized window keeps of the chosen one.
-        if self.page == Page::Home || self.minimized {
+        if self.page == Page::Home {
             self.watch_overview(cx);
         }
         self.update_live(cx);
@@ -2891,9 +2932,7 @@ impl AppModel {
             }
         }
         self.tell_what_starts_left(cx);
-        // Which servers the home page reads goes by their states, and so does
-        // what a minimized window keeps of the chosen one.
-        if self.page == Page::Home || self.minimized {
+        if self.page == Page::Home {
             self.watch_overview(cx);
         }
         self.update_live(cx);
@@ -3175,6 +3214,30 @@ pub fn open_main_window_then(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many wait, one turn takes so many and leaves the rest as they
+    /// are for the next.
+    #[test]
+    fn one_turn_takes_a_bounded_number_of_the_lines_that_wait() {
+        let line = |seq| ConsoleLine {
+            seq,
+            time: SystemTime::now(),
+            level: mcsm_core::run::Level::Info,
+            text: String::new(),
+        };
+        let (sender, mut new) = broadcast::channel(4096);
+        for seq in 1..=3000 {
+            sender.send(line(seq)).unwrap();
+        }
+        let mut taken = Vec::new();
+        for _ in 0..3 {
+            let mut lines = vec![new.try_recv().unwrap()];
+            assert!(take_waiting(&mut lines, &mut new));
+            assert!(lines.len() <= MOST_LINES_A_TURN, "{}", lines.len());
+            taken.extend(lines.iter().map(|line| line.seq));
+        }
+        assert!(taken.iter().copied().eq(1..=3000), "all of them, in order");
+    }
 
     #[test]
     fn lines_lost_while_the_waiting_ones_are_taken_are_noticed() {
