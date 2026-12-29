@@ -264,6 +264,41 @@ fn the_question_of_the_downloads_says_nothing_of_friends_where_none_is_on(cx: &m
 }
 
 #[gpui_kit::test]
+fn who_comes_while_the_end_is_asked_about_is_told_of(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+    run.quit_from_tray(cx);
+
+    run.backend.set_friends(1);
+    cx.run_until_parked();
+    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    run.backend.set_friends(2);
+    cx.run_until_parked();
+    assert!(run.has(cx, "친구 2명의 접속이 끊깁니다."));
+
+    // Long enough there to be read: it is not asked again.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    run.click(cx, "취소하고 끝내기");
+    assert_eq!(run.question(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_end_is_asked_about_once_more_if_a_friend_has_just_come(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+    run.quit_from_tray(cx);
+
+    run.backend.set_friends(1);
+    run.click(cx, "취소하고 끝내기");
+
+    assert_eq!(run.question(cx), Some(Question::CancelDownloads));
+    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    run.click(cx, "취소하고 끝내기");
+    assert_eq!(run.question(cx), None, "only once more");
+}
+
+#[gpui_kit::test]
 fn an_end_that_waited_for_downloads_asks_when_it_comes(cx: &mut TestAppContext) {
     let run = launch(cx, one_server());
     run.set_jobs(cx, JobState::Active);
