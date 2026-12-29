@@ -20,7 +20,7 @@ use crate::{
     bar::format_file_size,
     button, card,
     find::Fut,
-    line, newcomers, reveal,
+    line, newcomers, reveal, spinner,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_margin_scrollbar,
 };
@@ -405,7 +405,11 @@ impl Render for Web {
             .child(
                 reveal("web-waiting-place", waiting.then_some(()), |(), _, _| {
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(size::FILE_NAME_GAP)
                         .text_color(color::DIM)
+                        .child(spinner())
                         .child(line("web-waiting", "받은 파일을 기다리는 중"))
                 })
                 .gap(size::CONTENT_GAP),

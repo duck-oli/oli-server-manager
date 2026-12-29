@@ -91,6 +91,15 @@ pub mod color {
         hex(0xDCC6F2),
     ];
 
+    /// The one of these that a name has: the same for the same name, whatever else is
+    /// beside it, and in both apps.
+    pub fn tile_of(name: &str) -> Rgba {
+        let sum = name.bytes().fold(0usize, |sum, byte| {
+            sum.wrapping_mul(31).wrapping_add(byte.into())
+        });
+        SERVER_TILES[sum % SERVER_TILES.len()]
+    }
+
     /// Pieces of a split bar, largest first.
     pub const SPLIT: [Rgba; 5] = [BAR, BAR_2, DIM, MUTE, OVER];
 }

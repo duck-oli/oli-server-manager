@@ -86,8 +86,5 @@ pub(crate) fn unreadable(list: List) -> String {
 /// The color of a player's face, the same for the same name whoever else there
 /// is.
 pub(crate) fn tile(name: &str) -> Rgba {
-    let sum = name.bytes().fold(0usize, |sum, byte| {
-        sum.wrapping_mul(31).wrapping_add(byte.into())
-    });
-    color::SERVER_TILES[sum % color::SERVER_TILES.len()]
+    color::tile_of(name)
 }

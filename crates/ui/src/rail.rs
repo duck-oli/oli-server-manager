@@ -30,6 +30,7 @@ pub struct ServerTile {
     dragged: bool,
     quiet: bool,
     mark: Option<Glide>,
+    stops: bool,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -57,6 +58,7 @@ pub fn server_tile(
         dragged: false,
         quiet: false,
         mark: None,
+        stops: true,
         focus: None,
         on_click: None,
     }
@@ -102,6 +104,12 @@ impl ServerTile {
     /// Lets the caller keep the focus on it when it moves.
     pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
+        self
+    }
+
+    /// Whether Tab stops at it, for a row that is one stop and goes on by the arrows.
+    pub fn tab_stop(mut self, stops: bool) -> Self {
+        self.stops = stops;
         self
     }
 
@@ -220,6 +228,7 @@ impl RenderOnce for ServerTile {
         };
         let button = Button::new(element.clone())
             .track_focus(&focus)
+            .tab_stop(self.stops)
             .accessibility_label(self.name)
             // Windows offers no press of a button that is called selected.
             .when(self.selected, |this| this.aria_description("고른 서버"))
