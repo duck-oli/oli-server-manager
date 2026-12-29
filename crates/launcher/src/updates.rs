@@ -497,8 +497,19 @@ impl Inner {
 }
 
 /// Rests until it is worth a look whether the launcher can end for a new version.
-/// `true` if that was the end of a game.
-async fn rest(shown: &mut watch::Receiver<Shown>, executor: &BackgroundExecutor) -> bool {
+/// `true` if what was seen before counts no more: a game is over, or the version has
+/// only now been fetched.
+async fn rest(
+    shown: &mut watch::Receiver<Shown>,
+    update: &mut watch::Receiver<Update>,
+    executor: &BackgroundExecutor,
+) -> bool {
+    // Without one there is nothing to look for, however long the launcher is open.
+    let waits = |update: &Update| matches!(update, Update::Fetched(_));
+    let waited = waits(&update.borrow());
+    if !waited && update.wait_for(waits).await.is_ok() {
+        return true;
+    }
     let game = shown.borrow().playing.is_some();
     // Beside a game the launcher is to cost nothing: its end is what is waited for.
     if game
@@ -540,11 +551,11 @@ pub fn attend(
     let fetched = updater.clone();
     launcher.ask_for_updates(move || fetched.waits());
     let mut shown = launcher.desk().shown();
+    let mut update = updater.state();
     cx.spawn(async move |this, cx| {
         let mut quiet = 0;
         loop {
-            // What was quiet before a game counts no more after it.
-            if rest(&mut shown, cx.background_executor()).await {
+            if rest(&mut shown, &mut update, cx.background_executor()).await {
                 quiet = 0;
             }
             let left = this.update(cx, |launcher, cx| {
@@ -652,10 +663,11 @@ mod tests {
         let demo = Demo::new("home");
         demo.change(|shown| shown.playing = Some(Playing::default()));
         let mut shown = demo.shown();
+        let mut update = watch::Sender::new(Update::Fetched("9.0.0".into())).subscribe();
         let ended = Rc::new(Cell::new(None));
         let tell = ended.clone();
         cx.spawn(async move |cx| {
-            let was_game = rest(&mut shown, cx.background_executor()).await;
+            let was_game = rest(&mut shown, &mut update, cx.background_executor()).await;
             tell.set(Some(was_game));
         })
         .detach();
@@ -667,5 +679,33 @@ mod tests {
         demo.change(|shown| shown.playing = None);
         cx.run_until_parked();
         assert_eq!(ended.get(), Some(true));
+    }
+    #[gpui_kit::test]
+    fn without_a_version_that_waits_nothing_wakes(cx: &mut TestAppContext) {
+        let demo = Demo::new("home");
+        let mut shown = demo.shown();
+        let state = watch::Sender::new(Update::Newest);
+        let mut update = state.subscribe();
+        let rested = Rc::new(Cell::new(0));
+        let count = rested.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                rest(&mut shown, &mut update, cx.background_executor()).await;
+                count.set(count.get() + 1);
+            }
+        })
+        .detach();
+        for _ in 0..600 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert_eq!(rested.get(), 0, "it is woken for nothing");
+        // Seen at once, and looked at as often as ever from then on.
+        state.send_replace(Update::Fetched("9.0.0".into()));
+        cx.run_until_parked();
+        assert_eq!(rested.get(), 1);
+        cx.executor().advance_clock(SEE);
+        cx.run_until_parked();
+        assert_eq!(rested.get(), 2);
     }
 }
