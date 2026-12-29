@@ -34,8 +34,11 @@ use mcsm_core::{
     web_files,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, TabItem, ToastId, button, card, close_toast, context_menu, dialog,
-    focus_mark, icon_button, keyed_focus, layer_open, menu_entry, switch, tabs as tab_row, toast,
+    BtnStyle, IconName, Reveal, Rise as _, TabItem, ToastId, arriving_in, button, card,
+    close_toast, context_menu,
+    controls::Btn,
+    dialog, focus_mark, icon_button, keyed_focus, layer_open, menu_entry, reveal, switch,
+    tabs as tab_row, toast,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
     turning, with_scrollbar,
@@ -1123,55 +1126,71 @@ impl ContentPage {
             .into_any_element()
     }
 
-    fn waiting_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let count = self.waiting;
-        let view = self.model.read(cx).current()?;
-        if count == 0 {
-            return None;
-        }
-        let off = view.state.is_off();
-        let words = match off {
-            true => format!("바뀐 것 {count}개는 켜면 적용됩니다"),
-            false => format!("바뀐 것 {count}개는 다시 시작하면 적용됩니다"),
-        };
-        let running = matches!(view.state, RunState::Running { .. });
-        let restart = running.then(|| {
-            let (model, server) = (self.model.clone(), self.server.clone());
-            let asked = Wanted::Restart(server.clone().unwrap_or_default());
-            let waits = self.model.read(cx).asks_rights(&asked);
-            button("content-restart", "다시 시작", BtnStyle::Secondary)
-                .turns(waits, WAITS)
-                .name("다시 시작해 적용")
-                .icon(IconName::RotateCw)
-                .compact()
-                .on_click(move |_, _, cx| {
-                    if let Some(server) = &server {
-                        model.update(cx, |model, cx| model.restart(server, cx));
-                    }
-                })
-                .into_any_element()
-        });
-        Some(self.notice_card("content-waiting", words, restart))
+    /// [`Self::notice_card`], which is there while there are `words` for it.
+    /// `action` is what can be done about them now.
+    fn noticed(
+        &self,
+        id: &'static str,
+        words: Option<String>,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&Self, &mut Context<Self>) -> Option<Btn> + 'static,
+    ) -> Reveal<String> {
+        let page = cx.entity();
+        let of = self.server.clone().unwrap_or_default();
+        reveal(format!("{id}-{of}"), words, move |words, _, cx| {
+            page.update(cx, |page, cx| {
+                let action = action(page, cx).map(IntoElement::into_any_element);
+                page.notice_card(id, words, action)
+            })
+        })
+        .came_by_itself()
     }
 
-    fn updates_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn waiting_card(&self, cx: &mut Context<Self>) -> Reveal<String> {
+        let count = self.waiting;
+        let view = self.model.read(cx).current().filter(|_| count > 0);
+        let words = view.map(|view| match view.state.is_off() {
+            true => format!("바뀐 것 {count}개는 켜면 적용됩니다"),
+            false => format!("바뀐 것 {count}개는 다시 시작하면 적용됩니다"),
+        });
+        self.noticed("content-waiting", words, cx, |page, cx| {
+            let view = page.model.read(cx).current()?;
+            let (model, server) = (page.model.clone(), page.server.clone());
+            matches!(view.state, RunState::Running { .. }).then(|| {
+                let asked = Wanted::Restart(server.clone().unwrap_or_default());
+                let waits = page.model.read(cx).asks_rights(&asked);
+                button("content-restart", "다시 시작", BtnStyle::Secondary)
+                    .turns(waits, WAITS)
+                    .name("다시 시작해 적용")
+                    .icon(IconName::RotateCw)
+                    .compact()
+                    .on_click(move |_, _, cx| {
+                        if let Some(server) = &server {
+                            model.update(cx, |model, cx| model.restart(server, cx));
+                        }
+                    })
+            })
+        })
+    }
+
+    fn updates_card(&self, cx: &mut Context<Self>) -> Reveal<String> {
         let items = self.items(cx).iter();
         let count = items.filter(|item| can_update(item)).count();
-        if count == 0 {
-            return None;
-        }
-        let words = format!("업데이트 {count}개");
-        let page = cx.entity().downgrade();
-        let all = button("content-update-all", "모두 업데이트", BtnStyle::Secondary)
-            .compact()
-            .disabled(self.busy().is_some())
-            .on_click(move |_, window, cx| {
-                let _ = page.update(cx, |page, cx| {
-                    let items = page.updatable(cx);
-                    page.update(items, window, cx);
+        let words = (count > 0).then(|| format!("업데이트 {count}개"));
+        self.noticed("content-updates", words, cx, |page, cx| {
+            let busy = page.busy().is_some();
+            let page = cx.entity().downgrade();
+            let all = button("content-update-all", "모두 업데이트", BtnStyle::Secondary)
+                .compact()
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        let items = page.updatable(cx);
+                        page.update(items, window, cx);
+                    });
                 });
-            });
-        Some(self.notice_card("content-updates", words, Some(all.into_any_element())))
+            Some(all)
+        })
     }
 
     fn tab_bar(&self, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1249,14 +1268,15 @@ impl ContentPage {
     }
 
     /// Says how far the look at what is being put in is, with the way out.
-    fn putting_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let putting = self.putting.as_ref()?;
-        let stop = button("content-stop", "취소", BtnStyle::Secondary)
-            .name("파일 확인 취소")
-            .compact()
-            .on_click(cx.listener(|page, _, window, cx| page.abandon_putting(window, cx)));
-        let stop = Some(stop.into_any_element());
-        Some(self.notice_card("content-looking", putting.words(), stop))
+    fn putting_card(&self, cx: &mut Context<Self>) -> Reveal<String> {
+        let words = self.putting.as_ref().map(|putting| putting.words());
+        self.noticed("content-looking", words, cx, |_, cx| {
+            let stop = button("content-stop", "취소", BtnStyle::Secondary)
+                .name("파일 확인 취소")
+                .compact()
+                .on_click(cx.listener(|page, _, window, cx| page.abandon_putting(window, cx)));
+            Some(stop)
+        })
     }
 
     /// What is shown where a list could not be read.
@@ -1592,7 +1612,9 @@ impl ContentPage {
     /// The tabs and the list of the one in front.
     fn lists_view(&self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let kind = text::kind_of_tab(tab);
-        let updates = kind.and_then(|_| self.updates_card(cx));
+        let (server, name) = (self.server.clone(), text::tab_name(tab));
+        let arrived = arriving_in("content-tab", server, name, window, cx);
+        let updates = kind.map(|_| self.updates_card(cx));
         let list = match kind {
             Some(kind) => self.list(kind, window, cx),
             None => self.world_list(window, cx),
@@ -1604,11 +1626,19 @@ impl ContentPage {
             .flex()
             .flex_col()
             .child(self.tab_bar(tab, cx))
-            .children(self.putting_card(cx))
-            .children(self.waiting_card(cx))
-            .children(updates)
-            .children(pack)
-            .child(list)
+            .child(self.putting_card(cx))
+            .child(self.waiting_card(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .children(updates)
+                    .children(pack)
+                    .child(list),
+            )
             .into_any_element()
     }
 }
@@ -1618,6 +1648,8 @@ impl Render for ContentPage {
         let Some(tab) = self.tab(cx) else {
             return div().into_any_element();
         };
+        let (server, finds) = (self.server.clone(), self.finding.is_some());
+        let arrived = arriving_in("content-finds", server, finds, window, cx);
         let shown = match self.finding_view(window, cx) {
             Some(finding) => finding,
             None => self.lists_view(tab, window, cx),
@@ -1632,7 +1664,13 @@ impl Render for ContentPage {
             .on_drag_move::<ExternalPaths>(|_, window, cx| pointer_is_back(window, cx))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::RAIL))
             .on_drop(cx.listener(Self::dropped))
-            .child(shown)
+            .child(
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .risen(arrived, size::ARRIVE)
+                    .child(shown),
+            )
             .into_any_element()
     }
 }

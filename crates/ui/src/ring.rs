@@ -15,6 +15,7 @@ use crate::{
     bar::part_of_one,
     controls::{ClickHandler, Dot, HOVER, focus_mark, keyed_focus, status_dot, tip},
     icons::{IconName, icon},
+    motion::slowing,
     tokens::{color, motion, radius, size},
 };
 
@@ -151,7 +152,7 @@ impl RenderOnce for ProgressRing {
             sweep: transition(
                 (self.id.clone(), "sweep"),
                 arc.sweep,
-                Transition::new(motion::QUICK).ease(|t| t),
+                Transition::new(motion::MOVE).easing(slowing()),
                 window,
                 cx,
             ),

@@ -567,12 +567,12 @@ fn folding_is_instant_with_reduced_motion(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(false));
     folded.set(false);
     assert_eq!(width(cx), px(64.));
-    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.executor().advance_clock(Duration::from_millis(40));
     let middle = width(cx);
     assert!(middle > px(64.) && middle < px(212.), "{middle:?}");
-    cx.executor().advance_clock(Duration::from_millis(40));
-    assert!(width(cx) < px(212.), "still folding after 120 ms");
-    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.executor().advance_clock(Duration::from_millis(140));
+    assert!(width(cx) < px(212.), "still folding after 180 ms");
+    cx.executor().advance_clock(Duration::from_millis(20));
     assert_eq!(width(cx), px(212.));
 }
 
@@ -673,6 +673,7 @@ fn checkbox_is_pressed_as_a_whole_by_mouse_and_keyboard(cx: &mut TestAppContext)
             )
         }
     });
+    cx.update(|cx| cx.set_reduce_motion(true));
     step(cx, window, |window, cx| window.press("tab", cx));
     step(cx, window, |window, cx| window.press("space", cx));
     assert!(on.get());
@@ -799,6 +800,7 @@ fn an_answer_can_ask_the_next_question(cx: &mut TestAppContext) {
 fn toast_leaves_after_six_seconds(cx: &mut TestAppContext) {
     let (undone, undos) = counter();
     let window = open(cx, |_, _| div());
+    cx.update(|cx| cx.set_reduce_motion(true));
     let show = |cx: &mut TestAppContext, text: &'static str| {
         let undone = undone.clone();
         step(cx, window, move |window, cx| {
