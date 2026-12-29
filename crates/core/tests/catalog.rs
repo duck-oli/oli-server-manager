@@ -1189,3 +1189,26 @@ async fn lists_that_did_not_change_are_neither_told_nor_written_again() {
         }
     }
 }
+
+/// When a list was asked for is noted of what it held then. A file that holds
+/// something else, as one written after the clock was set back, has its own date.
+#[tokio::test]
+async fn a_date_does_not_count_for_other_contents() {
+    let (_dir, paths) = setup();
+    let catalog = Catalog::open(&paths, Arc::new(Source::fixtures()));
+    catalog.refresh_all().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Nothing new: only when they were asked is noted.
+    catalog.refresh_all().await;
+    let asked = catalog.versions(ServerKind::Paper, None).fetched_at;
+    drop(catalog);
+
+    // Later than the list that comes with the app, and before that.
+    let own = now() - 5;
+    assert!(UNIX_EPOCH + Duration::from_secs(own) < asked);
+    write_disk(&paths, "paper", &saved_paper(1, own).to_string());
+    let again = Catalog::open(&paths, offline());
+    let versions = again.versions(ServerKind::Paper, None);
+    assert_eq!(ids(&versions.items), ["9.9.9"]);
+    assert_eq!(versions.fetched_at, UNIX_EPOCH + Duration::from_secs(own));
+}

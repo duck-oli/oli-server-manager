@@ -1177,20 +1177,18 @@ impl Backups {
 
     /// Deletes what the plan, as it is now, does not keep.
     ///
-    /// The lists are read once for all of it, by the first step that asks, and
-    /// handed on. Each step looks first whether the folder of the lists is still
-    /// as it was then, and reads them again if it is not: see [`Known`].
+    /// The lists are read once to decide by, by the first step that asks, and
+    /// that is handed on. Nothing is deleted by it alone: a list that is to go
+    /// is looked at once more itself, and before pieces go all lists are read
+    /// afresh. A tidying that removes nothing reads no more: see [`Known`].
     fn tidy(&self, id: &str, home: &Home) -> Result<()> {
         let plan = self.ctx.plans.get(id)?.backup;
         let mut known = Known::default();
         // One that cannot be deleted does not keep the others.
         let delete = |ids: Vec<String>, known: &mut Known| {
             for backup in ids {
-                match home.delete_auto(&backup) {
-                    Ok(()) => known.deleted(&backup),
-                    Err(error) => {
-                        tracing::warn!(server = %id, kind = kind(&error), "cannot delete a backup");
-                    }
+                if let Err(error) = home.delete_auto_known(known, &backup) {
+                    tracing::warn!(server = %id, kind = kind(&error), "cannot delete a backup");
                 }
             }
         };

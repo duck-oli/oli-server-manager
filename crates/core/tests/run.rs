@@ -3790,6 +3790,116 @@ async fn a_server_that_is_off_is_counted_when_it_is_looked_at_not_while() {
     assert_eq!(counts.load(Ordering::SeqCst), 2);
 }
 
+/// One that was to be counted for who looked at it, and whose turn comes when they
+/// have gone.
+#[tokio::test]
+async fn a_count_that_waited_begins_only_if_its_room_is_still_looked_at() {
+    let (world, gate) = World::held_with(Step::Counting, quick()).await;
+    world.add_with("a", "", 0);
+    world.add_with("b", "", 0);
+    let _a = world.supervisor.overview("a");
+    let b = world.supervisor.overview("b");
+    // The first is being counted, on purpose, and the other waits behind it.
+    world.supervisor.recount("a");
+    gate.wait();
+    world.supervisor.look_at_room(Some("b"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    world.supervisor.look_at_room(None);
+    gate.open();
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.borrow().space.folder, FolderSize::default());
+    // It is counted for the next who looks, however soon.
+    world.supervisor.look_at_room(Some("b"));
+    world.seen("b", |now| now.space.folder.other != 0).await;
+}
+
+/// What changes a folder on purpose, as a backup that is put back, says so in the
+/// way a run that ended unseen is seen to.
+#[tokio::test]
+async fn a_size_is_old_once_the_folder_was_exchanged() {
+    let (options, counts) = counted(quick());
+    let world = World::with(options).await;
+    let dir = world.add_with("a", "", 0);
+    let _seen = world.supervisor.overview("a");
+    world.supervisor.look_at_room(Some("a"));
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    world.supervisor.look_at_room(None);
+    std::fs::create_dir(dir.join("logs")).unwrap();
+    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
+    world.supervisor.end_is_known("a");
+    // Nobody looks: nothing is counted.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(counts.load(Ordering::SeqCst), 1);
+    world.supervisor.look_at_room(Some("a"));
+    world.seen("a", |now| now.space.folder.logs == 2).await;
+
+    // And at once for who is looking.
+    std::fs::write(dir.join("logs/latest.log"), "1234").unwrap();
+    world.supervisor.end_is_known("a");
+    world.seen("a", |now| now.space.folder.logs == 4).await;
+}
+
+/// A server that answers before it has said that it is ready is noted as ready,
+/// in its `server.json`. Where that takes long, as on a slow drive or while
+/// another program has the file, the other servers are asked all the same.
+#[tokio::test]
+async fn settings_that_are_slow_to_write_hold_up_no_question() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let world = World::with(quick()).await;
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+
+    let slow = free_port();
+    let args = format!("--silent --port {slow} --answer-when who");
+    let dir = world.add_with("s", &args, slow);
+    std::fs::write(dir.join("who"), "").unwrap();
+    // Another program has it: it can be read and not be written, which is tried
+    // for two seconds.
+    let mut held = std::fs::OpenOptions::new();
+    held.read(true).share_mode(1);
+    let held = held.open(dir.join("server.json")).unwrap();
+    world.start("s").await.unwrap();
+    pid(&dir).await;
+    // By now it has answered, and what follows of that is under way.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while answering.asked.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = answering.asked.try_iter().count();
+    assert!(asked >= 10, "asked {asked} times in a second");
+    drop(held);
+    world
+        .until("s", |state| matches!(state, RunState::Running { .. }))
+        .await;
+}
+
+/// Each that does not answer is waited for, for seconds. That takes nothing from
+/// the others, however many there are.
+#[tokio::test]
+async fn servers_that_do_not_answer_keep_no_other_from_being_asked() {
+    let world = World::with(quick()).await;
+    let mut silent = Vec::new();
+    for n in 0..17 {
+        let (id, port) = (format!("s{n}"), free_port());
+        world.add_with(&id, "", port);
+        world.run(&id).await;
+        // It takes the question and says nothing.
+        silent.push(TcpListener::bind(("127.0.0.1", port)).unwrap());
+    }
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while answering.asked.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = answering.asked.try_iter().count();
+    assert!(asked >= 10, "asked {asked} times in a second");
+}
+
 #[tokio::test]
 async fn nothing_looks_or_counts_without_the_supervisor() {
     // The threads hold what they were given.
