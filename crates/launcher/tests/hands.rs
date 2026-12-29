@@ -189,6 +189,18 @@ async fn a_game_is_not_put_into_the_launchers_own_folder_but_under_games() {
     world.managers.close().await;
 }
 
+/// Who chose another drive as the usual one is full must not be told that there is no room.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_room_is_that_of_the_drive_the_files_go_to() {
+    let mut world = world().await;
+    // A drive that is not there stands for the full one.
+    let none = ('D'..='Z').find(|letter| !std::path::Path::new(&format!(r"{letter}:\")).exists());
+    let local = PathBuf::from(format!(r"{}:\local", none.unwrap()));
+    world.hands.paths = Paths::placed(&local, Some(&world.temp.path().join("one")));
+    assert!(world.hands.free().await.is_some());
+    world.managers.close().await;
+}
+
 /// So it is in the one folder of the setup, wherever that is.
 #[tokio::test(flavor = "multi_thread")]
 async fn nor_into_the_one_folder_of_the_setup_but_under_games() {

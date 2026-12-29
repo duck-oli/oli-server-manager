@@ -214,6 +214,10 @@ begin
   then
     exit;
   Before := RemoveBackslashUnlessRoot(Before);
+  { One from before there was a folder to choose: the folder above its program is no
+    folder of the launcher's, and is not taken for one. }
+  if CompareText(ExtractFileName(Before), 'app') <> 0 then
+    exit;
   Uninstaller := RemoveQuotes(Uninstaller);
   { The exe can be gone, such as taken by a virus scanner: the installation is still
     there, and this puts it back. }
@@ -246,6 +250,15 @@ begin
   begin
     { As it was understood, such as with a folder that has other things in it. }
     OneFolder := Said[0];
+#ifdef TryOut
+    { The program of another setup, such as the real one, is never written over, and
+      would go with the removal of this one. }
+    if (ProgramBeforeId = '') and FileExists(AddBackslash(OneFolder) + 'app\{#ExeName}') then
+    begin
+      Result := '다른 파일이 들어 있는 폴더입니다. 빈 폴더를 고르세요.';
+      exit;
+    end;
+#endif
     Folder.Values[0] := OneFolder;
     WizardForm.DirEdit.Text := AddBackslash(OneFolder) + 'app';
     Result := '';
@@ -325,8 +338,15 @@ begin
     Result := ExtractFileDir(ProgramBefore)
   else if DirGiven() <> '' then
     Result := WizardForm.DirEdit.Text
+#ifdef TryOut
+  { One of its own: the usual one is the real launcher's. }
+  else if True then
+    Result := ExpandConstant('{localappdata}\{#AppName}')
+#endif
+#ifndef TryOut
   else if (AskSetup('default', '', Said) = 0) and (GetArrayLength(Said) = 1) then
     Result := Said[0]
+#endif
   else
     Result := WizardForm.DirEdit.Text;
 end;
@@ -436,6 +456,26 @@ end;
 function Place(): String;
 begin
   Result := ExtractFileDir(ExpandConstant('{app}'));
+end;
+
+{ Whether the setup took the one folder: its mark is there, `MARK` in `place.rs`. What
+  is beside it the launcher made. }
+function Made(): Boolean;
+begin
+  Result := FileExists(Place() + '\.oli-launcher');
+end;
+
+{ The mark goes once nothing the launcher made is beside it. While something is, the
+  folder is known as the launcher's when it is installed there again. }
+procedure DropMark();
+var
+  P: String;
+begin
+  P := Place() + '\';
+  if not (DirExists(P + 'minecraft') or DirExists(P + 'java') or DirExists(P + 'games')
+    or DirExists(P + 'cache') or DirExists(P + 'tmp'))
+  then
+    DeleteFile(Place() + '\.oli-launcher');
 end;
 
 #ifndef TryOut
@@ -597,11 +637,14 @@ begin
 end;
 
 { Removes one folder of the launcher's, by its name alone: nothing else that lies in
-  the one folder goes. What is held, linked or saved stays. }
+  the one folder goes. What is held, linked or saved stays. In a folder the setup did
+  not take nothing goes at all: what is called so there is not the launcher's. }
 procedure Gone(Name: String);
 var
   Path: String;
 begin
+  if (CompareText(Above(Name), Place()) = 0) and not Made() then
+    exit;
   Path := Above(Name) + '\' + Name;
   if not IsLink(Above(Name)) then
     Clear(Path);
@@ -650,6 +693,7 @@ begin
 #ifndef TryOut
   RemoveChosen();
 #endif
+  DropMark();
   { The one folder goes if nothing is left in it: the friend's own files stay, and so
     does a folder that holds them. Where it is the one of what the launcher keeps, it
     stays as that one does. }
