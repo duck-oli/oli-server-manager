@@ -8,7 +8,7 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _,
 };
 use mcsm_core::run::RunState;
-use mcsm_ui::{
+use mcsm_ui::{reveal, 
     BtnStyle, dialog,
     tokens::{color, size},
 };
@@ -96,9 +96,13 @@ fn ask(
                 .flex_col()
                 .gap(size::DIALOG_GAP)
                 .text_color(color::DIM)
-                .when_some(players, |this, players| {
-                    this.child(line("put-off-players", players))
-                })
+                // The line closes when the last one has left.
+                .child(
+                    reveal("put-off-players-row", players, |players, _, _| {
+                        line("put-off-players", players)
+                    })
+                    .gap(size::DIALOG_GAP),
+                )
                 .when_some(more, |this, more| this.child(line("put-off-more", more)))
         })
         .cancel_first()
