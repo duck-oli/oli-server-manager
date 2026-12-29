@@ -609,6 +609,12 @@ pub mod size {
     pub const GUIDE_PROTO: Pixels = px(28.);
     pub const GUIDE_NUMBER: Pixels = px(84.);
     pub const GUIDE_ADDRESS: Pixels = px(92.);
+    /// The least of the table's lines that stays seen where it has to scroll.
+    pub const GUIDE_TABLE: Pixels = px(72.);
+    /// The height of the guide beside the lines of its table, with the window's
+    /// room around it, and what the words about a second router add.
+    pub const GUIDE_REST: Pixels = px(378.);
+    pub const GUIDE_BEHIND: Pixels = px(48.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
 

@@ -11,7 +11,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Pixels, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Pixels, TestAppContext, Window, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -2003,4 +2003,65 @@ fn one_button_is_blue_and_that_is_the_one_that_starts_a_server_that_is_off(
     assert_eq!(blue(&run, cx, ["끄기", "복사", "다시 확인"]), [false, true, false]);
     run.set_state(cx, RunState::Stopped);
     assert_eq!(blue(&run, cx, ["켜기", "복사", "다시 확인"]), [true, false, false]);
+}
+
+#[gpui_kit::test]
+fn a_long_table_of_ports_scrolls_and_the_steps_and_buttons_stay(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        for number in 8200..8216 {
+            kept.add_port(own_port(number));
+        }
+    });
+    let run = page_of(cx, backend);
+    // Also with the words about a second router below the steps.
+    for (width, height, fails) in [(940., 600., 0), (1100., 720., 0), (940., 600., 3)] {
+        run.backend.change_kept(OAK, |kept| kept.fails = fails);
+        run.click(cx, "현황");
+        run.click(cx, "연결");
+        gpui_kit::VisualTestContext::from_window(run.open(cx), cx)
+            .simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.run_until_parked();
+        // The foot of the page, with the way to the guide, is below the ports.
+        run.step(cx, |window, cx| {
+            let down = gpui_kit::point(px(0.), px(-2000.));
+            window.scroll("reach-cards", gpui_kit::ScrollDelta::Pixels(down), cx);
+        });
+        run.click_id(cx, "reach-guide");
+        let (table, last_step, close, first_row, last_row) = run.step(cx, |window, _| {
+            (
+                window.find("reach-guide-table").bounds(),
+                window
+                    .find_by_label("저장한 뒤 여기서 [확인]을 누릅니다.")
+                    .bounds(),
+                window.find("dialog-cancel").bounds(),
+                window.find(("reach-guide-row", 0usize)).bounds(),
+                window.find(("reach-guide-row", 17usize)).bounds(),
+            )
+        });
+        assert!(close.bottom() <= px(height), "{height}: {close:?}");
+        assert!(last_step.bottom() <= close.top(), "{height}: {last_step:?} {close:?}");
+        assert!(table.bottom() <= last_step.top(), "{height}: {table:?}");
+        // Some rows are seen, and the rest is reached by scrolling.
+        assert!(table.size.height >= px(72.), "{height}: {table:?}");
+        assert!(first_row.top() >= table.top());
+        assert!(last_row.top() > table.bottom(), "{height}: {last_row:?}");
+        // By the keyboard the table is a stop, and its keys move it.
+        for _ in 0..20 {
+            run.press(cx, "tab");
+            let at = run.step(cx, |window, _| window.find("reach-guide-table").focused());
+            if at == Some(true) {
+                break;
+            }
+        }
+        run.press(cx, "end");
+        let (table, last_row) = run.step(cx, |window, _| {
+            (
+                window.find("reach-guide-table").bounds(),
+                window.find(("reach-guide-row", 17usize)).bounds(),
+            )
+        });
+        assert!(last_row.bottom() <= table.bottom() + px(1.), "{height}");
+        run.answer(cx, "닫기");
+    }
 }

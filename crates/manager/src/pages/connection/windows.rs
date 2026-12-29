@@ -4,13 +4,15 @@
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, component::input::InputEvent, div,
+    ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    component::input::InputEvent, div,
 };
 use mcsm_core::reach::{OwnPort, PortKey, Proto, firewall::Asked, split_domain};
 use mcsm_ui::{
-    BtnStyle, InputState, Surface, dialog, segmented, text_input,
+    BtnStyle, InputState, Surface, dialog, keyboard_scroll, segmented, text_input,
     tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
 };
 
 use super::{ConnectionPage, ports::proto_name};
@@ -374,32 +376,65 @@ impl ConnectionPage {
         // Where it was tried more than twice, the router may not be the only one.
         let behind = connection.kept.fails > 2;
         let gateway = connection.gateway;
+        // A long table scrolls; the steps and the buttons stay.
+        let (scroll, focus) = (ScrollHandle::new(), cx.focus_handle());
         let guide = dialog("공유기에서 포트 열기")
             .cancel_label("닫기")
-            .body(move |_, _| {
+            .body(move |window, _| {
+                let rows = ports.iter().enumerate().map(|(ix, (name, number, proto))| {
+                    guide_row(ix, name, number.clone(), proto, &address)
+                });
+                // What the window has room for beside all the rest.
+                let rest = match behind {
+                    true => size::GUIDE_REST + size::GUIDE_BEHIND,
+                    false => size::GUIDE_REST,
+                };
+                let room = (window.viewport_size().height - rest).max(size::GUIDE_TABLE);
+                let rows = div()
+                    .id("reach-guide-table")
+                    .test_support()
+                    .max_h(room)
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(rows);
+                let rows = keyboard_scroll(
+                    // The bar stands at the right of the lines.
+                    rows.pr(size::BAR_ROOM),
+                    "공유기에서 열 포트",
+                    radius::CONTROL,
+                    &scroll,
+                    &focus,
+                    window,
+                );
+                let head = div()
+                    .flex()
+                    .flex_none()
+                    .gap(size::GUIDE_CELL_GAP)
+                    .pr(size::BAR_ROOM)
+                    .text_color(color::DIM)
+                    .py(size::GUIDE_CELL_PAD)
+                    .child(div().flex_1().child("이름"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(size::GUIDE_NUMBER)
+                            .child("포트(안, 밖 같게)"),
+                    )
+                    .child(div().flex_none().w(size::GUIDE_PROTO).child("종류"))
+                    .child(div().flex_none().w(size::GUIDE_ADDRESS).child("PC 주소"));
                 let table = div()
                     .flex()
                     .flex_col()
                     .text(text::CAPTION)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(size::GUIDE_CELL_GAP)
-                            .text_color(color::DIM)
-                            .py(size::GUIDE_CELL_PAD)
-                            .child(div().flex_1().child("이름"))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(size::GUIDE_NUMBER)
-                                    .child("포트(안, 밖 같게)"),
-                            )
-                            .child(div().flex_none().w(size::GUIDE_PROTO).child("종류"))
-                            .child(div().flex_none().w(size::GUIDE_ADDRESS).child("PC 주소")),
-                    )
-                    .children(ports.iter().enumerate().map(|(ix, (name, number, proto))| {
-                        guide_row(ix, name, number.clone(), proto, &address)
-                    }));
+                    .child(head)
+                    .child(with_scrollbar(
+                        rows,
+                        "reach-guide-bar",
+                        &scroll,
+                        Pixels::ZERO,
+                    ));
                 let mut table = Some(table);
                 let steps = STEPS.map(SharedString::from).into_iter();
                 let steps = steps.chain([SharedString::from(last.clone())]);
