@@ -2245,3 +2245,61 @@ fn a_removal_is_undone_after_the_page_was_left(cx: &mut TestAppContext) {
     run.answer(cx, "되돌리기");
     assert!(run.there("config/paper-global.yml"));
 }
+
+#[gpui_kit::test]
+fn taken_names_and_folders_break_into_lines(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let names = [
+        "server-utility-plugin-with-a-very-long-shared-beginning-first.jar",
+        "server-utility-plugin-with-a-very-long-shared-beginning-second.jar",
+    ];
+    run.drop_files(cx, &names);
+    // Once more: now both are taken.
+    run.drop_files(cx, &names);
+    let (name, button) = run.step(cx, |window, _| {
+        let name = window.find(("files-line", 0usize)).bounds();
+        let button = window.find_by_label(&format!("둘 다 두기, {}", names[0]));
+        (name, button.bounds())
+    });
+    assert!(name.size.height > button.size.height, "{name:?}");
+    run.answer(cx, "취소");
+
+    let folder = "a-folder-with-a-very-long-name-where-the-first-copy-was-kept";
+    let first = format!(r"D:\{folder}-one\eula.txt");
+    let second = format!(r"D:\{folder}-two\eula.txt");
+    run.drop_paths(cx, &[&first, &second]);
+    let (from, one_line) = run.step(cx, |window, _| {
+        let from = window.find(("files-from", 0usize)).bounds();
+        (from, window.find(("files-line", 0usize)).bounds())
+    });
+    assert!(from.size.height > one_line.size.height, "{from:?}");
+}
+
+#[gpui_kit::test]
+fn the_taken_name_with_the_keyboard_is_in_sight(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let names: Vec<String> = (0..14).map(|ix| format!("copy-{ix:02}.txt")).collect();
+    let dropped: Vec<&str> = names.iter().map(String::as_str).collect();
+    run.drop_files(cx, &dropped);
+    run.drop_files(cx, &dropped);
+    let mut reached = 0;
+    for _ in 0..40 {
+        run.press(cx, "tab");
+        let seen = run.step(cx, |window, _| {
+            let list = window.find("taken").bounds();
+            names.iter().enumerate().find_map(|(ix, name)| {
+                let choice = window.find_by_label(&format!("둘 다 두기, {name}"));
+                (choice.focused() == Some(true)).then(|| (ix, list, choice.bounds()))
+            })
+        });
+        let Some((ix, list, choice)) = seen else {
+            continue;
+        };
+        assert!(
+            choice.top() >= list.top() && choice.bottom() <= list.bottom(),
+            "row {ix}: {choice:?} in {list:?}"
+        );
+        reached = reached.max(ix);
+    }
+    assert_eq!(reached, 13);
+}
