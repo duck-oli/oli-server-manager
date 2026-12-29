@@ -328,7 +328,20 @@ begin
     SuppressibleMsgBox('/DIR에는 드라이브부터 시작하는 전체 경로를 적으세요.', mbError, MB_OK, IDOK);
 end;
 
-{ The folder that is offered: the one of before, what /DIR names, or what the exe says
+#ifndef TryOut
+{ The folder a removal left games or downloads in, while it still bears the mark of
+  the setup: anybody can write the value, so it is checked as any other folder. }
+function Kept(): String;
+begin
+  if not RegQueryStringValue(HKCU, 'Software\{#AppName}', 'Kept', Result)
+    or not FileExists(Result + '\.oli-launcher')
+  then
+    Result := '';
+end;
+#endif
+
+{ The folder that is offered: the one of before, what /DIR names, the one
+  a removal left something in, or what the exe says
   is good on this PC. }
 function Offered(): String;
 var
@@ -344,6 +357,8 @@ begin
     Result := ExpandConstant('{localappdata}\{#AppName}')
 #endif
 #ifndef TryOut
+  else if Kept() <> '' then
+    Result := Kept()
   else if (AskSetup('default', '', Said) = 0) and (GetArrayLength(Said) = 1) then
     Result := Said[0]
 #endif
@@ -694,6 +709,13 @@ begin
   RemoveChosen();
 #endif
   DropMark();
+#ifndef TryOut
+  { What stayed is offered by the next setup. }
+  if Made() then
+    RegWriteStringValue(HKCU, 'Software\{#AppName}', 'Kept', Place())
+  else
+    RegDeleteValue(HKCU, 'Software\{#AppName}', 'Kept');
+#endif
   { The one folder goes if nothing is left in it: the friend's own files stay, and so
     does a folder that holds them. Where it is the one of what the launcher keeps, it
     stays as that one does. }

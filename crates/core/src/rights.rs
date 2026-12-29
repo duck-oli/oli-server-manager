@@ -698,7 +698,14 @@ fn keep_on(path: &Path, most: u32, keeps: fn(&File) -> std::io::Result<bool>) ->
     }
     // Only what is the user's is changed, through the handle it was seen by.
     if !private::owned_by_user(open.as_raw_handle()).map_err(failed)? {
-        return Err(Error::UnsafeFolder(path.to_path_buf()));
+        // What Windows or an administrator made stays theirs, where it is to be
+        // read by others and none of them changes it: as in Program Files.
+        let safe = most != 0 && !private::others_may_change(&open).map_err(failed)?;
+        return if safe {
+            Ok(())
+        } else {
+            Err(Error::UnsafeFolder(path.to_path_buf()))
+        };
     }
     let open = open_to_look(path, WRITE_DAC).map_err(failed)?;
     if !closed(&open)? {
@@ -1478,6 +1485,15 @@ mod tests {
         keep_closed(&folder).unwrap();
         keep_closed(&file).unwrap();
         assert_eq!(access_of(&file), access);
+    }
+
+    /// As an empty folder in Program Files that is there already: not the user's,
+    /// and nobody but Windows and the administrators changes it.
+    #[test]
+    fn what_windows_holds_safely_is_left_as_it_is() {
+        let folder = std::env::var_os("ProgramFiles").unwrap();
+        keep_ours(Path::new(&folder)).unwrap();
+        assert!(keep_closed(Path::new(&folder)).is_err());
     }
 
     /// What others may read is theirs to read, and what they may change is closed.
