@@ -883,7 +883,9 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     let destination = &comes[0];
     let above = destination.parent().unwrap_or(app);
     let mut parents = NewFolders::default();
-    parents.make_chosen(paths, above).map_err(io_error(above))?;
+    parents
+        .make_chosen(paths, above, kind.into())
+        .map_err(io_error(above))?;
     let _above = Owned::read(above)?.pin()?;
     clear_empty(destination, kind)?;
     if let Some(source) = source {
@@ -1383,6 +1385,9 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         // Not a matter of rights, such as on a share.
         return refuse(Refused::Locked(*spot));
     }
+    if let Some(program) = wanted.program.as_deref().filter(|path| path.is_absolute()) {
+        check_program_ours(base, program)?;
+    }
     match one {
         Some(one) => rights::check_elevated(base, one),
         None => Ok(()),
@@ -1420,13 +1425,9 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
     let wanted = &wanted.clone().keeping(&present);
     present.program.clone_from(&wanted.program);
     check(base, &present, wanted)?;
-    // The one folder is made before the program is laid into it: right below a
-    // drive every account of the PC could change it otherwise.
     let mut made = NewFolders::default();
-    if let Some(one) = wanted.program.as_deref().and_then(Path::parent)
-        && one.is_absolute()
-    {
-        made.make_chosen(base, one).map_err(io_error(one))?;
+    if let Some(program) = wanted.program.as_deref().filter(|path| path.is_absolute()) {
+        make_program(base, program, &mut made)?;
     }
     if matches!(Chosen::read(&base.app), Err(Error::PlacesDamaged)) {
         // What was chosen here counts, and the other one is kept to be looked at.
@@ -1464,6 +1465,36 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
     Ok(())
 }
 
+/// Makes the folder of the program before the program is laid into it: other accounts
+/// of the PC could change it otherwise. The one folder it is in holds the servers
+/// too, and has the rights of one for them.
+fn make_program(base: &Paths, program: &Path, made: &mut NewFolders) -> Result<()> {
+    let locked = |_| Error::BadPlace(Refused::Locked(Spot::Program));
+    // One that is there and empty can be another account's, who knew the name. A link
+    // goes, and not what it leads to.
+    if program.is_dir() && !has_content(program) {
+        std::fs::remove_dir(program).map_err(locked)?;
+    }
+    if let Some(one) = program.parent() {
+        made.make_chosen(base, one, Use::Servers)
+            .map_err(io_error(one))?;
+    }
+    made.make_chosen(base, program, Use::Program)
+        .map_err(io_error(program))?;
+    // Also one that was put there in this moment.
+    check_program_ours(base, program)
+}
+
+/// Fails if another account made the folder of the program or the one folder it is in,
+/// and the program is not there yet: who made a folder can change it at any time.
+fn check_program_ours(base: &Paths, program: &Path) -> Result<()> {
+    let theirs = |folder: &Path| rights::is_of_another(base, folder);
+    if !program.join(EXE).is_file() && (theirs(program) || program.parent().is_some_and(theirs)) {
+        return Err(Error::BadPlace(Refused::Locked(Spot::Program)));
+    }
+    Ok(())
+}
+
 /// A chosen folder that was empty after a removal goes with it, such as the one folder
 /// of the installer. It is made again, but only on the drive the app's folder was on:
 /// the drive can be away, and another can have its letter.
@@ -1480,7 +1511,7 @@ fn make_parent_again(base: &Paths, kind: Kind) {
     let there = choice.parent.ancestors().find(|there| there.exists());
     if there.is_some_and(|there| Owned::read(there).is_ok_and(|there| there.id.0 == choice.id.0)) {
         let mut made = NewFolders::default();
-        match made.make_chosen(base, &choice.parent) {
+        match made.make_chosen(base, &choice.parent, kind.into()) {
             Ok(()) => made.done(),
             Err(_) => tracing::warn!("cannot make a folder the user chose again"),
         }

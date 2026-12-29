@@ -16,13 +16,16 @@
 //!
 //! The work that needs a folder asks with [`check`] before it begins.
 
+mod accounts;
 mod grant;
 mod list;
 mod policy;
+#[cfg(test)]
+mod trial;
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -32,7 +35,7 @@ use crate::elevated::place::{is_plain_path, on_local_drive, resolved};
 use crate::elevated::{self, Ended};
 use crate::files::handles::{identity, is_link};
 use crate::install::private;
-use crate::paths::Paths;
+use crate::paths::{Paths, simplified};
 use crate::places::{can_write, try_write};
 use crate::{Error, Result};
 
@@ -395,26 +398,75 @@ fn elevation(paths: &Paths) -> Elevation {
     grant::elevation()
 }
 
-/// Makes the folder `folder`, where none is. Right below a drive it is made as
-/// [`make_private`] makes one: every account of the PC could change it otherwise.
-pub(crate) fn make_folder(paths: &Paths, folder: &Path) -> std::io::Result<()> {
-    // By where the folder above really is: a link can lead to the top of a drive.
-    // Where Windows does not tell that, as of some drives of drivers, the path
-    // as it is written has to do.
-    let above = folder
-        .parent()
-        .map(|written| resolved(written).unwrap_or_else(|| written.to_path_buf()));
-    // Not on a share, which says for itself who gets in.
-    if above.is_some_and(|above| is_drive(paths, &above)) && on_local_drive(folder) {
-        private::make_new(folder)?;
-        private::check_ours(folder).map_err(|error| {
-            // It would stay: only what comes back `Ok` is taken away again.
-            let _ = std::fs::remove_dir(folder);
-            std::io::Error::other(error)
-        })
-    } else {
-        std::fs::create_dir(folder)
+/// Whether somebody else can sign in on this PC. A test says it of its own PC.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn others_sign_in(paths: &Paths) -> bool {
+    #[cfg(test)]
+    return !paths.alone;
+    #[cfg(not(test))]
+    accounts::others_sign_in()
+}
+
+/// Whether the folder at `folder`, or what it leads to as a link, belongs to another
+/// account of the PC, which can then change it whatever its list says: not to the
+/// user, SYSTEM or an administrator. Also if that cannot be told of one that is there.
+/// Of a share, and of a drive that keeps no rights, nobody can say.
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(crate) fn is_of_another(paths: &Paths, folder: &Path) -> bool {
+    #[cfg(test)]
+    if paths.of_another.as_deref() == Some(folder) {
+        return true;
     }
+    if !on_local_drive(folder) || std::fs::symlink_metadata(folder).is_err() {
+        return false;
+    }
+    // SAFETY: only valid SIDs are handed in.
+    let is_theirs = |path: &Path| {
+        private::is_of_another(path, |sid| unsafe { accounts::is_administrator(sid) })
+    };
+    is_theirs(folder) || resolved(folder).is_some_and(|real| real != folder && is_theirs(&real))
+}
+
+/// Makes the folder `folder`, where none is. Right below a drive nobody but this user,
+/// SYSTEM and administrators gets into it: every account of the PC could change it
+/// otherwise.
+///
+/// Deeper, others may read the folder of the program where they could before, and
+/// nothing else, as [`private::make_own`] makes one. So it is for servers and backups
+/// too if somebody else can sign in on this PC. If not, these take over what the
+/// folder above has: with rights for this one account they could not be used any more
+/// once Windows is installed anew, or the disk is put into another PC.
+pub(crate) fn make_folder(paths: &Paths, folder: &Path, what: Use) -> std::io::Result<()> {
+    // By where the folder above really is: a link can lead to a share, or to the top
+    // of a drive. Where Windows does not tell that, as of some drives of drivers, the
+    // path as it is written has to do.
+    let above = folder.parent().map(|written| {
+        std::fs::canonicalize(written).map_or_else(|_| written.to_path_buf(), simplified)
+    });
+    let on_this_pc = |path: &Path| {
+        // A drive without a letter is one of this PC.
+        let named = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Verbatim(_))
+        );
+        named || on_local_drive(path)
+    };
+    // Not on a share, which says for itself who gets in.
+    if !on_local_drive(folder) || above.as_ref().is_some_and(|above| !on_this_pc(above)) {
+        return std::fs::create_dir(folder);
+    }
+    if above.is_some_and(|above| is_drive(paths, &above)) {
+        private::make_new(folder)?;
+    } else if what == Use::Program || others_sign_in(paths) {
+        private::make_own(folder)?;
+    } else {
+        return std::fs::create_dir(folder);
+    }
+    private::check_ours(folder).map_err(|error| {
+        // It would stay: only what comes back `Ok` is taken away again.
+        let _ = std::fs::remove_dir(folder);
+        std::io::Error::other(error)
+    })
 }
 
 /// `pc` says what Windows has where: the tests have a PC of their own.
@@ -1171,9 +1223,58 @@ mod tests {
         let _drive = Locked::to(&drive, "(X,WD,AD)");
         let _above = Locked::to(&above, "(X)");
         assert!(resolved(&drive).is_none());
-        make_folder(&paths, &drive.join("new")).unwrap();
+        make_folder(&paths, &drive.join("new"), Use::Servers).unwrap();
         let new = drive.join("new");
         assert!(is_as_new(&new), "{}", access_of(&new));
+    }
+
+    #[test]
+    fn where_nobody_else_signs_in_servers_and_backups_take_what_the_drive_gives() {
+        use crate::install::private::tests::{folder_for_all, others_only_read};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = resolved(temp.path()).unwrap();
+        let mut paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        let drive = root.join("drive");
+        folder_for_all(&drive);
+        let games = drive.join("games");
+        std::fs::create_dir(&games).unwrap();
+        let plain = access_of(&games.join("..").join("games"));
+        paths.stand_in = Some(drive.clone());
+        for alone in [true, false] {
+            paths.alone = alone;
+            for what in [Use::Servers, Use::Backups, Use::Program] {
+                let made = |above: &Path| {
+                    let folder = above.join(format!("{what:?} {alone}"));
+                    make_folder(&paths, &folder, what).unwrap();
+                    folder
+                };
+                let deeper = made(&games);
+                if alone && what != Use::Program {
+                    // As the folder beside it, which was made without the app.
+                    assert_eq!(access_of(&deeper), plain);
+                } else {
+                    assert!(others_only_read(&deeper), "{}", access_of(&deeper));
+                }
+                // Right below the drive nobody else gets in, not even to read.
+                let top = made(&drive);
+                assert!(is_as_new(&top), "{}", access_of(&top));
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_of_the_user_is_not_of_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
+        let link = temp.path().join("link");
+        crate::install::private::tests::junction(&link, temp.path());
+        for folder in [temp.path(), &link, &temp.path().join("gone")] {
+            assert!(!is_of_another(&paths, folder));
+        }
+        // What installs Windows owns this one.
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        assert!(is_of_another(&paths, Path::new(&windows)));
     }
 
     #[test]

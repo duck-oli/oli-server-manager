@@ -59,6 +59,7 @@ Java는 따로 설치하지 않아도 됩니다. 앱이 받아서 따로 두고,
 2. 폴더 하나를 고릅니다. 기본은 `%USERPROFILE%\oli server manager`이고, 바꾸지 않아도 됩니다. 그 안에 구동기는 `app`, 새 서버는 `servers`, Java는 `java`, 캐시 파일은 `cache` 폴더에 둡니다. 폴더에 있던 다른 파일은 그대로입니다.
 
 - 설치 파일에 인증서 서명이 없어 Windows가 막을 수 있습니다. 릴리스에 적힌 SHA-256과 같은지 보려면 PowerShell에서 `Get-FileHash oli-server-manager-setup.exe`를 입력합니다. 같으면 [추가 정보], [실행]을 누릅니다.
+- 여러 사람이 계정을 따로 쓰는 PC에서는 제안하는 폴더를 그대로 쓰세요. 다른 드라이브에 만들어 둔 폴더 안에 설치하면 다른 계정이 그 폴더를 바꿔치기할 수 있습니다.
 - 이미 설치한 PC에 다시 설치하거나 새 버전을 설치하면 폴더를 묻지 않고, 모두 있던 자리에 그대로 둡니다. 구동기가 켜져 있으면 먼저 끝내야 합니다.
 - 고른 폴더에 `java`나 `cache` 폴더가 이미 있고 비어 있지 않으면 쓰지 않고 알려 줍니다.
 - Java와 캐시 폴더는 나중에 구동기 설정에서 따로 바꿉니다. 고른 곳 안의 `java`, `cache` 폴더를 씁니다. 서버를 모두 끄고 바꾸면 받아 둔 것을 옮기고 구동기가 다시 켜집니다.
@@ -117,6 +118,15 @@ target\release\mcsm-manager.exe --demo
 직접 빌드한 파일은 서버를 `%USERPROFILE%\MinecraftServers`에, Java와 캐시 파일을 `%LOCALAPPDATA%\mc-server-manager`에 둡니다. 0.1.0을 설치했던 PC는 그때의 자리를 그대로 씁니다. Java와 캐시 폴더의 이름도 `oli-server-manager-java`, `oli-server-manager-cache` 그대로입니다.
 
 `%USERPROFILE%`과 `%LOCALAPPDATA%`는 탐색기 주소 칸에 그대로 넣으면 열립니다. Windows 사용자 이름에 한글이나 띄어쓰기가 있으면 Spigot을 만들거나 네트워크를 잴 때 `%ProgramData%\mc-server-manager`도 쓸 수 있습니다.
+
+다른 PC에서 쓰던 디스크나 Windows를 새로 설치하기 전의 폴더에 쓸 수 없으면, 먼저 명령 프롬프트를 그냥 열고 `whoami`를 입력해 내 계정 이름을 봅니다. 그다음 명령 프롬프트를 관리자 권한으로 열고, 폴더 경로와 `PC이름\내계정`을 바꿔 두 줄을 입력합니다.
+
+```
+icacls "D:\내 서버" /setowner "PC이름\내계정" /L
+icacls "D:\내 서버" /grant "PC이름\내계정:(OI)(CI)F" /L
+```
+
+대부분 다시 쓸 수 있게 됩니다. 서버 폴더와 백업 폴더마다 따로 하고, 내가 만든 폴더에만 쓰세요.
 
 ### 제거하기
 
