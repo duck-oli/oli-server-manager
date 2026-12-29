@@ -260,13 +260,6 @@ impl Inner {
         done.await.map_err(|_| Error::NotWritten)?
     }
 
-    /// Whether the link that is there does not hold any more.
-    fn is_refused(&self, host: &[u8; 32]) -> bool {
-        let shown = self.shown.borrow();
-        let mut its = shown.iter().filter(|one| one.host == *host);
-        its.any(|one| one.reach == Reach::Refused)
-    }
-
     /// What is shown of the manager `host`, if it is still there.
     fn show(&self, host: [u8; 32], now: Manager) {
         self.shown
@@ -395,8 +388,9 @@ async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<Added> {
         match links.get_mut(&invite.host) {
             Some(link) if link.invite == invite => return Ok(Added::Same),
             // Whoever sends one can have an old one, or none that ever held: that is no
-            // reason to leave a manager.
-            Some(link) if !inner.is_refused(&invite.host) => {
+            // reason to leave a manager. Nor is it that the link there was turned away,
+            // which a manager also does while its house is full.
+            Some(link) => {
                 let same = link.next.as_ref().filter(|next| next.invite == invite);
                 match same.map(|next| next.came.clone()) {
                     Some(came) => came,
@@ -409,7 +403,7 @@ async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<Added> {
                     }
                 }
             }
-            _ => return replace(inner, links, invite).await,
+            None => return add_new(inner, links, invite).await,
         }
     };
     // Not under the lock, which what is tried out takes, too.
@@ -487,17 +481,13 @@ async fn holds(friend: &Friend) -> bool {
     now.is_ok_and(|now| now != Linked::Refused)
 }
 
-/// Takes the link of a manager that is not there, or whose own does not hold any more.
-async fn replace(
+/// Takes the link of a manager that is not there yet.
+async fn add_new(
     inner: &Arc<Inner>,
     links: &mut HashMap<[u8; 32], Link>,
     invite: Invite,
 ) -> Result<Added> {
     let host = invite.host;
-    let added_as = match links.contains_key(&host) {
-        true => Added::Changed,
-        false => Added::New,
-    };
     let added = invite.clone();
     let kept = inner
         .change(move |servers| {
@@ -506,10 +496,6 @@ async fn replace(
             Ok(all.into_iter().find(|one| one.invite.host == host).cloned())
         })
         .await?;
-    // Before it is shown anew, so that the old one does not show itself after.
-    if let Some(old) = links.remove(&host) {
-        old.end().await;
-    }
     let shown = waiting(&kept.ok_or(Error::NotWritten)?);
     inner
         .shown
@@ -518,7 +504,7 @@ async fn replace(
             None => list.push(shown),
         });
     links.insert(host, follow(inner, invite));
-    Ok(added_as)
+    Ok(Added::New)
 }
 
 /// How a manager looks before anything is heard of it.

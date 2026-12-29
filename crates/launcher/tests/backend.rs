@@ -304,6 +304,30 @@ async fn a_link_that_does_not_hold_leaves_the_one_that_does() {
     again.close().await;
 }
 
+/// A manager turns a link away while its house is full, too: such a link holds again
+/// later, and is not given up for one that nobody has tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_was_turned_away_stays_until_another_holds() {
+    let world = world().await;
+    let real = world.launcher().await;
+    let of = |secret: u8| Invite {
+        secret: Secret::new([secret; 32]),
+        ..world.invite()
+    };
+    real.add(of(8)).await.unwrap();
+    until(&real, |list| list[0].reach == Reach::Refused).await;
+    assert_eq!(real.add(of(9)).await.unwrap(), Added::Refused);
+    real.close().await;
+    // The one that was kept is let in again.
+    *world.door.secret.lock().unwrap() = Secret::new([8; 32]);
+    let again = world.launcher().await;
+    until(&again, there).await;
+    // One that holds takes its place, as of any other.
+    *world.door.secret.lock().unwrap() = Secret::new([7; 32]);
+    assert_eq!(again.add(of(7)).await.unwrap(), Added::Changed);
+    again.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_holds_takes_the_place_of_the_old_one() {
     let world = world().await;
