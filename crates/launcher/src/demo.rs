@@ -660,12 +660,12 @@ impl Desk for Demo {
 
     fn open_folder(&self, _: &Id) {}
 
-    fn take_out(&self, id: &Id, bin: bool) {
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>) {
         self.change(|shown| {
             let servers = &mut shown.managers[0].servers;
             servers.retain(|server| server.id != id.server);
         });
-        if bin {
+        if bin.is_some() {
             self.tell("게임 폴더를 휴지통으로 보냈습니다", false, None);
         }
     }

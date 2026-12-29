@@ -49,8 +49,9 @@ pub trait Desk: Send + Sync + 'static {
     fn set_jvm(&self, id: &Id, options: Option<String>);
     async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved;
     fn open_folder(&self, id: &Id);
-    /// Takes the server out of the list, and its folder to the Recycle Bin if `bin`.
-    fn take_out(&self, id: &Id, bin: bool);
+    /// Takes the server out of the list. `bin` is the folder of its game that the friend
+    /// was asked about, to go to the Recycle Bin: that one, or none.
+    fn take_out(&self, id: &Id, bin: Option<PathBuf>);
     fn put_back(&self, id: &Id);
 
     async fn add(&self, invite: Invite) -> Result<()>;

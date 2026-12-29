@@ -39,6 +39,11 @@ pub struct Ran {
 /// What is shown of a game. Without its token its report is not shown, as nobody can say
 /// that it is not in it.
 pub fn read(ran: &Ran) -> String {
+    read_under(ran, std::env::var("USERPROFILE").ok().as_deref())
+}
+
+/// The same for whose profile is `home`.
+fn read_under(ran: &Ran, home: Option<&str>) -> String {
     let (folder, token) = (&ran.folder, ran.token.as_ref());
     let mut text = String::new();
     if let (Some(report), Some(_)) = (&ran.report, token) {
@@ -53,9 +58,9 @@ pub fn read(ran: &Ran) -> String {
     };
     // The folder of the user can be anywhere. Before the name in it is left out, without
     // which it is not found any more.
-    let text = match std::env::var("USERPROFILE") {
-        Ok(home) => without_folder(&text, &home),
-        Err(_) => text,
+    let text = match home {
+        Some(home) => without_folder(&text, home),
+        None => text,
     };
     let mut text = without_user(&text);
     let joined: Vec<String> = text.lines().filter_map(joined).map(str::to_owned).collect();
@@ -311,17 +316,16 @@ mod tests {
 
     #[test]
     fn the_profile_is_left_out_with_the_name_in_it() {
-        let Ok(home) = std::env::var("USERPROFILE") else {
-            return;
-        };
+        let home = r"C:\Users\kim";
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join("logs")).unwrap();
         let printed = format!(r"at {home}\mods, at C:\Users\hong\x");
         fs::write(temp.path().join("logs").join(OUTPUT), printed).unwrap();
-        let shown = read(&Ran {
+        let ran = Ran {
             folder: temp.path().into(),
             ..Ran::default()
-        });
+        };
+        let shown = read_under(&ran, Some(home));
         assert_eq!(shown, r"at ***\mods, at C:\Users\***\x");
     }
 

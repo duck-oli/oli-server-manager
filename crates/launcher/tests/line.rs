@@ -438,7 +438,12 @@ fn what_did_not_come_goes_on_where_it_was() {
     let disk = |need| put().first().failed(Failed::Disk(need));
     let text = "디스크 공간이 1.2 GB 모자랍니다";
     disk(Some(1229 * MB)).says(GET, text, "", &["폴더 열기"]);
-    disk(None).says(GET, "디스크 공간이 모자랍니다", "", &["폴더 열기"]);
+    disk(None).says(
+        GET,
+        "디스크 공간이 모자랍니다",
+        "모두 598 MB",
+        &["폴더 열기"],
+    );
     let text = "파일을 확인하지 못했습니다";
     for unchecked in [
         put().failed(Failed::Files),
@@ -646,4 +651,20 @@ fn a_manager_that_is_there_is_not_said_to_be_away() {
     put()
         .failed(Failed::Away)
         .says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
+}
+
+#[test]
+fn a_way_that_failed_is_told_where_the_server_is_on() {
+    let text = "서버에 연결하지 못했습니다";
+    let failed = || put().failed(Failed::Way);
+    failed().says(Big::Play, text, "", &["다시 시도"]);
+    put()
+        .first()
+        .failed(Failed::Way)
+        .says(GET, text, "", &["다시 시도"]);
+    assert_eq!(
+        failed().state(State::Off).line().text,
+        "서버가 꺼져 있습니다"
+    );
+    assert!(failed().playing("oak").line().text.contains("게임 중"));
 }
