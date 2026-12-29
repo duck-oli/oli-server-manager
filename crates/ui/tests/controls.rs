@@ -17,12 +17,12 @@ use gpui_kit::{
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
-    SideItem, SideMark, SideRow, Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar,
-    breadcrumb, button, card, checkbox, choice_chips, context_menu, controls, dialog, icon_button,
-    link, menu_entry, moving_bar, nav_item, nav_menu, number_input, popover, progress_bar,
-    progress_ring, radio_rows, ring_arc, segmented, select, server_tile, side_list, slider,
-    split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
+    Badge, BtnStyle, Chip, CurveMark, CurvePoint, Dot, IconName, InputState, Past, RingArc,
+    RingState, Scale, SideItem, SideMark, SideRow, Surface, TabItem, WARN_AT, WindowButtons,
+    WindowState, bar, breadcrumb, button, card, checkbox, choice_chips, context_menu, controls,
+    dialog, icon_button, link, menu_entry, moving_bar, nav_item, nav_menu, number_input, popover,
+    progress_bar, progress_ring, radio_rows, ring_arc, segmented, select, server_tile, side_list,
+    slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
     tokens::{self, color, motion, radius, size as sizes},
     usage_curve, whole_words,
 };
@@ -1052,7 +1052,7 @@ fn tokens_hold_the_dimensions_of_design_md() {
             (tokens::CURVE_FILL_OPACITY * 100.).round()
         ),
         format!("CPU가 {WARN_AT}%를 넘은"),
-        format!("바깥 양쪽 {}초", (mcsm_ui::BLEND_STEPS * 10.) as u32),
+        format!("바깥 양쪽 {}초", mcsm_ui::BLEND_SECONDS as u32),
         format!("서버 줄({})", one(sizes::RAIL)),
         format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
         format!(
@@ -1502,7 +1502,12 @@ fn split_bar_puts_a_large_rest_first() {
     assert!(pieces.is_sorted_by(|a, b| a.0 >= b.0));
 }
 
-/// Sixty values, `at` those steps and gaps elsewhere.
+/// When the value `ix` of sixty was, which are ten minutes together.
+fn time_of(ix: usize) -> f64 {
+    ix as f64 * 600. / 59.
+}
+
+/// Sixty values, `at` those places and gaps elsewhere.
 fn values_at(at: &[(usize, f32)]) -> [Option<f32>; 60] {
     let mut values = [None; 60];
     for (step, value) in at {
@@ -1628,16 +1633,17 @@ fn curve_ends_in_a_dot_unless_the_server_is_off(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn curve_reports_the_step_under_the_mouse(cx: &mut TestAppContext) {
-    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+fn curve_reports_the_time_under_the_mouse(cx: &mut TestAppContext) {
+    let seen: Rc<RefCell<Vec<Option<u32>>>> = Rc::default();
     let window = open(cx, {
         let seen = seen.clone();
         move |_, _| {
             let seen = seen.clone();
-            div().w(px(590.)).child(
-                usage_curve("cpu", [Some(50.); 60], None, vec![])
-                    .on_hover(move |step, _, _| seen.borrow_mut().push(step)),
-            )
+            div()
+                .w(px(590.))
+                .child(usage_curve("cpu", [Some(50.); 60], None, vec![]).on_hover(
+                    move |ago, _, _| seen.borrow_mut().push(ago.map(|ago| ago.round() as u32)),
+                ))
         }
     });
     for x in [200., 201., 212., 589.] {
@@ -1663,14 +1669,15 @@ fn curve_reports_the_step_under_the_mouse(cx: &mut TestAppContext) {
     );
     assert_eq!(
         *seen.borrow(),
-        vec![Some(20), Some(21), Some(59), None],
+        // Of the values 20, 21 and 59.
+        vec![Some(397), Some(386), Some(0), None],
         "once for every change"
     );
 }
 
 #[gpui_kit::test]
 fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
-    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let seen: Rc<RefCell<Vec<Option<u32>>>> = Rc::default();
     let window = open(cx, {
         let seen = seen.clone();
         move |_, _| {
@@ -1679,8 +1686,13 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
                 .w(px(590.))
                 .child(
                     usage_curve("cpu", [Some(50.); 60], None, vec![])
-                        .walk("CPU", |step| format!("{step}번째").into())
-                        .on_hover(move |step, _, _| seen.borrow_mut().push(step)),
+                        .walk("CPU", |at| match at {
+                            Some(at) => format!("{:?}번째", at.point).into(),
+                            None => "지금".into(),
+                        })
+                        .on_hover(move |ago, _, _| {
+                            seen.borrow_mut().push(ago.map(|ago| ago.round() as u32))
+                        }),
                 )
                 .child(button("next", "다음", BtnStyle::Secondary))
         }
@@ -1696,13 +1708,14 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
         })
     };
     // Now, until something else is pointed at.
-    assert_eq!(value(cx), "59번째");
+    assert_eq!(value(cx), "지금");
     step(cx, window, |window, cx| window.press("tab", cx));
     step(cx, window, |window, _| {
         assert_eq!(window.find("cpu").focused(), Some(true));
     });
     for key in [
-        "left", "left", "home", "left", "right", "end", "right", "escape", "escape", "right",
+        "left", "left", "pagedown", "pageup", "home", "left", "right", "end", "right", "escape",
+        "escape", "right",
     ] {
         step(cx, window, |window, cx| window.press(key, cx));
     }
@@ -1710,24 +1723,26 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
         *seen.borrow(),
         // Once for every change.
         [
-            Some(58),
-            Some(57),
+            Some(10),
+            Some(20),
+            Some(80),
+            Some(20),
+            Some(600),
+            Some(590),
             Some(0),
-            Some(1),
-            Some(59),
             None,
-            Some(59)
+            Some(0)
         ],
     );
     step(cx, window, |window, cx| window.press("left", cx));
-    assert_eq!(value(cx), "58번째");
+    assert_eq!(value(cx), "Some(58)번째");
     step(cx, window, |window, _| {
-        assert_eq!(painted(window, color::OVER).len(), 1, "a line at that step");
+        assert_eq!(painted(window, color::OVER).len(), 1, "a line at that time");
     });
     // It goes with the focus.
     step(cx, window, |window, cx| window.press("tab", cx));
     assert_eq!(seen.borrow().last(), Some(&None));
-    assert_eq!(value(cx), "59번째");
+    assert_eq!(value(cx), "지금");
 }
 
 /// Keys do nothing for a curve that only the mouse points at.
@@ -1778,8 +1793,8 @@ fn curve_can_fill_the_height_that_is_left(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
-    let mark = |step, label: &str| CurveMark {
-        step,
+    let mark = |ix, label: &str| CurveMark {
+        at: time_of(ix),
         label: label.to_owned().into(),
     };
     let window = open(cx, move |_, _| {
@@ -1865,12 +1880,19 @@ fn moving(cx: &mut TestAppContext, told: Told) -> Moving {
         move |_, _| {
             frames.set(frames.get() + 1);
             let told = told.borrow().clone();
-            let marks = told.mark.map(|step| CurveMark {
-                step,
+            // Each step is one value further on.
+            let time = |ix| time_of(ix) + time_of(told.step as usize);
+            let marks = told.mark.map(|ix| CurveMark {
+                at: time(ix),
                 label: "접속".into(),
             });
-            let curve = usage_curve("cpu", told.values, None, marks.into_iter().collect())
-                .moves(told.of, told.step);
+            let point = |(ix, value)| CurvePoint {
+                at: time(ix),
+                value,
+                after_gap: false,
+            };
+            let past = Past::new(time(59), told.values.into_iter().enumerate().map(point));
+            let curve = usage_curve("cpu", past, None, marks.into_iter().collect()).moves(told.of);
             div().w(px(590.)).children(told.drawn.then_some(curve))
         }
     });
@@ -1931,7 +1953,7 @@ fn curve_glides_to_new_values_in_six_tenths_of_a_second(cx: &mut TestAppContext)
     let curve = moving(cx, Told::flat(20.));
     assert_eq!(curve.dot(cx), Some(20.));
     assert!(!curve.asks_for_frames(cx), "drawn for the first time");
-    curve.tell(cx, |told| told.last(Some(80.)));
+    curve.tell(cx, |told| told.step_on(80.));
     assert_eq!(curve.dot(cx), Some(20.), "from what it shows");
     assert!(curve.asks_for_frames(cx));
     // What is said is true at once.
@@ -1955,13 +1977,16 @@ fn curve_glides_to_new_values_in_six_tenths_of_a_second(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn curve_goes_on_from_where_it_is_when_new_values_come(cx: &mut TestAppContext) {
-    let curve = moving(cx, Told::flat(20.));
-    curve.tell(cx, |told| told.last(Some(80.)));
+    let mut told = Told::flat(20.);
+    told.mark = Some(30);
+    let curve = moving(cx, told);
+    curve.tell(cx, |told| told.step_on(80.));
     curve.wait(cx, 200);
     let under_way = curve.dot(cx).unwrap();
     assert!(under_way > 20. && under_way < 80., "{under_way}");
-    curve.tell(cx, |told| told.last(Some(0.)));
-    assert_eq!(curve.dot(cx), Some(under_way));
+    let mark = curve.mark_at(cx);
+    curve.tell(cx, |told| told.step_on(0.));
+    assert!((curve.mark_at(cx) - mark).abs() < 0.1, "no jump");
     curve.wait(cx, 599);
     assert!(curve.asks_for_frames(cx), "a whole movement anew");
     curve.wait(cx, 1);
@@ -2107,7 +2132,7 @@ fn curve_moves_at_about_sixty_frames_a_second(cx: &mut TestAppContext) {
     // most frames in the 600 ms of a movement.
     for (refresh, few, many) in [(16_667, 33, 37), (6_944, 30, 46), (4_167, 34, 50)] {
         let curve = moving(cx, Told::flat(20.));
-        curve.tell(cx, |told| told.last(Some(80.)));
+        curve.tell(cx, |told| told.step_on(80.));
         let before = curve.frames.get();
         let mut passed = 0;
         while passed < 600_000 {

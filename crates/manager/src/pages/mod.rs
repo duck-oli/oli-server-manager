@@ -8,9 +8,14 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{Error, model::JavaVendor, rights::Need};
+use mcsm_core::{
+    Error,
+    metrics::{Overview, Reading, Usage},
+    model::JavaVendor,
+    rights::Need,
+};
 use mcsm_ui::{
-    BtnStyle, InputState, button, tip,
+    BtnStyle, CurvePoint, InputState, Past, Pointing, button, tip,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -283,6 +288,39 @@ pub(crate) fn said_of_locked(rights: Need, locked: &str) -> Option<SharedString>
             Some(format!("{} {}", why.what, why.fix).into())
         }
         Need::Nothing => Some(locked.to_string().into()),
+    }
+}
+
+/// The readings of a server as a curve shows them, of each what `value` tells.
+pub(crate) fn past(overview: &Overview, value: impl Fn(Usage) -> Option<f32>) -> Past {
+    let point = |of: &Reading| CurvePoint {
+        at: of.at.as_secs_f64(),
+        value: value(of.usage),
+        after_gap: of.after_gap,
+    };
+    let now = overview.history_now.as_secs_f64();
+    Past::new(now, overview.history.iter().map(point))
+}
+
+/// When something was that is pointed at, or `None` if that is now.
+pub(crate) fn ago(at: Pointing) -> Option<String> {
+    let seconds = at.ago.round() as u32;
+    (seconds > 0).then(|| time_ago(seconds))
+}
+
+/// What is read of what a curve points at: `now` until it does, and then what
+/// `value` tells of the reading there.
+pub(crate) fn say_pointed(
+    at: Option<Pointing>,
+    now: &str,
+    value: impl Fn(usize) -> Option<String>,
+) -> SharedString {
+    match at.and_then(|at| Some((at, ago(at)?))) {
+        None => format!("지금, {now}").into(),
+        Some((at, ago)) => {
+            let value = at.point.and_then(value);
+            format!("{ago}, {}", value.as_deref().unwrap_or("값 없음")).into()
+        }
     }
 }
 

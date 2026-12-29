@@ -462,8 +462,11 @@ pub trait Backend: 'static {
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
-    /// A server is looked at as long as someone keeps the receiver.
+    /// A server that is off is looked at as long as someone keeps the receiver.
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>>;
+    /// The user sees what this server uses from now on, or that of none. It is read
+    /// at the pace they chose, the others at one of their own.
+    fn sees(&self, id: Option<&str>);
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
     /// The world a running server was started with.
     fn world(&self, id: &str) -> Option<String>;
@@ -1939,6 +1942,11 @@ impl Backend for CoreBackend {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         let closed = || watch::channel(Overview::default()).1;
         blocking(&self.runtime, closed, move || supervisor.overview(&id))
+    }
+
+    // On the thread that draws: its locks are only ever held for a moment.
+    fn sees(&self, id: Option<&str>) {
+        self.supervisor.look_at(id);
     }
 
     // On the thread that draws: its lock is only ever held for the push of a
@@ -4858,18 +4866,18 @@ mod tests {
     fn the_pace_that_is_written_is_the_one_the_servers_are_read_at() {
         let (temp, _runtime, backend) = core();
         let mut settings = gpui_kit::block_on(backend.settings());
-        assert_eq!(backend.supervisor.pace(), Pace::FiveSeconds);
-        settings.look_pace = Pace::Second;
-        gpui_kit::block_on(backend.save_settings(settings.clone())).unwrap();
         assert_eq!(backend.supervisor.pace(), Pace::Second);
+        settings.look_pace = Pace::HalfSecond;
+        gpui_kit::block_on(backend.save_settings(settings.clone())).unwrap();
+        assert_eq!(backend.supervisor.pace(), Pace::HalfSecond);
 
         // A write that fails changes nothing: a folder is where the file goes.
         let file = find(temp.path(), "settings.json").unwrap();
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        settings.look_pace = Pace::TenSeconds;
+        settings.look_pace = Pace::TwoSeconds;
         assert!(gpui_kit::block_on(backend.save_settings(settings)).is_err());
-        assert_eq!(backend.supervisor.pace(), Pace::Second);
+        assert_eq!(backend.supervisor.pace(), Pace::HalfSecond);
     }
 
     #[test]
