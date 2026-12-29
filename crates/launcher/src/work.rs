@@ -1554,7 +1554,7 @@ impl Inner {
         };
         let named = now.address.as_deref().map(without_port);
         let ran = Ran {
-            folder,
+            output: game.output(),
             report: None,
             token: Some(session.token),
             player: Some(session.player.name),
@@ -1785,7 +1785,7 @@ impl Inner {
         };
         self.change(|shown| shown.playing = Some(playing.clone()));
         let ran = Ran {
-            folder,
+            output: game.output(),
             player: self.now().player.map(|player| player.name),
             ..Ran::default()
         };
