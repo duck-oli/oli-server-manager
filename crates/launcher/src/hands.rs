@@ -4,7 +4,7 @@
 
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -24,7 +24,7 @@ use mcsm_core::{
     ping::ping,
     run::split_args,
     store::{read_up_to, write_atomic},
-    web_files::{Watching, downloads_folder},
+    web_files::{downloads_folder, listed},
 };
 use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, Place, ServerCard};
 use tokio::sync::mpsc::UnboundedSender;
@@ -104,13 +104,6 @@ pub trait Runs: Send {
     async fn changed(&mut self);
 }
 
-/// A file that came into the folder of downloads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Came {
-    pub path: PathBuf,
-    pub size: u64,
-}
-
 /// A project of Modrinth's as it was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
@@ -128,9 +121,6 @@ pub enum Got {
     /// It does not go together with this project.
     Clash(String),
 }
-
-/// Tells what came into the folder of downloads since it was made.
-pub type Coming = Box<dyn FnMut() -> Vec<Came> + Send>;
 
 #[async_trait]
 pub trait Hands: Send + Sync + 'static {
@@ -161,9 +151,6 @@ pub trait Hands: Send + Sync + 'static {
     async fn take(&self, site: &Site, pack: &Pack, from: &Path) -> Result<bool>;
     /// Whether the file has this hash.
     async fn is_it(&self, file: &Path, sha512: [u8; 64]) -> bool;
-    /// `None` if there is no folder of downloads.
-    fn coming(&self) -> Option<Coming>;
-
     /// What the game takes beside the files of the server.
     async fn sizes(
         &self,
@@ -227,6 +214,10 @@ pub trait Hands: Send + Sync + 'static {
     async fn picture(&self, url: &str) -> mcsm_core::Result<Vec<u8>>;
     /// The folder of downloads.
     fn downloads(&self) -> Option<PathBuf>;
+    /// What it has, see [`listed`]. `None` if it cannot be read. Waits for the disk.
+    fn walk(&self, folder: &Path) -> Option<HashSet<String>> {
+        listed(folder).ok()
+    }
 
     /// What of a game that ended is shown to the friend.
     async fn log(&self, ran: Ran) -> String;
@@ -575,18 +566,6 @@ impl Hands for Real {
         let file = file.to_path_buf();
         let is_it = move || sha512_of(&file).is_ok_and(|found| found == Sha512(sha512));
         blocking(is_it).await == Some(true)
-    }
-
-    fn coming(&self) -> Option<Coming> {
-        let mut watching = Watching::begin(&downloads_folder()?).ok()?;
-        Some(Box::new(move || {
-            let files = watching.new_ones().into_iter();
-            let came = files.map(|file| Came {
-                path: file.path,
-                size: file.size,
-            });
-            came.collect()
-        }))
     }
 
     async fn sizes(

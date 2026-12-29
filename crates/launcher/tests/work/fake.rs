@@ -2,7 +2,7 @@
 //! wait or to fail at any point.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -24,7 +24,7 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Plan},
-    hands::{Came, Coming, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
+    hands::{Got, Hands, Look, Runs, Set, Site, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
     logs::Ran,
@@ -214,7 +214,6 @@ pub struct Told {
     pub refusals: HashMap<&'static str, Refusal>,
     pub fitted: Vec<String>,
     pub taken: Option<Option<String>>,
-    pub came: Vec<Came>,
     pub right: Vec<PathBuf>,
     pub offline: bool,
     pub kept: Option<Pack>,
@@ -246,6 +245,8 @@ pub struct Told {
     pub tidied: Vec<(fit::Had, bool)>,
     /// How often a game was looked at, and for its window among that.
     pub looks: (u32, u32),
+    /// How often the folder of downloads was walked through.
+    pub walks: u32,
 }
 
 /// A mod of the friend's.
@@ -270,6 +271,8 @@ pub struct Fake {
     pub game: watch::Sender<Look>,
     pub earlier: Mutex<Option<PathBuf>>,
     folders: PathBuf,
+    /// The folder of downloads.
+    pub downloads: PathBuf,
     /// The door that is open.
     pub door: Arc<()>,
     /// Held by each request for a list that is under way.
@@ -440,12 +443,6 @@ impl Hands for Fake {
 
     async fn is_it(&self, file: &Path, _: [u8; 64]) -> bool {
         self.told(|told| told.right.iter().any(|one| one == file))
-    }
-
-    fn coming(&self) -> Option<Coming> {
-        // What has come is what is told by then.
-        let told = self.told.clone();
-        Some(Box::new(move || told.lock().unwrap().came.clone()))
     }
 
     async fn sizes(
@@ -635,7 +632,12 @@ impl Hands for Fake {
     }
 
     fn downloads(&self) -> Option<PathBuf> {
-        None
+        Some(self.downloads.clone())
+    }
+
+    fn walk(&self, folder: &Path) -> Option<HashSet<String>> {
+        self.told(|told| told.walks += 1);
+        mcsm_core::web_files::listed(folder).ok()
     }
 
     async fn log(&self, ran: Ran) -> String {
@@ -678,6 +680,8 @@ impl Hands for Fake {
 /// Hands that put the games under these paths.
 pub fn hands(paths: &Paths, mut told: Told) -> Arc<Fake> {
     let earlier = told.earlier.take().map(|name| paths.games.join(name));
+    let downloads = paths.games.with_file_name("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
     Arc::new(Fake {
         told: Arc::new(Mutex::new(told)),
         held: watch::Sender::default(),
@@ -688,6 +692,7 @@ pub fn hands(paths: &Paths, mut told: Told) -> Arc<Fake> {
         }),
         earlier: Mutex::new(earlier),
         folders: paths.games.clone(),
+        downloads,
         door: Arc::default(),
         asking: Arc::default(),
     })

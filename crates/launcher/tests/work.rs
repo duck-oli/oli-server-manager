@@ -16,7 +16,6 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved},
     fit::{self, Ask, Web},
-    hands::Came,
     line::{Act, Big, Line, Mark, line},
     own::{At, Why},
     paths::Paths,
@@ -25,6 +24,7 @@ use mcsm_launcher::{
     work::Work,
 };
 use mcsm_link::{Invite, Net, NetError, Place, State};
+use mcsm_ui::web::Downloads as _;
 use tokio::time::{Instant, sleep};
 
 const GET: Big = Big::Get { early: false };
@@ -772,6 +772,8 @@ async fn by_hand() -> World {
         told.right.push("X:/right.jar".into());
     })
     .await;
+    let right = world.fake.downloads.join("right.jar");
+    world.fake.told(|told| told.right.push(right));
     world.work.look(&id("lab"));
     world.rest().await;
     world
@@ -782,11 +784,11 @@ fn stage(world: &World) -> Option<Stage> {
     hand.map(|hand| hand.stage)
 }
 
-fn came(path: &str, size: u64) -> Came {
-    Came {
-        path: path.into(),
-        size,
-    }
+/// Puts a file into the folder of downloads, and tells where it is.
+fn came(world: &World, name: &str) -> PathBuf {
+    let file = world.fake.downloads.join(name);
+    std::fs::write(&file, [0; 30]).unwrap();
+    file
 }
 
 #[tokio::test(start_paused = true)]
@@ -799,22 +801,17 @@ async fn a_file_by_hand_is_told_only_once_it_is_the_right_one() {
     world.work.look(&id("oak"));
     sleep(Duration::from_secs(5)).await;
     assert_eq!(stage(&world), Some(Stage::Waiting));
-    // Another file of the same size.
-    world
-        .fake
-        .told(|told| told.came.push(came("X:/other.jar", 30)));
+    // Its page is in front again, and another file of the same size comes.
+    world.work.look(&id("lab"));
+    came(&world, "other.jar");
     sleep(Duration::from_secs(3)).await;
     assert_eq!(stage(&world), Some(Stage::Missing));
     // It is looked for still.
-    world
-        .fake
-        .told(|told| told.came.push(came("X:/right.jar", 30)));
+    let right = came(&world, "right.jar");
     sleep(Duration::from_secs(3)).await;
-    assert_eq!(stage(&world), Some(Stage::Came("X:/right.jar".into())));
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
     assert!(world.now().of[&id("oak")].hand.is_none());
 
-    // [넣기] is on its page.
-    world.work.look(&id("lab"));
     world.work.act(&id("lab"), &Act::PutIn);
     world.rest().await;
     assert_eq!(stage(&world), None);
@@ -2577,4 +2574,61 @@ async fn a_word_of_progress_copies_no_list() {
     let after = world.now();
     assert_ne!(step(&before), step(&after), "something was told");
     assert_eq!(lists(&after), lists(&before));
+}
+
+fn walks(world: &World) -> u32 {
+    world.fake.told(|told| told.walks)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_folder_of_downloads_is_walked_once_in_a_step_for_all_who_wait() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_millis(300)).await;
+    let one = world.work.watch();
+    sleep(Duration::from_millis(400)).await;
+    let two = world.work.watch();
+    sleep(Duration::from_secs(3)).await;
+    let before = walks(&world);
+    sleep(Duration::from_secs(10)).await;
+    let walked = walks(&world) - before;
+    assert!((9..=11).contains(&walked), "{walked}");
+    // And each of them hears of a file.
+    came(&world, "other.jar");
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!((one.borrow().len(), two.borrow().len()), (1, 1));
+    assert_eq!(stage(&world), Some(Stage::Missing));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_rests_while_its_page_is_not_seen() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(3)).await;
+    world.work.look(&id("oak"));
+    sleep(Duration::from_secs(2)).await;
+    let before = walks(&world);
+    sleep(Duration::from_secs(600)).await;
+    assert_eq!(walks(&world), before);
+    // What came meanwhile is found once the page is in front again.
+    let right = came(&world, "right.jar");
+    world.work.look(&id("lab"));
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(stage(&world), Some(Stage::Came(right)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_with_the_window() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(3)).await;
+    world.work.leave(true);
+    sleep(Duration::from_secs(2)).await;
+    let before = walks(&world);
+    assert_eq!(stage(&world), None, "nothing is waited for");
+    came(&world, "right.jar");
+    world.work.look(&id("lab"));
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(walks(&world), before);
+    assert_eq!(world.line("lab").acts, [Act::OpenPage]);
 }

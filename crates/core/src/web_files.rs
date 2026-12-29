@@ -80,16 +80,22 @@ struct New {
 impl Watching {
     /// Begins to watch: what is in the folder now is never shown.
     pub fn begin(folder: &Path) -> Result<Watching> {
-        let old = listed(folder).map_err(|source| Error::Io {
+        let there = listed(folder).map_err(|source| Error::Io {
             path: folder.to_path_buf(),
             source,
         })?;
-        Ok(Watching {
+        Ok(Watching::among(folder, &there))
+    }
+
+    /// The same for who has walked through the folder already, see [`listed`]: what
+    /// it had then is never shown.
+    pub fn among(folder: &Path, there: &HashSet<String>) -> Watching {
+        Watching {
             folder: folder.to_path_buf(),
-            old,
+            old: there.clone(),
             new: HashMap::new(),
             whole: 0,
-        })
+        }
     }
 
     /// The files that have come since and are whole, the last one first. One is
@@ -97,8 +103,14 @@ impl Watching {
     /// into it, so this is asked about once a second. Reads the disk, which can
     /// take a while.
     pub fn new_ones(&mut self) -> Vec<WebFile> {
+        self.new_among(listed(&self.folder).ok().as_ref())
+    }
+
+    /// The same for who has walked through the folder already: `there` is what it has
+    /// now, `None` if it could not be told. So one walk serves all who watch it.
+    pub fn new_among(&mut self, there: Option<&HashSet<String>>) -> Vec<WebFile> {
         // A look that fails, as of a drive that is busy, takes nothing back.
-        if let Ok(there) = listed(&self.folder) {
+        if let Some(there) = there {
             self.note(there);
         }
         let mut found: Vec<(u64, WebFile)> = self
@@ -120,22 +132,22 @@ impl Watching {
     }
 
     /// Notes what has become of the files of the folder, which has these now.
-    fn note(&mut self, there: HashSet<String>) {
+    fn note(&mut self, there: &HashSet<String>) {
         // What is gone and comes again is new.
         self.old.retain(|name| there.contains(name));
         self.new.retain(|name, _| there.contains(name));
         for name in there {
-            if self.old.contains(&name) {
+            if self.old.contains(name) {
                 continue;
             }
-            let path = self.folder.join(&name);
+            let path = self.folder.join(name);
             // Asked of the file: the folder can be behind with a size.
             let Ok(meta) = fs::symlink_metadata(&path) else {
-                self.new.remove(&name);
+                self.new.remove(name);
                 continue;
             };
             let size = meta.len();
-            match self.new.entry(name) {
+            match self.new.entry(name.clone()) {
                 Entry::Vacant(at) => {
                     at.insert(New { size, whole: None });
                 }
@@ -156,8 +168,9 @@ impl Watching {
 }
 
 /// The names of the files in the folder that can be downloads of what a server
-/// takes. No other name is kept, and no folder below it is looked into.
-fn listed(folder: &Path) -> io::Result<HashSet<String>> {
+/// takes. No other name is kept, and no folder below it is looked into. Reads the
+/// disk, which can take a while.
+pub fn listed(folder: &Path) -> io::Result<HashSet<String>> {
     let mut names = HashSet::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;

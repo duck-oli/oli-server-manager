@@ -9,7 +9,7 @@
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     content::modrinth::{Found, Page, Query},
     install::{Progress, Step as Stage},
-    web_files::{WebFile, gone_of, watch_folder},
+    web_files::{Watching, WebFile, gone_of},
 };
 use mcsm_link::{Invite, NetError, Pack, Place, ServerCard, State as Runs};
 use mcsm_ui::{
@@ -72,8 +72,8 @@ const NET: Duration = Duration::from_secs(5);
 /// How often is looked for a file that is downloaded by hand, how long until it is told
 /// that nothing came, and how long it is looked for at all.
 const CAME: Duration = Duration::from_secs(1);
-const NOTHING_CAME: u32 = 60;
-const LOOKED_FOR: u32 = 30 * 60;
+const NOTHING_CAME: Duration = Duration::from_secs(60);
+const LOOKED_FOR: Duration = Duration::from_secs(30 * 60);
 /// How long a manager all of whose servers were taken out is kept, as that can be taken
 /// back.
 const TAKEN_BACK: Duration = Duration::from_secs(10);
@@ -117,6 +117,10 @@ struct Inner {
     /// Held while the folder of a game is changed or sent to the Recycle Bin.
     folders: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    /// The server whose page is seen, for who rests until it is theirs.
+    seen: watch::Sender<Option<Id>>,
+    /// The folder of downloads as it was walked through last, and when.
+    walked: tokio::sync::Mutex<Option<(Instant, Arc<HashSet<String>>)>>,
     /// Ends all that goes on by itself.
     stop: CancellationToken,
 }
@@ -150,6 +154,8 @@ struct State {
     lists: HashMap<Id, Option<(u64, Base)>>,
     /// The number of the newest wait for a file by hand.
     waits: HashMap<Id, u64>,
+    /// How often the window was closed, which ends what is waited for by then.
+    closes: u64,
     /// The managers of new links, whose servers are told of once they are known.
     awaited: HashSet<[u8; 32]>,
     /// The number of the last time a server of each manager was taken out or put back.
@@ -193,6 +199,12 @@ struct Then {
     agreed: Option<Consent>,
     /// Only without the mods of the friend's.
     without: bool,
+}
+
+/// The folder of downloads as one who waits for a file of it has it.
+struct Downloading {
+    folder: PathBuf,
+    watching: Watching,
 }
 
 /// Why work came to its end without a game.
@@ -244,6 +256,8 @@ impl Work {
             members: tokio::sync::Mutex::default(),
             folders: tokio::sync::Mutex::default(),
             state: Mutex::default(),
+            seen: watch::Sender::default(),
+            walked: tokio::sync::Mutex::default(),
             stop: CancellationToken::new(),
         });
         let mut list = inner.backend.managers();
@@ -1628,25 +1642,31 @@ impl Inner {
             number
         };
         self.hand(id, number, web.sha512, HandStage::Waiting);
+        let closes = lock(&self.state).closes;
         let id = id.clone();
         self.goes_on(|inner| async move {
             // Begun before the page is opened: what is there already is not new.
-            let hands = inner.hands.clone();
-            let coming = tokio::task::spawn_blocking(move || hands.coming()).await;
+            let begun = inner.watching().await;
             inner.hands.browse(&web.page);
-            let Ok(Some(mut coming)) = coming else {
+            let Some(mut watching) = begun else {
                 inner.hand(&id, number, web.sha512, HandStage::Missing);
                 return;
             };
             let mut others = HashSet::new();
-            for look in 1..=LOOKED_FOR {
+            let began = Instant::now();
+            let mut told_nothing = false;
+            loop {
                 sleep(CAME).await;
-                let looked = tokio::task::spawn_blocking(move || (coming(), coming)).await;
-                let Ok((came, again)) = looked else {
+                if !inner.until_seen(&id, number, closes).await {
+                    return;
+                }
+                let Some((came, again)) = inner.came_since(watching).await else {
                     return;
                 };
-                coming = again;
-                let mut wrong = look == NOTHING_CAME;
+                watching = again;
+                let time = began.elapsed();
+                let mut wrong = !told_nothing && time >= NOTHING_CAME;
+                told_nothing |= wrong;
                 for file in came {
                     if others.contains(&file.path) {
                         continue;
@@ -1662,11 +1682,72 @@ impl Inner {
                     true => inner.hand(&id, number, web.sha512, HandStage::Missing),
                     false => lock(&inner.state).waits.get(&id) == Some(&number),
                 };
-                if !goes_on {
+                if !goes_on || time >= LOOKED_FOR {
                     return;
                 }
             }
         });
+    }
+
+    /// Rests while the page of `id` is not seen, which costs nothing. `false` if the
+    /// wait of this number is over by then, or the window was closed since it began.
+    async fn until_seen(&self, id: &Id, number: u64, closes: u64) -> bool {
+        let mut seen = self.seen.subscribe();
+        loop {
+            let here = seen.borrow_and_update().as_ref() == Some(id);
+            {
+                let state = lock(&self.state);
+                if state.closes != closes || state.waits.get(id) != Some(&number) {
+                    return false;
+                }
+            }
+            if here {
+                return true;
+            }
+            if seen.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// What the folder of downloads has now, `None` if it cannot be read. It is walked
+    /// through no more than once in a step, however many wait: who comes meanwhile takes
+    /// what was found. `now` for one who begins, to whom nothing that is there is new.
+    async fn walk(&self, folder: &Path, now: bool) -> Option<Arc<HashSet<String>>> {
+        // Held over the walk, so that who comes then waits for it.
+        let mut last = self.walked.lock().await;
+        if let Some((at, there)) = &*last
+            && !now
+            && at.elapsed() < CAME
+        {
+            return Some(there.clone());
+        }
+        let at = Instant::now();
+        let (hands, folder) = (self.hands.clone(), folder.to_path_buf());
+        let walked = tokio::task::spawn_blocking(move || hands.walk(&folder));
+        let there = Arc::new(walked.await.ok().flatten()?);
+        *last = Some((at, there.clone()));
+        Some(there)
+    }
+
+    /// Begins to watch the folder of downloads: what is there now is never new.
+    async fn watching(&self) -> Option<Downloading> {
+        let folder = self.hands.downloads()?;
+        let there = self.walk(&folder, true).await?;
+        Some(Downloading {
+            watching: Watching::among(&folder, &there),
+            folder,
+        })
+    }
+
+    /// What has come into the folder since it was begun to be watched.
+    async fn came_since(&self, mut one: Downloading) -> Option<(Vec<WebFile>, Downloading)> {
+        let there = self.walk(&one.folder, false).await;
+        let looked = tokio::task::spawn_blocking(move || {
+            let found = one.watching.new_among(there.as_deref());
+            (found, one)
+        });
+        looked.await.ok()
     }
 
     /// Writes how far a file by hand is, if it is still waited for by this number.
@@ -1914,17 +1995,27 @@ impl Desk for Work {
             state.open = Some(id.clone());
             state.lists.remove(id);
         }
+        self.0.seen.send_replace(Some(id.clone()));
         self.0.follow_the_list();
     }
 
-    fn leave(&self, _: bool) {
+    fn leave(&self, closed: bool) {
         let mut state = lock(&self.0.state);
-        let Some(left) = state.open.take() else {
-            return;
-        };
-        if let Some((_, look)) = state.looks.remove(&left) {
+        if closed {
+            // What is waited for in the browser is given up with the window.
+            state.closes += 1;
+            self.0.change(|shown| {
+                for of in shown.of.values_mut() {
+                    of.hand.take_if(|hand| hand.stage == HandStage::Waiting);
+                }
+            });
+        }
+        if let Some(left) = state.open.take()
+            && let Some((_, look)) = state.looks.remove(&left)
+        {
             look.cancel();
         }
+        self.0.seen.send_replace(None);
     }
 
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
@@ -2246,9 +2337,30 @@ impl Finds for Work {
 impl Downloads for Work {
     fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
         let (tell, told) = watch::channel(Vec::new());
-        let hands = self.0.hands.clone();
-        self.0
-            .goes_on(|_| watch_folder(move || hands.downloads(), tell));
+        self.0.goes_on(|inner| async move {
+            let Some(mut watching) = inner.watching().await else {
+                // Not the folder: its path has the user's name.
+                tracing::info!("the downloads folder cannot be watched");
+                return;
+            };
+            loop {
+                tokio::select! {
+                    () = tell.closed() => return,
+                    () = sleep(CAME) => {}
+                }
+                let Some((found, again)) = inner.came_since(watching).await else {
+                    return;
+                };
+                watching = again;
+                tell.send_if_modified(|told| {
+                    let other = *told != found;
+                    if other {
+                        *told = found;
+                    }
+                    other
+                });
+            }
+        });
         told
     }
 
@@ -2327,7 +2439,7 @@ impl Work {
     }
 }
 
-fn name_of(file: &std::path::Path) -> String {
+fn name_of(file: &Path) -> String {
     let name = file.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
 }
