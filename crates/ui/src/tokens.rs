@@ -507,14 +507,14 @@ pub mod size {
     /// The line of a name that stands above its field, and above and below each
     /// line of the form to be added.
     pub const FORM_NAME: Pixels = px(24.);
-    pub const FORM_LINE_PAD: Pixels = px(8.);
+    pub const FORM_LINE_PAD: Pixels = px(4.);
     /// A kind of server to choose in that form: how high its cell is, and the
     /// narrowest one before the kinds stand on two lines.
     pub const KIND_CELL: Pixels = px(56.);
     pub const KIND_CELL_MIN: Pixels = px(80.);
     /// The most that the lines of that form move apart where the card has room
     /// for more than them.
-    pub const FORM_SPREAD: Pixels = px(40.);
+    pub const FORM_SPREAD: Pixels = px(48.);
     /// Between the parts of one control.
     pub const FORM_GAP: Pixels = px(8.);
     /// Between a card and what goes with it outside of it.

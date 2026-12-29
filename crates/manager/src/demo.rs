@@ -300,6 +300,7 @@ struct DemoSchedules {
     plans: HashMap<String, Plans>,
     next: HashMap<String, HashMap<String, SystemTime>>,
     plans_error: Option<Error>,
+    held_plans: Option<watch::Sender<bool>>,
     change_error: Option<Error>,
     run_error: Option<Error>,
     hold_changes: bool,
@@ -1518,6 +1519,13 @@ impl DemoBackend {
 
     pub fn running_schedules_now(&self) -> Vec<Running> {
         self.running_schedules.borrow().clone()
+    }
+
+    /// Reading the plans takes, from now on, until the gate says `false`.
+    pub fn hold_plans(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().schedules.held_plans = Some(gate.clone());
+        gate
     }
 
     pub fn fail_next_plans(&self, error: Error) {
@@ -3107,12 +3115,19 @@ impl Backend for DemoBackend {
         if let Some(error) = inner.schedules.plans_error.take() {
             return ready(Err(error));
         }
-        ready(Ok(inner
+        let plans = inner.schedules.plans.get(id).cloned().unwrap_or_default();
+        let Some(mut held) = inner
             .schedules
-            .plans
-            .get(id)
-            .cloned()
-            .unwrap_or_default()))
+            .held_plans
+            .as_ref()
+            .map(watch::Sender::subscribe)
+        else {
+            return ready(Ok(plans));
+        };
+        Box::pin(async move {
+            let _ = held.wait_for(|held| !*held).await;
+            Ok(plans)
+        })
     }
 
     fn change_schedules(&self, id: &str, change: ScheduleChange) -> Fut<Result<Plans>> {

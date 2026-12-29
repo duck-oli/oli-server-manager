@@ -2,22 +2,28 @@
 //! removing steps, and drag or keyboard reordering.
 
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    base::Button, div, prelude::FluentBuilder as _,
+    Anchor, AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window,
+    base::{Button, ElementExt as _},
+    div,
+    prelude::FluentBuilder as _,
 };
+use std::rc::Rc;
+
 use mcsm_core::plans::{Power, Schedule, Step};
 use mcsm_ui::{
     BtnStyle, IconName, InputState, Surface, button, focus_mark, icon, icon_button, keyed_focus,
-    popover, switch, text_input, tip,
+    popover, reveal, switch, text_input, tip,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
 use crate::{app::schedule::SchedulePatch, shell::line};
 
 use super::{
-    EditTarget, OpenPopover, SchedulePage,
+    After, EditTarget, OpenPopover, SchedulePage,
+    lines::Lines,
     text::{format_wait, power_label},
 };
 
@@ -31,6 +37,15 @@ const WAIT_PRESETS: [(u32, &str); 8] = [
     (600, "10분"),
     (900, "15분"),
 ];
+
+/// A step as it is drawn: its number, where it is now, if it is, and whether it
+/// has just come.
+#[derive(Clone)]
+struct StepLine {
+    key: u64,
+    at: Option<usize>,
+    born: bool,
+}
 
 #[derive(Clone)]
 struct DragStep {
@@ -102,6 +117,14 @@ impl SchedulePage {
         let Some(back) = back else {
             return;
         };
+        if window.last_input_was_keyboard() {
+            let steps = before.map_or(0, |before| before.steps.len());
+            let of = schedule_id.to_string();
+            self.focus_after = Some(match steps {
+                0 | 1 => After::Add(of),
+                steps => After::Remove(of, index.min(steps - 2)),
+            });
+        }
         self.patch(schedule_id, SchedulePatch::RemoveStep(index), cx);
         let of = schedule_id.to_string();
         self.say_step_gone(server, of, index + 1, back, window, cx);
@@ -116,36 +139,81 @@ impl SchedulePage {
     ) -> Div {
         let sched_id = schedule.id.clone();
         let name = schedule.name.clone();
-        let count = schedule.steps.len();
-
-        let mut step_rows: Vec<AnyElement> = schedule
-            .steps
-            .iter()
-            .enumerate()
-            .map(|(ix, step)| {
-                self.step_row(schedule, ix, count, step, is_auto, window, cx)
-                    .into_any_element()
-            })
-            .collect();
 
         // New draft message/command step waiting for its initial text.
-        if let Some(draft) = self.edit.as_ref().and_then(|edit| match &edit.target {
+        let draft = self.edit.as_ref().and_then(|edit| match &edit.target {
             EditTarget::NewStepText {
                 schedule_id,
                 is_command,
             } if schedule_id == &sched_id => Some((*is_command, edit.input.clone())),
             _ => None,
-        }) {
-            step_rows.push(self.draft_step_row(&sched_id, &name, draft.0, draft.1, cx));
-        }
-
-        let steps = (!step_rows.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(size::STEP_GAP)
-                .children(step_rows)
         });
+        let now = (!cx.reduce_motion()).then(|| cx.background_executor().now());
+        let lines: Vec<StepLine> = self
+            .steps
+            .get(&sched_id)
+            .into_iter()
+            .flat_map(Lines::all)
+            .map(|line| StepLine {
+                key: line.key,
+                at: line.at,
+                born: line.born(now),
+            })
+            .collect();
+        let there = draft.is_some() || lines.iter().any(|line| line.at.is_some());
+        let shown = there.then(|| (Rc::new(schedule.clone()), lines, draft));
+
+        let page = cx.entity();
+        let written = self.written;
+        let of = sched_id.clone();
+        let steps = reveal(
+            SharedString::from(format!("schedule-steps-{sched_id}")),
+            shown,
+            move |(schedule, lines, draft), _, _| {
+                let count = schedule.steps.len();
+                let mut rows: Vec<AnyElement> = lines
+                    .into_iter()
+                    .map(|line| {
+                        let (page, schedule) = (page.clone(), schedule.clone());
+                        let shown = line.at.map(|at| (schedule, at));
+                        reveal(
+                            SharedString::from(format!("step-line-{of}-{}", line.key)),
+                            shown,
+                            move |(schedule, at), window, cx| {
+                                page.update(cx, |page, cx| {
+                                    let step = schedule.steps[at].clone();
+                                    page.step_row(
+                                        &schedule, line.key, at, count, &step, is_auto, window, cx,
+                                    )
+                                    .into_any_element()
+                                })
+                            },
+                        )
+                        .born(line.born)
+                        .gap(size::STEP_GAP)
+                        .into_any_element()
+                    })
+                    .collect();
+                let schedule_id = schedule.id.clone();
+                let name = schedule.name.clone();
+                let draft_page = page.clone();
+                rows.push(
+                    reveal(
+                        SharedString::from(format!("step-new-{schedule_id}-{written}")),
+                        draft,
+                        move |(is_command, input), _, cx| {
+                            draft_page.update(cx, |page, cx| {
+                                page.draft_step_row(&schedule_id, &name, is_command, input, cx)
+                            })
+                        },
+                    )
+                    .gap(size::STEP_GAP)
+                    .into_any_element(),
+                );
+                div().flex().flex_col().gap(size::STEP_GAP).children(rows)
+            },
+        )
+        .gap(size::SCHEDULE_MORE_ABOVE);
 
         let footer = (!is_auto).then(|| {
             let add_open = self.open_popover == Some(OpenPopover::AddStep(sched_id.clone()));
@@ -156,6 +224,13 @@ impl SchedulePage {
             )
             .icon(IconName::Plus)
             .name(format!("{name}, 단계 추가"));
+            let add_id = SharedString::from(format!("schedule-add-step-{sched_id}"));
+            let add_focus = keyed_focus(&add_id.into(), window, cx);
+            if self.focus_after == Some(After::Add(sched_id.clone())) {
+                self.focus_after = None;
+                add_focus.focus(window, cx);
+            }
+            let add_trigger = add_trigger.track_focus(&add_focus);
 
             let page_for_add = cx.entity().downgrade();
             let add_sched_id = sched_id.clone();
@@ -290,7 +365,7 @@ impl SchedulePage {
             .flex()
             .flex_col()
             .gap(size::SCHEDULE_MORE_ABOVE)
-            .children(steps)
+            .child(steps)
             .children(footer)
     }
 
@@ -348,6 +423,7 @@ impl SchedulePage {
     fn step_row(
         &mut self,
         schedule: &Schedule,
+        key: u64,
         ix: usize,
         count: usize,
         step: &Step,
@@ -365,14 +441,28 @@ impl SchedulePage {
             Step::Backup => (IconName::Archive, "자동 백업"),
         };
 
-        let row_id = SharedString::from(format!("step-row-{sched_id}-{ix}"));
+        let there = self.steps.get(&sched_id).is_some_and(|lines| {
+            let mut all = lines.all().iter();
+            all.any(|line| line.key == key && line.at.is_some())
+        });
+        let row_id = SharedString::from(format!("step-row-{sched_id}-{key}"));
         let row_focus: FocusHandle = keyed_focus(&row_id.clone().into(), window, cx)
             .tab_index(0)
             .tab_stop(!is_auto);
-        if self.focus_step.as_ref() == Some(&(sched_id.clone(), ix)) {
+        if there && self.focus_step.as_ref() == Some(&(sched_id.clone(), ix)) {
             self.focus_step = None;
             row_focus.focus(window, cx);
         }
+        // Once, when it comes to the row: the wheel is free after that. gpui
+        // brings its buttons into view by itself, but not such a row.
+        let mut reached = false;
+        if there && row_focus.is_focused(window) {
+            let at = (SharedString::from(format!("{sched_id}-{key}")), ix);
+            reached = self.row_with_keyboard.as_ref() != Some(&at);
+            reached &= window.last_input_was_keyboard();
+            self.row_with_keyboard = Some(at);
+        }
+        let scroll = self.scroll.clone();
 
         let grip: AnyElement = if is_auto {
             div().w(size::STEP_GRIP).flex_none().into_any_element()
@@ -383,7 +473,7 @@ impl SchedulePage {
                 label: SharedString::from(kind_label),
             };
             div()
-                .id(SharedString::from(format!("step-grip-{sched_id}-{ix}")))
+                .id(SharedString::from(format!("step-grip-{sched_id}-{key}")))
                 .test_support()
                 .role(Role::Button)
                 .aria_label(format!("{name}, {}단계 순서 바꾸기", ix + 1))
@@ -406,15 +496,22 @@ impl SchedulePage {
         let value_el: Option<AnyElement> = if is_auto {
             None
         } else {
-            self.step_value(schedule, ix, step, window, cx)
+            self.step_value(schedule, key, ix, there, step, window, cx)
         };
 
         let remove_btn = (!is_auto).then(|| {
+            let remove_id = SharedString::from(format!("step-remove-{sched_id}-{key}"));
+            let focus = keyed_focus(&remove_id.clone().into(), window, cx);
+            if there && self.focus_after == Some(After::Remove(sched_id.clone(), ix)) {
+                self.focus_after = None;
+                focus.focus(window, cx);
+            }
             icon_button(
-                SharedString::from(format!("step-remove-{sched_id}-{ix}")),
+                remove_id,
                 IconName::X,
                 &format!("{name}, {}단계 지우기", ix + 1),
             )
+            .track_focus(&focus)
             .small()
             .on_click(cx.listener({
                 let sched_id = sched_id.clone();
@@ -435,6 +532,11 @@ impl SchedulePage {
             .flex()
             .items_center()
             .gap(size::SCHEDULE_ROW_GAP)
+            .on_prepaint(move |bounds, window, _| {
+                if reached {
+                    bring_into(&scroll, bounds, window);
+                }
+            })
             .when(!is_auto, |this| {
                 this.track_focus(&row_focus)
                     .can_drop(|value, _, _| value.downcast_ref::<DragStep>().is_some())
@@ -471,7 +573,7 @@ impl SchedulePage {
             .child(grip)
             .child(step_icon_box(step_icon))
             .child(div().flex_none().text(text::LABEL).child(line(
-                SharedString::from(format!("step-kind-{sched_id}-{ix}")),
+                SharedString::from(format!("step-kind-{sched_id}-{key}")),
                 kind_label,
             )))
             .child(
@@ -488,10 +590,14 @@ impl SchedulePage {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_value(
-        &self,
+        &mut self,
         schedule: &Schedule,
+        key: u64,
         ix: usize,
+        // A step that is going is edited by nothing and has no menu.
+        there: bool,
         step: &Step,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -505,7 +611,9 @@ impl SchedulePage {
                 let editing = self.edit.as_ref().and_then(|edit| match &edit.target {
                     EditTarget::StepText {
                         schedule_id, index, ..
-                    } if schedule_id == &sched_id && *index == ix => Some(edit.input.clone()),
+                    } if there && schedule_id == &sched_id && *index == ix => {
+                        Some(edit.input.clone())
+                    }
                     _ => None,
                 });
                 if let Some(input) = editing {
@@ -534,8 +642,12 @@ impl SchedulePage {
                 }
                 let kind = if is_command { "명령어" } else { "메시지" };
                 let aria = format!("{name}, {}단계 {kind}: {body}", ix + 1);
-                let pill_id = SharedString::from(format!("step-val-{sched_id}-{ix}"));
+                let pill_id = SharedString::from(format!("step-val-{sched_id}-{key}"));
                 let pill_focus = keyed_focus(&pill_id.clone().into(), window, cx);
+                if there && self.focus_after == Some(After::Value(sched_id.clone(), ix)) {
+                    self.focus_after = None;
+                    pill_focus.focus(window, cx);
+                }
                 let style = if is_command {
                     text::CONSOLE
                 } else {
@@ -586,7 +698,7 @@ impl SchedulePage {
                 let editing = self.edit.as_ref().and_then(|edit| match &edit.target {
                     EditTarget::CustomWait {
                         schedule_id, index, ..
-                    } if schedule_id == &sched_id && *index == ix => {
+                    } if there && schedule_id == &sched_id && *index == ix => {
                         Some((edit.input.clone(), edit.error))
                     }
                     _ => None,
@@ -614,15 +726,20 @@ impl SchedulePage {
                 }
                 let shown = format_wait(seconds);
                 let aria = format!("{name}, {}단계 기다리기: {shown}", ix + 1);
-                let pill_id = SharedString::from(format!("step-val-{sched_id}-{ix}"));
+                let pill_id = SharedString::from(format!("step-val-{sched_id}-{key}"));
                 let pill_focus = keyed_focus(&pill_id.clone().into(), window, cx);
-                let open = self.open_popover == Some(OpenPopover::StepValue(sched_id.clone(), ix));
+                if there && self.focus_after == Some(After::Value(sched_id.clone(), ix)) {
+                    self.focus_after = None;
+                    pill_focus.focus(window, cx);
+                }
+                let open = there
+                    && self.open_popover == Some(OpenPopover::StepValue(sched_id.clone(), ix));
                 let trigger = value_pill(pill_id, &pill_focus, aria, shown, window);
                 let page_entity = cx.entity().downgrade();
                 let pop_sched_id = sched_id.clone();
                 Some(
                     popover(
-                        SharedString::from(format!("step-wait-pop-{sched_id}-{ix}")),
+                        SharedString::from(format!("step-wait-pop-{sched_id}-{key}")),
                         trigger,
                         move |window, cx| {
                             let mut col = div().flex().flex_col();
@@ -701,15 +818,16 @@ impl SchedulePage {
             Step::Power { action } => {
                 let shown = power_label(*action).to_string();
                 let aria = format!("{name}, {}단계 전원: {shown}", ix + 1);
-                let pill_id = SharedString::from(format!("step-val-{sched_id}-{ix}"));
+                let pill_id = SharedString::from(format!("step-val-{sched_id}-{key}"));
                 let pill_focus = keyed_focus(&pill_id.clone().into(), window, cx);
-                let open = self.open_popover == Some(OpenPopover::StepValue(sched_id.clone(), ix));
+                let open = there
+                    && self.open_popover == Some(OpenPopover::StepValue(sched_id.clone(), ix));
                 let trigger = value_pill(pill_id, &pill_focus, aria, shown, window);
                 let page_entity = cx.entity().downgrade();
                 let pop_sched_id = sched_id.clone();
                 Some(
                     popover(
-                        SharedString::from(format!("step-power-pop-{sched_id}-{ix}")),
+                        SharedString::from(format!("step-power-pop-{sched_id}-{key}")),
                         trigger,
                         move |window, cx| {
                             let options = [
@@ -770,6 +888,19 @@ impl SchedulePage {
                 )
             }
         }
+    }
+}
+
+/// Scrolls the list of `scroll` until `bounds` is in it.
+fn bring_into(scroll: &ScrollHandle, bounds: Bounds<Pixels>, window: &mut Window) {
+    let view = scroll.bounds();
+    let below = (bounds.bottom() - view.bottom()).max(Pixels::ZERO);
+    let above = (view.top() - bounds.top()).max(Pixels::ZERO);
+    if below > Pixels::ZERO || above > Pixels::ZERO {
+        let mut offset = scroll.offset();
+        offset.y += above - below;
+        scroll.set_offset(offset);
+        window.refresh();
     }
 }
 

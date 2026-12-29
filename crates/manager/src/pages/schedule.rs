@@ -3,27 +3,30 @@
 //! switching on and off, running now and stopping, and deleting.
 
 mod dialogs;
+mod lines;
 mod steps;
 mod text;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    rc::Rc,
     time::{Duration, SystemTime},
 };
 
 use gpui_kit::{
     Anchor, AnyElement, AppContext as _, Context, Div, Entity, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    base::Button, component::input::InputEvent, div,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, base::Button, component::input::InputEvent, div,
 };
 use mcsm_core::{
     plans::{AUTO_BACKUP, Power, RunResult, Schedule, Step},
     schedule::Running,
 };
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, ToastId, button, card, close_toast, dialog,
-    focus_mark, icon, icon_button, keyed_focus, popover, status_dot, switch, text_input, toast,
+    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, ToastId, arriving_in, button, card,
+    close_toast, dialog, focus_mark, icon, icon_button, keyed_focus, popover, reveal, spinner,
+    status_dot, switch, text_input, toast,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_margin_scrollbar,
 };
@@ -38,6 +41,7 @@ use crate::{
     shell::line,
 };
 
+use self::lines::{Lines, matched_alike, matched_steps};
 use self::text::{format_last, format_relative_time, format_running, format_when, parse_wait};
 
 pub const TITLE: &str = "예약";
@@ -93,6 +97,27 @@ impl InlineEdit {
     }
 }
 
+/// Where the keyboard goes once what had it is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum After {
+    /// The step that is where one was taken out: its button to take it out.
+    Remove(String, usize),
+    /// The way to add a step.
+    Add(String),
+    /// The name of a schedule, as it is pressed to change it.
+    Name(String),
+    /// The value of a step, the same.
+    Value(String, usize),
+}
+
+/// What a card is drawn of.
+#[derive(Clone)]
+struct CardOf {
+    schedule: Rc<Schedule>,
+    next_at: Option<SystemTime>,
+    running: Option<Running>,
+}
+
 /// The notice of a step that was taken out, as the page keeps it.
 struct Notified {
     server: String,
@@ -114,6 +139,19 @@ pub struct SchedulePage {
     edit: Option<InlineEdit>,
     /// Step row to move focus to on the next frame (after Alt+Up / Alt+Down).
     focus_step: Option<(String, usize)>,
+    /// What takes the keyboard once a step it took out is gone, or a field
+    /// that was left.
+    focus_after: Option<After>,
+    /// The row of a step that has the keyboard, and its place.
+    row_with_keyboard: Option<(SharedString, usize)>,
+    /// The cards and the steps of each as they are drawn.
+    cards: Lines<String>,
+    steps: HashMap<String, Lines<Step>>,
+    /// How many new messages and commands have become steps. The line that is
+    /// written is another one after each, and the step stands in its place.
+    written: usize,
+    /// Whose new step stands in the place of the line it was written on.
+    stands: Option<String>,
     /// Sequence number of the last newly added schedule we auto-expanded.
     seen_added: u64,
     /// The number of the last schedule whose changes were dropped that was seen.
@@ -156,6 +194,12 @@ impl SchedulePage {
             open_popover: None,
             edit: None,
             focus_step: None,
+            focus_after: None,
+            row_with_keyboard: None,
+            cards: Lines::default(),
+            steps: HashMap::new(),
+            written: 0,
+            stands: None,
             seen_added: 0,
             seen_dropped: 0,
             demo_applied: false,
@@ -173,6 +217,13 @@ impl SchedulePage {
             .selected()
             .filter(|item| item.view().is_some())
             .map(|item| item.id.clone());
+        // What was drawn before another server or page is not come to.
+        if id != self.server || model.page() != Page::Schedule {
+            self.cards = Lines::default();
+            self.steps.clear();
+            self.stands = None;
+            self.focus_after = None;
+        }
         if id != self.server {
             self.server = id.clone();
             self.expanded.clear();
@@ -336,7 +387,16 @@ impl SchedulePage {
     }
 
     fn cancel_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.edit = None;
+        self.focus_after = self.edit.take().map(|edit| match edit.target {
+            EditTarget::Name { schedule_id, .. } => After::Name(schedule_id),
+            EditTarget::StepText {
+                schedule_id, index, ..
+            }
+            | EditTarget::CustomWait {
+                schedule_id, index, ..
+            } => After::Value(schedule_id, index),
+            EditTarget::NewStepText { schedule_id, .. } => After::Add(schedule_id),
+        });
         cx.notify();
     }
 
@@ -389,6 +449,8 @@ impl SchedulePage {
                     } else {
                         Step::Say { text: raw }
                     };
+                    self.written += 1;
+                    self.stands = Some(schedule_id.clone());
                     self.patch(&schedule_id, SchedulePatch::AddStep(step), cx);
                 }
                 cx.notify();
@@ -628,6 +690,10 @@ impl SchedulePage {
         } else if open && !is_auto {
             let name_id = SharedString::from(format!("schedule-name-edit-{sched_id}"));
             let name_focus = keyed_focus(&name_id.clone().into(), window, cx);
+            if self.focus_after == Some(After::Name(sched_id.clone())) {
+                self.focus_after = None;
+                name_focus.focus(window, cx);
+            }
             Button::new(name_id)
                 .track_focus(&name_focus)
                 .accessibility_label(format!("{name}, 이름 바꾸기"))
@@ -795,12 +861,62 @@ impl SchedulePage {
             .child(toggle)
             .child(info)
             .child(on_switch)
-            .child(run_or_stop)
+            .child(run_place(run_or_stop))
             .child(menu);
 
-        let body = open.then(|| self.schedule_body(schedule, is_auto, window, cx));
-        card().flex_none().child(header).children(body)
+        let page = cx.entity();
+        let shown = open.then(|| Rc::new(schedule.clone()));
+        let body = reveal(
+            SharedString::from(format!("schedule-body-{}", schedule.id)),
+            shown,
+            move |schedule, window, cx| {
+                page.update(cx, |page, cx| {
+                    page.schedule_body(&schedule, is_auto, window, cx)
+                })
+            },
+        );
+        card().flex_none().child(header).child(body)
     }
+}
+
+/// What stands while the list is read for the first time.
+fn reading() -> Div {
+    const WORDS: &str = "예약을 읽는 중";
+    div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(size::CHIP_GAP)
+        .text_color(color::DIM)
+        .child(spinner())
+        .child(
+            div()
+                .id("schedule-reading")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(WORDS)
+                .child(WORDS),
+        )
+}
+
+/// As wide as [멈추기] whichever of the two is there, so that nothing beside it
+/// moves when a run begins or ends.
+fn run_place(button: AnyElement) -> Div {
+    // Takes the width of the word without being seen or read.
+    let as_wide = div()
+        .h(Pixels::ZERO)
+        .invisible()
+        .px(size::CONTROL_SMALL_PAD)
+        .text(text_style::LABEL)
+        .child("멈추기");
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(button)
+        .child(as_wide)
 }
 
 impl Render for SchedulePage {
@@ -839,13 +955,28 @@ impl Render for SchedulePage {
                         .text_color(color::DIM)
                         .child(line("schedule-error-fix", notice.fix)),
                 )
+                .child(
+                    div().flex().child(
+                        button("schedule-again", "다시 확인", BtnStyle::Secondary)
+                            .small()
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.model
+                                    .update(cx, |model, cx| model.load_schedules(&server, cx));
+                            })),
+                    ),
+                )
                 .into_any_element();
         }
         let Some(schedules) = schedules else {
-            return div().into_any_element();
+            return reading().into_any_element();
         };
 
-        if schedules.is_empty() {
+        let now = (!cx.reduce_motion()).then(|| cx.background_executor().now());
+        let none = schedules.is_empty();
+        let arrived = arriving_in("schedule-list", server.clone(), none, window, cx);
+        if none {
+            self.cards = Lines::default();
+            self.steps.clear();
             return div()
                 .flex_1()
                 .flex()
@@ -853,6 +984,7 @@ impl Render for SchedulePage {
                 .items_center()
                 .justify_center()
                 .gap(size::DIALOG_PAD)
+                .risen(arrived, size::ARRIVE)
                 .child(
                     div()
                         .text(text_style::SERVER_NAME)
@@ -866,12 +998,48 @@ impl Render for SchedulePage {
                 .into_any_element();
         }
 
-        let now = SystemTime::now();
-        let cards: Vec<Div> = schedules
+        let ids: Vec<String> = schedules.iter().map(|one| one.id.clone()).collect();
+        self.cards.follow(&ids, matched_alike, now, false);
+        let stands = self.stands.take();
+        for one in &schedules {
+            let steps = self.steps.entry(one.id.clone()).or_default();
+            let stands = stands.as_ref() == Some(&one.id);
+            steps.follow(&one.steps, matched_steps, now, stands);
+        }
+        let cards: Vec<AnyElement> = self
+            .cards
+            .all()
             .iter()
-            .zip(rows_meta)
-            .map(|(schedule, (next_at, running))| {
-                self.schedule_card(schedule, next_at, running.as_ref(), now, window, cx)
+            .map(|card| {
+                let shown = card.at.map(|at| {
+                    let (next_at, running) = rows_meta[at].clone();
+                    CardOf {
+                        schedule: Rc::new(schedules[at].clone()),
+                        next_at,
+                        running,
+                    }
+                });
+                let page = cx.entity();
+                reveal(
+                    SharedString::from(format!("schedule-line-{}", card.value)),
+                    shown,
+                    move |of: CardOf, window, cx| {
+                        page.update(cx, |page, cx| {
+                            page.schedule_card(
+                                &of.schedule,
+                                of.next_at,
+                                of.running.as_ref(),
+                                SystemTime::now(),
+                                window,
+                                cx,
+                            )
+                        })
+                    },
+                )
+                .born(card.born(now))
+                .measured()
+                .gap(size::CARD_GAP)
+                .into_any_element()
             })
             .collect();
 
@@ -903,6 +1071,7 @@ impl Render for SchedulePage {
             .min_h_0()
             .flex()
             .flex_col()
+            .risen(arrived, size::ARRIVE)
             .child(top)
             .child(
                 with_margin_scrollbar(list, "schedule-bar", &self.scroll)

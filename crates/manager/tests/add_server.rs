@@ -2857,3 +2857,42 @@ fn an_old_java_of_mojang_is_said_below_a_card_that_scrolls(cx: &mut TestAppConte
     cx.run_until_parked();
     assert_eq!(said(cx), 2);
 }
+
+#[gpui_kit::test]
+fn the_record_of_an_installer_opens_in_height(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    wait(cx, 400);
+    run.click(cx, "설치 기록 보기");
+    wait(cx, 40);
+    let between = bounds(&run, cx, "job-record").size.height;
+    wait(cx, 400);
+    let open = bounds(&run, cx, "job-record").size.height;
+    assert!(between < open, "{between:?} {open:?}");
+}
+
+/// In the smallest window, with no warning, the first way into the Java and
+/// into the folder is seen whole without scrolling.
+#[gpui_kit::test]
+fn the_java_and_the_folder_are_in_sight_in_the_smallest_window(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    for name in ["Java", "만들 폴더 바꾸기"] {
+        assert!(
+            inside(&run, cx, name, Some("add-form")),
+            "{name} is in view"
+        );
+    }
+}
