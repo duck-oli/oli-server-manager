@@ -1,0 +1,1033 @@
+//! What the host has of the launcher: the page "런처", and those who came and
+//! are not on a whitelist, on the page of players. The model hides all of it
+//! until the launcher is released.
+
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Context, Entity, ExternalPaths,
+    FileDropEvent, InputEvent as _, TestAppContext, VisualTestContext, Window,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
+use mcsm_core::{
+    friends::{Asked, InTheWay, NotSent},
+    install::Step,
+    jobs::{JobState, JobView},
+    model::ServerKind,
+    people::{Account, Found, lists::Edit},
+    run::RunState,
+};
+use mcsm_link::Place;
+use mcsm_manager::{
+    AppModel, Desktop, Notification, Page,
+    demo::{Call, DemoBackend, demo_added, demo_server_file},
+    open_main_window,
+};
+use mcsm_ui::bar::format_file_size;
+use uuid::Uuid;
+
+const LAB: &str = "lab";
+
+struct FakeDesktop;
+
+impl Desktop for FakeDesktop {
+    fn quit(&self, _: &mut App) {}
+    fn notify(&self, _: Notification) {}
+    fn set_live(&self, _: usize) {}
+    fn has_tray(&self) -> bool {
+        true
+    }
+    fn minimize(&self, _: &mut Window) {}
+}
+
+struct Run {
+    backend: Rc<DemoBackend>,
+    model: Entity<AppModel>,
+}
+
+/// One Fabric server, as the mockup has it.
+fn lab() -> DemoBackend {
+    DemoBackend::empty_mockup().with_server_kind(LAB, "모드 실험실", ServerKind::Fabric, "26.4.1")
+}
+
+fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
+    cx.update(mcsm_ui::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let backend = Rc::new(backend);
+    let model = cx.update(|cx| {
+        let model = AppModel::launch(backend.clone(), Rc::new(FakeDesktop), cx);
+        open_main_window(&model, cx);
+        model
+    });
+    cx.run_until_parked();
+    Run { backend, model }
+}
+
+impl Run {
+    fn window(&self, cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.read(|cx| self.model.read(cx).window())
+            .expect("the window is open")
+    }
+
+    fn step<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let window = self.window(cx);
+        let result = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                f(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        result
+    }
+
+    fn click(&self, cx: &mut TestAppContext, name: &str) {
+        self.step(cx, |window, cx| {
+            let found = window
+                .try_find_by_label(name)
+                .unwrap_or_else(|| panic!("nothing is called {name}"));
+            let id = found.path().last().unwrap().clone();
+            window.click(id, cx);
+        });
+    }
+
+    fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.step(cx, |window, _| window.try_find_by_label(name).is_some())
+    }
+
+    fn description(&self, cx: &mut TestAppContext, name: &str) -> String {
+        let window = self.window(cx);
+        VisualTestContext::from_window(window, cx).simulate_accessibility_activation();
+        cx.run_until_parked();
+        self.step(cx, |window, _| {
+            window
+                .find_by_label(name)
+                .description()
+                .unwrap_or_default()
+                .to_string()
+        })
+    }
+
+    fn page(&self, cx: &mut TestAppContext) -> Page {
+        cx.read(|cx| self.model.read(cx).page())
+    }
+
+    fn press(&self, cx: &mut TestAppContext, key: &str) {
+        self.step(cx, |window, cx| window.press(key, cx));
+    }
+
+    /// Replaces what is in the field of this name.
+    fn type_in(&self, cx: &mut TestAppContext, name: &str, text: &str) {
+        self.click(cx, name);
+        self.press(cx, "ctrl-a");
+        self.press(cx, "backspace");
+        let window = self.window(cx);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.simulate_input(text);
+        cx.run_until_parked();
+        self.step(cx, |_, _| ());
+    }
+
+    /// Lets go of these files on what has this name, as Explorer does.
+    fn drop_on(&self, cx: &mut TestAppContext, on: &str, names: &[&str]) {
+        let paths = names.iter().map(PathBuf::from).collect();
+        let paths = ExternalPaths(paths);
+        let position = self.step(cx, |window, cx| {
+            let position = window.find_by_label(on).bounds().center();
+            let entered = FileDropEvent::Entered { position, paths };
+            window.dispatch_event(entered.to_platform_input(), cx);
+            position
+        });
+        self.step(cx, |window, cx| {
+            let submit = FileDropEvent::Submit { position };
+            window.dispatch_event(submit.to_platform_input(), cx);
+        });
+    }
+
+    /// What the clipboard holds.
+    fn copied(&self, cx: &mut TestAppContext) -> String {
+        let item = cx.read_from_clipboard();
+        item.and_then(|item| item.text()).unwrap_or_default()
+    }
+
+    fn focused(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.step(cx, |window, _| {
+            window
+                .try_find_by_label(name)
+                .is_some_and(|found| found.focused() == Some(true))
+        })
+    }
+
+    fn tab_to(&self, cx: &mut TestAppContext, target: &str) {
+        for _ in 0..80 {
+            self.press(cx, "tab");
+            if self.focused(cx, target) {
+                return;
+            }
+        }
+        panic!("could not reach {target} with Tab");
+    }
+
+    /// Lets as long pass as it takes for those who came to be read anew.
+    fn read_again(&self, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        self.step(cx, |_, _| ());
+    }
+
+    /// Lets every write that waits through, the latest first.
+    fn let_writes_through(&self, cx: &mut TestAppContext) {
+        while self.backend.release_latest_friends_write() {
+            cx.run_until_parked();
+        }
+        self.step(cx, |_, _| ());
+    }
+
+    fn model<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut AppModel, &mut Context<AppModel>) -> R,
+    ) -> R {
+        let result = cx.update(|cx| self.model.update(cx, f));
+        cx.run_until_parked();
+        self.step(cx, |_, _| ());
+        result
+    }
+
+    /// The names that were put on the whitelist of the server.
+    fn allowed(&self) -> Vec<String> {
+        let calls = self.backend.calls().into_iter();
+        calls
+            .filter_map(|call| match call {
+                Call::EditPeople(_, Edit::Allow(who)) => Some(who.name),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn came(name: &str, number: u128) -> Asked {
+    Asked {
+        name: name.to_string(),
+        claimed: Uuid::from_u128(number),
+        at: SystemTime::now(),
+    }
+}
+
+/// The account the manager finds by the name.
+fn found(backend: &DemoBackend, name: &str, number: u128) {
+    let account = Account {
+        name: name.to_string(),
+        uuid: Uuid::from_u128(number),
+    };
+    backend.set_player_found(name, Found::Account(account));
+}
+
+#[gpui_kit::test]
+fn before_the_release_nothing_of_the_launcher_is_shown(cx: &mut TestAppContext) {
+    let backend = lab();
+    backend.hide_launcher();
+    backend.set_asked(LAB, vec![came("oli_friend", 1)]);
+    let run = launch(cx, backend);
+
+    assert!(!run.has(cx, "런처"));
+    run.click(cx, "유저");
+    assert!(!run.has(cx, "접속하려는 사람"));
+    assert!(!run.has(cx, "oli_friend"));
+    assert_eq!(run.description(cx, "유저"), "지금 보는 화면");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Friends, cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Users);
+}
+
+#[gpui_kit::test]
+fn who_came_is_counted_on_the_menu_and_named_above_every_tab(cx: &mut TestAppContext) {
+    let backend = lab();
+    backend.set_asked(LAB, vec![came("oli_friend", 1), came("dal_dal", 2)]);
+    let run = launch(cx, backend);
+
+    assert!(run.has(cx, "런처"));
+    assert_eq!(run.description(cx, "유저"), "새 항목 2개");
+    run.click(cx, "유저");
+    for tab in ["모두", "OP", "화이트리스트", "밴"] {
+        run.click(cx, tab);
+        assert!(run.has(cx, "접속하려는 사람"), "{tab}");
+        for name in ["oli_friend", "dal_dal"] {
+            assert!(run.has(cx, &format!("{name} 화이트리스트에 추가")), "{tab}");
+            assert!(run.has(cx, &format!("{name} 지우기")), "{tab}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn one_who_came_is_let_in_by_the_name_as_one_who_is_typed_in(cx: &mut TestAppContext) {
+    let backend = lab();
+    backend.set_asked(LAB, vec![came("oli_friend", 5)]);
+    found(&backend, "oli_friend", 5);
+    let run = launch(cx, backend);
+    run.click(cx, "유저");
+
+    run.click(cx, "oli_friend 화이트리스트에 추가");
+
+    let calls = run.backend.calls();
+    let looked = Call::FindPlayer(LAB.to_string(), "oli_friend".to_string());
+    assert!(calls.contains(&looked), "{calls:?}");
+    assert_eq!(run.allowed(), ["oli_friend"]);
+    assert!(!run.has(cx, "oli_friend 지우기"));
+    assert!(run.has(cx, "oli_friend님을 화이트리스트에 넣었습니다"));
+
+    // And back, to where they were.
+    run.click(cx, "되돌리기");
+    assert!(run.has(cx, "oli_friend 지우기"));
+    assert_eq!(run.description(cx, "유저"), "지금 보는 화면, 새 항목 1개");
+}
+
+#[gpui_kit::test]
+fn a_number_that_is_not_the_one_told_adds_nobody(cx: &mut TestAppContext) {
+    for running in [false, true] {
+        let backend = lab();
+        backend.set_asked(LAB, vec![came("oli_friend", 9)]);
+        found(&backend, "oli_friend", 5);
+        if running {
+            let since = SystemTime::now();
+            backend.set_state(LAB, RunState::Running { since });
+        }
+        let run = launch(cx, backend);
+        run.click(cx, "유저");
+
+        run.click(cx, "oli_friend 화이트리스트에 추가");
+
+        assert!(run.allowed().is_empty(), "{running}");
+        assert!(
+            run.has(cx, "알려 준 번호와 달라 넣지 않았습니다"),
+            "{running}"
+        );
+        assert!(run.has(cx, "oli_friend 지우기"), "{running}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_server_that_makes_numbers_of_names_takes_the_name(cx: &mut TestAppContext) {
+    // Without accounts the number the server knows is not the one of the
+    // account, which the launcher tells.
+    let backend = lab();
+    backend.set_asked(LAB, vec![came("oli_friend", 9)]);
+    let run = launch(cx, backend);
+    run.click(cx, "유저");
+
+    run.click(cx, "oli_friend 화이트리스트에 추가");
+
+    assert_eq!(run.allowed(), ["oli_friend"]);
+}
+
+#[gpui_kit::test]
+fn one_who_came_can_be_taken_off_and_put_back(cx: &mut TestAppContext) {
+    let backend = lab();
+    backend.set_asked(LAB, vec![came("dal_dal", 2)]);
+    let run = launch(cx, backend);
+    run.click(cx, "유저");
+
+    run.click(cx, "dal_dal 지우기");
+
+    assert!(!run.has(cx, "접속하려는 사람"));
+    assert!(run.has(cx, "dal_dal님을 지웠습니다"));
+    assert!(run.allowed().is_empty());
+    run.click(cx, "되돌리기");
+    assert!(run.has(cx, "dal_dal 지우기"));
+}
+
+// The page "런처"
+
+/// What the draft has: the server sends four files, and two mods are for
+/// friends only.
+fn draft() -> DemoBackend {
+    let backend = lab();
+    let server = vec![
+        demo_server_file("winter.jar", "겨울도우미.jar", "1.2", 2, "host"),
+        demo_server_file("fabric-api.jar", "Fabric API", "0.141.0", 2, "modrinth"),
+        demo_server_file("create.jar", "Create", "6.2.1", 18, "modrinth"),
+    ];
+    backend.set_server_files(LAB, server, &[]);
+    let own = vec![
+        demo_added(Place::Mod, "sodium.jar", "Sodium", "0.8.2", 1, true),
+        demo_added(Place::Mod, "modmenu.jar", "Mod Menu", "15.0.0", 1, false),
+    ];
+    backend.set_own_for_friends(LAB, own);
+    backend
+}
+
+fn on_the_page(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
+    let run = launch(cx, backend);
+    run.click(cx, "런처");
+    run
+}
+
+fn own_names(run: &Run) -> Vec<(String, bool)> {
+    let own = run.backend.own_for_friends(LAB).into_iter();
+    own.map(|one| (one.title, one.must)).collect()
+}
+
+#[gpui_kit::test]
+fn the_page_shows_what_friends_get_in_two_groups(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+
+    assert_eq!(run.page(cx), Page::Friends);
+    for there in [
+        "친구에게 보이기",
+        "초대 링크 복사",
+        "초대 링크 메뉴",
+        "서버와 함께",
+        "친구에게만",
+    ] {
+        assert!(run.has(cx, there), "{there}");
+    }
+    assert_eq!(run.description(cx, "겨울도우미.jar"), "1.2, 내 PC에서 보냄");
+    assert_eq!(run.description(cx, "Create"), "6.2.1, Modrinth");
+    assert_eq!(run.description(cx, "Sodium"), "0.8.2, Modrinth");
+    // What comes with the server is not chosen here.
+    assert!(!run.has(cx, "Create 필수"));
+    assert!(!run.has(cx, "Create 메뉴"));
+    let sum = format!(
+        "지금 보낼 파일 5개 · {}",
+        format_file_size(24 * 1024 * 1024)
+    );
+    assert!(run.has(cx, &sum), "{sum}");
+    let here = format!("내 PC에서 보냄 {}", format_file_size(2 * 1024 * 1024));
+    assert!(run.has(cx, &here), "{here}");
+}
+
+#[gpui_kit::test]
+fn what_changes_at_the_next_start_and_what_friends_take_themselves_is_said(
+    cx: &mut TestAppContext,
+) {
+    let backend = draft();
+    let server = vec![
+        demo_server_file("boss.jar", "BossArena", "3.2", 3, "web"),
+        demo_server_file("create.jar", "Create", "6.2.1", 18, "modrinth"),
+    ];
+    backend.set_server_files(LAB, server, &["create.jar"]);
+    backend.set_own_for_friends(LAB, Vec::new());
+    let run = on_the_page(cx, backend);
+
+    assert_eq!(
+        run.description(cx, "BossArena"),
+        "3.2, 친구가 직접 받아야 합니다"
+    );
+    assert_eq!(
+        run.description(cx, "Create"),
+        "6.2.1, Modrinth, 다음에 켤 때 바뀜"
+    );
+    let size = format_file_size(18 * 1024 * 1024);
+    let sum = format!("지금 보낼 파일 1개 · {size}, 직접 받는 파일 1개");
+    assert!(run.has(cx, &sum), "{sum}");
+}
+
+#[gpui_kit::test]
+fn the_list_is_waited_for_and_an_empty_tab_says_so(cx: &mut TestAppContext) {
+    let backend = draft();
+    backend.hold_friends_lists();
+    let run = on_the_page(cx, backend);
+
+    assert!(run.has(cx, "파일을 확인하는 중"));
+    run.backend.release_friends_lists();
+    cx.run_until_parked();
+    assert!(!run.has(cx, "파일을 확인하는 중"));
+    assert!(run.has(cx, "Sodium"));
+    for (tab, none) in [
+        ("리소스팩", "리소스팩이 없습니다"),
+        ("셰이더", "셰이더가 없습니다"),
+    ] {
+        run.click(cx, tab);
+        assert!(run.has(cx, none), "{tab}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_switch_and_a_tick_are_saved_as_they_are_changed(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    assert!(run.backend.friends_shown(LAB));
+
+    run.click(cx, "친구에게 보이기");
+    assert!(!run.backend.friends_shown(LAB));
+
+    run.click(cx, "Mod Menu 필수");
+    assert_eq!(
+        own_names(&run),
+        [("Sodium".to_string(), true), ("Mod Menu".to_string(), true)]
+    );
+    run.click(cx, "Sodium 필수");
+    assert_eq!(
+        own_names(&run),
+        [
+            ("Sodium".to_string(), false),
+            ("Mod Menu".to_string(), true)
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn what_is_taken_out_can_be_put_back(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+
+    run.click(cx, "Sodium 메뉴");
+    assert!(run.has(cx, "Modrinth에서 보기"));
+    run.click(cx, "빼기");
+
+    assert_eq!(own_names(&run), [("Mod Menu".to_string(), false)]);
+    assert!(run.has(cx, "Sodium을 뺐습니다"));
+    assert!(!run.has(cx, "Sodium 메뉴"));
+    run.click(cx, "되돌리기");
+    assert_eq!(own_names(&run).len(), 2);
+    assert!(run.has(cx, "Sodium 메뉴"));
+}
+
+#[gpui_kit::test]
+fn a_shader_for_friends_is_never_required_and_has_no_tick(cx: &mut TestAppContext) {
+    let backend = draft();
+    // As an earlier build could keep it.
+    let shader = demo_added(
+        Place::Shader,
+        "complementary.zip",
+        "Complementary",
+        "5.5",
+        14,
+        true,
+    );
+    backend.set_own_for_friends(LAB, vec![shader]);
+    let run = on_the_page(cx, backend);
+
+    run.click(cx, "셰이더");
+
+    assert!(run.has(cx, "Complementary 메뉴"));
+    assert!(!run.has(cx, "Complementary 필수"));
+}
+
+#[gpui_kit::test]
+fn files_that_are_let_go_of_on_the_page_are_put_in_and_taken_back(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\내 모드.jar"]);
+
+    assert_eq!(own_names(&run).len(), 3);
+    assert!(run.has(cx, "내 모드.jar를 넣었습니다"));
+    run.click(cx, "되돌리기");
+    assert_eq!(own_names(&run).len(), 2);
+}
+
+#[gpui_kit::test]
+fn the_window_for_files_is_of_the_tab_it_was_opened_on(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "리소스팩");
+
+    run.click(cx, "파일 넣기");
+
+    assert!(run.has(cx, "리소스팩 파일 넣기"));
+    assert!(run.has(cx, "파일을 여기에 놓으세요"));
+    assert!(run.has(cx, "파일 고르기"));
+    run.press(cx, "escape");
+    assert!(!run.has(cx, "파일 고르기"));
+}
+
+#[gpui_kit::test]
+fn what_is_found_is_put_in_for_friends(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+
+    run.click(cx, "모드 찾기");
+    assert!(run.has(cx, "목록으로"));
+    assert!(run.has(cx, "Zoomify 넣기"));
+    // What is for friends already is not offered.
+    assert!(run.has(cx, "Sodium 넣음"));
+    run.click(cx, "Zoomify 넣기");
+
+    assert!(
+        run.backend
+            .own_for_friends(LAB)
+            .iter()
+            .any(|one| one.title == "Zoomify")
+    );
+    assert!(run.has(cx, "Zoomify를 넣었습니다"));
+    assert!(run.has(cx, "Zoomify 넣음"));
+    run.click(cx, "목록으로");
+    assert!(run.has(cx, "Zoomify 메뉴"));
+}
+
+#[gpui_kit::test]
+fn what_no_version_of_fits_is_said_to_be_so(cx: &mut TestAppContext) {
+    let backend = draft();
+    backend.set_friends_unfit("zoomify");
+    let run = on_the_page(cx, backend);
+
+    run.click(cx, "모드 찾기");
+    run.click(cx, "Zoomify 넣기");
+
+    assert!(run.has(cx, "이 서버에 맞는 것이 없습니다"));
+    assert_eq!(own_names(&run).len(), 2);
+}
+
+#[gpui_kit::test]
+fn packs_are_found_for_their_tab(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "리소스팩");
+
+    run.click(cx, "리소스팩 찾기");
+    run.click(cx, "Fresh Animations 넣기");
+
+    let own = run.backend.own_for_friends(LAB);
+    let pack = own.iter().find(|one| one.title == "Fresh Animations");
+    assert_eq!(pack.map(|one| one.place), Some(Place::ResourcePack));
+}
+
+#[gpui_kit::test]
+fn the_link_is_copied_with_how_many_servers_it_shows(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+
+    run.click(cx, "초대 링크 복사");
+
+    let link = run.copied(cx);
+    assert!(link.starts_with("https://duck-oli.github.io/"), "{link}");
+    assert!(run.has(cx, "초대 링크를 복사했습니다. 서버 1개가 보입니다"));
+    run.click(cx, "친구에게 보이기");
+    run.click(cx, "초대 링크 복사");
+    assert!(run.has(cx, "초대 링크를 복사했습니다. 이 서버는 보이지 않습니다"));
+}
+
+#[gpui_kit::test]
+fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "초대 링크 복사");
+    let old = run.copied(cx);
+    run.backend.set_friends(3);
+    cx.run_until_parked();
+
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+
+    assert!(run.has(cx, "초대 링크를 새로 만들까요?"));
+    assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
+    assert!(run.has(cx, "친구 3명의 접속이 끊깁니다."));
+    run.backend.set_friends(5);
+    cx.run_until_parked();
+    assert!(run.has(cx, "친구 5명의 접속이 끊깁니다."));
+    // Nothing is made before the answer.
+    assert_eq!(run.copied(cx), old);
+    run.click(cx, "새로 만들기");
+    assert_ne!(run.copied(cx), old);
+    assert!(run.has(cx, "새 초대 링크를 복사했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_new_link_that_cuts_nobody_off_says_nothing_of_it(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+
+    assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
+    assert!(!run.has(cx, "친구 0명의 접속이 끊깁니다."));
+    run.click(cx, "취소");
+    assert!(!run.has(cx, "새로 만들기"));
+}
+
+#[gpui_kit::test]
+fn what_is_in_the_way_of_friends_is_said_and_taken_away(cx: &mut TestAppContext) {
+    let backend = draft();
+    backend.set_in_the_way(
+        LAB,
+        InTheWay {
+            open_to_all: true,
+            refuses_proxies: true,
+            voice_host: true,
+        },
+    );
+    let since = SystemTime::now();
+    backend.set_state(LAB, RunState::Running { since });
+    let run = on_the_page(cx, backend);
+
+    assert!(run.has(cx, "링크가 있으면 누구나 들어올 수 있습니다"));
+    let proxies = "prevent-proxy-connections 때문에 친구가 못 들어옵니다";
+    assert!(run.has(cx, proxies));
+    assert!(run.has(cx, "voice_host 때문에 친구의 음성 채팅이 안 될 수 있습니다"));
+    run.click(cx, "설정 끄기");
+    assert!(!run.has(cx, proxies));
+    assert!(run.has(cx, "다시 시작하면 적용됩니다"));
+}
+
+#[gpui_kit::test]
+fn the_recommended_settings_are_saved_as_they_are_changed(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+
+    for there in ["모드 로더", "추천 메모리", "추천 JVM 옵션", "6 GB"] {
+        assert!(run.has(cx, there), "{there}");
+    }
+    // The buttons for files are of the lists.
+    assert!(!run.has(cx, "파일 넣기"));
+    assert!(!run.has(cx, "모드 찾기"));
+
+    run.type_in(cx, "추천 JVM 옵션", "-XX:+UseZGC");
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-XX:+UseZGC");
+
+    // The click puts it in the middle, and the key moves it one step.
+    run.click(cx, "추천 메모리");
+    assert_eq!(run.backend.friends_defaults(LAB).memory_mb, Some(7168));
+    run.press(cx, "right");
+    assert_eq!(run.backend.friends_defaults(LAB).memory_mb, Some(8192));
+    assert!(run.has(cx, "8 GB"));
+}
+
+#[gpui_kit::test]
+fn a_change_that_does_not_work_is_told(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend
+        .fail_next_choice(mcsm_core::Error::UnknownServer(LAB.to_string()));
+
+    run.click(cx, "친구에게 보이기");
+
+    assert!(run.has(cx, "바꾸지 못했습니다"));
+    assert!(run.backend.friends_shown(LAB));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_stays_with_the_one_who_came_that_it_is_on(cx: &mut TestAppContext) {
+    let backend = lab();
+    backend.set_asked(LAB, vec![came("dal_dal", 2), came("bam_bam", 3)]);
+    let run = launch(cx, backend);
+    run.click(cx, "유저");
+
+    for button in ["화이트리스트에 추가", "지우기"] {
+        let (newer, dal, bam) = (
+            came("oli_friend", 1),
+            came("dal_dal", 2),
+            came("bam_bam", 3),
+        );
+        run.backend.set_asked(LAB, vec![dal.clone(), bam.clone()]);
+        run.read_again(cx);
+        let mine = format!("dal_dal {button}");
+        run.tab_to(cx, &mine);
+
+        // A newer one comes in front.
+        run.backend
+            .set_asked(LAB, vec![newer.clone(), dal, bam.clone()]);
+        run.read_again(cx);
+        assert!(run.focused(cx, &mine), "{button}");
+
+        // That one is gone.
+        run.backend.set_asked(LAB, vec![newer, bam]);
+        run.read_again(cx);
+        for name in ["oli_friend", "bam_bam"] {
+            for other in ["화이트리스트에 추가", "지우기"] {
+                let other = format!("{name} {other}");
+                assert!(!run.focused(cx, &other), "{other}");
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn what_is_pressed_last_is_what_is_saved(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.hold_friends_writes();
+
+    run.click(cx, "친구에게 보이기");
+    run.click(cx, "친구에게 보이기");
+    run.click(cx, "Mod Menu 필수");
+    run.click(cx, "Mod Menu 필수");
+    run.let_writes_through(cx);
+
+    assert!(run.backend.friends_shown(LAB));
+    assert_eq!(
+        own_names(&run),
+        [
+            ("Sodium".to_string(), true),
+            ("Mod Menu".to_string(), false)
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn an_older_reading_does_not_come_over_a_newer_press(cx: &mut TestAppContext) {
+    let backend = draft();
+    let open_to_all = InTheWay {
+        open_to_all: true,
+        ..InTheWay::default()
+    };
+    backend.set_in_the_way(LAB, open_to_all);
+    let run = on_the_page(cx, backend);
+    let shown = "링크가 있으면 누구나 들어올 수 있습니다";
+    assert!(run.has(cx, shown));
+    // The server starts, and the page reads anew.
+    run.backend.hold_friends_choices();
+    let since = SystemTime::now();
+    run.backend.set_state(LAB, RunState::Running { since });
+    cx.run_until_parked();
+
+    run.click(cx, "친구에게 보이기");
+    assert!(!run.has(cx, shown));
+    run.backend.release_oldest_friends_choices();
+    cx.run_until_parked();
+
+    assert!(!run.has(cx, shown));
+}
+
+#[gpui_kit::test]
+fn what_is_chosen_and_not_sent_says_why_and_is_not_counted(cx: &mut TestAppContext) {
+    let backend = draft();
+    let own = vec![
+        demo_added(Place::Mod, "sodium.jar", "Sodium", "0.8.2", 1, true),
+        demo_added(Place::Mod, "modmenu.jar", "Mod Menu", "15.0.0", 1, false),
+        // The very file the server has.
+        demo_added(Place::Mod, "create.jar", "내 Create", "6.2.1", 18, true),
+    ];
+    backend.set_own_for_friends(LAB, own);
+    backend.set_friends_unsent(LAB, "sodium.jar", NotSent::Gone);
+    backend.set_friends_unsent(LAB, "modmenu.jar", NotSent::OnServer);
+    let run = on_the_page(cx, backend);
+
+    assert_eq!(run.description(cx, "Sodium"), "0.8.2, 파일이 없습니다");
+    assert_eq!(
+        run.description(cx, "Mod Menu"),
+        "15.0.0, 서버에 이미 있습니다"
+    );
+    assert_eq!(
+        run.description(cx, "내 Create"),
+        "6.2.1, 서버에 이미 있습니다"
+    );
+    assert_eq!(run.description(cx, "Create"), "6.2.1, Modrinth");
+    // They can still be taken out.
+    assert!(run.has(cx, "Sodium 메뉴"));
+    assert_eq!(run.description(cx, "모드"), "3개");
+    let size = format_file_size(22 * 1024 * 1024);
+    let sum = format!("지금 보낼 파일 3개 · {size}");
+    assert!(run.has(cx, &sum), "{sum}");
+}
+
+#[gpui_kit::test]
+fn a_new_link_is_one_exchange_until_it_is_saved(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "초대 링크 복사");
+    let old = run.copied(cx);
+    run.backend.hold_friends_writes();
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+    run.click(cx, "새로 만들기");
+
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    run.click(cx, "초대 링크 복사");
+    assert_eq!(run.copied(cx), "");
+    run.click(cx, "초대 링크 메뉴");
+    assert!(!run.has(cx, "링크 새로 만들기"));
+
+    run.let_writes_through(cx);
+    let new = run.copied(cx);
+    assert!(!new.is_empty() && new != old);
+    assert!(run.has(cx, "새 초대 링크를 복사했습니다"));
+    run.click(cx, "초대 링크 메뉴");
+    assert!(run.has(cx, "링크 새로 만들기"));
+}
+
+#[gpui_kit::test]
+fn the_question_at_the_end_waits_behind_a_new_link(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.set_friends(3);
+    cx.run_until_parked();
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+
+    let end = "구동기를 끝낼까요?";
+    assert!(!run.has(cx, end));
+    run.backend.hold_friends_writes();
+    run.click(cx, "새로 만들기");
+    assert!(!run.has(cx, end));
+    run.let_writes_through(cx);
+    assert!(run.has(cx, end));
+}
+
+#[gpui_kit::test]
+fn the_settings_of_a_server_fill_its_fields_while_another_is_written(cx: &mut TestAppContext) {
+    let backend = draft().with_server_kind("snow", "눈 서버", ServerKind::Fabric, "26.4.1");
+    let run = on_the_page(cx, backend);
+    run.click(cx, "기본 설정");
+    run.backend.hold_friends_writes();
+    run.type_in(cx, "추천 JVM 옵션", "-Xss1M");
+
+    run.model(cx, |model, cx| model.select("snow", cx));
+    run.click(cx, "기본 설정");
+
+    assert!(!run.has(cx, "파일을 확인하는 중"));
+    for there in ["모드 로더", "추천 메모리", "6 GB"] {
+        assert!(run.has(cx, there), "{there}");
+    }
+    run.let_writes_through(cx);
+    assert_eq!(run.backend.friends_defaults(LAB).jvm, "-Xss1M");
+    assert_eq!(run.backend.friends_defaults("snow").jvm, "");
+}
+
+#[gpui_kit::test]
+fn an_option_that_is_not_sent_is_named_below_the_field(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+
+    run.type_in(cx, "추천 JVM 옵션", "-XX:+UseZGC -javaagent:a.jar");
+
+    assert!(run.has(cx, "-javaagent:a.jar은 보내지 않습니다"));
+    assert!(!run.has(cx, "-XX:+UseZGC은 보내지 않습니다"));
+    run.type_in(cx, "추천 JVM 옵션", "-XX:+UseZGC");
+    assert!(!run.has(cx, "-javaagent:a.jar은 보내지 않습니다"));
+}
+
+#[gpui_kit::test]
+fn nobody_is_not_said_below_those_who_came(cx: &mut TestAppContext) {
+    let backend = lab();
+    backend.set_asked(LAB, vec![came("oli_friend", 1)]);
+    let run = launch(cx, backend);
+    run.click(cx, "유저");
+
+    for tab in ["모두", "OP", "화이트리스트", "밴"] {
+        run.click(cx, tab);
+        assert!(run.has(cx, "접속하려는 사람"), "{tab}");
+        assert!(!run.has(cx, "아무도 없습니다"), "{tab}");
+    }
+    run.click(cx, "oli_friend 지우기");
+    assert!(run.has(cx, "아무도 없습니다"));
+}
+
+#[gpui_kit::test]
+fn a_copy_that_an_exchange_overtakes_writes_nothing(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.hold_friends_count();
+    run.click(cx, "초대 링크 복사");
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+
+    run.backend.release_friends_count();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+
+    assert_eq!(run.copied(cx), "");
+    assert!(!run.has(cx, "초대 링크를 복사했습니다. 서버 1개가 보입니다"));
+}
+
+#[gpui_kit::test]
+fn the_end_asks_with_the_friends_there_are_when_it_asks(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.set_friends(3);
+    cx.run_until_parked();
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+    run.backend.hold_friends_writes();
+    run.click(cx, "새로 만들기");
+
+    run.backend.set_friends(1);
+    run.let_writes_through(cx);
+
+    assert!(run.has(cx, "구동기를 끝낼까요?"));
+    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert!(!run.has(cx, "친구 3명의 접속이 끊깁니다."));
+}
+
+#[gpui_kit::test]
+fn the_question_of_the_downloads_waits_behind_a_new_link(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.backend.set_jobs(vec![JobView {
+        id: 1,
+        title: "참나무".into(),
+        step: Step::Download,
+        done: 1,
+        total: Some(2),
+        state: JobState::Active,
+        server_id: None,
+        warnings: Vec::new(),
+    }]);
+    cx.run_until_parked();
+    run.click(cx, "초대 링크 메뉴");
+    run.click(cx, "링크 새로 만들기");
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+    run.backend.hold_friends_writes();
+    run.click(cx, "새로 만들기");
+
+    let cancel = "받는 중인 파일을 취소하고 끝낼까요?";
+    assert!(!run.has(cx, cancel));
+    run.let_writes_through(cx);
+    assert!(run.has(cx, cancel));
+}
+
+#[gpui_kit::test]
+fn what_is_left_out_says_its_own_reason_and_no_origin(cx: &mut TestAppContext) {
+    let backend = draft();
+    let own = ["a", "b", "c"].map(|name| {
+        let file = format!("{name}.jar");
+        demo_added(Place::Mod, &file, name, "1.0", 1, true)
+    });
+    backend.set_own_for_friends(LAB, own.to_vec());
+    backend.set_friends_unsent(LAB, "a.jar", NotSent::NameTaken);
+    backend.set_friends_unsent(LAB, "b.jar", NotSent::TooLarge);
+    backend.set_friends_unsent(LAB, "c.jar", NotSent::TooMany);
+    let run = on_the_page(cx, backend);
+
+    let mut said = |name| run.description(cx, name);
+    assert_eq!(said("a"), "1.0, 같은 이름의 파일이 서버에 있습니다");
+    assert_eq!(said("b"), "1.0, 너무 커서 보내지 못합니다");
+    assert_eq!(said("c"), "1.0, 파일이 너무 많아 보내지 못합니다");
+}
+
+#[gpui_kit::test]
+fn an_older_answer_on_what_is_sent_does_not_count(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    let before = run.description(cx, "모드");
+    run.backend.set_server_files(
+        LAB,
+        vec![demo_server_file("a.jar", "A", "1", 1, "web")],
+        &[],
+    );
+    // The server starts, and the page reads anew.
+    run.backend.hold_friends_lists();
+    let since = SystemTime::now();
+    run.backend.set_state(LAB, RunState::Running { since });
+    cx.run_until_parked();
+    run.click(cx, "친구에게 보이기");
+
+    // The older answer comes, and the one after it waits.
+    run.backend.release_friends_lists();
+    run.backend.hold_friends_lists();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+
+    assert_eq!(run.description(cx, "모드"), before);
+    run.backend.release_friends_lists();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    assert_ne!(run.description(cx, "모드"), before);
+}
+
+#[gpui_kit::test]
+fn the_options_that_are_not_sent_stand_in_one_line(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    run.click(cx, "기본 설정");
+    let long = "-javaagent:".to_string() + &"a".repeat(90) + ".jar";
+
+    run.type_in(cx, "추천 JVM 옵션", &format!("{long} -XX:+UseZGC -Xss1M"));
+
+    let said = format!("{long}, -Xss1M은 보내지 않습니다");
+    assert!(run.has(cx, &said), "{said}");
+    run.step(cx, |window, cx| {
+        let line = window.find("friends-jvm-unsent").bounds();
+        assert!(line.size.height < gpui_kit::px(30.), "{line:?}");
+        window.hover("friends-jvm-unsent", cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
+}

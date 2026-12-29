@@ -261,7 +261,7 @@ pub(super) fn on_day(at: SystemTime, now: SystemTime) -> String {
 
 /// What is said once these were put in, by hand or found, and `along` what
 /// had to come with what was found.
-pub(super) fn added(names: &[String], along: &[String]) -> String {
+pub(crate) fn added(names: &[String], along: &[String]) -> String {
     match (names, along) {
         ([name], []) => format!("{name}{} 넣었습니다", object(name)),
         ([name], along) => format!(

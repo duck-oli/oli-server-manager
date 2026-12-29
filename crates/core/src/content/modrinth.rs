@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mcsm_link::Place;
 use reqwest::Url;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,13 @@ pub struct Query {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     Content(Kind),
+    /// What the friends of a server can be given: of this place, for these
+    /// loaders, none for what needs none, and this game.
+    Friends {
+        place: Place,
+        loaders: Vec<&'static str>,
+        game: String,
+    },
     /// Modpacks, of any of these loaders.
     Pack {
         game: Option<String>,
@@ -542,6 +550,18 @@ fn facets(query: &Query) -> Value {
             };
             (name, loaders, query.fit.as_ref().map(|fit| &fit.game))
         }
+        What::Friends {
+            place,
+            loaders,
+            game,
+        } => {
+            let name = match place {
+                Place::Mod => "mod",
+                Place::ResourcePack => "resourcepack",
+                Place::Shader => "shader",
+            };
+            (name, loaders.clone(), Some(game))
+        }
         What::Pack { game, loaders } => (
             "modpack",
             loaders.iter().map(String::as_str).collect(),
@@ -565,7 +585,16 @@ fn facets(query: &Query) -> Value {
             .iter()
             .map(|c| vec![format!("categories!={c}")]),
     );
-    all.push(vec!["environment!=client_only".to_string()]);
+    // What runs in a friend's game is not what a server takes.
+    let not_for: &[&str] = match query.what {
+        What::Friends { .. } => &["server_only", "dedicated_server_only"],
+        What::Content(_) | What::Pack { .. } => &["client_only"],
+    };
+    all.extend(
+        not_for
+            .iter()
+            .map(|environment| vec![format!("environment!={environment}")]),
+    );
     json!(all)
 }
 

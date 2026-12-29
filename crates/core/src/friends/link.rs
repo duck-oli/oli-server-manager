@@ -58,7 +58,7 @@ struct Record {
     asked: BTreeMap<String, Vec<Asker>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Asker {
     /// The number of the launcher's end.
     launcher: [u8; 32],
@@ -205,6 +205,21 @@ fn write(file: &Path, record: &Record) -> Result<()> {
         .and_then(|()| temp.as_file().sync_all())
         .and_then(|()| persist(temp, file))
         .map_err(|error| failed(file, error))
+}
+
+/// One who was taken off the list of those who came to a server, to be put back
+/// there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Waited {
+    server: String,
+    asker: Asker,
+}
+
+/// It holds a name.
+impl fmt::Debug for Waited {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Waited(..)")
+    }
 }
 
 /// What the link of this PC is made of.
@@ -460,6 +475,49 @@ impl Friends {
     /// Those of these names wait no longer: they were put on the list, or taken away.
     pub fn answered(&self, server: &str, names: &[String]) -> Result<()> {
         self.note(SystemTime::now(), |record| record.answered(server, names))
+    }
+
+    /// Takes `name` off the list of those who came to `server`, and gives what
+    /// puts them back there. None if they are not on it.
+    pub fn take_asked(&self, server: &str, name: &str) -> Result<Option<Waited>> {
+        let mut gone = None;
+        self.note(SystemTime::now(), |record| {
+            let Some(askers) = record.asked.get_mut(server) else {
+                return false;
+            };
+            let Some(at) = askers.iter().position(|one| same_name(&one.name, name)) else {
+                return false;
+            };
+            gone = Some(Waited {
+                server: server.to_string(),
+                asker: askers.remove(at),
+            });
+            if askers.is_empty() {
+                record.asked.remove(server);
+            }
+            true
+        })?;
+        Ok(gone)
+    }
+
+    /// Puts back one who was taken off, unless they or their launcher came again
+    /// since.
+    pub fn restore_asked(&self, gone: &Waited) -> Result<()> {
+        self.note(SystemTime::now(), |record| {
+            let askers = record.asked.entry(gone.server.clone()).or_default();
+            let back = &gone.asker;
+            if askers
+                .iter()
+                .any(|one| one.launcher == back.launcher || same_name(&one.name, &back.name))
+            {
+                return false;
+            }
+            // The latest last.
+            let at = askers.partition_point(|one| one.at < back.at);
+            askers.insert(at, back.clone());
+            askers.drain(..askers.len().saturating_sub(MAX_ASKED));
+            true
+        })
     }
 
     /// Drops who came to a server that is removed.

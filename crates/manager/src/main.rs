@@ -69,6 +69,13 @@
 //! downloads, `--demo copy-refused` a server that cannot be copied, and
 //! `--demo copy-menu` the menu of a server.
 //!
+//! `--demo launcher` is the page of the launcher, `--demo launcher-hidden`,
+//! `-open`, `-off`, `-curse`, `-wait`, `-proxy`, `-voice`, `-none` and
+//! `-loading` how it looks then, `-copied` what is said of a copied link,
+//! `-friends` with three friends on, `-quit` the question before the app ends
+//! then and `-unsent` two chosen files and some options that are not sent. `--demo launcher-asked` is the page of players with two who came to be
+//! let in.
+//!
 //! `--demo core` shows the line of the core in a server's settings with a change
 //! that can be taken back, and `core-plain` without one. `core-dialog` opens its
 //! window, `core-dialog-plugins`, `core-dialog-older`, `core-dialog-java` and
@@ -110,6 +117,7 @@ use mcsm_core::{
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
     elevated::{self, Before, Begun},
+    friends::{Asked, InTheWay, NotSent},
     jobs::JobState,
     layout::LayoutChange,
     model::ServerKind,
@@ -122,12 +130,13 @@ use mcsm_core::{
     run::RunState,
     update::Places,
 };
+use mcsm_link::Place;
 use mcsm_manager::{
-    AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, PackDemo, Page, ParentFolder, Part, PeopleDemo, ReachDemo, ScheduleDemo,
-    autostart,
+    AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop,
+    FriendsDemo, HomeDemo, Notification, PackDemo, Page, ParentFolder, Part, PeopleDemo, ReachDemo,
+    ScheduleDemo, autostart,
     awake::Awake,
-    demo::{DEMO_FOLDER, DemoBackend, RightsAnswer},
+    demo::{DEMO_FOLDER, DemoBackend, RightsAnswer, demo_server_file, draft_server_files},
     explain, installer,
     logfile::LogFile,
     messages::kind_of,
@@ -144,6 +153,7 @@ use mcsm_manager::{
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt as _};
+use uuid::Uuid;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
@@ -446,6 +456,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         players if players.starts_with("users") => players_demo(players),
         reach if reach.starts_with("reach") => reach_demo(reach),
+        launcher if launcher.starts_with("launcher") => launcher_demo(launcher),
         _ => DemoBackend::mockup(),
     };
     let core_demo = core_demo(variant, &backend);
@@ -509,6 +520,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let taken = variant == "reach-taken";
     let look_switch = variant == "reach-switch";
     let reach = variant.starts_with("reach") && !taken && !look_switch;
+    let launcher = variant.starts_with("launcher");
+    let asked_of = variant == "launcher-asked";
+    let quit_with_friends = variant == "launcher-quit";
+    let copied = variant == "launcher-copied";
     let news = address_news_demo(variant);
     let connection_demo = match variant {
         "reach-ask" => Some(ReachDemo::Ask),
@@ -721,6 +736,29 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                 model.open(Page::Connection, cx);
             });
         }
+        if launcher {
+            model.update(cx, |model, cx| {
+                model.select("lab", cx);
+                if copied {
+                    model.set_friends_demo(FriendsDemo::Copied);
+                }
+                let page = match asked_of {
+                    true => Page::Users,
+                    false => Page::Friends,
+                };
+                model.open(page, cx);
+            });
+        }
+        if quit_with_friends {
+            let model = model.clone();
+            // Once the window is drawn.
+            cx.spawn(async move |cx| {
+                let short = Duration::from_millis(300);
+                cx.background_executor().timer(short).await;
+                cx.update(|cx| model.update(cx, |model, cx| model.quit_from_tray(cx)));
+            })
+            .detach();
+        }
         if taken || news.is_some() {
             let (model, backend) = (model.clone(), spoken.clone());
             // Once the lists are read.
@@ -781,6 +819,67 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         });
     };
     run(backend, false, events, heard, || {}, first, |_, _| {});
+}
+
+/// The demo of a `--demo launcher*` variant: the page of the launcher, and who
+/// came to be let in.
+fn launcher_demo(variant: &str) -> DemoBackend {
+    let demo = DemoBackend::launcher_mockup();
+    let way = |open_to_all, refuses_proxies, voice_host| InTheWay {
+        open_to_all,
+        refuses_proxies,
+        voice_host,
+    };
+    match variant {
+        "launcher-hidden" => demo.set_friends_shown("lab", false),
+        "launcher-open" => demo.set_in_the_way("lab", way(true, false, false)),
+        "launcher-proxy" => demo.set_in_the_way("lab", way(false, true, false)),
+        "launcher-voice" => demo.set_in_the_way("lab", way(false, false, true)),
+        "launcher-off" => demo.set_state("lab", RunState::Stopped),
+        "launcher-curse" => {
+            let mut files = draft_server_files();
+            files.insert(
+                0,
+                demo_server_file("bossarena.jar", "BossArena", "3.2", 3, "web"),
+            );
+            demo.set_server_files("lab", files, &[]);
+        }
+        "launcher-wait" => {
+            demo.set_server_files("lab", draft_server_files(), &["create.jar"]);
+        }
+        "launcher-none" => {
+            let own = demo.own_for_friends("lab").into_iter();
+            let own = own.filter(|one| one.place != Place::Shader).collect();
+            demo.set_own_for_friends("lab", own);
+        }
+        "launcher-loading" => demo.hold_friends_lists(),
+        "launcher-unsent" => {
+            demo.set_friends_unsent("lab", "sodium.jar", NotSent::Gone);
+            demo.set_friends_unsent("lab", "modmenu.jar", NotSent::OnServer);
+            let mut defaults = demo.friends_defaults("lab");
+            defaults.jvm =
+                "-XX:+UseZGC -javaagent:agent.jar -Xss1M -Xbootclasspath/a:extra-loader.jar \
+                            -agentlib:hprof=heap=sites"
+                    .to_string();
+            drop(demo.set_friends_defaults("lab", defaults));
+        }
+        "launcher-friends" | "launcher-quit" => demo.set_friends(3),
+        "launcher-asked" => {
+            let now = SystemTime::now();
+            let came = |name: &str, number, at| Asked {
+                name: name.to_string(),
+                claimed: Uuid::from_u128(number),
+                at,
+            };
+            let before = now - Duration::from_secs(26 * 60 * 60);
+            demo.set_asked(
+                "lab",
+                vec![came("oli_friend", 1, now), came("dal_dal", 2, before)],
+            );
+        }
+        _ => {}
+    }
+    demo
 }
 
 /// The folder of `--demo rights-never`.

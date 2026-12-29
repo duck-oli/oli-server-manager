@@ -4,6 +4,7 @@
 //! front, and every answer is of the server it was asked about.
 
 mod add;
+mod asked;
 mod ban;
 pub(crate) mod menu;
 mod row;
@@ -16,9 +17,9 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
-    Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, TestSupportExt as _, UniformListScrollHandle, Window, component::input::InputEvent, div,
-    point, prelude::FluentBuilder as _, px, uniform_list,
+    Role, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
+    component::input::InputEvent, div, point, prelude::FluentBuilder as _, px, uniform_list,
 };
 use mcsm_core::{
     people::{People, Person, lists::IpBan, lists::List},
@@ -155,6 +156,8 @@ pub struct PeoplePage {
     /// Of the tab that is chosen.
     tab_focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// Of the card of those who came and are not on the whitelist.
+    asked_scroll: ScrollHandle,
     /// Where what stands at the right of each line that was drawn is.
     places: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// The notice of what was done last.
@@ -201,6 +204,7 @@ impl PeoplePage {
             ticking: None,
             seen_changes: 0,
             seen_there: (Vec::new(), None),
+            asked_scroll: ScrollHandle::new(),
             search,
             _search_heard: heard,
             cursor: None,
@@ -704,6 +708,7 @@ impl PeoplePage {
     /// What stands between the tabs and the lines: the switch of the whitelist
     /// in its tab, and the files of the tab that cannot be read.
     fn head(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let asked = self.asked_card(cx);
         let switch = (self.tab() == Tab::Allowed)
             .then(|| self.whitelist_card(cx))
             .flatten();
@@ -735,7 +740,8 @@ impl PeoplePage {
                 .child(again)
                 .into_any_element()
         });
-        switch.into_iter().chain(unread).collect()
+        let cards = asked.into_iter().chain(switch);
+        cards.chain(unread).collect()
     }
 
     fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -755,6 +761,8 @@ impl PeoplePage {
             return match searched.flatten() {
                 Some(clear) => nothing_found("user-none", "찾는 이름이 없습니다", Some(clear))
                     .into_any_element(),
+                // Somebody stands above, on the card of those who came.
+                None if !self.model.read(cx).asked().is_empty() => div().into_any_element(),
                 None => nothing_yet("user-none", "아무도 없습니다", []).into_any_element(),
             };
         }

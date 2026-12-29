@@ -40,6 +40,17 @@ pub(crate) fn doing(doing: Doing) -> &'static str {
     }
 }
 
+/// How short ago is said to be just now.
+const JUST_NOW: Duration = Duration::from_secs(10 * 60);
+
+/// When one came who is not on the whitelist: "방금", then the day.
+pub(super) fn came_at(at: SystemTime, now: SystemTime) -> String {
+    match now.duration_since(at).unwrap_or_default() < JUST_NOW {
+        true => "방금".to_string(),
+        false => day(at, now),
+    }
+}
+
 /// When a player was there.
 pub(super) fn when_there(person: &Person, now: SystemTime) -> String {
     match (person.online, person.last) {

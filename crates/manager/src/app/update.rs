@@ -259,6 +259,7 @@ impl AppModel {
                     | Page::Content
                     | Page::Users
                     | Page::Connection
+                    | Page::Friends
             );
         if self.edited || at_work {
             return Some("파일, 설정, 서버 추가 화면에서 나오면 바꿉니다");

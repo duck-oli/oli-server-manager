@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
 use mcsm_core::content::{Contents, Edit, Kind, Sha512 as Hash, Told};
-use mcsm_core::friends::{Defaults, Friends, Own, recommended_memory};
+use mcsm_core::friends::{
+    Defaults, Friends, InTheWay, NotSent, Own, in_the_way, options_not_sent, recommended_memory,
+};
 use mcsm_core::http::Http;
 use mcsm_core::model::{ArclightLoader, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
@@ -698,6 +700,62 @@ async fn no_link_is_followed_to_a_mod() {
 }
 
 #[tokio::test]
+async fn a_shader_that_was_saved_as_required_is_not_required() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.add(Place::Shader, "shine.zip", &zipped(&[("shaders/a", "2")]));
+    // As an earlier build could write it.
+    let record = world.paths.state.join("friends").join(format!("{ID}.json"));
+    let mut kept: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    kept["own"][0]["must"] = json!(true);
+    fs::write(&record, kept.to_string()).unwrap();
+
+    assert!(!world.friends.own(ID).unwrap()[0].must);
+    assert!(!world.pack().await.files[0].must);
+}
+
+#[tokio::test]
+async fn why_a_chosen_file_is_not_sent_is_told() {
+    let world = World::new(ServerKind::Fabric).await;
+    let server = fabric("menu", "Server Menu", "*");
+    let shared = fabric("shared", "Shared", "*");
+    world.put("mods/menu.jar", &server);
+    world.put("mods/shared.jar", &shared);
+    // The same mod in another file, the very file, and one whose copy goes.
+    let mine = fabric("menu", "My Menu", "client");
+    let fresh = zipped(&[("pack.mcmeta", "{}")]);
+    world.add(Place::Mod, "menu-mine.jar", &mine);
+    // Another mod, under the name of one of the server's.
+    let other = fabric("other", "Other", "client");
+    world.add(Place::Mod, "menu.jar", &other);
+    world.add(Place::Mod, "shared.jar", &shared);
+    world.add(Place::ResourcePack, "fresh.zip", &fresh);
+    world.add(
+        Place::Mod,
+        "sodium.jar",
+        &fabric("sodium", "Sodium", "client"),
+    );
+    fs::remove_file(copy_of(&world, &fresh)).unwrap();
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert_eq!(names(&pack), ["menu.jar", "shared.jar", "sodium.jar"]);
+    let unsent: Vec<(Place, [u8; 64], NotSent)> = unsent
+        .into_iter()
+        .map(|one| (one.place, one.sha512, one.why))
+        .collect();
+    assert_eq!(
+        unsent,
+        [
+            (Place::Mod, sha512(&mine), NotSent::OnServer),
+            (Place::Mod, sha512(&other), NotSent::NameTaken),
+            (Place::Mod, sha512(&shared), NotSent::OnServer),
+            (Place::ResourcePack, sha512(&fresh), NotSent::Gone),
+        ]
+    );
+    assert_eq!(pack, world.pack().await);
+}
+
+#[tokio::test]
 async fn files_for_friends_only_are_kept_by_the_app_and_sent() {
     let world = World::new(ServerKind::Fabric).await;
     let menu = fabric("menu", "Mod Menu", "client");
@@ -733,6 +791,7 @@ async fn files_for_friends_only_are_kept_by_the_app_and_sent() {
 
     let friends = &world.friends;
     friends.must(ID, Place::Mod, "menu.jar", false).unwrap();
+    // A shader is never required, whatever is asked for.
     friends.must(ID, Place::Shader, "SHINE.zip", true).unwrap();
     friends
         .take_out(ID, Place::ResourcePack, "fresh.zip")
@@ -748,7 +807,7 @@ async fn files_for_friends_only_are_kept_by_the_app_and_sent() {
         own,
         [
             ("menu.jar".to_string(), false),
-            ("shine.zip".to_string(), true)
+            ("shine.zip".to_string(), false)
         ]
     );
     let changed = world.pack().await;
@@ -1212,7 +1271,8 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
         file("mods/sodium.jar", "sodium", false),
         file("mods/maybe.jar", "maybe", true),
         file("resourcepacks/pretty.zip", "prettier", false),
-        file("shaderpacks/shine.zip", "shines", true),
+        // Not marked as optional, and a shader all the same.
+        file("shaderpacks/shine.zip", "shines", false),
         // Named as a mod of the server is, and nowhere a friend can take it.
         file("mods/SHARED.jar", "another", false),
         file("config/a.toml", "configs", false),
@@ -1546,6 +1606,48 @@ async fn a_list_has_no_more_files_than_one_may() {
 }
 
 #[tokio::test]
+async fn a_chosen_file_that_is_one_too_many_is_told() {
+    let world = World::new(ServerKind::Fabric).await;
+    let mine = fabric("own", "Own", "client");
+    world.add(Place::Mod, "own.jar", &mine);
+    world
+        .friends
+        .must(ID, Place::Mod, "own.jar", false)
+        .unwrap();
+    let files = (0..mcsm_link::MAX_FILES).map(|at| for_players(at, 1, false));
+    note_players(&world, files.collect());
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert_eq!(pack.files.len(), mcsm_link::MAX_FILES);
+    let unsent: Vec<_> = unsent.into_iter().map(|one| one.why).collect();
+    assert_eq!(unsent, [NotSent::TooMany]);
+}
+
+#[tokio::test]
+async fn a_chosen_file_that_no_longer_fits_the_list_is_told() {
+    let world = World::new(ServerKind::Fabric).await;
+    // Long enough a name that it is larger than what is left over.
+    let name = format!("{}.jar", "z".repeat(120));
+    world.add(
+        Place::Mod,
+        &name,
+        &fabric("own", &"z".repeat(120), "client"),
+    );
+    // Longer together than one message may be, the last ones short, so that
+    // next to nothing is left over.
+    let long = (0..3000).map(|at| for_players(at, 1500, false));
+    let short = (3000..3040).map(|at| for_players(at, 1, false));
+    note_players(&world, long.chain(short).collect());
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert!(!names(&pack).contains(&name.as_str()));
+    let unsent: Vec<_> = unsent.into_iter().map(|one| one.why).collect();
+    assert_eq!(unsent, [NotSent::TooLarge]);
+}
+
+#[tokio::test]
 async fn putting_in_and_taking_out_at_once_loses_no_copy() {
     let world = World::new(ServerKind::Fabric).await;
     // Long enough that taking it in takes a moment.
@@ -1769,4 +1871,280 @@ async fn an_own_file_that_cannot_be_read_through_is_not_taken() {
     }
     assert_eq!(world.friends.own(ID).unwrap(), []);
     world.add(Place::Mod, "good.jar", &good);
+}
+
+/// Where the copies of the files for friends of the one server are.
+fn copy_of(world: &World, bytes: &[u8]) -> PathBuf {
+    let copies = world.paths.state.join("friends").join(ID);
+    copies.join(Hash(sha512(bytes)).hex())
+}
+
+#[tokio::test]
+async fn what_was_set_aside_can_be_put_back_as_it_was() {
+    let world = World::new(ServerKind::Fabric).await;
+    let fresh = zipped(&[("pack.mcmeta", "{}")]);
+    world.add(Place::ResourcePack, "fresh.zip", &fresh);
+    let friends = &world.friends;
+    friends
+        .must(ID, Place::ResourcePack, "fresh.zip", false)
+        .unwrap();
+
+    let gone = friends
+        .set_aside(ID, Place::ResourcePack, "fresh.zip")
+        .unwrap();
+    assert!(friends.own(ID).unwrap().is_empty());
+    assert!(copy_of(&world, &fresh).exists(), "the copy waits");
+
+    friends.put_back(ID, gone.clone()).unwrap();
+    assert_eq!(friends.own(ID).unwrap(), [gone]);
+    assert_eq!(names(&world.pack().await), ["fresh.zip"]);
+    assert_eq!(world.bytes(&fresh), Some(fresh.clone()));
+}
+
+#[tokio::test]
+async fn what_an_earlier_run_left_is_removed_before_the_first_change() {
+    let world = World::new(ServerKind::Fabric).await;
+    let one = zipped(&[("pack.mcmeta", "1")]);
+    let left = zipped(&[("pack.mcmeta", "left")]);
+    world.add(Place::ResourcePack, "one.zip", &one);
+    fs::write(copy_of(&world, &left), &left).unwrap();
+
+    let friends = &world.friends;
+    friends
+        .set_aside(ID, Place::ResourcePack, "one.zip")
+        .unwrap();
+
+    assert!(!copy_of(&world, &left).exists());
+    assert!(copy_of(&world, &one).exists());
+}
+
+#[tokio::test]
+async fn what_can_still_be_brought_back_outlives_what_is_done_after_it() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = fabric("menu", "Old", "client");
+    let new = fabric("menu", "New", "client");
+    let other = fabric("other", "Other", "client");
+    world.add(Place::Mod, "menu.jar", &old);
+    let friends = &world.friends;
+    let own = Own::File(world.chosen("menu.jar", &new));
+    let (added, replaced) = friends.put_over(ID, Place::Mod, own).unwrap();
+
+    // The next file of the same putting in, and then one that is taken out.
+    let next = Own::File(world.chosen("other.jar", &other));
+    friends.put_over(ID, Place::Mod, next).unwrap();
+    friends.set_aside(ID, Place::Mod, "other.jar").unwrap();
+    friends.unput(ID, &added, &replaced).unwrap();
+
+    assert_eq!(friends.own(ID).unwrap()[0].title, "Old");
+    assert_eq!(names(&world.pack().await), ["menu.jar"]);
+    assert_eq!(world.bytes(&old), Some(old.clone()));
+}
+
+#[tokio::test]
+async fn nothing_is_noted_as_back_where_a_copy_is_gone() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = fabric("menu", "Old", "client");
+    let new = fabric("menu", "New", "client");
+    world.add(Place::Mod, "menu.jar", &old);
+    let friends = &world.friends;
+    let own = Own::File(world.chosen("menu.jar", &new));
+    let (added, replaced) = friends.put_over(ID, Place::Mod, own).unwrap();
+    fs::remove_file(copy_of(&world, &old)).unwrap();
+    let gone = |result: mcsm_core::Result<()>| {
+        let Err(Error::Io { source, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+    };
+
+    gone(friends.unput(ID, &added, &replaced));
+    assert_eq!(friends.own(ID).unwrap(), std::slice::from_ref(&added));
+
+    // Nor what was taken out.
+    let taken = friends.set_aside(ID, Place::Mod, "menu.jar").unwrap();
+    fs::remove_file(copy_of(&world, &new)).unwrap();
+    gone(friends.put_back(ID, taken));
+    assert!(friends.own(ID).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn what_is_put_back_does_not_take_the_place_of_what_was_put_since() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = zipped(&[("pack.mcmeta", "old")]);
+    let new = zipped(&[("pack.mcmeta", "new")]);
+    world.add(Place::ResourcePack, "a.zip", &old);
+    let friends = &world.friends;
+    let gone = friends.set_aside(ID, Place::ResourcePack, "a.zip").unwrap();
+    world.add(Place::ResourcePack, "a.zip", &new);
+
+    friends.put_back(ID, gone).unwrap();
+
+    let own = friends.own(ID).unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].sha512, Hash(sha512(&new)));
+}
+
+#[tokio::test]
+async fn what_a_new_file_took_the_place_of_can_be_brought_back() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = fabric("menu", "Old", "client");
+    let new = fabric("menu", "New", "client");
+    world.add(Place::Mod, "menu.jar", &old);
+    let friends = &world.friends;
+
+    let own = Own::File(world.chosen("menu.jar", &new));
+    let (added, replaced) = friends.put_over(ID, Place::Mod, own).unwrap();
+    assert_eq!(replaced.len(), 1);
+    assert!(copy_of(&world, &old).exists(), "it can still come back");
+
+    friends.unput(ID, &added, &replaced).unwrap();
+
+    let own = friends.own(ID).unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].title, "Old");
+}
+
+/// A version of Modrinth's of the project of this id, that needs these.
+fn needing(project: &str, needs: &[&str]) -> Value {
+    let dependencies: Vec<Value> = needs
+        .iter()
+        .map(|need| json!({ "project_id": need, "dependency_type": "required" }))
+        .collect();
+    let mut version = version_json(&of(project.as_bytes(), project, "client_only"));
+    version["dependencies"] = dependencies.into();
+    version
+}
+
+/// A Modrinth that has one version of each of these projects, with what it
+/// needs, and the names of them all.
+async fn has_versions(world: &World, projects: &[(&str, &[&str])]) {
+    for (project, needs) in projects {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/project/{project}/version")))
+            .respond_with(ResponseTemplate::new(200).set_body_json([needing(project, needs)]))
+            .mount(&world.modrinth)
+            .await;
+    }
+    let listed: Vec<Value> = projects
+        .iter()
+        .map(|(id, _)| json!({ "id": id, "slug": id, "title": format!("Title of {id}"), "categories": [] }))
+        .collect();
+    // In front of the one that knows nothing.
+    Mock::given(method("GET"))
+        .and(path("/v2/projects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(listed))
+        .with_priority(1)
+        .mount(&world.modrinth)
+        .await;
+}
+
+fn chosen_titles(chosen: &[(String, Version)]) -> Vec<&str> {
+    chosen.iter().map(|(title, _)| title.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_mod_for_friends_comes_with_what_it_needs() {
+    let world = World::new(ServerKind::Fabric).await;
+    let needs: &[(&str, &[&str])] = &[
+        ("wanted", &["library"]),
+        ("library", &["deeper"]),
+        ("deeper", &["wanted"]),
+    ];
+    has_versions(&world, needs).await;
+
+    let chosen = world
+        .contents
+        .choose_for_friends(ID, Place::Mod, "wanted", "Wanted")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        chosen_titles(&chosen),
+        ["Wanted", "Title of library", "Title of deeper"]
+    );
+}
+
+#[tokio::test]
+async fn what_the_server_or_friends_have_is_not_brought_along() {
+    let library = jar("library");
+    let known = [of(&library, "library", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    world.put("mods/library.jar", &library);
+    has_versions(&world, &[("wanted", &["library"])]).await;
+    // The list of the server notes what Modrinth knows the file as.
+    world.pack().await;
+
+    let chosen = world
+        .contents
+        .choose_for_friends(ID, Place::Mod, "wanted", "Wanted")
+        .await
+        .unwrap();
+
+    assert_eq!(chosen_titles(&chosen), ["Wanted"]);
+}
+
+#[tokio::test]
+async fn a_project_with_nothing_that_fits_is_not_chosen() {
+    let world = World::new(ServerKind::Fabric).await;
+    Mock::given(method("GET"))
+        .and(path("/v2/project/old/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&world.modrinth)
+        .await;
+
+    let chosen = world
+        .contents
+        .choose_for_friends(ID, Place::Mod, "old", "Old")
+        .await;
+
+    assert!(chosen.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn what_keeps_friends_out_of_a_server_is_read_from_its_settings() {
+    let world = World::new(ServerKind::Fabric).await;
+    let looked = || in_the_way(&world.server, "26.3");
+    // As the game begins: nothing of it, and the whitelist on.
+    assert_eq!(looked(), InTheWay::default());
+
+    world.put(
+        "server.properties",
+        b"white-list=false\nprevent-proxy-connections=TRUE\n",
+    );
+    world.put(
+        "config/voicechat/voicechat-server.properties",
+        b"voice_host=example.org\n",
+    );
+    let found = InTheWay {
+        open_to_all: true,
+        refuses_proxies: true,
+        voice_host: true,
+    };
+    assert_eq!(looked(), found);
+
+    world.put(
+        "server.properties",
+        b"white-list=true\nprevent-proxy-connections=false\n",
+    );
+    world.put(
+        "config/voicechat/voicechat-server.properties",
+        b"voice_host=\n",
+    );
+    assert_eq!(looked(), InTheWay::default());
+    // Where a plugin keeps its settings.
+    world.put(
+        "plugins/voicechat/voicechat-server.properties",
+        b"voice_host=10.0.0.1:24454\n",
+    );
+    assert!(looked().voice_host);
+}
+
+#[test]
+fn the_options_that_are_not_sent_are_named() {
+    assert!(options_not_sent("-XX:+UseG1GC  -XX:+UseZGC").is_empty());
+    let one = options_not_sent("-XX:+UseG1GC -javaagent:a.jar -XX:+UseZGC");
+    assert_eq!(one, ["-javaagent:a.jar"]);
+    // No more than the other side takes.
+    let many = vec!["-XX:+UseG1GC"; mcsm_link::MAX_OPTIONS + 1].join(" ");
+    assert_eq!(options_not_sent(&many), ["-XX:+UseG1GC"]);
 }

@@ -9,6 +9,7 @@
 mod backup;
 mod content;
 mod copy;
+pub(crate) mod friends;
 use copy::Waited;
 mod core_change;
 mod layout;
@@ -25,6 +26,7 @@ pub use backup::BackupDemo;
 pub(crate) use content::WorldPut;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
+pub use friends::FriendsDemo;
 pub use layout::HomeDemo;
 pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
 pub(crate) use packs::{CanPack, ServerPack};
@@ -114,6 +116,9 @@ pub enum Page {
     Schedule,
     /// How friends reach the server.
     Connection,
+    /// What the friends of the launcher get. Not opened before the launcher is
+    /// out.
+    Friends,
     AddServer,
     AppSettings,
     Home,
@@ -433,6 +438,8 @@ pub enum Question {
     CancelDownloads,
     /// So many friends are on, whom the end of the app cuts off. Yes ends it.
     Friends(usize),
+    /// A new invite link cuts off who came by the one before. Yes makes it.
+    NewLink,
     /// Servers of an earlier run that still run. Yes ends them.
     Orphans(Vec<Orphan>),
     /// The window was made small instead of closed, because there is no icon
@@ -600,6 +607,7 @@ pub struct AppModel {
     layout: layout::LayoutState,
     content: content::ContentState,
     people: people::PeopleState,
+    friends: friends::FriendsState,
     reach: reach::ReachState,
     rights: rights::RightsState,
     /// The downloads that failed for lack of rights and were tried again once
@@ -695,6 +703,7 @@ impl AppModel {
                 layout: layout::LayoutState::default(),
                 content: content::ContentState::default(),
                 people: people::PeopleState::default(),
+                friends: friends::FriendsState::default(),
                 reach: reach::ReachState::default(),
                 rights: rights::RightsState::default(),
                 mended: HashSet::new(),
@@ -708,6 +717,7 @@ impl AppModel {
     }
 
     fn start_up(&mut self, cx: &mut Context<Self>) {
+        self.watch_asked(cx);
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             backend.clean_leftovers().await;
@@ -813,6 +823,11 @@ impl AppModel {
     /// they say the same.
     pub fn question(&self) -> Option<(u64, &Question)> {
         let (number, question) = self.questions.front()?;
+        // The end of the app is not asked about while a new link is made.
+        let at_the_end = matches!(question, Question::Friends(_) | Question::CancelDownloads);
+        if at_the_end && self.friends.renewing() {
+            return None;
+        }
         Some((*number, question))
     }
 
@@ -1193,6 +1208,7 @@ impl AppModel {
         if self.page == Page::Backup {
             self.load_selected_backups(cx);
         }
+        self.refresh_asked(cx);
         cx.notify();
     }
 
@@ -1255,6 +1271,9 @@ impl AppModel {
     }
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Friends && !self.launcher_shown() {
+            return;
+        }
         if page != self.page && self.hold_back(Leave::Open(page), cx) {
             return;
         }
@@ -1278,6 +1297,9 @@ impl AppModel {
         if page == Page::Backup {
             self.load_selected_schedules(cx);
             self.load_selected_backups(cx);
+        }
+        if page == Page::Users {
+            self.refresh_asked(cx);
         }
         cx.notify();
     }
@@ -1513,6 +1535,11 @@ impl AppModel {
             Question::Friends(_) => {
                 if yes {
                     self.end_as_asked(cx);
+                }
+            }
+            Question::NewLink => {
+                if yes {
+                    self.renew_link(cx);
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
@@ -1845,13 +1872,14 @@ impl AppModel {
         self.leave(cx);
     }
 
-    /// Whether all that the user changed of the settings, the schedules and the
-    /// order of the servers is on the disk.
+    /// Whether all that the user changed of the settings, the schedules, the
+    /// order of the servers and what friends get is on the disk.
     fn written(&self) -> bool {
         self.unsaved.is_empty()
             && self.changes.is_empty()
             && self.layout.pending.is_empty()
             && !self.schedules_unsaved()
+            && self.friends.settled()
     }
 
     /// Ends the app, once that is decided, unless something has come up since
@@ -2162,6 +2190,7 @@ impl AppModel {
             self.load_selected_backups(cx);
         }
         self.update_live(cx);
+        self.refresh_asked(cx);
         cx.notify();
     }
 

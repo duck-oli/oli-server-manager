@@ -4,9 +4,12 @@
 //! `state\friends\<id>\`, named by their SHA-512. What a friend needs of a
 //! server as a whole is put together by [`crate::content::Contents::for_friends`].
 
+mod choose;
 mod link;
 mod pack;
+mod way;
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -16,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
 
-pub use link::{Asked, Keys, Noted};
-pub use pack::recommended_memory;
+pub use choose::loaders_for;
+pub use link::{Asked, Keys, Noted, Waited};
 pub(crate) use pack::{Listing, calls_server_only};
+pub use pack::{NotSent, Unsent, options_not_sent, recommended_memory};
+pub use way::{InTheWay, in_the_way};
 
 use crate::content::facts::facts_of;
 use crate::content::modrinth::Version;
@@ -188,11 +193,75 @@ impl Friends {
     /// friend could be sent.
     pub fn put(&self, id: &str, place: Place, own: Own) -> Result<Added> {
         let _editing = editing();
+        let (added, gone) = self.put_in(id, place, own)?;
+        self.drop_copies(id, &gone);
+        Ok(added)
+    }
+
+    /// [`Self::put`] that can be taken back with [`Self::unput`]: what it took the
+    /// place of is given too, and its copies are kept while the app runs.
+    pub fn put_over(&self, id: &str, place: Place, own: Own) -> Result<(Added, Vec<Added>)> {
+        let _editing = editing();
+        self.sweep_left(id);
+        self.put_in(id, place, own)
+    }
+
+    /// Takes back a [`Self::put_over`]: `added` goes and what it replaced is
+    /// there again.
+    pub fn unput(&self, id: &str, added: &Added, replaced: &[Added]) -> Result<()> {
+        self.unput_all(id, &[(added, replaced)])
+    }
+
+    /// Takes back several puts, the latest first, as one change: where the copy
+    /// of one that is to be brought back is gone, nothing is changed.
+    pub fn unput_all(&self, id: &str, puts: &[(&Added, &[Added])]) -> Result<()> {
+        let _editing = editing();
+        self.change(id, |chosen| {
+            let before = chosen.own.clone();
+            for (added, replaced) in puts.iter().rev() {
+                // Only the very file that was added: one put since stays.
+                chosen
+                    .own
+                    .retain(|one| (one.place, one.sha512) != (added.place, added.sha512));
+                for old in *replaced {
+                    put_among(chosen, old.clone());
+                }
+            }
+            let back = chosen.own.iter().filter(|one| !before.contains(one));
+            for one in back {
+                self.still_there(id, one)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// [`Self::take_out`] that can be taken back with [`Self::put_back`]: the copy
+    /// stays while the app runs.
+    pub fn set_aside(&self, id: &str, place: Place, name: &str) -> Result<Added> {
+        let _editing = editing();
+        self.sweep_left(id);
+        self.change(id, |chosen| {
+            let at = position(chosen, place, name)?;
+            Ok(chosen.own.remove(at))
+        })
+    }
+
+    /// Puts back what was set aside, unless the same thing was put in since.
+    pub fn put_back(&self, id: &str, gone: Added) -> Result<()> {
+        let _editing = editing();
+        self.still_there(id, &gone)?;
+        self.change(id, |chosen| {
+            put_among(chosen, gone);
+            Ok(())
+        })
+    }
+
+    fn put_in(&self, id: &str, place: Place, own: Own) -> Result<(Added, Vec<Added>)> {
         let added = match own {
             Own::File(file) => self.copied(id, place, &file)?,
             Own::Modrinth { title, version } => of_modrinth(place, title, &version)?,
         };
-        let (added, gone) = self.change(id, |chosen| {
+        self.change(id, |chosen| {
             let mut added = added;
             let (gone, mut stay): (Vec<Added>, Vec<Added>) = std::mem::take(&mut chosen.own)
                 .into_iter()
@@ -201,12 +270,46 @@ impl Friends {
                 added.must = old.must;
             }
             stay.push(added.clone());
-            stay.sort_by_cached_key(|one| (order(one.place), folded_name(&one.name)));
+            sort(&mut stay);
             chosen.own = stay;
             Ok((added, gone))
-        })?;
-        self.drop_copies(id, &gone);
-        Ok(added)
+        })
+    }
+
+    /// Fails if the copy of one that is to be brought back is gone: it is not
+    /// noted as there when it cannot be sent.
+    fn still_there(&self, id: &str, added: &Added) -> Result<()> {
+        let copy = self.copies(id).join(added.sha512.hex());
+        match matches!(added.from, AddedFrom::Host { .. }) && !copy.is_file() {
+            true => Err(failed(&copy, ErrorKind::NotFound.into())),
+            false => Ok(()),
+        }
+    }
+
+    /// Removes what an earlier run left, at the first change of a run that keeps
+    /// copies. Not later: what was taken out since can be brought back, also
+    /// while more is put in.
+    fn sweep_left(&self, id: &str) {
+        static SWEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+        let mut swept = SWEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if swept.insert(self.copies(id)) {
+            self.sweep_copies(id);
+        }
+    }
+
+    /// Removes the copies that nothing added has.
+    fn sweep_copies(&self, id: &str) {
+        let _writing = writing();
+        let (Ok(chosen), Ok(entries)) = (self.chosen(id), std::fs::read_dir(self.copies(id)))
+        else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let sha512 = entry.file_name().to_str().and_then(Sha512::from_hex);
+            if sha512.is_some_and(|sha512| chosen.own.iter().all(|one| one.sha512 != sha512)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Takes out the file of this name. [`Error::BadName`] if there is none.
@@ -220,11 +323,12 @@ impl Friends {
         Ok(())
     }
 
-    /// Says whether a friend's game may be without the file.
+    /// Says whether a friend's game may be without the file. A shader always
+    /// may.
     pub fn must(&self, id: &str, place: Place, name: &str, must: bool) -> Result<()> {
         self.change(id, |chosen| {
             let at = position(chosen, place, name)?;
-            chosen.own[at].must = must;
+            chosen.own[at].must = must && may_be_required(place);
             Ok(())
         })
     }
@@ -305,7 +409,12 @@ impl Friends {
     }
 
     pub(crate) fn chosen(&self, id: &str) -> Result<Chosen> {
-        Ok(read_json(&self.record(id)?)?.unwrap_or_default())
+        let mut chosen: Chosen = read_json(&self.record(id)?)?.unwrap_or_default();
+        // A shader is never required, whatever an earlier build wrote.
+        for one in &mut chosen.own {
+            one.must &= may_be_required(one.place);
+        }
+        Ok(chosen)
     }
 
     /// The id names a folder of copies too, which is removed with all in it:
@@ -380,11 +489,24 @@ impl Friends {
             number: facts.version,
             size: kept.size,
             sha512: kept.sha512,
-            must: must_at_first(place),
+            must: may_be_required(place),
             from,
             mod_id: facts.id,
         })
     }
+}
+
+/// Puts it in, unless the same thing is there already.
+fn put_among(chosen: &mut Chosen, added: Added) {
+    if !chosen.own.iter().any(|one| is_same_thing(one, &added)) {
+        chosen.own.push(added);
+        sort(&mut chosen.own);
+    }
+}
+
+/// The order in which they are listed.
+fn sort(own: &mut [Added]) {
+    own.sort_by_cached_key(|one| (order(one.place), folded_name(&one.name)));
 }
 
 fn of_modrinth(place: Place, title: String, version: &Version) -> Result<Added> {
@@ -412,7 +534,7 @@ fn of_modrinth(place: Place, title: String, version: &Version) -> Result<Added> 
         number: Some(version.number.clone()),
         size: file.size,
         sha512: file.sha512,
-        must: must_at_first(place),
+        must: may_be_required(place),
         from: AddedFrom::Modrinth {
             url: file.url.clone(),
             project: version.project.clone(),
@@ -505,7 +627,9 @@ fn check_name(place: Place, name: &str) -> Result<()> {
     }
 }
 
-fn must_at_first(place: Place) -> bool {
+/// Whether a friend's game can be made to have what goes into `place`: it can
+/// always be without a shader. Mods and resource packs are required at first.
+pub(crate) fn may_be_required(place: Place) -> bool {
     place != Place::Shader
 }
 
