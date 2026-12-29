@@ -42,7 +42,10 @@ const SECRETS: [&str; 7] = [
     "2535400000000",
 ];
 const ID: &str = "069a79f444e94726a5befca90e38aaf5";
-const DONE: &str = "로그인했습니다. 이 창을 닫아도 됩니다";
+/// What the page says once the browser brought an answer. Whether the sign-in comes of
+/// it is not known there yet.
+const DONE: &str = "런처로 돌아가세요";
+const WENT_WELL: &str = "로그인했습니다";
 
 /// Microsoft, Xbox and Minecraft on 127.0.0.1, and a folder for the account.
 struct Fake {
@@ -260,7 +263,7 @@ async fn it_signs_in_from_the_browser_to_the_game() {
 
     let page = shown.recv().await.unwrap();
     assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
-    assert!(page.contains(DONE), "{page}");
+    assert!(page.contains(DONE) && !page.contains(WENT_WELL), "{page}");
     assert!(!page.contains("//") && !page.contains("src="), "{page}");
 
     let address = address.unwrap();
@@ -847,6 +850,22 @@ async fn signing_out_leaves_nothing() {
     assert_eq!(fake.asked().await, [""; 0]);
 }
 
+#[tokio::test]
+async fn signing_out_removes_the_account_though_something_else_cannot_be_cleared() {
+    let fake = Fake::new().await;
+    let account = fake.signed_in().await;
+    // What is left of two writes that broke off. The first cannot be removed as a file.
+    let stuck = fake.file().with_file_name(".tmp1");
+    let loose = fake.file().with_file_name(".tmp2");
+    fs::create_dir(&stuck).unwrap();
+    fs::write(&loose, "left").unwrap();
+    account.sign_out().await.unwrap();
+    assert_eq!(account.player(), None);
+    assert_eq!(account.session().await.unwrap_err(), Out::NotSignedIn);
+    assert!(!fake.file().exists() && !loose.exists());
+    assert_eq!(fake.open().player(), None);
+}
+
 /// Signs in at a page that nobody answers, until it is ended. Gives where it is.
 async fn waiting(account: &Arc<Account>) -> (JoinHandle<Result<Player, Out>>, u16, String) {
     let (tell, mut opened) = unbounded_channel();
@@ -1014,10 +1033,12 @@ async fn a_file_with_a_second_name_is_refused() {
     let account = fake.open();
     assert_eq!(account.player(), None);
     assert_eq!(sign_in(&account).await, Err(Out::Broken));
-    assert_eq!(account.sign_out().await, Err(Out::Broken));
+    // Signing out takes the name it has here, and nothing is changed through it.
+    account.sign_out().await.unwrap();
+    assert!(!fake.file().exists());
     assert_eq!(fs::read(&other).unwrap(), before);
     fs::remove_file(&other).unwrap();
-    assert_eq!(fake.open().player(), Some(steve()));
+    assert_eq!(fake.open().player(), None);
 }
 
 #[tokio::test]

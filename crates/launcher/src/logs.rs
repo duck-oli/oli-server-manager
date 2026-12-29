@@ -45,13 +45,14 @@ pub fn read(ran: &Ran) -> String {
 /// The same for whose profile is `home`.
 fn read_under(ran: &Ran, home: Option<&str>) -> String {
     let (folder, token) = (&ran.folder, ran.token.as_ref());
+    let secret = token.map(Token::expose).unwrap_or_default();
     let mut text = String::new();
     if let (Some(report), Some(_)) = (&ran.report, token) {
-        text.push_str(&some_of(report, false).unwrap_or_default());
+        text.push_str(&some_of(report, false, secret).unwrap_or_default());
         text.push('\n');
     }
     let printed = folder.join("logs").join(OUTPUT);
-    text.push_str(&some_of(&printed, true).unwrap_or_default());
+    text.push_str(&some_of(&printed, true, secret).unwrap_or_default());
     let text = match token {
         Some(token) => text.replace(token.expose(), HIDDEN),
         None => text,
@@ -114,17 +115,39 @@ fn without_word(text: &str, word: &str) -> String {
     out
 }
 
-/// So much of a file, from its end or its beginning, by whole lines.
-fn some_of(path: &Path, end: bool) -> Option<String> {
+/// So much of a file, from its end or its beginning, by whole lines. It is never cut
+/// within `secret`: of half of one nothing would be found to take out.
+fn some_of(path: &Path, end: bool, secret: &str) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let skipped = end && length > MOST;
-    if skipped {
-        file.seek(SeekFrom::Start(length - MOST)).ok()?;
+    // So much more is read than is shown that a secret over the cut is there whole.
+    let over = secret.len() as u64;
+    let start = match end {
+        true => length.saturating_sub(MOST + over),
+        false => 0,
+    };
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
     }
     let mut bytes = Vec::new();
-    file.take(MOST).read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
+    file.take(MOST + over).read_to_end(&mut bytes).ok()?;
+    // Where a secret begins that lies over `cut`.
+    let secret = secret.as_bytes();
+    let over_cut = |cut: usize| {
+        let first = cut.saturating_sub(secret.len().saturating_sub(1));
+        (first..cut).find(|at| bytes[*at..].starts_with(secret))
+    };
+    let kept = if end {
+        let cut = (length - start).saturating_sub(MOST) as usize;
+        let cut = cut.min(bytes.len());
+        &bytes[over_cut(cut).unwrap_or(cut)..]
+    } else {
+        let cut = bytes.len().min(MOST as usize);
+        let whole = over_cut(cut).map_or(cut, |at| at + secret.len());
+        &bytes[..whole]
+    };
+    let text = String::from_utf8_lossy(kept);
     // What it begins with is the rest of a line.
     let text = match (skipped, text.split_once('\n')) {
         (true, Some((_, rest))) => rest,
@@ -341,6 +364,29 @@ mod tests {
         });
         assert!(shown.starts_with("a line\n") && shown.ends_with("the end"));
         assert!(shown.len() as u64 <= MOST);
+    }
+
+    #[test]
+    fn a_token_over_the_cut_of_what_is_shown_is_left_out_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let report = temp.path().join("crash.txt");
+        let ran = Ran {
+            folder: temp.path().into(),
+            report: Some(report.clone()),
+            token: Some(token()),
+            ..Ran::default()
+        };
+        // A report is shown from its beginning: the token lies over the end of that.
+        let most = MOST as usize;
+        let text = format!("{}SECRET-0123 and on", "a".repeat(most - 5));
+        fs::write(&report, text).unwrap();
+        // What was printed is shown from its end: it lies over the beginning of that.
+        let text = format!("before\nSECRET-0123{}", "b".repeat(most - 5));
+        fs::write(temp.path().join("logs").join(OUTPUT), text).unwrap();
+        let shown = read(&ran);
+        assert!(!shown.contains("SECR") && !shown.contains("0123"));
+        assert!(shown.starts_with("aaa") && shown.ends_with("bbb"));
     }
 
     #[test]
