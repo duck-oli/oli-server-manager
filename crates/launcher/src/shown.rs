@@ -292,6 +292,8 @@ pub struct Shown {
     pub set_aside: bool,
     /// A window lies over the page. Only the app itself knows.
     pub covered: bool,
+    /// Something is typed that is not kept yet. Only the app itself knows.
+    pub typed: bool,
     /// This PC is on no net.
     pub offline: bool,
     pub player: Option<Player>,
@@ -326,6 +328,7 @@ impl Default for Shown {
             links: HashMap::new(),
             set_aside: false,
             covered: false,
+            typed: false,
             offline: false,
             player: None,
             login: Login::Out(None),

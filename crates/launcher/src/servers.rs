@@ -19,7 +19,7 @@ use crate::{Error, Result, paths::Paths};
 pub const MAX_MANAGERS: usize = 50;
 /// The longest the file can be: every manager with every server it may tell of.
 const MAX_FILE: u64 = 16 << 20;
-const FILE: &str = "servers.json";
+pub(crate) const FILE: &str = "servers.json";
 /// The shape of the file.
 const SHAPE: u32 = 1;
 

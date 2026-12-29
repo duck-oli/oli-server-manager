@@ -1540,6 +1540,8 @@ impl Inner {
             return Ok(self.instead(id, listed, &now)?.unwrap_or(None));
         }
         let game = game.map_err(|error| why(&error, Bytes::default()))?;
+        // It writes over the record of the one before.
+        lock(&self.state).last_games.remove(id);
         drop(turn);
         lock(&self.choices).played(id);
         self.save();
@@ -1661,9 +1663,6 @@ impl Inner {
             return false;
         }
         job.starts = true;
-        let id = job.id.clone();
-        // It writes over the record of the one before.
-        state.last_games.remove(&id);
         self.change(|shown| {
             if let Some(doing) = &mut shown.doing {
                 doing.by_door = by_door;

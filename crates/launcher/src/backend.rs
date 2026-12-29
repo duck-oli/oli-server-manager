@@ -36,7 +36,7 @@ use crate::{
 /// what the first attempt may take.
 const CONNECTING: Duration = Duration::from_secs(10);
 /// The key of this PC in the folder of state: the manager knows the friend by it.
-const KEY: &str = "key";
+pub(crate) const KEY: &str = "key";
 /// How long leave of the managers is waited for at the end.
 const LEAVE: Duration = Duration::from_secs(2);
 /// Of that, what is left for the endpoint however long a watcher holds on.

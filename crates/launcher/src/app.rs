@@ -201,9 +201,13 @@ impl Launcher {
         &self.page
     }
 
-    /// Whether a window lies over the page, for which an update waits.
+    /// Notes what of the page an update waits for: whether a window lies over it, and
+    /// whether something typed on it is not kept yet.
     pub(crate) fn cover(&mut self, covered: bool, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.shown.covered, covered) != covered {
+        let now = (covered, self.types());
+        let before = (self.shown.covered, self.shown.typed);
+        (self.shown.covered, self.shown.typed) = now;
+        if before != now {
             cx.notify();
         }
     }
@@ -235,7 +239,7 @@ impl Launcher {
             self.keep_draft();
         }
         let before = std::mem::replace(&mut self.shown, now);
-        self.shown.covered = before.covered;
+        (self.shown.covered, self.shown.typed) = (before.covered, before.typed);
         let notices = self.shown.notices.clone();
         let followed = self.followed;
         for notice in notices.iter().filter(|one| one.number > followed) {

@@ -17,6 +17,9 @@ use mcsm_core::packs::{Inside, PackFile, for_players, unpack_for_players};
 use mcsm_core::store::read_up_to;
 use mcsm_link::{Modpack, Place, Source};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
+};
 
 use super::check::{Wanted, folder_of};
 use super::look::{Entry, Gone, Lay, Listing, Looked, Over, hash_of, look, mod_id};
@@ -83,15 +86,46 @@ fn is_only_read(at: &str) -> bool {
     })
 }
 
-/// Whether the file of the store can be in this folder under a second name. The
+/// Tries whether the file of the store can be in this folder under a second name. The
 /// drives are asked: by their letters it cannot be told.
-fn links_go(file: &Path, folder: &Path) -> bool {
+fn links_go(file: &Path, folder: &Path) -> std::io::Result<()> {
     count(Does::Links, folder);
     let mut probe = tempfile::Builder::new();
     let linked = probe
         .prefix(".link-")
         .make_in(folder, |name| std::fs::hard_link(file, name));
-    linked.is_ok()
+    linked.map(drop)
+}
+
+/// Whether no file goes from the one drive to the other by a link, as this says of one:
+/// they are two, or the drive has no links. Anything else, as that a file has all the
+/// names it can have, is of that file alone.
+fn is_of_drives(error: &std::io::Error) -> bool {
+    let codes = [
+        ERROR_NOT_SAME_DEVICE,
+        ERROR_NOT_SUPPORTED,
+        // What a drive with FAT says.
+        ERROR_INVALID_FUNCTION,
+    ];
+    let code = error.raw_os_error();
+    code.is_some_and(|code| codes.contains(&(code as u32)))
+}
+
+/// The room that these files of the store take in this folder, as no link goes there.
+fn unlinked(files: impl Iterator<Item = (PathBuf, u64)>, folder: &Path) -> u64 {
+    // One store is on one drive: what a file of it says of the drives holds for all.
+    let mut all_go: Option<bool> = None;
+    let unlinked = files.filter(|(file, _)| {
+        let goes = all_go.unwrap_or_else(|| {
+            let tried = links_go(file, folder);
+            if tried.as_ref().err().is_none_or(is_of_drives) {
+                all_go = Some(tried.is_ok());
+            }
+            tried.is_ok()
+        });
+        !goes
+    });
+    unlinked.map(|(_, size)| size).sum()
 }
 
 /// Reads what the modpack has for a player's game beside the files of the list.
@@ -635,20 +669,8 @@ pub(super) fn lay(
     let only_read = only_read
         .into_iter()
         .map(|one| (store::path(store, &one.sha512), one.size));
-    // One store is on one drive: what holds for a file of it holds for all. A file
-    // that is not there says nothing of the drives.
-    let mut go: Option<bool> = None;
-    let unlinked = listed.chain(only_read).filter(|(file, _)| {
-        let goes = go.unwrap_or_else(|| links_go(file, root));
-        if goes || file.exists() {
-            go = Some(goes);
-        }
-        !goes
-    });
-    let copied: u64 = unlinked
-        .map(|(_, size)| size)
-        .chain(others.iter().map(|one| one.size))
-        .sum();
+    let others: u64 = others.iter().map(|one| one.size).sum();
+    let copied = others.saturating_add(unlinked(listed.chain(only_read), root));
     // A mod that is turned off or on is there twice until all is exchanged.
     let turned = off.iter().chain(&on).map(|turn| {
         let found = std::fs::symlink_metadata(path_of(root, &turn.there));
@@ -825,5 +847,46 @@ mod tests {
         for at in ["ResourcePacks/a.zip", "SHADERPACKS/a.zip", "Mods/a.jar"] {
             assert!(is_only_read(at), "{at}");
         }
+    }
+
+    #[test]
+    fn only_what_is_said_of_the_drives_holds_for_every_file() {
+        // ERROR_FILE_NOT_FOUND, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and
+        // ERROR_TOO_MANY_LINKS are of the file.
+        for (code, is_of) in [
+            (17, true),
+            (50, true),
+            (1, true),
+            (2, false),
+            (5, false),
+            (32, false),
+            (1142, false),
+        ] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert_eq!(is_of_drives(&error), is_of, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_has_all_its_links_is_the_only_one_that_takes_room() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            folder
+        };
+        let (store, links, game) = (folder("store"), folder("links"), folder("game"));
+        let files = ["full", "other", "third"].map(|name| store.join(name));
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        // Windows gives a file 1024 names.
+        let mut names = 0..2000;
+        let more = |name: i32| std::fs::hard_link(&files[0], links.join(name.to_string()));
+        assert!(names.any(|name| more(name).is_err()), "it never has enough");
+
+        let sizes = [1, 10, 100];
+        assert_eq!(unlinked(files.into_iter().zip(sizes), &game), 1);
+        assert_eq!(std::fs::read_dir(&game).unwrap().count(), 0);
     }
 }

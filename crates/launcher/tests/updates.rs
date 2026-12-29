@@ -763,6 +763,10 @@ fn options_that_are_typed_hold_the_update(cx: &mut TestAppContext) {
     let demo = Arc::new(Demo::new("set"));
     let desktop = Rc::new(NoDesktop { goes_on: false });
     let window = launch_over(cx, demo, desktop, updater, Came::of(std::iter::empty()));
+    window.demo.change(|shown| {
+        shown.managers[0].reach = Reach::Outdated(mcsm_link::Who::Launcher);
+        shown.update = Update::Fetched("1.2.0".into());
+    });
     let server = window.a_server();
     cx.update(|cx| {
         window.launcher.update(cx, |launcher, cx| {
@@ -784,6 +788,19 @@ fn options_that_are_typed_hold_the_update(cx: &mut TestAppContext) {
 
     window.wait(cx, 10);
     assert!(!window.quits(cx));
+    // It says so in place of that it ends in a moment, and can be called off.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (text, is_there) in [
+            ("입력한 내용이 저장되면 업데이트합니다", true),
+            ("취소", true),
+            ("곧 런처가 다시 켜집니다", false),
+        ] {
+            let found = window.try_find_by_label(text).is_some();
+            assert_eq!(found, is_there, "{text}");
+        }
+    })
+    .unwrap();
 
     // Once it is taken, the update goes on.
     cx.update_window(handle, |_, window, cx| window.press("enter", cx))

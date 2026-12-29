@@ -1843,6 +1843,32 @@ async fn a_game_that_is_not_offered_any_more_does_not_run_and_is_not_noted() {
     assert_eq!(running.ended().await, Ended::Fine);
 }
 
+/// The friend may still want to send it.
+#[tokio::test]
+async fn what_the_game_before_has_printed_stays_until_the_next_one_runs() {
+    let mut world = World::with(&["26.4.1"]);
+    let launch = world.launch("26.4.1");
+    world.orders("args\nexit=0");
+    let mut ready = world.ready(&launch).await.unwrap();
+    let output = world.game().join("logs/oli-launcher.log");
+    let before = "why the one before broke\n".repeat(1000);
+    world.put(output.clone(), &before);
+    ready.only_if(Arc::new(|| false));
+    let start = world.start();
+
+    let refused = start.start(&ready, &session()).await.err();
+
+    assert!(matches!(refused, Some(Error::NoOffer)), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), before);
+
+    // Nothing of it is left under what the next one prints.
+    ready.only_if(Arc::new(|| true));
+    let mut running = start.start(&ready, &session()).await.unwrap();
+    assert_eq!(running.ended().await, Ended::Fine);
+    let printed = std::fs::read_to_string(&output).unwrap();
+    assert!(!printed.contains("the one before"), "{printed}");
+}
+
 #[tokio::test]
 async fn a_number_that_another_process_has_by_now_is_not_the_game() {
     let world = World::with(&[]);
