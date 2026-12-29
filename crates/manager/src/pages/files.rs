@@ -275,6 +275,11 @@ impl FilesPage {
         if appeared || other || changed {
             self.refresh(window, cx);
         }
+        // A name whose search was broken off, as behind the card of a server
+        // that could not be read, is asked again.
+        if appeared {
+            self.look_for_unanswered(window, cx);
+        }
         self.go_where_asked(window, cx);
         self.show_kept_asked(window, cx);
         cx.notify();
@@ -678,6 +683,17 @@ impl FilesPage {
         self.focus.focus(window, cx);
         self.refresh(window, cx);
         cx.notify();
+    }
+
+    fn look_for_unanswered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let query = search.input.read(cx).value();
+        let query = query.trim();
+        if !query.is_empty() && search.answered.as_deref() != Some(query) {
+            self.look_for(window, cx);
+        }
     }
 
     /// The name in the field changed: it is looked for once typing rests.

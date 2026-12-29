@@ -915,14 +915,10 @@ impl Shell {
                 .on_click(move |_, _, cx| {
                     to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
                 });
-            return main.child(came(
-                arrived,
-                crate::pages::nothing_yet(
-                    "empty",
-                    "아직 서버가 없습니다",
-                    [add.into_any_element()],
-                ),
-            ));
+            let words = "아직 서버가 없습니다";
+            let empty = crate::pages::nothing_yet("empty", words, [add.into_any_element()]);
+            // As high as the page, for its words to stand in the middle of it.
+            return main.child(came(arrived, empty).flex_1().min_h_0());
         }
         if let Some(name) = going {
             return main.child(self.header(name.into(), cx)).child(came(
