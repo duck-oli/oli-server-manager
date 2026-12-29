@@ -4,13 +4,15 @@
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, component::input::InputEvent, div,
+    ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    component::input::InputEvent, div,
 };
 use mcsm_core::reach::{OwnPort, PortKey, Proto, firewall::Asked, split_domain};
 use mcsm_ui::{
-    BtnStyle, InputState, Surface, dialog, segmented, text_input,
+    BtnStyle, InputState, Surface, dialog, keyboard_scroll, segmented, text_input,
     tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
 };
 
 use super::{ConnectionPage, ports::proto_name};
@@ -25,11 +27,11 @@ const WRONG_NUMBER: &str = "1~65535 사이 번호를 적으세요";
 const LONG_NAME: &str = "이름은 40자까지 적을 수 있습니다";
 /// The longest name a port of the user's can have.
 const LONGEST_NAME: usize = 40;
-const STEPS: [&str; 4] = [
+/// The steps before the last, which names the button of the address card.
+const STEPS: [&str; 3] = [
     "[공유기 설정 열기]를 눌러 로그인합니다.",
     "\"포트포워딩\" 메뉴를 찾습니다.",
     "아래 내용대로 추가합니다.",
-    "저장한 뒤 여기서 [확인]을 누릅니다.",
 ];
 const BEHIND: &str = "공유기의 인터넷 주소(WAN)가 위 주소와 다르면 통신사나 다른 공유기가 하나 \
                       더 있는 것입니다. 이때는 포트를 열어도 접속되지 않습니다.";
@@ -364,37 +366,79 @@ impl ConnectionPage {
                 )
             })
             .collect();
+        let server_port = connection.ports.first().map_or(25565, |port| port.number);
+        // What that button is called by now.
+        let check = match connection.kept.checked(server_port) {
+            Some(_) => "다시 확인",
+            None => "확인",
+        };
+        let last = format!("저장한 뒤 여기서 [{check}]을 누릅니다.");
         // Where it was tried more than twice, the router may not be the only one.
         let behind = connection.kept.fails > 2;
         let gateway = connection.gateway;
+        // A long table scrolls; the steps and the buttons stay.
+        let (scroll, focus) = (ScrollHandle::new(), cx.focus_handle());
         let guide = dialog("공유기에서 포트 열기")
             .cancel_label("닫기")
-            .body(move |_, _| {
+            .body(move |window, _| {
+                let rows = ports.iter().enumerate().map(|(ix, (name, number, proto))| {
+                    guide_row(ix, name, number.clone(), proto, &address)
+                });
+                // What the window has room for beside all the rest.
+                let rest = match behind {
+                    true => size::GUIDE_REST + size::GUIDE_BEHIND,
+                    false => size::GUIDE_REST,
+                };
+                let room = (window.viewport_size().height - rest).max(size::GUIDE_TABLE);
+                let rows = div()
+                    .id("reach-guide-table")
+                    .test_support()
+                    .max_h(room)
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(rows);
+                let rows = keyboard_scroll(
+                    // The bar stands at the right of the lines.
+                    rows.pr(size::BAR_ROOM),
+                    "공유기에서 열 포트",
+                    radius::CONTROL,
+                    &scroll,
+                    &focus,
+                    window,
+                );
+                let head = div()
+                    .flex()
+                    .flex_none()
+                    .gap(size::GUIDE_CELL_GAP)
+                    .pr(size::BAR_ROOM)
+                    .text_color(color::DIM)
+                    .py(size::GUIDE_CELL_PAD)
+                    .child(div().flex_1().child("이름"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(size::GUIDE_NUMBER)
+                            .child("포트(안, 밖 같게)"),
+                    )
+                    .child(div().flex_none().w(size::GUIDE_PROTO).child("종류"))
+                    .child(div().flex_none().w(size::GUIDE_ADDRESS).child("PC 주소"));
                 let table = div()
                     .flex()
                     .flex_col()
                     .text(text::CAPTION)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(size::GUIDE_CELL_GAP)
-                            .text_color(color::DIM)
-                            .py(size::GUIDE_CELL_PAD)
-                            .child(div().flex_1().child("이름"))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(size::GUIDE_NUMBER)
-                                    .child("포트(안, 밖 같게)"),
-                            )
-                            .child(div().flex_none().w(size::GUIDE_PROTO).child("종류"))
-                            .child(div().flex_none().w(size::GUIDE_ADDRESS).child("PC 주소")),
-                    )
-                    .children(ports.iter().enumerate().map(|(ix, (name, number, proto))| {
-                        guide_row(ix, name, number.clone(), proto, &address)
-                    }));
+                    .child(head)
+                    .child(with_scrollbar(
+                        rows,
+                        "reach-guide-bar",
+                        &scroll,
+                        Pixels::ZERO,
+                    ));
                 let mut table = Some(table);
-                let steps = STEPS.iter().enumerate().map(|(ix, step)| {
+                let steps = STEPS.map(SharedString::from).into_iter();
+                let steps = steps.chain([SharedString::from(last.clone())]);
+                let steps = steps.enumerate().map(|(ix, step)| {
                     div()
                         .flex()
                         .gap(size::GUIDE_STEP_GAP)
@@ -414,7 +458,7 @@ impl ConnectionPage {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(line(("reach-step", ix), *step))
+                                .child(line(("reach-step", ix), step))
                                 // Below the third step is what to add.
                                 .children(if ix == 2 { table.take() } else { None }),
                         )

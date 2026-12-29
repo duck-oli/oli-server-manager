@@ -677,7 +677,8 @@ impl ContentPage {
                 .model
                 .update(cx, |model, _| model.take_forget_wanted(&server))
         {
-            self.ask_forget(server.clone(), window, cx);
+            // The files are others now: older ones are told of again.
+            self.ask_forget(server.clone(), true, window, cx);
         }
         let wanted = self.model.read(cx).has_update_wanted(&server);
         if wanted
@@ -817,10 +818,19 @@ impl ContentPage {
         let model = self.model.clone();
         dialog(title)
             .body(move |_, _| {
-                div().text_color(color::DIM).child(line(
-                    "pack-lost",
-                    "업데이트한 뒤 플레이한 내용이 사라집니다. 지금 상태는 먼저 백업합니다.",
-                ))
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .child(warning(
+                        "pack-lost",
+                        "업데이트한 뒤 플레이한 내용이 사라집니다.",
+                    ))
+                    .child(
+                        div()
+                            .text_color(color::DIM)
+                            .child(line("pack-first", "지금 상태는 먼저 백업합니다.")),
+                    )
             })
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
@@ -1021,7 +1031,9 @@ impl ContentPage {
                     let (page, server) = (page.clone(), server.clone());
                     // Once this window has gone.
                     window.defer(cx, move |window, cx| {
-                        let _ = page.update(cx, |page, cx| page.ask_forget(server, window, cx));
+                        let _ = page.update(cx, |page, cx| {
+                            page.ask_forget(server, !all, window, cx);
+                        });
                     });
                     true
                 },
@@ -1031,12 +1043,21 @@ impl ContentPage {
     }
 
     /// Asks before every kept file goes to the Recycle Bin, and says how many.
-    fn ask_forget(&mut self, server: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// `from_last` is asked from the files of the last update alone: that older
+    /// ones go too is then said, with the way to see them all.
+    fn ask_forget(
+        &mut self,
+        server: String,
+        from_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pack) = self.model.read(cx).server_pack(&server) else {
             return;
         };
         // What is asked about is what goes: others are asked about anew.
         let asked = pack.kept.clone();
+        let older = from_last && asked.iter().any(|name| !pack.kept_last.contains(name));
         let count = asked.len();
         if count == 0 {
             return;
@@ -1052,7 +1073,30 @@ impl ContentPage {
             ("휴지통으로 보내기".into(), !busy)
         };
         let model = self.model.clone();
-        dialog(format!("보관한 내 파일 {count}개를 휴지통으로 보낼까요?"))
+        let mut question = dialog(format!("보관한 내 파일 {count}개를 휴지통으로 보낼까요?"));
+        if older {
+            let page = cx.entity().downgrade();
+            question = question
+                .body(|_, _| {
+                    div().text_color(color::DIM).child(line(
+                        "pack-older-kept",
+                        "이전 업데이트에서 보관한 파일도 함께 보냅니다.",
+                    ))
+                })
+                .aside(
+                    "지울 파일 보기",
+                    BtnStyle::Secondary,
+                    move |window, cx| {
+                        let page = page.clone();
+                        // Once this window has gone.
+                        window.defer(cx, move |window, cx| {
+                            let _ = page.update(cx, |page, cx| page.show_kept(true, window, cx));
+                        });
+                        true
+                    },
+                );
+        }
+        question
             .live_action(label, BtnStyle::Danger, move |_, cx| {
                 model.update(cx, |model, cx| {
                     model.forget_kept(&server, asked.clone(), cx)

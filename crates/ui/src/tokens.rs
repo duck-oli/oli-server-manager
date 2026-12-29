@@ -480,6 +480,10 @@ pub mod size {
     pub const TOAST_PAD_Y: Pixels = px(8.);
     pub const TOAST_PAD_X: Pixels = px(16.);
     pub const TOAST_GAP: Pixels = px(14.);
+    /// What a page leaves free at its bottom while a notice is up: the notice
+    /// is 44 high and stands `TOAST_BOTTOM` above the window's edge, the page
+    /// ends `PAGE_PAD_BOTTOM` above it, and 8 stay between them.
+    pub const TOAST_ROOM: Pixels = px(26. + 44. + 8. - 24.);
     pub const TOOLTIP_PAD_X: Pixels = px(8.);
     pub const TOOLTIP_PAD_Y: Pixels = px(4.);
 
@@ -620,6 +624,12 @@ pub mod size {
     pub const GUIDE_PROTO: Pixels = px(28.);
     pub const GUIDE_NUMBER: Pixels = px(84.);
     pub const GUIDE_ADDRESS: Pixels = px(92.);
+    /// The least of the table's lines that stays seen where it has to scroll.
+    pub const GUIDE_TABLE: Pixels = px(72.);
+    /// The height of the guide beside the lines of its table, with the window's
+    /// room around it, and what the words about a second router add.
+    pub const GUIDE_REST: Pixels = px(378.);
+    pub const GUIDE_BEHIND: Pixels = px(48.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
 

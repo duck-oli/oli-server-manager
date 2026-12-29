@@ -601,10 +601,9 @@ fn the_way_back_says_what_is_lost(cx: &mut TestAppContext) {
     run.click(cx, "모드팩 메뉴");
     run.click(cx, "1.8.4로 되돌리기");
     assert!(run.shows(cx, "1.8.4로 되돌릴까요?"));
-    assert!(run.shows(
-        cx,
-        "업데이트한 뒤 플레이한 내용이 사라집니다. 지금 상태는 먼저 백업합니다."
-    ));
+    // What is lost has a line of its own, which is written as a warning.
+    assert!(run.has(cx, "업데이트한 뒤 플레이한 내용이 사라집니다."));
+    assert!(run.has(cx, "지금 상태는 먼저 백업합니다."));
     run.answer(cx, "취소");
     assert!(run.backend.pack_undos().is_empty());
 
@@ -1443,6 +1442,23 @@ fn downloaded(cx: &mut TestAppContext) -> Run {
 }
 
 #[gpui_kit::test]
+fn the_source_switch_is_at_the_end_of_the_head_and_stays_there(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let place = |cx: &mut TestAppContext, name: &'static str| {
+        run.step(cx, |window, _| window.find_by_label(name).bounds())
+    };
+    let before = ["Modrinth", "CurseForge"].map(|name| place(cx, name));
+    // In the row of the ways of adding, after the way to a file.
+    assert_eq!(before[1].center().y, place(cx, "새로 만들기").center().y);
+    assert!(place(cx, "파일로 만들기").right() < before[0].left());
+    for chosen in ["CurseForge", "Modrinth"] {
+        run.click(cx, chosen);
+        let now = ["Modrinth", "CurseForge"].map(|name| place(cx, name));
+        assert_eq!(now, before, "{chosen}");
+    }
+}
+
+#[gpui_kit::test]
 fn curseforge_has_only_the_way_to_its_modpacks(cx: &mut TestAppContext) {
     let run = finding(cx, DemoBackend::pack_mockup());
     assert!(run.has(cx, "모드팩 이름으로 찾기"));
@@ -1597,8 +1613,9 @@ fn a_pack_from_curseforge_is_chosen_with_the_keyboard_alone(cx: &mut TestAppCont
     let run = finding(cx, DemoBackend::pack_mockup());
     run.tab_to(cx, "Modrinth");
     run.press(cx, "right");
-    // The switch moved with the search box gone: the focus is on what is next.
-    assert!(run.focused(cx, "CurseForge 열기"));
+    // The switch stays where it is, and the focus with it.
+    assert!(run.focused(cx, "CurseForge"));
+    run.tab_to(cx, "CurseForge 열기");
     run.press(cx, "enter");
     assert_eq!(cx.opened_url().as_deref(), Some(PACKS_PAGE));
     run.backend.set_came(vec![server_pack()]);
@@ -1770,4 +1787,48 @@ fn the_rows_of_a_pack_stay_while_another_version_of_it_is_read(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(form(cx), stands);
     assert!(!run.disabled(cx, "서버 만들기"));
+}
+
+const EARLIER: &str = "이전 업데이트에서 보관한 파일도 함께 보냅니다.";
+
+#[gpui_kit::test]
+fn the_question_from_the_last_update_tells_of_older_files_and_shows_them(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+
+    run.click(cx, "바뀐 설정 파일 보기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.has(cx, EARLIER));
+    run.answer(cx, "지울 파일 보기");
+    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    assert!(!forgot(&run.backend));
+
+    // From the list of all of them nothing more is to be told.
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(!run.has(cx, EARLIER));
+    assert!(!run.has(cx, "지울 파일 보기"));
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(forgot(&run.backend));
+}
+
+#[gpui_kit::test]
+fn the_question_tells_of_nothing_older_where_there_is_nothing(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    run.click(cx, "바뀐 설정 파일 보기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 1개를 휴지통으로 보낼까요?"));
+    assert!(!run.has(cx, EARLIER));
+    assert!(!run.has(cx, "지울 파일 보기"));
+}
+
+#[gpui_kit::test]
+fn the_name_of_a_pack_that_was_found_opens_its_page_and_chooses_nothing(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon Modrinth에서 보기");
+    let page = cx.opened_url().unwrap_or_default();
+    assert!(page.starts_with("https://modrinth.com/modpack/"), "{page}");
+    assert!(!run.has(cx, "목록으로"), "nothing was chosen");
 }

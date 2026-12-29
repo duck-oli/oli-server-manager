@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, Image, ImageFormat,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Image, ImageFormat,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
     Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, Task, TestSupportExt as _, UniformListScrollHandle, Window, base::Button,
@@ -19,7 +19,8 @@ use mcsm_core::{
     content::modrinth::{Found, Query},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, button, card, focus_mark_within, icon, spinner,
+    BtnStyle, IconName, InputState, button, card, focus_mark, focus_mark_within, icon, keyed_focus,
+    reveal, spinner,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_scrollbar,
 };
@@ -38,6 +39,15 @@ const AGAIN_AFTER: Duration = Duration::from_secs(3);
 const PAGE: u32 = 20;
 /// How many pictures are fetched at once.
 const PICTURES: usize = 4;
+
+/// Where Modrinth shows the project of this slug, of which `section` is the
+/// sort, as "plugin". A slug is told by a server on the internet: only one that
+/// is nothing but a name becomes an address.
+pub(crate) fn modrinth_page(section: &str, slug: &str) -> Option<String> {
+    let plain = |letter: char| letter.is_ascii_alphanumeric() || "-_".contains(letter);
+    (!slug.is_empty() && slug.chars().all(plain))
+        .then(|| format!("https://modrinth.com/{section}/{slug}"))
+}
 
 /// What a result is pressed for, and what it says while and after.
 pub(crate) struct Words {
@@ -67,6 +77,8 @@ pub(crate) struct Marks {
 pub(crate) struct Results {
     backend: Rc<dyn Backend>,
     words: Words,
+    /// Of Modrinth's pages: what sort of thing is found.
+    section: &'static str,
     /// The categories that are shown, by Modrinth's name and as each is called.
     tags: &'static [(&'static str, &'static str)],
     lead: Option<Lead>,
@@ -81,6 +93,9 @@ pub(crate) struct Results {
     /// dropped.
     asked: u64,
     asking: bool,
+    /// Another search is under way: what is listed is of the one before, and
+    /// cannot be chosen.
+    renewing: bool,
     failed: bool,
     marks: Marks,
     /// The result the keyboard stands at.
@@ -108,6 +123,7 @@ impl Results {
         backend: Rc<dyn Backend>,
         words: Words,
         tags: &'static [(&'static str, &'static str)],
+        section: &'static str,
         cx: &mut Context<Self>,
     ) -> Self {
         // What was made of the pictures for drawing them goes with them.
@@ -120,6 +136,7 @@ impl Results {
         Results {
             backend,
             words,
+            section,
             tags,
             lead: None,
             search_box: None,
@@ -129,6 +146,7 @@ impl Results {
             passed: 0,
             asked: 0,
             asking: false,
+            renewing: false,
             failed: false,
             marks: Marks::default(),
             cursor: 0,
@@ -153,8 +171,9 @@ impl Results {
         self.query.as_ref()
     }
 
+    /// Of the search that is listed: none while another is under way.
     pub(crate) fn total(&self) -> Option<u32> {
-        self.total
+        self.total.filter(|_| !self.renewing)
     }
 
     pub(crate) fn mark(&mut self, marks: Marks, cx: &mut Context<Self>) {
@@ -172,6 +191,7 @@ impl Results {
     /// Another search. What the last one found stays until this is answered.
     pub(crate) fn search(&mut self, query: Query, cx: &mut Context<Self>) {
         self.query = Some(query);
+        self.renewing = true;
         // Nothing more is fetched of what is passed by.
         self.pictures.wanted.clear();
         self.pictures.fetching.clear();
@@ -205,6 +225,7 @@ impl Results {
                     return;
                 }
                 results.asking = false;
+                results.renewing = false;
                 match answer {
                     Ok(page) => results.take(offset, page.hits, page.total, cx),
                     Err(error) => {
@@ -311,7 +332,8 @@ impl Results {
         let Some(hit) = self.hits.get(ix) else {
             return;
         };
-        if !self.marks.busy && !self.marks.held.contains(&hit.project) {
+        let locked = self.marks.busy || self.renewing;
+        if !locked && !self.marks.held.contains(&hit.project) {
             cx.emit(Pressed(hit.clone()));
         }
     }
@@ -382,11 +404,42 @@ impl Results {
             .name(format!("{title} {}", words.add))
             .when_some(words.icon, |button, icon| button.icon(icon))
             .compact()
-            .disabled(self.marks.busy)
+            .disabled(self.marks.busy || self.renewing)
             .tab_stop(ix == self.cursor)
             .on_click(move |_, _, cx| {
                 let _ = results.update(cx, |results, cx| results.press(ix, cx));
             })
+            .into_any_element()
+    }
+
+    /// The name of a result, which opens its page where it has one.
+    fn name(&self, hit: &Found, cursor: bool, window: &mut Window, cx: &mut App) -> AnyElement {
+        let words = div().min_w_0().truncate().child(hit.title.clone());
+        let Some(page) = modrinth_page(self.section, &hit.slug) else {
+            return div()
+                .min_w_0()
+                .text(style::HEADING)
+                .child(words)
+                .into_any_element();
+        };
+        let id = SharedString::from(format!("found-page-{}", hit.project));
+        let focus = keyed_focus(&id.clone().into(), window, cx);
+        Button::new(id)
+            .track_focus(&focus)
+            .role(Role::Link)
+            .accessibility_label(format!("{} Modrinth에서 보기", hit.title))
+            .tab_stop(cursor)
+            .relative()
+            .flex()
+            .min_w_0()
+            .rounded(radius::BADGE)
+            .cursor_pointer()
+            .text(style::HEADING)
+            .text_color(color::BAR_2)
+            .hover(|name| name.underline())
+            .child(words)
+            .children(focus_mark(&focus, radius::BADGE, window))
+            .on_click(move |_, _, cx| cx.open_url(&page))
             .into_any_element()
     }
 
@@ -461,13 +514,7 @@ impl Results {
                     .gap(size::FOUND_TAG_GAP)
                     .min_w_0()
                     .whitespace_nowrap()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text(style::HEADING)
-                            .child(hit.title.clone()),
-                    )
+                    .child(self.name(&hit, cursor, window, cx))
                     .child(
                         div()
                             .min_w_0()
@@ -586,6 +633,36 @@ impl Results {
     }
 }
 
+impl Results {
+    /// Says that more is being fetched, or that another search is under way.
+    fn asked_line(&self) -> impl IntoElement + use<> {
+        let words = self
+            .asking
+            .then_some(match self.renewing || self.hits.is_empty() {
+                true => "찾는 중",
+                false => "더 가져오는 중",
+            });
+        reveal("found-asking", words, |words, _, _| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(size::CHIP_GAP)
+                .pt(size::FOUND_BETWEEN)
+                .text_color(color::DIM)
+                .child(spinner())
+                .child(
+                    div()
+                        .id("found-asking")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(words)
+                        .child(words),
+                )
+        })
+    }
+}
+
 impl Render for Results {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unreached = self.failed.then(|| self.unreached(cx));
@@ -603,7 +680,8 @@ impl Render for Results {
                 .flex()
                 .flex_col()
                 .children(unreached)
-                .children(nothing);
+                .children(nothing)
+                .child(self.asked_line());
         }
         let lines = uniform_list(
             "found-rows",
@@ -631,7 +709,6 @@ impl Render for Results {
             .size_full()
             .flex()
             .flex_col()
-            .gap(size::FOUND_BETWEEN)
             .child(
                 with_scrollbar(
                     div().size_full().child(area),
@@ -645,7 +722,9 @@ impl Render for Results {
                 // where the box above them does.
                 .mr(-size::BAR_ROOM),
             )
-            .children(unreached)
+            // Each brings its own room above, so that nothing is left of it.
+            .children(unreached.map(|unreached| div().pt(size::FOUND_BETWEEN).child(unreached)))
+            .child(self.asked_line())
     }
 }
 
@@ -707,7 +786,7 @@ mod tests {
             added: "넣음",
             icon: Some(IconName::Plus),
         };
-        let results = cx.add_window(|_, cx| Results::new(backend, words, TAGS, cx));
+        let results = cx.add_window(|_, cx| Results::new(backend, words, TAGS, "modpack", cx));
         results
             .update(cx, |results, _, cx| {
                 let query = Query {

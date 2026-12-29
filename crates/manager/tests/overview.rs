@@ -549,14 +549,24 @@ fn copy_address(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.click(cx, "주소 복사");
     assert_eq!(run.clipboard(cx).as_deref(), Some("192.168.0.12:25565"));
-    assert!(run.shows(cx, "복사했습니다"));
-    cx.executor().advance_clock(Duration::from_millis(1900));
-    cx.run_until_parked();
-    assert!(run.shows(cx, "복사했습니다"));
-    cx.executor().advance_clock(Duration::from_millis(200));
-    cx.run_until_parked();
-    assert!(!run.shows(cx, "복사했습니다"));
-    assert!(run.shows(cx, "주소 복사"));
+    // Which address it was is said, and the button keeps its name.
+    assert!(run.has(cx, "같은 네트워크 주소를 복사했습니다"));
+    assert!(run.has(cx, "주소 복사"));
+}
+
+#[gpui_kit::test]
+fn an_address_that_leads_in_from_outside_is_said_to_be_one(cx: &mut TestAppContext) {
+    for address in ["203.0.113.7", "mc.example.com:25566"] {
+        let backend = DemoBackend::mockup();
+        backend.set_address(Ok(address.to_string()));
+        let run = launch(cx, backend);
+        run.click(cx, "주소 복사");
+        assert_eq!(run.clipboard(cx).as_deref(), Some(address));
+        assert!(
+            run.has(cx, "밖에서 접속하는 주소를 복사했습니다"),
+            "{address}"
+        );
+    }
 }
 
 // The decisions
@@ -565,9 +575,9 @@ fn copy_address(cx: &mut TestAppContext) {
 fn what_was_copied_is_not_said_of_another_server(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.click(cx, "주소 복사");
-    assert!(run.shows(cx, "복사했습니다"));
+    assert!(run.shows(cx, "주소를 복사했습니다"));
     run.click(cx, "모드 실험실, 꺼짐");
-    assert!(!run.shows(cx, "복사했습니다"));
+    assert!(!run.shows(cx, "주소를 복사했습니다"));
     assert!(run.shows(cx, "주소 복사"));
 }
 

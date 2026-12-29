@@ -11,7 +11,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Pixels, TestAppContext, Window, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -26,6 +26,10 @@ use mcsm_manager::{
     demo::{Call, DEMO_OUTSIDE, DemoBackend},
     open_main_window,
 };
+
+use mcsm_ui::tokens::size;
+
+mod common;
 
 const OAK: &str = "oak";
 
@@ -1196,6 +1200,13 @@ fn a_block_that_was_not_seen_is_asked_about_when_windows_tells_of_it(cx: &mut Te
     assert_eq!(run.allows(), [false, true]);
 }
 
+fn udp(number: u16) -> PortKey {
+    PortKey {
+        number,
+        proto: Proto::Udp,
+    }
+}
+
 fn tcp(number: u16) -> PortKey {
     PortKey {
         number,
@@ -1292,14 +1303,70 @@ fn a_port_taken_out_of_the_list_is_offered_to_be_closed_at_once(cx: &mut TestApp
     });
     backend.set_ours(OAK, vec![tcp(25565), tcp(8123)]);
     let run = page_of(cx, backend);
-    assert!(!run.has(cx, "8123 TCP"));
+    assert!(!run.has(cx, "포트 8123"));
     run.click(cx, "지도 메뉴");
     run.click(cx, "빼기");
     assert!(!run.has(cx, "지도"));
-    assert_eq!(run.description(cx, "8123 TCP"), LEFT_OPEN);
-    run.click(cx, "8123 TCP 닫기");
+    assert_eq!(run.description(cx, "포트 8123"), LEFT_OPEN);
+    run.click(cx, "포트 8123 닫기");
     assert_eq!(closes(&run), 1);
-    assert!(!run.has(cx, "8123 TCP"));
+    assert!(!run.has(cx, "포트 8123"));
+}
+
+#[gpui_kit::test]
+fn two_lines_left_open_under_one_number_are_told_apart(cx: &mut TestAppContext) {
+    let both = [tcp(8123), udp(8123)];
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        for port in both {
+            kept.add_port(OwnPort {
+                proto: port.proto,
+                ..own_port(port.number)
+            });
+            kept.remove_port(port);
+        }
+    });
+    backend.set_ours(OAK, vec![tcp(25565), both[0], both[1]]);
+    let run = page_of(cx, backend);
+    assert!(run.has(cx, "포트 8123 TCP 닫기"));
+    assert!(run.has(cx, "포트 8123 UDP 닫기"));
+}
+
+/// Where what is called `name` is.
+fn place(run: &Run, cx: &mut TestAppContext, name: &'static str) -> Bounds<Pixels> {
+    run.step(cx, |window, _| window.find_by_label(name).bounds())
+}
+
+#[gpui_kit::test]
+fn the_button_that_closes_stands_at_the_right_end_and_moves_no_number(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        kept.add_port(own_port(8123));
+    });
+    backend.set_ours(OAK, vec![tcp(25565), udp(24454), tcp(8123)]);
+    let run = page_of(cx, backend);
+    run.click(cx, "Simple Voice Chat 메뉴");
+    run.click(cx, "열지 않기");
+    run.click(cx, "지도 메뉴");
+    run.click(cx, "빼기");
+    let menu = place(&run, cx, "BlueMap 메뉴");
+    // Where the other lines have their menu.
+    assert_eq!(place(&run, cx, "포트 8123 닫기").right(), menu.right());
+    let listed = place(&run, cx, "Simple Voice Chat 닫기");
+    let menu_of_it = place(&run, cx, "Simple Voice Chat 메뉴");
+    assert!(listed.right() <= menu_of_it.left());
+    // Past the number and the kind, so that they keep their places.
+    let state_begins = menu.left() - size::PORT_COLUMNS - size::PORT_STATE;
+    assert!(listed.left() >= state_begins, "{listed:?}");
+    assert!(place(&run, cx, "포트 8123 닫기").left() >= state_begins);
+}
+
+#[gpui_kit::test]
+fn the_buttons_of_the_three_cards_end_at_one_edge(cx: &mut TestAppContext) {
+    let run = page_of(cx, agreed());
+    let ends = ["주소 메뉴", "포트 추가", "BlueMap 메뉴", "공유기 설정 열기"]
+        .map(|name| place(&run, cx, name).right());
+    assert_eq!(ends, [ends[0]; 4]);
 }
 
 #[gpui_kit::test]
@@ -1382,6 +1449,14 @@ fn the_guide_lists_the_ports_to_open_and_opens_the_router(cx: &mut TestAppContex
     assert!(!run.said(cx, BEHIND));
     run.answer(cx, "공유기 설정 열기");
     assert_eq!(cx.opened_url().as_deref(), Some("http://192.168.0.1/"));
+}
+
+#[gpui_kit::test]
+fn the_last_step_of_the_guide_takes_the_name_the_button_has(cx: &mut TestAppContext) {
+    let run = page_of(cx, agreed());
+    run.click(cx, "확인");
+    run.click_id(cx, "reach-guide");
+    assert!(run.said(cx, "저장한 뒤 여기서 [다시 확인]을 누릅니다."));
 }
 
 const BEHIND: &str = "공유기의 인터넷 주소(WAN)가 위 주소와 다르면 통신사나 다른 공유기가 하나 \
@@ -1905,4 +1980,92 @@ fn the_look_at_a_start_is_on_until_its_switch_is_turned_off(cx: &mut TestAppCont
     cx.run_until_parked();
     run.wait(cx, 30);
     assert_eq!(run.checks(), 0);
+}
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn one_button_is_blue_and_that_is_the_one_that_starts_a_server_that_is_off(
+    cx: &mut TestAppContext,
+) {
+    let run = page_of(cx, agreed());
+    run.click(cx, "확인");
+    let blue = |run: &Run, cx: &mut TestAppContext, names: [&'static str; 3]| {
+        run.step(cx, |window, _| {
+            names.map(|name| common::is_blue(window, name))
+        })
+    };
+    assert_eq!(
+        blue(&run, cx, ["끄기", "복사", "다시 확인"]),
+        [false, true, false]
+    );
+    run.set_state(cx, RunState::Stopped);
+    assert_eq!(
+        blue(&run, cx, ["켜기", "복사", "다시 확인"]),
+        [true, false, false]
+    );
+}
+
+#[gpui_kit::test]
+fn a_long_table_of_ports_scrolls_and_the_steps_and_buttons_stay(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        for number in 8200..8216 {
+            kept.add_port(own_port(number));
+        }
+    });
+    let run = page_of(cx, backend);
+    // Also with the words about a second router below the steps.
+    for (width, height, fails) in [(940., 600., 0), (1100., 720., 0), (940., 600., 3)] {
+        run.backend.change_kept(OAK, |kept| kept.fails = fails);
+        run.click(cx, "현황");
+        run.click(cx, "연결");
+        gpui_kit::VisualTestContext::from_window(run.open(cx), cx)
+            .simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.run_until_parked();
+        // The foot of the page, with the way to the guide, is below the ports.
+        run.step(cx, |window, cx| {
+            let down = gpui_kit::point(px(0.), px(-2000.));
+            window.scroll("reach-cards", gpui_kit::ScrollDelta::Pixels(down), cx);
+        });
+        run.click_id(cx, "reach-guide");
+        let (table, last_step, close, first_row, last_row) = run.step(cx, |window, _| {
+            (
+                window.find("reach-guide-table").bounds(),
+                window
+                    .find_by_label("저장한 뒤 여기서 [확인]을 누릅니다.")
+                    .bounds(),
+                window.find("dialog-cancel").bounds(),
+                window.find(("reach-guide-row", 0usize)).bounds(),
+                window.find(("reach-guide-row", 17usize)).bounds(),
+            )
+        });
+        assert!(close.bottom() <= px(height), "{height}: {close:?}");
+        assert!(
+            last_step.bottom() <= close.top(),
+            "{height}: {last_step:?} {close:?}"
+        );
+        assert!(table.bottom() <= last_step.top(), "{height}: {table:?}");
+        // Some rows are seen, and the rest is reached by scrolling.
+        assert!(table.size.height >= px(72.), "{height}: {table:?}");
+        assert!(first_row.top() >= table.top());
+        assert!(last_row.top() > table.bottom(), "{height}: {last_row:?}");
+        // By the keyboard the table is a stop, and its keys move it.
+        for _ in 0..20 {
+            run.press(cx, "tab");
+            let at = run.step(cx, |window, _| window.find("reach-guide-table").focused());
+            if at == Some(true) {
+                break;
+            }
+        }
+        run.press(cx, "end");
+        let (table, last_row) = run.step(cx, |window, _| {
+            (
+                window.find("reach-guide-table").bounds(),
+                window.find(("reach-guide-row", 17usize)).bounds(),
+            )
+        });
+        assert!(last_row.bottom() <= table.bottom() + px(1.), "{height}");
+        run.answer(cx, "닫기");
+    }
 }

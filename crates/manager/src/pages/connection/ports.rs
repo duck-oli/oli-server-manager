@@ -80,10 +80,21 @@ impl ConnectionPage {
             .filter_map(|ix| self.port_row(now, ix, &server, window, cx))
             .collect();
         let ports = &now.connection.ports;
-        let gone = now.connection.left_open.iter();
-        let gone = gone.filter(|key| !ports.iter().any(|port| key_of(port) == **key));
+        let gone = now.connection.left_open.iter().copied();
+        let gone: Vec<PortKey> = gone
+            .filter(|key| !ports.iter().any(|port| key_of(port) == *key))
+            .collect();
         let gone: Vec<AnyElement> = gone
-            .map(|key| self.gone_row(now, *key, &server, cx))
+            .iter()
+            .map(|key| {
+                // With its protocol where the number alone is of two lines.
+                let same = gone.iter().filter(|other| other.number == key.number);
+                let name = match same.count() {
+                    1 => format!("포트 {}", key.number),
+                    _ => format!("포트 {} {}", key.number, proto_name(key.proto)),
+                };
+                self.gone_row(now, *key, name, &server, cx)
+            })
             .collect();
         card()
             .flex_none()
@@ -96,7 +107,8 @@ impl ConnectionPage {
                     .items_center()
                     .justify_between()
                     .pl(size::PORTS_HEAD_PAD)
-                    .pr(size::PORTS_PAD)
+                    // Its button ends where those of the other cards do.
+                    .pr(size::PORTS_HEAD_PAD)
                     .pb(size::PORTS_PAD)
                     .child(
                         div()
@@ -166,39 +178,46 @@ impl ConnectionPage {
         &self,
         now: &Now<'_>,
         key: PortKey,
+        name: String,
         server: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let proto = proto_name(key.proto);
-        let name = format!("{} {proto}", key.number);
         let close = self.close_button(now, key, &name, server, cx);
         div()
-            .id(SharedString::from(format!("reach-gone-{name}")))
+            .id(SharedString::from(format!(
+                "reach-gone-{}-{proto}",
+                key.number
+            )))
             .test_support()
             .role(Role::ListItem)
-            .aria_label(SharedString::from(name))
+            .aria_label(SharedString::from(name.clone()))
             .aria_description(LEFT_OPEN)
             .flex()
             .items_center()
             .gap(size::PORT_COLUMNS)
             .min_h(size::PORT_ROW)
             .pl(size::PORTS_HEAD_PAD)
-            .pr(size::PORTS_PAD)
+            .pr(size::PORTS_HEAD_PAD)
             .child(
                 div()
-                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .items_center()
-                    .gap(size::PORT_COLUMNS)
-                    .child(left_open_words().flex_1())
-                    .children(close),
+                    .child(
+                        div()
+                            .truncate()
+                            .text(text::LABEL)
+                            .opacity(tokens::OFF_OPACITY)
+                            .child(name),
+                    )
+                    .child(left_open_words()),
             )
             .child(
                 div()
                     .flex_none()
                     .w(size::PORT_NUMBER)
                     .tabular()
+                    .opacity(tokens::OFF_OPACITY)
                     .child(key.number.to_string()),
             )
             .child(
@@ -210,8 +229,14 @@ impl ConnectionPage {
                     .child(proto),
             )
             // Where the other lines have their state and their menu.
-            .child(div().flex_none().w(size::PORT_STATE))
-            .child(div().flex_none().w(size::ICON_BUTTON_SMALL))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(size::PORT_STATE + size::PORT_COLUMNS + size::ICON_BUTTON_SMALL)
+                    .children(close),
+            )
             .into_any_element()
     }
 
@@ -277,30 +302,21 @@ impl ConnectionPage {
             .gap(size::PORT_COLUMNS)
             .min_h(size::PORT_ROW)
             .pl(size::PORTS_HEAD_PAD)
-            .pr(size::PORTS_PAD)
+            .pr(size::PORTS_HEAD_PAD)
             .rounded(radius::CONTROL)
             .hover(|row| row.bg(color::RAIL))
             .child(
                 div()
-                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .items_center()
-                    .gap(size::PORT_COLUMNS)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text(text::LABEL)
-                                    .when(off, |this| this.opacity(tokens::OFF_OPACITY))
-                                    .child(port.name.clone()),
-                            )
-                            .children(left_open.then(left_open_words)),
+                            .truncate()
+                            .text(text::LABEL)
+                            .when(off, |this| this.opacity(tokens::OFF_OPACITY))
+                            .child(port.name.clone()),
                     )
-                    .children(close),
+                    .children(left_open.then(left_open_words)),
             )
             .child(
                 div()
@@ -321,12 +337,22 @@ impl ConnectionPage {
             .child({
                 let (words, warns) = said.unwrap_or_default();
                 div()
+                    .flex()
                     .flex_none()
+                    .items_center()
+                    .gap(size::CHIP_GAP)
                     .w(size::PORT_STATE)
-                    .truncate()
-                    .text(text::CAPTION)
-                    .text_color(if warns { color::WAIT } else { color::DIM })
-                    .child(words)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text(text::CAPTION)
+                            .text_color(if warns { color::WAIT } else { color::DIM })
+                            .child(words),
+                    )
+                    // At the right end, before the menu of the line.
+                    .children(close)
             })
             .child(div().flex_none().w(size::ICON_BUTTON_SMALL).children(menu));
         Some(row.into_any_element())

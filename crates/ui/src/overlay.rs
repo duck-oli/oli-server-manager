@@ -1083,6 +1083,13 @@ impl Toast {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToastId(u64);
 
+/// Whether a notice is at the bottom of the window, so that what could lie
+/// under it can make room.
+pub fn toast_up(window: &Window, cx: &App) -> bool {
+    let host = Root::read(window, cx).plugin::<ToastHost>();
+    host.is_some_and(|host| host.read(cx).toast.is_some())
+}
+
 /// Takes the notice `id` away, if it is still the one that is shown.
 pub fn close_toast(id: ToastId, window: &mut Window, cx: &mut App) {
     let Some(host) = Root::read(window, cx).plugin::<ToastHost>() else {

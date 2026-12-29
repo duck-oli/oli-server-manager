@@ -1,11 +1,10 @@
 //! The box of a search: what is typed, and the order of what is found.
 
-use std::{rc::Rc, time::Duration};
+use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
-    component::input::InputEvent, div,
+    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Task, Window, component::input::InputEvent, div,
 };
 use mcsm_core::content::modrinth::Sort;
 use mcsm_ui::{IconName, InputState, Surface, select, text_input, tokens::size};
@@ -26,8 +25,6 @@ pub(crate) struct SearchBox {
     text: String,
     sort: Sort,
     typing: Option<Task<()>>,
-    /// What stands between the box and the order.
-    between: Option<Rc<dyn Fn() -> AnyElement>>,
     _typed: Subscription,
 }
 
@@ -55,14 +52,8 @@ impl SearchBox {
             text: String::new(),
             sort: Sort::Relevance,
             typing: None,
-            between: None,
             _typed: typed,
         }
-    }
-
-    /// Puts `between` between the box and the order.
-    pub(crate) fn set_between(&mut self, between: impl Fn() -> AnyElement + 'static) {
-        self.between = Some(Rc::new(between));
     }
 
     /// The field that is typed in.
@@ -109,7 +100,6 @@ impl Render for SearchBox {
             .child(div().flex_1().min_w_0().child(
                 text_input(&self.input, self.name.clone(), Surface::Main).icon(IconName::Search),
             ))
-            .children(self.between.as_ref().map(|between| between()))
             .child(div().flex_none().w(size::FOUND_SORT).child(
                 select("found-sort", "정렬", &orders, chosen, Surface::Main).on_select(
                     move |ix, _, cx| {

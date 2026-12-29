@@ -2393,3 +2393,15 @@ fn the_switch_of_the_whitelist_stands_as_far_from_its_list_as_cards_do(cx: &mut 
     let gaps = run.step(cx, |window, _| common::card_gaps(window));
     assert_eq!(gaps, [mcsm_ui::tokens::size::CARD_GAP]);
 }
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppContext) {
+    let run = shown(cx, DemoBackend::users_mockup());
+    run.off(cx);
+    let blue = run.step(cx, |window, _| {
+        ["켜기", "유저 추가"].map(|name| common::is_blue(window, name))
+    });
+    assert_eq!(blue, [false, true]);
+}

@@ -38,7 +38,7 @@ use mcsm_ui::{
     close_toast, context_menu,
     controls::Btn,
     dialog, focus_mark, icon_button, keyed_focus, layer_open, menu_entry, reveal, switch,
-    tabs as tab_row, toast,
+    tabs as tab_row, toast, toast_up,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
     turning, with_scrollbar,
@@ -1784,10 +1784,17 @@ impl Render for ContentPage {
             Some(finding) => finding,
             None => self.lists_view(tab, window, cx),
         };
+        // What a notice would lie over ends above it.
+        let under_notice = toast_up(window, cx).then_some(());
+        let room = reveal("content-notice-room", under_notice, |(), _, _| {
+            div().flex_none().h(size::TOAST_ROOM)
+        });
         div()
             .track_focus(&self.root)
             .size_full()
             .min_h_0()
+            .flex()
+            .flex_col()
             // A press beside everything leaves the focus where it is.
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             // Files can be let go of anywhere on the page.
@@ -1796,11 +1803,12 @@ impl Render for ContentPage {
             .on_drop(cx.listener(Self::dropped))
             .child(
                 div()
-                    .size_full()
+                    .flex_1()
                     .min_h_0()
                     .risen(arrived, size::ARRIVE)
                     .child(shown),
             )
+            .child(room)
             .into_any_element()
     }
 }

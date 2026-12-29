@@ -25,7 +25,7 @@ use mcsm_ui::{
 };
 
 pub(crate) use filters::{Filters, Narrowed};
-pub(crate) use results::{Marks, Pressed, Results, Words};
+pub(crate) use results::{Marks, Pressed, Results, Words, modrinth_page};
 pub(crate) use search_box::{SearchBox, Searched};
 
 use super::{
@@ -95,7 +95,8 @@ impl ContentPage {
             added: "넣음",
             icon: Some(IconName::Plus),
         };
-        let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, cx));
+        let section = text::section(kind);
+        let results = cx.new(|cx| Results::new(backend, words, &CONTENT_CATEGORIES, section, cx));
         let input = search.read(cx).input();
         results.update(cx, |results, _| results.set_search_box(input));
         let told = [

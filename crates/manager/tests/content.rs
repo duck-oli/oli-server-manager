@@ -2107,9 +2107,11 @@ fn the_world_in_use_has_no_delete(cx: &mut TestAppContext) {
 
     run.click(cx, "하늘섬 메뉴");
     run.click(cx, "삭제");
-    assert!(run.shows(cx, "'하늘섬' 월드를 삭제할까요?"));
+    assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보낼까요?"));
     assert_eq!(run.count_of(|call| matches!(call, Call::TrashWorld(..))), 0);
-    run.answer(cx, "삭제");
+    // It can be had back: the button is the blue one, not that of a loss.
+    assert!(run.step(cx, |window, _| common::is_blue(window, "휴지통으로 보내기")));
+    run.answer(cx, "휴지통으로 보내기");
     let trashed = Call::TrashWorld(OAK.to_string(), "하늘섬".to_string());
     assert_eq!(run.count(&trashed), 1);
     assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보냈습니다"));
@@ -2338,7 +2340,7 @@ fn the_worlds_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     // "탐색기로 열기" first, then "삭제".
     run.press(cx, "down");
     run.press(cx, "enter");
-    assert!(run.shows(cx, "'하늘섬' 월드를 삭제할까요?"));
+    assert!(run.shows(cx, "'하늘섬' 월드를 휴지통으로 보낼까요?"));
     run.press(cx, "escape");
     run.tab_to(cx, "하늘섬 월드로 바꾸기");
     run.press(cx, "enter");
@@ -3479,7 +3481,7 @@ fn a_world_that_became_another_while_asked_is_not_deleted(cx: &mut TestAppContex
     run.backend.set_worlds(OAK, sized.collect());
     run.backend.tell_contents_changed();
     cx.run_until_parked();
-    run.answer(cx, "삭제");
+    run.answer(cx, "휴지통으로 보내기");
 
     assert_eq!(listed().len(), 2, "nothing is deleted");
     assert!(run.shows(cx, "월드를 삭제하지 못했습니다"));
@@ -3595,4 +3597,142 @@ fn the_cards_of_received_files_stand_as_far_apart_as_cards_do(cx: &mut TestAppCo
     assert!(gaps.len() >= 2, "{gaps:?}");
     let cards = mcsm_ui::tokens::size::CARD_GAP;
     assert!(gaps.iter().all(|gap| *gap == cards), "{gaps:?}");
+}
+
+// The mends of the design
+
+#[gpui_kit::test]
+fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    let blue = run.step(cx, |window, _| {
+        ["켜기", "플러그인 찾기"].map(|name| common::is_blue(window, name))
+    });
+    assert_eq!(blue, [false, true]);
+}
+
+#[gpui_kit::test]
+fn the_source_switch_stands_at_the_same_place_on_the_page_of_modpacks(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let place = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds())
+    };
+    let here = place(cx);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::AddServer, cx))
+    });
+    cx.run_until_parked();
+    run.click(cx, "모드팩");
+    assert_eq!(place(cx), here);
+}
+
+const LOOKING: &str = "찾는 중";
+const FETCHING: &str = "더 가져오는 중";
+
+#[gpui_kit::test]
+fn a_search_under_way_is_told_and_what_was_found_before_cannot_be_chosen(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    assert!(!run.has(cx, LOOKING));
+    run.backend.hold_content_searches();
+    run.type_into(cx, "플러그인 이름으로 찾기", "blue");
+    run.wait(cx, Duration::from_millis(400));
+    assert!(run.has(cx, LOOKING));
+    // The count of the search before is not said of this one.
+    assert!(!run.has(cx, "4개"));
+    assert!(run.disabled(cx, "BlueMap 넣기"));
+    run.click(cx, "BlueMap 넣기");
+    // Nor by the keyboard.
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "enter");
+    assert!(run.changes().is_empty());
+
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, LOOKING));
+    assert!(!run.disabled(cx, "BlueMap 넣기"));
+}
+
+#[gpui_kit::test]
+fn the_first_search_and_the_next_page_are_told_while_they_are_fetched(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let many = (0..25).map(|n| hit(&format!("P{n:02}"), None)).collect();
+    backend.set_content_results(Kind::Plugin, many);
+    backend.hold_content_searches();
+    let run = finding_with(cx, backend);
+    assert!(run.has(cx, LOOKING));
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, LOOKING) && !run.has(cx, FETCHING));
+
+    run.backend.hold_content_searches();
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "end");
+    assert_eq!(run.searched().offset, 20);
+    assert!(run.has(cx, FETCHING));
+    // What is there is of this search, and can be chosen.
+    assert!(!run.disabled(cx, "P19 넣기"));
+    run.backend.release_content_searches();
+    cx.run_until_parked();
+    assert!(!run.has(cx, FETCHING));
+}
+
+#[gpui_kit::test]
+fn the_notice_of_what_was_done_lies_over_no_line(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.resize(cx, 940., 600.);
+    let low = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().bottom())
+    };
+    let before = low(cx, "content-card");
+    run.click(cx, "모두 업데이트");
+    assert!(run.has(cx, "3개를 업데이트했습니다"));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    let card = low(cx, "content-card");
+    assert!(card <= notice.top(), "{card:?} {notice:?}");
+
+    // The room is given back with the notice.
+    run.wait(cx, motion::TOAST + Duration::from_millis(500));
+    assert!(!run.has(cx, "3개를 업데이트했습니다"));
+    assert_eq!(low(cx, "content-card"), before);
+}
+
+#[gpui_kit::test]
+fn the_notice_lies_over_no_result_that_was_found(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.resize(cx, 940., 600.);
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.shows(cx, "BlueMap를 넣었습니다"));
+    let notice = run.step(cx, |window, _| window.find("toast").bounds());
+    for part in ["found-list", "found-filters"] {
+        let low = run.step(cx, |window, _| window.find(part).bounds().bottom());
+        assert!(low <= notice.top(), "{part}: {low:?} {notice:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_name_of_a_result_opens_its_page_and_adds_nothing(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    // By the keyboard: from the list, the name of its line comes first.
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "tab");
+    assert!(run.focused(cx, "BlueMap Modrinth에서 보기"));
+    run.press(cx, "enter");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://modrinth.com/plugin/bluemap")
+    );
+    // And [넣기] after it.
+    run.press(cx, "tab");
+    assert!(run.focused(cx, "BlueMap 넣기"));
+
+    run.click(cx, "ViaVersion Modrinth에서 보기");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://modrinth.com/plugin/viaversion")
+    );
+    assert!(run.changes().is_empty());
 }
