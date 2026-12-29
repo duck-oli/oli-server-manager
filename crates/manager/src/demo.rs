@@ -287,6 +287,8 @@ struct Inner {
     overview_calls: Vec<String>,
     /// The server the user was last said to see.
     seen: Option<String>,
+    /// The server whose room the user was last said to see.
+    seen_room: Option<String>,
     cards: DemoCards,
     copying: DemoCopying,
     content: content::DemoContent,
@@ -857,6 +859,11 @@ impl DemoBackend {
     /// Which server the user was last said to see.
     pub fn seen(&self) -> Option<String> {
         self.lock().seen.clone()
+    }
+
+    /// Which server's room the user was last said to see.
+    pub fn seen_room(&self) -> Option<String> {
+        self.lock().seen_room.clone()
     }
 
     fn add(&self, config: ServerConfig) {
@@ -2590,6 +2597,10 @@ impl Backend for DemoBackend {
 
     fn sees(&self, id: Option<&str>) {
         self.lock().seen = id.map(str::to_string);
+    }
+
+    fn sees_room(&self, id: Option<&str>) {
+        self.lock().seen_room = id.map(str::to_string);
     }
 
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {

@@ -3,7 +3,9 @@
 //!
 //! Each server that runs or is looked at has a thread of its own for that, so that
 //! one that does not answer, or whose drive hangs, holds up no other. It ends when
-//! there is no more need for it, or with the supervisor.
+//! there is no more need for it, or with the supervisor. What it asks a server or
+//! a drive, which can take long, it has asked by the few threads all servers
+//! share ([`Asks`]).
 //!
 //! The thread keeps two times. What a process uses is read at the pace the user
 //! chose if they look at that server, and else at one of its own. All else, which
@@ -15,9 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
+use super::asks::Asks;
 use super::counter::count;
 use super::log::LogEvent;
 use super::preflight::AtStart;
@@ -90,11 +92,9 @@ struct State {
     /// Whether someone has asked for the thread since it last made sure that it is
     /// needed.
     needed: bool,
-    /// Whether someone has wanted to see it.
-    asked: bool,
     /// Whether it is to be looked at at once.
     wake: bool,
-    /// When its folder was last to be counted, or else when it first ran.
+    /// When its folder was last to be counted.
     counted: Option<Instant>,
 }
 
@@ -223,7 +223,6 @@ impl Meter {
         state.slowest = state.pace;
         state.usage = None;
         state.record.start(dir);
-        state.counted.get_or_insert_with(Instant::now);
         state.runs += 1;
         let number = state.runs;
         state.run = Some(Run {
@@ -492,11 +491,14 @@ impl Meter {
         true
     }
 
-    /// Whether the folder of a running server is to be counted again.
-    fn is_count_due(&self, interval: Duration) -> bool {
+    /// Whether the folder is to be counted for who looks at its room: it never
+    /// was, or that is `interval` ago and they have just come (`opened`) or the
+    /// server runs. One that is off changes only by what has it counted itself.
+    fn is_count_due(&self, interval: Duration, opened: bool) -> bool {
         let state = self.lock();
-        let over = |counted: Instant| counted.elapsed() >= interval;
-        state.run.is_some() && state.counted.is_none_or(over)
+        let is_old = |counted: Instant| counted.elapsed() >= interval;
+        let again = opened || state.run.is_some();
+        state.counted.is_none_or(|counted| again && is_old(counted))
     }
 
     /// Waits until `next`, or until there is a reason to look before.
@@ -594,9 +596,6 @@ pub(super) fn overview(slot: &Arc<Slot>) -> watch::Receiver<Overview> {
     // First of all, since a thread that no one listens to ends.
     let receiver = meter.overview.subscribe();
     if meter.target().is_some() || slot.shared.store.dir(&slot.id).is_some() {
-        if !std::mem::replace(&mut meter.lock().asked, true) {
-            count(slot);
-        }
         // It may be long since anyone told how it is.
         meter.publish(&mut meter.lock());
         look_after(slot);
@@ -638,6 +637,8 @@ fn keep_looking(slot: &Arc<Slot>) {
     // time. And the process there was then.
     let (mut read, mut looked) = (None::<Instant>, None::<Instant>);
     let mut known: Option<Arc<Process>> = None;
+    // Which look at its room the user had the last time around, if any.
+    let mut shown = None;
     let is_due = |at: Option<Instant>, interval| at.is_none_or(|at| at.elapsed() >= interval);
     while !shared.over.load(Ordering::SeqCst) {
         meter.asks_need();
@@ -695,17 +696,26 @@ fn keep_looking(slot: &Arc<Slot>) {
 
         let process = target.as_ref().map(|(process, ..)| process);
         let is_other = known.as_ref().map(Arc::as_ptr) != process.map(Arc::as_ptr);
-        if is_other || is_due(looked, shared.look_interval) {
-            looked = Some(Instant::now());
-            known = process.cloned();
-            if meter.is_count_due(shared.count_interval) {
+        let looks = is_other || is_due(looked, shared.look_interval);
+        // The folder is counted only for who sees how large it is: at once when
+        // they come, if what is known is old, and then at its own pace.
+        let shows = shared.shows_room(&slot.id);
+        let opened = shows.is_some() && std::mem::replace(&mut shown, shows) != shows;
+        if shows.is_some() && (opened || looks) {
+            if meter.is_count_due(shared.count_interval, opened) {
                 count(slot);
             }
-
-            meter.has_memory(memory.unwrap_or_else(|| (shared.free_memory_mb)()));
+            // Nor is the drive asked for anyone else: one server is looked at so,
+            // which is one question for a drive however many servers are on it.
             if let Some(dir) = dir {
                 ask_drive(slot, dir);
             }
+        }
+        if looks {
+            looked = Some(Instant::now());
+            known = process.cloned();
+
+            meter.has_memory(memory.unwrap_or_else(|| (shared.free_memory_mb)()));
 
             if is_other {
                 asking = Arc::default();
@@ -716,7 +726,7 @@ fn keep_looking(slot: &Arc<Slot>) {
                 // One that is slow to answer does not hold up what is read of it.
                 let (of, process, address) = (slot.clone(), process.clone(), *address);
                 let is_asking = asking.clone();
-                let asks = spawn(format!("ask {}", slot.id), move || {
+                let asks = shared.asks.ask(move || {
                     ask_who_is_there(&of, &process, address);
                     is_asking.store(false, Ordering::SeqCst);
                 });
@@ -744,7 +754,7 @@ fn ask_drive(slot: &Arc<Slot>, dir: PathBuf) {
         return;
     }
     let of = slot.clone();
-    let asks = spawn(format!("drive of {}", slot.id), move || {
+    let asks = slot.shared.asks.ask(move || {
         let free = (of.shared.free_disk)(&dir);
         of.meter.asking_drive.store(false, Ordering::SeqCst);
         of.meter.has_drive(free);
@@ -756,7 +766,7 @@ fn ask_drive(slot: &Arc<Slot>, dir: PathBuf) {
 
 fn ask_who_is_there(slot: &Slot, process: &Arc<Process>, address: SocketAddr) {
     let listened = slot.starts_at(process, address);
-    let Some(answer) = while_there(process, || ask(&mut None, address)) else {
+    let Some(answer) = while_there(process, || ask(&slot.shared.asks, address)) else {
         return;
     };
     slot.meter.answered(process, answer.clone().flatten());
@@ -815,16 +825,11 @@ impl Look {
     }
 }
 
-/// Asks the server that listens at `address` who is there, in this thread. `None` if
-/// it does not answer, and in it if the answer does not say who.
-pub(super) fn ask(runtime: &mut Option<Runtime>, address: SocketAddr) -> Option<Option<Players>> {
-    if runtime.is_none() {
-        let mut builder = tokio::runtime::Builder::new_current_thread();
-        *runtime = builder.enable_all().build().ok();
-    }
+/// Asks the server that listens at `address` who is there, and waits for it in this
+/// thread. `None` if it does not answer, and in it if the answer does not say who.
+pub(super) fn ask(asks: &Asks, address: SocketAddr) -> Option<Option<Players>> {
     // Why there is no answer does not matter, and it says nothing of the server.
-    let answer = ping::answer(reachable(address));
-    runtime.as_ref()?.block_on(answer).ok()
+    asks.wait_for(ping::answer(reachable(address)))?.ok()
 }
 
 /// Where someone on this PC reaches a server that listens at `address`.

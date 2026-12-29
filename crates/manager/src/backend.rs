@@ -467,6 +467,10 @@ pub trait Backend: 'static {
     /// The user sees what this server uses from now on, or that of none. It is read
     /// at the pace they chose, the others at one of their own.
     fn sees(&self, id: Option<&str>);
+    /// The user sees the room of this server from now on, or that of none: how
+    /// large its folder is and what its drive has left. Nothing else has a folder
+    /// counted but [`Self::recount`].
+    fn sees_room(&self, id: Option<&str>);
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
     /// The world a running server was started with.
     fn world(&self, id: &str) -> Option<String>;
@@ -1947,6 +1951,11 @@ impl Backend for CoreBackend {
     // On the thread that draws: its locks are only ever held for a moment.
     fn sees(&self, id: Option<&str>) {
         self.supervisor.look_at(id);
+    }
+
+    // As `sees`.
+    fn sees_room(&self, id: Option<&str>) {
+        self.supervisor.look_at_room(id);
     }
 
     // On the thread that draws: its lock is only ever held for the push of a

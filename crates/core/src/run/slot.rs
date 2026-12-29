@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+use super::asks::Asks;
 use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
 use super::counter::Counter;
@@ -66,6 +67,10 @@ pub(super) struct Shared {
     pace: Mutex<Pace>,
     /// The server the user looks at.
     looked_at: Mutex<Option<String>>,
+    /// The server whose room the user looks at: the size of its folder and what
+    /// is left on its drive. And how often they have come to look at one, so that
+    /// one who was away for a moment only is known to have come again.
+    room_of: Mutex<(Option<String>, u64)>,
     pace_interval: Arc<PaceInterval>,
     pub(super) look_interval: Duration,
     pub(super) count_interval: Duration,
@@ -77,6 +82,8 @@ pub(super) struct Shared {
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
     pub(super) counter: Counter,
+    /// Where servers and drives are asked.
+    pub(super) asks: Asks,
     pub(super) ends: Ends,
     /// Whether the supervisor is gone, and nothing is to be looked at any more.
     pub(super) over: AtomicBool,
@@ -98,6 +105,7 @@ impl Shared {
             free_memory_mb: options.free_memory_mb,
             pace: Mutex::new(store.settings().look_pace),
             looked_at: Mutex::default(),
+            room_of: Mutex::default(),
             pace_interval: options.pace_interval,
             look_interval: options.look_interval,
             count_interval: options.count_interval,
@@ -108,6 +116,7 @@ impl Shared {
             on_step: options.on_step,
             store,
             counter: Counter::default(),
+            asks: Asks::default(),
             ends,
             over: AtomicBool::new(false),
             claims: Mutex::default(),
@@ -132,6 +141,23 @@ impl Shared {
 
     pub(super) fn is_looked_at(&self, id: &str) -> bool {
         lock(&self.looked_at).as_deref() == Some(id)
+    }
+
+    /// Whether that is new.
+    pub(super) fn look_at_room(&self, id: Option<&str>) -> bool {
+        let mut room_of = lock(&self.room_of);
+        let is_new = room_of.0.as_deref() != id;
+        if is_new {
+            *room_of = (id.map(str::to_string), room_of.1.wrapping_add(1));
+        }
+        is_new
+    }
+
+    /// Which look at the room of this server the user has now, counted over all
+    /// servers. `None` if they do not look at it.
+    pub(super) fn shows_room(&self, id: &str) -> Option<u64> {
+        let room_of = lock(&self.room_of);
+        (room_of.0.as_deref() == Some(id)).then_some(room_of.1)
     }
 
     /// How often the server is read now.
@@ -622,7 +648,6 @@ impl Slot {
     fn keep_time(&self, process: &Arc<Process>, address: Option<SocketAddr>) {
         let mut next_look = Instant::now();
         let mut next_write = Instant::now() + RECORD_POLL;
-        let mut runtime = None;
         let mut phase = self.lock();
         while let Phase::Live(live) = &*phase
             && Arc::ptr_eq(&live.process, process)
@@ -654,7 +679,7 @@ impl Slot {
                         let listens = self.starts_at(process, address);
                         if listens {
                             let answered =
-                                self.meter.answers() && ask(&mut runtime, address).is_some();
+                                self.meter.answers() && ask(&self.shared.asks, address).is_some();
                             self.look_if_ready(process, address, answered);
                         }
                         next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };

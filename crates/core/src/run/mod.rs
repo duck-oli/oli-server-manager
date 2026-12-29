@@ -4,6 +4,7 @@
 //! `kill_orphan` do that, and what they end is the process that was meant.
 
 mod args;
+mod asks;
 mod commands;
 mod console;
 mod counter;
@@ -194,7 +195,8 @@ pub struct Options {
     /// How often it is looked who is there, what room there is and whether a
     /// server that did not say so is ready, whatever the pace.
     pub look_interval: Duration,
-    /// How often the folder of a server that runs is counted.
+    /// How often the folder of a server that runs is counted while its room is
+    /// looked at, and how old a size may be for who comes to look.
     pub count_interval: Duration,
     /// How long the files of a running server are given to show what a command
     /// that changes its lists did.
@@ -595,8 +597,8 @@ impl Supervisor {
     /// What a server uses, its last half hour, its room and who is there, now and from
     /// now on. Watchers are told only when something is different.
     ///
-    /// The folder is counted when this is first called for a server, and while it
-    /// runs every few minutes. Until that is done its size is zero.
+    /// The folder is counted for who looks at its room ([`Self::look_at_room`]) and
+    /// after a [`Self::recount`]. Until that is done once its size is zero.
     ///
     /// As with `state`, what `borrow` gives must be let go before anything of the
     /// supervisor is called. What it changes waits for that too, such as reading
@@ -658,6 +660,20 @@ impl Supervisor {
     /// due by now; every other one that runs is read at `Pace::UNSEEN`.
     pub fn look_at(&self, id: Option<&str>) {
         if self.shared.look_at(id)
+            && let Some(id) = id
+        {
+            self.slot(id).meter.wake_up();
+        }
+    }
+
+    /// The user sees the room of this server from now on, or that of none: how large
+    /// its folder is and what is left on its drive. Only for that are a folder
+    /// counted and a drive asked, at once if what is known is old.
+    ///
+    /// Nothing is counted for one that nobody sees so, as on another page or with
+    /// the window away. What was known last stays.
+    pub fn look_at_room(&self, id: Option<&str>) {
+        if self.shared.look_at_room(id)
             && let Some(id) = id
         {
             self.slot(id).meter.wake_up();
