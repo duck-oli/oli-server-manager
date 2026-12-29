@@ -119,7 +119,8 @@ pub trait Hands: Send + Sync + 'static {
     fn keep_pack(&self, id: &Id, pack: &Pack);
     /// The list as it was kept last.
     async fn kept_pack(&self, id: &Id) -> Option<Pack>;
-    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan>;
+    /// Stopped by `cancel` only while it waits for the turn of the folder.
+    async fn plan(&self, site: &Site, pack: &Pack, cancel: &CancellationToken) -> Result<Plan>;
     async fn fit(
         &self,
         site: &Site,
@@ -401,8 +402,8 @@ impl Hands for Real {
         blocking(read).await?
     }
 
-    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan> {
-        fit::plan(&self.game(site)?, pack).await
+    async fn plan(&self, site: &Site, pack: &Pack, cancel: &CancellationToken) -> Result<Plan> {
+        fit::plan(&self.game(site)?, pack, cancel).await
     }
 
     async fn fit(

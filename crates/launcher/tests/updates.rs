@@ -661,9 +661,10 @@ fn a_window_closed_in_a_game_does_not_lose_the_update(cx: &mut TestAppContext) {
         updater.clone(),
         Came::of(std::iter::empty()),
     );
+    // What is shown of it lags: the updater has its new version already.
     window.demo.change(|shown| {
         shown.playing = Some(playing());
-        shown.update = Update::Fetched("1.2.0".into());
+        shown.update = Update::Fetching("1.2.0".into());
     });
     cx.run_until_parked();
     let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();

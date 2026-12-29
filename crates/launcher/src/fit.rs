@@ -271,12 +271,16 @@ pub struct Web {
 /// Looks at what the folder of the game has and tells what is to do. A fit that
 /// was broken off is brought to its end or taken back first, unless a game runs
 /// from the folder. Nothing else is written, and nothing is asked of anyone. It
-/// waits for the turn of the folder, and for no other folder's.
-pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
+/// waits for the turn of the folder, and for no other folder's: `cancel` stops it while
+/// it does, and nothing after.
+pub async fn plan(game: &Game, pack: &Pack, cancel: &CancellationToken) -> Result<Plan> {
     let wanted = check::wanted(game, pack)?;
     let (game, pack) = (game.clone(), pack.clone());
-    // Waited for by who asks: one that is gone by then does nothing there.
-    let turn = turn(&game.folder).await;
+    // Waited for by who asks: one that is gone or stopped by then does nothing there.
+    let waited = cancel.run_until_cancelled(turn(&game.folder)).await;
+    let Some(turn) = waited else {
+        return Err(CoreError::Cancelled.into());
+    };
     to_its_end(async move {
         let _turn = turn;
         blocking(move || {

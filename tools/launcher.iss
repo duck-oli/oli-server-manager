@@ -230,15 +230,20 @@ begin
   Result := Pos(AnsiLowercase(Folder) + '\', AnsiLowercase(Path) + '\') = 1;
 end;
 
-{ Reads what the launcher lists, see `choices.rs`. }
-procedure ReadSaved();
+{ Reads what the launcher lists, see `choices.rs`. False where folders may be set that
+  cannot be told: there are choices, and no list that can be read. }
+function ReadSaved(): Boolean;
 var
   Lines: TArrayOfString;
   I, Count: Integer;
 begin
   SetArrayLength(Saved, 0);
-  if not LoadStringsFromFile(Data() + '\state\game-folders.txt', Lines) then
+  Result := LoadStringsFromFile(Data() + '\state\game-folders.txt', Lines);
+  if not Result then
+  begin
+    Result := not FileExists(Data() + '\state\choices.json');
     exit;
+  end;
   Count := 0;
   for I := 0 to GetArrayLength(Lines) - 1 do
     if (Lines[I] <> '') and not IsIn(Lines[I], Data() + '\games') then
@@ -320,8 +325,13 @@ begin
   if not (RemoveDownloads or RemoveRecords or RemoveGames) then
     exit;
   Left := False;
-  { Before the records go, among which the list is. }
-  ReadSaved();
+  { Before the records go, among which the list is. Where it cannot be read, a game
+    folder could be in any of the downloads. }
+  if not ReadSaved() and RemoveDownloads then
+  begin
+    RemoveDownloads := False;
+    Left := True;
+  end;
   if RemoveDownloads then Gone('minecraft');
   if RemoveDownloads then Gone('java');
   if RemoveDownloads then Gone('cache');

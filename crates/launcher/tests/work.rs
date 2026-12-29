@@ -1997,6 +1997,18 @@ async fn the_launcher_does_not_end_under_a_cancelled_job_that_still_writes() {
     }
 }
 
+/// It would set records right and move files, long after the friend said no.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_is_cancelled_before_its_turn_does_not_begin() {
+    let world = world().await;
+    world.fake.hold("plan");
+    world.press("lab");
+    world.called("plan lab").await;
+    world.work.act(&id("lab"), &Act::Cancel);
+    world.rest().await;
+    assert_eq!(world.now().writes, 0, "nothing waits for the turn any more");
+}
+
 /// Nothing is left as written once work is over.
 #[tokio::test(start_paused = true)]
 async fn what_was_written_is_over_with_the_work() {

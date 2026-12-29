@@ -586,7 +586,8 @@ impl Inner {
             },
         };
         let site = self.site(id);
-        let plan = self.hands.plan(&site, &pack).await;
+        // It is dropped with the launcher, also while it waits.
+        let plan = self.hands.plan(&site, &pack, &self.stop).await;
         let is_planned = plan.is_ok();
         let mut asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
         let of_which = base(&card);
@@ -833,7 +834,8 @@ impl Inner {
         // It may set records right, which goes on though nobody waits for it any more.
         let plan = {
             let (hands, site, pack) = (self.hands.clone(), site.clone(), pack.clone());
-            self.to_its_end(async move { hands.plan(&site, &pack).await })
+            let cancel = cancel.clone();
+            self.to_its_end(async move { hands.plan(&site, &pack, &cancel).await })
         };
         let plan = or_stop(cancel, plan).await?;
         let plan = plan.map_err(|_| Stop::Failed(Failed::Files))?;

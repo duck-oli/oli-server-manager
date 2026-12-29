@@ -448,6 +448,8 @@ pub fn attend(
     let Some(updater) = updater else {
         return;
     };
+    let fetched = updater.clone();
+    launcher.ask_for_updates(move || fetched.waits());
     cx.spawn(async move |this, cx| {
         let mut quiet = 0;
         loop {

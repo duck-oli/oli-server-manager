@@ -231,7 +231,18 @@ fn a_saved_game_folder_is_never_cleared() {
         found.unwrap_or_else(|| panic!("{line}"))
     };
     assert!(at("if IsLink(Path) or IsSaved(Path) then") > at("procedure Clear(Path: String);"));
-    assert!(at("ReadSaved();") < at("if RemoveDownloads then Gone('minecraft');"));
+    // Where there are choices and no list of them can be read, a game folder could be
+    // in any of the downloads: they stay, and that is said.
+    at(r"Result := not FileExists(Data() + '\state\choices.json');");
+    let asked = at("if not ReadSaved() and RemoveDownloads then");
+    let stays = [
+        "begin",
+        "RemoveDownloads := False;",
+        "Left := True;",
+        "end;",
+    ];
+    assert_eq!(code[asked + 1..asked + 5], stays);
+    assert!(asked < at("if RemoveDownloads then Gone('minecraft');"));
 }
 
 /// What an update leaves beside the exe would keep the program's folder.

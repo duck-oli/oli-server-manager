@@ -21,7 +21,7 @@ use crate::{
     one::Taken,
     paths::APP_NAME,
     shell::Shell,
-    shown::{Consent, Goto, Id, Login, Shown, Update},
+    shown::{Consent, Goto, Id, Login, Shown},
 };
 
 const TOO_MANY: &str = "서버를 더 추가할 수 없습니다";
@@ -107,6 +107,11 @@ pub struct Launcher {
     /// The window is to ask whether the launcher may end.
     asks_to_quit: bool,
     quits: bool,
+    /// Whether a new version waits, by who fetches it: what is shown of it can lag.
+    update_waits: Box<dyn Fn() -> bool>,
+    /// The server of what ended without a window and has something to tell, until there
+    /// is a window.
+    unsaid: Option<Id>,
     _watching: Task<()>,
 }
 
@@ -138,6 +143,8 @@ impl Launcher {
             since: cx.background_executor().now(),
             asks_to_quit: false,
             quits: false,
+            update_waits: Box::new(|| false),
+            unsaid: None,
             _watching: watching,
         };
         if let Some(last) = last.filter(|last| launcher.shown.find(last).is_some()) {
@@ -204,38 +211,58 @@ impl Launcher {
     /// Without a window: tells once that the launcher stays, and ends it with the game,
     /// unless there is something to tell the friend.
     fn go_on_hidden(&mut self, before: &Shown, cx: &mut Context<Self>) {
+        // What ends is looked at as it does, and what it has to say is kept until it can
+        // be told: something else may still go on, or be written.
+        let playing = self.shown.playing.as_ref();
+        let game = before.playing.as_ref().and_then(|one| one.id.clone());
+        let game = game.filter(|_| playing.is_none());
+        let doing = self.shown.doing.as_ref().map(|one| &one.id);
+        let played = playing.and_then(|one| one.id.as_ref());
+        let work = before.doing.as_ref().map(|one| one.id.clone());
+        // One whose game is there now is not over.
+        let work = work.filter(|id| doing != Some(id) && played != Some(id));
+        let ended = work.into_iter().chain(game);
+        if let Some(id) = ended.into_iter().find(|id| self.has_to_say(id)) {
+            self.unsaid = Some(id);
+        }
         if goes_on(&self.shown) {
             return self.tell_that_it_stays();
         }
-        if !goes_on(before) {
-            return;
-        }
-        let game = before
-            .playing
-            .as_ref()
-            .and_then(|playing| playing.id.clone());
-        let id = before.doing.as_ref().map(|doing| doing.id.clone()).or(game);
-        let has_to_say = id.filter(|id| {
-            let failed = self.shown.of.get(id).is_some_and(|of| of.failed.is_some());
-            let line = line(&self.shown, id);
-            failed
-                || self.shown.login != Login::In
-                || !line.acts.is_empty()
-                || matches!(line.big, Big::Get { .. })
-        });
-        let Some(id) = has_to_say else {
+        let Some(id) = self.unsaid.take() else {
             // A fetched update would be lost with this launcher, which ends for it in a
             // moment: see `updates::attend`.
-            if matches!(self.shown.update, Update::Fetched(_)) {
-                return;
+            if goes_on(before) && !(self.update_waits)() {
+                self.quit(cx);
             }
-            return self.quit(cx);
+            return;
         };
         // Whatever page was left in front.
         if self.shown.find(&id).is_some() {
             self.open(Page::Server(id), cx);
         }
         self.show(cx);
+    }
+
+    /// Whether there is something to tell of what ended for a server.
+    fn has_to_say(&self, id: &Id) -> bool {
+        let failed = self.shown.of.get(id).is_some_and(|of| of.failed.is_some());
+        // As it will be once nothing else goes on: what another server does says
+        // nothing of this one.
+        let alone = Shown {
+            playing: None,
+            doing: None,
+            ..self.shown.clone()
+        };
+        let line = line(&alone, id);
+        failed
+            || self.shown.login != Login::In
+            || !line.acts.is_empty()
+            || matches!(line.big, Big::Get { .. })
+    }
+
+    /// Who is asked whether a new version is fetched and waits, see `updates::attend`.
+    pub fn ask_for_updates(&mut self, waits: impl Fn() -> bool + 'static) {
+        self.update_waits = Box::new(waits);
     }
 
     fn tell_that_it_stays(&mut self) {
@@ -472,6 +499,8 @@ pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
         of.update(cx, |launcher, _| {
             launcher.window = Some(handle);
             launcher.opens = false;
+            // With the window it is there to be seen.
+            launcher.unsaid = None;
             launcher.desktop.leave();
         });
         let closing = of.clone();

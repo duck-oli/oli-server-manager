@@ -22,7 +22,7 @@ use mcsm_launcher::{
     desk::{Desk, Moved},
     line::{Act, Big},
     one::{Answer as Said, Taken},
-    shown::{Consent, Files, Goto, Id, Shown, Step},
+    shown::{Consent, Doing, Files, Goto, Id, Shown, Step},
 };
 use mcsm_link::{Invite, Place, Secret, State};
 use tokio::sync::watch;
@@ -1546,13 +1546,71 @@ fn the_launcher_stays_without_a_window_until_all_is_written(cx: &mut TestAppCont
     assert!(run.quits(cx));
 }
 
+/// Something else may still go on, or be written, when a hidden game breaks.
+#[gpui_kit::test]
+fn how_a_hidden_game_ended_is_told_once_nothing_else_goes_on(cx: &mut TestAppContext) {
+    for other in ["something written", "a download of another server"] {
+        let run = launch(cx, "play");
+        run.close(cx);
+        let playing = run.desk.demo.shown().borrow().playing.clone();
+        let played = playing.and_then(|playing| playing.id);
+        let goes_on = |shown: &mut Shown| match other {
+            "something written" => shown.writes = 1,
+            _ => {
+                let mut ids = shown.servers().map(|(id, ..)| id);
+                let id = ids.find(|id| Some(id) != played.as_ref()).unwrap();
+                drop(ids);
+                shown.doing = Some(Doing {
+                    id,
+                    step: Step::Checking,
+                    plays: false,
+                    by_door: false,
+                });
+            }
+        };
+        run.change(cx, goes_on);
+        let mut crash = Demo::new("crash").shown().borrow().clone();
+        goes_on(&mut crash);
+        run.change(cx, |shown| *shown = crash);
+        assert!(!run.quits(cx) && run.has_window(cx).is_none(), "{other}");
+        run.change(cx, |shown| (shown.writes, shown.doing) = (0, None));
+        assert!(!run.quits(cx), "{other}");
+        assert!(run.shows(cx, "게임이 오류로 끝났습니다"), "{other}");
+    }
+}
+
+/// While a game runs every other line leads to it, which says nothing of what ended.
+#[gpui_kit::test]
+fn what_ended_well_beside_a_game_does_not_bring_the_window_back(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.close(cx);
+    run.change(cx, |shown| {
+        let played = shown.playing.as_ref().and_then(|one| one.id.clone());
+        let mut ids = shown.servers().map(|(id, ..)| id);
+        let id = ids.find(|id| Some(id) != played.as_ref()).unwrap();
+        drop(ids);
+        shown.doing = Some(Doing {
+            id,
+            step: Step::Checking,
+            plays: false,
+            by_door: false,
+        });
+    });
+    run.change(cx, |shown| shown.doing = None);
+    run.change(cx, |shown| shown.playing = None);
+    assert!(run.quits(cx) && run.has_window(cx).is_none());
+}
+
 /// The new version would be lost with the launcher.
 #[gpui_kit::test]
 fn after_a_game_the_launcher_stays_for_a_fetched_update(cx: &mut TestAppContext) {
-    use mcsm_launcher::shown::Update;
     let run = launch(cx, "play");
     run.close(cx);
-    run.change(cx, |shown| shown.update = Update::Fetched("0.4.0".into()));
+    // As `updates::attend` has it answered.
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, _| launcher.ask_for_updates(|| true));
+    });
     run.change(cx, |shown| shown.playing = None);
     assert!(!run.quits(cx) && run.has_window(cx).is_none());
     assert!(*run.corner.there.borrow());
