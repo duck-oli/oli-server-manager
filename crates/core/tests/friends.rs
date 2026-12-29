@@ -929,6 +929,120 @@ async fn a_version_of_modrinth_can_be_added_for_friends() {
     );
 }
 
+/// A version of Modrinth's with one file, which is not that of any test.
+fn found(project: &str, title: &str) -> Own {
+    let version = Version {
+        id: format!("{project}v2"),
+        project: project.to_string(),
+        number: "2".to_string(),
+        channel: Channel::Release,
+        published: std::time::SystemTime::UNIX_EPOCH,
+        games: Vec::new(),
+        loaders: Vec::new(),
+        environment: None,
+        needs: Vec::new(),
+        files: vec![VersionFile {
+            name: format!("{project}-2.jar"),
+            url: address(project),
+            sha512: Hash([7; 64]),
+            size: 10,
+        }],
+    };
+    let title = title.to_string();
+    Own::Modrinth { title, version }
+}
+
+#[tokio::test]
+async fn a_mod_from_curseforge_and_the_same_one_from_modrinth_are_one() {
+    // Modrinth calls the project otherwise than the mod calls itself.
+    let menu = fabric("menu", "Mod Menu", "client");
+    let listed = [of(&menu, "menuproject", "client_only")];
+    for file_first in [true, false] {
+        let world = World::knowing(ServerKind::Fabric, &listed).await;
+        let file = world.chosen("menu.jar", &menu);
+        // As the manager does it: it asks about each file before that goes in.
+        let put_file = async || {
+            let (contents, file) = (&world.contents, file.clone());
+            let unfit = contents.unfit_for_friends(ID, Place::Mod, file.clone());
+            assert_eq!(unfit.await.unwrap(), None);
+            // Another one than the one that asked, as the manager opens one each time.
+            let friends = Friends::open(&world.paths);
+            friends.put_over(ID, Place::Mod, Own::File(file)).unwrap()
+        };
+        let put_found = || {
+            let own = found("menuproject", "Menu of the shop");
+            world.friends.put_over(ID, Place::Mod, own).unwrap()
+        };
+        let (added, replaced) = match file_first {
+            true => {
+                put_file().await;
+                put_found()
+            }
+            false => {
+                put_found();
+                put_file().await
+            }
+        };
+
+        let left = match file_first {
+            true => "menuproject-2.jar",
+            false => "menu.jar",
+        };
+        assert_eq!(names(&world.pack().await), [left], "{file_first}");
+        // It is told, and can be taken back.
+        assert_eq!(replaced.len(), 1, "{file_first}");
+        world.friends.unput(ID, &added, &replaced).unwrap();
+        let own = world.friends.own(ID).unwrap();
+        assert_eq!(own, replaced, "{file_first}");
+    }
+}
+
+#[tokio::test]
+async fn where_modrinth_does_not_know_a_file_the_title_tells_the_same_mod() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.add(
+        Place::Mod,
+        "menu.jar",
+        &fabric("menu", "Mod Menu", "client"),
+    );
+    world.add(Place::Mod, "other.jar", &fabric("other", "Other", "client"));
+    let friends = &world.friends;
+
+    let own = found("menuproject", "mod menu");
+    let (_, replaced) = friends.put_over(ID, Place::Mod, own).unwrap();
+
+    let gone: Vec<&str> = replaced.iter().map(|one| &*one.name).collect();
+    assert_eq!(gone, ["menu.jar"]);
+    assert_eq!(
+        names(&world.pack().await),
+        ["menuproject-2.jar", "other.jar"]
+    );
+    // Two files that say what they are are told apart by that, whatever their titles.
+    let like = fabric("unlike", "Other", "client");
+    world.add(Place::Mod, "like-other.jar", &like);
+    assert_eq!(world.friends.own(ID).unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_file_that_modrinth_knows_is_not_taken_for_another_project_of_its_title() {
+    let menu = fabric("menu", "Mod Menu", "client");
+    let listed = [of(&menu, "one", "client_only")];
+    let world = World::knowing(ServerKind::Fabric, &listed).await;
+    let file = world.chosen("menu.jar", &menu);
+    let unfit = world
+        .contents
+        .unfit_for_friends(ID, Place::Mod, file.clone());
+    unfit.await.unwrap();
+    let friends = &world.friends;
+    friends.put(ID, Place::Mod, Own::File(file)).unwrap();
+
+    friends
+        .put(ID, Place::Mod, found("two", "Mod Menu"))
+        .unwrap();
+
+    assert_eq!(names(&world.pack().await), ["menu.jar", "two-2.jar"]);
+}
+
 #[tokio::test]
 async fn a_file_that_cannot_be_given_to_friends_is_not_added() {
     let world = World::new(ServerKind::Fabric).await;

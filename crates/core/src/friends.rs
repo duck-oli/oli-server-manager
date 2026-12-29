@@ -9,10 +9,10 @@ mod link;
 mod pack;
 mod way;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use mcsm_link::{File, MAX_SIZE, Place, Source, folded_name, shown_text};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,14 @@ static EDITING: Mutex<()> = Mutex::new(());
 
 fn editing() -> MutexGuard<'static, ()> {
     EDITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The project of Modrinth's that a file of the host's was found to be of, when it was
+/// looked at before it goes in: the putting itself asks nobody.
+static FOUND: LazyLock<Mutex<HashMap<Sha512, String>>> = LazyLock::new(Mutex::default);
+
+fn found() -> MutexGuard<'static, HashMap<Sha512, String>> {
+    FOUND.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What the host adds for friends only.
@@ -116,6 +124,9 @@ pub(crate) struct Chosen {
     schema: u32,
     shown: bool,
     pub(crate) own: Vec<Added>,
+    /// The projects of Modrinth's that files of the host's are of, by their SHA-512.
+    /// Also of what was taken out, as that can be brought back.
+    projects: BTreeMap<String, String>,
     pub(crate) defaults: Defaults,
     /// The number of the last list that was made for friends, and a digest of
     /// what was in it.
@@ -129,6 +140,7 @@ impl Default for Chosen {
             schema: 1,
             shown: true,
             own: Vec::new(),
+            projects: BTreeMap::new(),
             defaults: Defaults::default(),
             list: 0,
             listed: None,
@@ -263,9 +275,14 @@ impl Friends {
         };
         self.change(id, |chosen| {
             let mut added = added;
+            if let Some(project) = found().get(&added.sha512) {
+                let sha512 = added.sha512.hex();
+                chosen.projects.insert(sha512, project.clone());
+            }
+            let projects = &chosen.projects;
             let (gone, mut stay): (Vec<Added>, Vec<Added>) = std::mem::take(&mut chosen.own)
                 .into_iter()
-                .partition(|old| is_same_thing(old, &added));
+                .partition(|old| is_same_thing(old, &added, projects));
             if let Some(old) = gone.first() {
                 added.must = old.must;
             }
@@ -498,7 +515,8 @@ impl Friends {
 
 /// Puts it in, unless the same thing is there already.
 fn put_among(chosen: &mut Chosen, added: Added) {
-    if !chosen.own.iter().any(|one| is_same_thing(one, &added)) {
+    let same = |one: &Added| is_same_thing(one, &added, &chosen.projects);
+    if !chosen.own.iter().any(same) {
         chosen.own.push(added);
         sort(&mut chosen.own);
     }
@@ -642,17 +660,26 @@ fn order(place: Place) -> u8 {
     }
 }
 
-/// Whether the two would be one thing twice in a friend's game.
-fn is_same_thing(a: &Added, b: &Added) -> bool {
+/// Whether the two would be one thing twice in a friend's game. `projects` are those of
+/// [`Chosen`].
+fn is_same_thing(a: &Added, b: &Added, projects: &BTreeMap<String, String>) -> bool {
+    let is_found = |one: &Added| matches!(one.from, AddedFrom::Modrinth { .. });
     let project = |one: &Added| match &one.from {
         AddedFrom::Modrinth { project, .. } => Some(project.clone()),
-        _ => None,
+        _ => projects.get(&one.sha512.hex()).cloned(),
+    };
+    // A version of Modrinth's does not say what the mod calls itself, and two files
+    // of one project need not be one mod: so a file is held against such a version by
+    // its project, and by its title where Modrinth does not know the file.
+    let same_project = match (project(a), project(b)) {
+        (Some(a_is), Some(b_is)) => a_is == b_is && (is_found(a) || is_found(b)),
+        _ => is_found(a) != is_found(b) && a.title.to_lowercase() == b.title.to_lowercase(),
     };
     a.place == b.place
         && (folded_name(&a.name) == folded_name(&b.name)
             || a.sha512 == b.sha512
             || (a.mod_id.is_some() && a.mod_id == b.mod_id)
-            || (project(a).is_some() && project(a) == project(b)))
+            || same_project)
 }
 
 fn position(chosen: &Chosen, place: Place, name: &str) -> Result<usize> {

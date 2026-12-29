@@ -153,6 +153,9 @@ impl Contents {
         };
         let found = within(self.modrinth().by_hashes(&[sha512])).await;
         let known = found.ok().and_then(|mut found| found.remove(&sha512));
+        if let Some(known) = &known {
+            super::found().insert(sha512, known.project.clone());
+        }
         let unfit = not_for_friends(place, kind, &game, &facts, known.as_ref());
         // As it stands in the list once it is in.
         let title = facts.name.filter(|_| place == Place::Mod).unwrap_or(name);
