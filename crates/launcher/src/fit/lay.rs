@@ -79,6 +79,16 @@ fn is_only_read(at: &str) -> bool {
     })
 }
 
+/// Whether the file of the store can be in this folder under a second name. The
+/// drives are asked: by their letters it cannot be told.
+fn links_go(file: &Path, folder: &Path) -> bool {
+    let mut probe = tempfile::Builder::new();
+    let linked = probe
+        .prefix(".link-")
+        .make_in(folder, |name| std::fs::hard_link(file, name));
+    linked.is_ok()
+}
+
 /// Reads what the modpack has for a player's game beside the files of the list.
 /// Its settings count only for a version of the pack that is `new`, and as far
 /// as nothing is at their places: what is there is the friend's by now. The
@@ -606,9 +616,25 @@ pub(super) fn lay(
         return Err(CoreError::Cancelled.into());
     }
 
-    // What is not in the store by a second name takes room of its own.
-    let copied = downloads.iter().filter(|one| !is_only_read(&one.at));
-    let copied: u64 = copied.map(|one| one.size).sum();
+    // What is not in the store by a second name takes room of its own: also what
+    // no link goes to, as onto another drive.
+    let listed = comes
+        .iter()
+        .map(|one| (one.file.clone(), one.lay.file.size));
+    let (only_read, others): (Vec<&PackFile>, Vec<&PackFile>) = downloads
+        .iter()
+        .copied()
+        .partition(|one| is_only_read(&one.at));
+    let only_read = only_read
+        .into_iter()
+        .map(|one| (store::path(store, &one.sha512), one.size));
+    let unlinked = listed
+        .chain(only_read)
+        .filter(|(file, _)| !links_go(file, root));
+    let copied: u64 = unlinked
+        .map(|(_, size)| size)
+        .chain(others.iter().map(|one| one.size))
+        .sum();
     let held: u64 = inside.iter().map(|one| one.size).sum();
     super::has_room(game, root, held.saturating_add(copied))?;
 
