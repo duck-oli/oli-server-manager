@@ -73,9 +73,9 @@ const KILL_LIMIT: Duration = Duration::from_secs(5);
 const LAST_TRY: Duration = Duration::from_secs(5);
 /// How soon it is tried again to find out what an earlier run of the app left.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
-/// How often who waits for a server that was left looks whether that is still
-/// wanted.
-const LEFT_POLL: Duration = Duration::from_millis(500);
+/// Windows says when a server that was left ends. How often who waits for that looks
+/// whether it is still wanted.
+const LEFT_POLL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunState {
