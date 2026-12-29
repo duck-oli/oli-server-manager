@@ -1526,7 +1526,8 @@ pub struct SideList {
 /// The sections of a page, one above the other at its left: [`tabs`] stood on
 /// end, where the up and down arrows choose right away. `selected`, and what is
 /// told of a choice, count the items and no heading. It is as wide as its place
-/// and scrolls where that is not high enough.
+/// and scrolls where that is not high enough; the bar then stands in the
+/// [`size::BAR_ROOM`] after its place, which what is beside it leaves free.
 pub fn side_list(id: impl Into<ElementId>, rows: &[SideRow], selected: usize) -> SideList {
     SideList {
         id: id.into(),
@@ -1665,6 +1666,7 @@ impl RenderOnce for SideList {
 
         let scrolled = div()
             .id("side-scroll")
+            .test_support()
             .min_h_0()
             .flex()
             .flex_col()
@@ -1680,7 +1682,7 @@ impl RenderOnce for SideList {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(with_scrollbar(scrolled, "side-bar", &handle, Pixels::ZERO))
+            .child(with_margin_scrollbar(scrolled, "side-bar", &handle))
             .child(watch)
     }
 }

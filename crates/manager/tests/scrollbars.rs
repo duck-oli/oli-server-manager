@@ -5,8 +5,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Background, Bounds, Entity, Pixels, TestAppContext,
-    VisualTestContext, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, Background, Bounds, Entity, Pixels, Role,
+    TestAppContext, VisualTestContext, Window, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::run::RunState;
@@ -182,6 +182,28 @@ impl Run {
         );
     }
 
+    /// The bar of the list at the left of a page stands in the gap before the
+    /// cards: its lines stay `wide`, and nothing comes near it.
+    #[track_caller]
+    fn clear_list_bar(&self, cx: &mut TestAppContext, wide: Pixels) {
+        let thumb = self.clear_bar(cx, "side-scroll", &[color::MAIN]);
+        let lines = self.step(cx, |window, _| {
+            window
+                .find_all_by_role(Role::Tab)
+                .iter()
+                .map(|line| line.bounds())
+                .collect::<Vec<_>>()
+        });
+        for line in &lines {
+            assert_eq!(line.size.width, wide, "a line of the list");
+        }
+        let right = lines[0].right();
+        assert!(
+            right <= thumb.left() && thumb.right() <= right + sizes::SIDE_BESIDE,
+            "the bar {thumb:?} is not in the gap after {right:?}"
+        );
+    }
+
     /// The bar of a list stands clear of its lines.
     #[track_caller]
     fn clear_of(&self, cx: &mut TestAppContext, lines: &'static str, thumb: Bounds<Pixels>) {
@@ -253,6 +275,15 @@ fn the_bar_of_the_app_settings_is_in_the_margin(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::mockup());
     run.model(cx, |model, cx| model.open(Page::AppSettings, cx));
     page_of_cards(&run, cx, "app-settings-page", (940., 380.));
+}
+
+#[gpui_kit::test]
+fn the_bar_of_the_parts_of_the_app_settings_stands_beside_them(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.model(cx, |model, cx| model.open(Page::AppSettings, cx));
+    run.sized(cx, 940., 260.);
+    run.clear_list_bar(cx, sizes::SIDE_WIDTH_APP);
+    run.none_when_it_fits(cx, "side-scroll");
 }
 
 #[gpui_kit::test]
@@ -418,6 +449,15 @@ fn the_bars_of_the_settings_of_a_server_stand_clear(cx: &mut TestAppContext) {
         run.clear_bar(cx, card, &[color::CARD]);
         run.none_when_it_fits(cx, card);
     }
+}
+
+#[gpui_kit::test]
+fn the_bar_of_the_sections_of_the_settings_stands_beside_them(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::settings_mockup());
+    run.model(cx, |model, cx| model.open(Page::Settings, cx));
+    run.sized(cx, 940., 420.);
+    run.clear_list_bar(cx, sizes::SIDE_WIDTH);
+    run.none_when_it_fits(cx, "side-scroll");
 }
 
 #[gpui_kit::test]
