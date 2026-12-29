@@ -13,8 +13,8 @@ use gpui_kit::{
 };
 use mcsm_core::{layout::Item, run::RunState};
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, button, card, focus_mark, icon, icon_button,
-    keyed_focus, segmented, status_dot, text_input,
+    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, focus_mark,
+    icon, icon_button, keyed_focus, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
@@ -867,6 +867,7 @@ impl Render for HomePage {
                 }),
             );
 
+        let arrived = arriving("home-filtered", self.only_running, window, cx);
         let sections = self.sections(cx);
         let content: AnyElement = if sections.is_empty() {
             div()
@@ -925,6 +926,14 @@ impl Render for HomePage {
             .flex()
             .flex_col()
             .child(search_bar)
-            .child(content)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .child(content),
+            )
     }
 }

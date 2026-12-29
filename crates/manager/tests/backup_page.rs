@@ -1604,6 +1604,26 @@ fn a_server_that_is_on_by_then_is_asked_about_again(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_bar_of_the_space_is_that_of_its_server(cx: &mut TestAppContext) {
+    let backend = backend_with_backups().with_server("lab", "모드 실험실");
+    backend.set_backups("lab", sample_overview());
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    let bars = |cx: &mut TestAppContext| {
+        [OAK, "lab"].map(|server| {
+            let id = format!("backup-usage-bar-{server}");
+            run.step(cx, |window, _| window.try_find(id).is_some())
+        })
+    };
+    assert_eq!(bars(cx), [true, false]);
+
+    // Another bar, so that it does not fill from what the one before held.
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select("lab", cx)));
+    cx.run_until_parked();
+    assert_eq!(bars(cx), [false, true]);
+}
+
+#[gpui_kit::test]
 fn a_question_closes_with_its_server_or_its_backup(cx: &mut TestAppContext) {
     let backend = backend_with_backups().with_server("lab", "모드 실험실");
     backend.set_backups("lab", sample_overview());

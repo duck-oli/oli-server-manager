@@ -32,8 +32,8 @@ use mcsm_core::{
     plans::AUTO_BACKUP,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, TabItem, button, card, context_menu, icon_button, menu_entry, moving_bar,
-    progress_bar, tabs,
+    BtnStyle, IconName, Rise as _, TabItem, arriving_in, button, card, context_menu, icon_button,
+    menu_entry, moving_bar, newcomers, progress_bar, tabs,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_scrollbar,
 };
@@ -483,6 +483,7 @@ impl BackupPage {
 
     fn summary_card(
         &self,
+        server: &str,
         overview: &BackupOverview,
         next_auto: Option<SystemTime>,
         backup_dir: Option<&PathBuf>,
@@ -511,11 +512,11 @@ impl BackupPage {
                     .child(line("backup-usage", usage_head)),
             )
             .when_some(usage_bar, |this, (label, fraction)| {
-                this.child(
-                    div()
-                        .mt(size::BACKUP_BAR_ABOVE)
-                        .child(progress_bar(fraction, label.into()).id("backup-usage-bar")),
-                )
+                // Another server's is another bar: it does not fill from what
+                // the one before held.
+                let bar = progress_bar(fraction, label.into())
+                    .id(format!("backup-usage-bar-{server}"));
+                this.child(div().mt(size::BACKUP_BAR_ABOVE).child(bar))
             });
 
         let row = match self.tab {
@@ -751,13 +752,24 @@ impl BackupPage {
     }
 }
 
+/// Takes the room that is left of the page.
+fn column() -> Div {
+    div().flex_1().min_h_0().flex().flex_col()
+}
+
 impl Render for BackupPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(server) = self.server.clone() else {
             return div().into_any_element();
         };
+        let of = server.clone();
+        let place = arriving_in("backup-place", of, self.settings, window, cx);
         if self.settings {
-            return self.settings_view(&server, window, cx).into_any_element();
+            let settings = self.settings_view(&server, window, cx);
+            return column()
+                .risen(place, size::ARRIVE)
+                .child(settings)
+                .into_any_element();
         }
         let (error, overview, active_job, next_auto, backup_dir, automatic_off) = {
             let model = self.model.read(cx);
@@ -921,13 +933,17 @@ impl Render for BackupPage {
         let now = SystemTime::now();
         let top_card = match &active_job {
             Some(job) => self.job_card(job),
-            None => self.summary_card(&overview, next_auto, backup_dir.as_ref(), now),
+            None => self.summary_card(&server, &overview, next_auto, backup_dir.as_ref(), now),
         };
 
         let items = match self.tab {
             Tab::Auto => &overview.auto.backups,
             Tab::Manual => &overview.manual.backups,
         };
+        let shown = format!("{server}-{selected_tab}");
+        let arrived = arriving_in("backup-tab", server.clone(), selected_tab, window, cx);
+        let ids = items.iter().map(|info| info.id.clone());
+        let came = newcomers("backup-came", shown, ids, window, cx);
         let list_card: AnyElement = if items.is_empty() {
             card()
                 .p(size::DIALOG_PAD)
@@ -938,7 +954,15 @@ impl Render for BackupPage {
             let shared = self.shared_minutes_of(&server, now, cx);
             let rows: Vec<AnyElement> = items
                 .iter()
-                .map(|info| self.backup_row(self.tab, info, now, &shared, cx))
+                .map(|info| {
+                    let row = self.backup_row(self.tab, info, now, &shared, cx);
+                    let part = came.get(&info.id).copied().unwrap_or(1.);
+                    div()
+                        .flex_none()
+                        .risen(part, Pixels::ZERO)
+                        .child(row)
+                        .into_any_element()
+                })
                 .collect();
             // As high as its lines, and no higher than there is room for.
             let height = size::BACKUP_ROW * items.len() as f32 + size::BACKUP_LIST_PAD * 2.;
@@ -984,9 +1008,18 @@ impl Render for BackupPage {
             .min_h_0()
             .flex()
             .flex_col()
+            .risen(place, size::ARRIVE)
             .child(tab_bar)
             .child(top_card)
-            .child(list_card)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .child(list_card),
+            )
             .into_any_element()
     }
 }

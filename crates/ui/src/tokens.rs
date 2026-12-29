@@ -441,6 +441,10 @@ pub mod size {
 
     pub const POPUP_PAD: Pixels = px(16.);
     pub const POPUP_GAP: Pixels = px(8.);
+    /// How far below its place a page, a dialog or a notice comes from.
+    pub const ARRIVE: Pixels = px(8.);
+    /// How much nearer to its button a menu or a list comes from.
+    pub const OPENING: Pixels = px(4.);
     pub const DOWNLOADS: Pixels = px(330.);
     pub const MENU_PAD: Pixels = px(4.);
     pub const MENU_ITEM: Pixels = px(32.);
@@ -709,10 +713,16 @@ pub const GHOST_OPACITY: f32 = 0.95;
 pub mod motion {
     use std::time::Duration;
 
-    /// Answers to what the user does.
+    /// A colour, a switch, the ground under what is pressed.
     pub const QUICK: Duration = Duration::from_millis(120);
-    /// Folding the menu.
-    pub const FOLD: Duration = Duration::from_millis(160);
+    /// What goes.
+    pub const LEAVE: Duration = Duration::from_millis(120);
+    /// What changes its place, its height or its width.
+    pub const MOVE: Duration = Duration::from_millis(200);
+    /// What comes.
+    pub const ENTER: Duration = Duration::from_millis(200);
+    /// The two points of the curve that all of them slow down by.
+    pub const SLOWING: (f32, f32, f32, f32) = (0.2, 0., 0., 1.);
     /// One turn of the download ring while the size is unknown.
     pub const RING_TURN: Duration = Duration::from_millis(1200);
     /// How long a curve takes to new values.

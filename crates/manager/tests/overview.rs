@@ -436,6 +436,8 @@ fn the_curve_moves_to_new_values_of_the_same_metric(cx: &mut TestAppContext) {
     assert!(asks_for_frames(cx));
     // The other metric is another curve.
     run.click(cx, "메모리");
+    // The mark of the tabs is there before a curve would be.
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
     assert!(!asks_for_frames(cx));
 }
 
@@ -1542,4 +1544,92 @@ fn the_choice_of_the_curve_has_a_name(cx: &mut TestAppContext) {
             .collect::<Vec<_>>()
     });
     assert_eq!(names, ["그래프"]);
+}
+
+#[gpui_kit::test]
+fn a_crash_in_a_low_window_does_not_move_the_console_up_and_back(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    resize(&run, cx, 940., 600.);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let top =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("console").bounds().top());
+    let curve = top(cx);
+    let crashed = RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+    run.set_state(cx, OAK, crashed);
+    let notice = top(cx);
+    run.advance(cx, 300);
+    assert_eq!(top(cx), notice);
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(top(cx), curve);
+    run.advance(cx, 300);
+    assert_eq!(top(cx), curve);
+}
+
+#[gpui_kit::test]
+fn the_page_of_another_server_comes_once_and_its_bar_is_its_own(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let fills = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let bars = window.find_all_by_role(Role::ProgressIndicator);
+            let bars = bars.iter().map(|bar| bar.bounds());
+            let bar = bars.reduce(|a, b| if a.size.width > b.size.width { a } else { b });
+            let bar = bar.expect("the bar of the players");
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            let inside = quads.iter().filter(|quad| {
+                let at = quad.bounds.map(|side| px(side.0 / scale));
+                at.left() == bar.left() && at.top() == bar.top() && at.size.width < bar.size.width
+            });
+            inside.count()
+        })
+    };
+    run.advance(cx, 300);
+    assert!(fills(cx) > 0, "four of twenty");
+    cx.update(|cx| {
+        run.model.update(cx, |model, cx| {
+            let other = model.servers()[1].id.clone();
+            model.select(&other, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(fills(cx), 0, "nothing of the server before");
+
+    for page in [Page::Users, Page::Settings, Page::Backup, Page::Content] {
+        run.open_page(cx, page);
+        run.advance(cx, 300);
+        let to = |cx: &mut TestAppContext, at: usize| {
+            cx.update(|cx| {
+                run.model.update(cx, |model, cx| {
+                    let id = model.servers()[at].id.clone();
+                    model.select(&id, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        // The lowest and the highest that anything of it is drawn.
+        let tops = |cx: &mut TestAppContext| {
+            run.step(cx, |window, _| {
+                let labels = window.find_all_by_role(Role::Label);
+                let tops: Vec<f32> = labels
+                    .iter()
+                    .map(|at| f32::from(at.bounds().top()))
+                    .collect();
+                tops
+            })
+        };
+        to(cx, 0);
+        run.advance(cx, 300);
+        to(cx, 1);
+        let begin = tops(cx);
+        run.advance(cx, 300);
+        let end = tops(cx);
+        assert_eq!(begin.len(), end.len(), "{page:?}");
+        for (begin, end) in begin.iter().zip(&end) {
+            assert!((begin - end).abs() <= 8.1, "{page:?}: {begin} to {end}");
+        }
+    }
 }
