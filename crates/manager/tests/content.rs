@@ -3863,3 +3863,39 @@ fn another_source_comes_up_below_a_head_that_stays(cx: &mut TestAppContext) {
     cx.executor().advance_clock(motion::MOVE);
     assert_eq!(top(cx, "found-filters"), filters);
 }
+
+#[gpui_kit::test]
+fn a_file_that_comes_fades_in_as_the_wait_for_it_closes(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(motion::MOVE);
+        run.step(cx, |_, _| ());
+    };
+    let asks_for_frames = |cx: &mut TestAppContext| {
+        let window = run.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    };
+    let card = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find(("web-title", 0usize)).bounds().top()
+        })
+    };
+    wait(cx);
+    run.came(cx, &["Shop-1.0.jar"]);
+    let first = card(cx);
+    wait(cx);
+    assert!(first > card(cx), "the waiting words close above it");
+    wait(cx);
+    assert!(!asks_for_frames(cx));
+    run.came(cx, &["Shop-1.0.jar", "Chairs-2.0.jar"]);
+    assert!(asks_for_frames(cx), "only the new one fades in");
+    wait(cx);
+    assert!(!asks_for_frames(cx));
+}

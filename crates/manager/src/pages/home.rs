@@ -5,8 +5,8 @@
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle, Image,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Image,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, TestSupportExt as _, Window, base::Button, component::input::InputEvent,
     div, img, prelude::FluentBuilder as _,
@@ -14,7 +14,7 @@ use gpui_kit::{
 use mcsm_core::{layout::Item, run::RunState};
 use mcsm_ui::{
     BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, focus_mark,
-    icon, icon_button, keyed_focus, segmented, status_dot, text_input,
+    icon, icon_button, keyed_focus, newcomers, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
@@ -497,6 +497,19 @@ impl HomePage {
         sections
     }
 
+    /// The row of a server, as much of it as has come.
+    fn listed_row(
+        &self,
+        row: RowData,
+        came: &HashMap<String, f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let part = came.get(&row.id).copied().unwrap_or(1.);
+        let row = self.render_row(row, window, cx);
+        div().flex_none().risen(part, Pixels::ZERO).child(row)
+    }
+
     fn render_row(&self, row: RowData, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id.clone();
         let open_id = SharedString::from(format!("home-row-{id}"));
@@ -868,6 +881,15 @@ impl Render for HomePage {
 
         let arrived = arriving("home-filtered", self.only_running, window, cx);
         let sections = self.sections(cx);
+        // A server that is new in the list fades in. What the choice above or a
+        // name typed brings in stands at once.
+        let ids = sections.iter().flat_map(|section| match section {
+            Section::Loose(rows) | Section::Group { rows, .. } => rows.iter(),
+        });
+        let ids: Vec<String> = ids.map(|row| row.id.clone()).collect();
+        let query = normalize(&self.search.read(cx).value());
+        let of = format!("{}-{query}", self.only_running);
+        let came = newcomers("home-came", of, ids, window, cx);
         let content: AnyElement = if sections.is_empty() {
             nothing_found(
                 "home-empty",
@@ -876,28 +898,33 @@ impl Render for HomePage {
             )
             .into_any_element()
         } else {
-            let items: Vec<AnyElement> =
-                sections
-                    .into_iter()
-                    .map(|section| match section {
-                        Section::Loose(rows) => card()
-                            .flex_none()
-                            .p(size::HOME_LIST_PAD)
-                            .flex()
-                            .flex_col()
-                            .children(rows.into_iter().map(|row| self.render_row(row, window, cx)))
-                            .into_any_element(),
-                        Section::Group { id, name, rows } => div()
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .child(self.render_heading(&id, name, window, cx))
-                            .child(card().p(size::HOME_LIST_PAD).flex().flex_col().children(
-                                rows.into_iter().map(|row| self.render_row(row, window, cx)),
-                            ))
-                            .into_any_element(),
-                    })
-                    .collect();
+            let items: Vec<AnyElement> = sections
+                .into_iter()
+                .map(|section| match section {
+                    Section::Loose(rows) => card()
+                        .flex_none()
+                        .p(size::HOME_LIST_PAD)
+                        .flex()
+                        .flex_col()
+                        .children(
+                            rows.into_iter()
+                                .map(|row| self.listed_row(row, &came, window, cx)),
+                        )
+                        .into_any_element(),
+                    Section::Group { id, name, rows } => div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_heading(&id, name, window, cx))
+                        .child(
+                            card().p(size::HOME_LIST_PAD).flex().flex_col().children(
+                                rows.into_iter()
+                                    .map(|row| self.listed_row(row, &came, window, cx)),
+                            ),
+                        )
+                        .into_any_element(),
+                })
+                .collect();
 
             let list = div()
                 .id("home-list")

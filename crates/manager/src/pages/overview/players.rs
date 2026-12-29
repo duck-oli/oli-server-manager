@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use mcsm_core::{ping::Players, run::RunState};
 use mcsm_ui::{
-    card, face, focus_mark, progress_bar,
+    Rise as _, card, face, focus_mark, newcomers, progress_bar,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
@@ -161,6 +161,10 @@ impl Roster {
                 .child(line("players-note", text))
                 .into_any_element()
         };
+        // One who joins fades in; those of another server, or of a server that
+        // has only just come on, stand.
+        let of = format!("{server}-{on}");
+        let came = newcomers("players-came", of, players.names.clone(), window, cx);
         let mut rows = Vec::new();
         match state {
             RunState::Stopped | RunState::Crashed { .. } => rows.push(note("서버를 켜면 보입니다")),
@@ -184,7 +188,10 @@ impl Roster {
                         cursor: cursor == ix,
                         focused,
                     };
-                    rows.push(self.row(row, page.clone(), window));
+                    let part = came.get(name).copied().unwrap_or(1.);
+                    let row = self.row(row, page.clone(), window);
+                    let shown = div().flex_none().risen(part, Pixels::ZERO).child(row);
+                    rows.push(shown.into_any_element());
                 }
                 let others = (online as usize).saturating_sub(players.names.len());
                 if players.names.is_empty() {

@@ -1657,3 +1657,26 @@ fn the_page_of_another_server_comes_once_and_its_bar_is_its_own(cx: &mut TestApp
         }
     }
 }
+
+#[gpui_kit::test]
+fn a_player_who_joins_fades_in(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let asks_for_frames = |cx: &mut TestAppContext| {
+        let window = run.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    };
+    assert!(!asks_for_frames(cx), "who is there stands");
+    // Another in the place of one, so that the count stays.
+    let mut overview = run.overview(cx, OAK);
+    *overview.players.names.last_mut().unwrap() = "Newcomer".to_string();
+    run.set_overview(cx, OAK, overview);
+    assert!(asks_for_frames(cx));
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+    assert!(!asks_for_frames(cx));
+}

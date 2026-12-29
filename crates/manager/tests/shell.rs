@@ -2478,3 +2478,34 @@ fn a_window_opened_meanwhile_leaves_the_server_alone(cx: &mut TestAppContext) {
         assert_eq!(run.count(&Call::Stop(OAK.into())), usize::from(online == 0));
     }
 }
+
+#[gpui_kit::test]
+fn a_server_that_is_new_in_the_list_of_the_running_fades_in(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.step(cx, |window, cx| window.click("home", cx));
+    run.click(cx, "켜짐");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let asks_for_frames = |cx: &mut TestAppContext| {
+        let window = run.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    };
+    let rest = |cx: &mut TestAppContext| {
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            run.step(cx, |_, _| ());
+        }
+    };
+    rest(cx);
+    assert!(!asks_for_frames(cx));
+    let since = SystemTime::now();
+    run.backend.set_state(LAB, RunState::Running { since });
+    cx.run_until_parked();
+    assert!(asks_for_frames(cx));
+    rest(cx);
+    assert!(!asks_for_frames(cx));
+}
