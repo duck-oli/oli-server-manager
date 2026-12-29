@@ -85,11 +85,9 @@ struct State {
     /// Whether someone has asked for the thread since it last made sure that it is
     /// needed.
     needed: bool,
-    /// Whether someone has wanted to see it.
-    asked: bool,
     /// Whether it is to be looked at at once.
     wake: bool,
-    /// When its folder was last to be counted, or else when it first ran.
+    /// When its folder was last to be counted.
     counted: Option<Instant>,
 }
 
@@ -207,7 +205,6 @@ impl Meter {
         state.told = Duration::ZERO;
         state.slowest = state.pace;
         state.usage = None;
-        state.counted.get_or_insert_with(Instant::now);
         state.runs += 1;
         let number = state.runs;
         state.run = Some(Run {
@@ -465,11 +462,14 @@ impl Meter {
         true
     }
 
-    /// Whether the folder of a running server is to be counted again.
-    fn is_count_due(&self, interval: Duration) -> bool {
+    /// Whether the folder is to be counted for who looks at its room: it never
+    /// was, or that is `interval` ago and they have just come (`opened`) or the
+    /// server runs. One that is off changes only by what has it counted itself.
+    fn is_count_due(&self, interval: Duration, opened: bool) -> bool {
         let state = self.lock();
-        let over = |counted: Instant| counted.elapsed() >= interval;
-        state.run.is_some() && state.counted.is_none_or(over)
+        let is_old = |counted: Instant| counted.elapsed() >= interval;
+        let again = opened || state.run.is_some();
+        state.counted.is_none_or(|counted| again && is_old(counted))
     }
 
     /// Waits until `next`, or until there is a reason to look before.
@@ -567,9 +567,6 @@ pub(super) fn overview(slot: &Arc<Slot>) -> watch::Receiver<Overview> {
     // First of all, since a thread that no one listens to ends.
     let receiver = meter.overview.subscribe();
     if meter.target().is_some() || slot.shared.store.dir(&slot.id).is_some() {
-        if !std::mem::replace(&mut meter.lock().asked, true) {
-            count(slot);
-        }
         // It may be long since anyone told how it is.
         meter.publish(&mut meter.lock());
         look_after(slot);
@@ -611,6 +608,8 @@ fn keep_looking(slot: &Arc<Slot>) {
     // time. And the process there was then.
     let (mut read, mut looked) = (None::<Instant>, None::<Instant>);
     let mut known: Option<Arc<Process>> = None;
+    // Which look at its room the user had the last time around, if any.
+    let mut shown = None;
     let is_due = |at: Option<Instant>, interval| at.is_none_or(|at| at.elapsed() >= interval);
     while !shared.over.load(Ordering::SeqCst) {
         meter.asks_need();
@@ -668,12 +667,18 @@ fn keep_looking(slot: &Arc<Slot>) {
 
         let process = target.as_ref().map(|(process, ..)| process);
         let is_other = known.as_ref().map(Arc::as_ptr) != process.map(Arc::as_ptr);
-        if is_other || is_due(looked, shared.look_interval) {
+        let looks = is_other || is_due(looked, shared.look_interval);
+        // The folder is counted only for who sees how large it is: at once when
+        // they come, if what is known is old, and then at its own pace.
+        let shows = shared.shows_room(&slot.id);
+        let opened = shows.is_some() && std::mem::replace(&mut shown, shows) != shows;
+        let counts = shows.is_some() && (opened || looks);
+        if counts && meter.is_count_due(shared.count_interval, opened) {
+            count(slot);
+        }
+        if looks {
             looked = Some(Instant::now());
             known = process.cloned();
-            if meter.is_count_due(shared.count_interval) {
-                count(slot);
-            }
 
             meter.has_memory(memory.unwrap_or_else(|| (shared.free_memory_mb)()));
             if let Some(dir) = dir {

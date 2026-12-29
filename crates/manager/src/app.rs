@@ -2229,6 +2229,9 @@ impl AppModel {
         let seen = !self.hidden && !self.minimized && self.page.of_a_server();
         let id = self.selected().filter(|item| seen && item.view().is_some());
         self.backend.sees(id.map(|item| item.id.as_str()));
+        // Only the page that shows how large its folder is has it counted.
+        let room = id.filter(|_| self.page == Page::Performance);
+        self.backend.sees_room(room.map(|item| item.id.as_str()));
     }
 
     fn watch_overview(&mut self, cx: &mut Context<Self>) {

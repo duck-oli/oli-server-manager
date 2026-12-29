@@ -66,6 +66,10 @@ pub(super) struct Shared {
     pace: Mutex<Pace>,
     /// The server the user looks at.
     looked_at: Mutex<Option<String>>,
+    /// The server whose room the user looks at: the size of its folder and what
+    /// is left on its drive. And how often they have come to look at one, so that
+    /// one who was away for a moment only is known to have come again.
+    room_of: Mutex<(Option<String>, u64)>,
     pace_interval: Arc<PaceInterval>,
     pub(super) look_interval: Duration,
     pub(super) count_interval: Duration,
@@ -98,6 +102,7 @@ impl Shared {
             free_memory_mb: options.free_memory_mb,
             pace: Mutex::new(store.settings().look_pace),
             looked_at: Mutex::default(),
+            room_of: Mutex::default(),
             pace_interval: options.pace_interval,
             look_interval: options.look_interval,
             count_interval: options.count_interval,
@@ -132,6 +137,23 @@ impl Shared {
 
     pub(super) fn is_looked_at(&self, id: &str) -> bool {
         lock(&self.looked_at).as_deref() == Some(id)
+    }
+
+    /// Whether that is new.
+    pub(super) fn look_at_room(&self, id: Option<&str>) -> bool {
+        let mut room_of = lock(&self.room_of);
+        let is_new = room_of.0.as_deref() != id;
+        if is_new {
+            *room_of = (id.map(str::to_string), room_of.1.wrapping_add(1));
+        }
+        is_new
+    }
+
+    /// Which look at the room of this server the user has now, counted over all
+    /// servers. `None` if they do not look at it.
+    pub(super) fn shows_room(&self, id: &str) -> Option<u64> {
+        let room_of = lock(&self.room_of);
+        (room_of.0.as_deref() == Some(id)).then_some(room_of.1)
     }
 
     /// How often the server is read now.
