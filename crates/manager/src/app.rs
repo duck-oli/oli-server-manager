@@ -2310,13 +2310,24 @@ impl AppModel {
         cx.spawn(async move |this, cx| {
             // When lines were last taken over.
             let mut taken: Option<Instant> = None;
+            // Whether the lines were read again because the backend let go of
+            // them, and nothing came since.
+            let mut let_go = false;
             loop {
                 // `None`: lines were lost, so all of them are read again.
                 let first = match new_lines.recv().await {
                     Ok(line) => Some(line),
                     Err(RecvError::Lagged(_)) => None,
+                    // The server was taken off the list, and may be on it again
+                    // by now: it begins with no lines. Asked once, as a backend
+                    // that has nothing of it says the same again.
+                    Err(RecvError::Closed) if !let_go => {
+                        let_go = true;
+                        None
+                    }
                     Err(RecvError::Closed) => break,
                 };
+                let_go &= first.is_none();
                 // A line alone is shown at once. Those that come close together
                 // are shown together: as many as wait by then, which is no more
                 // than the backend lets wait.
