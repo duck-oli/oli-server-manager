@@ -118,7 +118,8 @@ pub trait Outside: Send + Sync {
 
 /// The manager of a link and Modrinth itself.
 pub struct Real {
-    pub friend: Arc<Friend>,
+    /// The connection to the manager, if there is one now.
+    pub friend: Arc<dyn Fn() -> Option<Arc<Friend>> + Send + Sync>,
     pub http: Arc<Http>,
     /// Whether a game runs from a folder, as who starts the games knows.
     pub runs: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
@@ -132,7 +133,8 @@ impl Outside for Real {
         from: u64,
     ) -> mcsm_core::Result<Box<dyn AsyncRead + Send + Unpin>> {
         // Why it is not there is told by how the manager is reached.
-        let coming = self.friend.bytes(sha512, from).await;
+        let friend = (self.friend)().ok_or(CoreError::Offline)?;
+        let coming = friend.bytes(sha512, from).await;
         Ok(Box::new(coming.map_err(|_| CoreError::Offline)?))
     }
 
@@ -313,6 +315,19 @@ pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<()> 
         fitted(&game, wanted, plan, &job).await
     })
     .await
+}
+
+/// Whether something was fitted for this game once. Reads the disk.
+pub fn was_fitted(game: &Game) -> bool {
+    record::read(game).is_ok_and(|record| record.is_some())
+}
+
+/// Forgets what was laid into the folder of a game, once that folder is gone: what
+/// comes there next is asked for as the first time.
+pub async fn forget(game: &Game) -> Result<()> {
+    let game = game.clone();
+    let _turn = turn(&game.folder).await;
+    blocking(move || record::forget(&game)).await
 }
 
 /// The work of [`fit`], for whoever has the turn of the folder.

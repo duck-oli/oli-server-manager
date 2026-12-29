@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use crate::{
     Result,
-    backend::{Backend, Manager, Reach, Server},
+    backend::{Added, Backend, Manager, Reach, Server},
 };
 
 /// The demo of a variant of `--demo`. All but those named show the two servers of
@@ -60,6 +60,8 @@ fn manager(reach: Reach) -> Manager {
             game: card.game.clone(),
             color: Some(color),
             card: matches!(reach, Reach::There { .. }).then_some(card),
+            let_in: None,
+            max: 20,
         }
     };
     Manager {
@@ -83,7 +85,7 @@ impl Backend for Demo {
         self.set_aside
     }
 
-    async fn add(&self, invite: Invite) -> Result<()> {
+    async fn add(&self, invite: Invite) -> Result<Added> {
         self.shown.send_modify(
             |list| match list.iter_mut().find(|one| one.host == invite.host) {
                 Some(one) => one.reach = Reach::Connecting,
@@ -95,8 +97,12 @@ impl Backend for Demo {
                 }),
             },
         );
-        Ok(())
+        Ok(Added::New)
     }
+
+    async fn again(&self, _: [u8; 32]) {}
+
+    fn tell_me(&self, _: Option<crate::account::Player>) {}
 
     async fn remove(&self, host: [u8; 32]) -> Result<()> {
         self.shown

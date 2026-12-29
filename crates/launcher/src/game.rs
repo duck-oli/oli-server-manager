@@ -100,6 +100,8 @@ pub struct Need {
     /// Without the few files of Fabric and Quilt whose size nobody tells, and without
     /// Java.
     pub bytes: u64,
+    /// What its Java takes, if it is not there.
+    pub java: u64,
     pub files: usize,
 }
 
@@ -133,7 +135,10 @@ pub async fn need(launch: &Launch, home: &Home, job: &Job) -> Result<Need> {
     let plan = Plan::new(launch, home, job).await?;
     let missing = look(plan.all_files(), home, job).await?;
     let fetched = || missing.iter().filter(|(_, place)| *place == Place::Nowhere);
+    let major = plan.version.java;
+    let java = async { Ok(job.outside.java_size(major, &job.cancel).await?) };
     Ok(Need {
+        java: job.stoppable(java).await?,
         bytes: fetched().filter_map(|(file, _)| file.size).sum(),
         files: fetched().count(),
     })

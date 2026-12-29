@@ -1,0 +1,159 @@
+//! The parts of the launcher as the work uses them, in a temporary folder and against
+//! a manager of the test's own within this PC.
+
+mod common;
+
+use std::{fs, path::PathBuf, sync::Arc};
+
+use common::*;
+use mcsm_core::{http::Http, java::JavaStore};
+use mcsm_launcher::{
+    account::{Account, Ends},
+    backend::{Backend, Reach, Real as Managers},
+    game::Home,
+    hands::{Hands, Real, Site},
+    loaders::Web,
+    paths::Paths,
+    play::Play,
+    shown::{Id, Own},
+};
+use mcsm_link::{Invite, Net, NetError, Port, Proto, State};
+use tokio::{net::TcpListener, time::timeout};
+
+struct World {
+    hands: Real,
+    managers: Managers,
+    id: Id,
+    temp: tempfile::TempDir,
+    host: mcsm_link::Host,
+}
+
+async fn world() -> World {
+    let mut server = card("lab", "모드 실험실", State::On);
+    server.ports = vec![Port {
+        number: 25565,
+        proto: Proto::Tcp,
+    }];
+    let (door, host, key) = manager(vec![server]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    let net = Net::Here { host: host.port() };
+    let managers = Managers::open(&paths, net).await.unwrap();
+    let invite = Invite {
+        host: key.id(),
+        secret: *door.secret.lock().unwrap(),
+    };
+    managers.add(invite).await.unwrap();
+    let mut list = managers.managers();
+    let there = list.wait_for(|list| matches!(list[0].reach, Reach::There { .. }));
+    timeout(LONG, there).await.unwrap().unwrap();
+    let core = paths.core();
+    let web = Web {
+        http: Arc::new(Http::new(&core).unwrap()),
+        java: Arc::new(JavaStore::new(&core)),
+    };
+    World {
+        hands: Real {
+            // Nobody is at that port.
+            account: Arc::new(Account::open(&paths.state, Ends::local(1))),
+            friends: managers.friends(),
+            http: web.http.clone(),
+            play: Arc::new(Play::with(&paths, Arc::new(web), Home::default())),
+            paths,
+            minecraft: None,
+        },
+        managers,
+        id: Id {
+            host: key.id(),
+            server: "lab".into(),
+        },
+        temp,
+        host,
+    }
+}
+
+impl World {
+    fn site(&self, folder: Option<PathBuf>) -> Site {
+        Site {
+            id: self.id.clone(),
+            own: Own {
+                folder,
+                ..Own::default()
+            },
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_way_is_the_address_if_it_answers_and_else_a_door() {
+    let world = world().await;
+    let list = world.managers.managers().borrow().clone();
+    let mut card = list[0].servers[0].card.clone().unwrap();
+    // A port that takes nobody in.
+    let nobody = {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        socket.local_addr().unwrap()
+    };
+    card.address = Some(nobody.to_string());
+    let way = world.hands.way(&world.id, &card).await.unwrap();
+    assert!(way.address.ip().is_loopback() && way.address != nobody);
+    assert!(way.door.is_some() && way.taken.is_none());
+
+    // One that answers as a server does.
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let there = socket.local_addr().unwrap();
+    let answers = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut friend, _) = socket.accept().await.unwrap();
+        let status = br#"{"players":{"online":3,"max":20}}"#;
+        let mut packet = vec![status.len() as u8 + 2, 0, status.len() as u8];
+        packet.extend_from_slice(status);
+        friend.write_all(&packet).await.unwrap();
+        friend
+    });
+    card.address = Some(there.to_string());
+    let way = world.hands.way(&world.id, &card).await.unwrap();
+    assert_eq!(way.address, there);
+    assert!(way.door.is_none());
+    answers.await.unwrap();
+    world.managers.close().await;
+    in_house(&world.host, 0).await;
+    let away = world.hands.way(&world.id, &card).await;
+    assert!(matches!(away.map(|_| ()), Err(NetError::Away)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_empty_folder_can_hold_a_game() {
+    let world = world().await;
+    let empty = world.temp.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert!(world.hands.can_hold(&empty).await);
+    assert!(!world.hands.holds_something(&empty).await);
+    assert_eq!(fs::read_dir(&empty).unwrap().count(), 0, "nothing is left");
+    fs::write(empty.join("world"), "").unwrap();
+    assert!(!world.hands.can_hold(&empty).await);
+    assert!(world.hands.holds_something(&empty).await);
+    for none in [world.temp.path().join("none"), "relative".into()] {
+        assert!(!world.hands.can_hold(&none).await);
+    }
+    world.managers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_server_has_its_folder_or_that_of_the_friend() {
+    let world = world().await;
+    let own = world.hands.folder(&world.site(None));
+    assert!(own.starts_with(world.temp.path()));
+    assert!(own.to_string_lossy().ends_with("-lab"));
+    let picked = world.temp.path().join("picked");
+    let site = world.site(Some(picked.clone()));
+    assert_eq!(world.hands.folder(&site), picked);
+    assert!(!world.hands.was_fitted(&site).await);
+    assert!(world.hands.running().is_none());
+    // The manager has no list for it.
+    let pack = world.hands.pack(&world.id).await;
+    assert!(matches!(pack.map(|_| ()), Err(NetError::NotThere)));
+    assert!(world.hands.kept_pack(&world.id).await.is_none());
+    world.managers.close().await;
+}

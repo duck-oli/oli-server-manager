@@ -11,7 +11,7 @@ use gpui_kit::{
 use mcsm_launcher::{
     Error,
     app::{Launcher, open_window},
-    backend::{Backend, Manager, Reach},
+    backend::{Added, Backend, Manager, Reach},
     demo::Demo,
     one::{Answer as Said, Taken},
 };
@@ -73,7 +73,7 @@ impl Backend for Asked {
         self.demo.list_set_aside()
     }
 
-    async fn add(&self, invite: Invite) -> mcsm_launcher::Result<()> {
+    async fn add(&self, invite: Invite) -> mcsm_launcher::Result<Added> {
         self.added.lock().unwrap().push(invite.clone());
         match self.answer {
             Answer::Added => self.demo.add(invite).await,
@@ -86,6 +86,10 @@ impl Backend for Asked {
     async fn remove(&self, host: [u8; 32]) -> mcsm_launcher::Result<()> {
         self.demo.remove(host).await
     }
+
+    async fn again(&self, _: [u8; 32]) {}
+
+    fn tell_me(&self, _: Option<mcsm_launcher::account::Player>) {}
 
     async fn close(&self) {}
 }

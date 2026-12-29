@@ -98,7 +98,7 @@ impl Launcher {
             let added = backend.add(invite).await;
             if let Some(taken) = taken {
                 match &added {
-                    Ok(()) => taken.answer(),
+                    Ok(_) => taken.answer(),
                     // One that came while closing is not answered: the second
                     // start then tries again.
                     Err(Error::Closed) => {}

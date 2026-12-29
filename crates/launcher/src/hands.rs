@@ -1,0 +1,573 @@
+//! What [`crate::work::Work`] is done with: the account, the managers, the fitting of
+//! the files and the start of the game, each behind one call. [`Real`] is the parts of
+//! the launcher themselves; tests put others in their place.
+
+use std::{
+    any::Any,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use mcsm_core::{
+    content::{Sha512, sha512_of},
+    http::Http,
+    install::Progress,
+    ping::ping,
+    run::split_args,
+    store::{read_up_to, write_atomic},
+    web_files::{Watching, downloads_folder},
+};
+use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, ServerCard};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use windows_sys::Win32::{
+    NetworkManagement::IpHelper::GetNetworkConnectivityHint,
+    Networking::WinSock::{
+        NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintLocalAccess,
+        NetworkConnectivityLevelHintNone,
+    },
+    System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    },
+    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+};
+
+use crate::{
+    Error, Result,
+    account::{Account, Out, Player, Session, Token},
+    backend::Friends,
+    fit::{self, Game, Plan},
+    game::Ready,
+    loaders::LoaderVersion,
+    logs::{self, Listen},
+    paths::Paths,
+    play::{Play, Sizes, Wish},
+    shown::{Id, Own},
+    start::{Ended, Running},
+};
+
+/// How long the address of a server has to answer before the other way is taken.
+const ANSWERS: Duration = Duration::from_secs(4);
+/// The folder of the lists as they came last, among what is kept.
+const LISTS: &str = "lists";
+
+/// The game of a server, with what the friend set for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    pub id: Id,
+    pub own: Own,
+}
+
+/// The way from the game to its server.
+pub struct Way {
+    pub address: SocketAddr,
+    /// What has to be kept as long as the game is to reach the server, where it goes
+    /// through the launcher.
+    pub door: Option<Box<dyn Any + Send + Sync>>,
+    /// Another program holds a port of a mod: its name, if Windows tells it.
+    pub taken: Option<Option<String>>,
+}
+
+/// A game that is ready to be started. What is in it only the hands know that made it.
+pub struct Set(pub Box<dyn Any + Send + Sync>);
+
+/// How it is with a game that was started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    pub window: bool,
+    /// Whether it got into the server, where it said something of that since the last
+    /// look.
+    pub shut_out: Option<bool>,
+    pub ended: Option<Ended>,
+}
+
+/// A game that was started. It goes on when this is let go.
+#[async_trait]
+pub trait Runs: Send {
+    async fn look(&mut self) -> Look;
+}
+
+/// A file that came into the folder of downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Came {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// Tells what came into the folder of downloads since it was made.
+pub type Coming = Box<dyn FnMut() -> Vec<Came> + Send>;
+
+#[async_trait]
+pub trait Hands: Send + Sync + 'static {
+    fn player(&self) -> Option<Player>;
+    /// Opens the page in the browser itself.
+    async fn sign_in(&self, cancel: &CancellationToken) -> Result<Player, Out>;
+    async fn session(&self) -> Result<Session, Out>;
+    async fn sign_out(&self) -> Result<(), Out>;
+
+    /// The folder of the game, whether it is there or not.
+    fn folder(&self, site: &Site) -> PathBuf;
+    async fn was_fitted(&self, site: &Site) -> bool;
+    /// The list of a server from its manager, which is kept, too.
+    async fn pack(&self, id: &Id) -> Result<Pack, NetError>;
+    /// The list as it came last.
+    async fn kept_pack(&self, id: &Id) -> Option<Pack>;
+    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan>;
+    async fn fit(&self, site: &Site, pack: &Pack, plan: Plan, job: &fit::Job) -> Result<()>;
+    async fn take(&self, site: &Site, pack: &Pack, from: &Path) -> Result<bool>;
+    /// Whether the file has this hash.
+    async fn is_it(&self, file: &Path, sha512: [u8; 64]) -> bool;
+    /// `None` if there is no folder of downloads.
+    fn coming(&self) -> Option<Coming>;
+
+    /// What the game takes beside the files of the server.
+    async fn sizes(
+        &self,
+        site: &Site,
+        server: &ServerCard,
+        pack: &Pack,
+        cancel: &CancellationToken,
+    ) -> Result<Sizes>;
+    async fn loader(
+        &self,
+        server: &ServerCard,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<LoaderVersion>>;
+    /// Makes the game ready. Without an address it is only fetched.
+    #[expect(clippy::too_many_arguments, reason = "all that a game is made of")]
+    async fn ready(
+        &self,
+        site: &Site,
+        server: &ServerCard,
+        pack: &Pack,
+        loader: Option<LoaderVersion>,
+        address: Option<SocketAddr>,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Set>;
+    /// The address of the server if it answers, else a door on this PC.
+    async fn way(&self, id: &Id, server: &ServerCard) -> Result<Way, NetError>;
+    async fn go(&self, set: Set, session: &Session) -> Result<Box<dyn Runs>>;
+    /// The game that was started before the launcher was, and the folder it runs in.
+    fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)>;
+
+    /// What of the last game is shown to the friend.
+    async fn log(&self, site: &Site, report: Option<PathBuf>, token: Option<Token>) -> String;
+    /// Sends the folder of the game to the Recycle Bin and forgets what was in it.
+    async fn to_bin(&self, site: &Site) -> Result<()>;
+    /// Whether the folder is one a game can be put into: an empty one that can be
+    /// written to.
+    async fn can_hold(&self, folder: &Path) -> bool;
+    /// Whether there is anything in it.
+    async fn holds_something(&self, folder: &Path) -> bool;
+    /// Whether this PC is on no net at all.
+    async fn offline(&self) -> bool;
+    fn browse(&self, address: &str);
+    fn open_folder(&self, folder: &Path);
+}
+
+/// The parts of the launcher.
+pub struct Real {
+    pub account: Arc<Account>,
+    pub friends: Friends,
+    pub play: Arc<Play>,
+    pub http: Arc<Http>,
+    pub paths: Paths,
+    /// The `.minecraft` of the official launcher, which is only read.
+    pub minecraft: Option<PathBuf>,
+}
+
+/// Work that reads and writes the disk.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+impl Real {
+    pub fn new(account: Arc<Account>, friends: Friends, paths: &Paths) -> Result<Real> {
+        let theirs = std::env::var_os("APPDATA").map(|it| PathBuf::from(it).join(".minecraft"));
+        Ok(Real {
+            account,
+            friends,
+            play: Arc::new(Play::new(paths)?),
+            http: Arc::new(Http::new(&paths.core())?),
+            paths: paths.clone(),
+            minecraft: theirs.filter(|folder| folder.is_absolute() && folder.is_dir()),
+        })
+    }
+
+    fn game(&self, site: &Site) -> Result<Game> {
+        let (friends, host) = (self.friends.clone(), site.id.host);
+        let play = self.play.clone();
+        let outside = fit::Real {
+            friend: Arc::new(move || friends.of(&host)),
+            http: self.http.clone(),
+            runs: Arc::new(move |folder| {
+                play.running()
+                    .is_some_and(|game| same(game.folder(), folder))
+            }),
+        };
+        let mut game = Game::of(&self.paths, &host, &site.id.server, Arc::new(outside))?;
+        if let Some(folder) = &site.own.folder {
+            game.folder.clone_from(folder);
+        }
+        game.off.clone_from(&site.own.off);
+        game.minecraft.clone_from(&self.minecraft);
+        Ok(game)
+    }
+
+    fn kept(&self, id: &Id) -> Option<PathBuf> {
+        let site = Site {
+            id: id.clone(),
+            own: Own::default(),
+        };
+        let name = self.game(&site).ok()?.name;
+        Some(self.paths.state.join(LISTS).join(format!("{name}.json")))
+    }
+}
+
+/// Two folders of this PC, as Windows compares names.
+pub fn same(one: &Path, other: &Path) -> bool {
+    let folded = |path: &Path| mcsm_link::folded_name(&path.to_string_lossy());
+    folded(one) == folded(other)
+}
+
+fn wish<'a>(
+    server: &'a ServerCard,
+    pack: &'a Pack,
+    folder: &'a Path,
+    address: Option<SocketAddr>,
+    own: &Own,
+    jvm: Option<&'a [String]>,
+) -> Wish<'a> {
+    Wish {
+        server,
+        pack,
+        game_dir: folder,
+        // Without a server to go to this is not used: the game is not started.
+        address: address.unwrap_or(([127, 0, 0, 1], 25565).into()),
+        memory_mb: own.memory_mb,
+        jvm,
+    }
+}
+
+/// The options the friend typed, word by word.
+fn options(own: &Own) -> Option<Vec<String>> {
+    // What cannot be split is not taken when it is typed.
+    own.jvm.as_deref().and_then(|text| split_args(text).ok())
+}
+
+struct Started {
+    running: Running,
+    listen: Listen,
+    /// It showed a window once.
+    window: bool,
+}
+
+impl Started {
+    fn new(running: Running) -> Started {
+        Started {
+            listen: Listen::to(running.folder()),
+            running,
+            window: false,
+        }
+    }
+}
+
+#[async_trait]
+impl Runs for Started {
+    async fn look(&mut self) -> Look {
+        let ended = match self.running.code() {
+            Some(_) => Some(self.running.ended().await),
+            None => None,
+        };
+        self.window |= self.running.has_window();
+        Look {
+            window: self.window,
+            shut_out: self.listen.shut_out(),
+            ended,
+        }
+    }
+}
+
+#[async_trait]
+impl Hands for Real {
+    fn player(&self) -> Option<Player> {
+        self.account.player()
+    }
+
+    async fn sign_in(&self, cancel: &CancellationToken) -> Result<Player, Out> {
+        let open = |url: &Url| shell("open", url.as_str());
+        self.account.sign_in(open, cancel).await
+    }
+
+    async fn session(&self) -> Result<Session, Out> {
+        self.account.session().await
+    }
+
+    async fn sign_out(&self) -> Result<(), Out> {
+        self.account.sign_out().await
+    }
+
+    fn folder(&self, site: &Site) -> PathBuf {
+        self.game(site).map(|game| game.folder).unwrap_or_default()
+    }
+
+    async fn was_fitted(&self, site: &Site) -> bool {
+        let Ok(game) = self.game(site) else {
+            return false;
+        };
+        blocking(move || fit::was_fitted(&game)).await == Some(true)
+    }
+
+    async fn pack(&self, id: &Id) -> Result<Pack, NetError> {
+        let friend = self.friends.of(&id.host).ok_or(NetError::Away)?;
+        let pack = friend.pack(&id.server).await?;
+        drop(friend);
+        if let (Some(file), Ok(frame)) = (self.kept(id), pack.frame()) {
+            let kept = blocking(move || {
+                let folder = file.parent()?;
+                std::fs::create_dir_all(folder).ok()?;
+                // Without the four bytes that say how long it is.
+                write_atomic(&file, frame.get(4..)?).ok()
+            });
+            if kept.await.flatten().is_none() {
+                tracing::warn!("a list is not kept");
+            }
+        }
+        Ok(pack)
+    }
+
+    async fn kept_pack(&self, id: &Id) -> Option<Pack> {
+        let file = self.kept(id)?;
+        let read = move || Pack::read(&read_up_to(&file, MAX_FRAME as u64).ok()?).ok();
+        blocking(read).await?
+    }
+
+    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan> {
+        fit::plan(&self.game(site)?, pack).await
+    }
+
+    async fn fit(&self, site: &Site, pack: &Pack, plan: Plan, job: &fit::Job) -> Result<()> {
+        fit::fit(&self.game(site)?, pack, plan, job).await
+    }
+
+    async fn take(&self, site: &Site, pack: &Pack, from: &Path) -> Result<bool> {
+        fit::take(&self.game(site)?, pack, from).await
+    }
+
+    async fn is_it(&self, file: &Path, sha512: [u8; 64]) -> bool {
+        let file = file.to_path_buf();
+        let is_it = move || sha512_of(&file).is_ok_and(|found| found == Sha512(sha512));
+        blocking(is_it).await == Some(true)
+    }
+
+    fn coming(&self) -> Option<Coming> {
+        let mut watching = Watching::begin(&downloads_folder()?).ok()?;
+        Some(Box::new(move || {
+            let files = watching.new_ones().into_iter();
+            let came = files.map(|file| Came {
+                path: file.path,
+                size: file.size,
+            });
+            came.collect()
+        }))
+    }
+
+    async fn sizes(
+        &self,
+        site: &Site,
+        server: &ServerCard,
+        pack: &Pack,
+        cancel: &CancellationToken,
+    ) -> Result<Sizes> {
+        let (folder, jvm) = (self.folder(site), options(&site.own));
+        let wish = wish(server, pack, &folder, None, &site.own, jvm.as_deref());
+        self.play.need(&wish, cancel).await
+    }
+
+    async fn loader(
+        &self,
+        server: &ServerCard,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<LoaderVersion>> {
+        self.play.loader(server, tx, cancel).await
+    }
+
+    async fn ready(
+        &self,
+        site: &Site,
+        server: &ServerCard,
+        pack: &Pack,
+        loader: Option<LoaderVersion>,
+        address: Option<SocketAddr>,
+        tx: UnboundedSender<Progress>,
+        cancel: &CancellationToken,
+    ) -> Result<Set> {
+        let (folder, jvm) = (self.folder(site), options(&site.own));
+        let wish = wish(server, pack, &folder, address, &site.own, jvm.as_deref());
+        let ready = self.play.game(&wish, loader, tx, cancel).await?;
+        Ok(Set(Box::new(ready)))
+    }
+
+    async fn way(&self, id: &Id, server: &ServerCard) -> Result<Way, NetError> {
+        if let Some(address) = &server.address
+            && let Some(address) = answering(address).await
+        {
+            return Ok(Way {
+                address,
+                door: None,
+                taken: None,
+            });
+        }
+        let friend = self.friends.of(&id.host).ok_or(NetError::Away)?;
+        let carried: Carried = friend.carry(&id.server).await?;
+        Ok(Way {
+            address: ([127, 0, 0, 1], carried.port()).into(),
+            taken: carried.taken().first().map(|taken| taken.by.clone()),
+            door: Some(Box::new(Mutex::new(carried))),
+        })
+    }
+
+    async fn go(&self, set: Set, session: &Session) -> Result<Box<dyn Runs>> {
+        let ready = set.0.downcast::<Ready>().map_err(|_| Error::NoVersion)?;
+        let running = self.play.go(&ready, session).await?;
+        Ok(Box::new(Started::new(running)))
+    }
+
+    fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)> {
+        let running = self.play.running()?;
+        let folder = running.folder().to_path_buf();
+        Some((folder, Box::new(Started::new(running))))
+    }
+
+    async fn log(&self, site: &Site, report: Option<PathBuf>, token: Option<Token>) -> String {
+        let folder = self.folder(site);
+        let read = move || logs::read(&folder, report.as_deref(), token.as_ref());
+        blocking(read).await.unwrap_or_default()
+    }
+
+    async fn to_bin(&self, site: &Site) -> Result<()> {
+        let game = self.game(site)?;
+        let folder = game.folder.clone();
+        let turn = fit::turn(&folder).await;
+        let gone = blocking(move || {
+            let _turn = turn;
+            match folder.try_exists() {
+                Ok(false) => Ok(()),
+                // It only ever goes there: what the bin does not take stays.
+                _ => trash::delete(&folder).map_err(|_| mcsm_core::Error::NoRecycleBin {
+                    name: String::new(),
+                }),
+            }
+        });
+        gone.await.ok_or(Error::Closed)??;
+        fit::forget(&game).await
+    }
+
+    async fn can_hold(&self, folder: &Path) -> bool {
+        let folder = folder.to_path_buf();
+        // A whole drive is no folder that could be sent to the Recycle Bin.
+        let can = move || {
+            folder.is_absolute()
+                && folder.parent().is_some()
+                && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
+                && std::fs::read_dir(&folder).is_ok_and(|mut found| found.next().is_none())
+                && tempfile::tempfile_in(&folder).is_ok()
+        };
+        blocking(can).await == Some(true)
+    }
+
+    async fn holds_something(&self, folder: &Path) -> bool {
+        let folder = folder.to_path_buf();
+        let holds = move || std::fs::read_dir(&folder).is_ok_and(|mut it| it.next().is_some());
+        blocking(holds).await == Some(true)
+    }
+
+    async fn offline(&self) -> bool {
+        let look = || {
+            let mut hint = NL_NETWORK_CONNECTIVITY_HINT::default();
+            // SAFETY: `hint` outlives the call.
+            let told = unsafe { GetNetworkConnectivityHint(&mut hint) } == 0;
+            let level = hint.ConnectivityLevel;
+            told && [
+                NetworkConnectivityLevelHintNone,
+                NetworkConnectivityLevelHintLocalAccess,
+            ]
+            .contains(&level)
+        };
+        blocking(look).await == Some(true)
+    }
+
+    fn browse(&self, address: &str) {
+        // Of the pages that are opened some come from a manager, which were looked
+        // through when they came. Whatever they are, only a page is opened.
+        if address.starts_with("https://") {
+            shell("open", address);
+        }
+    }
+
+    fn open_folder(&self, folder: &Path) {
+        // One that is not made yet is looked for in the one it comes into.
+        if let Some(folder) = folder.ancestors().find(|folder| folder.is_dir()) {
+            // Without the stroke Windows takes a program of the same name for what is
+            // meant.
+            shell("explore", &format!("{}\\", folder.display()));
+        }
+    }
+}
+
+/// Where a server is that answers at its address.
+async fn answering(address: &str) -> Option<SocketAddr> {
+    let whole = match address.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
+            address.to_string()
+        }
+        _ => format!("{address}:25565"),
+    };
+    let look = async {
+        for found in tokio::net::lookup_host(whole).await.ok()? {
+            if ping(found).await.is_ok() {
+                return Some(found);
+            }
+        }
+        None
+    };
+    tokio::time::timeout(ANSWERS, look).await.ok()?
+}
+
+/// Has Windows open something, on a thread of its own as that can take a while.
+fn shell(verb: &'static str, what: &str) {
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let (verb, what) = (wide(verb), wide(what));
+    std::thread::spawn(move || {
+        let none: *const u16 = std::ptr::null();
+        let how = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
+        // SAFETY: both strings end in a zero and outlive the call. What opens a page
+        // may want COM, which is begun and ended on this thread alone.
+        unsafe {
+            let begun = CoInitializeEx(none.cast(), how) >= 0;
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                what.as_ptr(),
+                none,
+                none,
+                SW_SHOWNORMAL,
+            );
+            if begun {
+                CoUninitialize();
+            }
+        }
+    });
+}
+
+/// Takes the lock of something no one could have left half done.
+pub(crate) fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}

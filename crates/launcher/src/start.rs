@@ -37,7 +37,7 @@ const MAX_NOTE: u64 = 64 * 1024;
 /// The file in the folder of the game that Java reads its arguments from.
 const ARGUMENTS: &str = "oli-launcher.args";
 /// Where in that folder goes what the game prints, and how much of it.
-const OUTPUT: &str = "oli-launcher.log";
+pub(crate) const OUTPUT: &str = "oli-launcher.log";
 const MAX_OUTPUT: u64 = 64 << 20;
 /// What stands there for the token.
 const HIDDEN: &[u8] = b"***";
@@ -200,6 +200,16 @@ impl Running {
     /// The number of its process.
     pub fn number(&self) -> u32 {
         self.note.id.number
+    }
+
+    /// The folder of its game.
+    pub fn folder(&self) -> &Path {
+        &self.note.game_dir
+    }
+
+    /// Whether it shows a window by now.
+    pub fn has_window(&self) -> bool {
+        pc::has_window(self.number())
     }
 
     /// The code it ended with, `None` while it runs.
