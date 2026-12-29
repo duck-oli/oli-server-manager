@@ -15,7 +15,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    fit::Ask,
+    fit::{self, Ask},
     line::with,
     pages::server::name_of,
     parts::{cut, said, tile},
@@ -89,7 +89,7 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
                 said,
                 warns,
                 is_new: is_new(file),
-                on: (!file.must).then(|| !of.own.is_off(place, &file.name)),
+                on: (!fit::must(file)).then(|| !of.own.is_off(place, &file.name)),
                 file: file.clone(),
             }
         })

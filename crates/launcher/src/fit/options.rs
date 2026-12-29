@@ -1,5 +1,6 @@
 //! The `options.txt` of a game folder that is new: how the friend plays in their
-//! own game is taken over, and no more of it.
+//! own game is taken over, and no more of it. What of it the servers share
+//! afterwards is in [`super::share`].
 
 use std::path::Path;
 
@@ -33,10 +34,22 @@ const KEYS: &[&str] = &[
     "toggleCrouch",
     "toggleSprint",
     "autoJump",
+    "invertXMouse",
+    "toggleAttack",
+    "toggleUse",
+    "sprintWindow",
+    "rotateWithMinecart",
+    "allowCursorChanges",
+    "quitShortcuts",
+    "narratorHotkey",
     "lang",
     "soundDevice",
     "showSubtitles",
     "directionalAudio",
+    "narrator",
+    "musicFrequency",
+    "musicToast",
+    "showNowPlayingToast",
     "fov",
     "fovEffectScale",
     "screenEffectScale",
@@ -65,20 +78,46 @@ const KEYS: &[&str] = &[
     "attackIndicator",
     "forceUnicodeFont",
     "highContrast",
+    // The picture of older and newer versions, each under its own name alone.
+    "fancyGraphics",
+    "clouds",
+    "anisotropicFiltering",
+    "graphicsPreset",
+    "maxAnisotropyBit",
+    "textureFiltering",
+    "chunkSectionFadeInTime",
+    "cutoutLeaves",
+    "improvedFog",
+    "improvedTransparency",
+    "vignette",
+    "weatherRadius",
+    "cloudRange",
+    "inactivityFpsLimit",
+    "exclusiveFullscreen",
+    "preferDXGIPresent",
+    "debugGuiScale",
+    "menuBackgroundBlurriness",
+    "panoramaScrollSpeed",
+    "highContrastBlockOutline",
+    "hideLightningFlashes",
+    "darkMojangStudiosBackground",
+    "hideSplashTexts",
+    "showAutosaveIndicator",
+    "japaneseGlyphVariants",
 ];
 
 fn key_of(line: &str) -> &str {
     line.split_once(':').map_or(line, |(key, _)| key)
 }
 
-fn is_taken_over(key: &str) -> bool {
+pub(super) fn is_taken_over(key: &str) -> bool {
     STARTS.iter().any(|start| key.starts_with(start)) || KEYS.contains(&key)
 }
 
 /// Whether a key is the friend's also where a modpack brings its settings:
 /// the language and the volumes. The controls and the picture are the pack's
 /// then, which is made for them.
-fn is_the_friends(key: &str) -> bool {
+pub(super) fn is_the_friends(key: &str) -> bool {
     key == "lang" || key.starts_with("soundCategory_")
 }
 

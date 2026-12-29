@@ -221,6 +221,10 @@ pub struct Told {
     pub went: Vec<SocketAddr>,
     /// The plans that were fitted.
     pub fits: Vec<Plan>,
+    /// What was done around the games: their settings, and their starts.
+    pub around: Vec<String>,
+    /// What the store was tidied with, and whether that was to wait then.
+    pub tidied: Vec<(fit::Had, bool)>,
 }
 
 pub struct Fake {
@@ -453,7 +457,22 @@ impl Hands for Fake {
         })
     }
 
+    async fn before_start(&self, site: &Site, server: &ServerCard, _: &Pack, _: &fit::Turn) {
+        let said = format!("before {} {}", site.id.server, server.id);
+        self.told(|told| told.around.push(said));
+    }
+
+    async fn tidy(&self, had: fit::Had, busy: Box<dyn Fn() -> bool + Send>) {
+        let busy = busy();
+        self.told(|told| told.tidied.push((had, busy)));
+    }
+
+    async fn game_ended(&self) {
+        self.told(|told| told.around.push("ended".to_string()));
+    }
+
     async fn go(&self, _: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
+        self.told(|told| told.around.push("go".to_string()));
         self.told(|told| told.went.push(to));
         self.pass("go", &session.player.name).await?;
         Ok(Box::new(Game(self.game.subscribe())))

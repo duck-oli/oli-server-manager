@@ -65,6 +65,12 @@ fn refused(reason: &'static str) -> crate::Error {
     CoreError::BadValue { key, reason }.into()
 }
 
+/// Whether the game may not be without a file of a list. A shader is only laid,
+/// and the friend's to choose whatever the list says.
+pub(crate) fn must(file: &File) -> bool {
+    file.must && file.place != Place::Shader
+}
+
 /// Refuses a list of which anything is not what the manager may say, and tells
 /// what the game gets of one that is.
 pub(super) fn wanted(game: &Game, pack: &Pack) -> Result<Wanted> {
@@ -109,9 +115,12 @@ pub(super) fn wanted(game: &Game, pack: &Pack) -> Result<Wanted> {
         off.any(|(place, off)| *place == file.place && folded_name(off) == name)
     };
     // What the game may not be without has no switch.
-    let on = pack.files.iter().filter(|file| file.must || !is_off(file));
+    let on = pack.files.iter().filter(|file| must(file) || !is_off(file));
     let files = on.map(|file| Want {
-        file: file.clone(),
+        file: File {
+            must: must(file),
+            ..file.clone()
+        },
         at: place_of(file),
         of_pack: false,
     });

@@ -121,6 +121,12 @@ impl Choices {
         }
     }
 
+    /// The servers the friend chose a folder of their own for.
+    pub fn folders(&self) -> impl Iterator<Item = (&Id, &PathBuf)> {
+        let own = self.own.iter();
+        own.filter_map(|(id, own)| Some((id, own.folder.as_ref()?)))
+    }
+
     /// Shows all servers of a manager again.
     pub fn show_all(&mut self, host: &[u8; 32]) {
         self.own.retain(|id, own| {

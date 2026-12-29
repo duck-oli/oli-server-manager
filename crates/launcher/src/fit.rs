@@ -24,28 +24,33 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use mcsm_core::Error as CoreError;
 use mcsm_core::content::Sha512;
 use mcsm_core::http::{Artifact, Http};
-use mcsm_link::{File, Friend, Pack, Place, Source, is_file_name};
+use mcsm_link::{File, Friend, LoaderKind, Pack, Place, Source, is_file_name};
 use tokio::io::AsyncRead;
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use self::check::Wanted;
+pub(crate) use self::check::must;
 use crate::Result;
 use crate::paths::Paths;
 
 mod check;
 mod lay;
+mod lines;
 mod look;
 mod options;
+mod packs;
 mod record;
+mod share;
 mod store;
+mod tidy;
 
 /// The most that the files of one list are together.
 pub const MAX_BYTES: u64 = 20 << 30;
@@ -320,6 +325,7 @@ pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<Fitt
         let Some(_turn) = waited else {
             return Err(CoreError::Cancelled.into());
         };
+        let _using = tidy::in_use(&game.store).await;
         fitted(&game, wanted, plan, &job).await
     })
     .await
@@ -328,6 +334,67 @@ pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<Fitt
 /// Whether something was fitted for this game once. Reads the disk.
 pub fn was_fitted(game: &Game) -> bool {
     record::read(game).is_ok_and(|record| record.is_some())
+}
+
+/// Sets the settings of a game that is about to be started, for whoever has the
+/// turn of its folder: what the servers share goes into its `options.txt`, and
+/// the resource packs of this one are switched on there. What stands there then
+/// is noted, for [`after_games`]. Nothing is written while a game runs from the
+/// folder, and nothing of this ever stops a game from starting.
+pub async fn before_start(
+    game: &Game,
+    _turn: &Turn,
+    pack: &Pack,
+    version: &str,
+    loader: Option<LoaderKind>,
+) {
+    let (game, pack, version) = (game.clone(), pack.clone(), version.to_string());
+    let using = tidy::in_use(&game.store).await;
+    let set = move || {
+        let _using = using;
+        share::before_start(&game, &pack, &version, loader);
+        Ok(())
+    };
+    // It only fails where the launcher ends.
+    let _ = blocking(set).await;
+}
+
+/// Takes what the friend changed in the games that have ended since they were
+/// started, to be shared with the others.
+pub async fn after_games(state: &Path, runs: impl Fn(&Path) -> bool + Send + 'static) {
+    let state = state.to_path_buf();
+    let take = move || {
+        share::after_games(&state, &runs);
+        Ok(())
+    };
+    let _ = blocking(take).await;
+}
+
+/// The servers that the launcher has, by the number of the manager and the id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Had {
+    /// Those of the list: what their lists name is kept, folder or not.
+    pub kept: Vec<([u8; 32], String)>,
+    /// The folders the friend chose for games.
+    pub folders: Vec<([u8; 32], String, PathBuf)>,
+}
+
+/// Takes from the store what no game folder and no list of a server uses, a
+/// month after it was last used, and after a week what broke off. Nothing goes
+/// while files are fitted, a game is started, or `busy` says so. It is silent:
+/// what cannot be removed is tried the next time.
+pub async fn tidy(
+    paths: &Paths,
+    had: Had,
+    busy: impl Fn() -> bool + Send + 'static,
+    now: SystemTime,
+) {
+    let paths = paths.clone();
+    let look = move || {
+        tidy::tidy(&paths, &had, &busy, now);
+        Ok(())
+    };
+    let _ = blocking(look).await;
 }
 
 /// Has `to_bin` take the folder of a game away, and forgets what was laid there: what
@@ -346,7 +413,10 @@ pub async fn take_away(
                 return Err(CoreError::AlreadyRunning(game.name.clone()).into());
             }
             record::read(&game)?;
+            // What was changed there is taken before it goes.
+            share::after_games(&game.state, &|folder| game.outside.runs(folder));
             to_bin(&game.folder)?;
+            share::forget(&game);
             record::forget(&game)
         })
         .await
@@ -415,7 +485,12 @@ pub async fn take(game: &Game, pack: &Pack, from: &Path) -> Result<bool> {
         files.map(|file| (file.size, Sha512(file.sha512))).collect();
     wanted.extend(pack_file.map(|pack| (pack.size, Sha512(pack.sha512))));
     let (store, from) = (game.store.clone(), from.to_path_buf());
-    blocking(move || store::take(&store, &from, &wanted)).await
+    let using = tidy::in_use(&store).await;
+    blocking(move || {
+        let _using = using;
+        store::take(&store, &from, &wanted)
+    })
+    .await
 }
 
 /// `work` as a task of its own, which goes on to its end with all it holds
