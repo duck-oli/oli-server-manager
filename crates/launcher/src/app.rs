@@ -227,6 +227,13 @@ impl Launcher {
 
     /// Takes in how it stands now.
     fn follow(&mut self, now: Shown, cx: &mut Context<Self>) {
+        // A server can be hidden for a moment: what was typed on its page is kept while
+        // it is still shown.
+        if let Page::Server(id) = &self.page
+            && now.find(id).is_none()
+        {
+            self.keep_draft();
+        }
         let before = std::mem::replace(&mut self.shown, now);
         self.shown.covered = before.covered;
         let notices = self.shown.notices.clone();
