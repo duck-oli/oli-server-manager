@@ -2407,6 +2407,22 @@ async fn what_was_written_is_over_with_the_work() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_launcher_does_not_end_under_a_folder_that_goes_to_the_bin() {
+    let world = world().await;
+    world.fake.hold("to_bin");
+    world.work.take_out(&id("lab"), world.folder("lab"));
+    world.called("to_bin lab").await;
+    assert!(world.now().writes > 0);
+    let closing = world.work.close();
+    tokio::pin!(closing);
+    let early = tokio::time::timeout(Duration::from_secs(10), &mut closing).await;
+    assert!(early.is_err(), "it ends under it");
+    world.fake.let_on();
+    closing.await;
+    assert_eq!(world.now().writes, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_launcher_does_not_end_under_a_change_of_ones_own_files() {
     for change in ["put", "found", "out", "turn", "back"] {
         let world = world_with(two(), |told| told.mine.files = vec![my_mod("a.jar")]).await;

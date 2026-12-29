@@ -2129,8 +2129,12 @@ impl Desk for Work {
         }
         let id = id.clone();
         self.0.goes_on(|inner| async move {
-            inner.send_to_bin(&id, folder).await;
-            lock(&inner.state).to_bin.remove(&id);
+            let whole = inner.clone();
+            let gone = inner.to_its_end(async move {
+                whole.send_to_bin(&id, folder).await;
+                lock(&whole.state).to_bin.remove(&id);
+            });
+            let _ = gone.await;
         });
     }
 
