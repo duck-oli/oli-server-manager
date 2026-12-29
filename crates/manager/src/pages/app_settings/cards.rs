@@ -73,6 +73,9 @@ struct Wanted {
     /// What the question says goes with it, and the view of that.
     shown: Vec<Doomed>,
     see: Entity<DoomedView>,
+    /// What goes with it came while the user was elsewhere: the question waits
+    /// for them. Whether something else goes than what they said yes to.
+    away: Option<bool>,
 }
 
 /// What the backups of all servers take.
@@ -162,6 +165,7 @@ impl AppSettingsPage {
             self.drop_question(window, cx);
         }
         self.fill_limit(window, cx);
+        self.resume_limit(window, cx);
         if front && kept.is_some() && self.total.limit != kept {
             self.look_at_total(cx);
         }
@@ -317,16 +321,38 @@ impl AppSettingsPage {
             question: None,
             shown: Vec::new(),
             see: cx.new(DoomedView::new),
+            away: None,
         });
+        self.count(gb, false, window, cx);
+    }
+
+    /// Finds out what goes with the limit that is wanted, to ask about it.
+    /// `changed`: the answer before was for something else.
+    fn count(&mut self, gb: u32, changed: bool, window: &mut Window, cx: &mut Context<Self>) {
         let number = self.limit.chosen;
         let goes = self.model.read(cx).backend().total_backup_deletes(gb);
         cx.spawn_in(window, async move |page, cx| {
             let goes = goes.await;
             let _ = page.update_in(cx, |page, window, cx| {
-                page.counted(number, gb, goes, window, cx);
+                page.counted(number, gb, changed, goes, window, cx);
             });
         })
         .detach();
+    }
+
+    /// Asks about a limit that waited for the user to be back at it, with what
+    /// goes by now.
+    pub(super) fn resume_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.front || self.part != Part::Backup {
+            return;
+        }
+        let Some(wanted) = &mut self.limit.wanted else {
+            return;
+        };
+        if let Some(changed) = wanted.away.take() {
+            let gb = wanted.gb;
+            self.count(gb, changed, window, cx);
+        }
     }
 
     /// What goes with the limit that was asked about is known.
@@ -334,6 +360,7 @@ impl AppSettingsPage {
         &mut self,
         number: u64,
         gb: u32,
+        changed: bool,
         goes: mcsm_core::Result<Vec<Doomed>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -348,13 +375,19 @@ impl AppSettingsPage {
             }
             // Asked where it was chosen, or not at all.
             Ok(goes) if self.front && self.part == Part::Backup => {
-                self.ask_to_shrink(number, goes, false, window, cx);
+                self.ask_to_shrink(number, goes, changed, window, cx);
             }
-            Ok(_) => self.limit.wanted = None,
+            Ok(_) => self.wait_for_the_user(changed),
             Err(error) => self.cannot_count(&error, cx),
         }
         self.fill_limit(window, cx);
         cx.notify();
+    }
+
+    fn wait_for_the_user(&mut self, changed: bool) {
+        if let Some(wanted) = &mut self.limit.wanted {
+            wanted.away = Some(changed);
+        }
     }
 
     fn cannot_count(&mut self, error: &mcsm_core::Error, cx: &mut Context<Self>) {
@@ -450,7 +483,7 @@ impl AppSettingsPage {
             Ok(now) if self.front && self.part == Part::Backup => {
                 self.ask_to_shrink(number, now, true, window, cx);
             }
-            Ok(_) => self.limit.wanted = None,
+            Ok(_) => self.wait_for_the_user(true),
             Err(error) => self.cannot_count(&error, cx),
         }
         self.fill_limit(window, cx);
