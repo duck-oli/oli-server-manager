@@ -235,7 +235,7 @@ pub(crate) fn added(names: &[String], along: &[String]) -> String {
 }
 
 /// What is said once `name` is of the version `number`.
-pub(super) fn changed(name: &str, number: &str) -> String {
+pub(crate) fn changed(name: &str, number: &str) -> String {
     format!("{name} {number}{} 바꿨습니다", toward(number))
 }
 

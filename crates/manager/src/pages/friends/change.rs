@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{AsyncWindowContext, Context, WeakEntity, Window};
 use mcsm_core::{Result, run::RunState};
 use mcsm_link::Place;
 use mcsm_ui::toast;
@@ -14,7 +14,10 @@ use crate::{
     backend::Fut,
     link::chosen::Put,
     messages::{explain, kind_of},
-    pages::{content::added, object},
+    pages::{
+        content::{added, ask_if_it_may_not_run, changed},
+        object,
+    },
 };
 
 /// What takes a change back, on the page that made it.
@@ -169,12 +172,10 @@ impl FriendsPage {
         let Some(server) = self.server.clone() else {
             return;
         };
-        let names: Vec<String> = puts.iter().map(|put| put.added.title.clone()).collect();
-        let words = match names.split_first() {
-            None => return,
-            Some((first, [])) => added(std::slice::from_ref(first), &[]),
-            Some(_) => format!("{}개를 넣었습니다", names.len()),
-        };
+        if puts.is_empty() {
+            return;
+        }
+        let words = put_words(&puts, false);
         self.say(
             words,
             Some(Self::unput(server, puts, downloaded)),
@@ -218,33 +219,56 @@ impl FriendsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &mut self.finding {
-            Some(finding) if !finding.putting => finding.putting = true,
-            _ => return,
+        if self.finding.as_ref().is_none_or(|finding| finding.putting) {
+            return;
         }
-        cx.notify();
-        self.put_these(vec![file], true, window, cx);
+        if self.put_these(vec![file], true, window, cx)
+            && let Some(finding) = &mut self.finding
+        {
+            finding.putting = true;
+            cx.notify();
+        }
     }
 
+    /// Puts them in, asking before one that is told not to be for friends.
+    /// False if nothing was begun.
     fn put_these(
         &mut self,
         files: Vec<PathBuf>,
         downloaded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let (Some(server), Some(place)) = (self.server.clone(), self.tab().place()) else {
-            return;
+            return false;
         };
         if files.is_empty() {
-            return;
+            return false;
         }
+        if self.putting {
+            self.say("바꾸는 중입니다", None, window, cx);
+            return false;
+        }
+        self.putting = true;
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
             let (mut puts, mut failed) = (Vec::new(), Vec::new());
             let mut put_in = Vec::new();
             for file in files {
                 // One after the other: one may take the place of the one before.
+                let looked = backend.unfit_for_friends(&server, place, file.clone());
+                match looked.await {
+                    Ok(Some(title)) => {
+                        if !Self::may_go_in(&page, &server, place, title, cx).await {
+                            continue;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        failed.push(error);
+                        continue;
+                    }
+                }
                 match backend.put_for_friends(&server, place, file.clone()).await {
                     Ok(put) => {
                         puts.push(put);
@@ -254,6 +278,7 @@ impl FriendsPage {
                 }
             }
             let _ = page.update_in(cx, |page, window, cx| {
+                page.putting = false;
                 if page.server.as_ref() != Some(&server) {
                     return;
                 }
@@ -280,6 +305,39 @@ impl FriendsPage {
             });
         })
         .detach();
+        true
+    }
+
+    /// Asks whether a file that may not run goes in, while the page still shows
+    /// what it was chosen for.
+    async fn may_go_in(
+        page: &WeakEntity<Self>,
+        server: &str,
+        place: Place,
+        title: String,
+        cx: &mut AsyncWindowContext,
+    ) -> bool {
+        let shows = |page: &Self| {
+            page.shown
+                && page.server.as_deref() == Some(server)
+                && page.tab().place() == Some(place)
+        };
+        let told = page.update_in(cx, |page, window, cx| {
+            shows(page).then(|| {
+                let (id, told) = ask_if_it_may_not_run(&title, window, cx);
+                page.question = Some(id);
+                told
+            })
+        });
+        let Ok(Some(told)) = told else {
+            return false;
+        };
+        let yes = told.await.ok().flatten().is_some();
+        let still = page.update(cx, |page, _| {
+            page.question = None;
+            shows(page)
+        });
+        yes && still.unwrap_or(false)
     }
 
     /// Lets those in whose address is not the one their account signed in from.
@@ -305,5 +363,24 @@ impl FriendsPage {
                 }
             },
         );
+    }
+}
+
+/// The notice of what was put in, which says where it took the place of what was
+/// there. Of what was found, those after the first had to come with it.
+pub(super) fn put_words(puts: &[Put], found: bool) -> String {
+    let names: Vec<String> = puts.iter().map(|put| put.added.title.clone()).collect();
+    let replaced = |put: &Put| !put.replaced.is_empty();
+    match puts {
+        [put] if replaced(put) => {
+            let title = &put.added.title;
+            match &put.added.number {
+                Some(number) => changed(title, number),
+                None => format!("{title}{} 바꿨습니다", object(title)),
+            }
+        }
+        _ if found => added(&names[..1], &names[1..]),
+        _ if puts.iter().all(replaced) => format!("{}개를 바꿨습니다", puts.len()),
+        _ => added(&names, &[]),
     }
 }

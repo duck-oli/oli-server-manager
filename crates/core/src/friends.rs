@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
 
-pub use choose::loaders_for;
+pub use choose::{loaders_for, not_for_friends};
 pub use link::{Asked, Keys, Noted, Waited};
 pub(crate) use pack::Listing;
 pub use pack::{NotSent, Unsent, calls_server_only, options_not_sent, recommended_memory};

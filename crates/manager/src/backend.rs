@@ -917,6 +917,15 @@ pub trait Backend: 'static {
     /// at Modrinth.
     fn sent_to_friends(&self, id: &str) -> Fut<Result<Sent>>;
     fn show_to_friends(&self, id: &str, shown: bool) -> Fut<Result<()>>;
+    /// What friends would get the file as, if it is to be asked about before it
+    /// goes in for them: it is told not to be for their game, or of another
+    /// kind than `place`.
+    fn unfit_for_friends(
+        &self,
+        id: &str,
+        place: FilePlace,
+        file: PathBuf,
+    ) -> Fut<Result<Option<String>>>;
     /// Puts a file of the host's own in for friends.
     fn put_for_friends(&self, id: &str, place: FilePlace, file: PathBuf) -> Fut<Result<Put>>;
     /// Puts in a project of Modrinth's, with what it needs. Nothing where no
@@ -3370,6 +3379,18 @@ impl Backend for CoreBackend {
         let (ctx, id) = (self.ctx.clone(), id.to_string());
         result(&self.runtime, move || {
             Friends::open(&ctx.paths).show(&id, shown)
+        })
+    }
+
+    fn unfit_for_friends(
+        &self,
+        id: &str,
+        place: FilePlace,
+        file: PathBuf,
+    ) -> Fut<Result<Option<String>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.unfit_for_friends(&id, place, file).await
         })
     }
 

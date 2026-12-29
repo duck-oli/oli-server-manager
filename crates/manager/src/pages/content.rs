@@ -11,7 +11,8 @@ mod text;
 mod versions;
 mod worlds;
 
-pub(crate) use text::added;
+pub(crate) use put::ask_if_it_may_not_run;
+pub(crate) use text::{added, changed};
 
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 

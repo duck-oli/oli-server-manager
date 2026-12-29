@@ -14,6 +14,7 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
+    content::{Looked, facts::Facts},
     friends::{Asked, InTheWay, NotSent},
     install::Step,
     jobs::{JobState, JobView},
@@ -28,7 +29,10 @@ use mcsm_manager::{
     demo::{Call, DemoBackend, demo_added, demo_server_file},
     open_main_window,
 };
-use mcsm_ui::{bar::format_file_size, tokens::size};
+use mcsm_ui::{
+    bar::format_file_size,
+    tokens::{motion, size},
+};
 use uuid::Uuid;
 
 const LAB: &str = "lab";
@@ -117,6 +121,22 @@ impl Run {
 
     fn page(&self, cx: &mut TestAppContext) -> Page {
         cx.read(|cx| self.model.read(cx).page())
+    }
+
+    /// Presses the button of this name in the question that is open, once it
+    /// takes a press.
+    fn answer(&self, cx: &mut TestAppContext, label: &str) {
+        cx.executor().advance_clock(motion::ARM);
+        cx.run_until_parked();
+        self.step(cx, |window, cx| {
+            let found = window
+                .find_all_by_label(label)
+                .into_iter()
+                .find(|found| format!("{:?}", found.path()).contains("dialog-"))
+                .unwrap_or_else(|| panic!("no answer is called {label}"));
+            let id = found.path().last().unwrap().clone();
+            window.click(id, cx);
+        });
     }
 
     fn press(&self, cx: &mut TestAppContext, key: &str) {
@@ -1177,6 +1197,172 @@ fn a_file_that_is_going_in_is_not_asked_for_twice(cx: &mut TestAppContext) {
     run.let_writes_through(cx);
     assert_ne!(disabled(cx, "b.jar 넣기"), Some(true));
     assert!(!run.has(cx, "a.jar 넣기"));
+}
+
+// A file that is told not to be for friends
+
+const MAY_NOT_RUN: &str = "이 서버에서 켜지지 않을 수 있습니다.";
+
+/// A file of this name that says it is a mod for this loader.
+fn made_for(name: &str, loader: &'static str) -> Looked {
+    Looked {
+        from: PathBuf::new(),
+        name: name.to_string(),
+        title: name.to_string(),
+        version: None,
+        kinds: Vec::new(),
+        known: None,
+        has: None,
+        fits: true,
+        page: None,
+        curseforge: false,
+        sha512: None,
+        has_sha512: None,
+        facts: Facts {
+            loaders: vec![loader],
+            ..Facts::default()
+        },
+        coming: None,
+    }
+}
+
+/// The page of the launcher, where "old.jar" says it is for Forge.
+fn with_a_forge_file(cx: &mut TestAppContext) -> Run {
+    let backend = draft();
+    backend.set_looked("old.jar", made_for("old.jar", "forge"));
+    on_the_page(cx, backend)
+}
+
+fn has_own(run: &Run, name: &str) -> bool {
+    own_names(run).iter().any(|(title, _)| title == name)
+}
+
+#[gpui_kit::test]
+fn a_file_that_may_not_run_is_asked_about_before_it_goes_in(cx: &mut TestAppContext) {
+    let run = with_a_forge_file(cx);
+
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\old.jar"]);
+
+    assert!(run.has(cx, "old.jar를 넣을까요?"));
+    assert!(run.has(cx, MAY_NOT_RUN));
+    assert!(!has_own(&run, "old.jar"));
+    run.answer(cx, "취소");
+    assert!(!run.has(cx, "old.jar를 넣을까요?"));
+    assert!(!has_own(&run, "old.jar"));
+
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\old.jar"]);
+    run.answer(cx, "넣기");
+
+    assert!(has_own(&run, "old.jar"));
+    assert!(run.has(cx, "old.jar를 넣었습니다"));
+}
+
+#[gpui_kit::test]
+fn what_is_refused_does_not_keep_the_others_out(cx: &mut TestAppContext) {
+    let run = with_a_forge_file(cx);
+
+    let files = [r"D:\받은 것\old.jar", r"D:\받은 것\quiet.jar"];
+    run.drop_on(cx, "서버와 함께", &files);
+    run.answer(cx, "취소");
+
+    // One that says nothing of itself goes in as it is.
+    assert!(has_own(&run, "quiet.jar"));
+    assert!(!has_own(&run, "old.jar"));
+    assert!(run.has(cx, "quiet.jar를 넣었습니다"));
+}
+
+#[gpui_kit::test]
+fn the_window_for_files_asks_too(cx: &mut TestAppContext) {
+    let run = with_a_forge_file(cx);
+    run.click(cx, "파일 넣기");
+
+    run.drop_on(cx, "파일을 여기에 놓으세요", &[r"D:\받은 것\old.jar"]);
+
+    assert!(run.has(cx, "old.jar를 넣을까요?"));
+    assert!(!run.has(cx, "파일 고르기"));
+}
+
+#[gpui_kit::test]
+fn a_file_got_from_curseforge_is_asked_about_too(cx: &mut TestAppContext) {
+    let backend = draft();
+    backend.set_looked("old.jar", made_for("old.jar", "forge"));
+    let run = on_the_page(cx, backend);
+    run.click(cx, "모드 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    has_come(&run, cx, &["old.jar"]);
+
+    run.click(cx, "old.jar 넣기");
+    assert!(run.has(cx, "old.jar를 넣을까요?"));
+    run.answer(cx, "취소");
+
+    // It stays on offer.
+    assert!(!has_own(&run, "old.jar"));
+    run.click(cx, "old.jar 넣기");
+    run.answer(cx, "넣기");
+    assert!(has_own(&run, "old.jar"));
+    assert!(!run.has(cx, "old.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn nothing_is_asked_or_put_in_once_the_page_is_left(cx: &mut TestAppContext) {
+    let run = with_a_forge_file(cx);
+    run.backend.hold_looks();
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\old.jar"]);
+
+    run.click(cx, "현황");
+    run.backend.release_looks();
+    cx.run_until_parked();
+
+    assert!(!run.has(cx, "old.jar를 넣을까요?"));
+    assert!(!has_own(&run, "old.jar"));
+}
+
+#[gpui_kit::test]
+fn the_question_is_closed_when_the_page_is_left(cx: &mut TestAppContext) {
+    let run = with_a_forge_file(cx);
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\old.jar"]);
+    assert!(run.has(cx, "old.jar를 넣을까요?"));
+
+    run.model(cx, |model, cx| model.open(Page::Overview, cx));
+
+    assert!(!run.has(cx, "old.jar를 넣을까요?"));
+    assert!(!has_own(&run, "old.jar"));
+    // And it can be chosen anew.
+    run.model(cx, |model, cx| model.open(Page::Friends, cx));
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\old.jar"]);
+    assert!(run.has(cx, "old.jar를 넣을까요?"));
+}
+
+#[gpui_kit::test]
+fn no_other_files_are_taken_while_one_is_looked_at(cx: &mut TestAppContext) {
+    let run = with_a_forge_file(cx);
+    run.backend.hold_looks();
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\old.jar"]);
+
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\quiet.jar"]);
+
+    assert!(run.has(cx, "바꾸는 중입니다"));
+    run.backend.release_looks();
+    cx.run_until_parked();
+    run.answer(cx, "넣기");
+    assert!(has_own(&run, "old.jar"));
+    assert!(!has_own(&run, "quiet.jar"));
+    // And they are taken again once that is done.
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\quiet.jar"]);
+    assert!(has_own(&run, "quiet.jar"));
+}
+
+#[gpui_kit::test]
+fn a_put_that_takes_the_place_of_one_says_that_it_was_changed(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+
+    run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\sodium.jar"]);
+
+    assert!(run.has(cx, "sodium.jar 1.0으로 바꿨습니다"));
+    run.click(cx, "되돌리기");
+    assert!(has_own(&run, "Sodium"));
+    assert!(!has_own(&run, "sodium.jar"));
 }
 
 #[gpui_kit::test]

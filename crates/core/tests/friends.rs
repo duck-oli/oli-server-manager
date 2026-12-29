@@ -1026,6 +1026,55 @@ async fn the_loader_of_a_server_without_mods_is_fabric_once_friends_are_given_a_
 }
 
 #[tokio::test]
+async fn what_is_told_not_to_be_for_friends_is_asked_about_before_it_goes_in() {
+    let asked = async |world: &World, place, name: &str, bytes: &[u8]| {
+        let file = world.chosen(name, bytes);
+        world
+            .contents
+            .unfit_for_friends(ID, place, file)
+            .await
+            .unwrap()
+    };
+    let forge = zipped(&[("META-INF/mods.toml", "[[mods]]\nmodId = \"f\"")]);
+    let plugin = zipped(&[("plugin.yml", "name: Vault\nversion: 1")]);
+    let pack = zipped(&[("data/a/b.json", "{}"), ("pack.mcmeta", "{\"pack\": {}}")]);
+    let silent = zipped(&[("assets/a.txt", "1")]);
+    let known = jar("known");
+    let listed = of(&known, "known", "client_and_server");
+    let world = World::knowing(ServerKind::Fabric, &[listed]).await;
+
+    // Another loader, and another kind than the tab, each by what it calls itself.
+    let other = asked(&world, Place::Mod, "forge.jar", &forge).await;
+    assert_eq!(other.as_deref(), Some("forge.jar"));
+    let other = asked(&world, Place::Mod, "vault.jar", &plugin).await;
+    assert_eq!(other.as_deref(), Some("Vault"));
+    for place in [Place::ResourcePack, Place::Shader] {
+        let other = asked(&world, place, "pack.zip", &pack).await;
+        assert_eq!(other.as_deref(), Some("pack.zip"), "{place:?}");
+        assert_eq!(asked(&world, place, "a.zip", &silent).await, None);
+    }
+    // What fits, what says nothing, and what the putting itself refuses.
+    assert_eq!(asked(&world, Place::Mod, "a.jar", &jar("a")).await, None);
+    assert_eq!(asked(&world, Place::Mod, "b.jar", &silent).await, None);
+    assert_eq!(asked(&world, Place::Mod, "known.jar", &known).await, None);
+    assert_eq!(asked(&world, Place::Mod, "forge.zip", &forge).await, None);
+    assert_eq!(
+        asked(&world, Place::Mod, "no.jar", b"not a zip").await,
+        None
+    );
+
+    // Another version of the game, which Modrinth tells of a file.
+    world
+        .store
+        .change(ID, |config| config.game = "26.5".to_string())
+        .unwrap();
+    let other = asked(&world, Place::Mod, "known.jar", &known).await;
+    assert_eq!(other.as_deref(), Some("known"));
+    // Looking puts nothing in.
+    assert_eq!(world.friends.own(ID).unwrap(), []);
+}
+
+#[tokio::test]
 async fn what_was_chosen_goes_with_a_server_that_is_removed() {
     let world = World::new(ServerKind::Fabric).await;
     world.add(Place::Mod, "a.jar", &jar("a"));

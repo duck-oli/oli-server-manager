@@ -1,15 +1,22 @@
-//! What putting a project of Modrinth's in for friends takes: its version for
-//! a friend's game, and of what that needs what neither the server nor friends
-//! have.
+//! What putting something in for friends takes: of a project of Modrinth's,
+//! its version for a friend's game, and of what that needs what neither the
+//! server nor friends have; of a file of the host's own, whether it is told not
+//! to be for that game.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use mcsm_link::{LoaderKind, Place, Source};
+use tokio_util::sync::CancellationToken;
 
-use super::Friends;
+use super::{Friends, check_name};
 use crate::Result;
+use crate::content::facts::Facts;
 use crate::content::modrinth::Version;
-use crate::content::{Chosen, Contents, Fit, Kind, There, choose_for_player};
+use crate::content::{
+    Chosen, Contents, Fit, Kind, There, choose_for_player, kind_of_loader, made_for, read_file,
+    within,
+};
 
 /// What Modrinth calls the loaders of a file of `place`, for a friend's game on
 /// the game `game` with the loader `kind`.
@@ -41,12 +48,7 @@ impl Contents {
         project: &str,
         title: &str,
     ) -> Result<Vec<(String, Version)>> {
-        let game = self
-            .store()
-            .with_server(id, |server| Ok(server.config.game.clone()))?;
-        // A server without mods: friends who are given one take Fabric.
-        let loader = self.friends_loader(id)?;
-        let kind = loader.map_or(LoaderKind::Fabric, |loader| loader.kind);
+        let (game, kind) = self.friends_game(id)?;
         let fit = Fit {
             kind: Kind::Mod,
             loaders: loaders_for(place, kind, &game),
@@ -90,5 +92,81 @@ impl Contents {
                 Chosen::Nothing | Chosen::Clash(_) => Vec::new(),
             },
         )
+    }
+}
+
+/// Whether a file is told not to be one for `place` in a friend's game on the
+/// game `game` with the loader `kind`: of another kind, or made for another
+/// loader or version of the game, by the rules by which a file of the server's
+/// is told that it may not run. One that says nothing of itself is not.
+pub fn not_for_friends(
+    place: Place,
+    kind: LoaderKind,
+    game: &str,
+    facts: &Facts,
+    known: Option<&Version>,
+) -> bool {
+    let fit = Fit {
+        kind: Kind::Mod,
+        loaders: loaders_for(place, kind, game),
+        game: game.to_string(),
+    };
+    match place {
+        Place::Mod => {
+            let loaders = known.map_or(&[][..], |known| &known.loaders);
+            let added = loaders.iter().filter_map(|loader| kind_of_loader(loader));
+            // The game reads no data pack from a jar.
+            let is: Vec<Kind> = facts.kinds.iter().copied().chain(added).collect();
+            let other = is.contains(&Kind::Plugin) && !is.contains(&Kind::Mod);
+            other || !made_for(&fit, facts, known)
+        }
+        // Nothing in a resource pack or a shader says that it is one, so what
+        // says that it is something else is not.
+        Place::ResourcePack | Place::Shader => match known {
+            Some(_) => !made_for(&fit, facts, known),
+            None => !facts.kinds.is_empty(),
+        },
+    }
+}
+
+impl Contents {
+    /// What friends would get the file as, if it is to be asked about before it
+    /// goes in for them: see [`not_for_friends`]. Nothing is asked about a file
+    /// that cannot be put in, which the putting says why of. That Modrinth
+    /// cannot be asked only means that it is not known to be one of Modrinth's.
+    pub async fn unfit_for_friends(
+        &self,
+        id: &str,
+        place: Place,
+        file: PathBuf,
+    ) -> Result<Option<String>> {
+        let name = file.file_name().and_then(|name| name.to_str());
+        let Some(name) = name.filter(|name| check_name(place, name).is_ok()) else {
+            return Ok(None);
+        };
+        let name = name.to_string();
+        let (game, kind) = self.friends_game(id)?;
+        let called = name.clone();
+        let read = self.blocking(move |_| read_file(&file, &called, &CancellationToken::new()));
+        let Ok((facts, sha512)) = read.await else {
+            return Ok(None);
+        };
+        let found = within(self.modrinth().by_hashes(&[sha512])).await;
+        let known = found.ok().and_then(|mut found| found.remove(&sha512));
+        let unfit = not_for_friends(place, kind, &game, &facts, known.as_ref());
+        // As it stands in the list once it is in.
+        let title = facts.name.filter(|_| place == Place::Mod).unwrap_or(name);
+        Ok(unfit.then_some(title))
+    }
+
+    /// The version of the game friends of the server play, and their loader.
+    fn friends_game(&self, id: &str) -> Result<(String, LoaderKind)> {
+        let game = self
+            .store()
+            .with_server(id, |server| Ok(server.config.game.clone()))?;
+        // A server without mods: friends who are given one take Fabric.
+        let loader = self.friends_loader(id)?;
+        let kind = loader.map_or(LoaderKind::Fabric, |loader| loader.kind);
+        Ok((game, kind))
     }
 }

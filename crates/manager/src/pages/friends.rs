@@ -19,7 +19,10 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use gpui_kit::{
     AnyElement, Bounds, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _,
-    TestSupportExt as _, Window, base::ElementExt as _, component::dialog::DialogId, div,
+    TestSupportExt as _, Window,
+    base::ElementExt as _,
+    component::{WindowExt as _, dialog::DialogId},
+    div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::run::RunState;
@@ -88,6 +91,10 @@ pub struct FriendsPage {
     places: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     toast: Option<(String, ToastId)>,
     put_window: Option<DialogId>,
+    /// Files are being looked at, asked about or put in.
+    putting: bool,
+    /// The question of whether one of them goes in, which stands open.
+    question: Option<DialogId>,
     finding: Option<find::Finding>,
     defaults: defaults::Card,
 }
@@ -120,6 +127,8 @@ impl FriendsPage {
             places: Rc::default(),
             toast: None,
             put_window: None,
+            putting: false,
+            question: None,
             finding: None,
             defaults,
         };
@@ -139,6 +148,10 @@ impl FriendsPage {
         let other = server != self.server;
         if other || !front {
             self.close_put_window(window, cx);
+            // What it asked about is of the page as it was shown.
+            if let Some(id) = self.question.take() {
+                window.close_dialog_by_id(id, cx);
+            }
         }
         if other {
             self.server = server;

@@ -25,7 +25,7 @@ use mcsm_ui::{
     with_scrollbar,
 };
 
-use super::{FriendsPage, text};
+use super::{FriendsPage, change::put_words, text};
 use crate::{
     messages::{Notice, kind_of},
     pages::content::find::{
@@ -387,9 +387,7 @@ impl FriendsPage {
                         });
                     }
                     Ok(puts) => {
-                        let names: Vec<String> =
-                            puts.iter().map(|put| put.added.title.clone()).collect();
-                        let words = crate::pages::content::added(&names[..1], &names[1..]);
+                        let words = put_words(&puts, true);
                         let back = Self::unput(server.clone(), puts, Vec::new());
                         page.say(words, Some(back), window, cx);
                     }

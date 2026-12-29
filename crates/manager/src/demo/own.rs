@@ -195,6 +195,17 @@ impl DemoBackend {
         self.lock().own.looked.insert(what.to_string(), looked);
     }
 
+    /// What was set of the file of this name, once looks are not held back.
+    pub(super) fn looked_of(&self, name: &str) -> Fut<Option<Looked>> {
+        let inner = self.lock();
+        let looked = inner.own.looked.get(name).cloned();
+        let gate = gate(&inner.own.held_looks);
+        Box::pin(async move {
+            opened(gate).await;
+            looked
+        })
+    }
+
     /// The next look does not work.
     pub fn fail_look(&self, error: Error) {
         self.lock().own.look_errors.push_back(error);
