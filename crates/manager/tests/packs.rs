@@ -13,7 +13,9 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _,
-    PathPromptOptions, TestAppContext, VisualTestContext, Window, px, size,
+    PathPromptOptions, TestAppContext, VisualTestContext, Window,
+    base::actions::Confirm,
+    px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -1808,6 +1810,16 @@ fn the_question_from_the_last_update_tells_of_older_files_and_shows_them(cx: &mu
     run.click(cx, "바뀐 설정 파일 보기");
     run.answer(cx, "휴지통으로 보내기");
     assert!(run.has(cx, EARLIER));
+    // An Enter that does not come from the button of the answer sends nothing
+    // away: here it is as the dialog itself gets it, where a screen reader can
+    // put the focus.
+    assert!(run.focused(cx, "취소"));
+    cx.executor().advance_clock(motion::ARM);
+    run.step(cx, |window, cx| {
+        window.dispatch_action(Box::new(Confirm { secondary: false }), cx)
+    });
+    assert!(!forgot(&run.backend));
+    assert!(run.has(cx, EARLIER), "the question stays");
     run.answer(cx, "지울 파일 보기");
     assert!(run.has(cx, "1.8.3 · config/old.toml 내 파일 보기"));
     assert!(!forgot(&run.backend));
