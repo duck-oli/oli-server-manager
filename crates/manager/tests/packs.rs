@@ -623,6 +623,7 @@ fn changing_the_core_of_a_pack_server_says_that_the_pack_may_not_fit(cx: &mut Te
     let run = launch(cx, DemoBackend::pack_mockup());
     run.select(cx, COBBLE);
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run.click(cx, "서버의 코어 바꾸기");
     assert!(run.shows(cx, "모드팩과 맞지 않을 수 있습니다."));
     assert!(!run.has(cx, "Forge 후원하기"));

@@ -330,6 +330,8 @@ pub struct AddForm {
     /// How often each form, by [`Mode`], started anew: what was asked for it
     /// before does not count any more.
     resets: [u64; 2],
+    /// How often the folder of a new server was chosen.
+    parents: u64,
     /// The Java whose version is being asked.
     java_pending: Option<Ticket>,
     /// In MB, once Windows was asked.
@@ -401,6 +403,7 @@ impl AddForm {
             looked: 0,
             turns: [0; 4],
             resets: [0; 2],
+            parents: 0,
             java_pending: None,
             memory_total: None,
             parent_seen: None,
@@ -1041,6 +1044,7 @@ impl AddForm {
     /// is not kept, so that a change of the settings still counts.
     pub fn set_parent(&mut self, parent: PathBuf, default: Option<&Path>, cx: &mut Context<Self>) {
         self.settled(Field::Parent);
+        self.parents += 1;
         self.refused[Mode::New as usize] = None;
         self.new.parent = Some(parent).filter(|parent| Some(parent.as_path()) != default);
         // Looked at again also if it is the same: it may have changed.
@@ -1122,6 +1126,16 @@ impl AddForm {
             None => self.jar_outside = true,
         }
         cx.notify();
+    }
+
+    /// Which folder the form of `mode` is about: another number once another
+    /// is chosen, or the form has started anew.
+    pub(crate) fn choice(&self, mode: Mode) -> (u64, u64) {
+        let chosen = match mode {
+            Mode::New => self.parents,
+            Mode::Existing => self.looked,
+        };
+        (self.resets[mode as usize], chosen)
     }
 
     /// Why the press for the folder of `mode` did nothing, if for lack of

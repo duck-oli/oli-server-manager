@@ -1,6 +1,7 @@
-//! The settings of the app itself: its version and newer ones, what closing the
-//! window does, what is done for every server, how often the servers are read, which Java, where new servers are
-//! made, where Java and the cache are, and the folder of the logs.
+//! The settings of the app itself, in parts that a list at the left names: what
+//! closing the window does and how the app starts and reads, what is done for
+//! every server, the backups, Java and where things are kept, and the version
+//! with the folder of the logs.
 //!
 //! What is chosen is written at once; the model writes one after the other and
 //! puts back what a failed write did not keep.
@@ -9,22 +10,20 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Role, ScrollHandle, SharedString,
+    ParentElement as _, PathPromptOptions, Point, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    Error,
     model::JavaVendor,
     places::Kind,
-    rights::{Need, Use},
     store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
-    BtnStyle, IconName,
+    BtnStyle, SideItem, SideMark, SideRow,
     bar::format_size,
-    button, card, radio_rows, segmented,
-    tokens::{StyledText as _, color, radius, size, text},
+    button, card, radio_rows, segmented, side_list,
+    tokens::{StyledText as _, color, size, text},
     with_margin_scrollbar,
 };
 
@@ -33,7 +32,7 @@ mod cards;
 use cards::{Limit, Total, WithWindows};
 
 use crate::{
-    app::{AppModel, Page, WAITS, Wanted},
+    app::{AppModel, Page, Part, WAITS, Wanted},
     backend::{Fut, ParentFolder},
     messages::{Notice, explain, kind_of},
     open::OpenError,
@@ -69,12 +68,20 @@ const PACES: [&str; 3] = ["1초", "5초", "10초"];
 const OWN_PLACE: &str = r"%LOCALAPPDATA%\mc-server-manager";
 const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 구동기를 다시 켭니다";
 
-/// The parts of the page, from the top.
-const PARTS: usize = 9;
-/// Where the card of the backups is among them.
-const BACKUPS_PART: usize = 3;
-/// Where the card of Java and the cache is.
-const PLACES_PART: usize = 7;
+/// The parts of the page, as the list at its left names them.
+const PARTS: [(Part, &str); 5] = [
+    (Part::General, "일반"),
+    (Part::Server, "서버"),
+    (Part::Backup, "백업"),
+    (Part::Java, "Java와 폴더"),
+    (Part::About, "정보"),
+];
+const LIST: &str = "분류";
+
+/// No part has more cards than this.
+const CARDS: usize = 2;
+/// Where the card of the folders is among those of [`Part::Java`].
+const PLACES_CARD: usize = 1;
 
 /// The kept cores, as far as they were counted.
 #[derive(Default)]
@@ -89,6 +96,9 @@ struct Kept {
 pub struct AppSettingsPage {
     model: Entity<AppModel>,
     front: bool,
+    part: Part,
+    /// The latest asking for a part that was seen.
+    part_asked: u64,
     /// What was found out about a folder for new servers.
     checked: Option<(PathBuf, ParentFolder)>,
     /// The folder that is being looked at, so that it is asked about once,
@@ -96,9 +106,6 @@ pub struct AppSettingsPage {
     checking: Option<(u64, PathBuf)>,
     /// How many checks were made: an answer counts for the newest only.
     checks: u64,
-    /// Number of the latest folder that was picked: an older one that is still
-    /// being looked at changes nothing any more.
-    picked: u64,
     /// Why a folder that was picked was not taken.
     refused: Option<SharedString>,
     with_windows: WithWindows,
@@ -107,7 +114,8 @@ pub struct AppSettingsPage {
     kept: Kept,
     /// Whether what `--demo total` shows was done.
     demo_applied: bool,
-    parts: [FocusHandle; PARTS],
+    /// The cards of the part that is shown, from the top.
+    cards: [FocusHandle; CARDS],
     scroll: ScrollHandle,
     focused: Option<usize>,
 }
@@ -119,17 +127,19 @@ impl AppSettingsPage {
         let limit = Limit::new(&model, window, cx);
         let mut page = AppSettingsPage {
             front: false,
+            part: Part::default(),
+            // Also what was asked before there was a page is still to be shown.
+            part_asked: 0,
             checked: None,
             checking: None,
             checks: 0,
-            picked: 0,
             refused: None,
             with_windows: WithWindows::default(),
             limit,
             total: Total::default(),
             kept: Kept::default(),
             demo_applied: false,
-            parts: std::array::from_fn(|_| cx.focus_handle()),
+            cards: std::array::from_fn(|_| cx.focus_handle()),
             scroll: ScrollHandle::new(),
             focused: None,
             model,
@@ -146,7 +156,10 @@ impl AppSettingsPage {
             .map(|settings| settings.servers_dir.clone());
         let appeared = front && !self.front;
         self.front = front;
+        let (asked, wanted) = model.part_asked();
         if appeared {
+            // Each way in begins at the first part, but for one that was asked for.
+            self.show_part(Part::default(), cx);
             self.refused = None;
             self.checked = None;
             // A drive can have come back. Not from in here: the model is just told of.
@@ -154,6 +167,10 @@ impl AppSettingsPage {
             cx.defer(move |cx| {
                 model.update(cx, |model, cx| model.look_at_places(false, cx));
             });
+        }
+        if front && asked != self.part_asked {
+            self.part_asked = asked;
+            self.show_part(wanted, cx);
         }
         self.sync_cards(appeared, window, cx);
         if appeared {
@@ -176,16 +193,28 @@ impl AppSettingsPage {
         if !self.front || !self.model.update(cx, |model, _| model.take_kept_demo()) {
             return;
         }
+        self.show_part(Part::Java, cx);
         // It stays in view, also in a window that is made smaller.
         cx.observe_window_bounds(window, |page, _, cx| {
-            page.scroll.scroll_to_item(PLACES_PART);
+            page.scroll.scroll_to_item(PLACES_CARD);
             cx.notify();
         })
         .detach();
         cx.defer_in(window, |page, _, cx| {
-            page.scroll.scroll_to_item(PLACES_PART);
+            page.scroll.scroll_to_item(PLACES_CARD);
             cx.notify();
         });
+    }
+
+    /// Shows another part, from its top.
+    fn show_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        if self.part == part {
+            return;
+        }
+        self.part = part;
+        self.focused = None;
+        self.scroll.set_offset(Point::default());
+        cx.notify();
     }
 
     /// Asks how many cores are kept and what they take.
@@ -247,23 +276,7 @@ impl AppSettingsPage {
             .name("보관한 코어 비우기")
             .disabled(none || self.kept.emptying)
             .on_click(cx.listener(|page, _, _, cx| page.empty_cores(cx)));
-        div()
-            .flex()
-            .items_center()
-            .gap(size::CONTROL_GAP)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text(text::CAPTION)
-                            .text_color(color::DIM)
-                            .child("보관한 코어"),
-                    )
-                    .child(line("kept-cores", said)),
-            )
-            .child(empty)
+        setting_row("보관한 코어", Some(line("kept-cores", said)), empty)
     }
 
     fn check(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -299,7 +312,7 @@ impl AppSettingsPage {
             multiple: false,
             prompt: Some("고르기".into()),
         });
-        let backend = self.model.read(cx).backend().clone();
+        let model = self.model.clone();
         cx.spawn_in(window, async move |page, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;
@@ -307,50 +320,24 @@ impl AppSettingsPage {
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
-            let Ok(asked) = page.update(cx, |page, _| {
-                page.picked += 1;
-                page.picked
-            }) else {
-                return;
-            };
-            let mut is = backend.check_parent(dir.clone()).await;
-            let mut refused = None;
-            if !is.own && !is.writable && is.rights == Need::Rights {
-                let Ok(allowed) = page.update(cx, |page, cx| {
-                    let (backend, of) = (page.model.read(cx).backend().clone(), dir.clone());
-                    let work = move || backend.check_folder_rights(of.clone(), Use::Servers);
-                    page.model.update(cx, |model, cx| {
-                        model.with_rights(Wanted::ServersDir, work, cx)
-                    })
-                }) else {
-                    return;
-                };
-                match allowed.await {
-                    // Looked at again: it can be written to now.
-                    Ok(()) => is = backend.check_parent(dir.clone()).await,
-                    // Pressed while Windows was asked about something else.
-                    Err(Error::Cancelled) => return,
-                    Err(error) => {
-                        let why = explain(&error);
-                        refused = Some(format!("{} {}", why.what, why.fix).into());
+            // The model takes it, also with this page gone by then.
+            let shown = dir.clone();
+            let told = move |is: ParentFolder, refused: Option<Notice>, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| {
+                    // One that takes rights all the same is not taken either.
+                    page.refused = refused
+                        .map(|why| format!("{} {}", why.what, why.fix).into())
+                        .or_else(|| unusable(is))
+                        .or_else(|| (!is.writable).then(|| LOCKED.into()));
+                    if page.refused.is_none() {
+                        page.checking = None;
+                        page.checked = Some((shown, is));
                     }
-                }
-            }
-            let _ = page.update(cx, |page, cx| {
-                // The last choice wins, whichever is looked at first.
-                if page.picked != asked {
-                    return;
-                }
-                // One that takes rights all the same is not taken either.
-                page.refused = refused
-                    .or_else(|| unusable(is))
-                    .or_else(|| (!is.writable).then(|| LOCKED.into()));
-                if page.refused.is_none() {
-                    page.checking = None;
-                    page.checked = Some((dir.clone(), is));
-                    page.change(move |settings| settings.servers_dir = dir, cx);
-                }
-                cx.notify();
+                    cx.notify();
+                });
+            };
+            let _ = cx.update(|_, cx| {
+                model.update(cx, |model, cx| model.pick_servers_dir(dir, told, cx));
             });
         })
         .detach();
@@ -376,24 +363,22 @@ impl AppSettingsPage {
         .detach();
     }
 
-    /// Where Java and the cache are, each with what is wrong with it, and what changing
-    /// them does or waits for.
-    fn places(&self, cx: &mut Context<Self>) -> Div {
+    /// Where Java and the cache are, each with what is wrong with it, what changing
+    /// them does or waits for, and the cores that are kept: a line each.
+    fn places(&self, cx: &mut Context<Self>) -> [Div; 4] {
         let held = self.model.read(cx).holds_places(cx);
-        div()
-            .flex()
-            .flex_col()
-            .gap(size::FORM_GAP)
-            .child(self.place(Kind::Java, held.is_some(), cx))
-            .child(self.place(Kind::Cache, held.is_some(), cx))
-            .child(
-                div()
-                    .text(text::CAPTION)
-                    .text_color(color::DIM)
-                    .child(line("places-said", held.unwrap_or(MOVES))),
-            )
+        let said = div()
+            .py(size::APP_ROW_PAD)
+            .text(text::CAPTION)
+            .text_color(color::DIM)
+            .child(line("places-said", held.unwrap_or(MOVES)));
+        [
+            self.place(Kind::Java, held.is_some(), cx),
+            self.place(Kind::Cache, held.is_some(), cx),
+            said,
             // Below what is said of the folders, which is not said of these.
-            .child(self.kept_cores(cx))
+            self.kept_cores(cx),
+        ]
     }
 
     fn place(&self, kind: Kind, held: bool, cx: &mut Context<Self>) -> Div {
@@ -425,25 +410,14 @@ impl AppSettingsPage {
             .disabled(held || kept.is_none())
             .turns(waits, WAITS)
             .on_click(cx.listener(move |page, _, _, cx| page.pick_place(kind, cx)));
-        div()
+        let under = div()
             .flex()
             .flex_col()
-            .gap(size::FORM_GAP)
-            .child(
-                div()
-                    .text(text::CAPTION)
-                    .text_color(color::DIM)
-                    .child(label),
-            )
-            .child(folder_row(line(line_id, dir), change))
+            .child(line(line_id, dir))
             .when_some(wrong, |this, wrong| {
-                this.child(
-                    div()
-                        .text(text::CAPTION)
-                        .text_color(color::FAIL)
-                        .child(line(wrong_id, wrong)),
-                )
-            })
+                this.child(div().text_color(color::FAIL).child(line(wrong_id, wrong)))
+            });
+        setting_row(label, Some(under), change)
     }
 
     /// Says so if `opened` did not work: "기록 폴더를" could not be opened.
@@ -485,50 +459,19 @@ impl AppSettingsPage {
                     None => is.one_drive.then_some((ONE_DRIVE.into(), color::WAIT)),
                 })
         };
-        div()
+        let under = div()
             .flex()
             .flex_col()
-            .gap(size::FORM_GAP)
-            .child(folder_row(
-                line("servers-dir", dir),
-                button("change-dir", "바꾸기", BtnStyle::Secondary)
-                    .name("만들 폴더 바꾸기")
-                    .turns(waits, WAITS)
-                    .on_click(cx.listener(|page, _, window, cx| {
-                        page.pick_folder(window, cx);
-                    })),
-            ))
+            .child(line("servers-dir", dir))
             .when_some(warning, |this, (said, shade)| {
-                this.child(
-                    div()
-                        .text(text::CAPTION)
-                        .text_color(shade)
-                        .child(line("folder-warning", said)),
-                )
-            })
+                this.child(div().text_color(shade).child(line("folder-warning", said)))
+            });
+        let change = button("change-dir", "바꾸기", BtnStyle::Secondary)
+            .name("만들 폴더 바꾸기")
+            .turns(waits, WAITS)
+            .on_click(cx.listener(|page, _, window, cx| page.pick_folder(window, cx)));
+        setting_row("새 서버를 만들 폴더", Some(under), change)
     }
-}
-
-/// Where something is, and the button that changes it.
-fn folder_row(dir: impl IntoElement, change: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(size::CONTROL_GAP)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h(size::CONTROL)
-                .flex()
-                .items_center()
-                .px(size::FIELD_PAD)
-                .rounded(radius::CONTROL)
-                .bg(color::MAIN)
-                .text(text::CONSOLE)
-                .child(dir),
-        )
-        .child(change)
 }
 
 /// Why no server can be made in a folder, if so. One that takes rights is not
@@ -561,56 +504,87 @@ fn titled(id: &'static str, title: &'static str, body: impl IntoElement) -> Div 
         .child(body)
 }
 
-impl Render for AppSettingsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(settings) = self.model.read(cx).settings().cloned() else {
-            return div().into_any_element();
-        };
-        let parts = self.parts.clone();
+/// A card of settings, one under another.
+fn rows(rows: impl IntoIterator<Item = Div>) -> Div {
+    card()
+        .flex()
+        .flex_col()
+        .px(size::FORM_PAD_X)
+        .py(size::APP_ROWS_PAD_Y)
+        .children(rows)
+}
 
-        // The keyboard can reach a part that is scrolled out of the page.
-        let focused = parts
+/// The name of a setting with what goes with it below, and its control at the right.
+fn setting_row(
+    name: &'static str,
+    under: Option<impl IntoElement>,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(size::FORM_ROW_GAP)
+        .min_h(size::APP_ROW)
+        .py(size::APP_ROW_PAD)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text(text::LABEL).child(name))
+                .when_some(under, |this, under| {
+                    this.child(
+                        div()
+                            .text(text::CAPTION)
+                            .text_color(color::DIM)
+                            .child(under),
+                    )
+                }),
+        )
+        .child(control)
+}
+
+impl AppSettingsPage {
+    /// The list of the parts. The one about the app itself has the dot that the
+    /// button of the rail has.
+    fn list(&self, new_version: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = PARTS.map(|(part, title)| {
+            let mark = (part == Part::About && new_version).then_some(SideMark::News);
+            SideRow::Item(SideItem::new(title).marked(mark))
+        });
+        let chosen = PARTS
             .iter()
-            .position(|part| part.contains_focused(window, cx));
-        if focused != self.focused {
-            self.focused = focused;
-            if let Some(part) = focused
-                && window.last_input_was_keyboard()
-            {
-                self.scroll.scroll_to_item(part);
-            }
-        }
+            .position(|(part, _)| *part == self.part)
+            .unwrap_or_default();
+        let page = cx.entity().downgrade();
+        side_list("app-parts", &rows, chosen)
+            .name(LIST)
+            .on_select(move |ix, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    if let Some((part, _)) = PARTS.get(ix) {
+                        page.show_part(*part, cx);
+                    }
+                });
+            })
+    }
 
-        let close_rows = CLOSE.map(|(_, label)| (label, ""));
-        let close = CLOSE
+    /// What closing the window does, how the app starts and how often it reads.
+    fn general(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Vec<Div> {
+        let labels = CLOSE.map(|(_, label)| (label, ""));
+        let chosen = CLOSE
             .iter()
             .position(|(choice, _)| *choice == settings.close)
             .unwrap_or_default();
-        let java_rows = JAVA.map(|(_, label, help)| (label, help));
-        let java = JAVA
-            .iter()
-            .position(|(vendor, ..)| *vendor == settings.java_vendor)
-            .unwrap_or_default();
-
         let page = cx.entity().downgrade();
-        let close = radio_rows("close", &close_rows, close)
+        let close = radio_rows("close", &labels, chosen)
             .name("창을 닫을 때")
             .on_select(move |ix, _, cx| {
                 let _ = page.update(cx, |page, cx| {
                     if let Some((choice, _)) = CLOSE.get(ix) {
                         let choice = *choice;
                         page.change(move |settings| settings.close = choice, cx);
-                    }
-                });
-            });
-        let page = cx.entity().downgrade();
-        let java = radio_rows("vendor", &java_rows, java)
-            .name("Java")
-            .on_select(move |ix, _, cx| {
-                let _ = page.update(cx, |page, cx| {
-                    if let Some((vendor, ..)) = JAVA.get(ix) {
-                        let vendor = *vendor;
-                        page.change(move |settings| settings.java_vendor = vendor, cx);
                     }
                 });
             });
@@ -630,63 +604,131 @@ impl Render for AppSettingsPage {
                     }
                 });
             });
-        // As wide as its choices, not as the card.
-        let pace = div().flex().child(pace);
+        // As wide as its choices.
+        let pace = setting_row(PACE_TITLE, None::<Div>, div().flex_none().child(pace));
 
-        let about = div()
-            .flex()
-            .items_center()
-            .gap(size::CONTROL_GAP)
-            .child(
-                button("open-logs", "기록 폴더 열기", BtnStyle::Secondary)
-                    .icon(IconName::FolderOpen)
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        let opened = page.model.read(cx).backend().open_logs();
-                        page.opening(opened, "기록 폴더를", cx);
-                    })),
-            )
-            .child(
-                button("open-notices", "라이선스 보기", BtnStyle::Secondary)
-                    .icon(IconName::FileText)
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        let opened = page.model.read(cx).backend().open_notices();
-                        page.opening(opened, "라이선스 파일을", cx);
-                    })),
-            );
-        let cards = [
-            titled("update", "버전", update::body(&self.model, cx)),
+        vec![
             titled("close", "창을 닫을 때", close),
-            titled("server", "서버", self.server(&settings, cx)),
-            titled("backups", "백업", self.backups(cx)),
-            titled("pace", PACE_TITLE, pace),
-            titled("vendor", "Java", java),
-            titled("folder", "새 서버를 만들 폴더", self.folder(&settings, cx)),
-            titled("places", "Java와 캐시 폴더", self.places(cx)),
-            div().child(about),
-        ];
-        let cards = div()
-            .id("app-settings-page")
-            .test_support()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            rows([self.with_windows_row(cx), pace]),
+        ]
+    }
+
+    /// Which Java, where new servers are made, and where things are kept.
+    fn java(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Vec<Div> {
+        let labels = JAVA.map(|(_, label, help)| (label, help));
+        let chosen = JAVA
+            .iter()
+            .position(|(vendor, ..)| *vendor == settings.java_vendor)
+            .unwrap_or_default();
+        let page = cx.entity().downgrade();
+        let vendor = radio_rows("vendor", &labels, chosen)
+            .name("Java")
+            .on_select(move |ix, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    if let Some((vendor, ..)) = JAVA.get(ix) {
+                        let vendor = *vendor;
+                        page.change(move |settings| settings.java_vendor = vendor, cx);
+                    }
+                });
+            });
+        let folders = [self.folder(settings, cx)]
+            .into_iter()
+            .chain(self.places(cx));
+        vec![titled("vendor", "Java", vendor), rows(folders)]
+    }
+
+    /// The version and newer ones, the folder of the logs and the licenses.
+    fn about(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let version = div()
             .flex()
             .flex_col()
-            .gap(size::CARD_GAP)
-            .children(
-                cards
-                    .into_iter()
-                    .zip(&parts)
-                    .enumerate()
-                    .map(|(ix, (card, part))| {
+            .justify_center()
+            .min_h(size::APP_ROW)
+            .py(size::APP_ROW_PAD)
+            .child(update::body(&self.model, cx));
+        let logs = button("open-logs", "열기", BtnStyle::Secondary)
+            .name("기록 폴더 열기")
+            .on_click(cx.listener(|page, _, _, cx| {
+                let opened = page.model.read(cx).backend().open_logs();
+                page.opening(opened, "기록 폴더를", cx);
+            }));
+        let licenses = button("open-notices", "보기", BtnStyle::Secondary)
+            .name("라이선스 보기")
+            .on_click(cx.listener(|page, _, _, cx| {
+                let opened = page.model.read(cx).backend().open_notices();
+                page.opening(opened, "라이선스 파일을", cx);
+            }));
+        vec![rows([
+            version,
+            setting_row("기록 폴더", None::<Div>, logs),
+            setting_row("라이선스", None::<Div>, licenses),
+        ])]
+    }
+}
+
+impl Render for AppSettingsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(settings) = self.model.read(cx).settings().cloned() else {
+            return div().into_any_element();
+        };
+        let handles = self.cards.clone();
+
+        // The keyboard can reach a card that is scrolled out of the page.
+        let focused = handles
+            .iter()
+            .position(|card| card.contains_focused(window, cx));
+        if focused != self.focused {
+            self.focused = focused;
+            if let Some(card) = focused
+                && window.last_input_was_keyboard()
+            {
+                self.scroll.scroll_to_item(card);
+            }
+        }
+
+        let new_version = self.model.read(cx).has_update();
+        let cards = match self.part {
+            Part::General => self.general(&settings, cx),
+            Part::Server => vec![rows(self.server(&settings, cx))],
+            Part::Backup => vec![rows([self.backups(cx)])],
+            Part::Java => self.java(&settings, cx),
+            Part::About => self.about(cx),
+        };
+        let cards =
+            div()
+                .id("app-settings-page")
+                .test_support()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .flex()
+                .flex_col()
+                .gap(size::CARD_GAP)
+                .children(cards.into_iter().zip(&handles).enumerate().map(
+                    |(ix, (card, handle))| {
                         div()
                             .id(("part", ix))
                             .flex_none()
-                            .track_focus(part)
+                            .track_focus(handle)
                             .child(card)
-                    }),
-            );
-        with_margin_scrollbar(cards, "app-settings-bar", &self.scroll).into_any_element()
+                    },
+                ));
+        let cards = with_margin_scrollbar(cards, "app-settings-bar", &self.scroll);
+        let list = div()
+            .flex_none()
+            .w(size::SIDE_WIDTH_APP)
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.list(new_version, cx));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .gap(size::SIDE_BESIDE)
+            .child(list)
+            .child(cards.flex_1().min_w_0())
+            .into_any_element()
     }
 }
 

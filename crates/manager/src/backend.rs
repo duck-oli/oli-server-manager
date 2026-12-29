@@ -336,6 +336,9 @@ pub enum Changed {
     /// The server did not take it. `said` are the first lines its console had,
     /// and none where nothing was sent to it.
     NotTaken { said: Vec<String>, sent: bool },
+    /// The server did not take a name it has never had. It can be added while
+    /// the server is off.
+    NewName,
 }
 
 /// What the page of the connection shows of a server, read anew each time.
@@ -411,9 +414,9 @@ pub trait Backend: 'static {
     /// [`Self::check_folder_rights`] for the folder that the next backup of a
     /// server is made in, if there is none yet. Makes nothing.
     fn check_backup_folder(&self, id: &str) -> Fut<Result<()>>;
-    /// Makes anew the automatic backup that failed as the job `job`, for the
-    /// cause that one had.
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>>;
+    /// Why the automatic backup was to be made that failed as the job `job`.
+    /// It is given once. Never waits.
+    fn take_backup_cause(&self, job: u64) -> Option<Cause>;
     /// The ports of a server that is off which something else has: asked before
     /// it is started by hand. Nothing where it cannot be told.
     fn ports_held(&self, id: &str) -> Fut<Vec<Held>>;
@@ -430,6 +433,9 @@ pub trait Backend: 'static {
     fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>>;
     /// Whom a name stands for on the server.
     fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>>;
+    /// Whom the name of `who`, a row of the players, stands for now: see
+    /// [`Names::anew`].
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>>;
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
@@ -442,7 +448,10 @@ pub trait Backend: 'static {
     fn recount(&self, id: &str);
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>>;
+    /// Stops the run `run` of a server, `None` for one that is off, and starts
+    /// it. `Error::Cancelled` if another run is there by then, or that one was
+    /// told to stop by someone else: it is left alone.
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>>;
     /// Writes the user's own yes to the EULA into the server's `eula.txt` and
     /// starts it.
     fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
@@ -1200,6 +1209,7 @@ fn changed(told: live::Told) -> Changed {
     match told {
         live::Told::Done(back) => Changed::Done(way_back(back, true)),
         live::Told::NotTaken { said, sent } => Changed::NotTaken { said, sent },
+        live::Told::NewName => Changed::NewName,
     }
 }
 
@@ -1528,6 +1538,7 @@ impl Backend for CoreBackend {
             backups_limit_gb: None,
             asked_outside: false,
             look_at_address: true,
+            keep_awake: true,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
@@ -1632,11 +1643,8 @@ impl Backend for CoreBackend {
         self.with_backups(move |backups| async move { backups.ask_ahead(&id).await })
     }
 
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>> {
-        // What is made anew for a job of which nothing is known any more is
-        // made as at a stop, which every automatic backup can be told as.
-        let cause = self.joined.backups.cause_of(job).unwrap_or(Cause::OnStop);
-        self.back_up_auto(id, cause)
+    fn take_backup_cause(&self, job: u64) -> Option<Cause> {
+        self.joined.backups.take_cause(job)
     }
 
     fn address_news(&self) -> broadcast::Receiver<AddressNews> {
@@ -1756,6 +1764,18 @@ impl Backend for CoreBackend {
         })
     }
 
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        let names = Names::new(self.ctx.http.clone());
+        task(&self.runtime, async move {
+            let dir = tokio::task::spawn_blocking(move || {
+                listed_dir(&store, &id).ok_or(Error::UnknownServer(id))
+            });
+            let dir = dir.await.unwrap_or_else(|_| Err(broke_off()))?;
+            names.anew(&dir, &who).await
+        })
+    }
+
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.supervisor.state(id)
     }
@@ -1788,10 +1808,10 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>> {
         let (joined, id) = (self.joined.clone(), id.to_string());
         let of = id.clone();
-        self.start_of(&of, async move { joined.restart(&id).await })
+        self.start_of(&of, async move { joined.restart(&id, run).await })
     }
 
     fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
@@ -2078,7 +2098,10 @@ impl Backend for CoreBackend {
         changes: Vec<Change>,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| config::save(dir, &file, &changes))
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config(&id, &file, &changes)
+        })
     }
 
     fn save_config_raw(
@@ -2089,8 +2112,9 @@ impl Backend for CoreBackend {
         edited: String,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| {
-            config::save_raw(dir, &file, &original, &edited)
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config_raw(&id, &file, &original, &edited)
         })
     }
 
@@ -3201,12 +3225,13 @@ impl Drop for Restoring {
     }
 }
 
-/// A restart that goes on. Dropping it ends it, whatever came of it.
-struct Restarting<'a>(&'a Joined, &'a str);
+/// A restart that goes on, with the run it noted as ending to be started again.
+/// Dropping it ends it, whatever came of it.
+struct Restarting<'a>(&'a Joined, &'a str, Option<u64>);
 
 impl Drop for Restarting<'_> {
     fn drop(&mut self) {
-        self.0.stays_off(self.1);
+        self.0.stays_off(self.1, self.2);
     }
 }
 
@@ -3529,15 +3554,32 @@ impl Joined {
         }
     }
 
-    /// Stops a server, if it runs, and starts it. No backup is made in between,
-    /// and too little memory that was accepted is accepted again.
-    async fn restart(&self, id: &str) -> Result<(), StartError> {
+    /// Stops the run `run` of a server and starts it. No backup is made in
+    /// between, and too little memory that was accepted is accepted again.
+    async fn restart(&self, id: &str, run: Option<u64>) -> Result<(), StartError> {
         self.until_ready().await;
         self.takes_starts()?;
-        let ignore_low_memory = self.ends_to_start_again(id);
-        let _restarting = Restarting(self, id);
-        self.supervisor.stop(id).await?;
-        self.start_when_free(id, ignore_low_memory).await
+        // Where what is done on the way takes rights, the server runs on.
+        self.ctx
+            .contents
+            .ask_before_start(&self.backups, id)
+            .await?;
+        // Only once the stop is taken up: a restart that is not has noted
+        // nothing, and leaves what another one noted.
+        let mut _restarting = None;
+        let stopping = |accepted| {
+            self.ended_to_start_again(id, run, accepted);
+            _restarting = Some(Restarting(self, id, run));
+        };
+        let stopped = self.supervisor.stop_to_restart(id, run, stopping);
+        let Some(ignore_low_memory) = stopped.await else {
+            return Err(Error::Cancelled.into());
+        };
+        match self.start_when_free(id, ignore_low_memory).await {
+            // Another run came up meanwhile: it is left alone.
+            Err(StartError::Other(Error::AlreadyRunning(_))) => Err(Error::Cancelled.into()),
+            started => started,
+        }
     }
 
     /// Notes that the run a server has ends to be started again. Gives whether
@@ -3565,12 +3607,14 @@ impl Joined {
     }
 
     /// The restart of a server is over. If it was not started since, it is owed the
-    /// backup at its stop.
-    fn stays_off(&self, id: &str) {
+    /// backup at its stop. `noted`: nothing but the note of this run is seen to.
+    fn stays_off(&self, id: &str, noted: Option<u64>) {
         let last = self.state_of(id).borrow().last_run;
         let owed = {
             let mut restarted = locked(&self.restarted);
-            let ended = restarted.get_mut(id).filter(|one| Some(one.run) == last);
+            let ended = restarted
+                .get_mut(id)
+                .filter(|one| Some(one.run) == last && noted.is_none_or(|noted| one.run == noted));
             let Some(ended) = ended else {
                 return;
             };
@@ -4149,7 +4193,7 @@ impl Hands for Joined {
     }
 
     fn restart_over(&self, id: &str) {
-        self.stays_off(id);
+        self.stays_off(id, None);
     }
 
     async fn ask_before_stop(&self, id: &str, cause: Cause) -> Result<()> {
@@ -4795,7 +4839,7 @@ mod tests {
                 let gate = backend.hold_starts();
                 let starting = match how {
                     "start" => backend.start("a", false),
-                    _ => backend.restart("a"),
+                    _ => backend.restart("a", None),
                 };
                 match asked {
                     "stop" => gpui_kit::block_on(backend.stop("a")).unwrap(),
@@ -5195,7 +5239,9 @@ mod tests {
 
         drop(lock);
         gpui_kit::block_on(backend.check_backup_folder("a")).unwrap();
-        let made = gpui_kit::block_on(backend.back_up_again("a", job.id)).unwrap();
+        let taken = backend.take_backup_cause(job.id).unwrap();
+        assert_eq!(backend.take_backup_cause(job.id), None);
+        let made = gpui_kit::block_on(backend.back_up_auto("a", taken)).unwrap();
 
         assert!(
             matches!(&made, Auto::Made(info) if info.cause == cause),
@@ -5416,7 +5462,7 @@ mod tests {
             );
         };
         refused(gpui_kit::block_on(backend.start("a", false)));
-        refused(gpui_kit::block_on(backend.restart("a")));
+        refused(gpui_kit::block_on(backend.restart("a", None)));
         refused(gpui_kit::block_on(backend.start_agreeing("a", false)));
         assert!(!dir.join("eula.txt").exists());
         // By a schedule, or after a crash.
@@ -5468,7 +5514,7 @@ mod tests {
             wait();
             let started = match way {
                 0 => gpui_kit::block_on(backend.start("a", false)),
-                1 => gpui_kit::block_on(backend.restart("a")),
+                1 => gpui_kit::block_on(backend.restart("a", None)),
                 2 => runtime.block_on(hands.start("a", hands.stops("a"))),
                 _ => runtime.block_on(hands.start_after_crash("a", 1, hands.stops("a"))),
             };
@@ -5563,7 +5609,7 @@ mod tests {
         gpui_kit::block_on(backing_up).unwrap();
 
         given_up(gpui_kit::block_on(backend.start("a", false)));
-        given_up(gpui_kit::block_on(backend.restart("a")));
+        given_up(gpui_kit::block_on(backend.restart("a", None)));
         given_up(runtime.block_on(Hands::start(&*backend.joined, "a", 0)));
         // It stays after all.
         backend.take_starts(true);
@@ -6388,7 +6434,7 @@ mod tests {
 
         // By the user: there is nothing to start it with.
         states.send_replace(snapshot(RunState::Running { since }, 5));
-        let restarting = runtime.spawn(backend.restart("a"));
+        let restarting = runtime.spawn(backend.restart("a", Some(5)));
         gpui_kit::block_on(async {
             // It finds the server still on, and that is the end of it.
             let started = restarting.await.unwrap();
@@ -6403,6 +6449,39 @@ mod tests {
         gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
         assert_eq!(read_note(&note), ["a"]);
         assert_eq!(count(), 3, "there is no time for it");
+    }
+
+    #[test]
+    fn a_restart_that_is_not_taken_up_leaves_another_restart_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let work = backend.backup_work();
+        let count = || {
+            until("nothing is in hand", || *work.borrow() == 0);
+            automatic(&backend, "a").len()
+        };
+
+        // A schedule restarts the run 2, which has ended and is to be started.
+        backend.joined.ended_to_start_again("a", Some(2), false);
+        ends(&backend, &states, 2, 0, (true, false));
+        assert_eq!(count(), 0);
+
+        // A restart that was pressed for the run 1 comes late.
+        let started = runtime.block_on(backend.restart("a", Some(1)));
+
+        assert!(
+            matches!(started, Err(StartError::Other(Error::Cancelled))),
+            "{started:?}"
+        );
+        assert_eq!(count(), 0, "the schedule's start is still to come");
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1);
     }
 
     #[test]
@@ -6691,6 +6770,7 @@ mod tests {
             name: "a (2)".into(),
             pick: Default::default(),
             eula_accepted: false,
+            parent_dir: None,
         });
         let mut jobs = backend.jobs();
         let ended = |jobs: &Vec<JobView>| {

@@ -141,7 +141,11 @@ impl World {
     fn root(&self) -> PathBuf {
         let full = std::fs::canonicalize(self.dir.path()).unwrap();
         let text = full.to_str().unwrap();
-        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+        // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+        PathBuf::from(
+            text.replacen(r"\\?\UNC\", r"\\", 1)
+                .trim_start_matches(r"\\?\"),
+        )
     }
 
     /// A folder of its own with these files.

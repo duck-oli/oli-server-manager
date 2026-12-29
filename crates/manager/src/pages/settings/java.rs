@@ -1,4 +1,4 @@
-//! The Java choice of the tab of the start: what is chosen, what is used, and
+//! The Java choice of the page of the start: what is chosen, what is used, and
 //! asking a file the user picked for its version.
 
 use gpui_kit::{Context, Div, ParentElement as _, PathPromptOptions, Styled as _, Window};
@@ -8,7 +8,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{
     Surface, select,
-    tokens::{StyledText as _, color, text},
+    tokens::{StyledText as _, color, size, text},
 };
 
 use super::{
@@ -148,7 +148,8 @@ impl SettingsPage {
                 });
             });
 
-        let mut control = narrow().child(choice);
+        // What can be chosen is said in many words.
+        let mut control = narrow().w(size::SETTINGS_CHOICE_WIDE).child(choice);
         if let Some(wrong) = &self.run.java_wrong {
             control = control.child(note("java-wrong", wrong.clone()).text_color(color::FAIL));
         }

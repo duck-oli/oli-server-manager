@@ -164,6 +164,7 @@ impl CopyForm {
             name,
             pick: this.pick,
             eula_accepted: false,
+            parent_dir: None,
         };
         let model = this.model.clone();
         // Once this window is gone, so that the other one gets the focus.
@@ -366,6 +367,7 @@ pub fn show_copy_demo(
                 name: "참나무 마을 (2)".to_string(),
                 pick: CopyPick::default(),
                 eula_accepted: false,
+                parent_dir: None,
             };
             ask_eula(model.clone(), request, window, cx);
         }

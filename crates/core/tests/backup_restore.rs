@@ -1955,7 +1955,7 @@ async fn what_a_whole_backup_went_without_stays_as_it_is() {
         let worlds = world::find(&dir, "world").unwrap();
         let (server, at) = (world.server("a"), SystemTime::now());
         let cause = Cause::Manual;
-        home.back_up_whole(&server, &worlds, true, cause, "", at, &progress)
+        home.back_up_whole(&server, &worlds, true, cause, "", at, None, &progress)
             .unwrap()
     };
     assert_eq!(made.left_out, ["plugins/Perms/data.db"]);

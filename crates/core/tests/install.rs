@@ -1454,7 +1454,12 @@ async fn a_refused_parent_leaves_no_new_folders() {
 fn deep(root: &Path, length: usize) -> PathBuf {
     let units = |path: &Path| path.as_os_str().encode_wide().count();
     let root = std::fs::canonicalize(root).unwrap();
-    let mut dir = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let text = root.to_str().unwrap();
+    // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+    let mut dir = PathBuf::from(
+        text.replacen(r"\\?\UNC\", r"\\", 1)
+            .trim_start_matches(r"\\?\"),
+    );
     while units(&dir) < length {
         let left = length - units(&dir) - 1;
         // Never one character left over, which a separator alone would take.

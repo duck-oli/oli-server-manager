@@ -565,7 +565,7 @@ impl AddServerPage {
         let form = self.form.read(cx);
         let total = form.memory_total();
         let note = total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
-        let control = memory_control(self.memory.as_ref(), form.memory(), total, None);
+        let control = memory_control("메모리", self.memory.as_ref(), form.memory(), total, None);
         row_of(label("메모리", note), control)
     }
 
@@ -879,11 +879,15 @@ impl AddServerPage {
             notes.push(warning("folder-changed", FOLDER_CHANGED));
         }
         notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
-        // What kept the last press from doing anything.
-        notes.extend(form.refused(form.mode).map(|why| {
-            let said = format!("{} {}", why.what, why.fix);
-            caption("rights-refused", said).text_color(color::FAIL)
-        }));
+        // What kept the last press from doing anything, unless it is said of
+        // the chosen folder already.
+        let noted = (form.mode == Mode::New)
+            .then(|| self.parent_note(cx))
+            .flatten();
+        let refused = form.refused(form.mode);
+        let refused = refused.map(|why| format!("{} {}", why.what, why.fix));
+        let refused = refused.filter(|said| noted.as_deref() != Some(said.as_str()));
+        notes.extend(refused.map(|said| caption("rights-refused", said).text_color(color::FAIL)));
         // What is run is the folder's own, whoever made it.
         let added = match form.folder.as_ref().map(|chosen| &chosen.look) {
             _ if form.mode == Mode::New => None,

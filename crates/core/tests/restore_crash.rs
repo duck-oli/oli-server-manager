@@ -452,9 +452,7 @@ fn changed_since_and_ended_again_and_again(whole: bool) {
     // Each thing that was changed is kept beside. What came goes to where it
     // was put for it, but for the end, for which nothing came, and what was
     // there goes back.
-    // With all of a server comes what its backup carries of what is noted of
-    // its contents, which is one thing more to go back.
-    let (kept, back) = if whole { (6, 12) } else { (3, 5) };
+    let (kept, back) = if whole { (6, 11) } else { (3, 5) };
     assert_eq!(times("KeptBeside"), kept, "{ends:?}");
     assert_eq!(times("MovedBack"), back, "{ends:?}");
     assert_eq!((times("Noting"), times("Unmarked")), (1, 1), "{ends:?}");

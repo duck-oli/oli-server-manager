@@ -356,7 +356,7 @@ impl AppModel {
         let server = server.to_string();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let used = used.await;
+            let (used, _press) = used.await;
             this.update(cx, |model, cx| {
                 model.content.switching.remove(&server);
                 // Also the folders of data packs follow the world.
@@ -546,7 +546,7 @@ impl AppModel {
         let work = move || backend.take_back_content(&of, back.clone());
         let taken = self.with_rights(Wanted::Content(id.clone()), work, cx);
         cx.spawn(async move |this, cx| {
-            let taken = taken.await;
+            let (taken, _press) = taken.await;
             let _ = this.update(cx, |model, cx| {
                 model.content.taking.remove(&id);
                 match taken {

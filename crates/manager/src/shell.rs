@@ -376,6 +376,7 @@ impl Shell {
                 notices
                     .iter()
                     .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .filter(|line| !line.is_empty())
                     .collect(),
                 "닫기",
                 Some(("권한 허용", BtnStyle::Primary)),
@@ -736,6 +737,10 @@ impl Shell {
                             power.update(cx, |model, cx| model.stop(&power_id, cx));
                         })
                 };
+                let restart_waits = self
+                    .model
+                    .read(cx)
+                    .asks_rights(&Wanted::Restart(restart_id.clone()));
                 div()
                     .flex()
                     .flex_none()
@@ -745,6 +750,7 @@ impl Shell {
                             button("restart", "다시 시작", BtnStyle::Secondary)
                                 .icon(IconName::RotateCw)
                                 .disabled(!running || starting)
+                                .turns(restart_waits, WAITS)
                                 .on_click(move |_, _, cx| {
                                     restart.update(cx, |model, cx| model.restart(&restart_id, cx));
                                 }),

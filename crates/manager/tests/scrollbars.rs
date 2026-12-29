@@ -252,7 +252,7 @@ fn the_bar_of_the_schedules_is_in_the_margin(cx: &mut TestAppContext) {
 fn the_bar_of_the_app_settings_is_in_the_margin(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::mockup());
     run.model(cx, |model, cx| model.open(Page::AppSettings, cx));
-    page_of_cards(&run, cx, "app-settings-page", (940., 600.));
+    page_of_cards(&run, cx, "app-settings-page", (940., 380.));
 }
 
 #[gpui_kit::test]
@@ -408,10 +408,16 @@ fn the_bar_of_the_backups_stands_clear_in_its_card(cx: &mut TestAppContext) {
 fn the_bars_of_the_settings_of_a_server_stand_clear(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::settings_mockup());
     run.model(cx, |model, cx| model.open(Page::Settings, cx));
-    run.sized(cx, 940., 500.);
-    run.clear_bar(cx, "run-card", &[color::CARD]);
-    run.click(cx, "게임");
-    run.clear_bar(cx, "settings-card", &[color::CARD]);
+    for (view, card) in [
+        ("서버 실행", "run-card"),
+        ("자주 쓰는 것", "settings-card"),
+        ("Paper 전체", "settings-card"),
+    ] {
+        run.sized(cx, 940., 500.);
+        run.click(cx, view);
+        run.clear_bar(cx, card, &[color::CARD]);
+        run.none_when_it_fits(cx, card);
+    }
 }
 
 #[gpui_kit::test]

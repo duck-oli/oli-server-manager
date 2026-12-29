@@ -498,7 +498,13 @@ impl Contents {
         }
         let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
         let waits = async {
+            reached(Moment::ContentAsked);
             let _changing = held.changing.lock().await;
+            // The folder was exchanged as a whole since this was asked: what
+            // waits by now, if anything, is of other files.
+            if since != held.exchanged.load(Ordering::SeqCst) {
+                return Err(Error::Changing(id.to_string()));
+            }
             self.blocking(move |contents| {
                 let next = contents.read_next_anew(&of, &kept)?;
                 let Some(next) = next.filter(|next| next.change == asked) else {
@@ -695,8 +701,15 @@ impl Contents {
         if let Some(file) = self.next_file(id) {
             let _ = std::fs::remove_file(file);
         }
-        if let Some(folder) = self.old_dir(id).as_deref().and_then(Path::parent) {
-            let _ = std::fs::remove_dir_all(folder);
+        // Only the files the app put there, by the names it gives them, and
+        // through no link: either folder goes if nothing else is in it.
+        let old = self.old_dir(id);
+        if let Some(old) = old.filter(|old| keep::is_plain(old, keep::OLD_DEPTH)) {
+            for file in keep::own_files(&old, keep::Place::Kept) {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir(&old);
+            let _ = old.parent().map(std::fs::remove_dir);
         }
     }
 
