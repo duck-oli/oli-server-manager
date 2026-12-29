@@ -172,6 +172,16 @@ impl Run {
         thumb
     }
 
+    /// No bar is drawn at `id` in a window so high that all of it is seen.
+    #[track_caller]
+    fn none_when_it_fits(&self, cx: &mut TestAppContext, id: &'static str) {
+        self.sized(cx, 940., 2400.);
+        assert!(
+            !self.step(cx, |window, _| common::has_thumb(window, id)),
+            "a bar at {id} with nothing to scroll"
+        );
+    }
+
     /// The bar of a list stands clear of its lines.
     #[track_caller]
     fn clear_of(&self, cx: &mut TestAppContext, lines: &'static str, thumb: Bounds<Pixels>) {
@@ -325,6 +335,7 @@ fn the_bars_of_finding_contents_stand_clear(cx: &mut TestAppContext) {
     run.sized(cx, 940., 500.);
     run.clear_bar(cx, "found-filters", &[color::CARD]);
     run.clear_bar(cx, "found-list", &[color::MAIN]);
+    run.none_when_it_fits(cx, "found-filters");
 }
 
 #[gpui_kit::test]
@@ -347,6 +358,7 @@ fn the_bar_of_the_contents_stands_clear_in_its_card(cx: &mut TestAppContext) {
     let bar = run.clear_bar(cx, "content-card", &[color::CARD]);
     run.clear_of(cx, "content-list", bar);
     run.cards_in_line(cx);
+    run.none_when_it_fits(cx, "content-card");
 }
 
 #[gpui_kit::test]
@@ -359,6 +371,7 @@ fn the_bar_of_the_worlds_stands_clear_in_its_card(cx: &mut TestAppContext) {
     run.sized(cx, 940., 260.);
     let bar = run.clear_bar(cx, "world-card", &[color::CARD]);
     run.clear_of(cx, "world-list", bar);
+    run.none_when_it_fits(cx, "world-card");
 }
 
 #[gpui_kit::test]
@@ -368,6 +381,7 @@ fn the_bar_of_the_users_stands_clear_in_its_card(cx: &mut TestAppContext) {
     run.sized(cx, 940., 360.);
     let bar = run.clear_bar(cx, "user-card", &[color::CARD]);
     run.clear_of(cx, "user-list", bar);
+    run.none_when_it_fits(cx, "user-card");
 }
 
 #[gpui_kit::test]
@@ -377,6 +391,7 @@ fn the_bar_of_the_files_stands_clear_in_its_card(cx: &mut TestAppContext) {
     run.sized(cx, 940., 360.);
     let bar = run.clear_bar(cx, "file-card", &[color::CARD]);
     run.clear_of(cx, "file-list", bar);
+    run.none_when_it_fits(cx, "file-card");
 }
 
 #[gpui_kit::test]
@@ -386,6 +401,7 @@ fn the_bar_of_the_backups_stands_clear_in_its_card(cx: &mut TestAppContext) {
     run.sized(cx, 940., 500.);
     let bar = run.clear_bar(cx, "backup-list-place", &[color::CARD]);
     run.clear_of(cx, "backup-list", bar);
+    run.none_when_it_fits(cx, "backup-list-place");
 }
 
 #[gpui_kit::test]

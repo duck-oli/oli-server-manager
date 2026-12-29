@@ -1160,7 +1160,7 @@ impl AppModel {
         }
         // Opened from elsewhere, adding a server begins at a new one. What was
         // typed stays, and a way to another of its tabs chooses that after this.
-        if page == Page::AddServer && (self.page != page || self.watching.is_some()) {
+        if page == Page::AddServer && (self.page != page || self.watching().is_some()) {
             self.add.update(cx, |form, cx| form.set_mode(Mode::New, cx));
             self.pack_form
                 .update(cx, |form, cx| form.set_front(false, cx));

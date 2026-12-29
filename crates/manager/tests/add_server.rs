@@ -2477,3 +2477,26 @@ fn the_tabs_and_their_steps_are_of_one_size(cx: &mut TestAppContext) {
     assert_eq!(form.size.width, new.size.width);
     assert_eq!(form.top() - head.bottom(), sizes::CARD_GAP);
 }
+
+/// The job that was watched may be cleared from the downloads: the form is in
+/// front then, and the button of the rail takes nothing from it.
+#[gpui_kit::test]
+fn the_form_in_front_keeps_its_tab_once_the_watched_job_is_cleared(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    run.step(cx, |window, cx| window.click("downloads", cx));
+    run.click(cx, "끝난 항목 지우기");
+    assert!(run.backend.jobs_now().is_empty());
+    // A press elsewhere closes the list of downloads.
+    run.step(cx, |window, cx| window.click("downloads", cx));
+
+    run.click(cx, "서버 불러오기");
+    assert_eq!(way(&run, cx), "서버 불러오기", "the form is in front");
+    run.add_page(cx);
+    assert_eq!(way(&run, cx), "서버 불러오기");
+}

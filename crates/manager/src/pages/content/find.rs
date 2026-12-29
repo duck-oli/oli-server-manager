@@ -11,8 +11,8 @@ use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, base::Button, div,
+    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, base::Button, div,
 };
 use mcsm_core::content::{
     Edit, ItemId, Kind, fit,
@@ -540,7 +540,9 @@ impl ContentPage {
             narrowing,
             "found-filters-bar",
             &finding.narrowing,
-            size::FOUND_PAD,
+            // The padding scrolls with the rest: an inset would draw a bar
+            // also where everything fits.
+            Pixels::ZERO,
         )
         .flex_none()
         .w(size::FOUND_FILTERS)
