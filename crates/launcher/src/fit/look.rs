@@ -335,7 +335,15 @@ fn of_pack(
                 None if store::has(store, &sha512, want.file.size) => {
                     mod_id(&store::path(store, &sha512))
                 }
-                None => None,
+                // The friend had this very file before: it stays theirs, and is neither
+                // noted nor fetched. By its size alone, as it is hashed later: until then
+                // only the plan goes by it.
+                None => {
+                    let there = mods.get(&key(&want.file.name));
+                    let there = there
+                        .filter(|entry| entry.is_file() && entry.meta.len() == want.file.size)?;
+                    mod_id(&game.folder.join(folder).join(&there.name))
+                }
             }
         })
         .collect();

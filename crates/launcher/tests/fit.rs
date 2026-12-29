@@ -2036,6 +2036,31 @@ async fn a_mod_is_on_once_whether_the_list_or_the_pack_has_it() {
 }
 
 #[tokio::test]
+async fn a_mod_of_the_list_that_the_friend_had_already_does_not_come_with_the_pack_too() {
+    let world = World::new();
+    let of_list = jar("minimap", "of the list");
+    // The very jar the server lists, put in by the friend before.
+    world.write("mods/map-of-the-list.jar", &of_list);
+    let own = mrpack(
+        json!([]),
+        &[(
+            "client-overrides/mods/minimap-1.jar",
+            &jar("minimap", "of the pack"),
+        )],
+    );
+    let listed = world.modrinth(Place::Mod, "map-of-the-list.jar", &of_list);
+    let mut pack = pack(vec![listed]);
+    pack.modpack = modpack_of(&world, &own);
+    let game = world.game();
+
+    for time in ["first", "second"] {
+        let now = mods_after(&world, &game, &pack).await;
+        assert_eq!(names(&now), ["mods/map-of-the-list.jar"], "{time}");
+        assert_eq!(now["mods/map-of-the-list.jar"], of_list);
+    }
+}
+
+#[tokio::test]
 async fn of_two_of_one_mod_in_a_pack_the_first_is_laid() {
     let world = World::new();
     let (one, two) = (jar("amap", "1"), jar("amap", "2"));
