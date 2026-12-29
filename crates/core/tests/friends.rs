@@ -1725,18 +1725,30 @@ const PACK_AT: &str = "https://cdn.modrinth.com/data/PROJECT/versions/VERSION/Co
 /// Has Modrinth know a version of a modpack with these bytes, and expect to be
 /// asked about it this often.
 async fn has_the_pack(world: &World, bytes: &[u8], asked: u64) {
+    has_a_pack_for(world, &["26.4.1"], &["fabric"], PACK_AT, bytes, asked).await;
+}
+
+/// The same with a version that names these games and loaders, and its file there.
+async fn has_a_pack_for(
+    world: &World,
+    games: &[&str],
+    loaders: &[&str],
+    at: &str,
+    bytes: &[u8],
+    asked: u64,
+) {
     let version = json!({
         "id": "VERSION",
         "project_id": "PROJECT",
         "version_number": "1.2",
         "version_type": "release",
         "date_published": "2026-12-01T12:00:00Z",
-        "game_versions": ["26.4.1"],
-        "loaders": ["fabric"],
+        "game_versions": games,
+        "loaders": loaders,
         "dependencies": [],
         "files": [{
             "filename": "Cobble.mrpack",
-            "url": PACK_AT,
+            "url": at,
             "hashes": { "sha512": hex(bytes) },
             "size": bytes.len(),
             "primary": true
@@ -1792,6 +1804,52 @@ async fn an_old_pack_is_checked_by_the_game_and_loader_of_its_own_version() {
         change_core(&world, ServerKind::Fabric, "26.4.1", "1");
         let pack = world.pack().await;
         assert!(pack.modpack.is_some(), "{kind:?} {game}");
+    }
+}
+
+/// Its version names several, and the server has another of them by now.
+#[tokio::test]
+async fn an_old_pack_whose_version_names_several_is_for_what_its_own_file_says() {
+    let noted = json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" });
+    let index = json!({
+        "formatVersion": 1, "game": "minecraft", "versionId": "1.2", "name": "Cobble",
+        "files": [],
+        "dependencies": { "minecraft": "26.4.1", "fabric-loader": "0.17.2" },
+    });
+    let bytes = zipped(&[("modrinth.index.json", &index.to_string())]);
+    for (kind, game) in [
+        (ServerKind::Fabric, "1.21.11"),
+        (ServerKind::Quilt, "26.4.1"),
+    ] {
+        let world = World::new(ServerKind::Fabric).await;
+        let at = format!("{}/data/Cobble.mrpack", world.modrinth.uri());
+        let (games, loaders) = (["1.21.11", "26.4.1"], ["fabric", "quilt"]);
+        has_a_pack_for(&world, &games, &loaders, &at, &bytes, 2).await;
+        note_pack(&world, noted.clone());
+        change_core(&world, kind, game, "1");
+
+        let players = || {
+            let record = world.paths.state.join("content").join("a.json");
+            let record: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+            record["pack"]["players"].clone()
+        };
+
+        // While its file cannot be had nothing is noted.
+        assert_eq!(world.pack().await.left_out, 1, "{kind:?} {game}");
+        assert_eq!(players(), Value::Null, "{kind:?} {game}");
+        Mock::given(method("GET"))
+            .and(path("/data/Cobble.mrpack"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .expect(1)
+            .mount(&world.modrinth)
+            .await;
+        // It is kept for the core it is for, and nothing is missing until then.
+        assert_eq!(pack_of(&world.again()).await.left_out, 0, "{kind:?} {game}");
+        let noted = players();
+        assert_eq!(
+            (&noted["game"], &noted["kind"]),
+            (&json!("26.4.1"), &json!("fabric"))
+        );
     }
 }
 

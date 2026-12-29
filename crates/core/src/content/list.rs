@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use sha2::Digest;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::change::Step;
 use super::change::later::{self, There};
@@ -26,8 +27,8 @@ use super::{
 use crate::config::world;
 use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
-use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
-use crate::packs::{PackNote, PlayersNote};
+use crate::model::{Server, ServerKind};
+use crate::packs::{self, PackNote, PlayersNote, Source};
 use crate::web_files::curseforge_page;
 use crate::{Error, Result, exchange, files};
 
@@ -433,23 +434,18 @@ impl Contents {
         let (Some(project), Some(version)) = (&note.project, &note.version) else {
             return Ok(());
         };
-        let config = self
-            .store
-            .with_server(id, |server| Ok(server.config.clone()))?;
         let found = within(self.modrinth.by_ids(std::slice::from_ref(version))).await?;
         let of_it = |one: &&Version| one.id == *version && one.project == *project;
-        let version = found.iter().find(of_it);
-        // By what the version says and not by the server, whose core may have
-        // been changed since. Where neither tells, the note stays as it is.
-        let told = version.and_then(|version| {
-            let (game, kind) = pack_is_for(version, &config)?;
-            Some((game, kind, version.main_file()?))
-        });
-        let Some((game, kind, file)) = told else {
+        let told = match found.iter().find(of_it) {
+            Some(version) => self.players_of(version).await?,
+            None => None,
+        };
+        // The note stays as it is until that is told.
+        let Some(players) = told else {
             lock(&held.memory).hold_off([Wait::Pack], UNKNOWN_FOR);
             return Ok(());
         };
-        note.players = Some(PlayersNote::of_modrinth(game, kind, file));
+        note.players = Some(players);
         note.sided = true;
         {
             let mut memory = lock(&held.memory);
@@ -462,6 +458,35 @@ impl Contents {
         }
         self.write(id, held).await;
         Ok(())
+    }
+
+    /// The side of the players of a modpack of Modrinth's, for the game and the
+    /// kind of server it is for: by what the version says, or where that names
+    /// several, by the pack's own file, which is downloaded for it. Not by the
+    /// server, whose core may have been changed since. `None` if neither tells.
+    async fn players_of(&self, version: &Version) -> Result<Option<PlayersNote>> {
+        let Some(file) = version.main_file() else {
+            return Ok(None);
+        };
+        if let Some((game, kind)) = only_for(version) {
+            return Ok(Some(PlayersNote::of_modrinth(game, kind, file)));
+        }
+        let source = Source::Modrinth {
+            project: version.project.clone(),
+            version: version.clone(),
+        };
+        // Always there: this is a method of it.
+        let contents = self.me.upgrade().expect("the contents are held");
+        match contents
+            .look_at_pack(&source, &CancellationToken::new())
+            .await
+        {
+            Ok(packs::Read::Pack(pack)) => {
+                Ok(Some(PlayersNote::of_modrinth(&pack.game, pack.kind, file)))
+            }
+            Ok(_) | Err(Error::BadPack) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The mods of a server that are on, as they are in its folder now: those
@@ -1427,10 +1452,10 @@ pub async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     answered.unwrap_or(Err(Error::Offline))
 }
 
-/// The game and the kind of server a version of a modpack is for: those the
-/// server has, if the version names them, or else the only ones it names.
-fn pack_is_for<'a>(version: &'a Version, config: &ServerConfig) -> Option<(&'a str, ServerKind)> {
-    let kinds: Vec<ServerKind> = version
+/// The game and the kind of server a version of a modpack is for, if it names no
+/// more than one of each.
+fn only_for(version: &Version) -> Option<(&str, ServerKind)> {
+    let mut kinds = version
         .loaders
         .iter()
         .filter_map(|loader| match loader.as_str() {
@@ -1440,23 +1465,11 @@ fn pack_is_for<'a>(version: &'a Version, config: &ServerConfig) -> Option<(&'a s
             "neoforge" => Some(ServerKind::NeoForge),
             "minecraft" => Some(ServerKind::Vanilla),
             _ => None,
-        })
-        .collect();
-    let now = match (config.kind, config.loader) {
-        (ServerKind::Arclight, Some(ArclightLoader::Fabric)) => ServerKind::Fabric,
-        (ServerKind::Arclight, Some(ArclightLoader::Forge)) => ServerKind::Forge,
-        (ServerKind::Arclight, Some(ArclightLoader::NeoForge)) => ServerKind::NeoForge,
-        (kind, _) => kind,
-    };
-    let game = match &version.games[..] {
-        [only] => only,
-        games => games.iter().find(|game| **game == config.game)?,
-    };
-    let kind = match kinds[..] {
-        [only] => only,
-        _ => kinds.into_iter().find(|kind| *kind == now)?,
-    };
-    Some((game, kind))
+        });
+    match (&version.games[..], kinds.next(), kinds.next()) {
+        ([game], Some(kind), None) => Some((game, kind)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
