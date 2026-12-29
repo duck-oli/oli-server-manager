@@ -126,7 +126,10 @@ impl Inner {
         let logs = folder.join("logs");
         std::fs::create_dir_all(&logs).map_err(failed(&logs))?;
         let log = logs.join(OUTPUT);
-        let log = File::create(&log).map_err(failed(&log))?;
+        // What the game before has printed stays until this one runs.
+        let mut kept = File::options();
+        let kept = kept.write(true).create(true).truncate(false).open(&log);
+        let log = kept.map_err(failed(&log))?;
         let (from, to) = std::io::pipe().map_err(failed(folder))?;
 
         let mut command = java_command(&ready.java, folder).into_std();
@@ -210,6 +213,9 @@ impl Inner {
             return Err(error);
         }
         *last = Some(note.clone());
+        if let Err(error) = log.set_len(0) {
+            tracing::warn!(kind = ?error.kind(), "what the game before has printed stays");
+        }
         let secret = session.token.clone();
         let (tell, printed) = watch::channel(());
         let log = Told(log, tell);

@@ -2199,6 +2199,35 @@ async fn what_the_owner_changes_while_the_game_is_held_back_is_seen_before_it_ru
     assert_eq!(count(&world, "way lab"), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_start_that_is_refused_leaves_the_log_of_the_game_before() {
+    let world = world().await;
+    world.plays("lab").await;
+    world.ends(Ended::Failed { report: None }).await;
+    let before = world.work.log(&id("lab")).await;
+    assert!(!before.is_empty());
+    world.fake.took();
+    world.fake.hold("go");
+    world.press("lab");
+    world.called("go oli_friend").await;
+    world.managers.change("lab", |server| {
+        server.card.as_mut().unwrap().state = State::Off;
+    });
+    world.rest().await;
+    world.fake.let_on();
+    world.until(|shown| shown.doing.is_none()).await;
+    assert_eq!(world.now().playing, None);
+    assert_eq!(world.work.log(&id("lab")).await, before);
+    // One that runs writes over what it printed.
+    world.managers.change("lab", |server| {
+        server.card.as_mut().unwrap().state = State::On;
+    });
+    world.rest().await;
+    world.fake.took();
+    world.plays("lab").await;
+    assert_eq!(world.work.log(&id("lab")).await, "");
+}
+
 /// Else the friend who ends the launcher then is asked about a game that never was.
 #[tokio::test(start_paused = true)]
 async fn a_start_that_is_tried_again_goes_through_no_door_meanwhile() {
