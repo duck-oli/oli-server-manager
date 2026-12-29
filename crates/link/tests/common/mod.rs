@@ -16,8 +16,8 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
 };
 use mcsm_link::{
     Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Player, Port, Proto, Reachable,
@@ -276,6 +276,21 @@ impl Stranger {
     pub async fn connect(host: &Host) -> Stranger {
         let net = Net::Here { host: 0 };
         let endpoint = net.raw(&Key::generate()).await.unwrap();
+        Stranger::through(endpoint, host).await
+    }
+
+    /// One at another address of this PC, `127.0.0.<last>`: to the host it is
+    /// somebody else's.
+    pub async fn from(last: u8, host: &Host) -> Stranger {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&Key::generate().bytes()))
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::new(127, 0, 0, last), 0))
+            .unwrap();
+        Stranger::through(endpoint.bind().await.unwrap(), host).await
+    }
+
+    async fn through(endpoint: Endpoint, host: &Host) -> Stranger {
         let at = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port()));
         let id = EndpointId::from_bytes(&host_key().id()).unwrap();
         let address = EndpointAddr::new(id).with_ip_addr(at);

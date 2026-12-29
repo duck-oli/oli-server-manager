@@ -31,7 +31,7 @@ use super::place::{BadPlace, Home};
 use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
-use crate::content::CARRIED;
+use crate::content::{CARRIED, MAX_CARRIED};
 use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
@@ -280,6 +280,23 @@ impl Home {
         contents.kind = Some(about.kind);
         contents.carries = about.carried;
         Ok(Box::new(contents))
+    }
+
+    /// What the app had noted of the contents of the server, as a whole backup
+    /// holds it. `None` if it holds nothing of that.
+    pub(crate) fn full_carried(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let mut contents = self.full_contents(id)?;
+        if !contents.carries() {
+            return Ok(None);
+        }
+        let at = contents.entries().iter().position(|one| {
+            let fits = matches!(one.kind, EntryKind::File { size, .. } if size <= MAX_CARRIED);
+            fits && one.path == CARRIED
+        });
+        let at = at.ok_or_else(|| Error::BackupDamaged(id.to_string()))?;
+        let mut bytes = Vec::new();
+        contents.copy(at, &mut bytes)?;
+        Ok(Some(bytes))
     }
 
     pub fn delete_full(&self, id: &str) -> Result<()> {
