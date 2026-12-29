@@ -122,6 +122,7 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
 fn settings(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let run = launch(cx, backend);
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run
 }
 
@@ -411,6 +412,7 @@ fn the_menu_and_the_settings_open_the_same_dialog(cx: &mut TestAppContext) {
 
     // What is not saved is asked about first, and the copy is of what is saved.
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run.fill(cx, "서버 이름", "떡갈나무 마을");
     run.click(cx, COPY);
     assert!(run.title(cx).unwrap().contains("저장하지 않은 항목이 1개"));
@@ -706,6 +708,7 @@ fn an_unfinished_restore_of_the_last_run_keeps_the_button_off(cx: &mut TestAppCo
     // It was told of when the app came up.
     run.press(cx, "escape");
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     assert!(run.disabled(cx, COPY));
     assert_eq!(run.description(cx, COPY), UNFINISHED);
 }
@@ -772,6 +775,7 @@ fn what_the_start_found_and_the_core_has_forgotten_keeps_nothing_off(cx: &mut Te
     let run = launch(cx, demo);
     run.press(cx, "escape");
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     assert!(!run.disabled(cx, COPY));
 }
 

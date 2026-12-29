@@ -853,7 +853,7 @@ impl AddServerPage {
         rows.push(row_of(label("이름", None), narrow().child(field)));
         let total = read.memory_total();
         let note = total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
-        let control = memory_control(view.memory.as_ref(), read.memory(), total, None);
+        let control = memory_control("메모리", view.memory.as_ref(), read.memory(), total, None);
         rows.push(row_of(label("메모리", note), control));
         rows
     }

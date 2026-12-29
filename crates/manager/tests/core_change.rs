@@ -96,6 +96,7 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
 fn settings_of(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let run = launch(cx, backend);
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run
 }
 
@@ -873,6 +874,7 @@ fn a_server_that_is_copied_has_the_line_of_its_core_off_with_why(cx: &mut TestAp
     run.answer(cx, "동의하고 복사");
     cx.run_until_parked();
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
 
     assert!(run.disabled(cx, CHANGE), "{:?}", run.names(cx));
     assert!(run.disabled(cx, UNDO));
@@ -1163,6 +1165,8 @@ fn a_late_answer_about_the_undo_of_an_earlier_visit_is_dropped(cx: &mut TestAppC
     while run.backend.release_newest_core_undo() {
         cx.run_until_parked();
     }
+    // Another server's settings open on the first section.
+    run.click(cx, "서버 실행");
     assert!(run.has(cx, UNDO), "{:?}", run.names(cx));
 }
 

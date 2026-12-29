@@ -3,19 +3,20 @@ use std::rc::Rc;
 use gpui_kit::{
     AccessibleAction, AnyElement, AnyView, App, ClickEvent, Div, ElementId, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, Orientation, ParentElement, Pixels,
-    RenderOnce, Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    RenderOnce, Rgba, Role, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled,
     TestSupportExt as _, Toggled, Window,
     base::{
         Button, Checkbox, CheckboxState, Selectable, Slider, SliderIndicator, SliderThumb,
         SliderTrack, Switch, TestTextExt as _, Transition, transition,
     },
+    canvas,
     component::{
         scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle},
         tooltip::Tooltip,
     },
     div, point,
     prelude::FluentBuilder as _,
-    relative,
+    px, relative,
 };
 
 pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
@@ -1277,22 +1278,27 @@ impl TabRow {
 struct TabScroll {
     handle: ScrollHandle,
     shown: Option<usize>,
+    /// Of what scrolls, as it was last laid out.
+    size: Option<Size<Pixels>>,
 }
 
 /// The handle of what scrolls a list of tabs. It brings a newly chosen child
-/// into view, but leaves the list where the user scrolled it.
+/// into view, but leaves the list where the user scrolled it. The second part
+/// goes after what scrolls: when that gets another size, a chosen child that
+/// was in view is brought into view again.
 fn scrolled_to(
     id: &ElementId,
     child: Option<usize>,
     window: &mut Window,
     cx: &mut App,
-) -> ScrollHandle {
+) -> (ScrollHandle, impl IntoElement + use<>) {
     let scroll: Entity<TabScroll> =
         window.use_keyed_state((id.clone(), "scroll"), cx, |_, _| TabScroll {
             handle: ScrollHandle::new(),
             shown: None,
+            size: None,
         });
-    scroll.update(cx, |scroll, _| {
+    let handle = scroll.update(cx, |scroll, _| {
         if scroll.shown != child {
             scroll.shown = child;
             if let Some(child) = child {
@@ -1300,7 +1306,43 @@ fn scrolled_to(
             }
         }
         scroll.handle.clone()
-    })
+    });
+    // Only the layout knows the new size.
+    let watch = canvas(
+        move |_, _, cx| {
+            let (handle, before) = scroll.update(cx, |scroll, _| {
+                let now = scroll.handle.bounds().size;
+                (scroll.handle.clone(), scroll.size.replace(now))
+            });
+            let view = handle.bounds();
+            let resized = before.filter(|before| *before != view.size);
+            let Some((child, before)) = child.zip(resized) else {
+                return;
+            };
+            let Some(item) = handle.bounds_for_item(child) else {
+                return;
+            };
+            // Where it is in what is seen, as far as that is scrolled.
+            let at = item.origin + handle.offset() - view.origin;
+            let within = |seen: Size<Pixels>| {
+                let slack = px(0.5);
+                at.x >= -slack
+                    && at.y >= -slack
+                    && at.x + item.size.width <= seen.width + slack
+                    && at.y + item.size.height <= seen.height + slack
+            };
+            if within(before) && !within(view.size) {
+                handle.scroll_to_item(child);
+                // Shown by the next frame: none is asked for while one is drawn.
+                let scroll = scroll.entity_id();
+                cx.defer(move |cx| cx.notify(scroll));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0();
+    (handle, watch)
 }
 
 /// The focus mark of a tab in a list that cuts off what is outside of a tab:
@@ -1329,7 +1371,7 @@ impl RenderOnce for TabRow {
         if let Some(focus) = self.focus {
             place.focus = focus.tab_index(0).tab_stop(true);
         }
-        let handle = scrolled_to(&self.id, place.current, window, cx);
+        let (handle, watch) = scrolled_to(&self.id, place.current, window, cx);
 
         let row = self.items.into_iter().enumerate().map(|(ix, item)| {
             let is_selected = place.current == Some(ix);
@@ -1404,6 +1446,7 @@ impl RenderOnce for TabRow {
                     .track_scroll(&handle)
                     .children(row),
             )
+            .child(watch)
     }
 }
 
@@ -1549,14 +1592,19 @@ impl RenderOnce for SideList {
             place.focus = focus.tab_index(0).tab_stop(true);
         }
         let chosen = place.current.map(|ix| lines[ix]);
-        let handle = scrolled_to(&self.id, chosen, window, cx);
+        let (handle, watch) = scrolled_to(&self.id, chosen, window, cx);
 
         let mut items = 0;
         let rows: Vec<AnyElement> = self
             .rows
             .into_iter()
-            .map(|row| match row {
+            .enumerate()
+            .map(|(line, row)| match row {
                 SideRow::Heading(title) => div()
+                    .id(("side-heading", line))
+                    .test_support()
+                    .role(Role::Heading)
+                    .aria_label(title.clone())
                     .flex_none()
                     .px(size::SIDE_PAD_X)
                     .pt(size::SIDE_HEADING_ABOVE)
@@ -1633,6 +1681,7 @@ impl RenderOnce for SideList {
             .flex()
             .flex_col()
             .child(with_scrollbar(scrolled, "side-bar", &handle, Pixels::ZERO))
+            .child(watch)
     }
 }
 

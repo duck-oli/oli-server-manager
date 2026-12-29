@@ -491,6 +491,7 @@ fn a_server_is_copied_once_the_rights_are_given(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::copy_mockup());
     run.backend.need_rights(run.servers_dir(), Use::Servers);
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run.click(cx, "서버 복사");
     run.answer(cx, "복사");
     run.answer(cx, "동의하고 복사");
@@ -504,6 +505,7 @@ fn a_copy_that_is_not_allowed_says_so(cx: &mut TestAppContext) {
     run.backend.need_rights(run.servers_dir(), Use::Servers);
     run.backend.answer_rights(RightsAnswer::Declined);
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run.click(cx, "서버 복사");
     run.answer(cx, "복사");
     run.answer(cx, "동의하고 복사");
@@ -914,6 +916,7 @@ fn a_core_is_changed_once_the_rights_are_given(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     run.backend.need_rights(r"D:\backups", Use::Backups);
     run.click(cx, "서버의 코어 바꾸기");
     run.answer(cx, "바꾸기");

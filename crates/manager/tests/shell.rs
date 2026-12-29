@@ -1258,6 +1258,7 @@ fn a_server_that_is_left_running_stays_so_on_every_page(cx: &mut TestAppContext)
         assert!(run.disabled(cx, "다시 시작"), "{page}");
         assert!(run.has(cx, "강제로 끄기"), "{page}");
     }
+    run.click(cx, "서버 실행");
     assert!(run.disabled(cx, "목록에서 빼기"));
     assert!(run.disabled(cx, "휴지통으로 보내기"));
     run.click(cx, "현황");
@@ -1330,6 +1331,7 @@ fn nothing_is_done_to_a_server_that_is_not_known_yet(cx: &mut TestAppContext) {
     assert!(run.disabled(cx, "켜기"));
     assert!(run.disabled(cx, "다시 시작"));
     run.click(cx, "설정");
+    run.click(cx, "서버 실행");
     assert!(run.disabled(cx, "목록에서 빼기"));
     assert!(run.disabled(cx, "휴지통으로 보내기"));
     run.set_state(cx, OAK, RunState::Stopped);

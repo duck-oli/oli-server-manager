@@ -259,6 +259,8 @@ struct Inner {
     held_config: Option<watch::Sender<bool>>,
     /// The same for reads of them, which answer what the file held when asked.
     held_reads: VecDeque<watch::Sender<bool>>,
+    /// The same for looks for worlds.
+    held_worlds: VecDeque<watch::Sender<bool>>,
     held_trash: Option<watch::Sender<bool>>,
     /// Holds the checks of one folder back.
     held_checks: HashMap<PathBuf, VecDeque<watch::Sender<bool>>>,
@@ -1025,6 +1027,25 @@ impl DemoBackend {
     /// Lets the reads of the oldest [`DemoBackend::hold_config_reads`] answer.
     pub fn release_config_reads(&self) {
         if let Some(held) = self.lock().held_reads.pop_front() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Holds back the looks for worlds asked from now on, which answer what was
+    /// there when asked.
+    pub fn hold_worlds(&self) {
+        self.lock().held_worlds.push_back(watch::Sender::new(true));
+    }
+
+    /// Looks asked from now on answer at once again, while those that are held
+    /// stay held.
+    pub fn pass_worlds(&self) {
+        self.lock().held_worlds.push_back(watch::Sender::new(false));
+    }
+
+    /// Lets the looks of the oldest [`DemoBackend::hold_worlds`] answer.
+    pub fn release_worlds(&self) {
+        if let Some(held) = self.lock().held_worlds.pop_front() {
             held.send_replace(false);
         }
     }
@@ -3552,7 +3573,9 @@ impl Backend for DemoBackend {
     }
 
     fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
-        ready(Ok(self.worlds_of(id)))
+        let worlds = Ok(self.worlds_of(id));
+        let gate = self.lock().held_worlds.back().map(watch::Sender::subscribe);
+        past(gate, worlds)
     }
 
     fn world_size(&self, id: &str, world: World, _: CancellationToken) -> Fut<Result<u64>> {

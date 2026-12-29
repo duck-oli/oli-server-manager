@@ -82,6 +82,7 @@ use crate::{
     pages::{
         add_server::{AddForm, Listed as FolderListed},
         object,
+        settings::SettingsDemo,
     },
     shell::Shell,
 };
@@ -498,6 +499,8 @@ pub struct AppModel {
     written_settings: Option<AppSettings>,
     /// How often the settings of a server's Java were asked for.
     run_settings: u64,
+    /// What `--demo settings-*` has still to show on the settings page.
+    settings_demo: Option<SettingsDemo>,
     /// What was chosen before the settings were read.
     changes: Vec<SettingsChange>,
     folded: Option<bool>,
@@ -628,6 +631,7 @@ impl AppModel {
                 settings: None,
                 written_settings: None,
                 run_settings: 0,
+                settings_demo: None,
                 changes: Vec::new(),
                 folded: None,
                 jobs: Vec::new(),
@@ -1176,6 +1180,14 @@ impl AppModel {
     pub fn open_run_settings(&mut self, cx: &mut Context<Self>) {
         self.run_settings += 1;
         self.open(Page::Settings, cx);
+    }
+
+    pub fn set_settings_demo(&mut self, demo: SettingsDemo) {
+        self.settings_demo = Some(demo);
+    }
+
+    pub(crate) fn take_settings_demo(&mut self) -> Option<SettingsDemo> {
+        self.settings_demo.take()
     }
 
     /// How often [`AppModel::open_run_settings`] was asked: the settings page

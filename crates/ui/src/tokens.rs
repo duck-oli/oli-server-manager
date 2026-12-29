@@ -325,14 +325,26 @@ pub mod size {
     pub const EDITOR_PAD_X: Pixels = px(6.);
     pub const EDITOR_PAD_Y: Pixels = px(8.);
 
-    /// The settings pages: the search next to the tabs, the room between the
-    /// two, a group's name above its first line and under it, lines of a long
-    /// list that are laid out above and below the seen ones, and the line that
-    /// says where its file is.
-    pub const SETTINGS_SEARCH: Pixels = px(190.);
-    pub const SETTINGS_TABS_GAP: Pixels = px(12.);
-    pub const SETTINGS_TABS_BELOW: Pixels = px(12.);
-    pub const SETTINGS_GROUP_ABOVE: Pixels = px(14.);
+    /// The settings pages: between the list at the left and the rest, and under
+    /// the search above that list.
+    pub const SETTINGS_SIDE_GAP: Pixels = px(16.);
+    pub const SETTINGS_SEARCH_BELOW: Pixels = px(10.);
+    /// A line of the game settings or of the start of a server: the least
+    /// height, above and below, and between the name and its control. One with
+    /// its field below the name has more room, and less between the two.
+    pub const SETTINGS_ROW: Pixels = px(56.);
+    pub const SETTINGS_ROW_PAD: Pixels = px(6.);
+    pub const SETTINGS_ROW_GAP: Pixels = px(18.);
+    pub const SETTINGS_WIDE_PAD: Pixels = px(10.);
+    pub const SETTINGS_WIDE_GAP: Pixels = px(8.);
+    /// A control at the right of its line, a list of long words, and a number.
+    pub const SETTINGS_CONTROL: Pixels = px(176.);
+    pub const SETTINGS_CHOICE_WIDE: Pixels = px(220.);
+    pub const SETTINGS_NUMBER: Pixels = px(110.);
+    /// A group's name above its first line and under it, lines of a long list
+    /// that are laid out above and below the seen ones, and the line that says
+    /// where its file is.
+    pub const SETTINGS_GROUP_ABOVE: Pixels = px(12.);
     pub const SETTINGS_GROUP_BELOW: Pixels = px(2.);
     pub const SETTINGS_OVERDRAW: Pixels = px(300.);
     pub const SETTINGS_NOTE_ABOVE: Pixels = px(12.);
