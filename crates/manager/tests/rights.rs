@@ -343,6 +343,10 @@ fn saying_no_keeps_what_was_written_and_says_so(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx, "이름"), "겨울 서버");
     assert!(run.shows(cx, DECLINED));
     assert!(run.shows(cx, DECLINED_FIX));
+    assert!(
+        run.has(cx, "폴더 고르기"),
+        "beside what is said of the folder"
+    );
     assert!(!run.disabled(cx, "서버 만들기"));
     // Trying once more asks once more, and what was said of the last try goes.
     run.backend.answer_rights(RightsAnswer::Given);

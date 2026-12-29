@@ -878,7 +878,8 @@ impl AddServerPage {
         if form.folder_changed && form.mode == Mode::Existing {
             notes.push(warning("folder-changed", FOLDER_CHANGED));
         }
-        notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
+        let mut of_folder: Vec<Div> = Vec::new();
+        of_folder.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
         // Said here while the row of the Java is away. For a new server it is
         // also what keeps the button off.
         let away = form.java_too_old().filter(|_| !self.more && with_more);
@@ -891,7 +892,18 @@ impl AddServerPage {
         let refused = form.refused(form.mode);
         let refused = refused.map(|why| format!("{} {}", why.what, why.fix));
         let refused = refused.filter(|said| noted.as_deref() != Some(said.as_str()));
-        notes.extend(refused.map(|said| caption("rights-refused", said).text_color(color::FAIL)));
+        let refused = refused.map(|said| caption("rights-refused", said).text_color(color::FAIL));
+        // Of a new server it is the folder that Windows refused.
+        match form.mode {
+            Mode::New => of_folder.extend(refused),
+            Mode::Existing => notes.extend(refused),
+        }
+        if !of_folder.is_empty() {
+            let default = drawn
+                .as_ref()
+                .and_then(|drawn| drawn.default_parent.clone());
+            notes.push(self.with_other_folder(of_folder, default));
+        }
         // What is run is the folder's own, whoever made it.
         let added = match form.folder.as_ref().map(|chosen| &chosen.look) {
             _ if form.mode == Mode::New => None,
@@ -942,6 +954,29 @@ impl AddServerPage {
                 .child(div().flex_1().min_w_0().children(notes))
                 .children(button_.map(|button_| div().flex_none().child(button_))),
         )
+    }
+
+    /// What is said of the folder for new servers, and right beside it the way
+    /// to another.
+    fn with_other_folder(&self, said: Vec<Div>, default: Option<PathBuf>) -> Div {
+        let to = self.form.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(size::FORM_GAP)
+            .child(div().min_w_0().children(said))
+            .child(
+                div().flex_none().child(
+                    button("other-folder", "폴더 고르기", BtnStyle::Secondary)
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            let default = default.clone();
+                            pick(true, Field::Parent, &to, cx, move |form, dir, _, cx| {
+                                form.set_parent(dir, default.as_deref(), cx);
+                            });
+                        }),
+                ),
+            )
     }
 
     fn make_button(&self, drawn: NewServerView, cx: &App) -> AnyElement {
