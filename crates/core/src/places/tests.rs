@@ -2013,11 +2013,11 @@ fn others_may_only_read_the_folder_of_the_program_wherever_it_is_made() {
     folder_for_all(&above);
     for one in [there.clone(), above.join("oli")] {
         let (_, wanted) = setup_of(&home, &one);
-        take(&home.base, &wanted).unwrap();
+        take(&home.base, None, &wanted).unwrap();
         let app = one.join("app");
         assert!(others_only_read(&app), "{}", access_of(&app));
         // Over what is there nothing is changed, and it is no hindrance.
-        take(&home.base, &wanted).unwrap();
+        take(&home.base, None, &wanted).unwrap();
         assert!(others_only_read(&app), "{}", access_of(&app));
     }
     assert_eq!(access_of(&there), before);
@@ -2035,14 +2035,14 @@ fn an_empty_folder_for_the_program_is_made_anew_before_the_program_is_laid_into_
 
     // Somebody was there first.
     folder_for_all(&app);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     assert!(others_only_read(&app), "{}", access_of(&app));
 
     // As a link to where they can change it. What it leads to stays.
     std::fs::remove_dir(&app).unwrap();
     let elsewhere = home.place("elsewhere");
     junction(&app, &elsewhere);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     assert!(others_only_read(&app), "{}", access_of(&app));
     assert!(elsewhere.is_dir());
 
@@ -2051,7 +2051,7 @@ fn an_empty_folder_for_the_program_is_made_anew_before_the_program_is_laid_into_
     folder_for_all(&app);
     lay_program(&one);
     let before = access_of(&app);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     assert_eq!(access_of(&app), before);
 }
 
@@ -2066,7 +2066,7 @@ fn nothing_is_installed_into_a_folder_another_account_made() {
         home.base.of_another = Some(theirs);
         for told in [
             check(&home.base, &present, &wanted),
-            take(&home.base, &wanted),
+            take(&home.base, None, &wanted),
         ] {
             assert_eq!(refused(told), Refused::Locked(Spot::Program));
         }
