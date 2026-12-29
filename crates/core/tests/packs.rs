@@ -4197,7 +4197,7 @@ mod updating {
         // No beta in the place of a release.
         assert_eq!(world.backups.newer_pack(&id).await.unwrap(), None);
         // The kept files can be let go of when there are none.
-        forget_kept_settings(&world.ctx, &id).unwrap();
+        forget_kept_settings(&world.ctx, &id, &[]).unwrap();
     }
 
     /// A pack of this version with one mod and two files of settings, and
@@ -4951,7 +4951,7 @@ mod updating {
         settings.set("level-name", "Kept-Files");
         std::fs::write(dir.join("server.properties"), settings.to_bytes()).unwrap();
         assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
-        forget_kept_settings(&world.ctx, &id).unwrap();
+        forget_kept_settings(&world.ctx, &id, &[]).unwrap();
         assert_eq!(read(&dir, "kept-files/region/r.0.0.mca"), "region");
 
         // And of a folder that is another server's by now: nothing is
@@ -4964,9 +4964,47 @@ mod updating {
         config["id"] = json!("another");
         std::fs::write(dir.join("server.json"), config.to_string()).unwrap();
         assert_eq!(kept_settings(&world.ctx, &id), [""; 0]);
-        let refused = forget_kept_settings(&world.ctx, &id);
+        let refused = forget_kept_settings(&world.ctx, &id, &[]);
         assert!(matches!(refused, Err(Error::OtherServer(_))), "{refused:?}");
         assert_eq!(read(&dir, "kept-files/region/r.0.0.mca"), "region");
+    }
+
+    /// Nothing of this reaches the Recycle Bin: each time it is asked, the
+    /// list it is asked with is not that of the folder.
+    #[tokio::test]
+    async fn kept_files_are_not_let_go_unasked_nor_while_an_update_is_laid() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        write(&dir, "kept-files/0.9/config/a.toml", b"mine");
+        let asked = kept_settings(&world.ctx, &id);
+
+        // Another came since the question.
+        write(&dir, "kept-files/0.9/config/b.toml", b"mine too");
+        let refused = forget_kept_settings(&world.ctx, &id, &asked);
+        assert!(matches!(refused, Err(Error::Changed { .. })), "{refused:?}");
+        let both = ["0.9/config/a.toml", "0.9/config/b.toml"];
+        assert_eq!(kept_settings(&world.ctx, &id), both);
+
+        // While an update is laid, whatever was asked.
+        let during = Arc::new(Mutex::new(None));
+        {
+            let (ctx, id, during) = (world.ctx.clone(), id.clone(), during.clone());
+            let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+                *during.lock().unwrap() = Some(forget_kept_settings(&ctx, &id, &[]));
+            });
+            *world.hook.lock().unwrap() = Some(hook);
+        }
+        let newer = simple(&world, "2.0.0", &[]).await;
+        world.update(&id, &newer).await.unwrap();
+        let during = during.lock().unwrap().take().expect("it was laid");
+        assert!(
+            matches!(
+                during,
+                Err(Error::Changing(_) | Error::RestoreUnfinished(_))
+            ),
+            "{during:?}"
+        );
+        assert_eq!(kept_settings(&world.ctx, &id), both);
     }
 
     #[tokio::test]

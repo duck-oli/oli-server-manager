@@ -22,7 +22,7 @@ use mcsm_core::{
     install::Step,
     jobs::JobState,
     model::{LaunchSpec, ServerKind},
-    packs::{CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
+    packs::{CanUpdate, KEPT_DIR, PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
     provider::GameVersion,
     run::RunState,
     web_files::WebFile,
@@ -453,6 +453,11 @@ impl DemoBackend {
         self.lock().packs.undos.clone()
     }
 
+    /// The files that are kept of the user's own.
+    pub fn pack_kept(&self, id: &str) -> Vec<String> {
+        self.kept_of(id)
+    }
+
     /// What the next look at a pack answers.
     pub fn set_pack_read(&self, read: Result<Read>) {
         self.lock().packs.read = Some(read);
@@ -783,7 +788,12 @@ impl DemoBackend {
         self.lock().packs.kept.get(id).cloned().unwrap_or_default()
     }
 
-    pub(super) fn forgot_kept(&self, id: &str) -> Result<()> {
+    pub(super) fn forgot_kept(&self, id: &str, asked: &[String]) -> Result<()> {
+        // As the core: only what was asked about goes.
+        if self.kept_of(id) != asked {
+            let name = KEPT_DIR.to_string();
+            return Err(Error::Changed { name });
+        }
         self.call(Call::ForgetKept(id.to_string()));
         self.lock().packs.kept.remove(id);
         Ok(())

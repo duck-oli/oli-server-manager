@@ -85,17 +85,34 @@ fn files_below(folder: &Path, limit: usize) -> Vec<String> {
 }
 
 /// Sends the kept files of the user's own to the Recycle Bin, once the user
-/// has looked at them: that folder, and nothing else.
+/// has looked at them: that folder, and nothing else. `asked` is what
+/// [`kept_settings`] named when the user was asked.
 ///
 /// Fails, and sends nothing away, if the folder that is listed is not that
-/// server's by now: it is held as that server's until all is done.
-pub fn forget_kept_settings(ctx: &CoreCtx, id: &str) -> Result<()> {
+/// server's by now: it is held as that server's until all is done. Nor while
+/// something is exchanged in it, nor if other files are kept by now:
+/// [`Error::Changed`].
+pub fn forget_kept_settings(ctx: &CoreCtx, id: &str, asked: &[String]) -> Result<()> {
+    // An update that is being laid sets aside what nobody was asked about.
+    let _writing = ctx.store.reserve_write(id)?;
     ctx.store.with_server(id, |server| {
         let kept = server.dir.join(kept_name(&server.dir)?);
-        forget_kept_with(&kept, &|folder| {
+        forget_asked(&kept, asked, &|folder| {
             trash::delete(folder).map_err(|error| io::Error::other(error.to_string()))
         })
     })
+}
+
+fn forget_asked(
+    kept: &Path,
+    asked: &[String],
+    recycle: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<()> {
+    if files_below(kept, MAX_KEPT) != asked {
+        let name = KEPT_DIR.to_string();
+        return Err(Error::Changed { name });
+    }
+    forget_kept_with(kept, recycle)
 }
 
 fn forget_kept_with(kept: &Path, recycle: &dyn Fn(&Path) -> io::Result<()>) -> Result<()> {
@@ -254,6 +271,29 @@ mod tests {
         let refused = forget_kept_with(&linked, &refuses);
         assert!(matches!(refused, Err(Error::Link { .. })), "{refused:?}");
         assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn letting_go_takes_only_what_was_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join(KEPT_DIR);
+        write(&kept.join("1.0.0/config/a.toml"), "a");
+        let asked = files_below(&kept, MAX_KEPT);
+        let gone = std::cell::RefCell::new(Vec::new());
+        let takes = |folder: &Path| {
+            gone.borrow_mut().push(folder.to_path_buf());
+            Ok(())
+        };
+
+        // Another came since the question: nothing goes.
+        write(&kept.join("1.0.0/config/b.toml"), "b");
+        let refused = forget_asked(&kept, &asked, &takes);
+        assert!(matches!(refused, Err(Error::Changed { .. })), "{refused:?}");
+        assert_eq!(gone.borrow().len(), 0);
+
+        // Asked anew, the answer counts.
+        forget_asked(&kept, &files_below(&kept, MAX_KEPT), &takes).unwrap();
+        assert_eq!(gone.borrow().as_slice(), std::slice::from_ref(&kept));
     }
 
     #[test]

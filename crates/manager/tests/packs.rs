@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    content::{ItemId, Kind, Looked, Sha512, modrinth::What},
+    content::{Edit, ItemId, Kind, Looked, Sha512, modrinth::What},
     jobs::JobState,
     model::{ArclightLoader, ServerKind},
     packs::{Inside, Pack, PackChanged, Read, Source},
@@ -24,7 +24,7 @@ use mcsm_core::{
     web_files::WebFile,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, Backend as _, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     explain, open_main_window,
 };
@@ -871,6 +871,41 @@ fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn kept_files_that_are_others_by_then_are_asked_about_anew(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 1개를 휴지통으로 보낼까요?"));
+
+    // Another came while the question was up.
+    run.backend.set_pack_kept(
+        COBBLE,
+        &["1.8.3/config/old.toml", "1.8.3/config/other.toml"],
+    );
+    run.answer(cx, "휴지통으로 보내기");
+    assert_eq!(run.backend.pack_kept(COBBLE).len(), 2, "none is gone");
+    assert!(run.shows(cx, "보관한 내 파일 2개를 휴지통으로 보낼까요?"));
+    run.answer(cx, "휴지통으로 보내기");
+    assert_eq!(run.backend.pack_kept(COBBLE), Vec::<String>::new());
+}
+
+#[gpui_kit::test]
+fn kept_files_stay_while_the_pack_is_updated(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    backend.hold_pack_updates();
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(!forgot(&run.backend));
+}
+
+#[gpui_kit::test]
 fn the_menu_lists_every_kept_file_and_the_card_those_of_the_update(cx: &mut TestAppContext) {
     let backend = DemoBackend::pack_mockup();
     backend.set_pack_kept(
@@ -1176,6 +1211,26 @@ fn what_waits_is_dropped_before_an_update_only_if_the_user_says_so(cx: &mut Test
         run.backend.pack_agreed(),
         [vec![mcsm_core::core_change::Concern::OlderVersion]]
     );
+}
+
+#[gpui_kit::test]
+fn changes_that_are_others_by_then_are_not_dropped_unasked(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Lithium 켜기");
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다."));
+
+    // Another change is made while the question is up.
+    let other = ItemId::stand_in("mods/겨울도우미.jar");
+    let backend = run.backend.clone();
+    gpui_kit::block_on(backend.change_content(COBBLE, vec![Edit::Off(other)])).unwrap();
+    cx.run_until_parked();
+    run.answer(cx, "버리고 업데이트");
+    assert!(!dropped(&run.backend));
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 2개가 있습니다."));
+    run.answer(cx, "버리고 업데이트");
+    assert!(dropped(&run.backend));
+    assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
 }
 
 #[gpui_kit::test]
