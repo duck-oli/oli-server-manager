@@ -13,8 +13,9 @@ use gpui_kit::{
 
 use crate::{
     bar::part_of_one,
-    controls::{ClickHandler, Dot, HOVER, focus_mark, keyed_focus, status_dot, tip},
+    controls::{ClickHandler, Dot, HOVER, focus_mark, keyed_focus, status_dot},
     icons::{IconName, icon},
+    tips::{Tip, tipped},
     tokens::{color, motion, radius, size},
 };
 
@@ -160,11 +161,16 @@ impl RenderOnce for ProgressRing {
         let lit = arc.is_some() || self.selected;
         // The dot would lie on the ring: it waits until that is gone.
         let dot = self.dot.filter(|_| arc.is_none());
+        // Selected is while its list is open.
+        let wanted = Tip {
+            name: name.clone(),
+            beside: true,
+            quiet: self.selected,
+        };
 
-        Button::new(self.id)
+        let button = Button::new(self.id.clone())
             .track_focus(&focus)
-            .accessibility_label(name.clone())
-            .tooltip(move |window, cx| tip(name.clone(), window, cx))
+            .accessibility_label(name)
             .group(HOVER)
             .relative()
             .size(size::ICON_BUTTON_LARGE)
@@ -210,7 +216,8 @@ impl RenderOnce for ProgressRing {
             .children(focus_mark(&focus, radius::SERVER, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        tipped(button, &self.id, wanted, window, cx)
     }
 }
 

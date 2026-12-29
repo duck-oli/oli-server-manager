@@ -25,6 +25,7 @@ use crate::{
     fields::Surface,
     icons::{IconName, icon},
     ring::turning,
+    tips::{Tip, tipped},
     tokens::{
         self, StyledText as _, TextStyle, color, motion, radius,
         size::{self, FOCUS_GAP, FOCUS_LINE},
@@ -86,7 +87,7 @@ pub fn focus_mark_within(focus: &FocusHandle, radius: Pixels, window: &Window) -
 
 /// What a tooltip looks like, for a text that may be cut off.
 pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
-    Tooltip::new(name)
+    Tooltip::element(move |_, _| div().id("tip").test_support().child(name.clone()))
         .border_0()
         .shadow(Vec::new())
         .rounded(radius::BADGE)
@@ -355,7 +356,11 @@ pub struct IconBtn {
     filled: bool,
     disabled: bool,
     selected: bool,
+    /// The popup that it opens is open.
+    opened: bool,
     expanded: Option<bool>,
+    /// For the server rail, where its tooltip stands beside it.
+    rail: bool,
     tab_stop: bool,
     dot: Option<Dot>,
     focus: Option<FocusHandle>,
@@ -376,7 +381,9 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         filled: false,
         disabled: false,
         selected: false,
+        opened: false,
         expanded: None,
+        rail: false,
         tab_stop: true,
         dot: None,
         focus: None,
@@ -396,6 +403,7 @@ impl IconBtn {
         self.side = size::ICON_BUTTON_LARGE;
         self.icon_size = size::NAV_ICON;
         self.corner = radius::SERVER;
+        self.rail = true;
         self
     }
 
@@ -468,6 +476,17 @@ impl Selectable for IconBtn {
     fn is_selected(&self) -> bool {
         self.selected
     }
+
+    // Kept apart from selected: a button can be on and have no list.
+    fn open(mut self, open: bool) -> Self {
+        self.opened = open;
+        self.selected |= open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.opened
+    }
 }
 
 impl RenderOnce for IconBtn {
@@ -475,17 +494,20 @@ impl RenderOnce for IconBtn {
         let focus = self
             .focus
             .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
-        let name = self.name.clone();
+        let wanted = Tip {
+            name: self.name.clone(),
+            beside: self.rail,
+            quiet: self.opened,
+        };
         let front = if self.selected || self.filled {
             color::TEXT
         } else {
             color::DIM
         };
-        Button::new(self.id)
+        let button = Button::new(self.id.clone())
             .track_focus(&focus)
             .tab_stop(self.tab_stop)
             .accessibility_label(self.name)
-            .tooltip(move |window, cx| tip(name.clone(), window, cx))
             .disabled(self.disabled)
             .when_some(self.expanded, |this, expanded| {
                 match self.on_click.clone().filter(|_| !self.disabled) {
@@ -530,7 +552,8 @@ impl RenderOnce for IconBtn {
             .children(focus_mark(&focus, self.corner, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        tipped(button, &self.id, wanted, window, cx)
     }
 }
 

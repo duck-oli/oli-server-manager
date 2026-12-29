@@ -695,6 +695,12 @@ pub fn close_panel(of: EntityId, window: &mut Window, cx: &mut App) {
     window.refresh();
 }
 
+/// Whether a menu is shown.
+pub(crate) fn menu_shown(window: &Window, cx: &App) -> bool {
+    layer_host(window, cx)
+        .is_some_and(|host| matches!(host.read(cx).open, Some(Layer::Menu { .. })))
+}
+
 /// Whether a menu or a panel is shown.
 pub fn layer_open(window: &Window, cx: &App) -> bool {
     layer_host(window, cx).is_some_and(|host| host.read(cx).open.is_some())
