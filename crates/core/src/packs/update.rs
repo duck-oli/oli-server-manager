@@ -31,10 +31,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::archive::{Zip, check_place, hold, open_file};
 use super::make::{
-    AT_ONCE, CORE, PACK_NAME, check_free, check_looked, copy_in, drive_of, said_in,
+    AT_ONCE, CORE, PACK_NAME, check_drives, check_free, check_looked, copy_in, said_in,
     sha512_of as sha512_in,
 };
-use super::players::{curseforge_mods, players_note};
+use super::players::{Coming, curseforge_mods, players_dir, players_note, room_for_copy};
 use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from};
 use super::{Pack, PackFile, PackNote, Read, Source};
 use crate::backup::moment::{Moment, reached};
@@ -470,6 +470,9 @@ struct Fetched {
     left_out: Vec<String>,
     /// How much the pack takes in the folder of the server.
     bytes: u64,
+    /// Until this is dropped the copy for friends is not tidied up. By then what is
+    /// noted of the exchange names it, or it is not needed.
+    _coming: Coming,
 }
 
 /// Tells how many bytes of a pack are had. What is told never goes back.
@@ -730,7 +733,7 @@ async fn fetch(
     // Shared with the threads that write into it: it goes once the last of
     // them is over, however this ends.
     let stage = Arc::new(stage?);
-    check_room_for(&this, &looked, &stage, &pack, names_other).await?;
+    check_room_for(&this, &looked, &stage, (&pack, &to), names_other).await?;
 
     let core = match names_other {
         false => None,
@@ -892,14 +895,15 @@ async fn fetch(
         ),
         Source::File(_) | Source::Looked { .. } => (None, None, pack.version.clone()),
     };
-    let (players, curseforge) = blocking({
+    let (players, curseforge, coming) = blocking({
         let (pack, to, id) = (pack.clone(), to.clone(), id.clone());
         let state = this.ctx.paths.state.clone();
         let (files, before) = (files.clone(), looked.note.curseforge.clone());
         move || {
             let curseforge = curseforge_mods(&pack, &to, &files, before);
+            let coming = Coming::into(players_dir(&state, &id));
             let players = players_note(&pack, &to, &state, &id, &files);
-            Ok((players, curseforge))
+            Ok((players, curseforge, coming))
         }
     })
     .await?;
@@ -932,6 +936,7 @@ async fn fetch(
         said,
         left_out: pack.left_out.clone(),
         bytes: pack.bytes,
+        _coming: coming,
     })
 }
 
@@ -950,13 +955,14 @@ pub(super) fn projects_of(pack: &Pack) -> BTreeMap<String, String> {
 }
 
 /// Whether there is the room for what is downloaded into the cache, for the
-/// pack beside the servers, and for the pack in the folder of the server.
+/// pack beside the servers, for the pack in the folder of the server, and for what
+/// is kept of it for friends.
 /// Nothing is written.
 async fn check_room_for(
     this: &Arc<Backups>,
     looked: &Looked,
     stage: &Arc<Folder>,
-    pack: &Pack,
+    (pack, source): (&Pack, &Source),
     with_core: bool,
 ) -> Result<()> {
     let cache = this.ctx.contents.cache_dir()?;
@@ -964,6 +970,8 @@ async fn check_room_for(
     let (stage, dir, downloads) = (stage.clone(), looked.dir.clone(), pack.downloads.clone());
     let core = if with_core { CORE } else { 0 };
     let of_pack = pack.bytes.saturating_add(core);
+    let state = this.ctx.paths.state.clone();
+    let (pack, source) = (pack.clone(), source.clone());
     blocking(move || {
         std::fs::create_dir_all(&cache).map_err(|error| failed(&cache, error))?;
         // What the cache has already is only copied.
@@ -972,25 +980,16 @@ async fn check_room_for(
             !kept.is_ok_and(|kept| kept.is_file() && kept.len() == one.size)
         });
         let into_cache = lacking.fold(0u64, |sum, one| sum.saturating_add(one.size));
-        // By the drive, as far as the paths tell: what is on one is added.
-        let mut needs: Vec<(Option<PathBuf>, PathBuf, u64)> = Vec::new();
-        for (folder, bytes) in [
+        let mut needs = vec![
             (cache, into_cache),
             (stage.dir().to_path_buf(), of_pack),
             (dir, of_pack),
-        ] {
-            let drive = drive_of(&folder);
-            match needs
-                .iter_mut()
-                .find(|(known, _, _)| drive.is_some() && *known == drive)
-            {
-                Some((_, _, need)) => *need = need.saturating_add(bytes),
-                None => needs.push((drive, folder, bytes)),
-            }
+        ];
+        let for_friends = room_for_copy(&pack, &source);
+        if for_friends > 0 {
+            needs.push((state, for_friends));
         }
-        needs
-            .iter()
-            .try_for_each(|(_, folder, need)| check_free(&*free, folder, *need))
+        check_drives(&*free, needs)
     })
     .await
 }
