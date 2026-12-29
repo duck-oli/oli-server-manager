@@ -19,13 +19,13 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
 
-pub use choose::{loaders_for, not_for_friends};
+pub use choose::{AskFirst, loaders_for, not_for_friends};
 pub use link::{Asked, Keys, Noted, Waited};
 pub(crate) use pack::Listing;
 pub use pack::{NotSent, Unsent, calls_server_only, options_not_sent, recommended_memory};
 pub use way::{InTheWay, in_the_way};
 
-use crate::content::facts::facts_of;
+use crate::content::facts::{Facts, facts_of};
 use crate::content::modrinth::Version;
 use crate::content::{Sha512, sha512_of, written};
 use crate::files::handles::{failed, is_link, open_plain};
@@ -204,8 +204,9 @@ impl Friends {
 
     /// Adds a file for friends, in the place of one that is the same thing: of
     /// its name, its bytes, its project or its mod. Whether it must be there
-    /// stays as it was chosen for that one; new mods and resource packs must,
-    /// shaders need not. Reads and writes the disk.
+    /// stays as it was chosen for that one, and it must if any of several did;
+    /// new mods and resource packs must, shaders need not. Reads and writes the
+    /// disk.
     ///
     /// [`Error::NotContent`] for what is no jar, or zip, as the place takes
     /// them, or cannot be read as one, and [`Error::BadName`] for a name no
@@ -285,8 +286,8 @@ impl Friends {
             let (gone, mut stay): (Vec<Added>, Vec<Added>) = std::mem::take(&mut chosen.own)
                 .into_iter()
                 .partition(|old| is_same_thing(old, &added));
-            if let Some(old) = gone.first() {
-                added.must = old.must;
+            if !gone.is_empty() {
+                added.must = gone.iter().any(|old| old.must);
             }
             stay.push(added.clone());
             sort(&mut stay);
@@ -676,6 +677,30 @@ fn order(place: Place) -> u8 {
         Place::ResourcePack => 1,
         Place::Shader => 2,
     }
+}
+
+/// What of `own` a file of the host's gives way to.
+fn replaced_by(
+    own: Vec<Added>,
+    place: Place,
+    name: &str,
+    sha512: Sha512,
+    facts: &Facts,
+) -> Vec<Added> {
+    let file = Added {
+        place,
+        name: name.to_string(),
+        title: String::new(),
+        number: None,
+        size: 0,
+        sha512,
+        must: false,
+        from: AddedFrom::Web { page: None },
+        mod_id: facts.id.clone().filter(|_| place == Place::Mod),
+    };
+    own.into_iter()
+        .filter(|old| is_same_thing(old, &file))
+        .collect()
 }
 
 /// Whether the two would be one thing twice in a friend's game.

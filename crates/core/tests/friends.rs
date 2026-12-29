@@ -1137,11 +1137,9 @@ async fn a_build_chosen_before_its_core_was_noted_stays_only_where_it_fits() {
 async fn what_is_told_not_to_be_for_friends_is_asked_about_before_it_goes_in() {
     let asked = async |world: &World, place, name: &str, bytes: &[u8]| {
         let file = world.chosen(name, bytes);
-        world
-            .contents
-            .unfit_for_friends(ID, place, file)
-            .await
-            .unwrap()
+        let asks = world.contents.asks_for_friends(ID, place, file).await;
+        let asks = asks.unwrap().filter(|asks| asks.unfit);
+        asks.map(|asks| asks.title)
     };
     let forge = zipped(&[("META-INF/mods.toml", "[[mods]]\nmodId = \"f\"")]);
     let plugin = zipped(&[("plugin.yml", "name: Vault\nversion: 1")]);
@@ -1180,6 +1178,45 @@ async fn what_is_told_not_to_be_for_friends_is_asked_about_before_it_goes_in() {
     assert_eq!(other.as_deref(), Some("known"));
     // Looking puts nothing in.
     assert_eq!(world.friends.own(ID).unwrap(), []);
+}
+
+#[tokio::test]
+async fn what_a_file_would_take_the_place_of_is_told_before_and_stays_required() {
+    let world = World::new(ServerKind::Fabric).await;
+    let friends = &world.friends;
+    world.add(Place::Mod, "sodium.jar", &jar("sodium"));
+    world.add(Place::Mod, "other.jar", &jar("other"));
+    friends.must(ID, Place::Mod, "other.jar", false).unwrap();
+    world.add(
+        Place::ResourcePack,
+        "sodium.zip",
+        &zipped(&[("pack.mcmeta", "{}")]),
+    );
+    let told = async |name: &str, bytes: &[u8]| {
+        let file = world.chosen(name, bytes);
+        let asks = world.contents.asks_for_friends(ID, Place::Mod, file).await;
+        let replaces = asks.unwrap().map(|asks| asks.replaces).unwrap_or_default();
+        let names = replaces.into_iter().map(|one| (one.name, one.must));
+        names.collect::<Vec<_>>()
+    };
+    let sodium = || ("sodium.jar".to_string(), true);
+    let other = || ("other.jar".to_string(), false);
+
+    // By its name, as Windows compares it, and by what the mod calls itself.
+    assert_eq!(told("SODIUM.jar", &jar("new")).await, [sodium()]);
+    assert_eq!(told("sodium-2.jar", &jar("sodium")).await, [sodium()]);
+    assert_eq!(told("new.jar", &jar("new")).await, []);
+    // One of each: what was required stays so, whichever comes first.
+    let both = jar("sodium");
+    assert_eq!(told("other.jar", &both).await, [other(), sodium()]);
+    assert_eq!(friends.own(ID).unwrap().len(), 3, "looking changes nothing");
+
+    world.add(Place::Mod, "other.jar", &both);
+
+    let own = friends.own(ID).unwrap();
+    let mods: Vec<_> = own.iter().filter(|one| one.place == Place::Mod).collect();
+    assert_eq!(mods.len(), 1);
+    assert_eq!((mods[0].name.as_str(), mods[0].must), ("other.jar", true));
 }
 
 #[tokio::test]

@@ -38,28 +38,42 @@ const PROGRAM: &str = "서버에서 실행되는 프로그램입니다. 믿을 �
 const MAY_NOT_RUN: &str = "이 서버에서 켜지지 않을 수 있습니다.";
 const UNFIT: &str = "이 서버에 맞지 않습니다.";
 
-/// Asks, in the words and the window of this page, whether a file that may not
-/// run goes in. An answer comes only if it is yes or the question is closed; the
-/// id closes the window.
-pub(crate) fn ask_if_it_may_not_run(
+/// Asks, in the words and the window of this page, whether a file goes in that
+/// may not run or takes the place of what is called `replaces`, of which `stays`
+/// is said. An answer comes only if it is yes or the question is closed; the id
+/// closes the window.
+pub(crate) fn ask_if_it_goes_in(
     title: &str,
+    may_not_run: bool,
+    replaces: Option<&str>,
+    stays: Option<&str>,
     window: &mut Window,
     cx: &mut App,
 ) -> (DialogId, oneshot::Receiver<Option<(usize, usize)>>) {
     let (tell, told) = oneshot::channel();
+    let (title, yes) = put_or_change(title, replaces);
+    let warned = may_not_run.then_some(MAY_NOT_RUN);
     let question = Question {
-        title: put_it(title),
-        lines: vec![MAY_NOT_RUN.to_string()],
-        answers: vec!["넣기".into()],
+        title,
+        lines: warned
+            .into_iter()
+            .chain(stays)
+            .map(str::to_string)
+            .collect(),
+        answers: vec![yes.into()],
         choices: Vec::new(),
     };
     let tell = Rc::new(RefCell::new(Some(tell)));
     (open_question(question, tell, window, cx), told)
 }
 
-/// The question of whether the one of this title goes in.
-fn put_it(title: &str) -> String {
-    format!("{title}{} 넣을까요?", object(title))
+/// The question of whether the one of this title goes in, or takes the place of
+/// what is called `replaces`, and the word for yes.
+fn put_or_change(title: &str, replaces: Option<&str>) -> (String, &'static str) {
+    match replaces {
+        Some(name) => (format!("{name}{} 바꿀까요?", object(name)), "바꾸기"),
+        None => (format!("{title}{} 넣을까요?", object(title)), "넣기"),
+    }
 }
 
 /// One thing that is to be put in.
@@ -469,10 +483,7 @@ impl Flow {
             .or_else(|| there.as_ref().map(|there| there.name.clone()))
             .or_else(|| looked.coming.clone());
         if replaces.is_some() || !lines.is_empty() {
-            let (title, yes) = match &replaces {
-                Some(name) => (format!("{name}{} 바꿀까요?", object(name)), "바꾸기"),
-                None => (put_it(&looked.title), "넣기"),
-            };
+            let (title, yes) = put_or_change(&looked.title, replaces.as_deref());
             let question = Question {
                 title,
                 lines,

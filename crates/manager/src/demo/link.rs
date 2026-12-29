@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime};
 use mcsm_core::{
     Error, Result,
     content::Sha512,
-    friends::{Added, AddedFrom, Asked, Defaults, InTheWay, NotSent, Unsent, not_for_friends},
+    friends::{
+        Added, AddedFrom, AskFirst, Asked, Defaults, InTheWay, NotSent, Unsent, not_for_friends,
+    },
     model::ServerKind,
     run::RunState,
 };
@@ -565,16 +567,21 @@ impl DemoBackend {
     }
 
     /// By the rule of the core, of what was set of the file's name. A file of
-    /// which nothing was set says nothing of itself.
-    pub(super) fn unfit_own_file(
+    /// which nothing was set says nothing of itself. What it replaces is known by
+    /// its name alone.
+    pub(super) fn asks_of_own_file(
         &self,
         id: &str,
         place: Place,
         file: &Path,
-    ) -> Fut<Result<Option<String>>> {
+    ) -> Fut<Result<Option<AskFirst>>> {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let looked = self.looked_of(&name);
         let own = self.friends.server(id, |server| server.own.clone());
+        let replaces = own.iter();
+        let replaces = replaces.filter(|one| one.place == place && one.name == name);
+        let replaces: Vec<Added> = replaces.cloned().collect();
+        let named = name.to_string();
         let loader = self.loader_of(id, &own);
         let kind = loader.map_or(LoaderKind::Fabric, |loader| loader.kind);
         let game = self.with_server_mut(id, |server| server.config.game.clone());
@@ -583,7 +590,12 @@ impl DemoBackend {
             let looked = looked.await;
             let unfit = looked
                 .filter(|one| not_for_friends(place, kind, &game, &one.facts, one.known.as_ref()));
-            Ok(unfit.map(|one| one.title))
+            let asks = unfit.is_some() || !replaces.is_empty();
+            Ok(asks.then(|| AskFirst {
+                unfit: unfit.is_some(),
+                title: unfit.map_or(named, |one| one.title),
+                replaces,
+            }))
         })
     }
 

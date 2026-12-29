@@ -1493,11 +1493,59 @@ fn a_put_that_takes_the_place_of_one_says_that_it_was_changed(cx: &mut TestAppCo
     let run = on_the_page(cx, draft());
 
     run.drop_on(cx, "서버와 함께", &[r"D:\받은 것\sodium.jar"]);
+    run.answer(cx, "바꾸기");
 
     assert!(run.has(cx, "sodium.jar 1.0으로 바꿨습니다"));
     run.click(cx, "되돌리기");
     assert!(has_own(&run, "Sodium"));
     assert!(!has_own(&run, "sodium.jar"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_takes_the_place_of_one_is_asked_about_first(cx: &mut TestAppContext) {
+    let run = on_the_page(cx, draft());
+    let before = own_names(&run);
+
+    for (file, title, stays) in [
+        ("sodium.jar", "Sodium을 바꿀까요?", "계속 필수입니다."),
+        (
+            "modmenu.jar",
+            "Mod Menu를 바꿀까요?",
+            "계속 필수가 아닙니다.",
+        ),
+    ] {
+        run.drop_on(cx, "서버와 함께", &[file]);
+        assert!(run.has(cx, title), "{title}");
+        assert!(run.has(cx, stays), "{stays}");
+        assert!(!run.has(cx, MAY_NOT_RUN));
+        run.answer(cx, "취소");
+        assert_eq!(own_names(&run), before, "nothing without a yes");
+    }
+
+    run.drop_on(cx, "서버와 함께", &["sodium.jar"]);
+    run.answer(cx, "바꾸기");
+    let now = own_names(&run);
+    assert!(now.contains(&("sodium.jar".to_string(), true)), "{now:?}");
+    assert_eq!(now.len(), 2);
+    // What takes nobody's place goes in as before.
+    run.drop_on(cx, "서버와 함께", &["quiet.jar"]);
+    assert!(has_own(&run, "quiet.jar"));
+}
+
+#[gpui_kit::test]
+fn one_that_may_not_run_and_takes_a_place_is_asked_about_once(cx: &mut TestAppContext) {
+    let backend = draft();
+    backend.set_looked("sodium.jar", made_for("sodium.jar", "forge"));
+    let run = on_the_page(cx, backend);
+
+    run.drop_on(cx, "서버와 함께", &["sodium.jar"]);
+
+    assert!(run.has(cx, "Sodium을 바꿀까요?"));
+    assert!(run.has(cx, MAY_NOT_RUN));
+    assert!(run.has(cx, "계속 필수입니다."));
+    run.answer(cx, "바꾸기");
+    assert!(has_own(&run, "sodium.jar"));
+    assert!(!has_own(&run, "Sodium"));
 }
 
 #[gpui_kit::test]
