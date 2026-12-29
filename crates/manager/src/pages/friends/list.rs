@@ -174,9 +174,9 @@ impl FriendsPage {
                     page.row_menu(place, &row, &key, window, cx);
                 })),
             );
-        line.child(div().flex_none().child(tick))
-            .child(more)
-            .into_any_element()
+        // A shader is never required, so there is nothing to tick.
+        let tick = (place != Place::Shader).then(|| div().flex_none().child(tick));
+        line.children(tick).child(more).into_any_element()
     }
 
     /// Opens a menu below the button that is known by `key`.

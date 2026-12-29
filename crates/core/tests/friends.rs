@@ -698,6 +698,20 @@ async fn no_link_is_followed_to_a_mod() {
 }
 
 #[tokio::test]
+async fn a_shader_that_was_saved_as_required_is_not_required() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.add(Place::Shader, "shine.zip", &zipped(&[("shaders/a", "2")]));
+    // As an earlier build could write it.
+    let record = world.paths.state.join("friends").join(format!("{ID}.json"));
+    let mut kept: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    kept["own"][0]["must"] = json!(true);
+    fs::write(&record, kept.to_string()).unwrap();
+
+    assert!(!world.friends.own(ID).unwrap()[0].must);
+    assert!(!world.pack().await.files[0].must);
+}
+
+#[tokio::test]
 async fn files_for_friends_only_are_kept_by_the_app_and_sent() {
     let world = World::new(ServerKind::Fabric).await;
     let menu = fabric("menu", "Mod Menu", "client");
@@ -733,6 +747,7 @@ async fn files_for_friends_only_are_kept_by_the_app_and_sent() {
 
     let friends = &world.friends;
     friends.must(ID, Place::Mod, "menu.jar", false).unwrap();
+    // A shader is never required, whatever is asked for.
     friends.must(ID, Place::Shader, "SHINE.zip", true).unwrap();
     friends
         .take_out(ID, Place::ResourcePack, "fresh.zip")
@@ -748,7 +763,7 @@ async fn files_for_friends_only_are_kept_by_the_app_and_sent() {
         own,
         [
             ("menu.jar".to_string(), false),
-            ("shine.zip".to_string(), true)
+            ("shine.zip".to_string(), false)
         ]
     );
     let changed = world.pack().await;
@@ -1212,7 +1227,8 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
         file("mods/sodium.jar", "sodium", false),
         file("mods/maybe.jar", "maybe", true),
         file("resourcepacks/pretty.zip", "prettier", false),
-        file("shaderpacks/shine.zip", "shines", true),
+        // Not marked as optional, and a shader all the same.
+        file("shaderpacks/shine.zip", "shines", false),
         // Named as a mod of the server is, and nowhere a friend can take it.
         file("mods/SHARED.jar", "another", false),
         file("config/a.toml", "configs", false),

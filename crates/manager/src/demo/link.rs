@@ -282,7 +282,11 @@ impl DemoBackend {
     }
 
     pub(super) fn choices_of(&self, id: &str) -> Fut<Result<Choices>> {
-        let friends = self.friends.server(id, |server| server.clone());
+        let mut friends = self.friends.server(id, |server| server.clone());
+        // As the core reads it: a shader is never required.
+        for one in &mut friends.own {
+            one.must &= one.place != Place::Shader;
+        }
         let loader = self.loader_of(id, &friends.own);
         ready(Ok(Choices {
             shown: !friends.hidden,
@@ -455,7 +459,7 @@ impl DemoBackend {
     ) -> Fut<Result<()>> {
         ready(self.friends.change(id, |server| {
             let at = position(server, place, name)?;
-            server.own[at].must = must;
+            server.own[at].must = must && place != Place::Shader;
             Ok(())
         }))
     }

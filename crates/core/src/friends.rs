@@ -293,11 +293,12 @@ impl Friends {
         Ok(())
     }
 
-    /// Says whether a friend's game may be without the file.
+    /// Says whether a friend's game may be without the file. A shader always
+    /// may.
     pub fn must(&self, id: &str, place: Place, name: &str, must: bool) -> Result<()> {
         self.change(id, |chosen| {
             let at = position(chosen, place, name)?;
-            chosen.own[at].must = must;
+            chosen.own[at].must = must && may_be_required(place);
             Ok(())
         })
     }
@@ -378,7 +379,12 @@ impl Friends {
     }
 
     pub(crate) fn chosen(&self, id: &str) -> Result<Chosen> {
-        Ok(read_json(&self.record(id)?)?.unwrap_or_default())
+        let mut chosen: Chosen = read_json(&self.record(id)?)?.unwrap_or_default();
+        // A shader is never required, whatever an earlier build wrote.
+        for one in &mut chosen.own {
+            one.must &= may_be_required(one.place);
+        }
+        Ok(chosen)
     }
 
     /// The id names a folder of copies too, which is removed with all in it:
@@ -453,7 +459,7 @@ impl Friends {
             number: facts.version,
             size: kept.size,
             sha512: kept.sha512,
-            must: must_at_first(place),
+            must: may_be_required(place),
             from,
             mod_id: facts.id,
         })
@@ -498,7 +504,7 @@ fn of_modrinth(place: Place, title: String, version: &Version) -> Result<Added> 
         number: Some(version.number.clone()),
         size: file.size,
         sha512: file.sha512,
-        must: must_at_first(place),
+        must: may_be_required(place),
         from: AddedFrom::Modrinth {
             url: file.url.clone(),
             project: version.project.clone(),
@@ -591,7 +597,9 @@ fn check_name(place: Place, name: &str) -> Result<()> {
     }
 }
 
-fn must_at_first(place: Place) -> bool {
+/// Whether a friend's game can be made to have what goes into `place`: it can
+/// always be without a shader. Mods and resource packs are required at first.
+pub(crate) fn may_be_required(place: Place) -> bool {
     place != Place::Shader
 }
 

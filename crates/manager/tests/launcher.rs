@@ -443,6 +443,27 @@ fn what_is_taken_out_can_be_put_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_shader_for_friends_is_never_required_and_has_no_tick(cx: &mut TestAppContext) {
+    let backend = draft();
+    // As an earlier build could keep it.
+    let shader = demo_added(
+        Place::Shader,
+        "complementary.zip",
+        "Complementary",
+        "5.5",
+        14,
+        true,
+    );
+    backend.set_own_for_friends(LAB, vec![shader]);
+    let run = on_the_page(cx, backend);
+
+    run.click(cx, "셰이더");
+
+    assert!(run.has(cx, "Complementary 메뉴"));
+    assert!(!run.has(cx, "Complementary 필수"));
+}
+
+#[gpui_kit::test]
 fn files_that_are_let_go_of_on_the_page_are_put_in_and_taken_back(cx: &mut TestAppContext) {
     let run = on_the_page(cx, draft());
 
