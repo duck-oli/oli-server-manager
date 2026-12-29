@@ -1556,16 +1556,35 @@ fn look_anew() -> std::io::Error {
     std::io::Error::from_raw_os_error(ACCESS_DENIED)
 }
 
-/// Puts `temp` in the place of the file `held`, if that is still at `target`:
-/// what was looked at by the path can be another one that came there since.
+/// Puts `temp` in the place of the file `held`, unless another one is at
+/// `target` by now: what was looked at by the path can be one that came there
+/// since. Only what the renaming itself says is told as an error of the drive.
 fn replace_held(temp: &NamedTempFile, held: &File, target: &Path) -> std::io::Result<()> {
-    let id = id_of(held)?;
-    if !identity(target).is_ok_and(|there| there == id) {
+    if names_another(held, target) {
         return Err(look_anew());
     }
     #[cfg(test)]
     at_save::on_this_drive()?;
     handle::rename_over_open(temp.as_file(), target)
+}
+
+/// Whether `target` is known to name nothing or another file than `held`. Where
+/// that cannot be asked it is not known.
+fn names_another(held: &File, target: &Path) -> bool {
+    let id = id_of(held);
+    #[cfg(test)]
+    let id = at_save::answers(0).and(id);
+    let Ok(held) = id else {
+        return false;
+    };
+    let there = identity(target);
+    #[cfg(test)]
+    let there = at_save::answers(1).map_err(io_error(target)).and(there);
+    match there {
+        Ok(there) => there != held,
+        Err(Error::Io { source, .. }) => source.kind() == ErrorKind::NotFound,
+        Err(_) => false,
+    }
 }
 
 /// Puts `temp` where nothing is.
@@ -1848,14 +1867,26 @@ pub(crate) mod at_save {
         static ACT: RefCell<Option<Act>> = const { RefCell::new(None) };
         /// Whether no drive can replace a file that is open.
         pub(crate) static PLAIN_DRIVE: Cell<bool> = const { Cell::new(false) };
+        /// Whether it cannot be asked which file is held, and which one the path
+        /// names.
+        pub(crate) static NO_ANSWER: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
     }
 
     /// Fails as the calls do that a plain drive does not know.
     pub(super) fn on_this_drive() -> std::io::Result<()> {
+        known(!PLAIN_DRIVE.get())
+    }
+
+    /// Fails if the question that is the `nth` of `NO_ANSWER` has none.
+    pub(super) fn answers(nth: usize) -> std::io::Result<()> {
+        known(!NO_ANSWER.get()[nth])
+    }
+
+    fn known(is_known: bool) -> std::io::Result<()> {
         const INVALID_PARAMETER: i32 = 87;
-        match PLAIN_DRIVE.get() {
-            true => Err(std::io::Error::from_raw_os_error(INVALID_PARAMETER)),
-            false => Ok(()),
+        match is_known {
+            true => Ok(()),
+            false => Err(std::io::Error::from_raw_os_error(INVALID_PARAMETER)),
         }
     }
 
@@ -3674,20 +3705,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("server.json");
         std::fs::write(&file, "old").unwrap();
-        let mut writer = std::fs::OpenOptions::new();
-        let writer = writer.write(true).share_mode(3).open(&file).unwrap();
-        let (mut writer, mut reader) = (Some(writer), None);
+        let mut reader = OpenOptions::new();
+        let _reader = reader.read(true).share_mode(3).open(&file).unwrap();
         let tries = std::rc::Rc::new(std::cell::Cell::new(0));
-        let (start, count) = (Instant::now(), tries.clone());
-        let _doing = at_save::act(move |at, path| {
-            if at == At::Compared && reader.is_some() {
+        let count = tries.clone();
+        let _doing = at_save::act(move |at, _| {
+            if at == At::Compared {
                 count.set(count.get() + 1);
-            }
-            // Late, one lets go who writes, and one has it open who reads.
-            if at == At::Blocked && reader.is_none() && start.elapsed() >= PERSIST_LIMIT * 4 / 5 {
-                writer.take();
-                let mut open = std::fs::OpenOptions::new();
-                reader = Some(open.read(true).share_mode(3).open(path).unwrap());
+                // All of the time goes by before the drive is found to be one.
+                if count.get() == 1 {
+                    std::thread::sleep(PERSIST_LIMIT);
+                }
             }
         });
 
@@ -3696,11 +3724,36 @@ mod tests {
         at_save::PLAIN_DRIVE.set(false);
 
         assert!(saved.is_err());
-        // What was left of the time, by the pause between two tries, with one
-        // more at each end. A slow PC only makes it fewer.
-        let most = (PERSIST_LIMIT / 5).as_millis() / PERSIST_POLL.as_millis() + 3;
-        assert!((1..=most).contains(&tries.get()), "{}", tries.get());
+        // Only one more try is left for the other way, however slow the PC is.
+        assert_eq!(tries.get(), 2);
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_file_is_held_also_where_it_cannot_be_asked_which_one_it_is() {
+        for unknown in [[true, false], [false, true]] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("server.json");
+            std::fs::write(&file, "old").unwrap();
+            let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = looks.clone();
+            let _doing = at_save::act(move |at, path| {
+                if at == At::Compared {
+                    count.set(count.get() + 1);
+                    let written = std::fs::write(path, "theirs");
+                    assert!(written.is_err(), "it was written and is lost");
+                }
+            });
+
+            at_save::NO_ANSWER.set(unknown);
+            let saved = save_over(&file, Some(b"old"));
+            at_save::NO_ANSWER.set([false; 2]);
+
+            saved.unwrap();
+            // The other way would have looked once more.
+            assert_eq!(looks.get(), 1, "{unknown:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        }
     }
 
     #[test]
