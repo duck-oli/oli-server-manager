@@ -10,8 +10,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, TestAppContext, VisualTestContext,
-    Window, px,
+    AnyWindowHandle, App, AppContext as _, Background, Context, Entity, Pixels, TestAppContext,
+    VisualTestContext, Window, point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -37,7 +37,10 @@ use mcsm_manager::{
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
     open_main_window,
 };
-use mcsm_ui::Dot;
+use mcsm_ui::{
+    Dot,
+    tokens::{color, radius, size},
+};
 
 const OAK: &str = "oak";
 const LAB: &str = "lab";
@@ -2186,4 +2189,42 @@ fn without_a_tray_icon_a_failed_download_is_told_in_the_window(cx: &mut TestAppC
         );
     });
     assert!(run.shows(cx, &explain(&Error::Offline).what));
+}
+
+/// How far the upper left corner of the ground of the page is rounded, or
+/// `None` while a menu stands beside the rail.
+fn page_corner(run: &Run, cx: &mut TestAppContext) -> Option<Pixels> {
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let at = point(size::RAIL, size::TITLE_BAR);
+        let ground = Background::from(color::MAIN);
+        // A round shape is painted in pieces, of which some are square.
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| {
+                let origin = quad.bounds.origin.map(|part| px(part.0 / scale));
+                quad.background == ground && origin == at
+            })
+            .map(|quad| px(quad.corner_radii.top_left.0 / scale))
+            .reduce(|one, other| one.max(other))
+    })
+}
+
+#[gpui_kit::test]
+fn every_page_without_a_menu_has_a_round_corner(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.break_server(LAB, BrokenWhy::Missing);
+    let run = launch(cx, backend);
+    for page in [Page::Home, Page::AddServer, Page::AppSettings] {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+        assert_eq!(page_corner(&run, cx), Some(radius::NAV), "{page:?}");
+    }
+    // A server that cannot be read has no menu either.
+    run.click(cx, "모드 실험실, 열 수 없음");
+    assert_eq!(page_corner(&run, cx), Some(radius::NAV), "a broken server");
+    // With a menu the corner is its, and the page lies against it.
+    run.click(cx, "참나무 마을, 꺼짐");
+    assert_eq!(page_corner(&run, cx), None, "the menu is there");
 }

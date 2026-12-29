@@ -795,7 +795,9 @@ impl Shell {
         })
     }
 
-    fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The page. `bare` while no menu stands between it and the rail: its own
+    /// corner is then the round one.
+    fn main(&self, bare: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let model = self.model.read(cx);
         let page = model.page();
         let loaded = model.loaded();
@@ -821,7 +823,7 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(color::MAIN)
-            .when(page == Page::Home, |this| this.rounded_tl(radius::NAV))
+            .when(bare, |this| this.rounded_tl(radius::NAV))
             .pt(size::PAGE_PAD_TOP)
             .px(size::PAGE_PAD_X)
             .pb(size::PAGE_PAD_BOTTOM);
@@ -973,7 +975,7 @@ impl Render for Shell {
         } else {
             let rail = self.rail(cx);
             let menu = self.menu(cx);
-            let main = self.main(cx);
+            let main = self.main(menu.is_none(), cx);
             div()
                 .size_full()
                 .flex()
