@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use mcsm_core::http::{Artifact, Hash};
 use mcsm_core::install::{Progress, Step};
@@ -28,6 +28,8 @@ use crate::{Error, Result};
 
 mod args;
 mod files;
+#[cfg(test)]
+mod trial;
 
 pub(crate) use args::fill;
 
@@ -39,7 +41,26 @@ const FETCHED_AT_ONCE: usize = 12;
 const READ_AT_ONCE: usize = 4;
 
 /// One at a time, as they write into one folder.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TURN: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
+
+/// The turn of one who works there. What writes holds it too, as it can go on after the
+/// one who asked for it has been given up.
+type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
+async fn my_turn(job: &Job) -> Result<Turn> {
+    let turn = async { Ok(TURN.clone().lock_owned().await) };
+    Ok(Arc::new(job.stoppable(turn).await?))
+}
+
+/// Does `work` on a thread of its own, which has its turn until it is through.
+async fn in_turn<T: Send + 'static>(turn: &Turn, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let turn = turn.clone();
+    blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
+}
 
 /// A game to be started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +73,17 @@ pub struct Launch {
     /// The server that is joined right away.
     pub address: SocketAddr,
     pub memory_mb: u32,
-    /// Options for Java. What could run a program is left out, see [`Ready::left_out`].
-    pub jvm: Vec<String>,
+    pub jvm: Options,
+}
+
+/// Options for Java, by who wants them. What is not given to it is told in
+/// [`Ready::left_out`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Options {
+    /// What the manager recommends: only what [`mcsm_link::jvm_allowed`] lets through.
+    OfManager(Vec<String>),
+    /// What the friend has typed: all but what could run a program.
+    OfFriend(Vec<String>),
 }
 
 /// What is there on this PC besides the folders of a [`Job`].
@@ -99,7 +129,7 @@ pub(crate) enum Jvm {
 /// What is to be fetched before the game can be made ready. It fetches the lists that
 /// tell of it, which stay.
 pub async fn need(launch: &Launch, home: &Home, job: &Job) -> Result<Need> {
-    let _turn = job.stoppable(async { Ok(TURN.lock().await) }).await?;
+    let _turn = my_turn(job).await?;
     let plan = Plan::new(launch, home, job).await?;
     let missing = look(plan.all_files(), home, job).await?;
     let fetched = || missing.iter().filter(|(_, place)| *place == Place::Nowhere);
@@ -114,15 +144,16 @@ pub async fn ready(launch: &Launch, home: &Home, job: &Job) -> Result<Ready> {
     if !launch.game_dir.is_absolute() {
         return Err(Error::BadFolder);
     }
-    let _turn = job.stoppable(async { Ok(TURN.lock().await) }).await?;
+    let turn = my_turn(job).await?;
     job.tell(Progress::Step(Step::Download));
     let plan = Plan::new(launch, home, job).await?;
     // Told before anything large is fetched for a folder that is of no use.
     let words = plan.words(launch, job)?;
     let missing = look(plan.all_files(), home, job).await?;
-    let missing = copy_theirs(missing, home, job).await?;
-    fetch(missing, job).await?;
+    let missing = copy_theirs(missing, home, job, &turn).await?;
+    fetch(missing, job, &turn).await?;
 
+    going_on(&job.cancel)?;
     job.tell(Progress::Step(Step::Java));
     let major = plan.version.java;
     let on = |done: u64, total: Option<u64>| job.tell(Progress::Bytes { done, total });
@@ -133,11 +164,13 @@ pub async fn ready(launch: &Launch, home: &Home, job: &Job) -> Result<Ready> {
         return Err(Error::BadFolder);
     }
 
+    going_on(&job.cancel)?;
     job.tell(Progress::Step(Step::Finish));
     let (minecraft, game_dir) = (job.minecraft.clone(), launch.game_dir.clone());
     let cancel = job.cancel.clone();
     let main_class = plan.version.main_class.clone();
-    blocking(move || plan.lay_out(&minecraft, &game_dir, &cancel)).await?;
+    in_turn(&turn, move || plan.lay_out(&minecraft, &game_dir, &cancel)).await?;
+    going_on(&job.cancel)?;
     Ok(Ready {
         left_out: words.left_out,
         java,
@@ -251,10 +284,7 @@ impl Plan {
             ("primary_jar", jar),
         ]);
 
-        let mut jvm = version
-            .jvm
-            .clone()
-            .unwrap_or_else(|| args::OLD_JVM.map(str::to_owned).to_vec());
+        let mut jvm = version.jvm.clone();
         for word in &mut jvm {
             *word = fill(word, |name| values.get(name).map(String::as_str));
         }
@@ -266,11 +296,14 @@ impl Plan {
         }
         // Behind those of the version, so that these count.
         jvm.push(args::memory(launch.memory_mb, memory_mb()));
-        let (given, left_out): (Vec<String>, Vec<String>) = launch
-            .jvm
+        let (wanted, may_come): (_, fn(&str) -> bool) = match &launch.jvm {
+            Options::OfManager(wanted) => (wanted, mcsm_link::jvm_allowed),
+            Options::OfFriend(wanted) => (wanted, |_| true),
+        };
+        let (given, left_out): (Vec<String>, Vec<String>) = wanted
             .iter()
             .cloned()
-            .partition(|option| args::may_be_given(option));
+            .partition(|option| may_come(option) && args::may_be_given(option));
         jvm.extend(given);
 
         let mut game = version.game.clone();
@@ -304,12 +337,15 @@ impl Plan {
     /// Puts what the game looks for under other names where it does, once all files are
     /// there.
     fn lay_out(self, minecraft: &Path, game_dir: &Path, cancel: &CancellationToken) -> Result<()> {
+        going_on(cancel)?;
         std::fs::create_dir_all(game_dir).map_err(failed(game_dir))?;
         let natives = minecraft.join(natives_way(&self.id));
         std::fs::create_dir_all(&natives).map_err(failed(&natives))?;
         for library in &self.version.natives {
+            going_on(cancel)?;
             library.unpack(minecraft, &natives)?;
         }
+        going_on(cancel)?;
 
         let game = &self.version.game_jar;
         let (from, to) = (
@@ -570,11 +606,16 @@ async fn look(files: Vec<Wanted>, home: &Home, job: &Job) -> Result<Vec<(Wanted,
 }
 
 /// Copies what is in `.minecraft`; what is still missing then.
-async fn copy_theirs(missing: Vec<(Wanted, Place)>, home: &Home, job: &Job) -> Result<Vec<Wanted>> {
+async fn copy_theirs(
+    missing: Vec<(Wanted, Place)>,
+    home: &Home,
+    job: &Job,
+    turn: &Turn,
+) -> Result<Vec<Wanted>> {
     let ours = job.minecraft.clone();
     let theirs = home.theirs.clone().unwrap_or_default();
     let cancel = job.cancel.clone();
-    blocking(move || {
+    in_turn(turn, move || {
         let mut left = Vec::new();
         for (file, place) in missing {
             going_on(&cancel)?;
@@ -610,7 +651,7 @@ impl Count {
 
 /// Fetches files, some at a time. Each is in its place once it is whole, so those that
 /// came before an error or a stop stay.
-async fn fetch(files: Vec<Wanted>, job: &Job) -> Result<()> {
+async fn fetch(files: Vec<Wanted>, job: &Job, turn: &Turn) -> Result<()> {
     let count = Arc::new(Count {
         done: Mutex::new(0),
         total: files.iter().filter_map(|file| file.size).sum(),
@@ -628,6 +669,7 @@ async fn fetch(files: Vec<Wanted>, job: &Job) -> Result<()> {
                 job.outside.clone(),
                 job.cancel.clone(),
                 count.clone(),
+                turn.clone(),
             ));
         }
         match running.join_next().await {
@@ -648,6 +690,8 @@ async fn fetch_one(
     outside: Arc<dyn crate::loaders::Outside>,
     cancel: CancellationToken,
     count: Arc<Count>,
+    // Until what it has begun is taken away.
+    _turn: Turn,
 ) -> Result<()> {
     let to = minecraft.join(&file.way);
     make_above(&to)?;
@@ -668,4 +712,32 @@ async fn fetch_one(
         }
     };
     Ok(outside.download(&artifact, &to, &on, &cancel).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn work_that_nobody_waits_for_any_more_keeps_its_turn() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let turn: Turn = Arc::new(lock.clone().lock_owned().await);
+        let (begun, has_begun) = tokio::sync::oneshot::channel();
+        let (go, goes) = std::sync::mpsc::channel::<()>();
+        let asker = tokio::spawn(async move {
+            in_turn(&turn, move || {
+                begun.send(()).unwrap();
+                goes.recv().unwrap();
+            })
+            .await;
+        });
+        has_begun.await.unwrap();
+        asker.abort();
+        assert!(asker.await.is_err());
+        assert!(lock.try_lock().is_err(), "it is still at work");
+        go.send(()).unwrap();
+        let _next = tokio::time::timeout(std::time::Duration::from_secs(20), lock.lock())
+            .await
+            .unwrap();
+    }
 }

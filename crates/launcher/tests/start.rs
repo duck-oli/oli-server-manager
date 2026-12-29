@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use mcsm_core::http::{Artifact, Fetch, Hash};
 use mcsm_core::install::Progress;
 use mcsm_launcher::Error;
-use mcsm_launcher::game::{Home, Launch, Need, Ready, need, ready};
+use mcsm_launcher::game::{Home, Launch, Need, Options, Ready, need, ready};
 use mcsm_launcher::loaders::{Job, LoaderVersion, OnBytes, Outside};
 use mcsm_launcher::start::{Direct, Ended, Session, Start, Token};
 use serde_json::{Value, json};
@@ -48,6 +48,8 @@ struct Fake {
     pages: Mutex<HashMap<String, Vec<u8>>>,
     asked: Mutex<Vec<String>>,
     majors: Mutex<Vec<u32>>,
+    /// Is stopped once Java is asked for.
+    stops_at_java: Mutex<Option<CancellationToken>>,
     /// The file that never comes to its end.
     hangs: Mutex<Option<String>>,
 }
@@ -121,6 +123,9 @@ impl Outside for Fake {
         _: &CancellationToken,
     ) -> mcsm_core::Result<PathBuf> {
         self.majors.lock().unwrap().push(major);
+        if let Some(cancel) = self.stops_at_java.lock().unwrap().as_ref() {
+            cancel.cancel();
+        }
         Ok(JAVA.clone())
     }
 }
@@ -201,7 +206,7 @@ impl World {
             game_dir: self.game(),
             address: "127.0.0.1:25570".parse().unwrap(),
             memory_mb: 1024,
-            jvm: Vec::new(),
+            jvm: Options::OfFriend(Vec::new()),
         }
     }
 
@@ -891,6 +896,105 @@ async fn each_loader_is_put_before_the_game_it_is_built_on() {
 }
 
 #[tokio::test]
+async fn an_old_game_keeps_its_own_words_for_java_beside_those_of_a_loader() {
+    let mut loader = forge_old();
+    // Also one that brings a class path of its own, which would take the place of ours.
+    loader["arguments"] = json!({"jvm": [
+        "-Dof.the.loader=1", "-cp", "a.jar", "--class-path=b.jar", "-classpath", "${classpath}",
+    ]});
+    let mut world = World::with(&["1.12.2"]);
+    let mut launch = world.launch("1.12.2");
+    launch.loader = Some(world.lay(&loader, &[FORGE_OLD, LOG4J_NEW]));
+    let args = world.args(&launch).await;
+    let lib = |path: &str| format!(r"{{mc}}\libraries\{}", path.replace('/', r"\"));
+    let expected = [
+        &old_jvm(
+            "1.12.2-forge-14.23.5.2864",
+            &format!("{};{};{LWJGL}", lib(FORGE_OLD), lib(LOG4J_NEW)),
+        ),
+        "-Dof.the.loader=1",
+        LOGGING,
+        "net.minecraft.launchwrapper.Launch\n",
+    ]
+    .join("\n");
+    assert!(args.starts_with(&expected), "{args}");
+}
+
+#[tokio::test]
+async fn a_library_can_bring_a_file_and_code_of_its_own() {
+    let mut version = vanilla("1.12.2");
+    let mut both = natives(
+        "com.mojang:text2speech:1.10.3",
+        "com/mojang/text2speech/1.10.3/text2speech-1.10.3-natives-windows.jar",
+        &[("speech.dll", "speaks")],
+    );
+    let plain = library(
+        "com.mojang:text2speech:1.10.3",
+        "com/mojang/text2speech/1.10.3/text2speech-1.10.3.jar",
+    );
+    both["downloads"]["artifact"] = plain["downloads"]["artifact"].clone();
+    version["libraries"].as_array_mut().unwrap().push(both);
+    let mut world = World::new();
+    world.publish(vec![version]);
+    let args = world.args(&world.launch("1.12.2")).await;
+    let jar = r"{mc}\libraries\com\mojang\text2speech\1.10.3\text2speech-1.10.3.jar;";
+    assert!(args.contains(jar), "{args}");
+    let natives = world.minecraft().join("natives/1.12.2");
+    assert_eq!(
+        fs::read_to_string(natives.join("speech.dll")).unwrap(),
+        "speaks"
+    );
+}
+
+#[tokio::test]
+async fn a_loader_takes_the_place_of_a_library_only_with_a_file_of_its_own() {
+    let mut loader = forge_old();
+    let libraries = loader["libraries"].as_array_mut().unwrap();
+    // Nothing for this PC, and only the file of one that also has code.
+    libraries.push(json!({
+        "name": "org.lwjgl.lwjgl:lwjgl:9",
+        "downloads": {},
+        "natives": {"osx": "natives-osx"},
+    }));
+    libraries.push(brought(
+        "org.lwjgl.lwjgl:lwjgl-platform:9",
+        "org/lwjgl/lwjgl/lwjgl-platform/9/lwjgl-platform-9.jar",
+    ));
+    let mut world = World::with(&["1.12.2"]);
+    let mut launch = world.launch("1.12.2");
+    let laid = [
+        FORGE_OLD,
+        LOG4J_NEW,
+        "org/lwjgl/lwjgl/lwjgl-platform/9/lwjgl-platform-9.jar",
+    ];
+    launch.loader = Some(world.lay(&loader, &laid));
+    let args = world.args(&launch).await;
+    assert!(args.contains(LWJGL), "{args}");
+    assert!(args.contains(r"\lwjgl-platform-9.jar"), "{args}");
+    let natives = world
+        .minecraft()
+        .join("natives")
+        .join("1.12.2-forge-14.23.5.2864");
+    assert!(natives.join("lwjgl64.dll").exists());
+}
+
+#[tokio::test]
+async fn code_for_other_processors_stays_out() {
+    let mut version = vanilla("26.4.1");
+    for kind in ["natives-windows-arm64", "natives-windows-x86"] {
+        let path = format!("org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-{kind}.jar");
+        let other = library(&format!("org.lwjgl:lwjgl:3.4.3:{kind}"), &path);
+        let libraries = version["libraries"].as_array_mut().unwrap();
+        libraries.push(only_on(other, "windows"));
+    }
+    let mut world = World::new();
+    world.publish(vec![version]);
+    let args = world.args(&world.launch("26.4.1")).await;
+    assert!(args.contains(NATIVES), "{args}");
+    assert!(!args.contains("arm64") && !args.contains("x86"), "{args}");
+}
+
+#[tokio::test]
 async fn a_loader_that_is_not_there_or_not_of_this_game_is_not_started() {
     let mut world = World::with(&["1.20.1", "26.4.1"]);
     let mut launch = world.launch("26.4.1");
@@ -1089,6 +1193,35 @@ async fn what_came_before_a_stop_is_not_fetched_again() {
     let asked = world.fake.asked();
     assert!(asked.contains(&client));
     assert!(!asked.iter().any(|url| url.contains(&sound)), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_game_that_was_stopped_is_not_ready() {
+    let mut world = World::with(&["1.12.2"]);
+    let launch = world.launch("1.12.2");
+    *world.fake.stops_at_java.lock().unwrap() = Some(world.cancel.clone());
+    let stopped = world.ready(&launch).await.err();
+    assert!(
+        matches!(stopped, Some(Error::Core(mcsm_core::Error::Cancelled))),
+        "{stopped:?}"
+    );
+    assert!(!world.minecraft().join("natives").exists());
+}
+
+#[tokio::test]
+async fn a_command_that_windows_does_not_take_is_told_as_such() {
+    let mut version = vanilla("1.12.2");
+    for number in 0..400 {
+        let path = format!("a/{}/1/{number}.jar", "long".repeat(20));
+        let more = library(&format!("a:lib{number}:1"), &path);
+        version["libraries"].as_array_mut().unwrap().push(more);
+    }
+    let mut world = World::new();
+    world.publish(vec![version]);
+    let ready = world.ready(&world.launch("1.12.2")).await.unwrap();
+    let refused = world.start().start(&ready, &session()).await.err();
+    assert!(matches!(refused, Some(Error::TooLong)), "{refused:?}");
+    assert!(world.start().running().is_none());
 }
 
 #[tokio::test]
@@ -1299,7 +1432,8 @@ async fn options_that_run_programs_or_undo_ours_are_left_out() {
     for game in ["26.4.1", "1.12.2"] {
         let mut world = World::with(&[game]);
         let mut launch = world.launch(game);
-        launch.jvm = bad.iter().chain(&good).map(|it| it.to_string()).collect();
+        let all = bad.iter().chain(&good).map(|it| it.to_string());
+        launch.jvm = Options::OfFriend(all.collect());
         let ready = world.ready(&launch).await.unwrap();
         if unsafe { windows_sys::Win32::Globalization::GetACP() } != 65001 {
             assert_eq!(ready.left_out, bad, "{game}");
@@ -1308,6 +1442,28 @@ async fn options_that_run_programs_or_undo_ours_are_left_out() {
         let ours = format!("\n-Xmx1024M\n{}\n{MAIN}\n", good.join("\n"));
         assert!(args.contains(&ours), "{args}");
     }
+}
+
+#[tokio::test]
+async fn of_a_manager_only_what_is_known_is_given() {
+    let bad = [
+        "-Dname=value",
+        "-Djava.net.preferIPv4Stack=true",
+        "-Xlog:gc",
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "-XX:ErrorFile=a",
+        // The memory is a field of its own.
+        "-XX:SoftMaxHeapSize=2G",
+    ];
+    let good = ["-XX:+UseZGC", "-Dfml.queryResult=confirm"];
+    let mut world = World::with(&["26.4.1"]);
+    let mut launch = world.launch("26.4.1");
+    let all = bad.iter().chain(&good).map(|it| it.to_string());
+    launch.jvm = Options::OfManager(all.collect());
+    assert_eq!(world.ready(&launch).await.unwrap().left_out, bad);
+    let args = world.args(&launch).await;
+    let ours = format!("\n-Xmx1024M\n{}\n{MAIN}\n", good.join("\n"));
+    assert!(args.contains(&ours), "{args}");
 }
 
 #[tokio::test]

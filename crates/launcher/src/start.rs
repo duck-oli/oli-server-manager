@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use mcsm_core::install::java_command;
 use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::game::{Jvm, Ready, fill};
@@ -164,7 +165,12 @@ impl Start for Direct {
             .stderr(to);
         std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         // In no job of the launcher's, so that it stays when that is closed.
-        let child = command.spawn().map_err(failed(&ready.java))?;
+        let child = command
+            .spawn()
+            .map_err(|error| match error.raw_os_error() {
+                Some(code) if code == ERROR_FILENAME_EXCED_RANGE as i32 => Error::TooLong,
+                _ => failed(&ready.java)(error).into(),
+            })?;
         // It holds the end of the pipe that the game writes to.
         drop(command);
 

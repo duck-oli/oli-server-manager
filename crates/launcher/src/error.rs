@@ -38,6 +38,10 @@ pub enum Error {
     /// What was to be written cannot be put into words.
     #[error("the list cannot be written")]
     NotWritten,
+    /// The command of the game is longer than Windows takes: its Java is too old to read
+    /// it from a file, and there are too many libraries or their folder is too deep.
+    #[error("the command of the game is too long for Windows")]
+    TooLong,
     /// What the publisher of a loader gave is not what such a thing is.
     #[error("the loader is not what it should be: {0}")]
     BadLoader(&'static str),

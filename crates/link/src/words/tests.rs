@@ -412,9 +412,9 @@ fn more_than_the_limit_is_refused() {
     );
 
     let mut many = pack();
-    many.jvm = vec!["-Xss1M".to_string(); MAX_OPTIONS];
+    many.jvm = vec!["-XX:+UseZGC".to_string(); MAX_OPTIONS];
     assert!(many.frame().is_ok());
-    many.jvm.push("-Xss1M".to_string());
+    many.jvm.push("-XX:+UseZGC".to_string());
     refused(many.frame());
 }
 

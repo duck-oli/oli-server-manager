@@ -113,6 +113,29 @@ pub(super) fn chosen(arguments: &[Argument]) -> Vec<String> {
         .collect()
 }
 
+/// The words for Java with exactly one class path, ours, where the first one stood. Of
+/// two Java takes the last, and one of a version file could stand there.
+pub(super) fn with_our_class_path(words: Vec<String>) -> Vec<String> {
+    let ours = ["-cp", "${classpath}"].map(str::to_owned);
+    let mut whole = Vec::new();
+    let mut at = None;
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        let two = ["-cp", "-classpath", "--class-path"].contains(&word.as_str());
+        if two || word.starts_with("--class-path=") {
+            at.get_or_insert(whole.len());
+            if two {
+                words.next();
+            }
+        } else {
+            whole.push(word);
+        }
+    }
+    let at = at.unwrap_or(whole.len());
+    whole.splice(at..at, ours);
+    whole
+}
+
 /// `text` with what `value` tells in the place of each `${name}`, and nothing in that of
 /// one it does not know. What is put in is not looked at again.
 pub(crate) fn fill<'a>(text: &str, value: impl Fn(&str) -> Option<&'a str>) -> String {

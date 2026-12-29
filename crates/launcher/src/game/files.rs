@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use super::args::{Argument, Rule, allows};
+use super::args::{Argument, OLD_JVM, Rule, allows, chosen, with_our_class_path};
 use crate::loaders::{failed, inside, is_plain, maven_path};
 use crate::{Error, Result};
 
@@ -157,8 +157,8 @@ pub(super) struct Version {
     pub java: u32,
     pub main_class: String,
     pub kind: String,
-    /// With `${…}` still in them. No words for Java if the file has none for it.
-    pub jvm: Option<Vec<String>>,
+    /// With `${…}` still in them, as in those of the game.
+    pub jvm: Vec<String>,
     pub game: Vec<String>,
 }
 
@@ -223,9 +223,23 @@ impl Library {
         format!("{}@{extension}", parts.join(":"))
     }
 
+    /// Whether it is code for another processor than that of the Java there is, which is
+    /// always one for x64. The rules only speak of Windows.
+    fn is_for_another_processor(&self) -> bool {
+        let name = self.name.split('@').next().unwrap_or_default();
+        let classifier = name.split(':').nth(3).unwrap_or_default();
+        ["-arm64", "-aarch64", "-aarch_64", "-x86"]
+            .iter()
+            .any(|other| classifier.ends_with(other))
+    }
+
     /// Its file for the class path, `None` if it has none.
     fn file(&mut self, loaders: bool) -> Result<Option<Wanted>> {
         let Some(downloads) = &mut self.downloads else {
+            if self.natives.is_some() {
+                // Nothing tells of such a file.
+                return Ok(None);
+            }
             let path = maven_path(&self.name)?;
             let base = self.url.as_deref().unwrap_or(LIBRARIES);
             let folders = path.to_string_lossy().replace('\\', "/");
@@ -297,7 +311,7 @@ impl Version {
             java: game.java_version.map_or(8, |it| it.major_version),
             main_class: String::new(),
             kind: String::new(),
-            jvm: None,
+            jvm: Vec::new(),
             game: Vec::new(),
         };
         let Some(index) = game.asset_index else {
@@ -312,16 +326,26 @@ impl Version {
 
         let (mut logging, mut line) = (game.logging, game.minecraft_arguments);
         let (mut main_class, mut kind) = (game.main_class, game.kind);
-        let mut arguments = vec![game.arguments];
+        let game_arguments = game.arguments.unwrap_or_default();
+        // Whole before a loader adds to it: an old version has none, and is started with
+        // what the official launcher knows by itself.
+        let mut jvm = chosen(&game_arguments.jvm);
+        if jvm.is_empty() {
+            jvm = OLD_JVM.map(str::to_owned).to_vec();
+        }
+        let mut arguments = vec![game_arguments];
         let mut libraries = Vec::new();
         if let Some(loader) = loader {
             logging = loader.logging.filter(|it| it.client.is_some()).or(logging);
             line = loader.minecraft_arguments.or(line);
             main_class = loader.main_class.or(main_class);
             kind = loader.kind.or(kind);
-            arguments.push(loader.arguments);
+            let loader_arguments = loader.arguments.unwrap_or_default();
+            jvm.extend(chosen(&loader_arguments.jvm));
+            arguments.push(loader_arguments);
             libraries.extend(loader.libraries.into_iter().map(|it| (it, true)));
         }
+        version.jvm = with_our_class_path(jvm);
         libraries.extend(game.libraries.into_iter().map(|it| (it, false)));
 
         version.main_class = main_class.unwrap_or_default();
@@ -343,52 +367,51 @@ impl Version {
                 .push(log.file.file.wanted(way.clone(), false)?);
             version.log = Some((log.argument, way));
         }
-        let arguments: Vec<Arguments> = arguments.into_iter().flatten().collect();
-        let all = |of: fn(&Arguments) -> &Vec<Argument>| -> Vec<String> {
-            let lists = arguments.iter().map(|it| super::args::chosen(of(it)));
-            lists.flatten().collect()
-        };
         version.game = line
             .iter()
             .flat_map(|line| line.split_whitespace().map(str::to_owned))
-            .chain(all(|it| &it.game))
+            .chain(arguments.iter().flat_map(|it| chosen(&it.game)))
             .collect();
-        version.jvm = Some(all(|it| &it.jvm)).filter(|it| !it.is_empty());
         Ok(version)
     }
 
+    /// Adds the files of `libraries`, those of the loader first. A library can bring one
+    /// for the class path, one with code that is unpacked, or both; the loader's takes the
+    /// place of the game's own of the same kind.
     fn add_libraries(&mut self, libraries: Vec<(Library, bool)>) -> Result<()> {
-        let of_the_loader: HashSet<String> = libraries
-            .iter()
-            .filter(|(library, loader)| *loader && allows(library.rules.as_deref()))
-            .map(|(library, _)| library.key())
-            .collect();
+        let mut of_the_loader = HashSet::new();
         // Windows makes no difference between large and small letters.
         let mut known = HashSet::new();
         for (mut library, loader) in libraries {
-            if !allows(library.rules.as_deref())
-                || (!loader && of_the_loader.contains(&library.key()))
-            {
+            if !allows(library.rules.as_deref()) || library.is_for_another_processor() {
                 continue;
             }
-            let unpacked = library.natives.is_some();
-            let file = match unpacked {
-                true => library.code(loader)?,
-                false => library.file(loader)?,
-            };
-            let Some(file) = file else { continue };
-            if !known.insert(file.way.to_string_lossy().to_lowercase()) {
-                continue;
+            for unpacked in [false, true] {
+                let key = (library.key(), unpacked);
+                if !loader && of_the_loader.contains(&key) {
+                    continue;
+                }
+                let file = match unpacked {
+                    true => library.code(loader)?,
+                    false => library.file(loader)?,
+                };
+                let Some(file) = file else { continue };
+                if loader {
+                    of_the_loader.insert(key);
+                }
+                if !known.insert(file.way.to_string_lossy().to_lowercase()) {
+                    continue;
+                }
+                if unpacked {
+                    self.natives.push(Natives {
+                        way: file.way.clone(),
+                        exclude: library.extract.take().unwrap_or_default().exclude,
+                    });
+                } else {
+                    self.classpath.push(file.way.clone());
+                }
+                self.files.push(file);
             }
-            if unpacked {
-                self.natives.push(Natives {
-                    way: file.way.clone(),
-                    exclude: library.extract.unwrap_or_default().exclude,
-                });
-            } else {
-                self.classpath.push(file.way.clone());
-            }
-            self.files.push(file);
         }
         Ok(())
     }
