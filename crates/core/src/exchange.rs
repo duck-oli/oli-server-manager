@@ -32,11 +32,11 @@ use crate::backup::world::path_of;
 use crate::files::RESTORE_DIR;
 use crate::files::handles::{
     Identity, Stamp, erase, failed, hold, is_link, locate, long_name, move_new, open_plain,
-    stamp_for_rename, stamp_of,
+    open_to_delete, remove as remove_held, stamp_for_rename, stamp_of,
 };
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
-use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic_if};
+use crate::store::{Expected, SERVER_FILE, persist, read_up_to, stage, write_atomic_if};
 use crate::{Error, Result};
 
 /// The folder among the app's records in which it is written down what is being
@@ -924,38 +924,11 @@ impl Record {
         if let Some(name) = self.unsound() {
             return Err(Error::BadName(name.to_string()));
         }
-        let bad = |name: &str| Err(Error::BadName(name.to_string()));
-        // Those of the server folder, and those of what is put beside it.
-        let (mut places, mut coming) = (Apart::default(), Apart::default());
         for unit in &self.units {
-            // What is in another goes aside with it, and is not found again.
-            if !places.add(&unit.at) {
-                return bad(&unit.at);
-            }
-            if let Some(from) = &unit.from_root {
-                // One thing comes to the place, and goes back from there.
-                if unit.comes.is_some() {
-                    return bad(&unit.at);
-                }
-                if !places.add(from) {
-                    return bad(from);
-                }
-                if !spot(root, from)?.is_there {
-                    return Err(Error::ChangedOnDisk(path_of(root, from)));
-                }
-            }
-            // One thing cannot come to two places, nor with another in it.
-            if let Some(comes) = &unit.comes
-                && !coming.add(comes)
+            if let Some(from) = &unit.from_root
+                && !spot(root, from)?.is_there
             {
-                return bad(comes);
-            }
-            // It lands under its own name: under another it would be beside
-            // the place, where nothing looks for it.
-            if let Some(source) = unit.source()
-                && last(source).to_lowercase() != last(&unit.at).to_lowercase()
-            {
-                return bad(source);
+                return Err(Error::ChangedOnDisk(path_of(root, from)));
             }
             // The folders on the way to it are held while it is moved.
             if let Some((folder, _)) = unit.at.rsplit_once('/')
@@ -971,10 +944,6 @@ impl Record {
             }
         }
         for file in &self.files {
-            // Written anew it is another file than the one that came.
-            if !places.add(&file.name) {
-                return bad(&file.name);
-            }
             // What is taken back to is what was there.
             let path = root.join(&file.name);
             if read_whole(&path, MAX_SETTINGS)? != file.before {
@@ -1005,8 +974,8 @@ impl Record {
     }
 
     /// What in it cannot be: a place that is not in the server folder or is the
-    /// app's own there, a file that is never written anew, or that it is not of
-    /// this version of the app.
+    /// app's own there, a file that is never written anew, units and files that
+    /// contradict each other, or that it is not of this version of the app.
     fn unsound(&self) -> Option<&str> {
         let is_place = |path: &str| path.split('/').all(is_stored_name);
         let is_ours = |path: &String| is_place(path) && !is_own(path);
@@ -1028,7 +997,45 @@ impl Record {
             return Some(made);
         }
         let mut names = self.files.iter().map(|file| file.name.as_str());
-        names.find(|name| ![SERVER_FILE, PROPERTIES_FILE].contains(name))
+        let never = names.find(|name| ![SERVER_FILE, PROPERTIES_FILE].contains(name));
+        never.or_else(|| self.contradicts())
+    }
+
+    /// Where its units and files contradict each other, whatever is on the disk.
+    fn contradicts(&self) -> Option<&str> {
+        // Those of the server folder, and those of what is put beside it.
+        let (mut places, mut coming) = (Apart::default(), Apart::default());
+        for unit in &self.units {
+            // What is in another goes aside with it, and is not found again.
+            if !places.add(&unit.at) {
+                return Some(&unit.at);
+            }
+            if let Some(from) = &unit.from_root {
+                // One thing comes to the place, and goes back from there.
+                if unit.comes.is_some() {
+                    return Some(&unit.at);
+                }
+                if !places.add(from) {
+                    return Some(from);
+                }
+            }
+            // One thing cannot come to two places, nor with another in it.
+            if let Some(comes) = &unit.comes
+                && !coming.add(comes)
+            {
+                return Some(comes);
+            }
+            // It lands under its own name: under another it would be beside
+            // the place, where nothing looks for it.
+            if let Some(source) = unit.source()
+                && last(source).to_lowercase() != last(&unit.at).to_lowercase()
+            {
+                return Some(source);
+            }
+        }
+        // Written anew it is another file than the one that came.
+        let mut names = self.files.iter().map(|file| file.name.as_str());
+        names.find(|name| !places.add(name))
     }
 
     /// The record that these bytes are, as far as it is taken: by this a record
@@ -1536,7 +1543,7 @@ fn exchange(
             true => Ok(()),
             false => Err(Error::ChangedOnDisk(path.clone())),
         };
-        write_atomic_if(&path, &file.after, is_same)?;
+        write_atomic_if(&path, Expected::of(&file.before), &file.after, is_same)?;
     }
     Ok(())
 }
@@ -1743,8 +1750,8 @@ impl Back<'_> {
                 false => Err(Error::ChangedOnDisk(path.clone())),
             };
             let put_back = match &file.before {
-                Some(before) => write_atomic_if(&path, before, is_same),
-                None => is_same().and_then(|()| remove_file(&path)),
+                Some(before) => write_atomic_if(&path, Expected::of(&now), before, is_same),
+                None => patiently(self.limit, || remove_unchanged(&path, is_same)),
             };
             tries += 1;
             match put_back {
@@ -1929,6 +1936,27 @@ fn keep_beside(root: &Path, at: &str, bytes: &[u8], record: &Record) -> Result<(
     }
 }
 
+/// Removes a file that `check` still finds as it was. Nobody can write to it
+/// between that look and its going.
+fn remove_unchanged(path: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
+    #[cfg(test)]
+    use crate::store::at_save::{At, tell};
+    let held = match open_to_delete(path) {
+        // It went meanwhile, or is held by another: `check` may know more.
+        Err(error) => {
+            check()?;
+            #[cfg(test)]
+            tell(At::Blocked, path);
+            return Err(error);
+        }
+        Ok(held) => held,
+    };
+    check()?;
+    #[cfg(test)]
+    tell(At::Compared, path);
+    remove_held(held, path)
+}
+
 /// Removes a file, if it is there.
 fn remove_file(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
@@ -2096,6 +2124,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::store::at_save::{self, At};
 
     /// The folder of a server `a` with two files in it, and where the app keeps
     /// its records.
@@ -2782,9 +2811,26 @@ mod tests {
         assert!(kept.is_empty());
     }
 
+    /// Has `editor`, which has the settings open so that nothing takes their
+    /// place, save `text` and let go the first time that they cannot be replaced.
+    /// Before that it does `first`.
+    fn saves_when_blocked(
+        settings: &Path,
+        mut editor: File,
+        text: &'static str,
+        first: impl FnOnce() + 'static,
+    ) -> (at_save::Doing, std::rc::Rc<Cell<bool>>) {
+        use std::io::{Seek, SeekFrom, Write};
+        at_save::once(At::Blocked, settings, move || {
+            first();
+            editor.set_len(0).unwrap();
+            editor.seek(SeekFrom::Start(0)).unwrap();
+            editor.write_all(text.as_bytes()).unwrap();
+        })
+    }
+
     #[test]
     fn what_is_saved_while_a_file_waits_to_be_written_anew_is_not_written_over() {
-        use std::io::{Seek, SeekFrom, Write};
         let place = Place::new();
         let path = place.root.join(PROPERTIES_FILE);
         std::fs::write(&path, "a=b").unwrap();
@@ -2799,24 +2845,121 @@ mod tests {
         // saves while the exchange waits for it to let go.
         let mut editor = OpenOptions::new();
         let editor = editor.read(true).write(true).share_mode(3);
-        let mut editor = editor.open(&path).unwrap();
-        let saving = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            editor.set_len(0).unwrap();
-            editor.seek(SeekFrom::Start(0)).unwrap();
-            editor.write_all(b"mine").unwrap();
-            // It lets go only later. Between the look at the file and its
-            // replacing a save can still slip through, in a few microseconds
-            // that a busy PC stretches: that is not what is tried here.
-            std::thread::sleep(Duration::from_millis(200));
-        });
+        let editor = editor.open(&path).unwrap();
+        let (_doing, done) = saves_when_blocked(&path, editor, "mine", || {});
         let failed = begun.run(units, files, &free, &|_| {});
-        saving.join().unwrap();
+        assert!(done.get());
         assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
-        let now = all_in(&place.root);
-        assert!(now.iter().any(|(_, holds)| holds == "mine"), "{now:?}");
-        assert!(!now.iter().any(|(_, holds)| holds == "c=d"), "{now:?}");
+        let expected = [
+            pair("a.txt", "old a"),
+            pair("b.txt", "old b"),
+            pair(PROPERTIES_FILE, "a=b"),
+            pair("server.properties.edited", "mine"),
+        ];
+        assert_eq!(all_in(&place.root), expected);
         assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    /// Has someone try to write the settings right after each last look at them,
+    /// and tells how often that was so. It must never work.
+    fn never_written_after_the_look(settings: &Path) -> (at_save::Doing, std::rc::Rc<Cell<u32>>) {
+        let tried = std::rc::Rc::new(Cell::new(0));
+        let (settings, count) = (settings.to_path_buf(), tried.clone());
+        let doing = at_save::act(move |at, path| {
+            if at == At::Compared && path == settings {
+                let written = std::fs::write(path, "theirs");
+                assert!(written.is_err(), "it was written and is lost");
+                count.set(count.get() + 1);
+            }
+        });
+        (doing, tried)
+    }
+
+    #[test]
+    fn nobody_writes_between_the_last_look_and_what_is_written_anew_or_put_back() {
+        let place = Place::new();
+        let settings = place.root.join(PROPERTIES_FILE);
+        let (_doing, tried) = never_written_after_the_look(&settings);
+        settings_edited_after(&place, "mine");
+        assert_eq!(tried.get(), 1);
+        let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(tried.get(), 2);
+        assert!(place.holds().contains(&pair(PROPERTIES_FILE, "a=b")));
+    }
+
+    #[test]
+    fn settings_that_may_be_deleted_but_not_marked_go_again() {
+        let place = Place::new();
+        let settings = place.root.join(PROPERTIES_FILE);
+        let begun = place.swap().new_folder(Purpose::Core).unwrap();
+        let files = vec![Rewritten {
+            name: PROPERTIES_FILE.to_string(),
+            before: None,
+            after: b"c=d".to_vec(),
+        }];
+        ended_with_files(begun, files);
+        // Everyone is kept from writing its attributes, and from no more.
+        let denied = std::process::Command::new("icacls")
+            .arg(crate::paths::simplified(settings.clone()))
+            .args(["/deny", "*S-1-1-0:(WA)"])
+            .output()
+            .unwrap();
+        assert!(denied.status.success(), "{denied:?}");
+        let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert!(!settings.exists());
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    /// Writes `files` anew, and ends the program before that is noted as done.
+    fn ended_with_files(begun: Begun<'_>, files: Vec<Rewritten>) {
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(Vec::new(), files, &free, &|step| {
+                if step == SwapStep::Tidying {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+    }
+
+    #[test]
+    fn settings_that_were_not_there_go_again_and_never_with_a_later_edit() {
+        // Someone writes after the last look, or has them open and writes before
+        // letting go.
+        for at in [At::Compared, At::Blocked] {
+            let place = Place::new();
+            let settings = place.root.join(PROPERTIES_FILE);
+            let begun = place.swap().new_folder(Purpose::Core).unwrap();
+            let files = vec![Rewritten {
+                name: PROPERTIES_FILE.to_string(),
+                before: None,
+                after: b"c=d".to_vec(),
+            }];
+            ended_with_files(begun, files);
+            assert_eq!(std::fs::read(&settings).unwrap(), b"c=d");
+
+            let swap = Swap {
+                held_limit: Duration::from_secs(5),
+                ..place.swap()
+            };
+            let mut expected = vec![pair("a.txt", "old a"), pair("b.txt", "old b")];
+            if at == At::Compared {
+                let (_doing, tried) = never_written_after_the_look(&settings);
+                swap.recover(|| Ok(()), &|_| {}).unwrap();
+                assert_eq!(tried.get(), 1);
+            } else {
+                let mut editor = OpenOptions::new();
+                let editor = editor.write(true).share_mode(3).open(&settings).unwrap();
+                let (_doing, done) = saves_when_blocked(&settings, editor, "mine", || {});
+                swap.recover(|| Ok(()), &|_| {}).unwrap();
+                assert!(done.get());
+                expected.push(pair("server.properties.edited", "mine"));
+            }
+            assert_eq!(all_in(&place.root), expected);
+            assert!(!place.is_unfinished() && !place.has_rest());
+        }
     }
 
     #[test]
@@ -3068,15 +3211,15 @@ mod tests {
         settings_edited_after(&place, "mine");
         // An editor has them open, so that they cannot be replaced, and writes
         // once more before it lets go.
+        let settings = place.root.join(PROPERTIES_FILE);
         let mut editor = OpenOptions::new();
-        let editor = editor.write(true).share_mode(3);
-        let mut editor = editor.open(place.root.join(PROPERTIES_FILE)).unwrap();
-        let writing = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            editor.write_all(b"mine too").unwrap();
+        let editor = editor.write(true).share_mode(3).open(&settings).unwrap();
+        let kept = place.root.join("server.properties.edited-2");
+        let (_doing, done) = saves_when_blocked(&settings, editor, "mine too", move || {
+            assert_eq!(std::fs::read(kept).unwrap(), b"mine");
         });
         let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
-        writing.join().unwrap();
+        assert!(done.get());
         assert_eq!(told, Recovered::TakenBack(Purpose::Core));
         let expected = [
             pair(PROPERTIES_FILE, "a=b"),
@@ -3119,6 +3262,57 @@ mod tests {
         let refused = write_record(&file, &record("world", MAX_RECORD as usize / 4));
         assert!(matches!(refused, Err(Error::Io { .. })));
         assert_eq!(first(&file).as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn by_a_record_that_could_not_have_been_made_nothing_is_moved_or_removed() {
+        type Damage = fn(&mut Record);
+        let damages: [Damage; 6] = [
+            // Two units of one place, and one in another.
+            |record| record.units[1].at = "A.txt".to_string(),
+            |record| record.units[1].at = "a.txt/b.txt".to_string(),
+            // One thing for two places.
+            |record| record.units[1].comes = Some("a.txt".to_string()),
+            // What comes would land beside its place.
+            |record| record.units[0].comes = Some("b.txt".to_string()),
+            // Two things for one place.
+            |record| record.units[0].from_root = Some("libs/a.txt".to_string()),
+            // A file that is written anew is a unit too.
+            |record| {
+                record.units[1].at = PROPERTIES_FILE.to_string();
+                record.units[1].comes = None;
+                record.files.push(Rewritten {
+                    name: PROPERTIES_FILE.to_string(),
+                    before: None,
+                    after: Vec::new(),
+                });
+            },
+        ];
+        for (nth, damage) in damages.into_iter().enumerate() {
+            let place = Place::new();
+            let before = place.holds();
+            broken_off(&place);
+            let file = place.state.join(RECORDS).join("a.json");
+            let sound = std::fs::read(&file).unwrap();
+            let mut record = Record::of(&sound).unwrap();
+            damage(&mut record);
+            let damaged = serde_json::to_vec(&record).unwrap();
+            std::fs::write(&file, &damaged).unwrap();
+            let there = all_in(&place.root);
+
+            let told = place.swap().recover(|| Ok(()), &|_| {});
+            let is_refused = matches!(&told, Err(Error::RestoreUnfinished(id)) if id == "a");
+            assert!(is_refused, "{nth}: {told:?}");
+            assert_eq!(all_in(&place.root), there, "{nth}");
+            assert_eq!(std::fs::read(&file).unwrap(), damaged, "{nth}");
+            assert!(place.is_unfinished(), "{nth}");
+
+            // As it was written it is still taken back.
+            std::fs::write(&file, &sound).unwrap();
+            let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+            assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+            assert_eq!(place.holds(), before);
+        }
     }
 
     #[test]

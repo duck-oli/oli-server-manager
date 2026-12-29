@@ -59,21 +59,31 @@ pub(super) fn needs_replacement(file: &File, reopened: bool) -> io::Result<bool>
 /// A file there may be open elsewhere if it is shared for deleting. Where the
 /// file system cannot do that, such a file makes this fail.
 pub(crate) fn rename(file: &File, to: &Path) -> io::Result<()> {
+    or_older(rename_over_open(file, to), || {
+        let (mut buffer, size) = rename_info(to)?;
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: `info` is the structure this class takes, filled in above, and
+        // `buffer` outlives the call.
+        unsafe {
+            (*info).Anonymous.ReplaceIfExists = true;
+            set(file, FileRenameInfo, info, size)
+        }
+    })
+}
+
+/// `rename` only in the way that also replaces a file that is open elsewhere.
+/// Where Windows or the file system does not know it, the error is one of
+/// `is_unknown`.
+pub(crate) fn rename_over_open(file: &File, to: &Path) -> io::Result<()> {
     let (mut buffer, size) = rename_info(to)?;
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // SAFETY: `info` is the structure this class takes, filled in above, and
     // `buffer` outlives the call.
-    let posix = unsafe {
+    unsafe {
         (*info).Anonymous.Flags =
             FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
         set(file, FileRenameInfoEx, info, size)
-    };
-    // SAFETY: the same structure, which the older class reads with a yes or no
-    // where the newer one has flags.
-    or_older(posix, || unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
-        set(file, FileRenameInfo, info, size)
-    })
+    }
 }
 
 /// `rename` for what `open` or `open_to_move` opened, folders too, only to a
@@ -151,21 +161,21 @@ pub(crate) fn clear_readonly(file: &File, attributes: u32) -> io::Result<()> {
 /// Runs `older` if Windows or the file system does not know the newer call. Any
 /// other failure, such as a refusal, is returned as it is.
 fn or_older(newer: io::Result<()>, older: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    match newer {
+        Err(error) if is_unknown(&error) => older(),
+        result => result,
+    }
+}
+
+/// Whether an error says that Windows or the file system does not know a call.
+pub(crate) fn is_unknown(error: &io::Error) -> bool {
     const UNKNOWN: [u32; 3] = [
         ERROR_INVALID_FUNCTION,
         ERROR_NOT_SUPPORTED,
         ERROR_INVALID_PARAMETER,
     ];
-    match newer {
-        Err(error)
-            if error
-                .raw_os_error()
-                .is_some_and(|code| UNKNOWN.contains(&(code as u32))) =>
-        {
-            older()
-        }
-        result => result,
-    }
+    let code = error.raw_os_error();
+    code.is_some_and(|code| UNKNOWN.contains(&(code as u32)))
 }
 
 /// # Safety
