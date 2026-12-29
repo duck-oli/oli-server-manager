@@ -1324,6 +1324,21 @@ async fn the_app_stays_for_a_schedule_that_may_do_something() {
     assert!(!w.schedules.keeps_app());
 }
 
+/// Who shows what is due goes by this, and does not look by a clock of its own.
+#[tokio::test(start_paused = true)]
+async fn it_is_told_when_what_is_due_may_be_another() {
+    let w = World::new().await;
+    settle().await;
+    let mut looked = w.schedules.looked();
+    looked.mark_unchanged();
+    w.put("a", at_six("x", vec![say("a")]));
+    settle().await;
+    assert!(looked.has_changed().unwrap(), "a schedule is new");
+    looked.mark_unchanged();
+    w.go_to(6, 0, 0).await;
+    assert!(looked.has_changed().unwrap(), "it was due");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_crash_is_answered_after_ten_seconds_and_three_times_at_most() {
     let w = World::new().await;

@@ -93,6 +93,23 @@ pub struct Running {
     pub until: Option<SystemTime>,
 }
 
+/// What the app has to stay for although nobody has it open.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Keepers {
+    /// A schedule may do something whether its server is on or not.
+    always: bool,
+    /// The servers whose schedules do something only while they are on.
+    while_on: Vec<String>,
+}
+
+impl Keepers {
+    /// Whether it is so with the servers as they are now.
+    pub fn keep_app(&self, state: impl Fn(&str) -> watch::Receiver<RunSnapshot>) -> bool {
+        let mut servers = self.while_on.iter();
+        self.always || servers.any(|id| is_on(&state(id).borrow().state))
+    }
+}
+
 /// What the user has to hear of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
@@ -124,6 +141,8 @@ pub struct Schedules {
     /// who has this one never waits for that.
     starts: Arc<tokio::sync::Mutex<()>>,
     running: watch::Sender<Vec<Running>>,
+    /// Another number each time `work` has seen to what is due.
+    looked: watch::Sender<u64>,
     /// How many starts after a crash are still to come or under way.
     reviving: AtomicUsize,
     told: broadcast::Sender<Told>,
@@ -245,6 +264,7 @@ impl Schedules {
             numbers: AtomicU64::new(0),
             starts: Arc::default(),
             running: watch::Sender::new(Vec::new()),
+            looked: watch::Sender::new(0),
             reviving: AtomicUsize::new(0),
             told: broadcast::Sender::new(TOLD),
         })
@@ -262,6 +282,7 @@ impl Schedules {
             for (id, lane, gone) in self.take_new_servers() {
                 tasks.spawn(self.clone().look_after(id, lane, gone));
             }
+            self.looked.send_modify(|times| *times += 1);
             // Without the store of the plans, which is ours, `changed` would end.
             tokio::select! {
                 _ = changed.changed() => {}
@@ -333,6 +354,12 @@ impl Schedules {
         self.running.subscribe()
     }
 
+    /// Told each time [`Schedules::work`] has seen to what is due, after which
+    /// [`Schedules::due`] and [`Schedules::keepers`] may say something else.
+    pub fn looked(&self) -> watch::Receiver<u64> {
+        self.looked.subscribe()
+    }
+
     pub fn told(&self) -> broadcast::Receiver<Told> {
         self.told.subscribe()
     }
@@ -350,16 +377,26 @@ impl Schedules {
     /// Whether the app has to stay although no server is on: something goes on, or
     /// a schedule may do something to a server as it is.
     pub fn keeps_app(&self) -> bool {
+        let keepers = self.keepers();
+        !self.lock().active.is_empty() || keepers.keep_app(|id| self.hands.state(id))
+    }
+
+    /// Whose schedules the app has to stay for, beside a run that goes on.
+    pub fn keepers(&self) -> Keepers {
         let inner = self.refreshed();
-        !inner.active.is_empty()
-            || inner.servers.iter().any(|(id, known)| {
-                let mut on = known.schedules.iter().filter(|one| one.due.is_some());
-                on.any(|one| {
-                    !one.schedule.only_running
-                        || one.schedule.steps.iter().any(may_start)
-                        || is_on(&self.hands.state(id).borrow().state)
-                })
-            })
+        let mut keepers = Keepers::default();
+        for (id, known) in &inner.servers {
+            let mut on = known.schedules.iter().filter(|one| one.due.is_some());
+            if on
+                .clone()
+                .any(|one| !one.schedule.only_running || one.schedule.steps.iter().any(may_start))
+            {
+                keepers.always = true;
+            } else if on.next().is_some() {
+                keepers.while_on.push(id.clone());
+            }
+        }
+        keepers
     }
 
     /// The runs that are to begin now, each with its place in the line, so that
