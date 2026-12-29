@@ -2751,9 +2751,8 @@ fn unlist(world: &World, server: &str) {
         .send_modify(|list| list[0].servers.retain(|one| one.id != server));
 }
 
-fn relist(world: &World, one: &str) {
-    world
-        .managers
+fn relist(managers: &Managers, one: &str) {
+    managers
         .list
         .send_modify(|list| list[0].servers.push(server(one, one, State::On)));
 }
@@ -2799,7 +2798,7 @@ async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() 
     world.ends(Ended::Failed { report: None }).await;
     assert!(!is_kept(&world, "lab"));
     // Its last words stay, and are there again once it is listed again.
-    relist(&world, "lab");
+    relist(&world.managers, "lab");
     world.work.look(&id("lab"));
     world.rest().await;
     assert_eq!(world.text("lab"), "게임이 오류로 끝났습니다");
@@ -2854,7 +2853,7 @@ async fn what_is_kept_stays_while_something_of_the_friends_is_put_in() {
         assert!(is_kept(&world, "lab"), "{put}");
         if put == "found" {
             // Listed again, it shows that very work still, and takes no second.
-            relist(&world, "lab");
+            relist(&world.managers, "lab");
             world.rest().await;
             world.work.put_found(&lab, Place::Mod, &found("other"));
             world.rest().await;
@@ -2866,6 +2865,28 @@ async fn what_is_kept_stays_while_something_of_the_friends_is_put_in() {
         world.rest().await;
         assert!(!is_kept(&world, "lab"), "{put}");
     }
+}
+
+/// Who lets go of what is kept goes by the list as it is then, not as it was when the
+/// work for that began.
+#[tokio::test(start_paused = true)]
+async fn what_is_listed_again_before_it_is_let_go_keeps_what_it_has() {
+    let world = world().await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    world.work.leave(false);
+    let managers = world.managers.clone();
+    // Lab is listed again while a list without it is taken in, which a new server has
+    // the launcher stop at.
+    world.fake.told(|told| {
+        told.meanwhile = Some(Box::new(move || relist(&managers, "lab")));
+    });
+    world.managers.list.send_modify(|list| {
+        list[0].servers.retain(|one| one.id != "lab");
+        list[0].servers.push(server("new", "new", State::On));
+    });
+    world.rest().await;
+    assert!(world.now().of[&id("lab")].pack.is_some());
 }
 
 #[tokio::test(start_paused = true)]

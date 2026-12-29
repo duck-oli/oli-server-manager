@@ -249,6 +249,8 @@ pub struct Told {
     pub walks: u32,
     /// What gives up each look at what the friend has of their own, as it was asked.
     pub looked: Vec<CancellationToken>,
+    /// What happens while the launcher asks where the game of a server is.
+    pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A mod of the friend's.
@@ -363,6 +365,9 @@ impl Hands for Fake {
     }
 
     fn folder(&self, site: &Site) -> PathBuf {
+        if let Some(meanwhile) = self.told(|told| told.meanwhile.take()) {
+            meanwhile();
+        }
         let own = self.folders.join(&site.id.server);
         site.own.folder.clone().unwrap_or(own)
     }

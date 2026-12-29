@@ -183,8 +183,7 @@ impl Drop for Putting {
     fn drop(&mut self) {
         lock(&self.inner.state).putting.remove(&self.number);
         // The server may have gone meanwhile.
-        let managers = self.inner.backend.managers().borrow().clone();
-        self.inner.drop_gone(&managers);
+        self.inner.drop_gone();
     }
 }
 
@@ -504,7 +503,7 @@ impl Inner {
             lock(&self.gone).remove(&id);
             self.goes_on(|inner| async move { inner.remember(&id).await });
         }
-        self.drop_gone(managers);
+        self.drop_gone();
         self.welcome();
         self.follow_the_list();
         if managers.iter().any(|one| one.reach == Reach::Away) {
@@ -514,8 +513,12 @@ impl Inner {
 
     /// Lets go of what is kept of servers that their manager lists no more, or whose
     /// manager is forgotten: all but of one that is played on or worked for.
-    fn drop_gone(&self, managers: &[Manager]) {
+    /// It goes by the list as it is at this moment, and no other comes until all is
+    /// let go: one that was told before may miss a server that is listed again.
+    fn drop_gone(&self) {
         let mut state = lock(&self.state);
+        let list = self.backend.managers();
+        let managers = list.borrow();
         let worked = state.job.as_ref().map(|job| job.id.clone());
         let (played, done) = {
             let shown = self.shown.borrow();
@@ -527,7 +530,7 @@ impl Inner {
             let busy = [&worked, &played, &done];
             busy.iter().any(|one| one.as_ref() == Some(id))
                 || putting.contains(id)
-                || may_have(managers, id)
+                || may_have(&managers, id)
         };
         state.looks.retain(|id, (_, look)| {
             let stays = stays(id);
@@ -1478,7 +1481,7 @@ impl Inner {
             if state.job.as_ref().is_none_or(|job| job.number != number) {
                 drop(state);
                 // It was stopped, and only now nothing changes there any more.
-                self.drop_gone(&self.backend.managers().borrow().clone());
+                self.drop_gone();
                 return self.look_at(&id);
             }
             if let Ok(Done::Started) = ended {
@@ -1511,7 +1514,7 @@ impl Inner {
             });
         }
         // It may have gone while it was worked for.
-        self.drop_gone(&self.backend.managers().borrow().clone());
+        self.drop_gone();
         self.look_at(&id);
     }
 
@@ -1636,7 +1639,7 @@ impl Inner {
             }
         });
         // It may have gone while it was played on.
-        self.drop_gone(&self.backend.managers().borrow().clone());
+        self.drop_gone();
         if let Some(id) = id {
             self.look_at(&id);
         }
