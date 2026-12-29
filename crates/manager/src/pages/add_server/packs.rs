@@ -25,8 +25,8 @@ use mcsm_ui::{
 };
 
 use super::{
-    AddServerPage, LOADERS, NO_PICKER, caption, description, label, loader_choice, mode_row,
-    narrow, progress, row_of, supports_forge, value, warning, wide, wide_label,
+    AddServerPage, LOADERS, NO_PICKER, caption, description, first_line, label, loader_choice,
+    mode_row, narrow, of_chips, progress, row_of, supports_forge, value, warning, wide_label,
 };
 use crate::{
     app::{Look, Narrow, PackForm, Page, WAITS, Wanted, kinds_for, numbers},
@@ -774,6 +774,7 @@ impl AddServerPage {
             .child(back);
         div()
             .size_full()
+            .max_w(size::FORM_CARD)
             .min_h_0()
             .flex()
             .flex_col()
@@ -822,9 +823,8 @@ impl AddServerPage {
             .filter(|_| chosen.project().is_none())
             .and_then(|(pack, _)| pack.version.clone());
         let own = own.map(|version| {
-            let control = narrow()
-                .items_end()
-                .child(value("pack-version-of", version));
+            let shown = first_line().child(value("pack-version-of", version));
+            let control = narrow().child(shown);
             row_of(label("모드팩 버전", None), control)
         });
         let asked = pack.filter(|(_, asked)| *asked);
@@ -839,7 +839,7 @@ impl AddServerPage {
             let loaders = loader_choice("pack-loader", selected, move |ix, cx| {
                 to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
             });
-            row_of(wide_label("모드 로더"), wide().child(loaders))
+            row_of(wide_label("모드 로더"), of_chips().child(loaders))
         });
         let game = asked.map(|_| {
             let games = read.games();
@@ -907,8 +907,10 @@ impl AddServerPage {
             .collect();
         let selected = kind.and_then(|kind| kinds.iter().position(|k| *k == kind));
         let to = form.clone();
-        let chips = choice_chips("pack-kinds", chips, selected).name("종류");
-        let control = wide()
+        let chips = choice_chips("pack-kinds", chips, selected)
+            .at_start()
+            .name("종류");
+        let control = of_chips()
             .child(chips.on_select(move |ix, _, cx| {
                 to.update(cx, |form, cx| form.set_kind(kinds[ix], cx));
             }))

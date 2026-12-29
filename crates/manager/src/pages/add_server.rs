@@ -136,20 +136,11 @@ fn warns(id: &'static str, said: Option<impl Into<SharedString>>) -> Reveal<Shar
     .gap(size::FORM_GAP)
 }
 
-/// The same below what lies at the right.
-fn warns_right(id: &'static str, said: Option<impl Into<SharedString>>) -> Reveal<SharedString> {
-    let said = said.map(Into::into);
-    reveal(id, said, move |said, _, _| {
-        warning(id, said).flex().justify_end()
-    })
-    .gap(size::FORM_GAP)
-}
-
 /// What is told of the chosen kind.
 fn about_kind(id: &'static str, kind: Option<ServerKind>) -> Reveal<&'static str> {
     reveal(id, kind.map(description), move |said, window, cx| {
         let part = arriving(id, said, window, cx);
-        let said = caption(id, said).flex().justify_end();
+        let said = caption(id, said);
         said.risen(part, Pixels::ZERO)
     })
     .gap(size::FORM_GAP)
@@ -164,6 +155,12 @@ fn supports_forge(id: &'static str, kind: Option<ServerKind>) -> Reveal<()> {
         move |(), _, _| forge_support(id),
     )
     .gap(size::FORM_GAP)
+}
+
+/// The control of a line of chips, which stand from the left and level with
+/// their name.
+fn of_chips() -> Div {
+    wide().pt((size::CONTROL - size::CHOICE_CHIP) / 2.)
 }
 
 /// Which loader Arclight runs, `None` if that is not known.
@@ -182,6 +179,7 @@ pub(crate) fn loader_choice(
         })
         .collect();
     choice_chips(id, chips, selected)
+        .at_start()
         .name("모드 로더")
         .on_select(move |ix, _, cx| choose(ix, cx))
 }
@@ -396,8 +394,10 @@ impl AddServerPage {
             .collect();
         let selected = kind.and_then(|kind| KINDS.iter().position(|k| *k == kind));
         let to = self.form.clone();
-        let kinds = choice_chips("kinds", chips, selected).name("종류");
-        let control = wide().child(kinds.on_select(move |ix, _, cx| {
+        let kinds = choice_chips("kinds", chips, selected)
+            .at_start()
+            .name("종류");
+        let control = of_chips().child(kinds.on_select(move |ix, _, cx| {
             to.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
         }));
         let slow = kind == Some(ServerKind::Spigot) && existing.is_none();
@@ -407,8 +407,8 @@ impl AddServerPage {
         });
         let control = control
             .child(about_kind("kind-about", kind))
-            .child(warns_right("spigot", slow.then_some(SPIGOT_TAKES_LONG)))
-            .child(warns_right("kind-mark", mark))
+            .child(warns("spigot", slow.then_some(SPIGOT_TAKES_LONG)))
+            .child(warns("kind-mark", mark))
             .child(supports_forge("forge", kind));
         row_of(wide_label("종류"), control)
     }
@@ -428,9 +428,9 @@ impl AddServerPage {
             to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
         });
         let missing = selected.is_none().then_some(LOADER_MISSING);
-        let control = wide()
+        let control = of_chips()
             .child(loaders)
-            .child(warns_right("loader-mark", missing));
+            .child(warns("loader-mark", missing));
         row_of(wide_label("모드 로더"), control)
     }
 
@@ -531,6 +531,7 @@ impl AddServerPage {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .min_h(size::CONTROL)
                     .gap(size::FORM_GAP)
                     .child(summary.flex_1().min_w_0())
                     .when(has_builds, |this| {
@@ -699,7 +700,6 @@ impl AddServerPage {
                 div()
                     .flex()
                     .items_center()
-                    .justify_end()
                     .gap(size::FORM_GAP)
                     .child(mono("parent", shown.unwrap_or_default()).truncate())
                     .child(
@@ -713,7 +713,7 @@ impl AddServerPage {
                             }),
                     ),
             )
-            .child(warns_right("parent-mark", self.parent_note(cx)));
+            .child(warns("parent-mark", self.parent_note(cx)));
         row_of(wide_label("만들 폴더"), control)
     }
 
@@ -880,7 +880,6 @@ impl AddServerPage {
             div()
                 .flex()
                 .items_center()
-                .justify_end()
                 .gap(size::FORM_GAP)
                 .children(chosen.map(|dir| mono("folder", dir).truncate()))
                 .child(
@@ -904,16 +903,16 @@ impl AddServerPage {
     ) {
         let read_only = |name: &'static str, id: &'static str| {
             move |_: &Self, text_: String, _: &mut Context<Self>| {
-                let shown = wide().items_end().child(value(id, text_));
+                let shown = wide().child(first_line().child(value(id, text_)));
                 Some(row_of(wide_label(name), shown))
             }
         };
-        // What is run is shown as it is, however long, ending at the right like
-        // the others.
+        // What is run is shown as it is, however long.
         let as_is = |name: &'static str, id: &'static str| {
             move |_: &Self, text_: String, _: &mut Context<Self>| {
-                let shown = mono(id, text_).max_w_full().text_right();
-                Some(row_of(wide_label(name), wide().items_end().child(shown)))
+                let shown = mono(id, text_).max_w_full();
+                let shown = wide().child(first_line().child(shown));
+                Some(row_of(wide_label(name), shown))
             }
         };
         // The folder can come from someone else, and these are run. They come
@@ -1313,6 +1312,7 @@ impl AddServerPage {
         let card = with_scrollbar(card, "add-form-bar", &self.scroll, Pixels::ZERO);
         div()
             .size_full()
+            .max_w(size::FORM_CARD)
             .min_h_0()
             .flex()
             .flex_col()
@@ -1366,7 +1366,6 @@ fn mode_row(model: &Entity<AppModel>, form: &Entity<AddForm>, cx: &App) -> Div {
 pub(crate) fn forge_support(id: &'static str) -> Div {
     div()
         .flex()
-        .justify_end()
         .child(link(id, "Forge 후원하기").on_click(|_, _, cx| cx.open_url(FORGE_SUPPORT)))
 }
 
@@ -1375,32 +1374,59 @@ fn row() -> Div {
     div()
         .flex_none()
         .flex()
-        .items_center()
-        .gap(size::FORM_ROW_GAP)
+        .flex_col()
+        .justify_center()
         .min_h(size::FORM_ROW)
         .py(size::FORM_ROW_PAD)
 }
 
+/// A line of a name and what is beside it, the name level with the first line
+/// of that.
 fn row_of(label: Div, control: Div) -> Div {
-    row().child(label).child(control)
+    row().child(
+        div()
+            .flex()
+            .items_start()
+            .gap(size::FORM_ROW_GAP)
+            .child(label)
+            .child(control),
+    )
+}
+
+/// The name of a line, as high as a field.
+fn name_box(name: &'static str) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("label-{name}")))
+        .test_support()
+        .h(size::CONTROL)
+        .flex()
+        .items_center()
+        .text(text::LABEL)
+        .child(name)
+}
+
+/// A control whose first line is as high as a field, also if what is in it is
+/// lower.
+fn first_line() -> Div {
+    div()
+        .min_h(size::CONTROL)
+        .flex()
+        .flex_col()
+        .justify_center()
 }
 
 /// The name of a line and what is said about it.
 fn label(name: &'static str, note: Option<(&'static str, String)>) -> Div {
     div()
-        .flex_1()
-        .min_w_0()
-        .child(div().text(text::LABEL).child(name))
+        .w(size::FORM_LABEL)
+        .flex_none()
+        .child(name_box(name))
         .children(note.map(|(id, note)| caption(id, note)))
 }
 
 /// The name of a line whose control takes the rest of it.
 fn wide_label(name: &'static str) -> Div {
-    div()
-        .w(size::FORM_LABEL)
-        .flex_none()
-        .text(text::LABEL)
-        .child(name)
+    div().w(size::FORM_LABEL).flex_none().child(name_box(name))
 }
 
 fn narrow() -> Div {

@@ -479,6 +479,9 @@ pub mod size {
 
     /// A card of settings for something new: one line each, the name on the
     /// left and the control on the right.
+    /// The widest the form of the server to be added is: farther apart, a name
+    /// and its field are not seen together.
+    pub const FORM_CARD: Pixels = px(720.);
     pub const FORM_PAD_X: Pixels = px(18.);
     pub const FORM_PAD_Y: Pixels = px(8.);
     pub const FORM_ROW: Pixels = px(60.);

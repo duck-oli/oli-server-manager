@@ -2292,22 +2292,23 @@ fn what_a_saved_folder_runs_is_in_rows_like_the_others(cx: &mut TestAppContext) 
     run.add_folder(cx, OLD);
     let card = bounds(&run, cx, "add-form");
     let right = card.right() - sizes::FORM_PAD_X;
-    let values = card.left() + sizes::FORM_PAD_X + sizes::FORM_LABEL;
+    let values = card.left() + sizes::FORM_PAD_X + sizes::FORM_LABEL + sizes::FORM_ROW_GAP;
     let name = bounds(&run, cx, "saved-name");
     let launch_ = bounds(&run, cx, "saved-launch");
     let options = bounds(&run, cx, "saved-options");
     let path = bounds(&run, cx, "saved-path");
 
-    for (what, at) in [("launch", launch_), ("options", options), ("path", path)] {
-        assert_eq!(at.right(), right, "{what} is at the right");
-        assert!(at.left() >= values, "{what} is beside its name: {at:?}");
+    // Every value begins beside its name, and none reaches out of the card.
+    let shown = [
+        ("name", name),
+        ("launch", launch_),
+        ("options", options),
+        ("path", path),
+    ];
+    for (what, at) in shown {
+        assert_eq!(at.left(), values, "{what} is beside its name: {at:?}");
+        assert!(at.right() <= right, "{what}: {at:?}");
     }
-    // A short value hugs the right edge, as the name of the server does.
-    assert_eq!(name.right(), right);
-    assert!(
-        launch_.left() > values + sizes::FORM_ROW_GAP * 4.,
-        "{launch_:?}"
-    );
     // A long one wraps.
     assert!(options.size.height > px(30.), "{options:?}");
     // One line each, at the top.
@@ -2729,4 +2730,28 @@ fn the_way_to_another_folder_stands_beside_what_is_wrong_with_it(cx: &mut TestAp
     assert!(!run.has(cx, "만들 폴더 바꾸기"), "더 보기 stays closed");
     run.make(cx);
     assert_eq!(run.installs()[0].parent_dir, Some(PathBuf::from(r"D:\mc")));
+}
+
+#[gpui_kit::test]
+fn name_and_field_of_a_new_server_stand_together(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    let at = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds())
+    };
+    let card = at(cx, "add-form");
+    assert!(card.size.width <= sizes::FORM_CARD, "{card:?}");
+    assert_eq!(card.left(), at(cx, "mode").left());
+    // The button that makes the server ends where the card does.
+    assert_eq!(at(cx, "create").right(), card.right());
+    for (name, field) in [("label-버전", "버전"), ("label-이름", "이름")] {
+        let label = at(cx, name);
+        let field = run.step(cx, |window, _| window.find_by_label(field).bounds());
+        // What is typed in begins at the inner edge of its field.
+        let apart = field.left() - label.right();
+        let near = sizes::FORM_ROW_GAP..=sizes::FORM_ROW_GAP + px(12.);
+        assert!(near.contains(&apart), "{name}: {apart:?}");
+        // Level with the first line of what is beside it, not with all of it.
+        assert_eq!(label.center().y, field.center().y, "{name}");
+    }
 }

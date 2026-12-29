@@ -95,6 +95,7 @@ fn failed_card(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Option<
     Some(
         card()
             .flex_none()
+            .max_w(size::FORM_CARD)
             .flex()
             .items_center()
             .justify_between()
@@ -187,6 +188,7 @@ pub(super) fn view(
     };
     let mut body = card()
         .flex_none()
+        .max_w(size::FORM_CARD)
         .flex()
         .flex_col()
         .gap(size::DIALOG_GAP)
