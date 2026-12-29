@@ -21,7 +21,7 @@ use mcsm_ui::{
     fields::InputEvent,
     focus_mark, icon, reveal, reveal_drawn, segmented, select, text_input,
     tokens::{StyledText as _, color, radius, size, text},
-    with_scrollbar,
+    usable, with_scrollbar,
 };
 
 use super::{
@@ -682,8 +682,8 @@ impl AddServerPage {
                     .child(said),
             );
 
-        let rows = self.pack_rows(form, cx);
         let can = read.request().is_some();
+        let rows = self.pack_rows(form, window, cx);
         let has_rows = rows.is_some();
         let came = arriving("pack-rows", has_rows, window, cx).min(arrived);
         let read = form.read(cx);
@@ -711,7 +711,7 @@ impl AddServerPage {
             .refused()
             .map(|why| format!("{} {}", why.what, why.fix));
         let waits = self.model.read(cx).asks_rights(&Wanted::PackServer);
-        let make = matches!(chosen.look, Look::Read(..)).then(|| {
+        let make = chosen.pack().is_some().then(|| {
             let form = form.clone();
             let model = self.model.clone();
             div()
@@ -782,14 +782,19 @@ impl AddServerPage {
     }
 
     /// The rows of the card: none until the pack is read.
-    fn pack_rows(&self, form: &Entity<PackForm>, cx: &Context<Self>) -> Option<Vec<AnyElement>> {
+    fn pack_rows(
+        &self,
+        form: &Entity<PackForm>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<AnyElement>> {
         let view = self.packs.as_ref()?;
         let read = form.read(cx);
         let chosen = read.chosen()?;
-        let pack = match &chosen.look {
-            Look::Read(pack, asked) => Some((pack, *asked)),
-            _ => None,
-        };
+        let pack = chosen.pack();
+        // What it is for is read anew with another version, so nothing of it is
+        // chosen meanwhile.
+        let known = matches!(chosen.look, Look::Read(..));
         // The version can be chosen also while another is read.
         let version = (!chosen.versions.is_empty()).then(|| {
             let options = labels(&chosen.versions);
@@ -864,14 +869,20 @@ impl AddServerPage {
             let control = memory_control(view.memory.as_ref(), read.memory(), total, None);
             row_of(label("메모리", note), control)
         });
-        // While another version is read, there is nothing to draw these with.
         let row = |id, row| reveal_drawn(id, row).into_any_element();
+        let (kind, game) = (row("pack-kind-row", kind), row("pack-game-row", game));
+        let mut of_pack = |id: &'static str, row: AnyElement| {
+            usable(id, known, row, window, cx).into_any_element()
+        };
+        let kind = of_pack("pack-kind", kind);
+        let loader = of_pack("pack-loader-of", loader.into_any_element());
+        let game = of_pack("pack-game", game);
         Some(vec![
             row("pack-version-row", version),
             row("pack-own-row", own),
-            row("pack-kind-row", kind),
-            loader.into_any_element(),
-            row("pack-game-row", game),
+            kind,
+            loader,
+            game,
             row("pack-name-row", name),
             row("pack-memory-row", memory),
         ])

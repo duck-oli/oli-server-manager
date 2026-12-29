@@ -1628,3 +1628,30 @@ fn an_answer_of_an_earlier_question_does_not_count_for_a_new_one(cx: &mut TestAp
         assert_eq!(run.backend.pack_updates().len(), 2);
     }
 }
+
+#[gpui_kit::test]
+fn the_rows_of_a_pack_stay_while_another_version_of_it_is_read(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.hold_pack_looks();
+    let run = finding(cx, backend);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.click(cx, "Cobblemon 고르기");
+    run.backend.release_pack_look(0);
+    cx.run_until_parked();
+    run.wait(cx, Duration::from_millis(300));
+    let form =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("pack-form").bounds());
+    let stands = form(cx);
+    run.choose(cx, "모드팩 버전", "1.8.3");
+    for _ in 0..4 {
+        run.wait(cx, Duration::from_millis(50));
+        assert_eq!(form(cx), stands);
+    }
+    assert!(run.shows(cx, "모드팩 파일을 읽는 중"));
+    assert_eq!(run.value(cx, "이름"), "Cobblemon");
+    assert!(run.disabled(cx, "서버 만들기"), "not known yet what of");
+    run.backend.release_pack_look(1);
+    cx.run_until_parked();
+    assert_eq!(form(cx), stands);
+    assert!(!run.disabled(cx, "서버 만들기"));
+}

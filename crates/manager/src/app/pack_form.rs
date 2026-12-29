@@ -47,6 +47,9 @@ pub(crate) struct Chosen {
     /// Which of them is chosen.
     pub(crate) version: Option<usize>,
     pub(crate) look: Look,
+    /// What the version before was, while another one is read: the form keeps
+    /// its rows until then.
+    before: Option<(Box<Pack>, bool)>,
     /// `None` until the user typed one: then the pack's own name.
     name: Option<String>,
     memory: Option<u32>,
@@ -60,6 +63,15 @@ impl Chosen {
     /// `None` for a file of the user's own.
     pub(crate) fn project(&self) -> Option<&str> {
         self.project.as_deref()
+    }
+
+    /// The pack that the rows of the form are about, as in [`Look::Read`].
+    pub(crate) fn pack(&self) -> Option<(&Pack, bool)> {
+        match (&self.look, &self.before) {
+            (Look::Read(pack, asked), _) => Some((pack, *asked)),
+            (Look::Looking, Some((pack, asked))) => Some((pack, *asked)),
+            _ => None,
+        }
     }
 }
 
@@ -312,6 +324,7 @@ impl PackForm {
             versions: Vec::new(),
             version: None,
             look: Look::Looking,
+            before: None,
             name: None,
             memory: None,
             kind: None,
@@ -370,7 +383,9 @@ impl PackForm {
         };
         let version = version.clone();
         chosen.version = Some(at);
-        chosen.look = Look::Looking;
+        if let Look::Read(pack, asked) = std::mem::replace(&mut chosen.look, Look::Looking) {
+            chosen.before = Some((pack, asked));
+        }
         self.asked += 1;
         self.look(Source::Modrinth { project, version }, cx);
     }
@@ -404,6 +419,7 @@ impl PackForm {
         let Some(chosen) = &mut self.chosen else {
             return;
         };
+        chosen.before = None;
         chosen.look = match found {
             Ok(Read::Pack(pack)) => Look::Read(Box::new(pack), false),
             Ok(Read::AskKind(pack)) => {
@@ -472,10 +488,9 @@ impl PackForm {
     /// The kind of the server that would be made.
     pub(crate) fn kind(&self) -> Option<ServerKind> {
         let chosen = self.chosen.as_ref()?;
-        match &chosen.look {
-            Look::Read(pack, false) => Some(pack.kind),
-            Look::Read(_, true) => chosen.kind,
-            _ => None,
+        match chosen.pack()? {
+            (pack, false) => Some(pack.kind),
+            (_, true) => chosen.kind,
         }
     }
 
@@ -535,9 +550,7 @@ impl PackForm {
     pub(crate) fn memory(&self) -> Option<u32> {
         let chosen = self.chosen.as_ref()?;
         let total = self.memory_total?;
-        let Look::Read(pack, _) = &chosen.look else {
-            return None;
-        };
+        let (pack, _) = chosen.pack()?;
         let proposed = || {
             let kind = self.kind().unwrap_or(ServerKind::Fabric);
             let half = total / 2 / MEMORY_STEP * MEMORY_STEP;
