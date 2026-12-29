@@ -1453,3 +1453,61 @@ async fn the_settings_of_a_plugin_and_of_a_mod_are_found() {
     assert_eq!(found["bare.jar"], None);
     assert_eq!(found["a.zip"], None);
 }
+
+/// Writes down what waits for the next start, as the app does.
+fn waits(world: &World, steps: Value) {
+    let next = json!({ "schema": 1, "change": "c", "steps": steps });
+    let file = world.record().with_file_name(format!("{ID}.next.json"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, next.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn who_needs_another_is_told_as_it_will_be_once_all_that_waits_is_done() {
+    let (needs, needed) = (fabric_mod("Needs", "1"), fabric_mod("Needed", "1"));
+    let mut of_needs = version("proj1", "v1", "1", "release", 1);
+    of_needs["loaders"] = json!(["fabric"]);
+    of_needs["dependencies"] =
+        json!([{ "project_id": "proj2", "version_id": null, "dependency_type": "required" }]);
+    let mut of_needed = version("proj2", "v2", "1", "release", 1);
+    of_needed["loaders"] = json!(["fabric"]);
+    let known = Known {
+        files: [(hex(&needs), of_needs), (hex(&needed), of_needed)].into(),
+        projects: vec![
+            project("proj1", "needs", "Needs", &[]),
+            project("proj2", "needed", "Needed", &[]),
+        ],
+        ..Known::default()
+    };
+    let (_server, address) = modrinth(known).await;
+
+    // One that waits to be turned off needs it no more.
+    let world = World::new(ServerKind::Fabric, &address);
+    world.put("mods/needs.jar", &needs);
+    world.put("mods/needed.jar", &needed);
+    world.contents.recognise(ID).await.unwrap();
+    let was = json!({ "path": "mods/needs.jar", "sha512": hex(&needs) });
+    let off = json!({ "path": "mods/needs.jar.disabled", "sha512": hex(&needs) });
+    waits(
+        &world,
+        json!([{ "kind": "mod", "title": "Needs", "was": was, "then": off }]),
+    );
+    let items = world.list(Kind::Mod).await;
+    assert!(named(&items, "needed.jar").needed_by.is_empty());
+
+    // One that waits to be put in does.
+    let world = World::new(ServerKind::Fabric, &address);
+    world.put("mods/needed.jar", &needed);
+    world.contents.recognise(ID).await.unwrap();
+    let mut new = json!({ "path": "mods/needs.jar", "sha512": hex(&needs) });
+    new["known"] = json!({
+        "size": 0, "modified": 0, "sha512": hex(&needs), "project": "proj1",
+        "needs": [{ "project": "proj2", "version": null, "how": "required" }],
+    });
+    waits(
+        &world,
+        json!([{ "kind": "mod", "title": "Needs", "was": null, "then": new }]),
+    );
+    let items = world.list(Kind::Mod).await;
+    assert_eq!(named(&items, "needed.jar").needed_by, ["Needs"]);
+}

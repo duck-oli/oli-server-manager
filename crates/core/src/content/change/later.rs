@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::{FoundIn, Step, is_off, key};
 use crate::content::list;
 use crate::content::modrinth::How;
-use crate::content::{Contents, Held, Known, lock};
+use crate::content::{Contents, Held, Kind, Known, lock};
 use crate::model::Server;
 
 /// One file or folder of a server, as it is or as it will be.
@@ -19,6 +19,8 @@ pub(in crate::content) struct There {
     pub(in crate::content) on: bool,
     /// What is noted of it.
     pub(in crate::content) known: Option<Known>,
+    /// By which the user knows it.
+    pub(in crate::content) name: String,
 }
 
 impl There {
@@ -47,14 +49,45 @@ pub(in crate::content) fn after<'a>(
         // The same bytes are the same file, whose name alone changes.
         let is_same = was.is_some_and(|was| was.sha512 == then.sha512);
         let noted = then.known.as_deref().cloned();
-        let known = match is_same {
-            true => had.and_then(|had| had.known).or(noted),
-            false => noted,
+        let (known, name) = match had.filter(|_| is_same) {
+            Some(had) => (had.known.or(noted), had.name),
+            None => (noted, step.title.clone()),
         };
         let on = !is_off(&then.path);
-        there.insert(place.clone(), There { place, on, known });
+        let one = There {
+            place: place.clone(),
+            on,
+            known,
+            name,
+        };
+        there.insert(place, one);
     }
     there.into_values().collect()
+}
+
+/// What one step that waits makes of the server.
+pub(in crate::content) struct Coming {
+    pub(in crate::content) kind: Kind,
+    /// Where what it is about is now; none of what comes where nothing is.
+    pub(in crate::content) was: Option<String>,
+    /// Whether it will be on; none if it goes.
+    pub(in crate::content) on: Option<bool>,
+    /// Another file comes: what is noted of that one, if anything.
+    pub(in crate::content) other: Option<Option<Known>>,
+}
+
+pub(in crate::content) fn coming_of<'a>(steps: &'a [Step]) -> impl Iterator<Item = Coming> + 'a {
+    steps.iter().map(|step| {
+        let was = step.was.as_ref();
+        let then = step.then.as_ref();
+        let other = then.filter(|then| was.is_none_or(|was| was.sha512 != then.sha512));
+        Coming {
+            kind: step.kind,
+            was: was.map(|was| key(&was.path)),
+            on: then.map(|then| !is_off(&then.path)),
+            other: other.map(|then| then.known.as_deref().cloned()),
+        }
+    })
 }
 
 /// The projects that one of which this is known does not work without.
@@ -98,6 +131,7 @@ impl Contents {
             place: key(&entry.path),
             on: entry.on,
             known: list::known(record, entry).cloned(),
+            name: entry.name_on().to_string(),
         });
         there.collect()
     }

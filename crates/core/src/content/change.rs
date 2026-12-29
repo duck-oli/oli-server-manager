@@ -734,6 +734,14 @@ impl Contents {
             .collect()
     }
 
+    /// The steps that wait, not those that are only to be noted.
+    pub(super) fn waiting_steps(&self, id: &str) -> Vec<Step> {
+        let held = self.held(id);
+        let next = self.read_next(id, &held);
+        let next = next.filter(|next| next.noting.is_none());
+        next.map_or_else(Vec::new, |next| next.steps)
+    }
+
     /// The projects of what waits to be put in of this kind.
     pub(super) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
         let held = self.held(id);

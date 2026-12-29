@@ -10,6 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::time::Instant;
 
+use super::change::{key, later};
 use super::list::{Look, NEWEST_FOR, fit_of, known, takes, within};
 use super::modrinth::{Channel, How, Need, Project, Version};
 use super::{Contents, Fit, Held, Item, ItemId, Kind, Known, Wait, Waiting, lock};
@@ -90,10 +91,15 @@ pub fn best(versions: &[Version], betas: bool) -> Option<&Version> {
         .or_else(|| newest(&|_| true))
 }
 
+/// The projects of what waits to be put in, and as which kind.
+type Comes = HashSet<(String, Kind)>;
+
 /// One that is in the server already.
 struct Here {
     item: Item,
     kind: Kind,
+    /// Where its file is now, as Windows compares it.
+    place: String,
     /// What is noted of the file.
     known: Option<Known>,
 }
@@ -287,7 +293,9 @@ impl Contents {
             };
             let over = there.map(|there| there.item.at.clone());
             let put = Put::of(kind, fitting.swap_remove(chosen), listed, over);
-            self.with_needs(&look.server, &here, vec![put], 1).await
+            let (here, coming) = self.as_it_will_be(id, here);
+            self.with_needs(&look.server, &here, &coming, vec![put], 1)
+                .await
         })
         .await
     }
@@ -386,7 +394,8 @@ impl Contents {
                     }
                 })
                 .collect();
-            self.with_needs(&look.server, &here, puts, 0).await
+            let (here, coming) = self.as_it_will_be(id, here);
+            self.with_needs(&look.server, &here, &coming, puts, 0).await
         })
         .await
     }
@@ -433,9 +442,11 @@ impl Contents {
                 here.extend(items.into_iter().map(|item| {
                     let of = entries.iter().find(|entry| entry.at == item.at.as_str());
                     let known = of.and_then(|entry| known(record, entry)).cloned();
+                    let place = of.map_or_else(String::new, |entry| key(&entry.path));
                     Here {
                         item,
                         kind: *kind,
+                        place,
                         known,
                     }
                 }));
@@ -443,6 +454,35 @@ impl Contents {
             (look, here)
         })
         .await
+    }
+
+    /// What is there as it will be once all that waits is done, and the
+    /// projects of what comes where nothing is. What is to be taken out is
+    /// taken for off: needed, it is turned on, which keeps it.
+    fn as_it_will_be(&self, id: &str, mut here: Vec<Here>) -> (Vec<Here>, Comes) {
+        let mut comes = Comes::new();
+        let steps = self.waiting_steps(id);
+        for step in later::coming_of(&steps) {
+            let there = step.was.as_ref().and_then(|was| {
+                let found = here.iter_mut().find(|here| here.place == *was);
+                found
+            });
+            match there {
+                Some(there) => {
+                    there.item.on = step.on == Some(true);
+                    if let Some(other) = step.other {
+                        there.known = other;
+                    }
+                }
+                None => {
+                    let known = step.other.flatten().filter(|_| step.on == Some(true));
+                    if let Some(project) = known.and_then(|known| known.project) {
+                        comes.insert((project, step.kind));
+                    }
+                }
+            }
+        }
+        (here, comes)
     }
 
     /// The projects of these ids that Modrinth lists, by id.
@@ -460,6 +500,7 @@ impl Contents {
         &self,
         server: &Server,
         here: &[Here],
+        comes: &Comes,
         mut puts: Vec<Put>,
         mut taken: usize,
     ) -> Result<Choice> {
@@ -501,6 +542,8 @@ impl Contents {
                     };
                     let there = match of_project(here, &puts, project, &[kind]) {
                         Some(at) => Some(at),
+                        // It is on its way already.
+                        None if comes.contains(&(project.clone(), kind)) => continue,
                         None => {
                             let key = (project.clone(), kind);
                             if let Some(&place) = places.get(&key) {

@@ -632,11 +632,7 @@ impl ContentPage {
             self.change(vec![Edit::On(at)], Said::Nothing, window, cx);
             return;
         }
-        // What is off and only waits to be turned on loses nothing by this.
-        let reasons = match item.on {
-            true => text::reasons(item),
-            false => Vec::new(),
-        };
+        let reasons = text::reasons(item);
         let title = format!("{}{} 끌까요?", item.name, object(&item.name));
         self.ask(
             title,
@@ -654,7 +650,8 @@ impl ContentPage {
         let Some(item) = self.item(&at, cx) else {
             return;
         };
-        let reasons = match item.on {
+        // Also one that is off and waits to be turned on can be needed.
+        let reasons = match item.on || wished_on(item) {
             true => text::reasons(item),
             false => Vec::new(),
         };

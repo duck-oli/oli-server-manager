@@ -476,6 +476,22 @@ fn what_another_needs_is_asked_about_before_it_is_turned_off(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn one_that_waits_to_be_turned_on_and_is_needed_is_asked_about(cx: &mut TestAppContext) {
+    let mut library = own("plugins/lib.jar", "Lib");
+    library.on = false;
+    library.needed_by = vec!["Needy".to_string()];
+    let backend = DemoBackend::content_mockup();
+    backend.set_content(OAK, vec![(Kind::Plugin, library)]);
+    let run = shown(cx, backend);
+    // It waits to be turned on, and is turned off again.
+    run.click(cx, "Lib 켜기");
+    assert!(!run.shows(cx, "Needy에 필요합니다."));
+    run.click(cx, "Lib 켜기");
+    assert!(run.shows(cx, "Needy에 필요합니다."));
+    assert_eq!(run.changes(), [["on Lib"]]);
+}
+
+#[gpui_kit::test]
 fn both_reasons_to_ask_stand_in_one_question(cx: &mut TestAppContext) {
     let backend = DemoBackend::content_mockup();
     let mut terrain = own("plugins/terrain.jar", "지형");

@@ -14,8 +14,10 @@ use futures_util::StreamExt;
 use sha2::Digest;
 use tokio::time::Instant;
 
+use super::change::Step;
+use super::change::later::{self, There};
 use super::facts::{Facts, facts_of, facts_of_folder};
-use super::modrinth::{Channel, HASHES, How, IDS, Page, Project, Query, Version};
+use super::modrinth::{Channel, HASHES, How, IDS, Need, Page, Project, Query, Version};
 use super::{
     Contents, Fit, From, Held, Item, ItemId, Kind, Known, Newer, Offer, Record, Sha512, Wait, fit,
     lock, tab, tabs,
@@ -291,7 +293,7 @@ impl Contents {
         for (item, entry) in items.iter_mut().zip(entries) {
             item.waiting = waiting.get(&super::change::key(&entry.path)).cloned();
         }
-        name_needs(&mut items, entries, &record);
+        name_needs(&mut items, entries, &record, &self.waiting_steps(id));
         items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.at.clone()));
 
         self.keep_counts(held, server.config.kind);
@@ -902,29 +904,28 @@ fn item(
     }
 }
 
-/// Fills in, for each item, the names of those that are on and need it. `items`
-/// and `entries` are of the same files.
-fn name_needs(items: &mut [Item], entries: &[Entry], record: &Record) {
-    let known: HashMap<&str, &Known> = entries
-        .iter()
-        .filter_map(|entry| Some((entry.at.as_str(), known(record, entry)?)))
+/// Fills in, for each item, the names of those that need it and are on once
+/// all that waits is done. `items` and `entries` are of the same files.
+fn name_needs(items: &mut [Item], entries: &[Entry], record: &Record, waits: &[Step]) {
+    let known: Vec<Option<&Known>> = entries.iter().map(|entry| known(record, entry)).collect();
+    let now = items.iter().zip(entries).zip(&known);
+    let now: Vec<There> = now
+        .map(|((item, entry), known)| There {
+            place: super::change::key(&entry.path),
+            on: item.on,
+            known: known.cloned(),
+            name: item.name.clone(),
+        })
         .collect();
     let mut needed: Vec<Vec<String>> = vec![Vec::new(); items.len()];
-    for needing in items.iter().filter(|item| item.on) {
-        let Some(of) = known.get(needing.at.as_str()) else {
+    for needing in later::after(&now, waits).iter().filter(|one| one.on) {
+        let Some(of) = &needing.known else {
             continue;
         };
         for need in of.needs.iter().filter(|need| need.how == How::Required) {
-            for (needed, item) in needed.iter_mut().zip(items.iter()) {
-                let Some(other) = known.get(item.at.as_str()) else {
-                    continue;
-                };
-                let meant = match &need.project {
-                    Some(project) => other.project.as_ref() == Some(project),
-                    None => need.version.is_some() && other.version == need.version,
-                };
-                // Another file of the same project is it, not one that needs it.
-                if meant && other.project != of.project && !needed.contains(&needing.name) {
+            for (needed, other) in needed.iter_mut().zip(&known) {
+                let meant = other.is_some_and(|other| is_meant(need, of, other));
+                if meant && !needed.contains(&needing.name) {
                     needed.push(needing.name.clone());
                 }
             }
@@ -934,6 +935,16 @@ fn name_needs(items: &mut [Item], entries: &[Entry], record: &Record) {
         names.sort_by_cached_key(|name| name.to_lowercase());
         item.needed_by = names;
     }
+}
+
+/// Whether `other` is what `need` of the one noted as `of` means.
+fn is_meant(need: &Need, of: &Known, other: &Known) -> bool {
+    let meant = match &need.project {
+        Some(project) => other.project.as_ref() == Some(project),
+        None => need.version.is_some() && other.version == need.version,
+    };
+    // Another file of the same project is it, not one that needs it.
+    meant && other.project != of.project
 }
 
 /// What the file says of itself, read again only when it changed.
