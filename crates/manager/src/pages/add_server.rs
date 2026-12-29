@@ -74,6 +74,15 @@ const FOLDER_CHANGED: &str = "그 사이에 폴더가 바뀌어 다시 살펴봤
 const NO_PICKER: &str = "고르는 창을 열지 못했습니다. 다시 눌러 보세요.";
 const OLD_JAVA_8: &str =
     "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
+
+/// What is said of a Java of this PC that is too old for the server.
+fn said_too_old((has, needs): (u32, u32)) -> String {
+    format!(
+        "Java {has}입니다. 이 버전에는 Java {needs}{} 필요합니다",
+        subject(needs)
+    )
+}
+
 /// A list that is older says when it was read.
 const OLD_LIST: Duration = Duration::from_secs(24 * 3600);
 /// Not fewer than the rows the form can have.
@@ -686,16 +695,7 @@ impl AddServerPage {
             JavaChoice::Custom { path } => Some(path.display().to_string()),
             _ => None,
         };
-        let too_old = java
-            .major
-            .zip(needed)
-            .filter(|(has, needs)| custom.is_some() && has < needs)
-            .map(|(has, needs)| {
-                format!(
-                    "Java {has}입니다. 이 버전에는 Java {needs}{} 필요합니다",
-                    subject(needs)
-                )
-            });
+        let too_old = form.java_too_old().map(said_too_old);
         let error = form.java_error().cloned();
         let checking = form.java_checking();
 
@@ -879,6 +879,9 @@ impl AddServerPage {
             notes.push(warning("folder-changed", FOLDER_CHANGED));
         }
         notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
+        // It keeps the button off, also while the row that says so is away.
+        let away = form.java_too_old().filter(|_| !self.more && with_more);
+        notes.extend(away.map(|too_old| warning("java-too-old", said_too_old(too_old))));
         // What kept the last press from doing anything.
         notes.extend(form.refused(form.mode).map(|why| {
             let said = format!("{} {}", why.what, why.fix);

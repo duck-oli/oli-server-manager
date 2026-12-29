@@ -651,13 +651,56 @@ fn a_java_of_this_pc_can_be_chosen(cx: &mut TestAppContext) {
     // The version asks for more than this one is.
     assert!(run.shows(cx, "Java 17입니다. 이 버전에는 Java 25가 필요합니다"));
     run.type_into(cx, "이름", "겨울 서버");
+    assert!(run.disabled(cx, "서버 만들기"));
+
+    // One that will do.
+    run.backend.set_java_major(Some(25));
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk25\bin\java.exe")]));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "필요합니다"));
     run.make(cx);
     assert_eq!(
         run.installs()[0].java,
         JavaChoice::Custom {
-            path: PathBuf::from(r"C:\jdk17\bin\java.exe")
+            path: PathBuf::from(r"C:\jdk25\bin\java.exe")
         }
     );
+}
+
+/// What keeps the button off is said also while the row of the Java is away.
+#[gpui_kit::test]
+fn a_java_that_is_too_old_is_said_beside_the_button_it_keeps_off(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_java_major(Some(17));
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk17\bin\java.exe")]));
+    cx.run_until_parked();
+    run.type_into(cx, "이름", "겨울 서버");
+
+    run.click(cx, "더 보기");
+
+    assert!(run.shows(cx, "Java 17입니다. 이 버전에는 Java 25가 필요합니다"));
+    assert!(run.disabled(cx, "서버 만들기"));
+}
+
+#[gpui_kit::test]
+fn a_folder_is_not_added_with_a_java_that_is_too_old_for_it(cx: &mut TestAppContext) {
+    let demo = with_folder(Folder::Server(found()));
+    demo.set_java_major(Some(16));
+    let run = launch(cx, demo);
+    run.add_folder(cx, OLD);
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk16\bin\java.exe")]));
+    cx.run_until_parked();
+
+    assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
+    assert!(run.disabled(cx, "이 폴더의 서버 추가"));
 }
 
 #[gpui_kit::test]
