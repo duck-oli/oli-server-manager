@@ -288,6 +288,14 @@ impl Slot {
         }
     }
 
+    /// Gives back what the server printed, unless it runs or is about to.
+    pub(super) fn release_console(&self) {
+        let phase = self.lock();
+        if matches!(*phase, Phase::Idle) {
+            self.console.release();
+        }
+    }
+
     /// Whether it has a process.
     pub(super) fn is_live(&self) -> bool {
         matches!(*self.lock(), Phase::Live(_))

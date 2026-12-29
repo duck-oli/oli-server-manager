@@ -680,9 +680,17 @@ impl Supervisor {
         }
     }
 
-    /// A server was removed from the list. What was read of it goes too.
+    /// A server was removed from the list. What was read of it goes too, and what
+    /// it printed: whoever follows its console is told that it is over. If it is
+    /// listed again, it begins with none.
+    ///
+    /// Its state and the count of its runs stay: they are followed by its id for
+    /// as long as the app runs, and a run of a server that is listed again is
+    /// told from the ones before by its number.
     pub fn removed(&self, id: &str) {
-        self.slot(id).meter.forget();
+        let slot = self.slot(id);
+        slot.meter.forget();
+        slot.release_console();
     }
 
     /// Removes a server from the list by `unlist`, which may also take its folder

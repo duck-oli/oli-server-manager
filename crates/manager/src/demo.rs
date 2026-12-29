@@ -285,6 +285,7 @@ struct Inner {
     // Layout
     layout: DemoLayout,
     overview_calls: Vec<String>,
+    console_calls: Vec<String>,
     /// The server the user was last said to see.
     seen: Option<String>,
     /// The server whose room the user was last said to see.
@@ -854,6 +855,17 @@ impl DemoBackend {
     /// Server ids passed to [`Backend::overview`], in call order.
     pub fn overview_calls(&self) -> Vec<String> {
         self.lock().overview_calls.clone()
+    }
+
+    /// Server ids passed to [`Backend::console`], in call order.
+    pub fn console_calls(&self) -> Vec<String> {
+        self.lock().console_calls.clone()
+    }
+
+    /// How many follow the console of this server.
+    pub fn console_listeners(&self, id: &str) -> usize {
+        let listeners = self.with_server_mut(id, |server| server.lines.receiver_count());
+        listeners.unwrap_or_default()
     }
 
     /// Which server the user was last said to see.
@@ -2604,6 +2616,7 @@ impl Backend for DemoBackend {
     }
 
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
+        self.lock().console_calls.push(id.to_string());
         self.with_server_mut(id, |server| {
             (server.console.clone(), server.lines.subscribe())
         })

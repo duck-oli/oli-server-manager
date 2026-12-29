@@ -1,7 +1,8 @@
 //! The players of the chosen server: a tab for each list and one for everyone,
 //! and in it a line for each. What changes them goes to the model, which sees
 //! it through. The lists are read anew every few seconds while the page is in
-//! front, and every answer is of the server it was asked about.
+//! front in a window that is seen, and every answer is of the server it was
+//! asked about.
 
 mod add;
 mod ban;
@@ -140,7 +141,8 @@ pub struct PeoplePage {
     reading: bool,
     /// Something changed while a reading was under way.
     again: bool,
-    /// Reads anew from time to time, while the page is in front.
+    /// Reads anew from time to time, while the page is in front and its window
+    /// is seen.
     ticking: Option<Task<()>>,
     /// What the model last counted of changes.
     seen_changes: u64,
@@ -230,6 +232,7 @@ impl PeoplePage {
                 (names, Some(std::mem::discriminant(&view.state)))
             });
         let changes = model.people_changes();
+        let seen = model.window_seen();
         // A way back goes with a new change, and with the server starting or
         // stopping.
         let is_past = self.toast.as_ref().is_some_and(|toast| {
@@ -261,16 +264,19 @@ impl PeoplePage {
             close_toast(toast.id, window, cx);
         }
 
-        let opened = front && (other || self.ticking.is_none());
+        // Nothing is read for a window that is minimized: it is read anew at
+        // once when it is back, as when the page is opened.
+        let read = front && seen;
+        let opened = read && (other || self.ticking.is_none());
         let is_new = there != self.seen_there || changes != self.seen_changes;
         self.seen_there = there;
         self.seen_changes = changes;
-        if !front {
+        if !read {
             self.ticking = None;
         } else if opened {
             self.ticking = Some(Self::tick(window, cx));
         }
-        if front && (opened || is_new) {
+        if read && (opened || is_new) {
             self.load(window, cx);
         }
 
@@ -336,16 +342,21 @@ impl PeoplePage {
                     page.cursor = first;
                 }
                 let was_at = page.cursor_place(cx);
-                page.read = Some(people);
-                if page.people().is_some() {
-                    page.keep_cursor_by(was_at, cx);
+                // Most readings find what was there: nothing is drawn for them.
+                let is_other = take(&mut page.read, people);
+                if is_other {
+                    if page.people().is_some() {
+                        page.keep_cursor_by(was_at, cx);
+                    }
+                    page.places.borrow_mut().clear();
                 }
-                page.places.borrow_mut().clear();
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
                 }
                 page.show_demo(window, cx);
-                cx.notify();
+                if is_other {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -841,6 +852,16 @@ impl PeoplePage {
     }
 }
 
+/// Takes over what was read of the people of a server. `false` if it is what
+/// was there before, which is no reason to draw the page anew.
+fn take(read: &mut Option<Result<People, Notice>>, now: Result<People, Notice>) -> bool {
+    if read.as_ref() == Some(&now) {
+        return false;
+    }
+    *read = Some(now);
+    true
+}
+
 impl Render for PeoplePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.server.is_none() {
@@ -865,5 +886,53 @@ impl Render for PeoplePage {
                     .child(self.list(window, cx)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(name: &str) -> Person {
+        Person {
+            name: name.to_string(),
+            uuid: None,
+            trusted: false,
+            online: false,
+            last: None,
+            op: None,
+            allowed: false,
+            ban: None,
+        }
+    }
+
+    fn people(names: &[&str]) -> People {
+        People {
+            persons: names.iter().map(|name| person(name)).collect(),
+            banned_ips: Vec::new(),
+            whitelist_on: Some(false),
+            online_mode: true,
+            unread: Vec::new(),
+        }
+    }
+
+    /// The page is read every few seconds, and told only of what is different.
+    #[test]
+    fn a_reading_that_finds_what_was_there_is_no_news() {
+        let mut read = None;
+        assert!(take(&mut read, Ok(people(&["Alice"]))), "the first one");
+        let told = (0..12)
+            .filter(|_| take(&mut read, Ok(people(&["Alice"]))))
+            .count();
+        assert_eq!(told, 0, "a minute of readings that find the same");
+        assert!(take(&mut read, Ok(people(&["Alice", "Bob"]))));
+        assert_eq!(read, Some(Ok(people(&["Alice", "Bob"]))));
+
+        let notice = Notice {
+            what: "a".to_string(),
+            fix: "b".to_string(),
+        };
+        assert!(take(&mut read, Err(notice.clone())));
+        assert!(!take(&mut read, Err(notice)));
     }
 }

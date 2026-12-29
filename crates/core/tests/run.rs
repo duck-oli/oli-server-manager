@@ -1931,6 +1931,48 @@ async fn console_keeps_5000_lines() {
     assert!(lines.windows(2).all(|two| two[0].seq + 1 == two[1].seq));
 }
 
+/// A server that is taken off the list gives back what it printed, also while
+/// someone still listens, and begins with nothing when it is listed again.
+#[tokio::test]
+async fn a_removed_server_gives_its_console_back() {
+    let world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    world.supervisor.send("a", "lines 3000").unwrap();
+    let last = world.line("a", "line 3000").await.seq;
+    world.supervisor.stop("a").await.unwrap();
+    world.until("a", |state| *state == RunState::Stopped).await;
+    let (lines, mut listener) = world.supervisor.console("a");
+    assert!(lines.len() > 3000);
+
+    world.supervisor.removed("a");
+    assert!(world.supervisor.console("a").0.is_empty());
+    // Who listened is told what waited, and then that it is over.
+    let over = async { while !matches!(listener.recv().await, Err(RecvError::Closed)) {} };
+    tokio::time::timeout(PATIENCE, over).await.unwrap();
+
+    // Listed again, it runs as before, and its lines are its own.
+    world.run("a").await;
+    world.supervisor.send("a", "lines 3").unwrap();
+    let again = world.line("a", "line 3").await.seq;
+    assert!(again > last, "the numbers go on");
+    let (lines, _) = world.supervisor.console("a");
+    assert!(lines.len() < 100 && !texts(&lines).contains(&"line 3000"));
+}
+
+/// One that runs keeps what it printed: it is not let go of.
+#[tokio::test]
+async fn a_running_server_keeps_its_console() {
+    let world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    world.supervisor.send("a", "lines 10").unwrap();
+    world.line("a", "line 10").await;
+    world.supervisor.removed("a");
+    let (lines, _) = world.supervisor.console("a");
+    assert!(texts(&lines).contains(&"line 10"));
+}
+
 /// What `Supervisor::console` tells a listener to do that was too slow.
 #[tokio::test]
 async fn a_listener_that_lagged_can_start_over() {

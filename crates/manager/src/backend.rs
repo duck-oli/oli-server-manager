@@ -1307,13 +1307,10 @@ async fn watch_folder(
     }
 }
 
-/// The folder of a listed server, also one that cannot be read.
+/// The folder of a listed server, also one that cannot be read. Asked of the
+/// list alone: the settings of no server are read for it.
 fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
-    store.servers().into_iter().find_map(|listed| match listed {
-        Listed::Ok(server) if server.config.id == id => Some(server.dir),
-        Listed::Broken { id: of, dir, .. } if of == id => Some(dir),
-        _ => None,
-    })
+    store.dir(id)
 }
 
 fn ctx_of(paths: &Paths) -> Result<CoreCtx> {

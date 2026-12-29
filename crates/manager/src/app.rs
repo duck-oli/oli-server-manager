@@ -46,7 +46,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui_kit::{
@@ -72,6 +72,7 @@ use tokio::sync::broadcast::{
     self,
     error::{RecvError, TryRecvError},
 };
+use tokio::sync::watch;
 
 use crate::{
     backend::{Backend, NoAddress, ServerChanges, ServerEntry},
@@ -96,6 +97,10 @@ const AWAKE_AGAIN: Duration = Duration::from_secs(60);
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
 const CONSOLE_LINES: usize = 5000;
+/// How often at most the lines that a server prints are taken over: a line is
+/// on the screen within this, and a server that prints without end has the
+/// window drawn no more often for it.
+const CONSOLE_PACE: Duration = Duration::from_millis(100);
 /// How long an answer to a command takes before the field says that it waits.
 const ANSWER_TAKES_LONG: Duration = Duration::from_millis(500);
 
@@ -243,6 +248,9 @@ pub struct ServerView {
     /// What there is to see of it. The usage, players and network are those of
     /// the run it has now, or else empty.
     pub overview: Overview,
+    /// The lines of its console while its overview is in front, see
+    /// [`AppModel::holds_console`]: the backend keeps them, and here is no
+    /// second copy of what nobody reads.
     pub console: VecDeque<ConsoleLine>,
     /// The number of that run, as the backend gave it with the state.
     run: Option<u64>,
@@ -327,6 +335,20 @@ fn forget_run_readings(overview: &mut Overview) {
     overview.usage = None;
     overview.players = Players::default();
     overview.net = NetState::Waiting;
+}
+
+/// Where the model has from what the chosen server uses.
+struct Readings {
+    id: String,
+    /// What the backend gave to read it from, once it has. Kept while no page
+    /// shows any of it, so that what there is then is there with the page that
+    /// does, before anything is asked for.
+    source: Option<watch::Receiver<Overview>>,
+    /// Whether what it tells is taken over: a page shows some of it, and the
+    /// window is not minimized.
+    taken: bool,
+    /// Asks the backend, and takes over what it tells from then on.
+    watch: Option<Task<()>>,
 }
 
 /// Adds the lines that wait behind `lines`. `false` if some were lost.
@@ -551,8 +573,11 @@ pub struct AppModel {
     /// Whether Windows was told to end the app.
     left: bool,
     window: Option<AnyWindowHandle>,
-    /// Watches what the chosen server uses, while a window shows it.
-    overview: Option<(String, Task<()>)>,
+    /// What the chosen server uses, while a window shows a page of it.
+    overview: Option<Readings>,
+    /// The server whose console is held, and what follows it while a window
+    /// shows it.
+    console: Option<(String, Option<Task<()>>)>,
     /// Watches running servers shown on the home page.
     home_overviews: HashMap<String, Task<()>>,
     /// Whether the window was closed to the notification area.
@@ -667,6 +692,7 @@ impl AppModel {
                 left: false,
                 window: None,
                 overview: None,
+                console: None,
                 home_overviews: HashMap::new(),
                 hidden: false,
                 minimized: false,
@@ -1600,6 +1626,7 @@ impl AppModel {
                     // The next window is not the minimized one.
                     self.minimized = false;
                     self.tell_what_is_seen();
+                    self.watch_console(cx);
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
@@ -1725,8 +1752,19 @@ impl AppModel {
 
     /// The window is minimized, or is seen again.
     pub(crate) fn window_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        let other = self.minimized != minimized;
         self.minimized = minimized;
         self.watch_overview(cx);
+        // A page that reads something from time to time goes by this.
+        if other {
+            cx.notify();
+        }
+    }
+
+    /// Whether a window shows the app: it is neither minimized nor in the
+    /// notification area. One behind another window counts as seen.
+    pub fn window_seen(&self) -> bool {
+        !self.hidden && !self.minimized
     }
 
     /// Opens the window, or brings it forward.
@@ -1866,10 +1904,11 @@ impl AppModel {
     }
 
     /// The app was started without a window, in the notification area.
-    pub fn started_hidden(&mut self, _: &mut Context<Self>) {
+    pub fn started_hidden(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
         self.overview = None;
         self.home_overviews.clear();
+        self.watch_console(cx);
     }
 
     /// Whether a download the close of the window waits for goes on.
@@ -2153,7 +2192,10 @@ impl AppModel {
     ) -> ServerItem {
         let mut states = self.backend.state(&id);
         let snapshot = states.borrow_and_update().clone();
-        let (lines, mut new_lines) = self.backend.console(&id);
+        // The lines that were held of it were of the entry before this one.
+        if self.holds_console(&id) {
+            self.console = None;
+        }
 
         let of = id.clone();
         let state_watch = cx.spawn(async move |this, cx| {
@@ -2161,33 +2203,6 @@ impl AppModel {
                 let snapshot = states.borrow_and_update().clone();
                 if this
                     .update(cx, |model, cx| model.apply_state(&of, snapshot, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        let (of, backend) = (id.clone(), self.backend.clone());
-        let console_watch = cx.spawn(async move |this, cx| {
-            loop {
-                // `None`: lines were lost, so all of them are read again.
-                let came = match new_lines.recv().await {
-                    Ok(line) => {
-                        let mut lines = vec![line];
-                        take_waiting(&mut lines, &mut new_lines).then_some(lines)
-                    }
-                    Err(RecvError::Lagged(_)) => None,
-                    Err(RecvError::Closed) => break,
-                };
-                let replace = came.is_none();
-                let lines = came.unwrap_or_else(|| {
-                    let (lines, receiver) = backend.console(&of);
-                    new_lines = receiver;
-                    lines
-                });
-                if this
-                    .update(cx, |model, cx| model.add_lines(&of, lines, replace, cx))
                     .is_err()
                 {
                     break;
@@ -2203,14 +2218,15 @@ impl AppModel {
                 config,
                 state: snapshot.state.clone(),
                 overview: Overview::default(),
-                console: lines.into(),
+                // Read when it is looked at.
+                console: VecDeque::new(),
                 run: snapshot.run,
                 newest: snapshot.last_run,
                 told: Overview::default(),
             })),
             icon,
             unread: None,
-            _watches: vec![state_watch, console_watch],
+            _watches: vec![state_watch],
         };
         // Once it is in the list, what its state asks for is done.
         if matches!(snapshot.state, RunState::Stopping { overdue: true, .. }) {
@@ -2234,8 +2250,119 @@ impl AppModel {
         self.backend.sees_room(room.map(|item| item.id.as_str()));
     }
 
+    /// Whether the lines of this server's console are held here: it is the
+    /// chosen one, and its overview is in front in a window. Of every other one
+    /// [`ServerView::console`] is empty, whatever the server has printed.
+    pub fn holds_console(&self, id: &str) -> bool {
+        self.console.as_ref().is_some_and(|(of, _)| of == id)
+    }
+
+    /// Whether they are the lines as they are now and are followed. Not while the
+    /// window is minimized: then they are those of when it was last seen.
+    pub fn follows_console(&self, id: &str) -> bool {
+        let followed = self.console.as_ref();
+        followed.is_some_and(|(of, watch)| of == id && watch.is_some())
+    }
+
+    /// Holds the console that is in front and follows it while it is seen, and no
+    /// other. It is read as a whole when it comes into sight, so that it is there
+    /// with the page, and let go of when another page or server is in front or
+    /// the window is gone: the backend keeps the lines, and all that goes by
+    /// them but the screen listens there. A minimized window keeps the lines it
+    /// had, for a frame that is drawn of it, and is told of no new one.
+    fn watch_console(&mut self, cx: &mut Context<Self>) {
+        let front = !self.hidden && self.page == Page::Overview;
+        let id = self
+            .selected()
+            .filter(|item| front && item.view().is_some());
+        let id = id.map(|item| item.id.clone());
+        if self.console.as_ref().map(|(of, _)| of) != id.as_ref()
+            && let Some((before, _)) = self.console.take()
+        {
+            if let Some(view) = self.view_of(&before) {
+                view.console = VecDeque::new();
+            }
+            cx.notify();
+        }
+        let Some(id) = id else {
+            return;
+        };
+        if self.minimized {
+            self.console = Some((id, None));
+            return;
+        }
+        if self.follows_console(&id) {
+            return;
+        }
+        let (lines, new_lines) = self.backend.console(&id);
+        if let Some(view) = self.view_of(&id) {
+            view.console = lines.into();
+        }
+        let watch = self.spawn_console_watch(id.clone(), new_lines, cx);
+        self.console = Some((id, Some(watch)));
+        cx.notify();
+    }
+
+    fn spawn_console_watch(
+        &mut self,
+        of: String,
+        mut new_lines: broadcast::Receiver<ConsoleLine>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            // When lines were last taken over.
+            let mut taken: Option<Instant> = None;
+            // Whether the lines were read again because the backend let go of
+            // them, and nothing came since.
+            let mut let_go = false;
+            loop {
+                // `None`: lines were lost, so all of them are read again.
+                let first = match new_lines.recv().await {
+                    Ok(line) => Some(line),
+                    Err(RecvError::Lagged(_)) => None,
+                    // The server was taken off the list, and may be on it again
+                    // by now: it begins with no lines. Asked once, as a backend
+                    // that has nothing of it says the same again.
+                    Err(RecvError::Closed) if !let_go => {
+                        let_go = true;
+                        None
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                let_go &= first.is_none();
+                // A line alone is shown at once. Those that come close together
+                // are shown together: as many as wait by then, which is no more
+                // than the backend lets wait.
+                let clock = cx.background_executor().clone();
+                let since = taken.map(|taken| clock.now().saturating_duration_since(taken));
+                if let Some(left) = since.and_then(|since| CONSOLE_PACE.checked_sub(since)) {
+                    clock.timer(left).await;
+                }
+                let came = first.and_then(|line| {
+                    let mut lines = vec![line];
+                    take_waiting(&mut lines, &mut new_lines).then_some(lines)
+                });
+                let replace = came.is_none();
+                let lines = came.unwrap_or_else(|| {
+                    let (lines, receiver) = backend.console(&of);
+                    new_lines = receiver;
+                    lines
+                });
+                taken = Some(clock.now());
+                if this
+                    .update(cx, |model, cx| model.add_lines(&of, lines, replace, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
     fn watch_overview(&mut self, cx: &mut Context<Self>) {
         self.tell_what_is_seen();
+        self.watch_console(cx);
         if self.hidden {
             self.overview = None;
             self.home_overviews.clear();
@@ -2276,11 +2403,118 @@ impl AppModel {
             self.overview = None;
             return;
         };
-        if self.overview.as_ref().is_some_and(|(of, _)| *of == id) {
+        // The pages that show some of it, see `take_overview`, and the one that
+        // counts who is there before it stops a server.
+        let shown = matches!(
+            self.page,
+            Page::Overview | Page::Performance | Page::Users | Page::Settings
+        );
+        let taken = shown && !self.minimized;
+        // A minimized window keeps what a server that is on tells, which the
+        // backend reads anyway, to have it when it is back. One that is off is
+        // let go of: the backend looks at it only as long as someone keeps this.
+        let is_on = self.status_of(&id).is_some_and(|state| !state.is_off());
+        if self.minimized && !is_on {
+            self.overview = None;
             return;
         }
-        let watch = self.spawn_overview_watch(id.clone(), cx);
-        self.overview = Some((id, watch));
+        if self.overview.as_ref().is_none_or(|of| of.id != id) {
+            // What it was told of before is of then, maybe of another run.
+            if let Some(view) = self.view_of(&id) {
+                forget_run_readings(&mut view.told);
+                view.show_told();
+            }
+            self.overview = Some(Readings {
+                id: id.clone(),
+                source: None,
+                taken: false,
+                watch: None,
+            });
+        }
+        let Some(readings) = &mut self.overview else {
+            return;
+        };
+        let begins = taken && !readings.taken;
+        readings.taken = taken;
+        let (source, asking) = (readings.source.clone(), readings.watch.is_some());
+        if !taken {
+            // Nothing is taken over, and nobody is woken for it, once the
+            // backend has said where it tells it.
+            if source.is_some() {
+                readings.watch = None;
+            } else if !asking {
+                let watch = self.spawn_readings_watch(id, None, cx);
+                self.set_readings_watch(watch);
+            }
+            return;
+        }
+        if !begins {
+            return;
+        }
+        match source {
+            Some(mut source) => {
+                // What there is by now, before the page is drawn.
+                let now = source.borrow_and_update().clone();
+                self.take_overview(&id, now, cx);
+                let watch = self.spawn_readings_watch(id, Some(source), cx);
+                self.set_readings_watch(watch);
+            }
+            // The one that asks goes on to take them over.
+            None if asking => {}
+            None => {
+                let watch = self.spawn_readings_watch(id, None, cx);
+                self.set_readings_watch(watch);
+            }
+        }
+    }
+
+    fn set_readings_watch(&mut self, watch: Task<()>) {
+        if let Some(readings) = &mut self.overview {
+            readings.watch = Some(watch);
+        }
+    }
+
+    /// Asks for what the chosen server uses, unless `source` tells it already,
+    /// and takes over what it tells as long as that is wanted.
+    fn spawn_readings_watch(
+        &mut self,
+        of: String,
+        source: Option<watch::Receiver<Overview>>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let asked = source.is_none().then(|| self.backend.overview(&of));
+        cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
+            let mut source = match (source, asked) {
+                (Some(mut source), _) => {
+                    // What it told last is taken over already.
+                    if source.changed().await.is_err() {
+                        return;
+                    }
+                    source
+                }
+                (None, Some(asked)) => asked.await,
+                (None, None) => return,
+            };
+            loop {
+                let now = source.borrow_and_update().clone();
+                let kept = source.clone();
+                let goes_on = this.update(cx, |model, cx| {
+                    let readings = model.overview.as_mut().filter(|one| one.id == of);
+                    let Some(readings) = readings else {
+                        return false;
+                    };
+                    readings.source = Some(kept);
+                    let taken = readings.taken;
+                    if taken {
+                        model.take_overview(&of, now, cx);
+                    }
+                    taken
+                });
+                if !goes_on.unwrap_or(false) || source.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     fn spawn_overview_watch(&mut self, id: String, cx: &mut Context<Self>) -> Task<()> {
@@ -2295,31 +2529,35 @@ impl AppModel {
             let mut overview = overview.await;
             loop {
                 let now = overview.borrow_and_update().clone();
-                let applied = this.update(cx, |model, cx| {
-                    // Readings come as often as twice a second. What a page does not
-                    // show, or shows already, is no reason to draw anything anew.
-                    let page = model.page;
-                    if let Some(view) = model.view_of(&of) {
-                        let before = view.overview.clone();
-                        view.told = now;
-                        view.show_told();
-                        let now = &view.overview;
-                        let is_new = match page {
-                            Page::Overview | Page::Performance => *now != before,
-                            Page::Users => now.players != before.players,
-                            Page::Home => home::shown_of(now) != home::shown_of(&before),
-                            _ => false,
-                        };
-                        if is_new {
-                            cx.notify();
-                        }
-                    }
-                });
+                let applied = this.update(cx, |model, cx| model.take_overview(&of, now, cx));
                 if applied.is_err() || overview.changed().await.is_err() {
                     break;
                 }
             }
         })
+    }
+
+    /// Takes over what a server uses by now, and tells the pages if the one in
+    /// front shows something else for it.
+    fn take_overview(&mut self, of: &str, now: Overview, cx: &mut Context<Self>) {
+        // Readings come as often as twice a second. What a page does not
+        // show, or shows already, is no reason to draw anything anew.
+        let page = self.page;
+        if let Some(view) = self.view_of(of) {
+            let before = view.overview.clone();
+            view.told = now;
+            view.show_told();
+            let now = &view.overview;
+            let is_new = match page {
+                Page::Overview | Page::Performance => *now != before,
+                Page::Users => now.players != before.players,
+                Page::Home => home::shown_of(now) != home::shown_of(&before),
+                _ => false,
+            };
+            if is_new {
+                cx.notify();
+            }
+        }
     }
 
     fn view_of(&mut self, id: &str) -> Option<&mut ServerView> {
@@ -2336,6 +2574,10 @@ impl AppModel {
         replace: bool,
         cx: &mut Context<Self>,
     ) {
+        // A console that is no longer seen has no lines here.
+        if !self.follows_console(id) {
+            return;
+        }
         let Some(view) = self.view_of(id) else {
             return;
         };
@@ -2403,7 +2645,9 @@ impl AppModel {
                 }
             }
         }
-        if self.page == Page::Home {
+        // Which servers the home page reads goes by their states, and so does
+        // what a minimized window keeps of the chosen one.
+        if self.page == Page::Home || self.minimized {
             self.watch_overview(cx);
         }
         self.update_live(cx);
@@ -2650,7 +2894,9 @@ impl AppModel {
             }
         }
         self.tell_what_starts_left(cx);
-        if self.page == Page::Home {
+        // Which servers the home page reads goes by their states, and so does
+        // what a minimized window keeps of the chosen one.
+        if self.page == Page::Home || self.minimized {
             self.watch_overview(cx);
         }
         self.update_live(cx);
