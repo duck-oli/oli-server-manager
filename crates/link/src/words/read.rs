@@ -47,8 +47,8 @@ impl Told {
             left_out,
         };
         for card in &mut told.servers {
-            // The id is the name of a folder, and can always be read.
-            card.name = seen(&card.name).unwrap_or_else(|| card.id.clone());
+            let name = seen(&card.name).or_else(|| seen(&card.id));
+            card.name = name.unwrap_or_else(|| "서버".into());
         }
         told.check()?;
         Ok(told)
@@ -366,7 +366,9 @@ fn file(raw: &RawValue) -> Result<Option<File>> {
     let parts: Parts = entry(raw)?;
     Ok(Some(File {
         place,
-        title: seen(&parts.title).unwrap_or_else(|| parts.name.clone()),
+        title: seen(&parts.title)
+            .or_else(|| seen(&parts.name))
+            .unwrap_or_else(|| "파일".into()),
         name: parts.name,
         number: parts.number.as_deref().and_then(seen),
         size: parts.size,

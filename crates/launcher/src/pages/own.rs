@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use mcsm_core::run::split_args;
 use mcsm_ui::{
@@ -162,23 +162,33 @@ impl Shell {
             cx.notify();
         });
         let of = id.clone();
-        let written = cx.subscribe(&jvm, move |shell, input, event: &InputEvent, cx| {
-            if !matches!(event, InputEvent::Change) {
-                return;
-            }
-            let typed = input.read(cx).value().trim().to_string();
-            let unclosed = split_args(&typed).is_err();
-            if let Some(fields) = &mut shell.server.settings.fields {
-                fields.unclosed = unclosed;
-            }
-            if !unclosed {
-                let desk = shell.launcher.read(cx).desk().clone();
-                let recommended = shell.recommended(&of, cx).map(|it| it.1);
-                let own = (Some(&typed) != recommended.as_ref()).then_some(typed);
-                desk.set_jvm(&of, own);
-            }
-            cx.notify();
-        });
+        let written = cx.subscribe_in(
+            &jvm,
+            window,
+            move |shell, input, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {}
+                    // It may follow the manager again.
+                    InputEvent::Blur => return shell.follow_the_manager(&of, window, cx),
+                    _ => return,
+                }
+                let typed = input.read(cx).value().trim().to_string();
+                let unclosed = split_args(&typed).is_err();
+                let mut filled_with = None;
+                if let Some(fields) = &mut shell.server.settings.fields {
+                    fields.unclosed = unclosed;
+                    filled_with = Some(fields.recommended.1.clone());
+                }
+                if !unclosed {
+                    let desk = shell.launcher.read(cx).desk().clone();
+                    let recommended = shell.recommended(&of, cx).map(|it| it.1);
+                    let known = [filled_with, recommended];
+                    let own = (!known.contains(&Some(typed.clone()))).then_some(typed);
+                    desk.set_jvm(&of, own);
+                }
+                cx.notify();
+            },
+        );
         self.server.settings.fields = Some(Fields {
             of: id,
             memory: slider,
@@ -212,7 +222,13 @@ impl Shell {
         if fields.recommended == now {
             return;
         }
-        let before = std::mem::replace(&mut fields.recommended, now.clone());
+        // Nothing is changed under who types. It is filled once they leave it.
+        let types = fields.jvm.read(cx).focus_handle(cx).is_focused(window);
+        let before = fields.recommended.clone();
+        fields.recommended.0 = now.0;
+        if !types {
+            fields.recommended.1.clone_from(&now.1);
+        }
         if own.memory_mb.is_none() && !fields.slides && before.0 != now.0 {
             fields.memory.update(cx, |slider, cx| {
                 slider.set_min(LEAST.min(now.0) as f32, window, cx);
@@ -222,7 +238,7 @@ impl Shell {
         }
         // One that is typed at and cannot be taken yet is touched, too.
         let is_as_before = fields.jvm.read(cx).value().trim() == before.1;
-        if own.jvm.is_none() && is_as_before && before.1 != now.1 {
+        if !types && own.jvm.is_none() && is_as_before && before.1 != now.1 {
             fields
                 .jvm
                 .update(cx, |input, cx| input.set_value(now.1, window, cx));

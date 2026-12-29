@@ -51,11 +51,13 @@ pub fn read(ran: &Ran) -> String {
         Some(token) => text.replace(token.expose(), HIDDEN),
         None => text,
     };
+    // The folder of the user can be anywhere. Before the name in it is left out, without
+    // which it is not found any more.
+    let text = match std::env::var("USERPROFILE") {
+        Ok(home) => without_folder(&text, &home),
+        Err(_) => text,
+    };
     let mut text = without_user(&text);
-    // The folder of the user can be anywhere.
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        text = without_folder(&text, &home);
-    }
     let joined: Vec<String> = text.lines().filter_map(joined).map(str::to_owned).collect();
     let words = ran.addresses.iter().chain(&joined).chain(&ran.player);
     for word in words {
@@ -305,6 +307,22 @@ mod tests {
         let text = r"D:\Hong\mods, d:/hong/x, D:\\Hong\\y, D:\Hongdae";
         let shown = r"***\mods, ***/x, ***\\y, D:\Hongdae";
         assert_eq!(without_folder(text, r"D:\Hong"), shown);
+    }
+
+    #[test]
+    fn the_profile_is_left_out_with_the_name_in_it() {
+        let Ok(home) = std::env::var("USERPROFILE") else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let printed = format!(r"at {home}\mods, at C:\Users\hong\x");
+        fs::write(temp.path().join("logs").join(OUTPUT), printed).unwrap();
+        let shown = read(&Ran {
+            folder: temp.path().into(),
+            ..Ran::default()
+        });
+        assert_eq!(shown, r"at ***\mods, at C:\Users\***\x");
     }
 
     #[test]

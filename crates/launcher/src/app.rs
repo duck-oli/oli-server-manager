@@ -422,7 +422,8 @@ impl Launcher {
     /// The launcher is to end. A game that goes through it to the server would lose that:
     /// this is asked first.
     pub fn quit_requested(&mut self, cx: &mut Context<Self>) {
-        if self.shown.carried().is_none() {
+        // The work itself, which may be ahead of what is on the screen.
+        if self.desk.shown().borrow().carried().is_none() {
             return self.quit(cx);
         }
         self.asks_to_quit = true;

@@ -1749,3 +1749,39 @@ fn a_long_name_in_the_line_leaves_the_sentence_its_end(cx: &mut TestAppContext) 
         "{end:?} {line:?}"
     );
 }
+
+/// The game was started, and nothing was drawn since.
+#[gpui_kit::test]
+fn the_question_at_the_end_knows_of_a_game_the_screen_does_not_show_yet(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    let playing = Demo::new("play").shown().borrow().playing.clone();
+    run.desk.demo.change(|shown| shown.playing = playing);
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.quit_requested(cx));
+    });
+    assert!(!run.quits(cx));
+    cx.run_until_parked();
+    assert!(run.shows(cx, "서버 접속이 끊깁니다. 끝낼까요?"));
+}
+
+#[gpui_kit::test]
+fn a_field_that_is_typed_in_is_filled_only_once_it_is_left(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    run.click(cx, "JVM 옵션");
+    recommend(&run, cx, 4096, "-XX:+UseSerialGC");
+    assert_eq!(typed(&run, cx), "-XX:+UseZGC");
+    // The beginning of another option, and nothing of the friend's own yet.
+    run.input(cx, " ");
+    assert_eq!(typed(&run, cx), "-XX:+UseZGC ");
+    assert_eq!(run.asked().last().unwrap(), "jvm lab None");
+    run.press(cx, "tab");
+    assert_eq!(typed(&run, cx), "-XX:+UseSerialGC");
+    // What is their own stays.
+    run.click(cx, "JVM 옵션");
+    run.input(cx, " -Da=b");
+    let mine = typed(&run, cx);
+    recommend(&run, cx, 4096, "-XX:+UseG1GC");
+    run.press(cx, "tab");
+    assert_eq!(typed(&run, cx), mine);
+}

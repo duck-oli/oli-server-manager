@@ -129,6 +129,7 @@ pub struct Known {
 /// What the friend agrees to by [받고 플레이]: what was shown of it when it was pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Consent {
+    pub id: Id,
     /// The link of the manager, see [`Shown::links`].
     pub link: u64,
     /// The number of the list.
@@ -143,7 +144,7 @@ impl Consent {
     /// Whether what is asked for `now` was agreed to by this. That a server is new holds
     /// for the list that was shown.
     pub fn covers(&self, now: &Consent, is_new: bool) -> bool {
-        (self.link, &self.off) == (now.link, &now.off)
+        (&self.id, self.link, &self.off) == (&now.id, now.link, &now.off)
             && (!is_new || self.list == now.list)
             && now.from_host.iter().all(|one| self.from_host.contains(one))
     }
@@ -319,6 +320,7 @@ impl Shown {
             return None;
         };
         Some(Consent {
+            id: id.clone(),
             link: self.link(id),
             list: of.pack.as_ref()?.list,
             from_host: known.plan.from_host.clone(),

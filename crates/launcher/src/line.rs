@@ -133,9 +133,11 @@ impl Line {
         }
     }
 
-    /// The text begins with this name.
+    /// The text begins with this name, which may be in quotes.
     fn named(mut self, name: &str) -> Line {
-        self.name = self.text.find(name).map_or(0, |at| at + name.len());
+        let end = self.text.find(name).map_or(0, |at| at + name.len());
+        let quote = self.text[end..].starts_with('\'') && self.text.starts_with('\'');
+        self.name = end + usize::from(quote);
         self
     }
 
@@ -424,9 +426,13 @@ impl At<'_> {
         {
             return Some(other);
         }
+        // Nobody agrees to a size that is not told.
+        let lacks = self.asks(get).filter(|line| line.big == Big::Dead);
+        let lacks = lacks.filter(|_| next == get);
+        let next = lacks.as_ref().map_or(next, |line| line.big);
         let failed = |text: String| Line::new(next, text).mark(Mark::Fail);
         if let Some(why) = &of.failed {
-            return Some(match why {
+            let mut line = match why {
                 Failed::Broken(bytes) => {
                     let line = failed("받다가 끊겼습니다".into());
                     match bytes.total {
@@ -452,10 +458,16 @@ impl At<'_> {
                     failed("게임에 넘길 내용이 너무 깁니다. JVM 옵션을 줄여 주세요".into())
                 }
                 Failed::GameOpen => failed("게임이 이미 켜져 있습니다".into()),
-                Failed::Away => failed(AWAY.into()),
-                // They are told only once nothing else stands in the way.
-                Failed::Crash | Failed::ShutOut => return self.asks(get),
-            });
+                // The manager is there by now. The others are told only once nothing else
+                // stands in the way.
+                Failed::Away | Failed::Crash | Failed::ShutOut => return self.asks(get),
+            };
+            for act in lacks.map(|line| line.acts).unwrap_or_default() {
+                if !line.acts.contains(&act) {
+                    line.acts.push(act);
+                }
+            }
+            return Some(line);
         }
         self.asks(get)
     }

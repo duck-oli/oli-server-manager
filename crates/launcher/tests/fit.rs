@@ -50,6 +50,8 @@ struct Fake {
     /// What was asked for: `host <from>` and the addresses.
     asked: Mutex<Vec<String>>,
     runs: AtomicBool,
+    /// How often was asked whether a game runs.
+    looked: AtomicUsize,
     free: Mutex<Option<u64>>,
     /// The manager is gone after so many bytes of a file, once.
     breaks_after: Mutex<Option<usize>>,
@@ -159,6 +161,7 @@ impl Outside for Fake {
     }
 
     fn runs(&self, _: &Path) -> bool {
+        self.looked.fetch_add(1, Ordering::SeqCst);
         self.runs.load(Ordering::SeqCst)
     }
 
@@ -2104,4 +2107,27 @@ fn whenever_the_launcher_ends_the_folder_is_as_before_or_as_it_is_to_be() {
     // It was ended at every kind of moment, before and after the exchange counted.
     assert!(ended >= 20, "{ended}");
     assert!(as_before > 0 && as_after > 0, "{as_before} {as_after}");
+}
+
+/// Whoever asked is gone by the time the folder is free.
+#[tokio::test]
+async fn a_look_that_was_given_up_does_nothing_in_the_folder() {
+    let world = World::new();
+    let pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"a")]);
+    let game = world.game();
+    let held = turn(&game.folder).await;
+    let looks = tokio::spawn({
+        let (game, pack) = (game.clone(), pack.clone());
+        async move { plan(&game, &pack).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    looks.abort();
+    let _ = looks.await;
+    drop(held);
+    // In its turn, had it waited on.
+    drop(turn(&game.folder).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(world.fake.looked.load(Ordering::SeqCst), 0);
+    plan(&game, &pack).await.unwrap();
+    assert_eq!(world.fake.looked.load(Ordering::SeqCst), 1);
 }

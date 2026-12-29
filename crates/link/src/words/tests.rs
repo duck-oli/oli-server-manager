@@ -810,6 +810,18 @@ fn what_turns_the_direction_of_writing_is_not_shown() {
         assert_eq!(read.files[0].number, None);
     }
 
+    // Nor may that be blank.
+    let mut json = json_of(told().frame());
+    json["servers"][0]["name"] = json!("");
+    json["servers"][0]["id"] = json!("\u{3164}");
+    assert_eq!(read_told(&json).unwrap().servers[0].name, "서버");
+    let mut json = json_of(pack().frame());
+    json["files"][0]["title"] = json!("");
+    json["files"][0]["name"] = json!("\u{3164}");
+    let read = read_pack(&json).unwrap();
+    assert_eq!(read.files[0].title, "파일");
+    assert_eq!(read.files[0].name, "\u{3164}");
+
     // A name of a file or an id is used as it is, so it cannot be changed.
     for name in ["a\u{202e}raj.exe", "a\u{200f}.jar", "a\u{2067}.jar"] {
         let read = pack_with("/files/0/name", json!(name));

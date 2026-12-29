@@ -123,8 +123,10 @@ pub fn plan(ask: Ask, bytes: u64, from_host: Vec<[u8; 64]>) -> Plan {
 pub struct Managers {
     pub list: watch::Sender<Vec<Manager>>,
     pub added: Mutex<Added>,
-    /// How long a link takes to be added.
+    /// How long a link takes to be added, and a manager to be removed.
     pub slow: Mutex<Duration>,
+    /// What is done as the managers are told who plays.
+    pub on_me: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub calls: Mutex<Vec<String>>,
 }
 
@@ -146,6 +148,8 @@ impl Backend for Managers {
 
     async fn remove(&self, host: [u8; 32]) -> Result<()> {
         self.note(format!("remove {}", host[0]));
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
         self.list
             .send_modify(|list| list.retain(|one| one.host != host));
         Ok(())
@@ -158,6 +162,9 @@ impl Backend for Managers {
     fn tell_me(&self, player: Option<Player>) {
         let name = player.map_or("nobody".to_string(), |player| player.name);
         self.note(format!("me {name}"));
+        if let Some(on_me) = &*self.on_me.lock().unwrap() {
+            on_me();
+        }
     }
 
     async fn close(&self) {}
@@ -561,6 +568,7 @@ pub async fn world_after(
         list: watch::Sender::new(list),
         added: Mutex::new(Added::New),
         slow: Mutex::default(),
+        on_me: Mutex::default(),
         calls: Mutex::default(),
     });
     let mut choices = Choices::open(&paths).unwrap();

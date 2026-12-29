@@ -3,7 +3,7 @@
 use gpui_kit::{
     App, Div, ElementId, FontFeatures, InteractiveElement as _, IntoElement, ParentElement as _,
     Pixels, RenderOnce, Rgba, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, TextRun, Window, anchored, canvas, deferred, div, font,
+    TestSupportExt as _, TextOverflow, TextRun, Window, anchored, canvas, deferred, div, font,
     prelude::FluentBuilder as _, px,
 };
 use mcsm_link::State;
@@ -156,6 +156,7 @@ pub(crate) struct Cut {
     style: TextStyle,
     focused: bool,
     whole: Option<SharedString>,
+    end: &'static str,
     on_cut: Option<OnCut>,
 }
 
@@ -171,6 +172,7 @@ pub(crate) fn cut(
         style,
         focused,
         whole: None,
+        end: "…",
         on_cut: None,
     }
 }
@@ -180,6 +182,12 @@ impl Cut {
     /// read aloud by what it is in.
     pub(crate) fn of(mut self, whole: impl Into<SharedString>) -> Cut {
         self.whole = Some(whole.into());
+        self
+    }
+
+    /// What stands at the end where there is no room for all of it.
+    pub(crate) fn ending(mut self, end: &'static str) -> Cut {
+        self.end = end;
         self
     }
 
@@ -269,6 +277,7 @@ impl RenderOnce for Cut {
                     .relative()
                     .min_w_0()
                     .truncate()
+                    .text_overflow(TextOverflow::Truncate(self.end.into()))
                     .when(is_cut, |this| {
                         this.tooltip(move |window, cx| tip(name.clone(), window, cx))
                     })

@@ -459,7 +459,6 @@ fn each_other_reason_has_words_of_its_own() {
         Failed::Folder,
         Failed::TooLong,
         Failed::GameOpen,
-        Failed::Away,
     ] {
         let line = put().failed(failed).line();
         assert_eq!((line.big, line.mark), (Big::Play, Mark::Fail));
@@ -599,8 +598,8 @@ fn of_all_that_stands_in_the_way_the_first_is_told() {
 #[test]
 fn a_name_at_the_beginning_is_told_apart_from_what_is_said_of_it() {
     for (put, name) in [
-        (put().playing("oak"), "'참나무 마을"),
-        (put().doing("oak", Step::Checking), "'참나무 마을"),
+        (put().playing("oak"), "'참나무 마을'"),
+        (put().doing("oak", Step::Checking), "'참나무 마을'"),
         (put().by_hand(), "BossArena"),
         (put().hand(Stage::Waiting), "BossArena"),
         (put().failed(Failed::Differs("a.jar".into())), "a.jar"),
@@ -609,4 +608,42 @@ fn a_name_at_the_beginning_is_told_apart_from_what_is_said_of_it() {
         let line = put.line();
         assert_eq!(&line.text[..line.name], name);
     }
+}
+
+#[test]
+fn nobody_agrees_to_a_size_that_is_not_told_also_after_a_fault() {
+    let bytes = Bytes {
+        done: 228 * MB,
+        total: 598 * MB,
+        left: None,
+    };
+    for (failed, text) in [
+        (Failed::Broken(bytes), "받다가 끊겼습니다"),
+        (Failed::Disk(None), "디스크 공간이 모자랍니다"),
+    ] {
+        let unsized_ = put().first().failed(failed.clone()).of(|of| {
+            let Files::Known(known) = &mut of.files else {
+                unreachable!()
+            };
+            known.game_bytes = None;
+        });
+        let line = unsized_.line();
+        assert_eq!((line.big, &*line.text), (Big::Dead, text));
+        assert!(!line.acts.contains(&Act::Again));
+        // It cannot be had at all.
+        let without = put()
+            .first()
+            .failed(failed)
+            .of(|of| of.files = Files::Failed);
+        let line = without.line();
+        assert_eq!((line.big, &*line.text), (Big::Dead, text));
+        assert_eq!(line.acts.last(), Some(&Act::Again));
+    }
+}
+
+#[test]
+fn a_manager_that_is_there_is_not_said_to_be_away() {
+    put()
+        .failed(Failed::Away)
+        .says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
 }

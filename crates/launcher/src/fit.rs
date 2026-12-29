@@ -275,8 +275,10 @@ pub struct Web {
 pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
     let wanted = check::wanted(game, pack)?;
     let (game, pack) = (game.clone(), pack.clone());
+    // Waited for by who asks: one that is gone by then does nothing there.
+    let turn = turn(&game.folder).await;
     to_its_end(async move {
-        let _turn = turn(&game.folder).await;
+        let _turn = turn;
         blocking(move || {
             // Nothing is moved under a game that runs.
             if !game.outside.runs(&game.folder) {

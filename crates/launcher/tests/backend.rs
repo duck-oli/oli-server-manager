@@ -296,7 +296,13 @@ async fn a_manager_is_looked_for_anew_when_asked_to() {
     real.again(host).await;
     until(&real, there).await;
     assert!(before.upgrade().is_none(), "the old connection is left");
-    assert!(friends.of(&host).is_some());
+    // What is shown can still be that of the old one.
+    let anew = async {
+        while friends.of(&host).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LONG, anew).await.expect("it is not looked for");
     in_house(&world.host, 1).await;
     // One that is not kept is nobody's.
     real.again([9; 32]).await;

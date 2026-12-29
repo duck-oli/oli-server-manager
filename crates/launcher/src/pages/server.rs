@@ -188,6 +188,11 @@ impl Shell {
             0 => (now.text.clone(), String::new()),
             name => (now.text[..name].to_string(), now.text[name..].to_string()),
         };
+        // The quote after a name stays at it.
+        let end = match first.len() > 1 && first.starts_with('\'') && first.ends_with('\'') {
+            true => "…'",
+            false => "…",
+        };
         let text = div()
             .id("line")
             .test_support()
@@ -206,7 +211,11 @@ impl Shell {
                 div()
                     .flex()
                     .min_w_0()
-                    .child(cut("line-name", first, style, false).of(now.text.clone()))
+                    .child(
+                        cut("line-name", first, style, false)
+                            .of(now.text.clone())
+                            .ending(end),
+                    )
                     .child(div().id("line-end").test_support().flex_none().child(rest)),
             );
         let acts = now.acts.into_iter().enumerate().map(|(at, act)| {
