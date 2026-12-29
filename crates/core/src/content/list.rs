@@ -293,7 +293,7 @@ impl Contents {
         for (item, entry) in items.iter_mut().zip(entries) {
             item.waiting = waiting.get(&super::change::key(&entry.path)).cloned();
         }
-        name_needs(&mut items, entries, &record, &self.waiting_steps(id));
+        name_needs(kind, &mut items, entries, &record, &self.waiting_steps(id));
         items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.at.clone()));
 
         self.keep_counts(held, server.config.kind);
@@ -906,11 +906,12 @@ fn item(
 
 /// Fills in, for each item, the names of those that need it and are on once
 /// all that waits is done. `items` and `entries` are of the same files.
-fn name_needs(items: &mut [Item], entries: &[Entry], record: &Record, waits: &[Step]) {
+fn name_needs(kind: Kind, items: &mut [Item], entries: &[Entry], record: &Record, waits: &[Step]) {
     let known: Vec<Option<&Known>> = entries.iter().map(|entry| known(record, entry)).collect();
     let now = items.iter().zip(entries).zip(&known);
     let now: Vec<There> = now
         .map(|((item, entry), known)| There {
+            kind,
             place: super::change::key(&entry.path),
             on: item.on,
             known: known.cloned(),

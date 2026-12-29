@@ -2,18 +2,21 @@
 //! down, all that can be done is exchanged at once, and it is noted.
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::keep::{copy_checked, keep};
 use super::later::{self, There};
 use super::{
-    Applied, Draft, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at, turned,
+    Applied, Draft, Found, FoundIn, Left, Next, Noting, Standing, Step, Why, find, key, kind_at,
+    turned,
 };
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
 use crate::backup::world::{path_of, resolved};
 use crate::backup::{Backups, Cause};
+use crate::content::choose::stand_ins;
 use crate::content::list::sha512_of;
 use crate::content::modrinth::How;
 use crate::content::{Contents, Held, ItemId, Kind, Sha512, lock, tab, tabs};
@@ -183,9 +186,14 @@ impl Contents {
         give_up: bool,
     ) -> Result<Applied> {
         // What is done already is noted wherever the server is by now.
-        if let Some(next) = self.read_next_anew(id, held)?
-            && next.noting.is_some()
+        if let Some(mut next) = self.read_next_anew(id, held)?
+            && let Some(noting) = &mut next.noting
         {
+            // What waits on is given up with the rest.
+            if give_up && !noting.waits.is_empty() {
+                noting.waits.clear();
+                self.write_next(id, held, Some(&next))?;
+            }
             return Ok(self.note_again(id, held, &next));
         }
         // Not over what a change of the core left to be noted.
@@ -227,12 +235,20 @@ impl Contents {
             Ok(cache) => (Some(cache), None),
             Err(error) => (None, Some(error)),
         };
-        // Where the bytes of what comes are, if they are had.
-        let source = |sha: &Sha512| {
+        // Where the bytes of what comes are, if they are had. A file that is
+        // there and cannot be read just now does not say that they are not.
+        let source = |sha: &Sha512| -> Result<Option<PathBuf>> {
             let cached = cache.as_ref().map(|cache| cache.join(sha.hex()));
-            let had = cached.into_iter().chain([old.join(sha.hex())]);
-            had.into_iter()
-                .find(|file| sha512_of(file).is_ok_and(|found| found == *sha))
+            let mut unreadable = None;
+            for file in cached.into_iter().chain([old.join(sha.hex())]) {
+                match sha512_of(&file) {
+                    Ok(found) if found == *sha => return Ok(Some(file)),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => unreadable = Some(failed(&file, error)),
+                }
+            }
+            unreadable.map_or(Ok(None), Err)
         };
 
         // The folders that the server has for contents now. Settings that
@@ -265,9 +281,10 @@ impl Contents {
                 continue;
             }
             let comes = step.then.as_ref().filter(|_| !step.is_renamed());
-            let lacks = comes
-                .and_then(|then| then.sha512)
-                .is_some_and(|sha| source(&sha).is_none());
+            let lacks = match comes.and_then(|then| then.sha512) {
+                Some(sha) => source(&sha)?.is_none(),
+                None => false,
+            };
             if lacks {
                 // Not given up while the drive of the cache is away: all of
                 // it waits for a start that has it.
@@ -286,10 +303,12 @@ impl Contents {
                 Err(error) => return Err(error),
             }
         }
-        leave_what_needs(&next.steps, &mut standing);
         let now = self.there_now(id, held, server);
+        leave_what_needs(&next.steps, &mut standing, &now);
         leave_what_is_needed(&next.steps, &mut standing, &now);
 
+        // Of what is left, what may pass: it is told, and waits on.
+        let mut waits: Vec<usize> = Vec::new();
         let todo: Vec<usize> = (0..standing.len())
             .filter(|at| standing[*at] == Standing::Todo)
             .collect();
@@ -354,8 +373,10 @@ impl Contents {
                         self.write_next(id, held, Some(&next))?;
                         return Err(error);
                     }
+                    // The rest is done. This one waits on.
                     Err(_) => {
                         standing[*at] = Standing::Left(Why::NotTakenOut);
+                        waits.push(*at);
                         continue;
                     }
                 }
@@ -365,10 +386,17 @@ impl Contents {
                     // The folder is whole, and the thing is where it was:
                     // this keeps the server from nothing.
                     tracing::warn!(server = %id, kind = error.kind(), "cannot take something out");
-                    standing[*at] = Standing::Left(match error {
+                    // A drive without a Recycle Bin stays one, and what is
+                    // not there any more cannot go. Anything else may pass.
+                    let why = match error {
                         Error::NoRecycleBin { .. } => Why::NoRecycleBin,
                         _ => Why::NotTakenOut,
-                    });
+                    };
+                    let is_gone = matches!(find(&root, was), Ok(Found::Missing));
+                    if why == Why::NotTakenOut && !is_gone {
+                        waits.push(*at);
+                    }
+                    standing[*at] = Standing::Left(why);
                 }
             }
         }
@@ -395,12 +423,26 @@ impl Contents {
             .filter_map(|(step, _)| item_of(step, &ids))
             .collect();
         tracing::info!(server = %id, changed, left = left.len(), "the contents are changed");
+        let waits: Vec<Step> = waits
+            .into_iter()
+            .map(|at| {
+                let mut step = next.steps[at].clone();
+                step.begun = false;
+                step
+            })
+            .collect();
+        let still_waits = !waits.is_empty();
         if changed == 0 {
-            self.write_next(id, held, None)?;
+            let on = still_waits.then(|| Next {
+                steps: waits,
+                ..next
+            });
+            self.write_next(id, held, on.as_ref())?;
             return Ok(Applied {
                 changed,
                 left,
                 left_at,
+                still_waits,
             });
         }
         // It is done, and to be noted. Written down first: a record that
@@ -408,6 +450,7 @@ impl Contents {
         next.noting = Some(Noting {
             left: left.clone(),
             ran: false,
+            waits,
         });
         self.write_next(id, held, Some(&next))?;
         reached(Moment::ContentDone);
@@ -420,6 +463,7 @@ impl Contents {
             changed,
             left,
             left_at,
+            still_waits,
         })
     }
 
@@ -507,15 +551,17 @@ fn project_of(step: &Step) -> Option<&String> {
 
 /// Leaves what does not work without something that is left. What a step
 /// needs is asked of all that waits, by the project and not by a place: so
-/// it holds for whichever file of that project waits by now.
-fn leave_what_needs(steps: &[Step], standing: &mut [Standing]) {
+/// it holds for whichever file of that project waits by now. It is asked of
+/// the kind of what needs it: another kind stands in only where there is
+/// nothing of that one, as `now` or waiting.
+fn leave_what_needs(steps: &[Step], standing: &mut [Standing], now: &[There]) {
     loop {
-        // The projects of which something waits, and whether any of it is
-        // not left.
-        let mut comes: HashMap<&String, bool> = HashMap::new();
+        // The projects of which something waits, by kind, and whether any of
+        // it is not left.
+        let mut comes: HashMap<(&String, Kind), bool> = HashMap::new();
         for (step, at) in steps.iter().zip(standing.iter()) {
             if let Some(project) = project_of(step).filter(|_| step.then.is_some()) {
-                *comes.entry(project).or_default() |= !matches!(at, Standing::Left(_));
+                *comes.entry((project, step.kind)).or_default() |= !matches!(at, Standing::Left(_));
             }
         }
         let lacks = |step: &Step| {
@@ -525,7 +571,14 @@ fn leave_what_needs(steps: &[Step], standing: &mut [Standing]) {
                 .filter(|need| need.how == How::Required)
                 .filter_map(|need| need.project.as_ref())
                 .filter(|project| Some(*project) != project_of(step));
-            needed.any(|project| comes.get(project) == Some(&false))
+            needed.any(|project| match comes.get(&(project, step.kind)) {
+                Some(comes) => !comes,
+                None => {
+                    let mut others = stand_ins(step.kind).iter();
+                    let lost = others.any(|kind| comes.get(&(project, *kind)) == Some(&false));
+                    lost && !later::has_kind(now, project, step.kind)
+                }
+            })
         };
         let mut changed = false;
         for (step, at) in steps.iter().zip(standing.iter_mut()) {
@@ -548,18 +601,30 @@ fn leave_what_is_needed(steps: &[Step], standing: &mut [Standing], now: &[There]
         let done = steps.iter().zip(standing.iter());
         let done = done.filter(|(_, at)| matches!(at, Standing::Todo | Standing::Done));
         let then = later::after(now, done.map(|(step, _)| step));
+        // What there is of each kind, before this or after it.
+        let all: Vec<There> = now.iter().chain(&then).cloned().collect();
         let mut changed = false;
         for (step, at) in steps.iter().zip(standing.iter_mut()) {
             if *at != Standing::Todo {
                 continue;
             }
-            let Some(project) = later::taken_away(step, now) else {
+            let Some((kind, project)) = later::taken_away(step, now) else {
                 continue;
             };
-            let stays = |one: &There| one.on && one.project() == Some(&project);
-            let is_needed = later::needers(&then, &project)
-                .any(|needer| !step.told.iter().any(|told| told == needer));
-            if !then.iter().any(stays) && is_needed {
+            // Whether something of the kind `of` is what one of the kind
+            // `needer` takes for the project.
+            let serves = |needer: Kind, of: Kind| {
+                of == needer
+                    || (stand_ins(needer).contains(&of) && !later::has_kind(&all, &project, needer))
+            };
+            let stays = |needer: Kind| {
+                let mut on = then.iter().filter(|one| one.on);
+                on.any(|one| one.project() == Some(&project) && serves(needer, one.kind))
+            };
+            let is_needed = later::needers(&then, &project).any(|(needer, of)| {
+                serves(of, kind) && !stays(of) && !step.told.iter().any(|told| told == needer)
+            });
+            if is_needed {
                 *at = Standing::Left(Why::Needed);
                 changed = true;
             }
@@ -613,7 +678,7 @@ fn exchange(
     id: &str,
     root: &Path,
     steps: &[&Step],
-    source: &dyn Fn(&Sha512) -> Option<PathBuf>,
+    source: &dyn Fn(&Sha512) -> Result<Option<PathBuf>>,
 ) -> Result<()> {
     let begun = swap_in(backups, id, root).new_folder(Purpose::Content)?;
     let new = begun.folder().to_path_buf();
@@ -648,7 +713,7 @@ fn exchange(
                     )
                 }
                 None => {
-                    let from = source(&sha512).ok_or_else(|| Error::HashMismatch {
+                    let from = source(&sha512)?.ok_or_else(|| Error::HashMismatch {
                         file: last(&then.path).to_string(),
                     })?;
                     (from, None)

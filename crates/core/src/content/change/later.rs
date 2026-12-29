@@ -14,6 +14,7 @@ use crate::model::Server;
 /// One file or folder of a server, as it is or as it will be.
 #[derive(Debug, Clone)]
 pub(in crate::content) struct There {
+    pub(in crate::content) kind: Kind,
     /// Where it is, as Windows compares it.
     pub(in crate::content) place: String,
     pub(in crate::content) on: bool,
@@ -49,12 +50,13 @@ pub(in crate::content) fn after<'a>(
         // The same bytes are the same file, whose name alone changes.
         let is_same = was.is_some_and(|was| was.sha512 == then.sha512);
         let noted = then.known.as_deref().cloned();
-        let (known, name) = match had.filter(|_| is_same) {
-            Some(had) => (had.known.or(noted), had.name),
-            None => (noted, step.title.clone()),
+        let (kind, known, name) = match had.filter(|_| is_same) {
+            Some(had) => (had.kind, had.known.or(noted), had.name),
+            None => (step.kind, noted, step.title.clone()),
         };
         let on = !is_off(&then.path);
         let one = There {
+            kind,
             place: place.clone(),
             on,
             known,
@@ -98,17 +100,27 @@ pub(in crate::content) fn required(known: &Known) -> impl Iterator<Item = &str> 
         .filter(|project| known.project.as_deref() != Some(*project))
 }
 
-/// The projects of what is on and does not work without `project`.
-pub(super) fn needers<'a>(there: &'a [There], project: &'a str) -> impl Iterator<Item = &'a str> {
+/// What is on and does not work without `project`: the project of each, and
+/// its kind.
+pub(super) fn needers<'a>(
+    there: &'a [There],
+    project: &'a str,
+) -> impl Iterator<Item = (&'a str, Kind)> {
     let on = there.iter().filter(|one| one.on);
-    on.filter_map(|one| one.known.as_ref())
-        .filter(move |known| required(known).any(|needed| needed == project))
-        .filter_map(|known| known.project.as_deref())
+    on.filter_map(|one| Some((one.known.as_ref()?, one.kind)))
+        .filter(move |(known, _)| required(known).any(|needed| needed == project))
+        .filter_map(|(known, kind)| Some((known.project.as_deref()?, kind)))
 }
 
-/// The project of what the step turns off or takes out, if it does either to
-/// something that is on.
-pub(super) fn taken_away(step: &Step, now: &[There]) -> Option<String> {
+/// Whether something of the project is there as this kind, on or off.
+pub(super) fn has_kind(there: &[There], project: &str, kind: Kind) -> bool {
+    let mut of_it = there.iter().filter(|one| one.project() == Some(project));
+    of_it.any(|one| one.kind == kind)
+}
+
+/// The kind and project of what the step turns off or takes out, if it does
+/// either to something that is on.
+pub(super) fn taken_away(step: &Step, now: &[There]) -> Option<(Kind, String)> {
     let was = step.was.as_ref().filter(|was| !is_off(&was.path))?;
     let goes = step.then.as_ref();
     let goes = goes.is_none_or(|then| step.is_renamed() && is_off(&then.path));
@@ -118,7 +130,8 @@ pub(super) fn taken_away(step: &Step, now: &[There]) -> Option<String> {
         .and_then(There::project)
         .map(str::to_string)
         .or_else(|| step.project.clone());
-    project.filter(|_| goes)
+    let kind = there.map_or(step.kind, |there| there.kind);
+    project.filter(|_| goes).map(|project| (kind, project))
 }
 
 impl Contents {
@@ -127,7 +140,8 @@ impl Contents {
         let found = FoundIn::of(server).entries;
         let mut memory = lock(&held.memory);
         let record = self.record(id, &mut memory);
-        let there = found.iter().map(|(_, entry)| There {
+        let there = found.iter().map(|(kind, entry)| There {
+            kind: *kind,
             place: key(&entry.path),
             on: entry.on,
             known: list::known(record, entry).cloned(),

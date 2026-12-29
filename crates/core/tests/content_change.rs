@@ -3916,3 +3916,261 @@ async fn a_look_tells_of_the_one_that_waits_to_be_put_in_as_the_same() {
         assert_eq!(looked.has, None, "{id}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_to_go_in_that_cannot_be_read_just_now_is_not_used_up() {
+    let files = cdn(&[("one.jar", b"one"), ("two.jar", b"two")]).await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    world.run(ID).await;
+    let edits = vec![
+        plugin(&uri, "one", "1", "one.jar", b"one"),
+        plugin(&uri, "two", "1", "two.jar", b"two"),
+    ];
+    world.change(edits).await.unwrap();
+    world.stop(ID).await;
+
+    // Another program holds what was fetched.
+    let fetched = world.paths.cache.join("content").join(sha512(b"one").hex());
+    let holds = shut(&fetched);
+    let applied = world.contents.apply(&world.backups, ID).await;
+    assert!(
+        matches!(applied, Err(Error::InUse { .. } | Error::Io { .. })),
+        "{applied:?}"
+    );
+    assert_eq!(world.contents.waiting(ID), 2);
+    assert!(files_below(&dir.join("plugins")).is_empty());
+
+    drop(holds);
+    let applied = world.apply().await;
+    assert_eq!((applied.changed, applied.left), (2, Vec::new()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_fails_for_a_moment_waits_for_the_next_start() {
+    // Why it cannot go just now: it cannot be moved, or it cannot be read
+    // any more once the rest is exchanged.
+    for unreadable in [false, true] {
+        let world = World::new(NOWHERE);
+        let dir = world.add(ID);
+        write(&dir, "plugins/a.jar", b"a");
+        write(&dir, "plugins/b.jar", b"b");
+        world.run(ID).await;
+        let a = world.item(Kind::Plugin, "a.jar").await;
+        let b = world.item(Kind::Plugin, "b.jar").await;
+        let edits = vec![Edit::Out(a), Edit::Off(b)];
+        world.change(edits).await.unwrap();
+        world.stop(ID).await;
+
+        let holds: Arc<Mutex<Option<fs::File>>> = Arc::default();
+        if unreadable {
+            let (kept, file) = (holds.clone(), dir.join("plugins/a.jar"));
+            *world.hook.lock().unwrap() = Some(Box::new(move |_| {
+                kept.lock().unwrap().get_or_insert_with(|| shut(&file));
+            }));
+        } else {
+            let fails = AtomicBool::new(true);
+            let bin = world.root.join("moved");
+            world.contents.trash_with(Arc::new(move |server, at| {
+                if fails.swap(false, Ordering::SeqCst) {
+                    return Err(Error::Cancelled);
+                }
+                fs::create_dir_all(&bin).unwrap();
+                fs::rename(server.dir.join(at), bin.join("a.jar")).unwrap();
+                Ok(())
+            }));
+        }
+
+        let applied = world.apply().await;
+        let left = vec![Left {
+            title: "a.jar".to_string(),
+            why: Why::NotTakenOut,
+        }];
+        assert_eq!((applied.changed, applied.left), (1, left), "{unreadable}");
+        assert!(applied.still_waits, "{unreadable}");
+        assert_eq!(world.contents.waiting(ID), 1, "{unreadable}");
+
+        // The next start, once it can.
+        *world.hook.lock().unwrap() = None;
+        holds.lock().unwrap().take();
+        let applied = world.apply().await;
+        assert_eq!(
+            (applied.changed, applied.left, applied.still_waits),
+            (1, Vec::new(), false),
+            "{unreadable}"
+        );
+        let now = files_below(&dir.join("plugins"));
+        assert_eq!(names(&now), ["b.jar.disabled"], "{unreadable}");
+    }
+}
+
+/// What fails to go and is not there any more cannot be waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_of_what_is_gone_by_then_does_not_wait() {
+    let world = World::new(NOWHERE);
+    let dir = world.add(ID);
+    write(&dir, "plugins/a.jar", b"a");
+    world.run(ID).await;
+    let a = world.item(Kind::Plugin, "a.jar").await;
+    world.change(vec![Edit::Out(a)]).await.unwrap();
+    world.stop(ID).await;
+    world.contents.trash_with(Arc::new(|server, at| {
+        fs::remove_file(server.dir.join(at)).unwrap();
+        Err(Error::Cancelled)
+    }));
+
+    let applied = world.apply().await;
+    assert_eq!((applied.changed, applied.still_waits), (0, false));
+    assert_eq!(world.contents.waiting(ID), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_on_outlasts_a_record_that_cannot_be_written() {
+    for given_up in [false, true] {
+        let world = World::new(NOWHERE);
+        let dir = world.add(ID);
+        write(&dir, "plugins/a.jar", b"a");
+        write(&dir, "plugins/b.jar", b"b");
+        // Done at once, so that there is a record to hold.
+        write(&dir, "plugins/c.jar", b"c");
+        let c = world.item(Kind::Plugin, "c.jar").await;
+        world.change(vec![Edit::Off(c)]).await.unwrap();
+        world.run(ID).await;
+        let a = world.item(Kind::Plugin, "a.jar").await;
+        let b = world.item(Kind::Plugin, "b.jar").await;
+        let edits = vec![Edit::Out(a), Edit::Off(b)];
+        world.change(edits).await.unwrap();
+        world.stop(ID).await;
+        world
+            .contents
+            .trash_with(Arc::new(|_, _| Err(Error::Cancelled)));
+        let record = world.paths.state.join("content").join(format!("{ID}.json"));
+        let reading = held(&record);
+        let applied = world.apply().await;
+        assert_eq!((applied.changed, applied.still_waits), (1, true));
+        drop(reading);
+
+        if given_up {
+            let dropped = world.contents.drop_waiting(&world.backups, ID);
+            dropped.await.unwrap();
+            assert_eq!(world.contents.waiting(ID), 0);
+        } else {
+            world.apply().await;
+            assert_eq!(world.contents.waiting(ID), 1);
+        }
+        assert!(dir.join("plugins/a.jar").exists());
+    }
+}
+
+/// A version of Modrinth's that does not work without `lib`.
+fn needing_lib(uri: &str, kind: Kind, name: &str) -> Edit {
+    let mut needing = version(uri, "needy", "1", name, b"needy");
+    needing.needs = vec![Need {
+        project: Some("lib".to_string()),
+        version: None,
+        how: How::Required,
+    }];
+    put(kind, needing, None)
+}
+
+fn lib_as(uri: &str, kind: Kind) -> Edit {
+    let (name, bytes): (_, &[u8]) = match kind {
+        Kind::DataPack => ("lib.zip", b"lib pack"),
+        _ => ("lib.jar", b"lib"),
+    };
+    put(kind, version(uri, "lib", "1", name, bytes), None)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_pack_and_a_plugin_of_one_project_do_not_stand_for_each_other() {
+    let files = cdn(&[
+        ("lib.jar", b"lib"),
+        ("lib.zip", b"lib pack"),
+        ("needy.jar", b"needy"),
+        ("needy.zip", b"needy"),
+    ])
+    .await;
+    let uri = files.uri();
+    // Of what kind the one is that needs, whether there is the other kind of
+    // it too, which of the two is turned off, and whether that is left.
+    for (needer, both, off, left) in [
+        (Kind::Plugin, true, Kind::Plugin, true),
+        (Kind::DataPack, true, Kind::DataPack, true),
+        (Kind::Plugin, true, Kind::DataPack, false),
+        // Nothing of its own kind: the other stands in.
+        (Kind::Plugin, false, Kind::DataPack, true),
+    ] {
+        let case = format!("{needer:?} {both} {off:?}");
+        let world = World::new(&uri);
+        world.add(ID);
+        let name = match needer {
+            Kind::DataPack => "needy.zip",
+            _ => "needy.jar",
+        };
+        let mut edits = vec![needing_lib(&uri, needer, name), lib_as(&uri, off)];
+        if both {
+            let other = match off {
+                Kind::DataPack => Kind::Plugin,
+                _ => Kind::DataPack,
+            };
+            edits.push(lib_as(&uri, other));
+        }
+        world.change(edits).await.unwrap();
+        let needy = world.item(needer, name).await;
+        world.change(vec![Edit::Off(needy)]).await.unwrap();
+        world.run(ID).await;
+        let file = if off == Kind::DataPack {
+            "lib.zip"
+        } else {
+            "lib.jar"
+        };
+        let lib = world.item(off, file).await;
+        let listed = world.list(needer).await;
+        let needy = listed.iter().find(|item| item.file.starts_with("needy"));
+        let needy = needy.unwrap().at.clone();
+        world.change(vec![Edit::Off(lib)]).await.unwrap();
+        world.change(vec![Edit::On(needy)]).await.unwrap();
+        world.stop(ID).await;
+
+        let applied = world.apply().await;
+        let needed = Left {
+            title: "The lib".to_string(),
+            why: Why::Needed,
+        };
+        let expected = if left { vec![needed] } else { Vec::new() };
+        assert_eq!(applied.left, expected, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_pack_that_comes_does_not_stand_for_a_plugin_that_does_not() {
+    let files = cdn(&[
+        ("lib.jar", b"lib"),
+        ("lib.zip", b"lib pack"),
+        ("needy.jar", b"needy"),
+    ])
+    .await;
+    let uri = files.uri();
+    let world = World::new(&uri);
+    let dir = world.add(ID);
+    world.run(ID).await;
+    let edits = vec![
+        lib_as(&uri, Kind::Plugin),
+        lib_as(&uri, Kind::DataPack),
+        needing_lib(&uri, Kind::Plugin, "needy.jar"),
+    ];
+    world.change(edits).await.unwrap();
+    world.stop(ID).await;
+    let fetched = world.paths.cache.join("content").join(sha512(b"lib").hex());
+    fs::remove_file(fetched).unwrap();
+
+    let applied = world.apply().await;
+    let left = |title: &str, why| Left {
+        title: title.to_string(),
+        why,
+    };
+    let expected = [left("The lib", Why::NotHad), left("The needy", Why::Needs)];
+    assert_eq!(applied.left, expected);
+    assert!(files_below(&dir.join("plugins")).is_empty());
+}

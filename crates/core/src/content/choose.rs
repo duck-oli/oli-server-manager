@@ -105,7 +105,7 @@ struct Here {
 }
 
 /// The kinds whose files can do for what is needed of `kind`.
-fn stand_ins(kind: Kind) -> &'static [Kind] {
+pub(super) fn stand_ins(kind: Kind) -> &'static [Kind] {
     match kind {
         Kind::Mod | Kind::Plugin => &[Kind::DataPack],
         Kind::DataPack => &[Kind::Mod, Kind::Plugin],
