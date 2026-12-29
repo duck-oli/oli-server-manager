@@ -130,7 +130,13 @@ pub struct Ready {
     pub(crate) game: Vec<String>,
     /// What stands for these, but for who plays.
     pub(crate) values: HashMap<&'static str, String>,
+    /// Asked right before the game is let run.
+    pub(crate) offer: Option<Offer>,
 }
+
+/// Tells whether a game is still to be started. Neither the disk nor the net is waited
+/// for in it.
+pub type Offer = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// What stands for the address in the arguments of a version that has none of its own.
 const SERVER: &str = "oli_server";
@@ -151,6 +157,12 @@ impl Ready {
     /// reached is known for certain only right before the start.
     pub fn join(&mut self, address: SocketAddr) {
         self.values.extend(joining(Some(address)));
+    }
+
+    /// Has the game run only if this says so at the very last: to write down what is
+    /// started takes its time. See [`Error::NoOffer`].
+    pub fn only_if(&mut self, offer: Offer) {
+        self.offer = Some(offer);
     }
 }
 
@@ -235,6 +247,7 @@ pub async fn ready(launch: &Launch, home: &Home, job: &Job) -> Result<Ready> {
         main_class,
         game: words.game,
         values: words.values,
+        offer: None,
     })
 }
 

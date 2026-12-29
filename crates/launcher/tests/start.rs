@@ -1813,6 +1813,37 @@ async fn a_game_whose_start_cannot_be_noted_does_not_run() {
 }
 
 #[tokio::test]
+async fn a_game_that_is_not_offered_any_more_does_not_run_and_is_not_noted() {
+    let mut world = World::with(&["26.4.1"]);
+    let launch = world.launch("26.4.1");
+    world.orders("args\nexit=0");
+    let mut ready = world.ready(&launch).await.unwrap();
+    let note = world.root.join("state/game.json");
+    // It is asked for once all is written down, when the game could run at once.
+    let noted = Arc::new(Mutex::new(Vec::new()));
+    let (told, at) = (noted.clone(), note.clone());
+    ready.only_if(Arc::new(move || {
+        told.lock().unwrap().push(at.is_file());
+        false
+    }));
+    let start = world.start();
+
+    let refused = start.start(&ready, &session()).await.err();
+
+    assert!(matches!(refused, Some(Error::NoOffer)), "{refused:?}");
+    assert_eq!(*noted.lock().unwrap(), [true]);
+    assert!(!note.exists());
+    assert!(start.running().is_none() && world.start().running().is_none());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!world.game().join("args.txt").exists());
+
+    // The next one is started as always.
+    ready.only_if(Arc::new(|| true));
+    let mut running = start.start(&ready, &session()).await.unwrap();
+    assert_eq!(running.ended().await, Ended::Fine);
+}
+
+#[tokio::test]
 async fn a_number_that_another_process_has_by_now_is_not_the_game() {
     let world = World::with(&[]);
     let note = |text: &str| world.put(world.root.join("state/game.json"), text);

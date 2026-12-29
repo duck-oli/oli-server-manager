@@ -2120,6 +2120,78 @@ async fn what_the_owner_changes_in_the_last_wait_before_the_game_is_not_started_
     }
 }
 
+/// The same while the start is written down: the game is held back until then.
+#[tokio::test(start_paused = true)]
+async fn what_the_owner_changes_while_the_game_is_held_back_is_seen_before_it_runs() {
+    type Change = fn(&World);
+    let stops: [(Change, &str); 3] = [
+        (
+            |world| {
+                let off = |server: &mut Server| server.card.as_mut().unwrap().state = State::Off;
+                world.managers.change("lab", off);
+            },
+            "서버 주인이 켜면 들어갈 수 있습니다",
+        ),
+        (
+            |world| {
+                let out = |server: &mut Server| server.card.as_mut().unwrap().let_in = Some(false);
+                world.managers.change("lab", out);
+            },
+            "서버 주인이 아직 들여보내지 않았습니다. 닉네임을 알려 주세요",
+        ),
+        (|world| unlist(world, "lab"), ""),
+    ];
+    for (at, (change, text)) in stops.into_iter().enumerate() {
+        let world = world().await;
+        world.fake.hold("go");
+        world.press("lab");
+        world.called("go oli_friend").await;
+        change(&world);
+        world.rest().await;
+        world.fake.let_on();
+        world.until(|shown| shown.doing.is_none()).await;
+        world.rest().await;
+        assert_eq!(world.now().playing, None, "{at}");
+        assert_eq!(world.text("lab"), text, "{at}");
+        let door = Arc::strong_count(&world.fake.door);
+        assert_eq!(door, 1, "{at}: the door is shut");
+    }
+    // Where it is another by then, it is made ready for that, and started once.
+    let world = world().await;
+    world.fake.hold("go");
+    world.press("lab");
+    world.called("go oli_friend").await;
+    world.managers.change("lab", |server| {
+        server.card.as_mut().unwrap().address = Some("other.example:25565".into());
+    });
+    world.rest().await;
+    world.fake.let_on();
+    world.until(|shown| shown.playing.is_some()).await;
+    assert_eq!(count(&world, "go oli_friend"), 2);
+    assert_eq!(count(&world, "way lab"), 2);
+}
+
+/// Else the friend who ends the launcher then is asked about a game that never was.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_is_tried_again_goes_through_no_door_meanwhile() {
+    let world = world().await;
+    world.fake.told(|told| {
+        let held = || {
+            let source = std::io::Error::from_raw_os_error(32);
+            let path = "X:/java.exe".into();
+            mcsm_core::Error::Io { path, source }.into()
+        };
+        told.refusals.insert("go", Box::new(held));
+    });
+    world.press("lab");
+    world.called("go oli_friend").await;
+    world.rest().await;
+
+    let doing = world.now().doing.unwrap();
+
+    assert_eq!((doing.step, doing.by_door), (Step::Checking, false));
+}
+
 fn has_game_of(server: &mut Server, game: &str) {
     server.game = game.into();
     server.card.as_mut().unwrap().game = game.into();
@@ -3716,16 +3788,14 @@ async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() 
     world.ends(Ended::Fine).await;
     assert_eq!(world.work.log(&id("lab")).await, "");
 
-    // Of one that is being started, too: nothing stops that any more.
-    world.fake.hold("go");
+    // Of one that was let run and has no window yet, too: nothing stops that any more.
     world.press("oak");
-    world
-        .until(|shown| step(shown) == Some(Step::Starting))
-        .await;
+    world.called("go oli_friend").await;
+    world.rest().await;
+    assert_eq!(step(&world.now()), Some(Step::Starting));
     unlist(&world, "oak");
     world.rest().await;
     assert!(is_kept(&world, "oak") && world.now().does(&id("oak")));
-    world.fake.let_on();
     world.game(|look| look.window = true);
     world.until(|shown| shown.plays(&id("oak"))).await;
     world.ends(Ended::Fine).await;
