@@ -202,31 +202,27 @@ impl Drop for Flow {
     }
 }
 
-/// The parts of a datagram for a path that lets `room` bytes through. None if there
-/// would be too many.
-fn split(flow: u16, number: u16, datagram: &[u8], room: usize) -> Vec<Bytes> {
+/// The parts of a datagram for a path that lets `room` bytes through, each made as
+/// it is asked for. None if there would be too many.
+fn split(flow: u16, number: u16, datagram: &[u8], room: usize) -> impl Iterator<Item = Bytes> {
     let room = room.saturating_sub(HEAD);
     let count = match (datagram.len(), room) {
         (0, _) => 1,
-        (_, 0) => return Vec::new(),
+        (_, 0) => 0,
         (length, _) => length.div_ceil(room),
     };
-    let Ok(count) = u8::try_from(count) else {
-        return Vec::new();
-    };
-    (0..count)
-        .map(|at| {
-            let start = usize::from(at) * room;
-            let part = &datagram[start..datagram.len().min(start + room)];
-            let mut bytes = BytesMut::with_capacity(HEAD + part.len());
-            bytes.put_u16(flow);
-            bytes.put_u16(number);
-            bytes.put_u8(at);
-            bytes.put_u8(count);
-            bytes.put_slice(part);
-            bytes.freeze()
-        })
-        .collect()
+    let count = u8::try_from(count).unwrap_or(0);
+    (0..count).map(move |at| {
+        let start = usize::from(at) * room;
+        let part = &datagram[start..datagram.len().min(start + room)];
+        let mut bytes = BytesMut::with_capacity(HEAD + part.len());
+        bytes.put_u16(flow);
+        bytes.put_u16(number);
+        bytes.put_u8(at);
+        bytes.put_u8(count);
+        bytes.put_slice(part);
+        bytes.freeze()
+    })
 }
 
 struct Part {
@@ -320,25 +316,30 @@ mod tests {
     use super::*;
 
     fn parts(number: u16, datagram: &[u8], room: usize) -> Vec<Part> {
-        let parts = split(1, number, datagram, room).into_iter();
+        let parts = split(1, number, datagram, room);
         parts.map(|part| Part::read(part).unwrap()).collect()
     }
 
     #[test]
     fn only_what_does_not_fit_is_split() {
         let voice = [5; 1275];
-        assert_eq!(split(1, 1, &voice, 1281).len(), 1);
-        assert_eq!(split(1, 1, &voice, 1280).len(), 2);
-        assert_eq!(split(1, 1, &[], 1280).len(), 1);
-        assert!(
-            split(1, 1, &voice, 1280)
-                .iter()
-                .all(|part| part.len() <= 1280)
-        );
+        assert_eq!(split(1, 1, &voice, 1281).count(), 1);
+        assert_eq!(split(1, 1, &voice, 1280).count(), 2);
+        assert_eq!(split(1, 1, &[], 1280).count(), 1);
+        assert!(split(1, 1, &voice, 1280).all(|part| part.len() <= 1280));
         // A path that lets nothing through, or too little at a time.
-        assert!(split(1, 1, &voice, 6).is_empty());
-        assert_eq!(split(1, 1, &[0; 255], 7).len(), 255);
-        assert!(split(1, 1, &[0; 256], 7).is_empty());
+        assert_eq!(split(1, 1, &voice, 6).count(), 0);
+        assert_eq!(split(1, 1, &[0; 255], 7).count(), 255);
+        assert_eq!(split(1, 1, &[0; 256], 7).count(), 0);
+    }
+
+    #[test]
+    fn what_fits_goes_without_a_list_of_its_parts() {
+        let voice = [5; 160];
+        let before = crate::counted::all();
+        let parts = split(1, 1, &voice, 1200).count();
+        // The one piece is the part itself.
+        assert_eq!((parts, crate::counted::all() - before), (1, 1));
     }
 
     #[test]
@@ -437,7 +438,7 @@ mod tests {
         let mut flows = Flows::default();
         let mut outlet = flows.open(1, Instant::now()).unwrap();
         for (number, pause, comes) in [(1, 400, false), (2, 100, true)] {
-            let parts = split(1, number, &[number as u8; 20], 16);
+            let parts: Vec<Bytes> = split(1, number, &[number as u8; 20], 16).collect();
             flows.take(parts[0].clone(), Instant::now());
             tokio::time::advance(Duration::from_millis(pause)).await;
             flows.take(parts[1].clone(), Instant::now());
@@ -453,7 +454,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let mut flows = Flows::default();
         let _first = flows.open(1, at(0)).unwrap();
-        flows.take(split(1, 1, &[0; 20], 16).remove(0), at(0));
+        flows.take(split(1, 1, &[0; 20], 16).next().unwrap(), at(0));
         assert_eq!(flows.partial.0.len(), 1);
         flows.close(1, at(100));
         assert!(flows.partial.0.is_empty());

@@ -27,7 +27,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    carry::{pipe, read_datagram},
+    carry::{AMISS, Room, datagram_comes, pipe},
     invite::Secret,
     net::{
         CLOSED, FILE_ON_WAY, FILE_READ, FILES, Key, MAX_STREAMS, Net, NetError, NetResult, Side,
@@ -567,6 +567,7 @@ async fn serve(
         address: seat.address,
         connection: connection.clone(),
         datagrams: datagrams.clone(),
+        room: Mutex::default(),
         long: Semaphore::new(1),
         files: Semaphore::new(FILES),
         backlog: Backlog::new(),
@@ -605,6 +606,9 @@ struct Guest {
     address: Ipv4Addr,
     connection: Connection,
     datagrams: Arc<Datagrams>,
+    /// What a server sends to this friend is read into it: one room for all their
+    /// flows, not one for each that waits.
+    room: Mutex<Room>,
     /// A list can be of megabytes. A friend has one at a time in the memory, however
     /// many they ask for and do not read.
     long: Semaphore,
@@ -827,10 +831,11 @@ impl Guest {
         let mut looked = Instant::now();
         let mut more = [0; 1];
         loop {
-            let (datagram, to_server) = tokio::select! {
-                Some(datagram) = flow.next() => (Some(datagram), true),
-                datagram = read_datagram(&socket) => (Some(datagram), false),
-                () = sleep_until(looked + LOOK) => (None, true),
+            // `None` where the server has sent something.
+            let to_server = tokio::select! {
+                Some(datagram) = flow.next() => Some(Some(datagram)),
+                () = datagram_comes(&socket) => None,
+                () = sleep_until(looked + LOOK) => Some(None),
                 // The friend says nothing more here: this is its end.
                 _ = stream.recv.read(&mut more) => return Ok(()),
             };
@@ -841,9 +846,9 @@ impl Guest {
                 }
                 looked = Instant::now();
             }
-            match datagram {
+            match to_server {
                 // The server's port can be closed for a moment.
-                Some(datagram) if to_server => {
+                Some(Some(datagram)) => {
                     let sent = socket.send(&datagram);
                     if self
                         .house
@@ -854,8 +859,24 @@ impl Guest {
                         return Ok(());
                     }
                 }
-                Some(datagram) => flow.send(&datagram),
-                None => {}
+                Some(None) => {}
+                None => {
+                    // Read and sent on in one go, which never waits.
+                    let amiss = {
+                        let mut room = self.room.lock().unwrap();
+                        match room.take(&socket) {
+                            Ok(Some((datagram, _))) => {
+                                flow.send(datagram);
+                                false
+                            }
+                            Ok(None) => false,
+                            Err(_) => true,
+                        }
+                    };
+                    if amiss {
+                        sleep(AMISS).await;
+                    }
+                }
             }
         }
     }

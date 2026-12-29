@@ -15,6 +15,9 @@ extern crate self as mcsm_link;
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+#[cfg(test)]
+mod counted;
+
 #[cfg(feature = "net")]
 mod carry;
 #[cfg(feature = "net")]
