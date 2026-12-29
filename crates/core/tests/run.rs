@@ -1787,13 +1787,14 @@ async fn a_start_that_is_let_go_can_be_made_again() {
 async fn a_start_asks_for_java_anew_when_the_one_there_does_not_run() {
     let world = World::new().await;
     world.add("a", "");
-    std::fs::write(java_exe(&world.paths), "no program").unwrap();
+    let list = java_exe(&world.paths).with_file_name("../mcsm-files");
+    std::fs::write(list, "lib/gone\n").unwrap();
 
-    // No publisher has it here, so the start fails as before.
-    let started = world.start("a").await;
+    // No publisher has it here, so it is started with it all the same.
+    world.run("a").await;
 
-    assert!(started.is_err(), "{started:?}");
     assert!(!world.http.received_requests().await.unwrap().is_empty());
+    world.supervisor.stop("a").await.unwrap();
 }
 
 /// Why a server ended says nothing of its Java.

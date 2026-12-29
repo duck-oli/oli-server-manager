@@ -212,6 +212,12 @@ impl World {
         self.paths.java.join(folder).join("bin").join("java.exe")
     }
 
+    /// Puts a Java there that runs and does not tell its version.
+    fn broken(&self, folder: &str) {
+        write(&self.java_exe(folder), fake_server());
+        write(&self.java_exe(folder).with_file_name("no-version"), b"");
+    }
+
     /// Puts a `java.exe` where an installed one would be.
     fn installed(&self, folder: &str) {
         write(&self.java_exe(folder), b"installed");
@@ -1621,7 +1627,7 @@ impl World {
 #[tokio::test]
 async fn a_java_that_does_not_run_is_got_anew_once() {
     let world = World::new().await;
-    world.installed("adoptium-25-jre");
+    world.broken("adoptium-25-jre");
     write(
         &world.paths.java.join("adoptium-25-jre/stale"),
         b"of the broken one",
@@ -1665,18 +1671,18 @@ async fn a_java_that_runs_is_not_asked_for() {
 async fn a_broken_java_stays_while_no_new_one_can_be_got() {
     // The publisher cannot be asked.
     let world = World::new().await;
-    world.installed("adoptium-25-jre");
+    world.broken("adoptium-25-jre");
     let at = "/adoptium/v3/assets/latest/25/hotspot";
     world.get(at, ResponseTemplate::new(500)).await;
 
     let java = world.to_run().await.unwrap();
 
     assert_eq!(java.exe, world.java_exe("adoptium-25-jre"));
-    assert_eq!(world.read("bin/java.exe"), b"installed");
+    assert_eq!(world.requests_for("/adoptium/").await, 1);
 
     // The download fails.
     let world = World::new().await;
-    world.installed("adoptium-25-jre");
+    world.broken("adoptium-25-jre");
     world
         .assets(25, "jre", &world.asset("25_jre", &whole_zip()))
         .await;
@@ -1684,7 +1690,8 @@ async fn a_broken_java_stays_while_no_new_one_can_be_got() {
 
     world.to_run().await.unwrap();
 
-    assert_eq!(world.read("bin/java.exe"), b"installed");
+    assert_eq!(world.requests_for("/zip/").await, 1);
+    assert!(world.read("bin/java.exe") == fake_server());
     assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
 }
 
@@ -1693,12 +1700,20 @@ async fn a_broken_java_stays_while_no_new_one_can_be_got() {
 #[tokio::test]
 async fn a_new_java_that_does_not_run_either_is_not_put_in_place_nor_got_again() {
     let world = World::new().await;
-    world.installed("adoptium-25-jre");
-    world.adoptium(25, "jre", &java_zip("jdk-25")).await;
+    world.broken("adoptium-25-jre");
+    write(
+        &world.paths.java.join("adoptium-25-jre/stale"),
+        b"of the old one",
+    );
+    let zip = zip_of(&[
+        ("jdk-25/bin/java.exe", fake_server()),
+        ("jdk-25/bin/no-version", b""),
+    ]);
+    world.adoptium(25, "jre", &zip).await;
 
     world.to_run().await.unwrap();
 
-    assert_eq!(world.read("bin/java.exe"), b"installed");
+    assert_eq!(world.read("stale"), b"of the old one");
     assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
     world.to_run().await.unwrap();
     assert_eq!(world.requests_for("/zip/").await, 1);
@@ -1747,7 +1762,7 @@ async fn a_server_that_starts_while_the_new_java_comes_keeps_the_old_one() {
 #[tokio::test]
 async fn two_starts_get_a_broken_java_anew_once() {
     let world = World::new().await;
-    world.installed("adoptium-25-jre");
+    world.broken("adoptium-25-jre");
     world.adoptium(25, "jre", &whole_zip()).await;
 
     let (one, other) = tokio::join!(world.to_run(), world.to_run());
@@ -1756,4 +1771,77 @@ async fn two_starts_get_a_broken_java_anew_once() {
     other.unwrap();
     assert!(world.read("bin/java.exe") == fake_server());
     assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
+/// A virus scanner or a busy PC says nothing about the Java: the server is
+/// started with it, as it was before.
+#[tokio::test]
+async fn a_java_that_cannot_be_started_just_now_is_not_got_anew() {
+    let world = World::new().await;
+    world.installed("adoptium-25-jre");
+
+    let java = world.to_run().await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(world.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_java_that_is_slow_to_answer_is_not_got_anew() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    let bin = world.paths.java.join("adoptium-25-jre/bin");
+    std::fs::remove_file(bin.join("no-version")).unwrap();
+    write(&bin.join("slow-version"), b"");
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn what_a_new_java_writes_while_it_is_asked_is_no_file_of_its_list() {
+    let world = World::new().await;
+    world.broken("adoptium-25-jre");
+    let zip = zip_of(&[
+        ("jdk-25/bin/java.exe", fake_server()),
+        ("jdk-25/bin/writes-at-version", b""),
+    ]);
+    world.adoptium(25, "jre", &zip).await;
+    world.to_run().await.unwrap();
+    let written = world.paths.java.join("adoptium-25-jre/bin/left-by-version");
+    std::fs::remove_file(written).unwrap();
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
+/// A scanner that took the exe alone leaves a server running from the rest.
+#[tokio::test]
+async fn a_java_without_its_exe_that_a_program_runs_from_is_not_deleted() {
+    let world = World::new().await;
+    world.adoptium(25, "jre", &whole_zip()).await;
+    let home = world.paths.java.join("adoptium-25-jre");
+    write(&home.join("a-file"), b"of the one in use");
+    let program = home.join("zz/run.exe");
+    write(&program, fake_server());
+    let mut runs = std::process::Command::new(&program)
+        .current_dir(world.dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let java = world.to_run().await;
+
+    let left = world.read("a-file");
+    runs.kill().unwrap();
+    runs.wait().unwrap();
+    assert!(java.is_err(), "{java:?}");
+    assert_eq!(left, b"of the one in use");
+    // Once none runs from it.
+    world.to_run().await.unwrap();
+    assert!(world.read("bin/java.exe") == fake_server());
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
 }

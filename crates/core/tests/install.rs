@@ -1132,8 +1132,8 @@ async fn a_java_of_the_users_own_that_is_too_old_makes_no_server() {
 #[tokio::test]
 async fn making_a_server_asks_for_java_anew_when_the_one_there_does_not_run() {
     let world = World::new().await;
-    let java = world.paths.java.join("mojang-25-jre/bin/java.exe");
-    std::fs::write(java, "no program").unwrap();
+    let list = world.paths.java.join("mojang-25-jre/mcsm-files");
+    std::fs::write(list, "lib/gone\n").unwrap();
     let fake = world.jar().await;
 
     // No publisher has it here.

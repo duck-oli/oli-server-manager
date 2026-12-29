@@ -186,9 +186,31 @@ impl JavaStore {
             JavaNeed::Build => JavaVendor::Adoptium,
         };
         Image::meeting(need).iter().find_map(|image| {
-            let exe = java_exe(&self.root.join(folder(vendor, major, *image)));
+            let name = folder(vendor, major, *image);
+            self.put_back(&name);
+            let exe = java_exe(&self.root.join(name));
             exe.is_file().then_some(JavaHome { exe, vendor, major })
         })
+    }
+
+    /// Gives the Java of the folder `name` its name again where it was moved out
+    /// of the way for a new one and neither has it: the exchange could not be
+    /// ended then.
+    fn put_back(&self, name: &str) {
+        let target = self.root.join(name);
+        let aside = aside_of(&target);
+        if !aside.is_dir() || refuse_server(&self.state, &aside).is_err() {
+            return;
+        }
+        // Held, so that no exchange begins meanwhile. One that is under way
+        // moves them itself.
+        let running = lock(&self.downloads.0);
+        if running.contains_key(name) || target.exists() {
+            return;
+        }
+        if let Err(error) = std::fs::rename(&aside, &target) {
+            tracing::warn!(kind = ?error.kind(), "a Java cannot be put back yet");
+        }
     }
 
     /// `find`, downloading the Java first if it is not there. Where `vendor` has
@@ -273,7 +295,7 @@ impl JavaStore {
             false => (folder(java.vendor, java.major, Image::Jre), JavaNeed::Run),
         };
         let home = self.root.join(&name);
-        if sound(&home).await || lock(&self.hopeless).contains(&name) || in_use(&home) {
+        if !broken(&home).await || lock(&self.hopeless).contains(&name) || in_use(&home) {
             return Ok(None);
         }
         tracing::warn!(folder = %name, "a Java does not run and is got anew");
@@ -471,10 +493,7 @@ impl JavaStore {
                     };
                     // Another call may have finished it since this one looked.
                     let target = self.root.join(&package.folder);
-                    let there = match anew {
-                        true => sound(&target).await,
-                        false => java_exe(&target).is_file(),
-                    };
+                    let there = java_exe(&target).is_file() && !(anew && broken(&target).await);
                     let result = if there {
                         Ok(())
                     } else {
@@ -537,36 +556,60 @@ impl JavaStore {
                 &zip.url,
             ),
         };
+        // Before the new one is run: what it writes then is none of its files.
+        stage.list_files()?;
         // The one that is there goes only for one that does run.
         if anew && !runs(&java_exe(&stage.home)).await {
             lock(&self.hopeless).insert(package.folder.clone());
             return Err(Error::NotJava(java_exe(&stage.target)));
         }
-        stage.publish(url, anew, cancel).await
+        stage.publish(url, cancel).await
     }
 }
 
-/// Whether the Java in the folder `home` has all its files and tells its version.
-async fn sound(home: &Path) -> bool {
-    let whole = match std::fs::read_to_string(home.join(FILES)) {
-        Ok(list) => list.lines().all(|file| home.join(file).is_file()),
-        // Got before lists were written.
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
-    };
-    whole && runs(&java_exe(home)).await
+/// Whether the Java of the app in the folder `home` is broken: a file of its
+/// list is missing, or it ran and showed no version. One that could not be
+/// started just now, or did not answer in time, has shown nothing.
+async fn broken(home: &Path) -> bool {
+    lacks_a_file(home) || matches!(version_of(&java_exe(home)).await, Ok(Answer::NotJava))
+}
+
+fn lacks_a_file(home: &Path) -> bool {
+    // A Java that was got before lists were written has none.
+    std::fs::read_to_string(home.join(FILES)).is_ok_and(|list| {
+        list.lines().any(|file| {
+            std::fs::metadata(home.join(file))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+    })
 }
 
 async fn runs(java_exe: &Path) -> bool {
+    matches!(version_of(java_exe).await, Ok(Answer::Version(_)))
+}
+
+/// What the Java of the app at `java_exe` does when it is asked for its version.
+async fn version_of(java_exe: &Path) -> Result<Answer> {
     let mut command = std::process::Command::new(java_exe);
     own_environment(&mut command, java_exe);
     command.arg("-version");
-    ask_version(java_exe, command).await.is_ok()
+    ask(java_exe, command).await
+}
+
+/// The name a Java has while a new one takes its place.
+fn aside_of(target: &Path) -> PathBuf {
+    target.with_extension("old")
 }
 
 /// Whether a program runs from the Java in `home`: what Windows has loaded cannot
 /// be opened to be written to. Nothing is written.
 fn in_use(home: &Path) -> bool {
-    files_under(home).unwrap_or_default().iter().any(|file| {
+    let files = match files_under(home) {
+        Ok(files) => files,
+        // What cannot be looked through may well have a program that runs.
+        Err(error) => return error.kind() != io::ErrorKind::NotFound,
+    };
+    files.iter().any(|file| {
         let loaded = file.extension().is_some_and(|extension| {
             extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("dll")
         });
@@ -634,8 +677,26 @@ pub(crate) async fn starts_with(java_exe: &Path, option: &str) -> bool {
     ask_version(java_exe, command).await.is_ok()
 }
 
+/// What a program did that was asked for its version.
+enum Answer {
+    Version(u32),
+    /// It ended with an error, or told no version of a Java.
+    NotJava,
+    /// It did not answer in time.
+    Late,
+}
+
 /// Runs `command`, which has the Java at `java_exe` tell its version.
 async fn ask_version(java_exe: &Path, command: std::process::Command) -> Result<u32> {
+    match ask(java_exe, command).await? {
+        Answer::Version(major) => Ok(major),
+        Answer::NotJava | Answer::Late => Err(Error::NotJava(java_exe.to_path_buf())),
+    }
+}
+
+/// `ask_version`, telling one that is no Java from one that is late. An error if
+/// it could not be started.
+async fn ask(java_exe: &Path, command: std::process::Command) -> Result<Answer> {
     let failed = |source| Error::Io {
         path: java_exe.to_path_buf(),
         source,
@@ -663,20 +724,19 @@ async fn ask_version(java_exe: &Path, command: std::process::Command) -> Result<
         (child.wait().await, out, err)
     };
     let answered = tokio::time::timeout(PROBE_LIMIT, answer).await;
-    let not_java = || Error::NotJava(java_exe.to_path_buf());
     let Ok((status, out, err)) = answered else {
         // Waited for, so that nothing is left running.
         if let Err(source) = child.kill().await {
             tracing::warn!(kind = %source.kind(), "cannot stop a Java that did not answer");
         }
-        return Err(not_java());
+        return Ok(Answer::Late);
     };
     if !status.map_err(failed)?.success() {
-        return Err(not_java());
+        return Ok(Answer::NotJava);
     }
-    parse_major(&String::from_utf8_lossy(&err))
-        .or_else(|| parse_major(&String::from_utf8_lossy(&out)))
-        .ok_or_else(not_java)
+    let major = parse_major(&String::from_utf8_lossy(&err))
+        .or_else(|| parse_major(&String::from_utf8_lossy(&out)));
+    Ok(major.map_or(Answer::NotJava, Answer::Version))
 }
 
 /// The first `PROBE_OUTPUT` bytes of a stream. The rest is read and dropped, so
@@ -889,9 +949,9 @@ impl Stage {
     }
 
     /// Gives the Java its name, replacing a broken one, unless cancelled first.
-    /// `url` is where it came from. `anew`: the one that has the name makes way
-    /// only if nothing runs from it, and comes back if the new one cannot have it.
-    async fn publish(&self, url: &str, anew: bool, cancel: &CancellationToken) -> Result<()> {
+    /// `url` is where it came from. What has the name already makes way only if
+    /// nothing runs from it, and comes back if the new one cannot have it.
+    async fn publish(self, url: &str, cancel: &CancellationToken) -> Result<()> {
         if !java_exe(&self.home).is_file() {
             return Err(Error::BadAnswer {
                 url: url.to_string(),
@@ -902,24 +962,43 @@ impl Stage {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        self.list_files()?;
         refuse_server(&self.state, &self.target)?;
-        // Removed with the rest of the folder it is made in.
-        let aside = self.tmp.join("broken");
-        if anew {
-            let busy = || file_error(&self.target, io::ErrorKind::ResourceBusy.into());
-            if in_use(&self.target) {
-                return Err(busy());
-            }
-            std::fs::rename(&self.target, &aside).map_err(|_| busy())?;
-        } else {
-            remove(&self.target)?;
+        if !self.target.exists() {
+            return self.take_name(cancel).await;
         }
-        let named = self.take_name(cancel).await;
-        if named.is_err() && anew && std::fs::rename(&aside, &self.target).is_err() {
-            tracing::warn!("a Java that was there is lost");
+        if in_use(&self.target) {
+            return Err(self.busy());
+        }
+        // A task of its own: once the old one is out of the way, this goes on to
+        // its end also when whoever asked for it gives up.
+        let target = self.target.clone();
+        tokio::spawn(self.take_place())
+            .await
+            .map_err(|error| file_error(&target, io::Error::other(error)))?
+    }
+
+    /// Moves what has the name out of the way and gives the new Java the name. If
+    /// that cannot be done, the old one gets it back, or stays where it is until
+    /// the next look for it.
+    async fn take_place(self) -> Result<()> {
+        let aside = aside_of(&self.target);
+        // Left by an earlier exchange.
+        refuse_server(&self.state, &aside)?;
+        remove(&aside)?;
+        std::fs::rename(&self.target, &aside).map_err(|_| self.busy())?;
+        let named = self.take_name(&CancellationToken::new()).await;
+        if named.is_ok() {
+            if remove(&aside).is_err() {
+                tracing::warn!("what was left of a Java stays for now");
+            }
+        } else if std::fs::rename(&aside, &self.target).is_err() {
+            tracing::warn!("a Java cannot be put back yet");
         }
         named
+    }
+
+    fn busy(&self) -> Error {
+        file_error(&self.target, io::ErrorKind::ResourceBusy.into())
     }
 
     async fn take_name(&self, cancel: &CancellationToken) -> Result<()> {
@@ -1128,7 +1207,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let result = stage.publish("url", false, &cancel).await;
+        let result = stage.publish("url", &cancel).await;
 
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         assert_eq!(std::fs::read(old).unwrap(), b"the old one");
@@ -1149,7 +1228,7 @@ mod tests {
             .unwrap();
         let cancel = CancellationToken::new();
         {
-            let mut publishing = std::pin::pin!(stage.publish("url", false, &cancel));
+            let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
             // Publishing waits only after a rename that failed, so one poll
             // that does not end it says that there was one.
             let first = std::future::poll_fn(|context| {
@@ -1163,10 +1242,114 @@ mod tests {
 
             assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         }
-        drop(stage);
         // Still held, and neither folder is left.
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         drop(scanner);
+    }
+
+    /// A stage whose new Java cannot take its name yet: a file of it is held as
+    /// a virus scanner does.
+    fn held_up(root: &Path, folder: &str) -> (Stage, std::fs::File) {
+        let Turn::Lead(lead) = Downloads::default().join(folder) else {
+            panic!("nothing else is downloading");
+        };
+        let stage = Stage::new(root, root, folder, Arc::new(lead)).unwrap();
+        std::fs::create_dir(stage.home.join("bin")).unwrap();
+        std::fs::write(java_exe(&stage.home), b"new").unwrap();
+        let scanner = held(&stage.home.join("held"));
+        (stage, scanner)
+    }
+
+    fn held(path: &Path) -> std::fs::File {
+        std::fs::write(path, b"held").unwrap();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4) // others may read and delete
+            .open(path)
+            .unwrap()
+    }
+
+    fn old_java(root: &Path, folder: &str) {
+        let exe = java_exe(&root.join(folder));
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(exe, b"old").unwrap();
+    }
+
+    /// A start or an install that is given up drops what it waits for.
+    #[tokio::test]
+    async fn an_exchange_goes_on_when_whoever_asked_for_it_gives_up() {
+        let root = tempfile::tempdir().unwrap();
+        old_java(root.path(), "java");
+        let (stage, scanner) = held_up(root.path(), "java");
+        let exe = java_exe(&root.path().join("java"));
+        let cancel = CancellationToken::new();
+        {
+            let publishing = stage.publish("url", &cancel);
+            tokio::select! {
+                result = publishing => panic!("{result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+        assert!(!exe.exists(), "the old one is out of the way");
+        drop(scanner);
+
+        for _ in 0..500 {
+            if exe.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn an_old_java_that_cannot_be_put_back_at_once_is_put_back_at_the_next_look() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&home.path().join("home"), &home.path().join("local"));
+        let store = JavaStore::new(&paths);
+        let folder = "mojang-25-jre";
+        old_java(&paths.java, folder);
+        let (stage, scanner) = held_up(&paths.java, folder);
+        let cancel = CancellationToken::new();
+        let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
+        tokio::select! {
+            result = &mut publishing => panic!("{result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        // Now the old one is held too, where it was moved to.
+        let aside = paths.java.join(format!("{folder}.old"));
+        let other = held(&aside.join("held"));
+
+        let result = publishing.await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(std::fs::read(java_exe(&aside)).unwrap(), b"old");
+        assert_eq!(store.find(JavaVendor::Mojang, 25, JavaNeed::Run), None);
+        drop((scanner, other));
+        let found = store.find(JavaVendor::Mojang, 25, JavaNeed::Run).unwrap();
+        assert_eq!(std::fs::read(found.exe).unwrap(), b"old");
+        assert!(!aside.exists());
+    }
+
+    #[test]
+    fn a_java_that_cannot_be_looked_through_counts_as_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("java");
+        std::fs::create_dir_all(home.join("lib")).unwrap();
+        assert!(!in_use(&home));
+        // A folder that no one else may list.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(0x0200_0000) // a folder
+            .open(home.join("lib"))
+            .unwrap();
+
+        assert!(in_use(&home));
+
+        drop(held);
+        assert!(!in_use(&root.path().join("gone")));
     }
 
     #[test]
