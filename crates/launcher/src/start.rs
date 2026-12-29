@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use mcsm_core::install::java_command;
 use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
@@ -38,8 +39,10 @@ const NOTE: &str = "game.json";
 const MAX_NOTE: u64 = 64 * 1024;
 /// The file in the folder of the game that Java reads its arguments from.
 const ARGUMENTS: &str = "oli-launcher.args";
-/// Where in that folder goes what the game prints, and how much of it.
-pub(crate) const OUTPUT: &str = "oli-launcher.log";
+/// Where a launcher up to 1.0.0 took down what every game prints, one after the other.
+const OUTPUT: &str = "oli-launcher.log";
+/// What the file of a single game begins and ends with, and how much goes into it.
+const OUTPUTS: (&str, &str) = ("oli-launcher-", ".log");
 const MAX_OUTPUT: u64 = 64 << 20;
 /// What stands there for the token.
 const HIDDEN: &[u8] = b"***";
@@ -82,6 +85,15 @@ struct Note {
     #[serde(flatten)]
     id: Id,
     game_dir: PathBuf,
+    /// The file among its logs with what it prints, `None` if none could be made.
+    #[serde(default = "of_before")]
+    output: Option<String>,
+}
+
+/// Where a launcher up to 1.0.0, which notes nothing of it, has taken down what the game
+/// prints.
+fn of_before() -> Option<String> {
+    Some(OUTPUT.to_owned())
 }
 
 impl Direct {
@@ -123,13 +135,15 @@ impl Inner {
             return Err(Error::GameOpen);
         }
         let folder = &ready.game_dir;
+        // A file of its own, so that what the game before has printed is never taken for
+        // this one's, and stays until this one runs. The new one goes again if it does
+        // not. A game is not kept from running for want of it.
         let logs = folder.join("logs");
-        std::fs::create_dir_all(&logs).map_err(failed(&logs))?;
-        let log = logs.join(OUTPUT);
-        // What the game before has printed stays until this one runs.
-        let mut kept = File::options();
-        let kept = kept.write(true).create(true).truncate(false).open(&log);
-        let log = kept.map_err(failed(&log))?;
+        let made = std::fs::create_dir_all(&logs).and_then(|()| new_output(&logs));
+        let made = made.inspect_err(|error| {
+            tracing::warn!(kind = ?error.kind(), "what a game prints is not taken down");
+        });
+        let (log, mut kept) = made.ok().map(NamedTempFile::into_parts).unzip();
         let (from, to) = std::io::pipe().map_err(failed(folder))?;
 
         let mut command = java_command(&ready.java, folder).into_std();
@@ -175,6 +189,7 @@ impl Inner {
         let note = Note {
             id,
             game_dir: folder.clone(),
+            output: kept.as_deref().and_then(name_of),
         };
         // Should the launcher end before the game runs, it goes along: else it would be
         // held for good, and noted as the game that is played. One that cannot be tied is
@@ -213,9 +228,10 @@ impl Inner {
             return Err(error);
         }
         *last = Some(note.clone());
-        if let Err(error) = log.set_len(0) {
-            tracing::warn!(kind = ?error.kind(), "what the game before has printed stays");
+        if let Some(kept) = &mut kept {
+            kept.disable_cleanup(true);
         }
+        tidy_outputs(&logs, note.output.as_deref());
         let secret = session.token.clone();
         let (tell, printed) = watch::channel(());
         let log = Told(log, tell);
@@ -256,12 +272,50 @@ pub struct Running {
     over: Option<CancellationToken>,
 }
 
+/// A new file among the logs of a game for what it prints.
+fn new_output(logs: &Path) -> std::io::Result<NamedTempFile> {
+    let (begins, ends) = OUTPUTS;
+    let mut new = tempfile::Builder::new();
+    new.prefix(begins).suffix(ends);
+    new.make_in(logs, |path| File::create_new(path))
+}
+
+fn name_of(path: &Path) -> Option<String> {
+    Some(path.file_name()?.to_str()?.to_owned())
+}
+
+/// Whether a file among the logs of a game is one the launcher has made.
+fn is_output(name: &str) -> bool {
+    let (begins, ends) = OUTPUTS;
+    let own = name
+        .strip_prefix(begins)
+        .and_then(|it| it.strip_suffix(ends));
+    // The letters that `tempfile` puts between them.
+    let is_own = |own: &str| own.len() == 6 && own.chars().all(|c| c.is_ascii_alphanumeric());
+    name == OUTPUT || own.is_some_and(is_own)
+}
+
+/// Removes what the games before have printed. What another program holds goes with a
+/// later one.
+fn tidy_outputs(logs: &Path, now: Option<&str>) {
+    for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let is_old = |name: &str| is_output(name) && Some(name) != now;
+        if name.to_str().is_some_and(is_old) && std::fs::remove_file(entry.path()).is_err() {
+            tracing::warn!("what a game before has printed cannot be removed yet");
+        }
+    }
+}
+
 /// What a game prints goes through this, which tells that there is more of it.
-struct Told(File, watch::Sender<()>);
+struct Told(Option<File>, watch::Sender<()>);
 
 impl Write for Told {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = self.0.write(bytes)?;
+        let Some(file) = &mut self.0 else {
+            return Ok(bytes.len());
+        };
+        let written = file.write(bytes)?;
         // Nothing is written where nothing is left to write, or to tell.
         if written > 0 {
             self.1.send_replace(());
@@ -270,7 +324,7 @@ impl Write for Told {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.0.as_mut().map_or(Ok(()), File::flush)
     }
 }
 
@@ -344,6 +398,13 @@ impl Running {
     /// The folder of its game.
     pub fn folder(&self) -> &Path {
         &self.note.game_dir
+    }
+
+    /// The file with what it prints, and nothing of another game. `None` if none could
+    /// be made.
+    pub fn output(&self) -> Option<PathBuf> {
+        let name = self.note.output.as_ref()?;
+        Some(self.note.game_dir.join("logs").join(name))
     }
 
     /// Whether it shows a window by now.
@@ -643,6 +704,15 @@ mod tests {
 
         assert_eq!((runs, there), (true, [true, true]));
         until("all of it ends", || next.running().is_none());
+    }
+
+    #[test]
+    fn a_game_that_an_older_launcher_has_noted_is_read_where_that_took_it_down() {
+        let output = |note: &str| serde_json::from_str::<Note>(note).unwrap().output;
+        let old = r#"{"number":1,"started":1,"game_dir":"X:/x"}"#;
+        assert_eq!(output(old).as_deref(), Some("oli-launcher.log"));
+        let none = r#"{"number":1,"started":1,"game_dir":"X:/x","output":null}"#;
+        assert_eq!(output(none), None);
     }
 
     /// Gives its pieces one by one.

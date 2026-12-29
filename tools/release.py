@@ -16,6 +16,9 @@ no code: the tag is made on its main branch, and the notes say which commit of t
 repository it was built from. What fits together is told by the number of the words that
 the two apps speak, see `crates/link/src/words.rs`, and by no version of an app.
 
+With which features the exe and its parts are built is written beside it, as
+features-<package>.txt, and one with a feature that is for trying out only is not built.
+
 What is uploaded is asked for again. Nothing is deleted on GitHub: while a draft or a
 release of the version is there, nothing is built or uploaded. What a run that broke
 has left is removed by hand.
@@ -86,6 +89,20 @@ LAUNCHER = App(
     ("launcher",), "launcher-", "main")
 # LOAD_LIBRARY_SEARCH_SYSTEM32, which `crates/manager/build.rs` sets.
 SYSTEM32_ONLY = 0x800
+# The features that are for trying out only: with them an exe lets itself be clicked
+# from outside, or takes updates from where the environment says.
+NEVER = {"driver", "test-support", "update-rehearsal"}
+# What the exes are for. Named to cargo each time, so that what a setting of this PC
+# says of it changes nothing.
+TARGET = "x86_64-pc-windows-msvc"
+
+
+def of(package):
+    """What cargo is told of the exe of a package, alike where its parts and their
+    features are looked at and where it is built: what was looked at is what is
+    built. No feature is named for either, so both have the ones a part has by
+    itself."""
+    return ["--locked", "--package", package, "--target", TARGET]
 
 
 def run(*command, env=None):
@@ -93,8 +110,11 @@ def run(*command, env=None):
         sys.exit(f"{command[0]} {command[1]} failed")
 
 
-def ask(*command):
-    done = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8")
+def ask(*command, env=None, shown=False):
+    """What a command says, or None if it fails. With `shown`, what it says beside
+    that is seen as it comes."""
+    done = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                          stderr=None if shown else subprocess.PIPE, encoding="utf-8")
     return done.stdout.strip() if done.returncode == 0 else None
 
 
@@ -134,9 +154,36 @@ def check_source(app, tag):
     return commit
 
 
+def features(package, out):
+    """Writes down what the exe of a package is built of and with which features, and
+    refuses one that has what is for trying out only. Looked at in the parts of this
+    app and in the kit of its windows: elsewhere such a word means something else."""
+    listed = ask("cargo", "tree", *of(package), "--edges", "normal", "--prefix", "none",
+                 "--format", "{p}|{f}")
+    parts = {}
+    for line in (listed or "").splitlines():
+        # The name and the version, without the folder a part of this app lies in.
+        found = re.match(r"(\S+ v\S+)[^|]*\|([^ ]*)", line)
+        if found:
+            parts[found[1]] = found[2]
+    own = [part for part in parts if part.startswith(f"{package} ")]
+    if not own:
+        sys.exit(f"cargo does not say what {package} is built of")
+    (out / f"features-{package}.txt").write_text(
+        "".join(f"{part}: {parts[part]}".rstrip() + "\n" for part in sorted(parts)),
+        encoding="utf-8")
+    for part in sorted(parts):
+        wrong = NEVER & set(parts[part].split(","))
+        if wrong and part.startswith(("mcsm-", "gpui-kit")):
+            sys.exit(f"{package} would be built with {', '.join(sorted(wrong))} of "
+                     f"{part}: that is for trying out only")
+
+
 def build(package):
     """The exe of a package, without the names of folders of this PC, and with what it
-    needs of the Visual C++ runtime in it."""
+    needs of the Visual C++ runtime in it. It is the file that this very build names
+    as its exe, and never one that only lies where one is expected: an exe of an
+    earlier build can lie there."""
     cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     flags = [
         f"--remap-path-prefix={cargo}=cargo",
@@ -151,9 +198,24 @@ def build(package):
     }
     # A folder nothing else is built into.
     target = ROOT / "target" / "release-only"
-    run("cargo", "build", "--release", "--locked", "--package", package,
-        "--target-dir", str(target), env=env)
-    return target / "release" / f"{package}.exe"
+    said = ask("cargo", "build", "--release", *of(package), "--target-dir", str(target),
+               "--message-format=json", env=env, shown=True)
+    if said is None:
+        sys.exit(f"cargo could not build {package}")
+    named = []
+    for line in said.splitlines():
+        try:
+            one = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(one, dict) or one.get("reason") != "compiler-artifact":
+            continue
+        of_it = one.get("target") or {}
+        if of_it.get("name") == package and "bin" in (of_it.get("kind") or []):
+            named.append(one.get("executable"))
+    if len(named) != 1 or not named[0] or not Path(named[0]).is_file():
+        sys.exit(f"cargo does not name the one exe of {package} that it built")
+    return Path(named[0])
 
 
 def inno():
@@ -310,9 +372,11 @@ def main():
     number = version(app)
     tag = f"v{number}"
     commit = check_source(app, tag) if notes else None
-    built = build(app.package)
     out = ROOT / "target" / "releases" / f"{app.folder}{tag}"
     out.mkdir(parents=True, exist_ok=True)
+    # Before anything is built or signed.
+    features(app.package, out)
+    built = build(app.package)
     shutil.copyfile(built, out / app.exe)
     check(out / app.exe)
     sign(out / app.exe, number, out, *app.signed_as)

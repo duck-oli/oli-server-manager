@@ -15,6 +15,8 @@ const HTML = read('../docs/pages/join/index.html');
 const EXAMPLES = JSON.parse(read('../crates/link/tests/fixtures/links.json'));
 const SETUP = 'https://github.com/duck-oli/oli-launcher/releases/latest/download/oli-launcher-setup.exe';
 const PC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36';
+// Where the page opens nothing by itself, so that each press can be tried alone.
+const FIREFOX = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0) Gecko/20100101 Firefox/145.0';
 const PHONES = [
   ['Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148', 5],
   ['Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/141.0 Mobile Safari/537.36', 5],
@@ -41,7 +43,7 @@ const MARKUP = HTML.replace(SCRIPT, '').replace(STYLE, '');
 const hashOf = (letters) => new URL(EXAMPLES.page + letters).hash;
 
 /** The page as it is opened with `hash`. */
-function open(hash, { userAgent = PC, maxTouchPoints = 0, clipboard = 'takes' } = {}) {
+function open(hash, { userAgent = FIREFOX, maxTouchPoints = 0, clipboard = 'takes' } = {}) {
   const elements = {};
   for (const [, before, id, after, text] of MARKUP.matchAll(/<\w+([^<>]*?) id="([^"]+)"([^<>]*)>([^<]*)/g)) {
     const attributes = before + after;
@@ -195,11 +197,57 @@ test('a link is opened by the address of the launcher, and by no other', () => {
   }
 });
 
+test('a link that was pressed opens the launcher by itself', () => {
+  for (const letters of EXAMPLES.good) {
+    const page = open(hashOf(letters), { userAgent: PC });
+    const address = EXAMPLES.scheme + letters.trim().toLowerCase();
+    assert.deepEqual(page.went, [address]);
+    assert.deepEqual(page.says(), { title: INVITED, words: ALLOW, steps: true, copy: false, blue: ['get'] });
+    // Coming back to the page opens nothing again.
+    for (const event of ['focus', 'visibilitychange']) page.fire(event);
+    page.wait(60_000);
+    assert.deepEqual(page.went, [address]);
+  }
+});
+
+test('where no launcher came up by itself, the page says how to get one', () => {
+  const page = open(hashOf(GOOD), { userAgent: PC });
+  page.wait(2499);
+  assert.equal(page.first(), false);
+  page.wait(1);
+  assert.equal(page.first(), true);
+  assert.deepEqual(page.says(), { title: INVITED, words: COPY_HINT, steps: true, copy: true, blue: ['get'] });
+  page.click('get');
+  page.wait(2500);
+  assert.equal(page.says().words, INSTALLED);
+  page.click('open');
+  assert.deepEqual(page.went, [EXAMPLES.scheme + GOOD, SETUP, EXAMPLES.scheme + GOOD]);
+});
+
+test('[받기] pressed at once is not talked over by the launcher that did not come', () => {
+  const page = open(hashOf(GOOD), { userAgent: PC });
+  page.click('get');
+  page.wait(2500);
+  assert.equal(page.says().words, INSTALLED);
+  assert.equal(page.first(), false);
+});
+
+test('another link put into the same tab opens by itself too, and what is no link does not', () => {
+  const page = open(hashOf(GOOD), { userAgent: PC });
+  page.hash = hashOf(EXAMPLES.good[0]);
+  page.fire('hashchange');
+  page.hash = '#no';
+  page.fire('hashchange');
+  page.wait(2500);
+  assert.deepEqual(page.went, [EXAMPLES.scheme + GOOD, EXAMPLES.scheme + EXAMPLES.good[0]]);
+  assert.equal(page.says().title, '초대 링크가 아닙니다');
+});
+
 test('what is no link opens nothing and offers nothing', () => {
   // As a browser gives it, and as it was typed.
   const hashes = EXAMPLES.bad.flatMap((letters) => [hashOf(letters), `#${letters}`]);
   for (const hash of [...hashes, '', '#', `#${'a'.repeat(1 << 20)}`]) {
-    for (const userAgent of [PC, PHONES[0][0]]) {
+    for (const userAgent of [PC, FIREFOX, PHONES[0][0]]) {
       const page = open(hash, { userAgent });
       assert.deepEqual(
         page.says(),

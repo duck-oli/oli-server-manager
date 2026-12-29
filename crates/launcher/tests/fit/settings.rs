@@ -243,6 +243,16 @@ async fn a_pack_is_on_from_the_first_game_whether_it_is_made_for_its_version_or_
     assert_eq!(one.on_in_the_game(mine), on);
     let left = one.list("resourcePacks");
     assert!(!left.iter().any(|name| name.contains("a.zip")), "{left:?}");
+
+    // One that stands in both lists before the launcher comes, as in the settings of a
+    // modpack or after a start that came to nothing.
+    let two = server(&world, TWO, "1.21.1");
+    two.writes(
+        "version:3955\nresourcePacks:[\"file/c.zip\"]\nincompatibleResourcePacks:[\"file/c.zip\"]\n",
+    );
+    two.start(&pack(vec![look(&world, "c.zip", b"c")])).await;
+    assert_eq!(two.on_in_the_game(|_| true), strings(&["file/c.zip"]));
+    assert_eq!(two.on_in_the_game(|_| false), strings(&["file/c.zip"]));
 }
 
 #[tokio::test]
@@ -434,7 +444,7 @@ async fn names_with_spaces_korean_letters_and_quotation_marks_are_listed() {
     let written = serde_json::to_string(&on).unwrap();
     one.changes("resourcePacks", &written);
     one.start(&list).await;
-    assert_eq!(one.value("resourcePacks").unwrap(), written);
+    assert_eq!(one.packs(), on);
     // And what is added reads the same in any code page.
     one.writes("version:3955\nresourcePacks:[]\n");
     one.start(&pack(vec![look(&world, "새 팩.zip", b"n")]))

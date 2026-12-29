@@ -79,6 +79,8 @@ pub struct Shell {
     before_downloads: Option<FocusHandle>,
     /// The number of the question whose dialog is open.
     asked: Option<(u64, DialogId)>,
+    /// The next one is asked anew, for what its first answer did not know of.
+    asks_anew: bool,
     /// The number of the last question about leaving that a page was given.
     asked_to_leave: Option<u64>,
     _tick: Task<()>,
@@ -211,6 +213,7 @@ impl Shell {
             downloads_focus: cx.focus_handle(),
             before_downloads: None,
             asked: None,
+            asks_anew: false,
             asked_to_leave: None,
             _tick: tick,
         }
@@ -288,7 +291,8 @@ impl Shell {
         if matches!(question, Question::Eula { .. }) && window.has_active_dialog(cx) {
             return;
         }
-        let id = self.open_dialog(number, question, window, cx);
+        let anew = std::mem::take(&mut self.asks_anew);
+        let id = self.open_dialog(number, question, anew, window, cx);
         self.asked = Some((number, id));
     }
 
@@ -296,6 +300,7 @@ impl Shell {
         &self,
         number: u64,
         question: Question,
+        anew: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DialogId {
@@ -529,17 +534,25 @@ impl Shell {
             });
         if let Some((label, style)) = yes {
             let (model, shell) = (self.model.clone(), cx.entity().downgrade());
-            asking = asking.action(label, style, move |_, cx| {
+            let given = move |_: &mut Window, cx: &mut gpui_kit::App| {
                 let now = cx.background_executor().now();
                 // Nobody is cut off who was not told of.
                 if friends.as_ref().is_some_and(|on| on.have_just_come(now)) {
-                    let _ = shell.update(cx, |shell, _| shell.asked = None);
+                    let _ = shell.update(cx, |shell, _| {
+                        shell.asked = None;
+                        shell.asks_anew = true;
+                    });
                     model.update(cx, |model, cx| model.ask_again(number, cx));
                     return true;
                 }
                 answer(true, cx);
                 true
-            });
+            };
+            // What was pressed for the one before is no answer to this one.
+            asking = match anew {
+                true => asking.careful_action(label, style, given),
+                false => asking.action(label, style, given),
+            };
         }
         asking.open(window, cx)
     }

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-o57N61Fl4xW6BprFjoxqVp2GNo1+tnGhHNXFMU8rm+g='; style-src 'sha256-anoScqQXNYFCxbtPHPgYSqKX+y0soztMLJXbeWSKf9I='; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6rOzMc3waYV2DSfEcrZOihBi40rZ2JqEhD/a9Wy+ZAs='; style-src 'sha256-anoScqQXNYFCxbtPHPgYSqKX+y0soztMLJXbeWSKf9I='; img-src data:; base-uri 'none'; form-action 'none'">
 <!-- One file, nothing from outside, and no request of its own. What stands after # is the link's secret: the
      page hands it to the launcher and to the clipboard only, and neither stores nor sends it. It is shown only
      where it cannot be copied, so that it can be copied by hand.
@@ -19,9 +19,13 @@ addEventListener('DOMContentLoaded', () => {
   const agent = navigator.userAgent;
   // Whatever is no Windows is as a phone: the setup is of no use there.
   const phone = !/Windows/.test(agent) || /Mobile/.test(agent);
+  // Firefox puts a page of its own in place of this one where no launcher is there to open,
+  // unless it was a press: there [열기] is pressed.
+  const byItself = !/Firefox/.test(agent);
   const TITLE = { phone: 'Windows PC에서 열어 주세요', bad: '초대 링크가 아닙니다' };
   const WORDS = {
     got: '설치가 끝나면 [열기]를 누르세요',
+    itself: '브라우저가 물으면 열기를 허용하세요',
     opened: '브라우저가 물으면 열기를 허용하세요',
     failed: '안 열리면 런처의 [+]에 링크를 넣으세요',
     bad: '서버 주인에게 링크를 다시 받으세요',
@@ -63,10 +67,21 @@ addEventListener('DOMContentLoaded', () => {
   const missed = () => {
     if (late && document.visibilityState === 'visible' && document.hasFocus()) show('failed');
   };
+  const open = (state) => {
+    location.href = 'oli-launcher:' + letters;
+    show(state);
+    waiting = setTimeout(() => {
+      late = true;
+      missed();
+    }, 2500);
+  };
   const start = () => {
     const after = location.hash.slice(1);
     letters = LINK.test(after) ? after.toLowerCase() : null;
     show(letters === null ? 'bad' : phone ? 'phone' : 'first');
+    // The link was pressed to get here. No second press where the launcher is there: where
+    // it is not, the page says so a moment later.
+    if (letters !== null && !phone && byItself) open('itself');
   };
   // Where the link cannot be copied it stands in a field, chosen already.
   const byHand = () => {
@@ -87,14 +102,7 @@ addEventListener('DOMContentLoaded', () => {
     location.href = SETUP;
     show('got');
   };
-  $('open').onclick = () => {
-    location.href = 'oli-launcher:' + letters;
-    show('opened');
-    waiting = setTimeout(() => {
-      late = true;
-      missed();
-    }, 2500);
-  };
+  $('open').onclick = () => open('opened');
   $('copy').onclick = async () => {
     try {
       await navigator.clipboard.writeText(PAGE + letters);

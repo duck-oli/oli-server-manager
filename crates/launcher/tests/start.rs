@@ -18,6 +18,7 @@ use mcsm_launcher::account::{Player, Session};
 use mcsm_launcher::game::{Home, Launch, Need, Options, Ready, need, ready};
 use mcsm_launcher::hands::{Runs as _, Started};
 use mcsm_launcher::loaders::{Job, LoaderVersion, OnBytes, Outside, Web};
+use mcsm_launcher::logs::{self, Ran};
 use mcsm_launcher::paths::Paths;
 use mcsm_launcher::play::{Play, Wish};
 use mcsm_launcher::start::{Direct, Ended, Start};
@@ -190,6 +191,17 @@ impl World {
 
     fn start(&self) -> Direct {
         Direct::new(&self.root.join("state"))
+    }
+
+    /// The files with what games have printed.
+    fn outputs(&self) -> Vec<PathBuf> {
+        let logs = fs::read_dir(self.game().join("logs")).unwrap();
+        let logs = logs.map(|entry| entry.unwrap().path());
+        let is_one = |path: &PathBuf| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("oli-launcher")
+        };
+        logs.filter(is_one).collect()
     }
 
     fn job(&mut self) -> Job {
@@ -1850,23 +1862,106 @@ async fn what_the_game_before_has_printed_stays_until_the_next_one_runs() {
     let launch = world.launch("26.4.1");
     world.orders("args\nexit=0");
     let mut ready = world.ready(&launch).await.unwrap();
-    let output = world.game().join("logs/oli-launcher.log");
+    let old = world.game().join("logs/oli-launcher.log");
     let before = "why the one before broke\n".repeat(1000);
-    world.put(output.clone(), &before);
+    world.put(old.clone(), &before);
     ready.only_if(Arc::new(|| false));
     let start = world.start();
 
     let refused = start.start(&ready, &session()).await.err();
 
     assert!(matches!(refused, Some(Error::NoOffer)), "{refused:?}");
-    assert_eq!(std::fs::read_to_string(&output).unwrap(), before);
+    assert_eq!(fs::read_to_string(&old).unwrap(), before);
+    assert_eq!(world.outputs(), [old], "nothing is left of the other");
 
-    // Nothing of it is left under what the next one prints.
+    // Only that of the next one is there once it runs.
     ready.only_if(Arc::new(|| true));
     let mut running = start.start(&ready, &session()).await.unwrap();
     assert_eq!(running.ended().await, Ended::Fine);
-    let printed = std::fs::read_to_string(&output).unwrap();
+    let output = running.output().unwrap();
+    let printed = fs::read_to_string(&output).unwrap();
     assert!(!printed.contains("the one before"), "{printed}");
+    assert_eq!(world.outputs(), [output]);
+}
+
+/// What is told and sent of a game is of that game alone.
+#[tokio::test]
+async fn a_game_is_not_told_by_what_the_one_before_has_printed_where_that_is_held() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut world = World::with(&["26.4.1"]);
+    let launch = world.launch("26.4.1");
+    world.orders("say=hello\nexit=1");
+    let ready = world.ready(&launch).await.unwrap();
+    let old = world.game().join("logs/oli-launcher.log");
+    let before = "Connecting to there, 1\nCouldn't connect to server\nof the one before\n";
+    world.put(old.clone(), before);
+    // As a program does that lets others only read: FILE_SHARE_READ.
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(&old);
+
+    let running = world.start().start(&ready, &session()).await.unwrap();
+    let output = running.output();
+    let mut game = Started::new(running);
+    let look = loop {
+        let look = game.look(false).await;
+        if look.ended.is_some() {
+            break look;
+        }
+        assert_eq!(look.shut_out, None);
+        game.changed().await;
+    };
+
+    assert_eq!(look.shut_out, None);
+    let ran = Ran {
+        output: output.clone(),
+        ..Ran::default()
+    };
+    assert_eq!(logs::read(&ran), "hello");
+    assert_eq!(logs::to_send(&ran), "hello");
+    assert_eq!(fs::read_to_string(&old).unwrap(), before);
+    assert_eq!(world.outputs().len(), 2);
+
+    // Once nobody holds it, it goes with the next one, and what is not the launcher's
+    // stays.
+    drop(held);
+    let others = ["oli-launcher-notes.txt", "oli-launcher-my own.log"];
+    let others = others.map(|name| world.game().join("logs").join(name));
+    for other in &others {
+        world.put(other.clone(), "");
+    }
+    let mut running = world.start().start(&ready, &session()).await.unwrap();
+    running.ended().await;
+    assert!(!old.exists() && !output.unwrap().exists());
+    assert!(running.output().unwrap().exists());
+    assert!(others.iter().all(|other| other.exists()));
+}
+
+#[tokio::test]
+async fn a_game_whose_output_no_file_can_be_made_for_runs_and_has_none() {
+    let mut world = World::with(&["26.4.1"]);
+    let launch = world.launch("26.4.1");
+    world.orders("say=hello\nwait\nexit=1");
+    let ready = world.ready(&launch).await.unwrap();
+    let logs_folder = world.game().join("logs");
+    let _ = fs::remove_dir_all(&logs_folder);
+    world.put(logs_folder, "a file");
+
+    let running = world.start().start(&ready, &session()).await.unwrap();
+
+    assert_eq!(running.output(), None);
+    // Nor does the next launcher take another for it.
+    let found = world.start().running().unwrap();
+    assert_eq!(found.output(), None);
+    fs::write(world.game().join("go"), "").unwrap();
+    let mut game = Started::new(running);
+    let look = loop {
+        let look = game.look(false).await;
+        if look.ended.is_some() {
+            break look;
+        }
+        game.changed().await;
+    };
+    assert_eq!((look.shut_out, game.output()), (None, None));
+    assert_eq!(logs::read(&Ran::default()), "");
 }
 
 #[tokio::test]
@@ -1889,7 +1984,7 @@ async fn the_token_is_in_no_file_and_in_no_error() {
         let launch = world.launch(game);
         let orders = "say=hello\nfail=an error\ntoken\nsay=bye\nexit=1";
         world.play(&launch, orders).await;
-        let output = world.game().join("logs/oli-launcher.log");
+        let output = world.outputs().remove(0);
         let output = fs::read_to_string(output).unwrap().replace('\r', "");
         assert!(output.contains("hello\n"), "{output}");
         assert!(output.contains("an error\n"), "{output}");
@@ -2143,7 +2238,7 @@ async fn a_game_is_read_only_when_it_has_printed_and_tells_its_end_itself() {
     let quiet = tokio::time::timeout(short, game.changed()).await;
     assert!(quiet.is_err(), "nothing is new");
     // What another writes there is not read: the launcher was not told of it.
-    let output = world.game().join("logs/oli-launcher.log");
+    let output = game.output().unwrap();
     let mut other = fs::OpenOptions::new().append(true).open(output).unwrap();
     other
         .write_all(b"Client disconnected with reason: x\n")

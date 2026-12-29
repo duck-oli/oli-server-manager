@@ -12,8 +12,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
+use serde_json::Value;
 use sha2::Digest;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::change::Step;
 use super::change::later::{self, There};
@@ -21,13 +23,13 @@ use super::facts::{Facts, facts_of, facts_of_folder};
 use super::modrinth::{Channel, HASHES, How, IDS, Need, Page, Project, Query, Version};
 use super::{
     Contents, Fit, From, Held, Item, ItemId, Kind, Known, Newer, Offer, Record, Sha512, Wait, fit,
-    lock, tab, tabs,
+    kind_of, lock, tab, tabs,
 };
 use crate::config::world;
 use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
-use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
-use crate::packs::{PackNote, PlayersNote};
+use crate::model::{Server, ServerKind};
+use crate::packs::{self, PackNote, PlayersNote, Source};
 use crate::web_files::curseforge_page;
 use crate::{Error, Result, exchange, files};
 
@@ -424,7 +426,7 @@ impl Contents {
         };
         let note = noted.clone();
         let note: Option<PackNote> = note.and_then(|note| serde_json::from_value(note).ok());
-        let Some(mut note) = note else {
+        let (Some(noted), Some(note)) = (noted, note) else {
             return Ok(());
         };
         if note.sided || note.players.is_some() {
@@ -433,35 +435,81 @@ impl Contents {
         let (Some(project), Some(version)) = (&note.project, &note.version) else {
             return Ok(());
         };
-        let config = self
-            .store
-            .with_server(id, |server| Ok(server.config.clone()))?;
         let found = within(self.modrinth.by_ids(std::slice::from_ref(version))).await?;
         let of_it = |one: &&Version| one.id == *version && one.project == *project;
         let version = found.iter().find(of_it);
-        // By what the version says and not by the server, whose core may have
-        // been changed since. Where neither tells, the note stays as it is.
-        let told = version.and_then(|version| {
-            let (game, kind) = pack_is_for(version, &config)?;
-            Some((game, kind, version.main_file()?))
-        });
-        let Some((game, kind, file)) = told else {
+        let file = version.and_then(|version| Some((version, version.main_file()?)));
+        // The note stays as it is until that is told.
+        let Some((version, file)) = file else {
             lock(&held.memory).hold_off([Wait::Pack], UNKNOWN_FOR);
             return Ok(());
         };
-        note.players = Some(PlayersNote::of_modrinth(game, kind, file));
-        note.sided = true;
+        // Not by the server, whose core may have been changed since.
+        if let Some((game, kind)) = only_for(version) {
+            let players = PlayersNote::of_modrinth(game, kind, file);
+            self.note_players(id, &noted, players).await;
+            return Ok(());
+        }
+        // Then the pack's own file says it. Nobody waits for that download: the
+        // list is without the pack until then. While it goes on it is not asked for.
+        lock(&held.memory).hold_off([Wait::Pack], UNKNOWN_FOR);
+        // Always there: this is a method of it.
+        let contents = self.me.upgrade().expect("the contents are held");
+        let (id, version, file) = (id.to_string(), version.clone(), file.clone());
+        tokio::spawn(async move {
+            let told = contents.pack_says(version).await;
+            let wait = match told {
+                Ok(Some((game, kind))) => {
+                    let players = PlayersNote::of_modrinth(&game, kind, &file);
+                    contents.note_players(&id, &noted, players).await;
+                    return;
+                }
+                Ok(None) => UNKNOWN_FOR,
+                Err(error) => {
+                    let why = kind_of(&error);
+                    tracing::info!(server = id, "the file of the pack is not had yet: {why}");
+                    UNUSABLE_FOR
+                }
+            };
+            lock(&contents.held(&id).memory).hold_off([Wait::Pack], wait);
+        });
+        Ok(())
+    }
+
+    /// The game and the kind of server a modpack of Modrinth's is for, by its own
+    /// file, which is downloaded for it. `None` if that does not tell.
+    async fn pack_says(self: &Arc<Self>, version: Version) -> Result<Option<(String, ServerKind)>> {
+        // One after another: a second server of the same pack finds it in the cache.
+        let _turn = self.reading_packs.lock().await;
+        let source = Source::Modrinth {
+            project: version.project.clone(),
+            version,
+        };
+        match self.look_at_pack(&source, &CancellationToken::new()).await {
+            Ok(packs::Read::Pack(pack)) => Ok(Some((pack.game, pack.kind))),
+            Ok(_) | Err(Error::BadPack) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Notes the side of the players of the pack that was `noted` of a server, but
+    /// not over the note of one that has come meanwhile.
+    async fn note_players(&self, id: &str, noted: &Value, players: PlayersNote) {
+        // As it is by now: the server may have been taken off the list and added again.
+        let held = self.held(id);
         {
             let mut memory = lock(&held.memory);
+            memory.waits.remove(&Wait::Pack);
             let record = self.record(id, &mut memory);
-            // Not over the note of a pack that has come meanwhile.
-            if record.pack != noted {
-                return Ok(());
-            }
+            let note = record.pack.as_ref().filter(|pack| *pack == noted);
+            let Some(Ok(mut note)) = note.cloned().map(serde_json::from_value::<PackNote>) else {
+                return;
+            };
+            note.players = Some(players);
+            note.sided = true;
             record.pack = serde_json::to_value(&note).ok();
         }
-        self.write(id, held).await;
-        Ok(())
+        self.write(id, &held).await;
     }
 
     /// The mods of a server that are on, as they are in its folder now: those
@@ -1427,10 +1475,10 @@ pub async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     answered.unwrap_or(Err(Error::Offline))
 }
 
-/// The game and the kind of server a version of a modpack is for: those the
-/// server has, if the version names them, or else the only ones it names.
-fn pack_is_for<'a>(version: &'a Version, config: &ServerConfig) -> Option<(&'a str, ServerKind)> {
-    let kinds: Vec<ServerKind> = version
+/// The game and the kind of server a version of a modpack is for, if it names no
+/// more than one of each.
+fn only_for(version: &Version) -> Option<(&str, ServerKind)> {
+    let mut kinds = version
         .loaders
         .iter()
         .filter_map(|loader| match loader.as_str() {
@@ -1440,23 +1488,11 @@ fn pack_is_for<'a>(version: &'a Version, config: &ServerConfig) -> Option<(&'a s
             "neoforge" => Some(ServerKind::NeoForge),
             "minecraft" => Some(ServerKind::Vanilla),
             _ => None,
-        })
-        .collect();
-    let now = match (config.kind, config.loader) {
-        (ServerKind::Arclight, Some(ArclightLoader::Fabric)) => ServerKind::Fabric,
-        (ServerKind::Arclight, Some(ArclightLoader::Forge)) => ServerKind::Forge,
-        (ServerKind::Arclight, Some(ArclightLoader::NeoForge)) => ServerKind::NeoForge,
-        (kind, _) => kind,
-    };
-    let game = match &version.games[..] {
-        [only] => only,
-        games => games.iter().find(|game| **game == config.game)?,
-    };
-    let kind = match kinds[..] {
-        [only] => only,
-        _ => kinds.into_iter().find(|kind| *kind == now)?,
-    };
-    Some((game, kind))
+        });
+    match (&version.games[..], kinds.next(), kinds.next()) {
+        ([game], Some(kind), None) => Some((game, kind)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
