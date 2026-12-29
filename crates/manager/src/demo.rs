@@ -938,6 +938,11 @@ impl DemoBackend {
         });
     }
 
+    /// The backend keeps no line older than the one numbered `seq` any more.
+    pub fn forget_lines_before(&self, id: &str, seq: u64) {
+        self.with_server_mut(id, |server| server.console.retain(|line| line.seq >= seq));
+    }
+
     pub fn jobs_now(&self) -> Vec<JobView> {
         self.jobs.borrow().clone()
     }

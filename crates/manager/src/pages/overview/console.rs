@@ -106,10 +106,18 @@ impl Log {
             && last - first + 1 == lines.len() as u64
             && first > old_last
         {
-            // Whoever read among the lines that are gone is at the oldest one
-            // now, and whoever followed the newest ones still does.
+            // Whoever followed the newest ones still does. Whoever read among
+            // the lines that are gone is at the oldest one now: the list would
+            // put them behind lines that come in where theirs were.
+            let follows = self.list.is_following_tail();
             self.list.splice(0..self.list.item_count(), 0);
             self.list.splice(0..0, lines.len());
+            if !follows {
+                self.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            }
             self.shown = now;
             return;
         }
