@@ -483,7 +483,7 @@ impl Results {
         ]
         .join(", ");
 
-        let color = color::SERVER_TILES[ix % color::SERVER_TILES.len()];
+        let color = color::tile_of(&hit.title);
         let letter: SharedString = hit
             .title
             .chars()

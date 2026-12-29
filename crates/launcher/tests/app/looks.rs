@@ -204,6 +204,30 @@ fn a_tile_has_the_colour_of_its_name(cx: &mut TestAppContext) {
     assert!(green.iter().any(|tile| is_within(*tile, row)), "{green:?}");
 }
 
+/// What is found, and a file that came, look as they do in the list.
+#[gpui_kit::test]
+fn a_tile_of_the_finding_has_the_colour_it_has_in_the_list(cx: &mut TestAppContext) {
+    // Of the picture beside this name.
+    let near = |run: &Run, cx: &mut TestAppContext, name: &str| {
+        let at = named(run, cx, name).center().y;
+        let mut there = Vec::new();
+        for ground in color::SERVER_TILES {
+            let tiles = grounds(run, cx, ground).into_iter();
+            let tiles = tiles.filter(|tile| tile.size.width == sizes::FOUND_PICTURE);
+            there.extend(tiles.map(|tile| ((tile.center().y - at).abs(), ground)));
+        }
+        let nearest = there.into_iter().min_by_key(|one| one.0);
+        nearest.expect(name).1
+    };
+    let run = launch(cx, "find");
+    run.resize(cx, 1100., 1400.);
+    for name in ["Xaero’s Minimap", "Sodium", "AppleSkin", "Mouse Tweaks"] {
+        assert_eq!(near(&run, cx, name), color::tile_of(name), "{name}");
+    }
+    let run = launch(cx, "find-came");
+    assert_eq!(near(&run, cx, "BossArena"), color::tile_of("BossArena"));
+}
+
 #[gpui_kit::test]
 fn with_all_off_nothing_of_ones_own_looks_on(cx: &mut TestAppContext) {
     let run = launch(cx, "mine-only");

@@ -307,8 +307,7 @@ impl Web {
             .next()
             .map_or_else(String::new, |first| first.to_uppercase().collect())
             .into();
-        // The third colour first, as the mockup has it.
-        let tile = color::SERVER_TILES[(ix + 2) % color::SERVER_TILES.len()];
+        let tile = color::tile_of(title);
         let said = match self.offer.sizes {
             true => format!("{}, {}", file.name, format_file_size(file.size)),
             false => file.name.clone(),
