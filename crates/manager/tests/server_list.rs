@@ -2155,10 +2155,10 @@ fn a_list_that_changes_during_a_drag_loses_no_server(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_closed_folder_shows_the_most_urgent_state(cx: &mut TestAppContext) {
+fn a_closed_folder_shows_no_state(cx: &mut TestAppContext) {
     let run = launch(cx, rowed(&[("g", "지난 시즌", false, &["a", "b", "c"])]));
     let dot = |cx: &mut TestAppContext| {
-        let of = ["run", "wait", "fail"];
+        let of = ["run", "wait", "fail", "off"];
         of.into_iter()
             .filter(|kind| run.has_id(cx, &format!("folder-g-dot-{kind}")))
             .collect::<Vec<_>>()
@@ -2167,33 +2167,33 @@ fn a_closed_folder_shows_the_most_urgent_state(cx: &mut TestAppContext) {
     assert!(run.has_label(cx, "지난 시즌 폴더, 서버 3개, 켜짐 0"));
 
     run.set_state(cx, "a", running_for(3));
-    assert_eq!(dot(cx), ["run"]);
+    assert!(dot(cx).is_empty());
     assert!(run.has_label(cx, "지난 시즌 폴더, 서버 3개, 켜짐 1"));
 
     let since = SystemTime::now();
     run.set_state(cx, "b", RunState::Starting { since });
-    assert_eq!(dot(cx), ["wait"]);
+    assert!(dot(cx).is_empty());
     let crashed = RunState::Crashed {
         code: Some(1),
         report: None,
     };
     run.set_state(cx, "c", crashed);
-    assert_eq!(dot(cx), ["fail"]);
+    assert!(dot(cx).is_empty());
     run.set_state(cx, "c", RunState::Stopped);
     let stopping = RunState::Stopping {
         since,
         overdue: false,
     };
     run.set_state(cx, "b", stopping);
-    assert_eq!(dot(cx), ["wait"]);
+    assert!(dot(cx).is_empty());
     run.set_state(cx, "b", RunState::Stopped);
-    assert_eq!(dot(cx), ["run"]);
+    assert!(dot(cx).is_empty());
 
     // A press opens it, which is remembered, and closes it again.
     assert!(!run.has_id(cx, "server-a"));
     run.click_id(cx, "folder-g");
     assert!(run.has_id(cx, "server-a"));
-    assert!(dot(cx).is_empty(), "the servers have their own");
+    assert!(dot(cx).is_empty());
     assert!(matches!(&run.backend.layout_now().items[0], Item::Group(g) if g.open));
     run.click_id(cx, "folder-g");
     assert!(!run.has_id(cx, "server-a"));
