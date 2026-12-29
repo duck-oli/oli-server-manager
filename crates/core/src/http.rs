@@ -14,7 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use md5::Md5;
 use reqwest::Url;
-use reqwest::header::HeaderMap;
+use reqwest::header::{
+    CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
+};
 use reqwest::redirect::Policy;
 use sha1::Sha1;
 use sha2::digest::DynDigest;
@@ -193,8 +195,9 @@ impl Http {
     /// call has that file, another for the same `dest` fails with `Error::Io`.
     /// A call that does not succeed removes the file, or logs that it cannot.
     ///
-    /// `on` gets the bytes written so far and the full size, if known. The
-    /// count starts over when a broken download is retried.
+    /// `on` gets the bytes written so far and the full size, if known. A download
+    /// that broke goes on where it was if the publisher still has the same file and
+    /// there is a hash to check the whole by. Else it is begun anew, and so is the count.
     pub async fn download(
         &self,
         a: &Artifact,
@@ -214,8 +217,17 @@ impl Http {
         };
         let attempts = async {
             let mut delays = self.retry_delays.iter();
+            let mut kept = Kept::default();
             loop {
-                let result = self.attempt(a, &part, on).await;
+                let result = self.attempt(a, &part, on, &mut kept).await;
+                // What was put together may be of two files: it is fetched whole, once.
+                if kept.joined && matches!(result, Err(Error::HashMismatch { .. })) {
+                    kept = Kept {
+                        never: true,
+                        ..Kept::default()
+                    };
+                    continue;
+                }
                 let transient = matches!(result, Err(Error::Offline | Error::HttpStatus(500..)));
                 match delays.next() {
                     Some(delay) if transient => tokio::time::sleep(*delay).await,
@@ -259,33 +271,80 @@ impl Http {
         length.to_str().ok()?.parse().ok()
     }
 
-    /// Fills `part` with one answer and checks it against the artifact.
+    /// The answer to go on `from` there: the rest, or the whole file from a publisher
+    /// that has another one by now or knows no ranges. `None` for anything else.
+    async fn rest(&self, a: &Artifact, from: &Onward) -> Result<Option<reqwest::Response>> {
+        let request = self
+            .client
+            .get(&a.url)
+            .header(RANGE, format!("bytes={}-", from.done))
+            .header(IF_RANGE, &from.name.1);
+        let response = match self.send(request).await {
+            Err(error @ (Error::Offline | Error::HttpStatus(500..))) => return Err(error),
+            Err(_) => return Ok(None),
+            Ok(response) => response,
+        };
+        let is_whole = response.status() == reqwest::StatusCode::OK;
+        Ok((is_whole || from.goes_on_with(&response)).then_some(response))
+    }
+
+    /// Fills `part` with one answer, or with the rest of what is `kept` of the attempt
+    /// before, and checks it against the artifact.
     async fn attempt(
         &self,
         a: &Artifact,
         part: &Arc<Part>,
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        kept: &mut Kept,
     ) -> Result<()> {
-        let mut response = self.send(self.client.get(&a.url)).await?;
-        // No range was asked for, so anything else is not the whole file.
-        if response.status() != reqwest::StatusCode::OK {
+        let from = kept.begun.as_ref().map(|(from, _)| from.clone());
+        let rest = match &from {
+            Some(from) => self.rest(a, from).await?,
+            None => None,
+        };
+        let begun = kept.begun.take();
+        let mut response = match rest {
+            Some(response) => response,
+            None => self.send(self.client.get(&a.url)).await?,
+        };
+        let begun = begun.filter(|(from, _)| from.goes_on_with(&response));
+        kept.joined = begun.is_some();
+        // Anything else is not the whole file.
+        if !kept.joined && response.status() != reqwest::StatusCode::OK {
             return Err(Error::HttpStatus(response.status().as_u16()));
         }
-        let total = a.size.or(response.content_length());
-
-        let failed = |source| write_error(&part.path, total, source);
         let (mut digest, wanted) = a.hash.as_ref().map(Hash::digest).unzip();
         let mut done = 0u64;
+        let mut total = a.size.or(response.content_length());
+        let mut name = name_of(response.headers()).filter(|_| !kept.never);
+        if let Some((from, of_it)) = begun {
+            (done, digest) = (from.done, Some(of_it));
+            (total, name) = (from.total, Some(from.name));
+        }
+
+        let failed = |source| write_error(&part.path, total, source);
         // What came and is not written yet.
         let mut came = Vec::new();
-        let mut is_first = true;
+        let mut is_first = !kept.joined;
         let mut goes_on = true;
         while goes_on {
             // All that is there by now goes in one piece, for which nothing is waited.
             let chunk = tokio::select! {
                 biased;
-                chunk = response.chunk() => Some(chunk.map_err(request_error)?),
+                chunk = response.chunk() => Some(chunk),
                 () = std::future::ready(()), if !came.is_empty() => None,
+            };
+            let chunk = match chunk.transpose() {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    // The next attempt goes on behind what came.
+                    if done > 0 {
+                        (_, digest) = part.write(came, digest, is_first).await.map_err(failed)?;
+                        let from = name.map(|name| Onward { done, total, name });
+                        kept.begun = from.zip(digest);
+                    }
+                    return Err(request_error(error));
+                }
             };
             goes_on = !matches!(chunk, Some(None));
             let is_there = chunk.is_some();
@@ -422,6 +481,56 @@ pub(crate) fn may_follow(previous: &[Url], next: &Url) -> bool {
         .is_some_and(|first| first.scheme() == "https");
     let unnamed = next.username().is_empty() && next.password().is_none();
     unnamed && previous.len() <= MAX_REDIRECTS && (!secure || next.scheme() == "https")
+}
+
+/// What is kept of a download from one attempt to the next.
+#[derive(Default)]
+struct Kept {
+    /// How far the file is there, and the digest of that.
+    begun: Option<(Onward, Digest)>,
+    /// The attempt went on with what the one before had left.
+    joined: bool,
+    /// No attempt goes on any more.
+    never: bool,
+}
+
+/// Where a download goes on.
+#[derive(Clone)]
+struct Onward {
+    done: u64,
+    /// How long the whole file is.
+    total: Option<u64>,
+    /// By which its publisher knows it again.
+    name: (HeaderName, HeaderValue),
+}
+
+impl Onward {
+    /// Whether this answer is the rest of the very file.
+    fn goes_on_with(&self, response: &reqwest::Response) -> bool {
+        let headers = response.headers();
+        let range = headers.get(CONTENT_RANGE).and_then(|it| it.to_str().ok());
+        let range = range.and_then(|range| {
+            let (at, total) = range.strip_prefix("bytes ")?.split_once('/')?;
+            let (from, to) = at.split_once('-')?;
+            let number = |text: &str| text.parse::<u64>().ok();
+            Some((number(from)?, number(to)?.checked_add(1)?, number(total)?))
+        });
+        response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            && headers.get(&self.name.0) == Some(&self.name.1)
+            && range.is_some_and(|(from, end, total)| {
+                from == self.done && end == total && self.total.is_none_or(|it| it == total)
+            })
+    }
+}
+
+/// What tells this version of a file from others: a tag that stands for its very bytes,
+/// or else its date.
+fn name_of(headers: &HeaderMap) -> Option<(HeaderName, HeaderValue)> {
+    let tag = headers.get(ETAG);
+    let tag = tag.filter(|tag| tag.as_bytes().starts_with(b"\""));
+    let name = |name: HeaderName| move |value: &HeaderValue| (name, value.clone());
+    let date = || headers.get(LAST_MODIFIED).map(name(LAST_MODIFIED));
+    tag.map(name(ETAG)).or_else(date)
 }
 
 fn too_long(url: &str) -> Error {

@@ -462,6 +462,226 @@ async fn retry_starts_from_an_empty_file() {
     assert_eq!(std::fs::read(&dest).unwrap(), BODY);
 }
 
+/// What a server is asked, one request after the other.
+type Asked = Arc<Mutex<Vec<String>>>;
+
+/// A server that gives one of these answers on each connection, which ends with it. After
+/// the last one it is silent.
+async fn answers(answers: Vec<String>) -> (String, Asked) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/server.jar", listener.local_addr().unwrap());
+    let asked = Asked::default();
+    let told = asked.clone();
+    tokio::spawn(async move {
+        for answer in answers {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap().to_lowercase();
+            told.lock().unwrap().push(request);
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+        std::future::pending::<()>().await;
+        drop(listener);
+    });
+    (url, asked)
+}
+
+/// An answer that says it is this long, with these headers.
+fn answer(status: &str, length: usize, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{headers}Connection: close\r\n\r\n{body}"
+    )
+}
+
+/// The first answer of these tests: half of `abcdef`.
+fn half() -> String {
+    answer("200 OK", 6, "ETag: \"one\"\r\n", "abc")
+}
+
+/// The other half, as it follows the first.
+fn rest() -> String {
+    let headers = "ETag: \"one\"\r\nContent-Range: bytes 3-5/6\r\n";
+    answer("206 Partial Content", 3, headers, "def")
+}
+
+fn whole() -> String {
+    answer("200 OK", 6, "ETag: \"two\"\r\n", "abcdef")
+}
+
+fn six(url: String) -> Artifact {
+    let digest = <sha2::Sha512 as sha2::Digest>::digest(b"abcdef");
+    let hex = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    artifact(url, Some(Hash::Sha512(hex)))
+}
+
+#[tokio::test]
+async fn a_download_that_broke_off_goes_on_where_it_was() {
+    let date = "Last-Modified: Tue, 01 Dec 2026 12:00:00 GMT\r\n";
+    let range = "Content-Range: bytes 3-5/6\r\n";
+    let by_date = [
+        answer("200 OK", 6, date, "abc"),
+        answer("206 Partial Content", 3, &format!("{date}{range}"), "def"),
+    ];
+    for (given, name) in [
+        (vec![half(), rest()], "\"one\""),
+        (by_date.to_vec(), "tue, 01 dec 2026 12:00:00 gmt"),
+    ] {
+        let (http, dir) = setup();
+        let (url, asked) = answers(given).await;
+        let dest = dir.path().join("server.jar");
+        let told = Mutex::new(Vec::new());
+        let on = |done, total| told.lock().unwrap().push((done, total));
+
+        http.download(&six(url), &dest, &on, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+        assert!(!part_of(&dest).exists());
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(!asked[0].contains("range"), "{}", asked[0]);
+        assert!(asked[1].contains("\r\nrange: bytes=3-\r\n"), "{}", asked[1]);
+        let condition = format!("\r\nif-range: {name}\r\n");
+        assert!(asked[1].contains(&condition), "{}", asked[1]);
+        // It is told of the whole file, and never less than before.
+        let told = told.into_inner().unwrap();
+        assert!(told.is_sorted(), "{told:?}");
+        assert_eq!(told.last(), Some(&(6, Some(6))));
+    }
+}
+
+#[tokio::test]
+async fn an_answer_in_between_that_brings_nothing_does_not_lose_what_came() {
+    let (http, dir) = setup();
+    let busy = answer("503 Service Unavailable", 0, "", "");
+    let (url, asked) = answers(vec![half(), busy, rest()]).await;
+    let dest = dir.path().join("server.jar");
+
+    fetch_to(&http, &six(url), &dest).await.unwrap();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+    assert!(asked.lock().unwrap()[2].contains("range: bytes=3-"));
+}
+
+#[tokio::test]
+async fn a_rest_that_is_not_that_of_the_same_file_begins_the_download_anew() {
+    let partial = |headers: &str| answer("206 Partial Content", 3, headers, "xyz");
+    let one = "ETag: \"one\"\r\n";
+    for (second, requests) in [
+        // The whole file, as from a server that knows no ranges or has another one now.
+        (whole(), 2),
+        // Another file.
+        (
+            partial("ETag: \"two\"\r\nContent-Range: bytes 3-5/6\r\n"),
+            3,
+        ),
+        // One that does not say which.
+        (partial("Content-Range: bytes 3-5/6\r\n"), 3),
+        // Another part, another length, no end, and none of it told.
+        (partial(&format!("{one}Content-Range: bytes 0-2/6\r\n")), 3),
+        (partial(&format!("{one}Content-Range: bytes 3-5/7\r\n")), 3),
+        (partial(&format!("{one}Content-Range: bytes 3-4/6\r\n")), 3),
+        (partial(&format!("{one}Content-Range: bytes 3-5/*\r\n")), 3),
+        (partial(one), 3),
+        (answer("416 Range Not Satisfiable", 0, "", ""), 3),
+    ] {
+        let (http, dir) = setup();
+        let (url, asked) = answers(vec![half(), second.clone(), whole()]).await;
+        let dest = dir.path().join("server.jar");
+
+        fetch_to(&http, &six(url), &dest).await.unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef", "{second}");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), requests, "{second}");
+        assert!(asked[1].contains("range: bytes=3-"), "{second}");
+        let anew = asked.get(2);
+        assert!(!anew.is_some_and(|it| it.contains("range")), "{second}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_nothing_names_or_checks_is_never_put_together() {
+    let weak = answer("200 OK", 6, "ETag: W/\"one\"\r\n", "abc");
+    let unnamed = answer("200 OK", 6, "", "abc");
+    for (first, checked) in [(weak, true), (unnamed, true), (half(), false)] {
+        let (http, dir) = setup();
+        let (url, asked) = answers(vec![first.clone(), whole()]).await;
+        let dest = dir.path().join("server.jar");
+        let mut wanted = six(url);
+        if !checked {
+            wanted.hash = None;
+        }
+
+        fetch_to(&http, &wanted, &dest).await.unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef", "{first}");
+        assert!(!asked.lock().unwrap()[1].contains("range"), "{first}");
+    }
+}
+
+#[tokio::test]
+async fn what_was_put_together_wrongly_is_fetched_whole_once() {
+    let wrong = answer("200 OK", 6, "ETag: \"one\"\r\n", "abX");
+    let (http, dir) = setup();
+    let (url, asked) = answers(vec![wrong.clone(), rest(), whole()]).await;
+    let dest = dir.path().join("server.jar");
+    fetch_to(&http, &six(url), &dest).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+    assert!(!asked.lock().unwrap()[2].contains("range"));
+
+    // Once only, also where that one breaks off as well.
+    let other = answer("200 OK", 6, "ETag: \"one\"\r\n", "abcdeX");
+    let (http, dir) = setup();
+    let (url, asked) = answers(vec![wrong.clone(), rest(), wrong, other]).await;
+    let dest = dir.path().join("server.jar");
+    let result = fetch_to(&http, &six(url), &dest).await;
+    assert!(
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    assert!(!dest.exists() && !part_of(&dest).exists());
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 4);
+    assert!(!asked[3].contains("range"));
+}
+
+#[tokio::test]
+async fn a_download_that_goes_on_and_is_stopped_or_fails_leaves_nothing() {
+    // The rest breaks off each time, until there is no attempt left.
+    let headers = |from: usize| format!("ETag: \"one\"\r\nContent-Range: bytes {from}-5/6\r\n");
+    let bit = |from: usize, body| answer("206 Partial Content", 6 - from, &headers(from), body);
+    let (http, dir) = setup();
+    let (url, asked) = answers(vec![half(), bit(3, "d"), bit(4, "e"), bit(5, "")]).await;
+    let dest = dir.path().join("server.jar");
+    let result = fetch_to(&http, &six(url), &dest).await;
+    assert!(matches!(result, Err(Error::Offline)), "{result:?}");
+    assert!(asked.lock().unwrap()[3].contains("range: bytes=5-"));
+    assert!(!dest.exists() && !part_of(&dest).exists());
+
+    // Stopped once the rest is on its way: the next answer never comes.
+    let (http, dir) = setup();
+    let (url, asked) = answers(vec![half(), bit(3, "d")]).await;
+    let dest = dir.path().join("server.jar");
+    let cancel = CancellationToken::new();
+    let stop = async {
+        while asked.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+    };
+    let wanted = six(url);
+    let download = http.download(&wanted, &dest, &|_, _| {}, &cancel);
+    let (result, ()) = tokio::join!(download, stop);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(!dest.exists() && !part_of(&dest).exists());
+}
+
 #[tokio::test]
 async fn cancel_removes_partial_file() {
     let (http, dir) = setup();
