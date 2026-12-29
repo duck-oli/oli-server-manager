@@ -923,3 +923,21 @@ fn a_part_that_goes_at_once_runs_on_nowhere_and_opens_from_nothing(cx: &mut Test
     stage.wait(cx, motion::ENTER);
     assert_eq!(stage.top(cx, "below"), px(100.));
 }
+
+#[gpui_kit::test]
+fn a_notice_that_goes_at_once_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let stage = open(cx, |_, _| button("before", "앞", BtnStyle::Secondary));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    stage.step(cx, |window, cx| window.press("tab", cx));
+    assert!(focused(&stage, cx, "before"));
+    stage.step(cx, |window, cx| {
+        toast("지웠습니다")
+            .action("되돌리기", |_, _| ())
+            .show(window, cx);
+    });
+    stage.step(cx, |window, cx| window.press("tab", cx));
+    assert!(focused(&stage, cx, "toast-action"));
+    stage.wait(cx, motion::TOAST + Duration::from_millis(1));
+    assert!(!stage.there(cx, "toast"));
+    assert!(focused(&stage, cx, "before"));
+}
