@@ -28,8 +28,8 @@ use mcsm_core::places::{self, Kind};
 use mcsm_core::plans::PlanStore;
 use mcsm_core::reach::Proto;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, RunsWith, StartError,
-    Step, Supervisor, command_line, split_args,
+    ConsoleLine, Holders, Level, Options, Orphan, Problem, RunSnapshot, RunState, RunsWith,
+    StartError, Step, Supervisor, command_line, split_args,
 };
 use mcsm_core::store::{Listed, Pace, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -2056,22 +2056,28 @@ async fn a_port_is_the_servers_only_while_its_own_process_has_it() {
     world.run("a").await;
     let at = SocketAddr::from(([127, 0, 0, 1], port));
     let run = world.supervisor.state("a").borrow().run;
-    let holds = |run, at| world.supervisor.holds_port("a", run, at, Proto::Tcp);
+    let of = |run| world.supervisor.process_of_server("a", run);
+    let server = of(run).unwrap();
 
-    assert!(holds(run, at));
-    assert!(!holds(run.map(|run| run + 1), at), "another run");
-    assert!(!world.supervisor.holds_port("none", run, at, Proto::Tcp));
+    assert!(of(run.map(|run| run + 1)).is_none(), "another run");
+    assert!(world.supervisor.process_of_server("none", run).is_none());
+    let ours = TcpStream::connect(at).unwrap();
+    let holders = Holders::read();
+    assert!(holders.takes(server, at, Proto::Tcp));
+    assert!(holders.serves(server, at, ours.local_addr().unwrap()));
     // A port of this test, which no server started.
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
-    assert!(!holds(run, other.local_addr().unwrap()));
+    let other = other.local_addr().unwrap();
+    assert!(!holders.takes(server, other, Proto::Tcp));
     // A later start of the app, which knows it from its record.
     let later = Supervisor::new(world.ctx.clone());
-    assert!(later.holds_port("a", None, at, Proto::Tcp));
-    assert!(!later.holds_port("a", None, other.local_addr().unwrap(), Proto::Tcp));
+    assert_eq!(later.process_of_server("a", None), Some(server));
 
+    drop(ours);
     world.supervisor.stop("a").await.unwrap();
+    assert!(of(run).is_none(), "the run is over");
     let _taken = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    assert!(!holds(run, at), "the run is over");
+    assert!(!Holders::read().takes(server, at, Proto::Tcp));
 }
 
 #[tokio::test]

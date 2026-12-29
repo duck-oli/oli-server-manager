@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     io::{ErrorKind, Read as _},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -22,7 +22,7 @@ use std::{
 use crate::{
     autostart, installed,
     lan::{join_address, lan_ip},
-    link::{Holds, Link, States},
+    link::{Link, Processes, States},
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
@@ -70,11 +70,13 @@ use mcsm_core::{
     provider::{Build, GameVersion},
     reach::{
         self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
-        OwnPort, Port, PortKey, Proto, ServerSays, Started, Wall,
+        OwnPort, Port, PortKey, ServerSays, Started, Wall,
         firewall::{self, Asked},
     },
     rights::{self, Need, Use},
-    run::{ConsoleLine, Orphan, RunSnapshot, RunState, RunsWith, StartError, Supervisor},
+    run::{
+        ConsoleLine, Orphan, ProcessId, RunSnapshot, RunState, RunsWith, StartError, Supervisor,
+    },
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
@@ -1512,12 +1514,12 @@ impl CoreBackend {
             let joined = joined.clone();
             Arc::new(move |id: &str| joined.state_of(id))
         };
-        let holds: Holds = {
+        let processes: Processes = {
             let joined = joined.clone();
-            Arc::new(move |id: &str, run, at, proto| joined.holds_port(id, run, at, proto))
+            Arc::new(move |id: &str, run| joined.process_of(id, run))
         };
         let (on, at) = (supervisor.clone(), runtime.clone());
-        let link = Link::new(ctx.clone(), on, states, holds, at);
+        let link = Link::new(ctx.clone(), on, states, processes, at);
         let (opening, ready) = (link.clone(), joined.clone());
         // Once the folders are whole, as for the servers.
         let door = runtime.spawn(async move {
@@ -3625,13 +3627,13 @@ impl Joined {
         locked(&self.stand_ins).insert(id.to_string(), states);
     }
 
-    /// [`Supervisor::holds_port`], with the process that a test stands in.
-    fn holds_port(&self, id: &str, run: Option<u64>, at: SocketAddr, proto: Proto) -> bool {
+    /// [`Supervisor::process_of_server`], or the process that a test stands in.
+    fn process_of(&self, id: &str, run: Option<u64>) -> Option<ProcessId> {
         #[cfg(test)]
         if let Some(&pid) = locked(&self.processes).get(id) {
-            return mcsm_core::run::listens_alone(pid, at, proto);
+            return ProcessId::of(pid);
         }
-        self.supervisor.holds_port(id, run, at, proto)
+        self.supervisor.process_of_server(id, run)
     }
 
     async fn until_ready(&self) {

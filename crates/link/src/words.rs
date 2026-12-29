@@ -240,6 +240,9 @@ pub enum Ask {
     /// once on each link, and again when another logs in. What it says is nothing
     /// that is gone by: it only says how the friend is told of each server.
     Me {
+        /// Larger for each that is said on a connection: one that comes after a
+        /// later one is thrown away.
+        number: u64,
         /// Nothing where nobody is signed in there, any more.
         #[serde(flatten)]
         who: Option<Player>,
@@ -388,7 +391,7 @@ impl Ask {
     fn check(&self) -> Result<()> {
         match self {
             Ask::Servers | Ask::Watch => Ok(()),
-            Ask::Me { who } => ensure(
+            Ask::Me { who, .. } => ensure(
                 who.as_ref().is_none_or(|who| is_player(&who.name)),
                 "a name of a player",
             ),

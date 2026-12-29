@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     fs,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -67,8 +67,12 @@ pub fn told(servers: Vec<ServerCard>) -> Told {
     }
 }
 
-/// What a friend said of who plays: the friend, the connection and who.
-pub type Said = ([u8; 32], u64, Option<Player>);
+/// What a friend said of who plays: the friend, the connection, the number of
+/// what was said on it and who.
+pub type Said = ([u8; 32], u64, u64, Option<Player>);
+
+/// What the door was asked of a connection: from where, to where and how.
+pub type Asked = (SocketAddr, SocketAddr, Proto);
 
 /// What the manager would answer.
 pub struct TestDoor {
@@ -82,6 +86,9 @@ pub struct TestDoor {
     pub watched: Mutex<Vec<u64>>,
     /// Whether another program has the ports.
     pub elsewhere: AtomicBool,
+    pub asked: Mutex<Vec<Asked>>,
+    /// Whether the server is hidden by now, for whoever has a file of it.
+    pub hidden: AtomicBool,
     pub packs: Mutex<HashMap<String, Pack>>,
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
@@ -104,6 +111,8 @@ impl TestDoor {
             said: Mutex::default(),
             watched: Mutex::default(),
             elsewhere: AtomicBool::new(false),
+            asked: Mutex::default(),
+            hidden: AtomicBool::new(false),
             packs: Mutex::default(),
             files: Mutex::default(),
             reach: Mutex::default(),
@@ -144,20 +153,32 @@ impl Door for TestDoor {
         }
     }
 
-    fn me(&self, friend: [u8; 32], connection: u64, who: Option<&Player>) {
-        let said = (friend, connection, who.cloned());
+    fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>) {
+        let said = (friend, connection, number, who.cloned());
         self.said.lock().unwrap().push(said);
     }
 
-    async fn reaches(&self, _: &str, _: u64, _: IpAddr, _: Port) -> bool {
+    async fn reaches(
+        &self,
+        _: &str,
+        _: u64,
+        from: SocketAddr,
+        to: SocketAddr,
+        proto: Proto,
+    ) -> bool {
+        self.asked.lock().unwrap().push((from, to, proto));
         !self.elsewhere.load(Ordering::SeqCst)
+    }
+
+    async fn shows(&self, _: &str) -> bool {
+        !self.hidden.load(Ordering::SeqCst)
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {
         self.packs.lock().unwrap().get(id).cloned()
     }
 
-    fn bytes(&self, sha512: [u8; 64]) -> Option<fs::File> {
+    fn bytes(&self, sha512: [u8; 64]) -> Option<(fs::File, String)> {
         let now = self.looking.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         let hold = self.hold.lock().unwrap().clone();
@@ -166,7 +187,8 @@ impl Door for TestDoor {
         }
         self.looking.fetch_sub(1, Ordering::SeqCst);
         let path = self.files.lock().unwrap().get(&sha512).cloned()?;
-        fs::File::open(path).ok()
+        let file = fs::File::open(path).ok()?;
+        Some((file, "one".into()))
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -150,7 +151,11 @@ impl Process {
     /// Whether this process started the one with this number, itself or by way of
     /// others that still run.
     fn is_above(&self, pid: u32) -> bool {
-        let parents = parents();
+        self.is_above_in(pid, &parents())
+    }
+
+    /// [`Self::is_above`], by what Windows said of who started which.
+    fn is_above_in(&self, pid: u32, parents: &HashMap<u32, u32>) -> bool {
         let started = |pid| Process::open(pid, false).ok()??.started().ok();
         let mut below = pid;
         // No more steps than there are processes: numbers are given anew.
@@ -224,26 +229,96 @@ fn serves(listener: IpAddr, wanted: IpAddr) -> bool {
     listener == wanted || (listener.is_unspecified() && listener.is_ipv4() == wanted.is_ipv4())
 }
 
-/// Whether what comes to `address` over `proto` gets to the process `pid`, or to
-/// one it started, and no other program is there too. `false` where that cannot
-/// be told.
-///
-/// Asks Windows: not for a thread that draws.
-pub fn listens_alone(pid: u32, address: SocketAddr, proto: Proto) -> bool {
-    let Ok(Some(process)) = Process::open(pid, false) else {
-        return false;
-    };
-    let bound = match proto {
-        Proto::Tcp => listeners(),
-        Proto::Udp => udp_sockets(),
-    };
-    // While `process` is open its number is nobody else's.
-    let ours = |other| other == pid || process.is_above(other);
-    !process.has_ended() && alone(address, &bound, ours)
+/// A process by its number and by when it was made: the number alone goes to
+/// another one later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessId {
+    pub pid: u32,
+    /// As Windows counts.
+    pub started: u64,
 }
 
-/// [`listens_alone`], with what Windows said is bound, and whose processes are
-/// the server's.
+impl ProcessId {
+    /// The process that has this number now.
+    pub fn of(pid: u32) -> Option<ProcessId> {
+        let process = Process::open(pid, false).ok()??;
+        let started = process.started().ok()?;
+        Some(ProcessId { pid, started })
+    }
+
+    /// It, if it still runs. While that is open its number is nobody else's.
+    fn open(self) -> Option<Process> {
+        let process = Process::open(self.pid, false).ok()??;
+        let is_it = process.started().ok()? == self.started && !process.has_ended();
+        is_it.then_some(process)
+    }
+}
+
+/// What Windows says at one moment of who listens, who takes packets and who is
+/// connected, and which process started which. A table that it does not give,
+/// of either family, is not known, and nothing is anybody's by it.
+pub struct Holders {
+    listeners: Option<Vec<(SocketAddr, u32)>>,
+    udp: Option<Vec<(SocketAddr, u32)>>,
+    /// The address at this end, that at the other, and the process of this end.
+    connections: Option<Vec<(SocketAddr, SocketAddr, u32)>>,
+    parents: HashMap<u32, u32>,
+}
+
+impl Holders {
+    /// Asks Windows: not for a thread that draws.
+    pub fn read() -> Holders {
+        let [old, new] = listener_tables();
+        let [old_udp, new_udp] = udp_tables();
+        let [old_connections, new_connections] = connection_tables();
+        Holders {
+            listeners: both(old, new),
+            udp: both(old_udp, new_udp),
+            connections: both(old_connections, new_connections),
+            parents: parents(),
+        }
+    }
+
+    /// Whether what comes to `address` over `proto` gets to `process`, or to one
+    /// it started, and no other program is there too. `false` where that cannot
+    /// be told.
+    pub fn takes(&self, process: ProcessId, address: SocketAddr, proto: Proto) -> bool {
+        let bound = match proto {
+            Proto::Tcp => &self.listeners,
+            Proto::Udp => &self.udp,
+        };
+        let (Some(server), Some(bound)) = (process.open(), bound) else {
+            return false;
+        };
+        alone(address, bound, |pid| self.is_of(&server, pid))
+    }
+
+    /// Whether the server's end of the connection from `ours` to `theirs` is
+    /// held by `process`, or by one it started: the program that has this very
+    /// connection, whoever listens there by now. `false` where that cannot be
+    /// told.
+    pub fn serves(&self, process: ProcessId, theirs: SocketAddr, ours: SocketAddr) -> bool {
+        let (Some(server), Some(connections)) = (process.open(), &self.connections) else {
+            return false;
+        };
+        let same = |a: SocketAddr, b: SocketAddr| {
+            a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+        };
+        let mut there = connections
+            .iter()
+            .filter(|&&(at, from, _)| same(at, theirs) && same(from, ours))
+            .peekable();
+        there.peek().is_some() && there.all(|&(_, _, pid)| self.is_of(&server, pid))
+    }
+
+    /// Whether `pid` is `server`, or was started by it.
+    fn is_of(&self, server: &Process, pid: u32) -> bool {
+        pid == server.pid || server.is_above_in(pid, &self.parents)
+    }
+}
+
+/// Whether what comes to `address` reaches what `bound` says is there, and all
+/// of that is the server's.
 fn alone(address: SocketAddr, bound: &[(SocketAddr, u32)], ours: impl Fn(u32) -> bool) -> bool {
     // All that could get it: Windows is not relied on to pick the one of ours.
     let mut there = bound
@@ -251,6 +326,11 @@ fn alone(address: SocketAddr, bound: &[(SocketAddr, u32)], ours: impl Fn(u32) ->
         .filter(|(at, _)| at.port() == address.port() && serves(at.ip(), address.ip()))
         .peekable();
     there.peek().is_some() && there.all(|&(_, pid)| ours(pid))
+}
+
+/// The rows of the two families, where Windows gives both.
+fn both<T>(old: Option<Vec<T>>, new: Option<Vec<T>>) -> Option<Vec<T>> {
+    Some(old?.into_iter().chain(new?).collect())
 }
 
 /// The number of the process that started each, which may be gone.
@@ -278,69 +358,96 @@ fn parents() -> HashMap<u32, u32> {
     parents
 }
 
-/// Where something listens for TCP, with the process that does.
+/// Where something listens for TCP, with the process that does. What Windows
+/// does not give is left out.
 pub(crate) fn listeners() -> Vec<(SocketAddr, u32)> {
-    const V4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
-    const V6: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
-    // The rows are made of numbers of four bytes: here are the places of the
-    // address, the port and the process among them.
-    let v4 = listener_rows::<V4>(AF_INET).into_iter().map(|row| {
-        let ip = Ipv4Addr::from(row[1].to_ne_bytes());
-        (IpAddr::from(ip), row[2], row[5])
-    });
-    let v6 = listener_rows::<V6>(AF_INET6).into_iter().map(|row| {
-        let mut ip = [0; 16];
-        for (bytes, number) in ip.chunks_mut(4).zip(row) {
-            bytes.copy_from_slice(&number.to_ne_bytes());
-        }
-        (IpAddr::from(ip), row[5], row[13])
-    });
-    v4.chain(v6)
-        // The port is in the byte order of the network, in the lower half.
-        .map(|(ip, port, pid)| ((ip, u16::from_be(port as u16)).into(), pid))
-        .collect()
+    listener_tables().into_iter().flatten().flatten().collect()
 }
 
-/// The table of listeners, each row as `N` numbers. Empty if Windows does not give
-/// it.
-fn listener_rows<const N: usize>(family: u16) -> Vec<[u32; N]> {
+/// [`listeners`], of each family.
+fn listener_tables() -> [Option<Vec<(SocketAddr, u32)>>; 2] {
+    // The rows are made of numbers of four bytes: here are the places of the
+    // address, the port and the process among them.
+    let old = tcp_rows::<TCP_V4>(AF_INET, TCP_TABLE_OWNER_PID_LISTENER).map(|rows| {
+        let rows = rows.into_iter();
+        rows.map(|row| (at_v4(row[1], row[2]), row[5])).collect()
+    });
+    let new = tcp_rows::<TCP_V6>(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER).map(|rows| {
+        let rows = rows.into_iter();
+        rows.map(|row| (at_v6(&row[..4], row[5]), row[13]))
+            .collect()
+    });
+    [old, new]
+}
+
+/// The connections over TCP, of each family: this end, the other, and the
+/// process that has this one.
+fn connection_tables() -> [Option<Vec<(SocketAddr, SocketAddr, u32)>>; 2] {
+    let old = tcp_rows::<TCP_V4>(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS).map(|rows| {
+        let rows = rows.into_iter();
+        rows.map(|row| (at_v4(row[1], row[2]), at_v4(row[3], row[4]), row[5]))
+            .collect()
+    });
+    let new = tcp_rows::<TCP_V6>(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS).map(|rows| {
+        let rows = rows.into_iter();
+        rows.map(|row| {
+            let (here, there) = (at_v6(&row[..4], row[5]), at_v6(&row[6..10], row[11]));
+            (here, there, row[13])
+        })
+        .collect()
+    });
+    [old, new]
+}
+
+/// How many numbers a row of a table of TCP is, of each family.
+const TCP_V4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
+const TCP_V6: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
+
+/// An address of a row. The port is in the byte order of the network, in the
+/// lower half.
+fn at_v4(ip: u32, port: u32) -> SocketAddr {
+    (Ipv4Addr::from(ip.to_ne_bytes()), u16::from_be(port as u16)).into()
+}
+
+fn at_v6(numbers: &[u32], port: u32) -> SocketAddr {
+    let mut ip = [0; 16];
+    for (bytes, number) in ip.chunks_mut(4).zip(numbers) {
+        bytes.copy_from_slice(&number.to_ne_bytes());
+    }
+    (Ipv6Addr::from(ip), u16::from_be(port as u16)).into()
+}
+
+/// A table of TCP, each row as `N` numbers. `None` if Windows does not give it.
+fn tcp_rows<const N: usize>(family: u16, class: TCP_TABLE_CLASS) -> Option<Vec<[u32; N]>> {
     table_rows(|table, size| {
         // SAFETY: the table is as large as `size` says, and both outlive the call.
-        unsafe {
-            GetExtendedTcpTable(
-                table,
-                size,
-                0,
-                u32::from(family),
-                TCP_TABLE_OWNER_PID_LISTENER,
-                0,
-            )
-        }
+        unsafe { GetExtendedTcpTable(table, size, 0, u32::from(family), class, 0) }
     })
 }
 
-/// Where something takes UDP packets, with the process that does.
+/// Where something takes UDP packets, with the process that does. What Windows
+/// does not give is left out.
 pub(crate) fn udp_sockets() -> Vec<(SocketAddr, u32)> {
-    const V4: usize = size_of::<MIB_UDPROW_OWNER_PID>() / 4;
-    const V6: usize = size_of::<MIB_UDP6ROW_OWNER_PID>() / 4;
-    // As with `listeners`.
-    let v4 = udp_rows::<V4>(AF_INET).into_iter().map(|row| {
-        let ip = Ipv4Addr::from(row[0].to_ne_bytes());
-        (IpAddr::from(ip), row[1], row[2])
-    });
-    let v6 = udp_rows::<V6>(AF_INET6).into_iter().map(|row| {
-        let mut ip = [0; 16];
-        for (bytes, number) in ip.chunks_mut(4).zip(row) {
-            bytes.copy_from_slice(&number.to_ne_bytes());
-        }
-        (IpAddr::from(ip), row[5], row[6])
-    });
-    v4.chain(v6)
-        .map(|(ip, port, pid)| ((ip, u16::from_be(port as u16)).into(), pid))
-        .collect()
+    udp_tables().into_iter().flatten().flatten().collect()
 }
 
-fn udp_rows<const N: usize>(family: u16) -> Vec<[u32; N]> {
+/// [`udp_sockets`], of each family.
+fn udp_tables() -> [Option<Vec<(SocketAddr, u32)>>; 2] {
+    const V4: usize = size_of::<MIB_UDPROW_OWNER_PID>() / 4;
+    const V6: usize = size_of::<MIB_UDP6ROW_OWNER_PID>() / 4;
+    // As with the listeners.
+    let old = udp_rows::<V4>(AF_INET).map(|rows| {
+        let rows = rows.into_iter();
+        rows.map(|row| (at_v4(row[0], row[1]), row[2])).collect()
+    });
+    let new = udp_rows::<V6>(AF_INET6).map(|rows| {
+        let rows = rows.into_iter();
+        rows.map(|row| (at_v6(&row[..4], row[5]), row[6])).collect()
+    });
+    [old, new]
+}
+
+fn udp_rows<const N: usize>(family: u16) -> Option<Vec<[u32; N]>> {
     table_rows(|table, size| {
         // SAFETY: the table is as large as `size` says, and both outlive the call.
         unsafe { GetExtendedUdpTable(table, size, 0, u32::from(family), UDP_TABLE_OWNER_PID, 0) }
@@ -349,7 +456,9 @@ fn udp_rows<const N: usize>(family: u16) -> Vec<[u32; N]> {
 
 /// The rows of a table of Windows, which `read` fills: it is told the room there
 /// is in bytes, and says what there would have to be.
-fn table_rows<const N: usize>(read: impl Fn(*mut c_void, *mut u32) -> u32) -> Vec<[u32; N]> {
+fn table_rows<const N: usize>(
+    read: impl Fn(*mut c_void, *mut u32) -> u32,
+) -> Option<Vec<[u32; N]>> {
     let mut table: Vec<u32> = vec![0; 1024];
     // It can grow between two calls.
     for _ in 0..10 {
@@ -358,7 +467,7 @@ fn table_rows<const N: usize>(read: impl Fn(*mut c_void, *mut u32) -> u32) -> Ve
             NO_ERROR => {
                 // The number of rows comes first.
                 let (rows, _) = table[1..].as_chunks::<N>();
-                return rows.iter().take(table[0] as usize).copied().collect();
+                return Some(rows.iter().take(table[0] as usize).copied().collect());
             }
             ERROR_INSUFFICIENT_BUFFER => table.resize(size as usize / 4 + 256, 0),
             code => {
@@ -367,7 +476,7 @@ fn table_rows<const N: usize>(read: impl Fn(*mut c_void, *mut u32) -> u32) -> Ve
             }
         }
     }
-    Vec::new()
+    None
 }
 
 /// The name of the file a process runs, without the folders above it. `None` if
@@ -600,7 +709,7 @@ pub(super) fn warn(error: &Error, what: &str) {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Read};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::os::windows::io::AsRawSocket;
     use std::process::{Command, Stdio};
 
@@ -760,28 +869,87 @@ mod tests {
         assert!(!is_alone(&[("0.0.0.0:7000", 1), ("127.0.0.1:7000", 9)]));
     }
 
-    #[test]
-    fn a_port_is_asked_of_with_the_number_of_a_process() {
-        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let (tcp, udp) = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
-        let me = std::process::id();
-        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
-        assert!(listens_alone(me, holder.local_addr().unwrap(), Proto::Tcp));
-        assert!(listens_alone(me, udp, Proto::Udp));
-        // Nothing listens for TCP where only packets are taken.
-        assert!(!listens_alone(me, udp, Proto::Tcp) || tcp.port() == udp.port());
-        // Another program, which did not start this one.
-        let mut other = Command::new("cmd")
+    /// This test, which holds a listener and a connection to it.
+    fn connected() -> (ProcessId, TcpListener, TcpStream, SocketAddr, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (to, from) = (ours.peer_addr().unwrap(), ours.local_addr().unwrap());
+        let me = ProcessId::of(std::process::id()).unwrap();
+        (me, listener, ours, to, from)
+    }
+
+    /// A program that this one started, which so did not start this one.
+    fn another() -> std::process::Child {
+        Command::new("cmd")
             .args(["/c", "pause"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
-            .unwrap();
-        let held = listens_alone(other.id(), holder.local_addr().unwrap(), Proto::Tcp);
+            .unwrap()
+    }
+
+    #[test]
+    fn a_port_is_asked_of_with_the_process_that_is_to_have_it() {
+        let (me, listener, _ours, to, _) = connected();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = udp.local_addr().unwrap();
+        let mut other = another();
+        let theirs = ProcessId::of(other.id()).unwrap();
+        let holders = Holders::read();
         other.kill().unwrap();
         other.wait().unwrap();
-        assert!(!held);
+
+        assert!(holders.takes(me, to, Proto::Tcp));
+        assert!(!holders.takes(theirs, to, Proto::Tcp), "another program");
+        assert!(holders.takes(me, at, Proto::Udp));
+        assert!(!holders.takes(theirs, at, Proto::Udp), "another program");
+        drop(listener);
+    }
+
+    #[test]
+    fn the_server_end_of_a_connection_is_known_by_its_process() {
+        // Also before the listener has taken it.
+        let (me, listener, _ours, to, from) = connected();
+        assert!(Holders::read().serves(me, to, from));
+        let _taken = listener.accept().unwrap();
+        let mut other = another();
+        let theirs = ProcessId::of(other.id()).unwrap();
+        let holders = Holders::read();
+        other.kill().unwrap();
+        other.wait().unwrap();
+
+        assert!(holders.serves(me, to, from));
+        assert!(!holders.serves(theirs, to, from), "another program");
+        let no = SocketAddr::new(from.ip(), from.port() ^ 1);
+        assert!(!holders.serves(me, to, no), "no such connection");
+    }
+
+    #[test]
+    fn a_process_is_known_by_its_number_and_when_it_was_made() {
+        let (me, _listener, _ours, to, from) = connected();
+        let holders = Holders::read();
+        assert!(holders.takes(me, to, Proto::Tcp) && holders.serves(me, to, from));
+        // The number has gone to another since.
+        let before = ProcessId {
+            started: me.started - 1,
+            ..me
+        };
+        assert!(!holders.takes(before, to, Proto::Tcp));
+        assert!(!holders.serves(before, to, from));
+    }
+
+    #[test]
+    fn a_table_that_windows_does_not_give_is_not_taken_for_an_empty_one() {
+        // "Access is denied."
+        assert_eq!(table_rows::<2>(|_, _| 5), None);
+        assert_eq!(both(Some(vec![1]), None), None);
+        assert_eq!(both(None, Some(vec![1])), None);
+        assert_eq!(both(Some(vec![1]), Some(vec![2])), Some(vec![1, 2]));
+        let (me, _listener, _ours, to, from) = connected();
+        let mut holders = Holders::read();
+        (holders.listeners, holders.connections) = (None, None);
+        assert!(!holders.takes(me, to, Proto::Tcp));
+        assert!(!holders.serves(me, to, from));
     }
 
     #[test]

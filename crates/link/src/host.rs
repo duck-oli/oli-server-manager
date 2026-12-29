@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Seek, SeekFrom},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -76,18 +76,32 @@ pub trait Door: Send + Sync {
     fn servers(&self, friend: [u8; 32], connection: u64) -> watch::Receiver<Told>;
     /// Who `friend` says on this connection plays on their launcher, or that
     /// nobody does.
-    fn me(&self, friend: [u8; 32], connection: u64, who: Option<&Player>);
+    /// `number` is larger for each that is said on a connection, and they can
+    /// come out of order.
+    fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>);
     /// `None` if there is no such server, or its list cannot be made.
     async fn pack(&self, id: &str) -> Option<Pack>;
-    /// Only a file that is on a list and `Source::Host`. It may read the disk.
-    fn bytes(&self, sha512: [u8; 64]) -> Option<fs::File>;
+    /// Only a file that is on a list and `Source::Host`, and the id of the
+    /// server it is given for. It may read the disk.
+    fn bytes(&self, sha512: [u8; 64]) -> Option<(fs::File, String)>;
+    /// Whether friends still see the server, which is there. Asked once a second
+    /// while a file of it is sent.
+    async fn shows(&self, id: &str) -> bool;
     /// The game and the extra ports that are on. `None` for a server that does not
     /// run. Asked anew for each connection, and once a second for each that is open.
     fn ports(&self, id: &str) -> Option<Reachable>;
-    /// Whether what is carried to `port` at `at` gets to the run `run` of the
-    /// server and to no other program. Asked as each stream is opened, after
-    /// `ports`; it may ask Windows.
-    async fn reaches(&self, id: &str, run: u64, at: IpAddr, port: Port) -> bool;
+    /// Whether what goes from `from` to `to`, a port of the server's, gets to
+    /// the run `run` of it and to no other program. Asked as each stream is
+    /// opened, once this end is connected and before a byte goes either way; it
+    /// may ask Windows.
+    async fn reaches(
+        &self,
+        id: &str,
+        run: u64,
+        from: SocketAddr,
+        to: SocketAddr,
+        proto: Proto,
+    ) -> bool;
     /// The address of each friend, as they were kept. Asked once, by `Host::open`.
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr>;
     /// To be stored for the next `addresses`, so that a ban by address still meets
@@ -409,7 +423,7 @@ impl House {
     }
 
     /// `None` if there is no such file, or nobody waits for it any more.
-    async fn look_for(&self, sha512: [u8; 64]) -> Option<fs::File> {
+    async fn look_for(&self, sha512: [u8; 64]) -> Option<(fs::File, String)> {
         let look = self.looks.clone().acquire_owned().await.ok()?;
         let (found, finds) = oneshot::channel();
         let door = self.door.clone();
@@ -621,8 +635,8 @@ impl Guest {
             Ask::Bytes { sha512, from } => self.bytes(stream, sha512, from).await,
             Ask::Game { id, port } => self.game(stream, &id, port).await,
             Ask::Udp { id, port } => self.udp(stream, &id, port).await,
-            Ask::Me { who } => {
-                self.me(stream, who.as_ref());
+            Ask::Me { number, who } => {
+                self.me(stream, number, who.as_ref());
                 Ok(())
             }
         };
@@ -632,8 +646,9 @@ impl Guest {
         }
     }
 
-    fn me(&self, mut stream: Stream, who: Option<&Player>) {
-        self.house.door.me(self.id, self.connection_number, who);
+    fn me(&self, mut stream: Stream, number: u64, who: Option<&Player>) {
+        let door = &self.house.door;
+        door.me(self.id, self.connection_number, number, who);
         stream.end();
     }
 
@@ -643,9 +658,10 @@ impl Guest {
     }
 
     /// Asks the door whether what goes this way still gets to the server.
-    async fn reaches(&self, way: &Way) -> NetResult<()> {
+    async fn reaches(&self, way: &Way, from: SocketAddr) -> NetResult<()> {
         let door = &self.house.door;
-        let reaches = door.reaches(&way.id, way.run, way.at, way.port);
+        let to = (way.at, way.port.number).into();
+        let reaches = door.reaches(&way.id, way.run, from, to, way.port.proto);
         reaches.await.then_some(()).ok_or(NetError::NotThere)
     }
 
@@ -688,7 +704,8 @@ impl Guest {
     async fn bytes(&self, mut stream: Stream, sha512: [u8; 64], from: u64) -> NetResult<()> {
         let house = &self.house;
         let _file = self.files.acquire().await;
-        let file = house.look_for(sha512).await.ok_or(NetError::NotThere)?;
+        let found = house.look_for(sha512).await;
+        let (file, server) = found.ok_or(NetError::NotThere)?;
         let begin = move || {
             let mut file = file;
             // As long as it is now: one that grows would not have the hash.
@@ -698,11 +715,12 @@ impl Guest {
         };
         let (file, length) = house.on_disk(begin).await?;
         let left = length.checked_sub(from).ok_or(NetError::NotThere)?;
+        // Asked of the server it was opened for, not of the file: that can be
+        // replaced meanwhile, and what is open is read on.
         let taken_back = async {
             loop {
                 sleep(LOOK).await;
-                // Asked anew: what is hidden meanwhile is not sent on.
-                if house.look_for(sha512).await.is_none() {
+                if !house.door.shows(&server).await {
                     break;
                 }
             }
@@ -765,12 +783,13 @@ impl Guest {
 
     async fn game(&self, stream: Stream, id: &str, port: u16) -> NetResult<()> {
         let way = self.house.way(id, port, Proto::Tcp)?;
-        self.reaches(&way).await?;
-        let _game = Game::begin(&self.house, self.told());
         stream.send.set_priority(GAME_FIRST).ok();
         let server = timeout(KNOCK, connect(&way, self.address)).await;
         let server = server.map_err(|_| NetError::NotThere)??;
         server.set_zero_linger().ok();
+        // Of this very connection, before a byte goes either way.
+        self.reaches(&way, server.local_addr()?).await?;
+        let _game = Game::begin(&self.house, self.told());
         // Asked at once again, as it took a while to get there.
         tokio::select! {
             biased;
@@ -788,10 +807,11 @@ impl Guest {
             .map_err(|_| NetError::Away)?;
         let number = u16::from_be_bytes(number);
         let way = self.house.way(id, port, Proto::Udp)?;
-        self.reaches(&way).await?;
         let mut flow = self.datagrams.open(number).ok_or(NetError::NotThere)?;
         let socket = UdpSocket::bind((source(way.at, self.address), 0)).await?;
         socket.connect((way.at, port)).await?;
+        // Before the first packet.
+        self.reaches(&way, socket.local_addr()?).await?;
         // Asked again at once, as each of these can take a while: a friend may not even
         // let the answer through.
         let answer = timeout(PATIENCE, send(&mut stream, &[1]));

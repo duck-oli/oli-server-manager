@@ -332,10 +332,89 @@ fn what_came_together_is_written_in_the_order_it_was_said() {
     noted.came("a", [1; 32], &player("Alex", 4), after(3));
     noted.answered("a", "kim");
 
-    state.friends.write_down(&noted, after(4)).unwrap();
+    state
+        .friends
+        .write_down(&noted, after(4), |_| true)
+        .unwrap();
 
     assert_eq!(names(&state.friends, "a", after(5)), ["Alex", "Bo"]);
     assert_eq!(state.friends.addresses().unwrap().len(), 1);
+}
+
+fn numbered(number: u32) -> [u8; 32] {
+    let mut id = [0; 32];
+    id[..4].copy_from_slice(&number.to_be_bytes());
+    id
+}
+
+#[test]
+fn what_could_not_be_written_is_kept_and_what_came_since_wins() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let at = |last| Ipv4Addr::new(127, 9, 0, last);
+    let mut older = Noted::default();
+    older.address([1; 32], at(1));
+    older.address([2; 32], at(2));
+    older.came("a", [1; 32], &player("Steve", 1), now());
+    older.came("a", [2; 32], &player("Kim", 2), now());
+    older.came("a", [3; 32], &player("Bo", 3), now());
+    let mut newer = Noted::default();
+    newer.address([1; 32], at(9));
+    // Who was on the first launcher is not who is there now.
+    newer.says([1; 32], "Alex");
+    newer.answered("a", "kim");
+
+    newer.keep(older);
+    state.friends.write_down(&newer, now(), |_| true).unwrap();
+
+    let addresses = state.friends.addresses().unwrap();
+    assert_eq!(
+        addresses,
+        HashMap::from([([1; 32], at(9)), ([2; 32], at(2))])
+    );
+    assert_eq!(names(&state.friends, "a", now()), ["Bo"]);
+}
+
+#[test]
+fn only_so_much_waits_to_be_written() {
+    let mut noted = Noted::default();
+    for n in 0..6_000 {
+        let name = format!("p{n}");
+        noted.address(numbered(n), Ipv4Addr::new(127, 9, 0, 1));
+        noted.says(numbered(n), &name);
+        noted.came("a", numbered(n), &player(&name, n.into()), now());
+        noted.answered("b", &name);
+    }
+    let full = noted.len();
+    assert!(full <= 4 * 4096, "{full}");
+
+    let mut newer = Noted::default();
+    newer.address([9; 32], Ipv4Addr::new(127, 9, 0, 9));
+    newer.keep(noted);
+
+    assert!(newer.len() <= 4 * 4096, "{}", newer.len());
+    let state = State::new();
+    state.friends.invite().unwrap();
+    state.friends.write_down(&newer, now(), |_| true).unwrap();
+    let kept = state.friends.addresses().unwrap();
+    assert!(kept.contains_key(&[9; 32]), "what is newer has its room");
+}
+
+#[test]
+fn nothing_is_noted_of_a_server_that_is_gone_by_then() {
+    let state = State::new();
+    state.friends.invite().unwrap();
+    let mut noted = Noted::default();
+    noted.came("a", [1; 32], &player("Steve", 1), now());
+    noted.came("gone", [2; 32], &player("Kim", 2), now());
+
+    state
+        .friends
+        .write_down(&noted, now(), |id| id == "a")
+        .unwrap();
+
+    assert_eq!(names(&state.friends, "a", now()), ["Steve"]);
+    assert!(names(&state.friends, "gone", now()).is_empty());
 }
 
 #[test]

@@ -515,6 +515,135 @@ fn what_is_too_old_is_gone_from_the_record_once_the_app_starts() {
 }
 
 #[test]
+fn what_waits_is_written_before_the_host_is_closed() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    let (saw, sees) = mpsc::channel();
+    let friends = Friends::open(&world.paths);
+    link.before_the_host_closes(move || {
+        saw.send(friends.addresses().unwrap().len()).unwrap();
+    });
+    door.keep_address([1; 32], Ipv4Addr::new(127, 9, 0, 1));
+
+    world.block(world.backend.close_link());
+
+    assert_eq!(sees.recv_timeout(Duration::from_secs(5)), Ok(1));
+}
+
+#[test]
+fn what_could_not_be_written_goes_with_what_comes_next() {
+    let world = World::new();
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    // A folder in the record's place, so that nothing can be written to it.
+    let (record, aside) = (world.record(), world.record().with_extension("aside"));
+    std::fs::rename(&record, &aside).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    door.keep_address([1; 32], Ipv4Addr::new(127, 9, 0, 1));
+    until("it was tried", || link.writes() >= 1);
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::rename(&aside, &record).unwrap();
+    door.keep_address([2; 32], Ipv4Addr::new(127, 9, 0, 2));
+
+    let friends = Friends::open(&world.paths);
+    until("the later one is kept", || {
+        friends.addresses().unwrap().contains_key(&[2; 32])
+    });
+    assert_eq!(friends.addresses().unwrap().len(), 2);
+}
+
+#[test]
+fn notes_of_a_server_that_is_removed_meanwhile_are_not_written_back() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.add("b", "vanilla", "white-list=true\n");
+    world.invite();
+    let link = world.backend.link();
+    world.backend.store().forget("a").unwrap();
+
+    // As a look had found it just before.
+    link.note_later(|noted| {
+        for (id, who) in [("a", STEVE), ("b", ALEX)] {
+            let who = Account {
+                name: id.to_string(),
+                uuid: who,
+            };
+            noted.came(id, [1; 32], &who, SystemTime::now());
+        }
+    });
+
+    assert_eq!(world.asked("b"), ["b"]);
+    let friends = Friends::open(&world.paths);
+    assert!(friends.asked("a", SystemTime::now()).unwrap().is_empty());
+}
+
+#[test]
+fn a_login_that_comes_late_does_not_undo_what_was_said_after_it() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=false\n");
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let told = door.servers([9; 32], 1);
+    let let_in = || told.borrow().servers.first().and_then(|card| card.let_in);
+    let steve = player("Steve", STEVE);
+
+    door.me([9; 32], 1, 2, steve.as_ref());
+    until("the name is heard", || let_in() == Some(true));
+    door.me([9; 32], 1, 3, None);
+    until("that nobody is there is heard", || let_in().is_none());
+    // Said before that, and come after it.
+    door.me([9; 32], 1, 2, steve.as_ref());
+
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(let_in(), None);
+}
+
+#[test]
+fn a_file_goes_on_only_while_its_server_is_shown_and_there() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    let shows = |id: &str| world.block(door.shows(id));
+    assert!(shows("a") && shows("b"));
+
+    Friends::open(&world.paths).show("a", false).unwrap();
+    world.backend.store().forget("b").unwrap();
+
+    assert!(!shows("a"), "it is hidden");
+    assert!(!shows("b"), "it is gone");
+}
+
+#[test]
+fn many_openings_at_once_share_one_question_to_windows() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.invite();
+    let link = world.backend.link();
+    let door = world.block(link.door());
+    let before = link.moments();
+
+    world.block(async {
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            let door = door.clone();
+            let at = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+            all.spawn(async move { door.reaches("a", 1, at, at, Proto::Tcp).await });
+        }
+        while all.join_next().await.is_some() {}
+    });
+
+    let asked = link.moments() - before;
+    assert!((1..=3).contains(&asked), "asked {asked} times");
+}
+
+#[test]
 fn leaving_is_given_two_seconds_for_all_of_it() {
     let world = World::new();
     world.invite();

@@ -128,7 +128,7 @@ async fn pack_of(contents: &Arc<Contents>) -> Pack {
 
 /// What is sent for the file with these bytes.
 fn sent(contents: &Contents, bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut file = contents.friends_bytes(sha512(bytes))?;
+    let (mut file, _) = contents.friends_bytes(sha512(bytes))?;
     let mut read = Vec::new();
     file.read_to_end(&mut read).unwrap();
     Some(read)

@@ -20,7 +20,7 @@ use mcsm_core::{
     model::{Server, ServerKind},
     people::{Account, Gate, Standing},
     reach::{self, Kept, Proto, ServerSays},
-    run::{RunSnapshot, RunState, Supervisor},
+    run::{Holders, ProcessId, RunSnapshot, RunState, Supervisor},
     store::{Listed, read_up_to},
 };
 use mcsm_link::{
@@ -36,6 +36,9 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{backend::ports_of, lan::lan_ip};
+use asking::Asking;
+
+mod asking;
 
 /// How often what friends are told is looked at while anybody is on.
 const LOOK: Duration = Duration::from_secs(1);
@@ -60,9 +63,16 @@ const MAX_PLAYERS: u32 = 20;
 /// The states of a server, as the backend has them.
 pub(crate) type States = Arc<dyn Fn(&str) -> watch::Receiver<RunSnapshot> + Send + Sync>;
 
-/// Whether what comes to an address of this PC gets to the run of a server and
-/// to nothing else, see [`Supervisor::holds_port`].
-pub(crate) type Holds = Arc<dyn Fn(&str, Option<u64>, SocketAddr, Proto) -> bool + Send + Sync>;
+/// The process of a run of a server, see [`Supervisor::process_of_server`].
+pub(crate) type Processes = Arc<dyn Fn(&str, Option<u64>) -> Option<ProcessId> + Send + Sync>;
+
+/// What an opening asks about, all as of one moment: the servers that friends
+/// see, each with the run and the process of what runs it, and what Windows says
+/// of their ports.
+struct Moment {
+    shown: HashMap<String, Option<(u64, ProcessId)>>,
+    holders: Holders,
+}
 
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
@@ -95,8 +105,16 @@ struct Core {
     ctx: CoreCtx,
     supervisor: Arc<Supervisor>,
     states: States,
-    holds: Holds,
+    processes: Processes,
     runtime: Handle,
+    /// The one place that Windows is asked about ports through.
+    asking: Arc<Asking<Moment>>,
+    /// How often that was.
+    #[cfg(test)]
+    moments: Arc<std::sync::atomic::AtomicUsize>,
+    /// What a test has done before the host is closed.
+    #[cfg(test)]
+    closing: Arc<Mutex<Option<Hook>>>,
     /// What waits to be written down of friends.
     notes: Arc<Notes>,
     /// What a test has done once the next list that a friend asked for is made.
@@ -122,6 +140,29 @@ impl Core {
         Friends::open(&self.ctx.paths)
     }
 
+    /// Reads the disk and asks Windows.
+    fn moment(&self) -> Moment {
+        #[cfg(test)]
+        self.moments
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let friends = self.friends();
+        let ids = self.ctx.store.ids().into_iter();
+        let shown = ids.filter(|id| friends.shown(id)).map(|id| {
+            let (running, run) = {
+                let states = (self.states)(&id);
+                let now = states.borrow();
+                (runs(&now.state), now.run)
+            };
+            let process = running.then(|| (self.processes)(&id, run)).flatten();
+            let process = process.map(|process| (run.unwrap_or(0), process));
+            (id, process)
+        });
+        Moment {
+            shown: shown.collect(),
+            holders: Holders::read(),
+        }
+    }
+
     fn write_later(&self, add: impl FnOnce(&mut Noted)) {
         add(&mut locked(&self.notes.waiting));
         self.notes.wake.notify_one();
@@ -137,7 +178,14 @@ impl Core {
         #[cfg(test)]
         self.writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        note(self.friends().write_down(&noted, SystemTime::now()));
+        // Not of a server that was deleted meanwhile.
+        let listed = |id: &str| self.ctx.store.ids().iter().any(|one| one == id);
+        let written = self.friends().write_down(&noted, SystemTime::now(), listed);
+        if written.is_err() {
+            // Tried again with what comes next.
+            locked(&self.notes.waiting).keep(noted);
+        }
+        note(written);
     }
 
     /// Runs what reads or writes the disk.
@@ -175,7 +223,7 @@ impl Link {
         ctx: CoreCtx,
         supervisor: Arc<Supervisor>,
         states: States,
-        holds: Holds,
+        processes: Processes,
         runtime: Handle,
     ) -> Arc<Link> {
         Arc::new(Link {
@@ -183,8 +231,13 @@ impl Link {
                 ctx,
                 supervisor,
                 states,
-                holds,
+                processes,
                 runtime,
+                asking: Default::default(),
+                #[cfg(test)]
+                moments: Default::default(),
+                #[cfg(test)]
+                closing: Default::default(),
                 notes: Default::default(),
                 #[cfg(test)]
                 listed: Default::default(),
@@ -308,12 +361,17 @@ impl Link {
             let Some(Open { host, .. }) = open else {
                 return;
             };
-            host.close().await;
+            // First: the leave may take all of the time that is left.
             let written = self.core.blocking(|core| {
                 core.write_noted();
                 Ok(())
             });
             note(written.await);
+            #[cfg(test)]
+            if let Some(hook) = locked(&self.core.closing).take() {
+                hook();
+            }
+            host.close().await;
         };
         let _ = timeout(LEAVE, leave).await;
         self.count.send_replace(0);
@@ -334,6 +392,22 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn writes(&self) -> usize {
         self.core.writes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_the_host_closes(&self, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.core.closing) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_later(&self, add: impl FnOnce(&mut Noted)) {
+        self.core.write_later(add);
+    }
+
+    /// How often Windows was asked about ports.
+    #[cfg(test)]
+    pub(crate) fn moments(&self) -> usize {
+        self.core.moments.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What holds up whoever opens or closes the link, as long as it is kept.
@@ -499,6 +573,8 @@ struct Guest {
     me: Option<Account>,
     /// Whether they have said so since the last look.
     said: bool,
+    /// The number of the last thing they said of who plays.
+    heard: u64,
     /// How they stood with each server at the last look.
     stood: HashMap<String, Standing>,
 }
@@ -559,6 +635,7 @@ impl Seen {
                 told: watch::Sender::new(told),
                 me: None,
                 said: false,
+                heard: 0,
                 stood: HashMap::new(),
             };
             self.guests.insert(friend, guest);
@@ -597,11 +674,12 @@ impl ServerDoor {
             .values()
             .any(|guest| guest.me.is_some());
         let mut lan = None;
+        let mut moment = None;
         let listed = self.core.ctx.store.servers().into_iter();
         let servers: Vec<Served> = listed
             .filter_map(|listed| match listed {
                 Listed::Ok(server) if friends.shown(&server.config.id) => {
-                    self.served(&server, named, &mut lan)
+                    self.served(&server, named, &mut lan, &mut moment)
                 }
                 _ => None,
             })
@@ -681,6 +759,7 @@ impl ServerDoor {
         server: &Server,
         named: bool,
         lan: &mut Option<Option<Ipv4Addr>>,
+        moment: &mut Option<Arc<Moment>>,
     ) -> Option<Served> {
         let ctx = &self.core.ctx;
         let (config, id) = (&server.config, server.config.id.as_str());
@@ -725,9 +804,16 @@ impl ServerDoor {
             let at = Reachable::new(number, ip, Vec::new()).at();
             // Only what the server's own process has. Asked again at each look,
             // so that what is open ends when that is another.
+            let moment =
+                moment.get_or_insert_with(|| self.core.asking.ask_now(|| self.core.moment()));
+            let server = moment.shown.get(id).copied().flatten();
+            let server = server.filter(|&(of, _)| of == number);
             let held = ports.iter().filter(|port| {
                 let address = SocketAddr::new(at, port.number);
-                (self.core.holds)(id, run, address, proto_of(port.proto))
+                server.is_some_and(|(_, server)| {
+                    let holders = &moment.holders;
+                    holders.takes(server, address, proto_of(port.proto))
+                })
             });
             (number, Reachable::new(number, ip, held.cloned().collect()))
         });
@@ -788,17 +874,12 @@ impl ServerDoor {
         Some(pack)
     }
 
-    fn serves(core: &Core, id: &str) -> bool {
-        core.ctx.store.ids().iter().any(|listed| listed == id) && core.friends().shown(id)
-    }
-
-    /// [`Self::serves`], by what is saved now.
-    async fn serves_now(&self, id: &str) -> bool {
-        let id = id.to_string();
-        let serves = self
-            .core
-            .blocking(move |core| Ok(ServerDoor::serves(&core, &id)));
-        serves.await.unwrap_or(false)
+    /// What is saved and what Windows says now, or as of a moment after this
+    /// was called.
+    async fn moment(&self) -> Option<Arc<Moment>> {
+        let core = self.core.clone();
+        let question = move || core.moment();
+        self.core.asking.ask(&self.core.runtime, question).await
     }
 }
 
@@ -817,7 +898,7 @@ impl Door for ServerDoor {
         watch::channel(seen.told(None).0).1
     }
 
-    fn me(&self, friend: [u8; 32], connection: u64, who: Option<&Player>) {
+    fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>) {
         let me = who.map(|who| Account {
             name: who.name.clone(),
             uuid: Uuid::from_bytes(who.id),
@@ -826,6 +907,11 @@ impl Door for ServerDoor {
         let Some(guest) = seen.guest(friend, connection) else {
             return;
         };
+        // Each is said on a stream of its own: one may come after a later one.
+        if number <= guest.heard {
+            return;
+        }
+        guest.heard = number;
         // The same again changes nothing.
         if guest.me == me {
             return;
@@ -837,7 +923,7 @@ impl Door for ServerDoor {
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {
-        if !self.serves_now(id).await {
+        if !self.shows(id).await {
             return None;
         }
         let pack = self.list(id).await;
@@ -849,30 +935,44 @@ impl Door for ServerDoor {
             locked(&self.seen).refused.insert(id.to_string());
         }
         // Making it takes a while: not of a server that was hidden meanwhile.
-        self.serves_now(id).await.then_some(pack).flatten()
+        self.shows(id).await.then_some(pack).flatten()
     }
 
-    fn bytes(&self, sha512: [u8; 64]) -> Option<File> {
+    fn bytes(&self, sha512: [u8; 64]) -> Option<(File, String)> {
         self.core.ctx.contents.friends_bytes(sha512)
     }
 
-    async fn reaches(&self, id: &str, run: u64, at: IpAddr, port: Port) -> bool {
-        // As it is now, not as the last look found it.
-        let now = {
-            let states = (self.core.states)(id);
-            let now = states.borrow();
-            if !runs(&now.state) || now.run.unwrap_or(0) != run {
-                return false;
-            }
-            now.run
-        };
+    async fn shows(&self, id: &str) -> bool {
+        // By what is saved alone: this asks Windows nothing.
         let id = id.to_string();
-        let address = SocketAddr::new(at, port.number);
-        let reaches = self.core.blocking(move |core| {
-            let holds = || (core.holds)(&id, now, address, proto_of(port.proto));
-            Ok(ServerDoor::serves(&core, &id) && holds())
+        let shows = self.core.blocking(move |core| {
+            let there = core.ctx.store.ids().contains(&id);
+            Ok(there && core.friends().shown(&id))
         });
-        reaches.await.unwrap_or(false)
+        shows.await.unwrap_or(false)
+    }
+
+    async fn reaches(
+        &self,
+        id: &str,
+        run: u64,
+        from: SocketAddr,
+        to: SocketAddr,
+        proto: mcsm_link::Proto,
+    ) -> bool {
+        let Some(moment) = self.moment().await else {
+            return false;
+        };
+        let Some(&Some((now, server))) = moment.shown.get(id) else {
+            return false;
+        };
+        now == run
+            && match proto {
+                // Of this very connection, whose server end has `to`.
+                mcsm_link::Proto::Tcp => moment.holders.serves(server, to, from),
+                // There is none to speak of: whoever takes what is sent there.
+                mcsm_link::Proto::Udp => moment.holders.takes(server, to, Proto::Udp),
+            }
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {

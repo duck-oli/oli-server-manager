@@ -4,14 +4,14 @@
 use std::{
     collections::HashMap,
     fs,
-    net::{IpAddr, Ipv4Addr},
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use mcsm_link::{
-    Door, Host, Key, Kind, Net, Pack, Player, Port, Reachable, Secret, ServerCard, State, Told,
+    Door, Host, Key, Kind, Net, Pack, Player, Proto, Reachable, Secret, ServerCard, State, Told,
     VERSION,
 };
 use tokio::{sync::watch, time::timeout};
@@ -35,9 +35,13 @@ impl Door for Manage {
         self.told.subscribe()
     }
 
-    fn me(&self, _: [u8; 32], _: u64, _: Option<&Player>) {}
+    fn me(&self, _: [u8; 32], _: u64, _: u64, _: Option<&Player>) {}
 
-    async fn reaches(&self, _: &str, _: u64, _: IpAddr, _: Port) -> bool {
+    async fn shows(&self, _: &str) -> bool {
+        true
+    }
+
+    async fn reaches(&self, _: &str, _: u64, _: SocketAddr, _: SocketAddr, _: Proto) -> bool {
         true
     }
 
@@ -45,7 +49,7 @@ impl Door for Manage {
         None
     }
 
-    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
+    fn bytes(&self, _: [u8; 64]) -> Option<(fs::File, String)> {
         None
     }
 

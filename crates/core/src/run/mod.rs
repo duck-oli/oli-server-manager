@@ -36,7 +36,6 @@ use crate::model::{JAVA_OWN_MB, JavaChoice, Server, ServerKind};
 use crate::net_agent::{NetAgent, NoNet};
 use crate::people::live::Watched;
 use crate::ping::{self, Players};
-use crate::reach::Proto;
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
@@ -53,7 +52,7 @@ pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
 pub use preflight::Problem;
-pub use process::listens_alone;
+pub use process::{Holders, ProcessId};
 pub(crate) use process::{Process, Records, listeners, program_name, program_path, udp_sockets};
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
@@ -720,32 +719,20 @@ impl Supervisor {
         next_listening(&server.dir)
     }
 
-    /// Whether what comes to `address` gets to the process of the run `run` of
-    /// the server and to no other program, see [`listens_alone`]. `run` is
-    /// `None` for a server that was left by an earlier run of the app. `false`
-    /// where that cannot be told.
+    /// The process of the run `run` of the server, to ask [`Holders`] about.
+    /// `run` is `None` for a server that was left by an earlier run of the app.
     ///
-    /// Asks Windows: not for a thread that draws.
-    pub fn holds_port(
-        &self,
-        id: &str,
-        run: Option<u64>,
-        address: SocketAddr,
-        proto: Proto,
-    ) -> bool {
-        let pid = match run {
-            Some(run) => {
-                let process = self.slot(id).process_of(run).ok().flatten();
-                process.map(|(pid, _)| pid)
-            }
+    /// Reads a file for one that was left.
+    pub fn process_of_server(&self, id: &str, run: Option<u64>) -> Option<ProcessId> {
+        let (pid, started) = match run {
+            Some(run) => self.slot(id).process_of(run).ok().flatten()?,
             None => {
                 let left = self.shared.records.alive().unwrap_or_default();
-                let mut left = left.into_iter();
-                let record = left.find(|record| record.server_id == id);
-                record.map(|record| record.pid)
+                let record = left.into_iter().find(|record| record.server_id == id)?;
+                (record.pid, record.started)
             }
         };
-        pid.is_some_and(|pid| listens_alone(pid, address, proto))
+        Some(ProcessId { pid, started })
     }
 
     /// The ids of the servers that have a process, sorted.

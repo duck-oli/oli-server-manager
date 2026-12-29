@@ -231,8 +231,8 @@ impl Contents {
 
     /// The file with this hash, if it is one of a list that was made for a
     /// server that friends see, is still what was hashed, and this PC is who
-    /// sends it.
-    pub fn friends_bytes(&self, sha512: [u8; 64]) -> Option<File> {
+    /// sends it. With it, the id of the server it is given for.
+    pub fn friends_bytes(&self, sha512: [u8; 64]) -> Option<(File, String)> {
         let friends = Friends::at(self.state());
         self.listings().into_iter().find_map(|(id, listing)| {
             let given = lock(&listing.given).get(&sha512).cloned()?;
@@ -240,6 +240,7 @@ impl Contents {
             (listed && friends.shown(&id))
                 .then(|| given.open())
                 .flatten()
+                .map(|file| (file, id))
         })
     }
 

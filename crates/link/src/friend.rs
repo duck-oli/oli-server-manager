@@ -255,7 +255,14 @@ impl Friend {
     /// manager is reached, and again on each link that is made anew. A name that
     /// is none of Minecraft's is not said.
     pub fn tell_me(&self, who: Option<Player>) {
-        self.me.send_replace(Some(Ask::Me { who }));
+        self.me.send_modify(|said| {
+            let before = match said {
+                Some(Ask::Me { number, .. }) => *number,
+                _ => 0,
+            };
+            let number = before + 1;
+            *said = Some(Ask::Me { number, who });
+        });
     }
 
     /// Takes leave of the manager, which so knows at once.

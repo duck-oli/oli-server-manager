@@ -12,9 +12,9 @@ impl Door for Kept {
         unreachable!()
     }
 
-    fn me(&self, _: [u8; 32], _: u64, _: Option<&Player>) {}
+    fn me(&self, _: [u8; 32], _: u64, _: u64, _: Option<&Player>) {}
 
-    async fn reaches(&self, _: &str, _: u64, _: IpAddr, _: Port) -> bool {
+    async fn reaches(&self, _: &str, _: u64, _: SocketAddr, _: SocketAddr, _: Proto) -> bool {
         true
     }
 
@@ -22,8 +22,12 @@ impl Door for Kept {
         None
     }
 
-    fn bytes(&self, _: [u8; 64]) -> Option<fs::File> {
+    fn bytes(&self, _: [u8; 64]) -> Option<(fs::File, String)> {
         None
+    }
+
+    async fn shows(&self, _: &str) -> bool {
+        true
     }
 
     fn ports(&self, _: &str) -> Option<Reachable> {

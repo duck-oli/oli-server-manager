@@ -987,25 +987,33 @@ fn me(name: &str) -> Ask {
         name: name.to_string(),
         id: std::array::from_fn(|at| at as u8 + 1),
     };
-    Ask::Me { who: Some(who) }
+    Ask::Me {
+        number: 7,
+        who: Some(who),
+    }
 }
 
 #[test]
 fn a_launcher_that_nobody_is_signed_in_to_says_so() {
-    let nobody = Ask::Me { who: None };
-    assert_eq!(json_of(nobody.frame()), json!({ "ask": "me" }));
+    let nobody = Ask::Me {
+        number: 8,
+        who: None,
+    };
+    assert_eq!(json_of(nobody.frame()), json!({ "ask": "me", "number": 8 }));
     assert_eq!(Ask::read(&body(nobody.frame().unwrap())), Ok(nobody));
     let read = |sent: serde_json::Value| Ask::read(&serde_json::to_vec(&sent).unwrap());
-    // The form that names somebody is as it was.
     let id = "0102030405060708090a0b0c0d0e0f10";
-    let old = json!({ "ask": "me", "name": "Alex", "id": id });
-    assert_eq!(read(old), Ok(me("Alex")));
-    // One of the two alone says nothing.
+    let whole = json!({ "ask": "me", "number": 7, "name": "Alex", "id": id });
+    assert_eq!(read(whole), Ok(me("Alex")));
+    // One of the name and the number of the account alone says nothing, and so
+    // does a word without its own number.
     for half in [
-        json!({ "ask": "me", "name": "Alex" }),
-        json!({ "ask": "me", "id": id }),
+        json!({ "ask": "me", "number": 7, "name": "Alex" }),
+        json!({ "ask": "me", "number": 7, "id": id }),
+        json!({ "ask": "me", "name": "Alex", "id": id }),
+        json!({ "ask": "me" }),
     ] {
-        assert!(matches!(read(half), Err(Error::Bad(_))));
+        assert!(matches!(read(half.clone()), Err(Error::Bad(_))), "{half}");
     }
 }
 
@@ -1031,12 +1039,12 @@ fn a_name_that_minecraft_does_not_give_is_not_taken() {
     ];
     for name in names {
         assert!(matches!(me(name).frame(), Err(Error::Bad(_))), "{name:?}");
-        let sent = json!({ "ask": "me", "name": name, "id": "00".repeat(16) });
+        let sent = json!({ "ask": "me", "number": 1, "name": name, "id": "00".repeat(16) });
         let read = Ask::read(&serde_json::to_vec(&sent).unwrap());
         assert!(matches!(read, Err(Error::Bad(_))), "{name:?}");
     }
     for id in ["", "00", &"00".repeat(17), &"0g".repeat(16)] {
-        let sent = json!({ "ask": "me", "name": "Steve", "id": id });
+        let sent = json!({ "ask": "me", "number": 1, "name": "Steve", "id": id });
         let read = Ask::read(&serde_json::to_vec(&sent).unwrap());
         assert!(matches!(read, Err(Error::Bad(_))), "{id:?}");
     }

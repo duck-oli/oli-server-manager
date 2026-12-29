@@ -2193,7 +2193,7 @@ mod making {
         assert_eq!(modpack.from, mcsm_link::Source::Host);
         let mut sent = Vec::new();
         let file = contents.friends_bytes(modpack.sha512);
-        std::io::Read::read_to_end(&mut file.unwrap(), &mut sent).unwrap();
+        std::io::Read::read_to_end(&mut file.unwrap().0, &mut sent).unwrap();
         // A copy with only what a player takes of it.
         assert_eq!(modpack.size, sent.len() as u64);
         assert_eq!(modpack.sha512, sha512(&sent).0);

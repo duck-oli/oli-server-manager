@@ -3,8 +3,9 @@
 //! server's whitelist. With `state\friends\` that is all there is of friends. The
 //! file is this user's alone, as whoever reads it can pass for this PC.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::io::{ErrorKind, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -33,8 +34,11 @@ const MAX_ASKED: usize = 20;
 const WAITS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The same that is said again sooner than this writes nothing.
 const AGAIN: u64 = 24 * 60 * 60;
+/// How much of each kind waits to be written, at most.
+const MOST_NOTED: usize = 4096;
 
-/// Held while the record is read and written. Nothing else is waited for under it.
+/// Held while the record is read and written. Nothing else is waited for under
+/// it but the list of the servers.
 static LINKING: Mutex<()> = Mutex::new(());
 
 fn linking() -> MutexGuard<'static, ()> {
@@ -231,17 +235,68 @@ pub struct Asked {
 }
 
 /// What was found of friends and is to be written down together. Of what takes
-/// each other's place only the last is kept.
+/// each other's place only the last is kept, and only so much of each kind.
 #[derive(Default)]
 pub struct Noted {
     addresses: HashMap<[u8; 32], Ipv4Addr>,
     says: HashMap<[u8; 32], String>,
     came: HashMap<(String, [u8; 32]), (Account, SystemTime)>,
     /// The server and the name.
-    answered: Vec<(String, String)>,
+    answered: HashSet<(String, String)>,
+}
+
+/// Puts it in, unless the map is full and has nothing under this key.
+fn put<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+    if map.len() < MOST_NOTED || map.contains_key(&key) {
+        map.insert(key, value);
+    }
 }
 
 impl Noted {
+    /// How much waits.
+    pub fn len(&self) -> usize {
+        self.addresses.len() + self.says.len() + self.came.len() + self.answered.len()
+    }
+
+    /// Takes back `older`, which could not be written: what was noted since wins,
+    /// and has its room first.
+    pub fn keep(&mut self, older: Noted) {
+        for (friend, address) in older.addresses {
+            if !self.addresses.contains_key(&friend) {
+                put(&mut self.addresses, friend, address);
+            }
+        }
+        for ((server, launcher), (who, at)) in older.came {
+            let key = (server, launcher);
+            let says_other = self.says.get(&launcher);
+            let since = self.came.contains_key(&key)
+                || says_other.is_some_and(|name| !same_name(name, &who.name))
+                || self.has_answered(&key.0, &who.name);
+            if !since {
+                put(&mut self.came, key, (who, at));
+            }
+        }
+        for (launcher, name) in older.says {
+            if !self.says.contains_key(&launcher) {
+                put(&mut self.says, launcher, name);
+            }
+        }
+        for (server, name) in older.answered {
+            let again = self
+                .came
+                .iter()
+                .any(|((of, _), (who, _))| *of == server && same_name(&who.name, &name));
+            if !again && self.answered.len() < MOST_NOTED {
+                self.answered.insert((server, name));
+            }
+        }
+    }
+
+    fn has_answered(&self, server: &str, name: &str) -> bool {
+        let mut answered = self.answered.iter();
+        answered.any(|(of, answered)| of == server && same_name(answered, name))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.addresses.is_empty()
             && self.says.is_empty()
@@ -250,14 +305,14 @@ impl Noted {
     }
 
     pub fn address(&mut self, friend: [u8; 32], address: Ipv4Addr) {
-        self.addresses.insert(friend, address);
+        put(&mut self.addresses, friend, address);
     }
 
     /// The launcher says that it is `name`, see [`Friends::says`].
     pub fn says(&mut self, launcher: [u8; 32], name: &str) {
         self.came
             .retain(|(_, of), (who, _)| *of != launcher || same_name(&who.name, name));
-        self.says.insert(launcher, name.to_string());
+        put(&mut self.says, launcher, name.to_string());
     }
 
     /// See [`Friends::came`].
@@ -265,16 +320,15 @@ impl Noted {
         self.answered
             .retain(|(of, name)| of != server || !same_name(name, &who.name));
         let key = (server.to_string(), launcher);
-        self.came.insert(key, (who.clone(), at));
+        put(&mut self.came, key, (who.clone(), at));
     }
 
     /// See [`Friends::answered`].
     pub fn answered(&mut self, server: &str, name: &str) {
         self.came
             .retain(|(of, _), (who, _)| of != server || !same_name(&who.name, name));
-        let one = (server.to_string(), name.to_string());
-        if !self.answered.contains(&one) {
-            self.answered.push(one);
+        if self.answered.len() < MOST_NOTED {
+            self.answered.insert((server.to_string(), name.to_string()));
         }
     }
 }
@@ -330,7 +384,14 @@ impl Friends {
     }
 
     /// Writes down at once what was found together.
-    pub fn write_down(&self, noted: &Noted, now: SystemTime) -> Result<()> {
+    ///
+    /// Nothing is noted of a server that is not `listed` by then.
+    pub fn write_down(
+        &self,
+        noted: &Noted,
+        now: SystemTime,
+        listed: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         self.note(now, |record| {
             let mut changed = false;
             for (launcher, name) in &noted.says {
@@ -340,7 +401,7 @@ impl Friends {
             // In the order they came, the latest last.
             came.sort_by_key(|&((_, launcher), &(_, at))| (at, *launcher));
             for ((server, launcher), (who, at)) in came {
-                changed |= record.came(server, *launcher, who, *at);
+                changed |= listed(server) && record.came(server, *launcher, who, *at);
             }
             for (server, name) in &noted.answered {
                 changed |= record.answered(server, std::slice::from_ref(name));

@@ -122,6 +122,7 @@ impl Ask {
         }
         #[derive(Deserialize)]
         struct Me {
+            number: u64,
             name: Option<String>,
             id: Option<Number>,
         }
@@ -153,13 +154,13 @@ impl Ask {
                 Ask::Udp { id, port }
             }
             "me" => {
-                let Me { name, id } = entry(raw)?;
+                let Me { number, name, id } = entry(raw)?;
                 let who = match (name, id) {
                     (Some(name), Some(Number(id))) => Some(Player { name, id }),
                     (None, None) => None,
                     _ => return Err(Error::Bad("a name and a number of a player")),
                 };
-                Ask::Me { who }
+                Ask::Me { number, who }
             }
             _ => return Err(Error::Bad("a question that is not known")),
         };
