@@ -25,7 +25,11 @@ impl PeoplePage {
             return None;
         }
         let now = SystemTime::now();
-        let rows = asked.into_iter().enumerate().map(|(ix, one)| {
+        let rows = asked.into_iter().map(|one| {
+            // A line and its buttons are known by who it is: the keyboard stays
+            // with them as others come and go. A name is in the list once.
+            let key =
+                |part: &str| SharedString::from(format!("asked-{part}-{server}/{}", one.name));
             let line = Line::Player(one.name.clone());
             let doing = read.player_doing(&server, &line);
             let held = menu::held(read, &server, &line);
@@ -39,40 +43,32 @@ impl PeoplePage {
                 .size(size::USER_FACE)
                 .text(style::HEADING)
                 .child(div().child(first));
-            let add = button(
-                ("asked-add", ix),
-                "화이트리스트에 추가",
-                BtnStyle::Secondary,
-            )
-            .name(format!("{} 화이트리스트에 추가", one.name))
-            .compact()
-            .disabled(held.is_some() || doing.is_some())
-            .on_click({
-                let (model, server, one) = (self.model.clone(), server.clone(), one.clone());
-                move |_: &ClickEvent, _, cx| {
-                    model.update(cx, |model, cx| model.admit(&server, &one, cx));
-                }
-            });
+            let add = button(key("add"), "화이트리스트에 추가", BtnStyle::Secondary)
+                .name(format!("{} 화이트리스트에 추가", one.name))
+                .compact()
+                .disabled(held.is_some() || doing.is_some())
+                .on_click({
+                    let (model, server, one) = (self.model.clone(), server.clone(), one.clone());
+                    move |_: &ClickEvent, _, cx| {
+                        model.update(cx, |model, cx| model.admit(&server, &one, cx));
+                    }
+                });
             let add = match held {
                 Some(why) => add.reason(why),
                 None => add,
             };
-            let gone = icon_button(
-                ("asked-off", ix),
-                IconName::X,
-                &format!("{} 지우기", one.name),
-            )
-            .small()
-            .disabled(doing.is_some())
-            .on_click({
-                let (model, server) = (self.model.clone(), server.clone());
-                let name = one.name.clone();
-                move |_, _, cx| {
-                    model.update(cx, |model, cx| model.turn_away(&server, &name, cx));
-                }
-            });
+            let gone = icon_button(key("off"), IconName::X, &format!("{} 지우기", one.name))
+                .small()
+                .disabled(doing.is_some())
+                .on_click({
+                    let (model, server) = (self.model.clone(), server.clone());
+                    let name = one.name.clone();
+                    move |_, _, cx| {
+                        model.update(cx, |model, cx| model.turn_away(&server, &name, cx));
+                    }
+                });
             div()
-                .id(("asked-row", ix))
+                .id(key("row"))
                 .test_support()
                 .role(Role::Group)
                 .aria_label(SharedString::from(one.name.clone()))

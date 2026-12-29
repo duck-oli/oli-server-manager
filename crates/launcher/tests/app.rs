@@ -28,7 +28,7 @@ use mcsm_launcher::{
     line::{Act, Big},
     one::{Answer as Said, Taken},
     own::At,
-    shown::{Consent, Files, Goto, Id, Shown, Step},
+    shown::{Consent, Doing, Files, Goto, Id, Shown, Step},
 };
 use mcsm_link::{Invite, Place, Secret, State};
 use mcsm_ui::{
@@ -1537,6 +1537,7 @@ fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext
             Some("업데이트"),
         ),
         (Update::Fetching(new()), "업데이트 받는 중", None),
+        (Update::Fetched(new()), "업데이트 받는 중", None),
         (
             Update::Failed(new()),
             "업데이트를 받지 못했습니다",
@@ -1551,6 +1552,15 @@ fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext
             assert!(names.iter().any(|name| name == button), "{button}");
         }
     }
+    // It waits for a game only: what is fetched for another still says it is fetched.
+    let playing = Demo::new("play").shown().borrow().playing.clone();
+    run.change(cx, |shown| {
+        (shown.update, shown.playing) = (Update::Fetched(new()), playing);
+    });
+    assert!(run.shows(cx, "게임이 끝나면 업데이트합니다"));
+    assert!(!run.shows(cx, "업데이트 받는 중"));
+    run.change(cx, |shown| shown.update = Update::Fetching(new()));
+    assert!(run.shows(cx, "업데이트 받는 중"));
     // A launcher that cannot update itself says nothing of it.
     run.change(cx, |shown| shown.update = Update::Never);
     for word in ["버전입니다", "업데이트", "지금 확인"] {
@@ -1595,6 +1605,88 @@ fn a_download_goes_on_without_a_window_and_without_a_notice(cx: &mut TestAppCont
     run.close(cx);
     assert!(!run.quits(cx));
     assert!(run.corner.notices.borrow().is_empty());
+}
+
+/// A file that is taken in by hand, or what a cancelled download still writes.
+#[gpui_kit::test]
+fn the_launcher_stays_without_a_window_until_all_is_written(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    run.change(cx, |shown| shown.writes = 1);
+    run.close(cx);
+    assert!(!run.quits(cx) && run.has_window(cx).is_none());
+    assert!(run.corner.notices.borrow().is_empty());
+    run.change(cx, |shown| shown.writes = 0);
+    assert!(run.quits(cx));
+}
+
+/// Something else may still go on, or be written, when a hidden game breaks.
+#[gpui_kit::test]
+fn how_a_hidden_game_ended_is_told_once_nothing_else_goes_on(cx: &mut TestAppContext) {
+    for other in ["something written", "a download of another server"] {
+        let run = launch(cx, "play");
+        run.close(cx);
+        let playing = run.desk.demo.shown().borrow().playing.clone();
+        let played = playing.and_then(|playing| playing.id);
+        let goes_on = |shown: &mut Shown| match other {
+            "something written" => shown.writes = 1,
+            _ => {
+                let mut ids = shown.servers().map(|(id, ..)| id);
+                let id = ids.find(|id| Some(id) != played.as_ref()).unwrap();
+                drop(ids);
+                shown.doing = Some(Doing {
+                    id,
+                    step: Step::Checking,
+                    plays: false,
+                    by_door: false,
+                });
+            }
+        };
+        run.change(cx, goes_on);
+        let mut crash = Demo::new("crash").shown().borrow().clone();
+        goes_on(&mut crash);
+        run.change(cx, |shown| *shown = crash);
+        assert!(!run.quits(cx) && run.has_window(cx).is_none(), "{other}");
+        run.change(cx, |shown| (shown.writes, shown.doing) = (0, None));
+        assert!(!run.quits(cx), "{other}");
+        assert!(run.shows(cx, "게임이 오류로 끝났습니다"), "{other}");
+    }
+}
+
+/// While a game runs every other line leads to it, which says nothing of what ended.
+#[gpui_kit::test]
+fn what_ended_well_beside_a_game_does_not_bring_the_window_back(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.close(cx);
+    run.change(cx, |shown| {
+        let played = shown.playing.as_ref().and_then(|one| one.id.clone());
+        let mut ids = shown.servers().map(|(id, ..)| id);
+        let id = ids.find(|id| Some(id) != played.as_ref()).unwrap();
+        drop(ids);
+        shown.doing = Some(Doing {
+            id,
+            step: Step::Checking,
+            plays: false,
+            by_door: false,
+        });
+    });
+    run.change(cx, |shown| shown.doing = None);
+    run.change(cx, |shown| shown.playing = None);
+    assert!(run.quits(cx) && run.has_window(cx).is_none());
+}
+
+/// The new version would be lost with the launcher.
+#[gpui_kit::test]
+fn after_a_game_the_launcher_stays_for_a_fetched_update(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.close(cx);
+    // As `updates::attend` has it answered.
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, _| launcher.ask_for_updates(|| true));
+    });
+    run.change(cx, |shown| shown.playing = None);
+    assert!(!run.quits(cx) && run.has_window(cx).is_none());
+    assert!(*run.corner.there.borrow());
 }
 
 /// What the friend has to read brings the window back.

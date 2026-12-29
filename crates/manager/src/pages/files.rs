@@ -19,8 +19,8 @@ use mcsm_core::{
     run::RunSnapshot,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, Surface, ToastId, breadcrumb, button, card, close_toast,
-    focus_mark, icon_button, text_input, toast,
+    BtnStyle, IconName, InputState, Rise as _, Surface, ToastId, arriving_in, breadcrumb, button,
+    card, close_toast, focus_mark, icon_button, reveal, text_input, toast,
     tokens::{color, radius, size},
     with_scrollbar,
 };
@@ -32,7 +32,7 @@ use crate::{
     messages::{Notice, explain, kind_of},
     open::Place,
     pages::{Left, clearing, nothing_found, nothing_yet},
-    shell::line,
+    shell::{line, waiting},
 };
 
 mod actions;
@@ -273,6 +273,11 @@ impl FilesPage {
         self.seen = front;
         if appeared || other || changed {
             self.refresh(window, cx);
+        }
+        // A name whose search was broken off, as behind the card of a server
+        // that could not be read, is asked again.
+        if appeared {
+            self.look_for_unanswered(window, cx);
         }
         self.go_where_asked(window, cx);
         self.show_kept_asked(window, cx);
@@ -679,6 +684,17 @@ impl FilesPage {
         cx.notify();
     }
 
+    fn look_for_unanswered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let query = search.input.read(cx).value();
+        let query = query.trim();
+        if !query.is_empty() && search.answered.as_deref() != Some(query) {
+            self.look_for(window, cx);
+        }
+    }
+
     /// The name in the field changed: it is looked for once typing rests.
     fn look_for(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, files)) = self.files(cx) else {
@@ -927,14 +943,17 @@ impl FilesPage {
             .gap(size::CONTROL_GAP)
             .mb(size::FILE_BAR_BELOW)
             .child(at)
-            .when(self.importing, |this| {
-                this.child(
+            .child(reveal(
+                // Of each server its own, so that none closes on another.
+                format!("importing-{}", self.server.as_deref().unwrap_or_default()),
+                self.importing.then_some(()),
+                |(), _, _| {
                     div()
                         .flex_none()
                         .text_color(color::DIM)
-                        .child(line("importing", "파일을 넣는 중")),
-                )
-            })
+                        .child(line("importing", "파일을 넣는 중"))
+                },
+            ))
             .child(find)
             .child(
                 button("new-folder", "새 폴더", BtnStyle::Secondary)
@@ -978,6 +997,11 @@ impl FilesPage {
                 return Some(failed(why));
             }
             let answered = search.answered.is_some();
+            // Before the first answer there is nothing to show but the wait.
+            if !answered && !search.input.read(cx).value().trim().is_empty() {
+                let wait = waiting("files-looking", "찾는 중").p(size::FILE_EMPTY_PAD);
+                return Some(wait.into_any_element());
+            }
             return (answered && search.results.is_empty()).then(|| {
                 let clear = clearing(&search.input, cx);
                 nothing_found("empty-search", "찾는 이름이 없습니다", clear).into_any_element()
@@ -1118,10 +1142,22 @@ impl Render for FilesPage {
         if self.server.is_none() {
             return div().into_any_element();
         }
-        match (&self.open, &self.mine) {
+        // The editor and a kept file come up, and the folders behind them. From
+        // folder to folder the list changes at once, as long lists do.
+        let shown = (self.open.is_some(), self.mine.is_some());
+        let arrived = arriving_in("files-view", self.server.clone(), shown, window, cx);
+        let view = match (&self.open, &self.mine) {
             (Some(_), _) => self.editor_view(cx),
             (None, Some(mine)) => self.kept_view(mine, cx),
             (None, None) => self.list_view(window, cx),
-        }
+        };
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .risen(arrived, size::ARRIVE)
+            .child(view)
+            .into_any_element()
     }
 }

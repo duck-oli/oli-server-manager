@@ -10,8 +10,8 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, MouseButton, MouseDownEvent,
-    MouseUpEvent, PathPromptOptions, Pixels, PlatformInput, Role, ScrollDelta, TestAppContext,
-    VisualTestContext, Window, point, px, size,
+    MouseUpEvent, PathPromptOptions, Pixels, PlatformInput, Role, SharedString, TestAppContext,
+    VisualTestContext, Window, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -420,25 +420,9 @@ fn lists_are_instant(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn more_keeps_its_name_and_its_arrow_shows_open_and_closed(cx: &mut TestAppContext) {
-    let run = launch(cx, DemoBackend::empty_mockup());
-    run.add_page(cx);
-    let arrows = |cx: &mut TestAppContext| {
-        run.step(cx, |window, _| {
-            assert!(window.try_find_by_label("더 보기").is_some());
-            ["arrow-closed", "arrow-open"].map(|id| window.try_find(id).is_some())
-        })
-    };
-    assert_eq!(arrows(cx), [true, false]);
-    run.click(cx, "더 보기");
-    assert_eq!(arrows(cx), [false, true]);
-}
-
-#[gpui_kit::test]
 fn builds_are_asked_for_once_each(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.choose(cx, "버전", "1.20.1");
     run.choose(cx, "버전", "26.4.1");
     run.type_into(cx, "이름", "겨울 서버");
@@ -583,8 +567,6 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
     let run = launch(cx, demo);
     run.add_page(cx);
     run.type_into(cx, "이름", "겨울 서버");
-    assert!(!run.has(cx, "만들 폴더 바꾸기"));
-    run.click(cx, "더 보기");
     assert!(run.shows(cx, r"C:\Users\me\MinecraftServers"));
 
     let pick = |cx: &mut TestAppContext, dir: &str| {
@@ -634,7 +616,6 @@ fn java_8_uses_adoptium(cx: &mut TestAppContext) {
         "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
-    run.click(cx, "더 보기");
     assert_eq!(run.value(cx, "Java"), "자동 (Mojang, Java 25)");
     run.choose(cx, "버전", "1.16.5");
     assert_eq!(run.value(cx, "Java"), "자동 (Adoptium, Java 8)");
@@ -655,7 +636,6 @@ fn a_java_of_this_pc_can_be_chosen(cx: &mut TestAppContext) {
     demo.set_java_major(Some(17));
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|options| {
         assert!(options.files && !options.directories);
@@ -683,20 +663,17 @@ fn a_java_of_this_pc_can_be_chosen(cx: &mut TestAppContext) {
     );
 }
 
-/// What keeps the button off is said also while the row of the Java is away.
+/// What keeps the button off is said at the row of the Java.
 #[gpui_kit::test]
 fn a_java_that_is_too_old_is_said_beside_the_button_it_keeps_off(cx: &mut TestAppContext) {
     let demo = DemoBackend::empty_mockup();
     demo.set_java_major(Some(17));
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk17\bin\java.exe")]));
     cx.run_until_parked();
     run.type_into(cx, "이름", "겨울 서버");
-
-    run.click(cx, "더 보기");
 
     assert!(run.shows(cx, "Java 17입니다. 이 버전에는 Java 25가 필요합니다"));
     assert!(run.disabled(cx, "서버 만들기"));
@@ -710,16 +687,10 @@ fn a_folder_is_added_with_a_java_that_seems_too_old_and_is_told_so(cx: &mut Test
     let run = launch(cx, demo);
     run.add_folder(cx, OLD);
     assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
-    run.click(cx, "더 보기");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk16\bin\java.exe")]));
     cx.run_until_parked();
 
-    assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
-    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
-
-    // Also with the row of the Java away.
-    run.click(cx, "더 보기");
     assert!(run.shows(cx, "Java 16입니다. 이 버전에는 Java 17이 필요합니다"));
     assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
 }
@@ -730,7 +701,6 @@ fn a_file_that_is_no_java_is_not_taken(cx: &mut TestAppContext) {
     demo.set_java_major(None);
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\notepad.exe")]));
     cx.run_until_parked();
@@ -1341,7 +1311,6 @@ fn settings_vendor_is_what_auto_takes(cx: &mut TestAppContext) {
     });
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     assert_eq!(run.value(cx, "Java"), "자동 (Adoptium, Java 25)");
 }
 
@@ -1349,7 +1318,6 @@ fn settings_vendor_is_what_auto_takes(cx: &mut TestAppContext) {
 fn the_keyboard_reaches_all_of_a_small_window(cx: &mut TestAppContext) {
     let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
     run.add_page(cx);
-    run.click(cx, "더 보기");
     let visible = |cx: &mut TestAppContext, name: &str| {
         run.step(cx, |window, _| {
             let found = window.find_by_label(name);
@@ -1374,30 +1342,6 @@ fn the_keyboard_reaches_all_of_a_small_window(cx: &mut TestAppContext) {
     }
     assert!(focused, "Tab reaches Java");
     assert!(visible(cx, "Java"), "the focused row is in view");
-}
-
-#[gpui_kit::test]
-fn more_is_never_scrolled_away_and_shows_what_it_holds(cx: &mut TestAppContext) {
-    // The form of a folder is longer than the smallest window.
-    let demo = with_folder(Folder::Server(found()));
-    let run = launch_sized(cx, demo, px(940.), px(600.));
-    run.add_folder(cx, OLD);
-    let inside = |cx: &mut TestAppContext, name: &str, id: Option<&'static str>| {
-        run.step(cx, |window, _| {
-            let at = window.find_by_label(name).bounds();
-            let frame = match id {
-                Some(id) => window.find(id).bounds(),
-                None => gpui_kit::Bounds::new(Default::default(), window.viewport_size()),
-            };
-            at.top() >= frame.top() && at.bottom() <= frame.bottom()
-        })
-    };
-    assert!(inside(cx, "더 보기", None), "it is below the form, in view");
-    run.click(cx, "더 보기");
-    assert!(
-        inside(cx, "Java", Some("add-form")),
-        "what it holds is in view"
-    );
 }
 
 #[gpui_kit::test]
@@ -1740,7 +1684,6 @@ fn java_of_a_folder_is_that_of_the_file_it_was_found_with(cx: &mut TestAppContex
     };
     let run = launch(cx, with_folder(Folder::Server(two)));
     run.add_folder(cx, OLD);
-    run.click(cx, "더 보기");
     assert_eq!(run.value(cx, "Java"), "자동 (Mojang, Java 17)");
     run.choose(cx, "실행 파일", "b.jar");
     assert_eq!(run.value(cx, "Java"), "자동");
@@ -1757,7 +1700,6 @@ fn a_late_java_answer_does_not_take_a_newer_choice(cx: &mut TestAppContext) {
     let gate = demo.hold_probe();
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.type_into(cx, "이름", "겨울 서버");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\java.exe")]));
@@ -1779,7 +1721,6 @@ fn an_answer_for_one_folder_is_not_given_to_another(cx: &mut TestAppContext) {
     let gate = demo.hold_probe();
     let run = launch(cx, demo);
     run.add_folder(cx, OLD);
-    run.click(cx, "더 보기");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\java.exe")]));
     cx.run_until_parked();
@@ -1907,8 +1848,9 @@ fn the_keyboard_scrolls_what_is_only_read(cx: &mut TestAppContext) {
     };
     let run = launch_sized(cx, with_folder(Folder::Saved(config)), px(940.), px(600.));
     run.add_folder(cx, OLD);
-    let java = r"C:\somewhere\java.exe";
-    assert!(!inside(&run, cx, java, Some("add-form")));
+    // The name stands after all that is run, so it starts out of sight.
+    let name = saved_config().name;
+    assert!(!inside(&run, cx, &name, Some("add-form")));
     // Tab to the region itself, then to its end.
     let reach = |cx: &mut TestAppContext, name: &str| {
         for _ in 0..30 {
@@ -1928,7 +1870,7 @@ fn the_keyboard_scrolls_what_is_only_read(cx: &mut TestAppContext) {
     run.click(cx, "서버 불러오기");
     reach(cx, "저장된 설정");
     run.press(cx, "end");
-    assert!(inside(&run, cx, java, Some("add-form")));
+    assert!(inside(&run, cx, &name, Some("add-form")));
     run.press(cx, "home");
     assert!(inside(&run, cx, "폴더 고르기", Some("add-form")));
 
@@ -1961,7 +1903,6 @@ fn an_old_answer_about_a_folder_does_not_count(cx: &mut TestAppContext) {
     demo.set_parent(r"D:\a", is(false));
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     let pick = |cx: &mut TestAppContext, dir: &str| {
         run.click(cx, "만들 폴더 바꾸기");
         let dir = PathBuf::from(dir);
@@ -2126,7 +2067,6 @@ fn the_request_has_the_build_and_folder_that_were_drawn(cx: &mut TestAppContext)
     run.backend.fail_job(job, Error::Offline);
     cx.run_until_parked();
     run.click(cx, "고쳐서 다시 만들기");
-    run.click(cx, "더 보기");
     assert!(run.shows(cx, "빌드 90"));
     assert!(run.shows(cx, &drawn.display().to_string()));
     assert!(!run.shows(cx, r"D:\later"));
@@ -2147,7 +2087,6 @@ fn a_reset_form_takes_no_late_java(cx: &mut TestAppContext) {
     let job = run.backend.jobs_now()[0].id;
     // Still the same choices, and a Java is being asked its version.
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\java.exe")]));
     cx.run_until_parked();
@@ -2169,7 +2108,6 @@ fn an_error_stays_with_the_form_it_came_from(cx: &mut TestAppContext) {
     let gate = demo.hold_probe();
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.click(cx, "더 보기");
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\notes.txt")]));
     cx.run_until_parked();
@@ -2306,31 +2244,31 @@ fn what_a_saved_folder_runs_is_in_rows_like_the_others(cx: &mut TestAppContext) 
     let run = launch(cx, with_folder(Folder::Saved(config)));
     run.add_folder(cx, OLD);
     let card = bounds(&run, cx, "add-form");
-    let right = card.right() - sizes::FORM_PAD_X;
-    let values = card.left() + sizes::FORM_PAD_X + sizes::FORM_LABEL + sizes::FORM_ROW_GAP;
+    let (left, right) = (
+        card.left() + sizes::FORM_PAD_X,
+        card.right() - sizes::FORM_PAD_X,
+    );
     let name = bounds(&run, cx, "saved-name");
     let launch_ = bounds(&run, cx, "saved-launch");
     let options = bounds(&run, cx, "saved-options");
     let path = bounds(&run, cx, "saved-path");
 
-    // Every value begins beside its name, and none reaches out of the card.
-    let shown = [
-        ("name", name),
-        ("launch", launch_),
-        ("options", options),
-        ("path", path),
-    ];
+    // Every value stands below its name, from the edge of its column, and none
+    // reaches out of the card.
+    let shown = [("launch", launch_), ("options", options), ("path", path)];
     for (what, at) in shown {
-        assert_eq!(at.left(), values, "{what} is beside its name: {at:?}");
+        assert_eq!(at.left(), left, "{what}: {at:?}");
         assert!(at.right() <= right, "{what}: {at:?}");
     }
-    // A long one wraps.
+    assert_eq!(name.left(), left);
+    // What is run takes both columns: a long one wraps over the whole width.
+    let half = (right - left) / 2.;
+    assert!(options.size.width > half, "{options:?}");
     assert!(options.size.height > px(30.), "{options:?}");
-    // One line each, at the top.
-    let tall = sizes::FORM_ROW - sizes::FORM_ROW_PAD * 2.;
-    assert!(options.top() - launch_.top() >= tall);
-    assert!(path.top() - options.top() >= tall);
-    assert!(path.top() < name.top());
+    // At the top, one below the other.
+    assert!(path.top() > launch_.bottom());
+    assert!(options.top() > path.bottom());
+    assert!(options.bottom() < name.top());
     assert!(!run.shows(cx, "실행 설정"));
 }
 
@@ -2349,7 +2287,11 @@ fn a_form_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_saved_folder_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
-    let demo = with_folder(Folder::Saved(saved_config()));
+    let long = ServerConfig {
+        jvm_args: "-Dnumber=1 ".repeat(60),
+        ..saved_config()
+    };
+    let demo = with_folder(Folder::Saved(long));
     let run = launch_sized(cx, demo, px(940.), px(600.));
     run.add_folder(cx, OLD);
     assert!(thumb(&run, cx, "add-form"));
@@ -2530,76 +2472,6 @@ fn the_row_of_the_loader_opens_and_closes_and_the_form_works_meanwhile(cx: &mut 
     assert_eq!(at(cx, "버전").top(), closed);
 }
 
-#[gpui_kit::test]
-fn what_more_shows_is_followed_until_the_user_goes_elsewhere(cx: &mut TestAppContext) {
-    let run = launch_sized(cx, DemoBackend::mockup(), px(940.), px(480.));
-    cx.update(|cx| cx.set_reduce_motion(false));
-    run.add_page(cx);
-    let wait = |cx: &mut TestAppContext, ms| {
-        cx.executor().advance_clock(Duration::from_millis(ms));
-        run.step(cx, |window, _| window.refresh());
-    };
-    wait(cx, 300);
-    let kind = |cx: &mut TestAppContext| {
-        run.step(cx, |window, _| window.find_by_label("종류").bounds().top())
-    };
-    let up = |cx: &mut TestAppContext| {
-        run.step(cx, |window, cx| {
-            let delta = ScrollDelta::Pixels(point(px(0.), px(2000.)));
-            window.scroll("add-form", delta, cx);
-        });
-    };
-    up(cx);
-    let top = kind(cx);
-
-    // Left alone it goes to the end, and stays where it is put after that.
-    run.click(cx, "더 보기");
-    for _ in 0..5 {
-        wait(cx, 50);
-    }
-    let end = kind(cx);
-    assert!(end < top);
-    run.step(cx, |window, _| {
-        let form = window.find("add-form").bounds();
-        let java = window.find_by_label("Java").bounds();
-        assert!(java.bottom() <= form.bottom(), "{java:?} in {form:?}");
-    });
-    up(cx);
-    wait(cx, 50);
-    assert_eq!(kind(cx), top);
-
-    // Neither the wheel nor the keyboard is undone on the way.
-    run.click(cx, "더 보기");
-    wait(cx, 300);
-    run.click(cx, "더 보기");
-    wait(cx, 60);
-    up(cx);
-    for _ in 0..5 {
-        wait(cx, 50);
-        assert_eq!(kind(cx), top);
-    }
-    run.click(cx, "더 보기");
-    wait(cx, 300);
-    run.click(cx, "더 보기");
-    wait(cx, 60);
-    // From the button back to the last field of the form, and on to the first.
-    for _ in 0..40 {
-        run.press(cx, "shift-tab");
-        let first = run.step(cx, |window, _| {
-            window.find_by_label("Paper").focused() == Some(true)
-        });
-        if first {
-            break;
-        }
-    }
-    let there = kind(cx);
-    assert!(there > end, "{there:?}");
-    for _ in 0..5 {
-        wait(cx, 50);
-        assert_eq!(kind(cx), there);
-    }
-}
-
 /// The way of adding a server that is shown as chosen.
 fn way(run: &Run, cx: &mut TestAppContext) -> &'static str {
     let ways = ["새로 만들기", "모드팩", "서버 불러오기"];
@@ -2733,7 +2605,8 @@ fn the_way_to_another_folder_stands_beside_what_is_wrong_with_it(cx: &mut TestAp
             rights: mcsm_core::rights::Need::Nothing,
         },
     );
-    let run = launch(cx, demo);
+    // Small enough that the row of the folder is out of sight.
+    let run = launch_sized(cx, demo, px(940.), px(600.));
     run.add_page(cx);
     run.type_into(cx, "이름", "겨울 서버");
     assert!(run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
@@ -2742,101 +2615,384 @@ fn the_way_to_another_folder_stands_beside_what_is_wrong_with_it(cx: &mut TestAp
     cx.run_until_parked();
     assert!(!run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
     assert!(!run.has(cx, "폴더 고르기"), "nothing is wrong any more");
-    assert!(!run.has(cx, "만들 폴더 바꾸기"), "더 보기 stays closed");
     run.make(cx);
     assert_eq!(run.installs()[0].parent_dir, Some(PathBuf::from(r"D:\mc")));
 }
 
+/// The page has its margins at the right and below and nothing else is left
+/// free, at every size of the window.
 #[gpui_kit::test]
-fn name_and_field_of_a_new_server_stand_together(cx: &mut TestAppContext) {
+fn the_card_fills_the_window(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
-    let at = |cx: &mut TestAppContext, id: &'static str| {
-        run.step(cx, |window, _| window.find(id).bounds())
-    };
-    let card = at(cx, "add-form");
-    assert!(card.size.width <= sizes::FORM_CARD, "{card:?}");
-    assert_eq!(card.left(), at(cx, "mode").left());
-    // The button that makes the server ends where the card does.
-    assert_eq!(at(cx, "create").right(), card.right());
-    for (name, field) in [("label-버전", "버전"), ("label-이름", "이름")] {
-        let label = at(cx, name);
-        let field = run.step(cx, |window, _| window.find_by_label(field).bounds());
-        // What is typed in begins at the inner edge of its field.
-        let apart = field.left() - label.right();
-        let near = sizes::FORM_ROW_GAP..=sizes::FORM_ROW_GAP + px(12.);
-        assert!(near.contains(&apart), "{name}: {apart:?}");
-        // Level with the first line of what is beside it, not with all of it.
-        assert_eq!(label.center().y, field.center().y, "{name}");
+    let window = run.open(cx);
+    for (width, height) in [(940., 600.), (1100., 720.), (1600., 900.), (2560., 1400.)] {
+        VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let ways = bounds(&run, cx, "mode");
+        let card = bounds(&run, cx, "add-form");
+        let create = run.step(cx, |window, _| window.find("create").bounds());
+        let edge = px(width) - sizes::PAGE_PAD_X;
+        assert_eq!(card.left(), ways.left(), "{width}");
+        assert_eq!(card.right(), edge, "{width}");
+        assert_eq!(create.right(), edge, "{width}");
+        let foot = px(height) - sizes::PAGE_PAD_BOTTOM;
+        assert_eq!(create.bottom(), foot, "{height}");
+        assert_eq!(
+            create.top() - card.bottom(),
+            sizes::FORM_BAR_ABOVE,
+            "{height}"
+        );
+
+        // Two columns of one width, and each field fills its column.
+        let inside = card.size.width - sizes::FORM_PAD_X * 2.;
+        let column = (inside - sizes::FORM_ROW_GAP) / 2.;
+        let labels = ["버전", "이름"].map(|name| {
+            run.step(cx, move |window, _| {
+                window
+                    .find(SharedString::from(format!("label-{name}")))
+                    .bounds()
+            })
+        });
+        let fields = ["버전", "이름"]
+            .map(|name| run.step(cx, move |window, _| window.find_by_label(name).bounds()));
+        for (label, field) in labels.iter().zip(&fields) {
+            assert!(
+                field.top() > label.bottom(),
+                "the name stands above its field"
+            );
+            assert!(
+                field.right() <= card.right() - sizes::FORM_PAD_X,
+                "{field:?}"
+            );
+        }
+        assert_eq!(labels[0].left(), card.left() + sizes::FORM_PAD_X);
+        assert_eq!(
+            labels[1].left() - labels[0].left(),
+            column + sizes::FORM_ROW_GAP
+        );
+        // The select keeps the whole of its column.
+        let off = fields[0].size.width - column;
+        assert!(off.abs() < px(1.), "{width}: {:?} {column:?}", fields[0]);
     }
 }
 
+/// Tab goes by rows: the kinds, then the left and the right of each line.
 #[gpui_kit::test]
-fn more_is_followed_from_wherever_the_form_stood_at_the_press(cx: &mut TestAppContext) {
-    let run = launch_sized(cx, DemoBackend::mockup(), px(940.), px(480.));
+fn the_keyboard_goes_through_the_form_row_by_row(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
-    // The press, and then time that goes by before anything is drawn.
-    let press = |cx: &mut TestAppContext, late: u64| {
-        let window = run.open(cx);
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let at = window.find("more").bounds().center();
-            let (button, modifiers) = (MouseButton::Left, Default::default());
-            let down = MouseDownEvent {
-                button,
-                position: at,
-                modifiers,
-                click_count: 1,
-                first_mouse: false,
-            };
-            window.dispatch_event(PlatformInput::MouseDown(down), cx);
-            let up = MouseUpEvent {
-                button,
-                position: at,
-                modifiers,
-                click_count: 1,
-            };
-            window.dispatch_event(PlatformInput::MouseUp(up), cx);
-            cx.background_executor()
-                .advance_clock(Duration::from_millis(late));
-        })
-        .unwrap();
-        run.step(cx, |window, _| window.refresh());
-    };
-    let wait = |cx: &mut TestAppContext, ms| {
-        cx.executor().advance_clock(Duration::from_millis(ms));
-        run.step(cx, |window, _| window.refresh());
-    };
-    let scroll = |cx: &mut TestAppContext, pixels: f32| {
-        run.step(cx, |window, cx| {
-            let delta = ScrollDelta::Pixels(point(px(0.), px(pixels)));
-            window.scroll("add-form", delta, cx);
+    let order = [
+        "버전",
+        "이름",
+        "빌드 바꾸기",
+        "메모리",
+        "Java",
+        "만들 폴더 바꾸기",
+    ];
+    run.click(cx, "Paper");
+    let mut reached = Vec::new();
+    for _ in 0..12 {
+        run.press(cx, "tab");
+        let at = run.step(cx, |window, _| {
+            order.into_iter().find(|name| {
+                window
+                    .try_find_by_label(name)
+                    .is_some_and(|found| found.focused() == Some(true))
+            })
         });
-    };
-    let below = |cx: &mut TestAppContext| {
-        run.step(cx, |window, _| {
-            let form = window.find("add-form").bounds();
-            window.find_by_label("Java").bounds().bottom() - form.bottom()
+        reached.extend(at);
+    }
+    assert_eq!(reached, order);
+}
+
+/// All of the form stands from the start, and the lines take the height there is
+/// to spare evenly, up to a limit.
+#[gpui_kit::test]
+fn the_lines_of_the_form_spread_evenly_up_to_a_limit(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    let window = run.open(cx);
+    let pitches = [(940., 600.), (2560., 1400.)].map(|(width, height)| {
+        VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let tops = ["버전", "빌드", "Java"].map(|name| {
+            run.step(cx, move |window, _| {
+                assert!(window.try_find_by_label("더 보기").is_none());
+                window
+                    .find(SharedString::from(format!("label-{name}")))
+                    .bounds()
+                    .top()
+            })
+        });
+        let (first, second) = (tops[1] - tops[0], tops[2] - tops[1]);
+        assert!(
+            (first - second).abs() < px(1.),
+            "{width}: {first:?} {second:?}"
+        );
+        first
+    });
+    let spread = pitches[1] - pitches[0];
+    assert!((spread - sizes::FORM_SPREAD).abs() < px(1.), "{pitches:?}");
+}
+
+/// The build and the folder of a new server are each a text with the way to
+/// another one right behind it, and the folder is the third of the right column.
+#[gpui_kit::test]
+fn the_columns_of_a_new_server_are_full_and_the_ways_stand_behind_their_text(
+    cx: &mut TestAppContext,
+) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    let window = run.open(cx);
+    let long = format!(r"D:\{}servers", r"a-rather-long-name\".repeat(12));
+    for folder in [None, Some(long)] {
+        if let Some(dir) = &folder {
+            run.click(cx, "만들 폴더 바꾸기");
+            let dir = PathBuf::from(dir);
+            cx.simulate_path_prompt_response(move |_| Some(vec![dir]));
+            cx.run_until_parked();
+        }
+        for (width, height) in [(940., 600.), (1600., 900.)] {
+            VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+            cx.run_until_parked();
+            let label = |cx: &mut TestAppContext, name: &'static str| {
+                run.step(cx, move |window, _| {
+                    window
+                        .find(SharedString::from(format!("label-{name}")))
+                        .bounds()
+                })
+            };
+            let button = |cx: &mut TestAppContext, name: &'static str| {
+                run.step(cx, move |window, _| window.find_by_label(name).bounds())
+            };
+            let (java, parent) = (label(cx, "Java"), label(cx, "만들 폴더"));
+            assert_eq!(parent.left(), label(cx, "이름").left(), "{width}");
+            assert_eq!(parent.top(), java.top(), "{width}");
+            assert_eq!(label(cx, "빌드").top(), label(cx, "메모리").top());
+
+            let (text, path) = (bounds(&run, cx, "build"), bounds(&run, cx, "parent"));
+            let build = button(cx, "빌드 바꾸기");
+            let other = button(cx, "만들 폴더 바꾸기");
+            assert_eq!(build.left() - text.right(), sizes::FORM_GAP, "{width}");
+            assert_eq!(other.left() - path.right(), sizes::FORM_GAP, "{width}");
+            assert_eq!(build.size, other.size, "{width}");
+            let edge = bounds(&run, cx, "add-form").right() - sizes::FORM_PAD_X;
+            assert!(other.right() <= edge, "{width}: {other:?}");
+        }
+    }
+}
+
+/// Java stands at the right of a folder, and the way to another jar right
+/// behind the file that is run.
+#[gpui_kit::test]
+fn the_columns_of_a_folder_are_even(cx: &mut TestAppContext) {
+    let run = launch(cx, with_folder(Folder::Server(found())));
+    run.add_folder(cx, OLD);
+    let label = |cx: &mut TestAppContext, name: &'static str| {
+        run.step(cx, move |window, _| {
+            window
+                .find(SharedString::from(format!("label-{name}")))
+                .bounds()
         })
     };
-    for animated in [true, false] {
-        cx.update(|cx| cx.set_reduce_motion(!animated));
-        wait(cx, 1000);
-        scroll(cx, 2000.);
-        press(cx, 30);
-        if animated {
-            // Longer from the press than it opens, but not from the first frame.
-            for _ in 0..14 {
-                wait(cx, 15);
-            }
+    let (java, memory) = (label(cx, "Java"), label(cx, "메모리"));
+    assert_eq!(java.left(), label(cx, "이름").left());
+    assert!(java.top() > memory.bottom());
+    let (launch_, jar) = run.step(cx, |window, _| {
+        (
+            window.find_by_label("실행 파일").bounds(),
+            window.find_by_label("jar 파일 고르기").bounds(),
+        )
+    });
+    assert_eq!(jar.left() - launch_.right(), sizes::FORM_GAP);
+    assert_eq!(jar.center().y, launch_.center().y);
+}
+
+/// Both files that are run are seen in the smallest window without scrolling,
+/// however long the options that follow them.
+#[gpui_kit::test]
+fn the_java_file_of_a_saved_folder_is_seen_without_scrolling(cx: &mut TestAppContext) {
+    const JAVA: &str = r"C:\somewhere\java.exe";
+    let config = ServerConfig {
+        jvm_args: (1..40)
+            .map(|n| format!("-Dnumber{n}=1"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        java: JavaChoice::Custom {
+            path: PathBuf::from(JAVA),
+        },
+        ..saved_config()
+    };
+    let demo = with_folder(Folder::Saved(config));
+    let run = launch_sized(cx, demo, px(940.), px(600.));
+    run.add_folder(cx, OLD);
+    for name in ["server.jar", JAVA] {
+        assert!(
+            inside(&run, cx, name, Some("add-form")),
+            "{name} is in view"
+        );
+    }
+}
+
+/// Where the line of the Java can be out of sight, that of Mojang being old is
+/// said below the card too.
+#[gpui_kit::test]
+fn an_old_java_of_mojang_is_said_below_a_card_that_scrolls(cx: &mut TestAppContext) {
+    const WARNING: &str =
+        "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.choose(cx, "버전", "1.16.5");
+    run.choose(cx, "Java", "Mojang");
+    let said = |cx: &mut TestAppContext| {
+        let names = run.names(cx);
+        names.iter().filter(|name| name.contains(WARNING)).count()
+    };
+    assert_eq!(said(cx), 1, "in its row, which is in sight");
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(600.)));
+    cx.run_until_parked();
+    assert_eq!(said(cx), 2);
+}
+
+fn has_id(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
+    run.step(cx, |window, _| window.try_find(id).is_some())
+}
+
+/// How high the record is seen, as far as nothing cuts its ground.
+fn record_height(run: &Run, cx: &mut TestAppContext) -> Pixels {
+    run.step(cx, |window, _| {
+        let Some(record) = window.try_find("job-lines") else {
+            return px(0.);
+        };
+        let scale = window.scale_factor();
+        // Whatever its colour: it fades as it comes. It is painted in pieces.
+        let seen = window
+            .painted_quads()
+            .iter()
+            .filter(|quad| quad.bounds.map(|part| px(part.0 / scale)) == record.bounds())
+            .map(|quad| {
+                let cut = quad.content_mask.bounds.map(|part| px(part.0 / scale));
+                record.bounds().intersect(&cut)
+            })
+            .filter(|at| at.size.height > px(0.))
+            .reduce(|one, other| one.union(&other));
+        seen.map_or(px(0.), |at| at.size.height)
+    })
+}
+
+#[gpui_kit::test]
+fn the_record_of_an_installer_opens_and_does_not_jump(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    assert_eq!(record_height(&run, cx), px(0.));
+    run.click(cx, "설치 기록 보기");
+    let open = record_height(&run, cx);
+    assert!(open > px(100.), "{open:?}");
+    run.click(cx, "설치 기록 접기");
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let passes = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        run.step(cx, |window, _| window.refresh());
+    };
+    passes(cx, 300);
+    run.click(cx, "설치 기록 보기");
+    passes(cx, 40);
+    let between = record_height(&run, cx);
+    assert!(between > px(0.) && between < open, "{between:?}");
+    passes(cx, 300);
+    assert_eq!(record_height(&run, cx), open);
+
+    run.click(cx, "설치 기록 접기");
+    passes(cx, 40);
+    assert!(has_id(&run, cx, "job-lines"), "it is seen going");
+    passes(cx, 200);
+    assert!(!has_id(&run, cx, "job-lines"));
+}
+
+/// With the smallest window, warnings, a fault and a full record the buttons of
+/// a job are all in sight, where they were without the record.
+#[gpui_kit::test]
+fn the_buttons_of_a_job_stand_at_its_foot_outside_what_scrolls(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    let stay = |cx: &mut TestAppContext, names: &[&str]| {
+        let at = |cx: &mut TestAppContext| {
+            run.step(cx, |window, _| {
+                let at = names.iter().map(|name| window.find_by_label(name).bounds());
+                at.collect::<Vec<_>>()
+            })
+        };
+        let closed = at(cx);
+        run.click(cx, "설치 기록 보기");
+        assert_eq!(at(cx), closed, "{names:?}");
+        let (card, scrolled) = (bounds(&run, cx, "job-card"), bounds(&run, cx, "job-view"));
+        assert!(card.bottom() <= px(600.), "{card:?}");
+        for button in closed {
+            assert!(button.top() >= scrolled.bottom(), "{button:?} {scrolled:?}");
+            assert!(button.bottom() <= card.bottom(), "{button:?} {card:?}");
         }
-        assert!(below(cx) <= px(0.), "animated: {animated}");
-        // It is over: neither a late frame nor a scroll brings it back.
-        wait(cx, 1000);
-        scroll(cx, 2000.);
-        assert!(below(cx) > px(0.));
-        wait(cx, 1000);
-        assert!(below(cx) > px(0.));
-        press(cx, 0);
+        run.click(cx, "설치 기록 접기");
+    };
+    stay(cx, &["만들기 취소"]);
+    run.backend.update_job(job, |job| {
+        job.warnings = vec![
+            InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
+            InstallWarning::NotVerified,
+        ];
+    });
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    stay(cx, &["다시 시도", "고쳐서 다시 만들기"]);
+}
+
+#[gpui_kit::test]
+fn a_job_of_unknown_length_has_a_moving_bar(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let mut job = run.backend.jobs_now()[0].clone();
+    job.total = None;
+    run.backend.set_jobs(vec![job.clone()]);
+    cx.run_until_parked();
+    assert!(run.has(cx, "겨울 서버 진행"));
+    assert!(has_id(&run, cx, "moving-piece"));
+
+    job.total = Some(4);
+    run.backend.set_jobs(vec![job]);
+    cx.run_until_parked();
+    assert!(!has_id(&run, cx, "moving-piece"));
+}
+
+/// In the smallest window, with no warning, the first way into the Java and
+/// into the folder is seen whole without scrolling.
+#[gpui_kit::test]
+fn the_java_and_the_folder_are_in_sight_in_the_smallest_window(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    for name in ["Java", "만들 폴더 바꾸기"] {
+        assert!(
+            inside(&run, cx, name, Some("add-form")),
+            "{name} is in view"
+        );
     }
 }

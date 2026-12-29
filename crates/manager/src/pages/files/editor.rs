@@ -8,7 +8,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Styled as _, Subscription, Window,
+    KeyDownEvent, ParentElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     component::input::{Editor, EditorState, InputEvent, Position},
     div,
     prelude::FluentBuilder as _,
@@ -755,6 +755,8 @@ impl FilesPage {
             .children(changed)
             .child(
                 card()
+                    .id("editor-card")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .px(size::EDITOR_PAD_X)

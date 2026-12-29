@@ -1,8 +1,9 @@
-//! What a server uses, and the last ten minutes of it.
+//! What a server uses, and the last half hour of it.
 
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -10,11 +11,14 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use crate::config::world_path;
 use crate::net_agent::NetState;
 use crate::ping::Players;
+use crate::store::Pace;
 
-/// How many steps are kept.
-const STEPS: usize = 60;
-/// Length of one step of the history.
-pub const STEP: Duration = Duration::from_secs(10);
+/// How far back the readings and marks are kept, whatever pace is chosen: as far as
+/// the longest curve reaches.
+pub const KEPT: Duration = Pace::FiveSeconds.span();
+/// How much longer than that a reading is kept: a curve that moves on still shows
+/// what leaves it, and the last one before its left edge says how it comes in.
+const LEAVING: Duration = Duration::from_secs(15);
 /// How much longer a time can seem than the PC was awake in it without a sleep:
 /// the two are counted by different clocks, and a sleep is longer.
 const CLOCKS_APART: Duration = Duration::from_secs(1);
@@ -72,13 +76,23 @@ pub enum MarkKind {
     },
 }
 
-/// Something that happened in the last ten minutes.
+/// Something that happened lately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
-    /// Counted as the steps of the history are: it belongs to the value that
-    /// many places before the last.
-    pub steps_ago: u32,
+    /// When it was, counted as the readings are.
+    pub at: Duration,
     pub kind: MarkKind,
+}
+
+/// What was read of a server at one moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reading {
+    /// When, since the first moment of the run.
+    pub at: Duration,
+    /// Whether nothing is known of the time right before it: the PC slept, or
+    /// readings were missed.
+    pub after_gap: bool,
+    pub usage: Usage,
 }
 
 /// All there is to see of a server.
@@ -90,17 +104,21 @@ pub struct Overview {
     /// `None` if it does not run, or has just been started.
     pub usage: Option<Usage>,
     pub space: Space,
-    /// One value per ten seconds, the last one is now. `None` where it did not
-    /// run or the PC slept.
-    pub history: [Option<Usage>; STEPS],
-    /// The oldest first.
+    /// What was read lately, the oldest first: all that is [`KEPT`], and a little
+    /// before that. Each has its own time, and some are closer together
+    /// than others.
+    pub history: Arc<Vec<Reading>>,
+    /// The oldest first. None is later than `history_now`.
     pub marks: Vec<Mark>,
     /// The number of the run that `history` and `marks` began with: the last
     /// there was, also once it has ended. Zero before the first.
     pub history_run: u64,
-    /// How many steps of that history are over: it grows by one each time the
-    /// values move one place to the left.
-    pub history_step: u64,
+    /// The moment this is of, counted as the times of the readings are. It never goes
+    /// back within a run.
+    pub history_now: Duration,
+    /// Whether the last reading still stands for that moment: the next one is not
+    /// overdue.
+    pub history_holds: bool,
     pub players: Players,
     /// What it sends and receives, since it started and lately.
     pub net: NetState,
@@ -112,87 +130,62 @@ impl Default for Overview {
             run: None,
             usage: None,
             space: Space::default(),
-            history: [None; STEPS],
+            history: Arc::default(),
             marks: Vec::new(),
             history_run: 0,
-            history_step: 0,
+            history_now: Duration::ZERO,
+            history_holds: false,
             players: Players::default(),
             net: NetState::default(),
         }
     }
 }
 
-/// The last 10 minutes of one run, and of what happened since it ended.
+impl Overview {
+    /// The readings of the last `span`, the oldest first.
+    pub fn lately(&self, span: Duration) -> impl DoubleEndedIterator<Item = &Reading> {
+        let from = self.history_now.saturating_sub(span);
+        let older = self.history.partition_point(|of| of.at < from);
+        self.history[older..].iter()
+    }
+}
+
+/// What is known of the network at a reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetRead {
+    /// This much a second, on average since the last report that was told of.
+    New(Net),
+    /// Nothing new was told since the last reading: it is told of less often than
+    /// it is read. What there was last stands until the next.
+    Awaited,
+    Unknown,
+}
+
+/// After how long without a reading some were missed, which were to come every `pace`.
+fn overdue(pace: Duration) -> Duration {
+    2 * pace + Duration::from_secs(1)
+}
+
+/// The latest readings of one run, and what happened in it and
+/// since it ended.
 ///
 /// The clock it is given goes on while the PC sleeps, so that time is a gap.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct History {
-    /// The moment from which the steps are counted: that it was begun at, or else
+    /// The moment from which the times are counted: that it was begun at, or else
     /// the first it was told of.
     start: Option<Instant>,
-    /// When the last reading was, and over how long.
-    read: Option<(Instant, Duration)>,
-    /// Each step has its place, which the one ten minutes later takes over.
-    steps: [Step; STEPS],
-    /// With the step of each, the oldest first.
-    marks: VecDeque<(u64, MarkKind)>,
-}
-
-/// The sums of what was measured in one step, each value times the seconds it
-/// covers: looks can be closer together or further apart.
-#[derive(Debug, Clone, Copy, Default)]
-struct Step {
-    /// Which one it is.
-    number: u64,
-    seconds: f64,
-    cpu: f64,
-    memory_mb: f64,
-    /// How many seconds the two below cover.
-    net_seconds: f64,
-    up: f64,
-    down: f64,
-}
-
-impl Step {
-    fn add_usage(&mut self, usage: Usage, over: Duration) {
-        let over = over.as_secs_f64();
-        self.seconds += over;
-        self.cpu += f64::from(usage.cpu) * over;
-        self.memory_mb += f64::from(usage.memory_mb) * over;
-    }
-
-    fn add_net(&mut self, net: Net, over: Duration) {
-        let over = over.as_secs_f64();
-        self.net_seconds += over;
-        self.up += net.up as f64 * over;
-        self.down += net.down as f64 * over;
-    }
-
-    fn average(&self) -> Option<Usage> {
-        (self.seconds > 0.0).then(|| Usage {
-            cpu: (self.cpu / self.seconds) as f32,
-            memory_mb: (self.memory_mb / self.seconds).round() as u32,
-            net: (self.net_seconds > 0.0).then(|| Net {
-                up: (self.up / self.net_seconds).round() as u64,
-                down: (self.down / self.net_seconds).round() as u64,
-            }),
-        })
-    }
-}
-
-impl Default for History {
-    fn default() -> History {
-        History {
-            start: None,
-            read: None,
-            steps: [Step::default(); STEPS],
-            marks: VecDeque::new(),
-        }
-    }
+    /// When the last reading was.
+    read: Option<Instant>,
+    /// Whether some were missed since then, at the pace they were to come at.
+    missed: bool,
+    readings: Arc<Vec<Reading>>,
+    /// The oldest first.
+    marks: VecDeque<(Duration, MarkKind)>,
 }
 
 impl History {
-    /// A history with nothing in it, whose steps are counted from `at`.
+    /// A history with nothing in it, whose times are counted from `at`.
     pub fn since(at: Instant) -> History {
         History {
             start: Some(at),
@@ -200,140 +193,101 @@ impl History {
         }
     }
 
-    /// Takes what was measured, `None` if there was nothing to measure. It counts
-    /// in every step that its time covers, from `at - over` to `at`, and its
-    /// network from `at - net_over` to `at`, in each for as long as it covers it.
-    pub fn push(&mut self, at: Instant, u: Option<Usage>, over: Duration, net_over: Duration) {
-        let last = self.begin(at);
-        let Some(usage) = u else { return };
-        self.read = Some((at, over));
-        let end = at.saturating_duration_since(self.start.unwrap_or(at));
-        self.add_over(end, over, last, |step, part| step.add_usage(usage, part));
-        if let Some(net) = usage.net {
-            self.add_over(end, net_over, last, |step, part| step.add_net(net, part));
-        }
-    }
-
-    /// Adds `span` ending at `end` to every step it covers within the last
-    /// `STEPS`. What lies before the first moment is counted in the first place.
-    fn add_over(
+    /// Takes what was measured over the time `over` that ends at `at`, as long as the
+    /// PC was awake since the reading before. A little late leaves no gap, by the
+    /// `pace` that it was to be read at, and a sleep does. The network of `usage`
+    /// does not count: `net` tells of it.
+    pub fn push(
         &mut self,
-        end: Duration,
-        span: Duration,
-        last: u64,
-        add: impl Fn(&mut Step, Duration),
+        at: Instant,
+        usage: Usage,
+        over: Duration,
+        pace: Duration,
+        net: NetRead,
     ) {
-        if span.is_zero() {
+        self.start.get_or_insert(at);
+        let time = self.time(at);
+        let last = self.readings.last().copied();
+        if last.is_some_and(|last| last.at > time) {
             return;
         }
-        let first = last.saturating_sub((STEPS - 1) as u64);
-        let before = span.saturating_sub(end);
-        if !before.is_zero() && first == 0 {
-            self.add_in(0, before, &add);
-        }
-        let from = end.saturating_sub(span);
-        if from >= end {
-            return;
-        }
-        let mut number = (from.as_secs() / STEP.as_secs()).max(first);
-        while number <= last {
-            let step_start = step_at(number);
-            if step_start >= end {
-                break;
-            }
-            let lo = from.max(step_start);
-            let hi = end.min(step_at(number + 1));
-            if hi > lo {
-                self.add_in(number, hi - lo, &add);
-            }
-            number += 1;
-        }
+        let after_gap = last.is_some_and(|last| {
+            let since = time - last.at;
+            self.missed || since > over + CLOCKS_APART || since > overdue(pace)
+        });
+        self.missed = false;
+        let net = match net {
+            NetRead::New(net) => Some(net),
+            NetRead::Awaited => last.and_then(|last| last.usage.net),
+            NetRead::Unknown => None,
+        };
+        // Only copied while someone still looks at how it was.
+        let readings = Arc::make_mut(&mut self.readings);
+        let gone = readings.partition_point(|of| of.at + KEPT + LEAVING < time);
+        readings.drain(..gone);
+        readings.push(Reading {
+            at: time,
+            after_gap,
+            usage: Usage { net, ..usage },
+        });
+        self.read = Some(at);
     }
 
-    fn add_in(&mut self, number: u64, over: Duration, add: impl Fn(&mut Step, Duration)) {
-        let step = &mut self.steps[place(number)];
-        // Later than what is there, or the first of all.
-        if number > step.number {
-            *step = Step {
-                number,
-                ..Step::default()
-            };
-        }
-        if number == step.number {
-            add(step, over);
-        }
+    /// The readings, the oldest first.
+    pub fn readings(&self) -> &Arc<Vec<Reading>> {
+        &self.readings
     }
 
-    /// The average of each step over time, the last one is that of `now`.
-    pub fn steps(&self, now: Instant) -> [Option<Usage>; STEPS] {
-        let last = self.number(now);
-        std::array::from_fn(|index| {
-            let number = last.checked_sub((STEPS - 1 - index) as u64)?;
-            let step = &self.steps[place(number)];
-            (step.number == number).then(|| step.average())?
-        })
+    /// The readings were to come every `pace` until `now`, and are to come at another
+    /// from then on. What is overdue by then stays missing.
+    pub(crate) fn pace_ends(&mut self, now: Instant, pace: Duration) {
+        let since = |at| now.saturating_duration_since(at);
+        self.missed |= self.read.is_some_and(|at| since(at) > overdue(pace));
     }
 
-    /// Whether the step before that of `now` is over without a reading only because
-    /// the next one has not come yet: the last was before that step, and is no
-    /// longer ago than one interval of reading and one step. The interval is the
-    /// time the last one covers, and none is longer than a step. And the PC has not
-    /// slept since: it was `awake` for all of the time since the last reading.
-    pub(crate) fn awaits_reading(&self, now: Instant, awake: Duration) -> bool {
-        self.read.is_some_and(|(at, over)| {
+    /// Whether at `now` nothing is missing: the next reading is not overdue by its
+    /// `pace`. And the PC has not slept since the last: it was `awake` for all of the
+    /// time.
+    pub(crate) fn is_up_to_date(&self, now: Instant, pace: Duration, awake: Duration) -> bool {
+        self.read.is_some_and(|at| {
             let since = now.saturating_duration_since(at);
-            self.number(at) + 1 < self.number(now)
-                && since <= over.min(STEP) + STEP
-                && since <= awake + CLOCKS_APART
+            !self.missed && since <= overdue(pace) && since <= awake + CLOCKS_APART
         })
+    }
+
+    /// The time of the last reading.
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> Option<Duration> {
+        self.readings.last().map(|last| last.at)
     }
 
     pub fn mark(&mut self, at: Instant, kind: MarkKind) {
-        let number = self.begin(at);
-        self.marks.retain(|(of, _)| is_shown(*of, number));
+        self.start.get_or_insert(at);
+        let time = self.time(at);
+        self.marks.retain(|(of, _)| *of + KEPT >= time);
         if self.marks.len() == MAX_MARKS {
             // Someone who joins again and again is not to hide a crash.
-            let joined = |(_, kind): &(u64, MarkKind)| matches!(kind, MarkKind::Joined(_));
+            let joined = |(_, kind): &(Duration, MarkKind)| matches!(kind, MarkKind::Joined(_));
             let least = self.marks.iter().position(joined).unwrap_or(0);
             self.marks.remove(least);
         }
-        self.marks.push_back((number, kind));
+        self.marks.push_back((time, kind));
     }
 
-    /// The oldest first.
-    pub fn marks(&self, now: Instant) -> Vec<Mark> {
-        let last = self.number(now);
-        let shown = self.marks.iter().filter(|(of, _)| is_shown(*of, last));
-        let mark = |(of, kind): &(u64, MarkKind)| Mark {
-            steps_ago: last.saturating_sub(*of) as u32,
+    /// Those that are kept at `now`, the oldest first.
+    pub fn marks(&self, now: Duration) -> Vec<Mark> {
+        let shown = self.marks.iter().filter(|(of, _)| *of + KEPT >= now);
+        let mark = |(of, kind): &(Duration, MarkKind)| Mark {
+            at: *of,
             kind: kind.clone(),
         };
         shown.map(mark).collect()
     }
 
-    /// The number of the step `at` is in, which may be the first of all.
-    fn begin(&mut self, at: Instant) -> u64 {
-        self.start.get_or_insert(at);
-        self.number(at)
+    /// The time of `at`, counted from the start.
+    pub(crate) fn time(&self, at: Instant) -> Duration {
+        at.saturating_duration_since(self.start.unwrap_or(at))
     }
-
-    /// The number of the step `at` is in, counted from that of the start.
-    pub(crate) fn number(&self, at: Instant) -> u64 {
-        let start = self.start.unwrap_or(at);
-        at.saturating_duration_since(start).as_secs() / STEP.as_secs()
-    }
-}
-
-fn step_at(number: u64) -> Duration {
-    Duration::from_secs(number.saturating_mul(STEP.as_secs()))
-}
-
-fn place(number: u64) -> usize {
-    (number % STEPS as u64) as usize
-}
-
-fn is_shown(number: u64, last: u64) -> bool {
-    last.saturating_sub(number) < STEPS as u64
 }
 
 /// Counts the server folder `dir`, whose world is called `level_name`. What cannot
@@ -461,261 +415,178 @@ mod tests {
 
     use super::*;
 
-    fn usage(cpu: f32, memory_mb: u32) -> Option<Usage> {
-        Some(Usage {
+    fn usage(cpu: f32) -> Usage {
+        Usage {
             cpu,
-            memory_mb,
-            net: None,
-        })
+            ..Usage::default()
+        }
+    }
+
+    fn millis(millis: u64) -> Duration {
+        Duration::from_millis(millis)
     }
 
     fn seconds(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
     }
 
-    /// What was measured over a second, as of the network.
-    fn push(history: &mut History, at: Instant, usage: Option<Usage>) {
-        history.push(at, usage, seconds(1), seconds(1));
-    }
-
-    fn step(steps: u64) -> Duration {
-        seconds(steps * 10)
-    }
-
-    #[test]
-    fn step_value_is_the_average() {
-        let start = Instant::now();
-        let mut history = History::default();
-        for (at, cpu, memory) in [(0, 10.0, 100), (2, 20.0, 200), (9, 30.0, 300)] {
-            push(&mut history, start + seconds(at), usage(cpu, memory));
-        }
-        push(&mut history, start + seconds(11), usage(50.0, 7));
-        // The first look of a new run has no value.
-        push(&mut history, start + seconds(12), None);
-        let steps = history.steps(start + seconds(19));
-        assert_eq!(steps[58..], [usage(20.0, 200), usage(50.0, 7)]);
-        assert_eq!(steps[..58], [None; 58]);
-    }
-
-    #[test]
-    fn the_network_is_averaged_where_it_is_known() {
-        let start = Instant::now();
-        let mut history = History::default();
-        for net in [None, Some((10, u64::MAX)), Some((30, u64::MAX))] {
-            let net = net.map(|(up, down)| Net { up, down });
-            let usage = Usage {
-                net,
-                ..Usage::default()
-            };
-            push(&mut history, start, Some(usage));
-        }
-        let net = history.steps(start)[59].unwrap().net.unwrap();
-        assert_eq!((net.up, net.down), (20, u64::MAX));
-    }
-
-    /// Such as five looks of a second and then one of five seconds: the pace was
-    /// changed in the middle of the step.
-    #[test]
-    fn a_look_counts_for_the_time_it_covers() {
-        let start = Instant::now();
-        let mut history = History::default();
-        let with = |cpu, memory_mb, up, down| {
-            Some(Usage {
-                cpu,
-                memory_mb,
-                net: Some(Net { up, down }),
-            })
-        };
-        for at in 1..=5 {
+    /// Reads `history` at these times, in milliseconds, each over the time since the
+    /// one before.
+    fn read(history: &mut History, start: Instant, at: impl IntoIterator<Item = u64>) {
+        let mut last = history.last().unwrap_or_default().as_millis() as u64;
+        for at in at {
+            let over = millis(at - last);
+            let usage = usage(at as f32);
             history.push(
-                start + seconds(at),
-                with(0.0, 100, 0, 0),
-                seconds(1),
-                seconds(1),
+                start + millis(at),
+                usage,
+                over,
+                seconds(5),
+                NetRead::Unknown,
             );
+            last = at;
         }
-        history.push(
-            start + seconds(9),
-            with(100.0, 300, 1000, 3000),
-            seconds(5),
-            seconds(5),
-        );
-        let step = history.steps(start + seconds(9))[59];
-        assert_eq!(step, with(50.0, 200, 500, 1500));
     }
 
-    /// Where the network is heard of less often than it is looked at, a rate is
-    /// of the time between its two reports.
+    fn times(history: &History) -> Vec<u128> {
+        history
+            .readings
+            .iter()
+            .map(|of| of.at.as_millis())
+            .collect()
+    }
+
+    fn has_gap(history: &History) -> bool {
+        history.readings.iter().any(|of| of.after_gap)
+    }
+
     #[test]
-    fn a_rate_counts_for_the_time_between_its_reports() {
+    fn each_reading_keeps_its_value_and_its_time() {
         let start = Instant::now();
-        let mut history = History::default();
-        let with = |cpu, up| {
-            Some(Usage {
-                cpu,
-                memory_mb: 8,
-                net: Some(Net { up, down: 0 }),
-            })
+        let mut history = History::since(start);
+        // Every half a second, then every five, every second and every two.
+        let at = [
+            500, 1000, 1500, 6500, 11_500, 12_500, 13_500, 15_500, 17_500,
+        ];
+        read(&mut history, start, at);
+        assert_eq!(times(&history), at.map(u128::from));
+        let values = history.readings.iter().map(|of| of.usage.cpu);
+        assert_eq!(values.collect::<Vec<_>>(), at.map(|at| at as f32));
+        assert!(!has_gap(&history));
+    }
+
+    #[test]
+    fn a_reading_that_comes_late_leaves_no_gap_and_missed_ones_do() {
+        for (pace, late, missed) in [
+            (500, 1_990, 2_010),
+            (1_000, 2_990, 3_010),
+            (5_000, 10_990, 11_010),
+        ] {
+            let start = Instant::now();
+            let mut history = History::since(start);
+            let mut at = 0;
+            for since in [pace, late, pace, missed, pace] {
+                at += since;
+                let (at, over) = (start + millis(at), millis(since));
+                history.push(at, usage(1.), over, millis(pace), NetRead::Unknown);
+            }
+            let gaps: Vec<bool> = history.readings.iter().map(|of| of.after_gap).collect();
+            assert_eq!(gaps, [false, false, false, true, false], "{pace}");
+        }
+    }
+
+    #[test]
+    fn a_sleep_is_a_gap() {
+        let start = Instant::now();
+        let mut history = History::since(start);
+        read(&mut history, start, [500, 1000]);
+        // The PC was awake for half a second of the thirty.
+        let after = start + seconds(31);
+        history.push(after, usage(7.), millis(500), seconds(60), NetRead::Unknown);
+        read(&mut history, start, [31_500]);
+        let gaps: Vec<bool> = history.readings.iter().map(|of| of.after_gap).collect();
+        assert_eq!(gaps, [false, false, true, false]);
+    }
+
+    #[test]
+    fn what_is_missing_is_judged_by_the_pace() {
+        let start = Instant::now();
+        let mut history = History::since(start);
+        let up_to_date = |history: &History, at, pace, awake| {
+            history.is_up_to_date(start + millis(at), millis(pace), millis(awake))
         };
-        history.push(start, with(80.0, 1000), seconds(1), seconds(10));
-        history.push(start, with(20.0, 4000), seconds(5), seconds(2));
-        let step = history.steps(start)[59];
-        assert_eq!(step, with(30.0, 1500));
+        assert!(!up_to_date(&history, 0, 500, 0), "nothing was read");
+        read(&mut history, start, [500, 1000]);
+        assert!(up_to_date(&history, 1700, 500, 700));
+        assert!(!up_to_date(&history, 5000, 500, 4000));
+        assert!(up_to_date(&history, 5000, 5000, 4000));
+        // Of these four seconds it slept more than three.
+        assert!(!up_to_date(&history, 5000, 5000, 300));
     }
 
     #[test]
-    fn gap_from_sleep_is_empty() {
+    fn half_an_hour_is_kept_and_no_more() {
         let start = Instant::now();
-        let mut history = History::default();
-        push(&mut history, start, None);
-        push(&mut history, start + step(10) + seconds(1), usage(1.0, 1));
-        push(&mut history, start + step(25) + seconds(1), usage(2.0, 2));
-        let steps = history.steps(start + step(25) + seconds(1));
-        assert_eq!(steps[59], usage(2.0, 2));
-        assert_eq!(steps[45..59], [None; 14]);
-        assert_eq!(steps[44], usage(1.0, 1));
-        // Also while nothing new comes.
-        let steps = history.steps(start + step(30) + seconds(1));
-        assert_eq!((steps[54], steps[59]), (usage(2.0, 2), None));
-    }
-
-    #[test]
-    fn stopped_steps_are_none() {
-        let start = Instant::now();
-        let mut history = History::default();
-        push(&mut history, start, None);
-        push(&mut history, start + seconds(10), None);
-        assert_eq!(history.steps(start + seconds(10)), [None; 60]);
-    }
-
-    #[test]
-    fn ten_minutes_are_kept_and_no_more() {
-        let start = Instant::now();
-        let mut history = History::default();
-        push(&mut history, start, None);
-        for at in 0..=200 {
-            push(
-                &mut history,
-                start + step(at) + seconds(1),
-                usage(1.0, at as u32),
-            );
+        let mut history = History::since(start);
+        read(&mut history, start, (1..=8000).map(|n| n * 500));
+        let now = history.last().unwrap();
+        assert_eq!(now, seconds(4000));
+        let overview = Overview {
+            history: history.readings.clone(),
+            history_now: now,
+            ..Overview::default()
+        };
+        for (pace, minutes) in Pace::ALL.into_iter().zip([2, 5, 10, 30]) {
+            let lately = || overview.lately(pace.span());
+            assert_eq!(lately().count(), minutes * 120 + 1);
+            let first = lately().next().unwrap().at;
+            assert_eq!(first, now - seconds(minutes as u64 * 60));
         }
-        let steps = history.steps(start + step(200) + seconds(1));
-        let memory: Vec<u32> = steps.iter().map(|u| u.unwrap().memory_mb).collect();
-        assert_eq!(memory, (141..=200).collect::<Vec<_>>());
+        // A little more, for a curve that moves on.
+        assert_eq!(history.readings[0].at, now - KEPT - LEAVING);
         // Nothing of the past comes back.
-        push(&mut history, start + step(140) + seconds(1), usage(9.0, 9));
-        assert_eq!(history.steps(start + step(200) + seconds(1)), steps);
-        assert_eq!(history.steps(start + step(260) + seconds(1)), [None; 60]);
+        history.push(start, usage(9.), seconds(1), seconds(1), NetRead::Unknown);
+        assert_eq!(history.last(), Some(now));
     }
 
     #[test]
-    fn readings_just_over_ten_seconds_apart_leave_no_gap() {
+    fn the_network_stands_until_the_next_report_and_no_reading_changes() {
         let start = Instant::now();
-        let mut history = History::default();
-        let gap = Duration::from_millis(10_200);
-        push(&mut history, start, None);
-        let mut at = start;
-        for n in 1..=60 {
-            at += gap;
-            history.push(at, usage(n as f32, n), gap, gap);
-        }
-        let steps = history.steps(at);
-        assert!(
-            steps.iter().all(Option::is_some),
-            "empty places: {:?}",
-            steps
+        let mut history = History::since(start);
+        let net = |up| NetRead::New(Net { up, down: 0 });
+        let reads = [
+            (NetRead::Awaited, None),
+            (net(5), Some(5)),
+            (NetRead::Awaited, Some(5)),
+            (net(9), Some(9)),
+            (NetRead::Awaited, Some(9)),
+            (NetRead::Unknown, None),
+            (NetRead::Awaited, None),
+        ];
+        for (ix, (read, _)) in reads.into_iter().enumerate() {
+            let at = start + seconds(ix as u64 + 1);
+            history.push(at, usage(1.), seconds(1), seconds(1), read);
+            let ups = history
+                .readings
                 .iter()
-                .enumerate()
-                .filter_map(|(i, v)| v.is_none().then_some(i))
-                .collect::<Vec<_>>()
-        );
+                .map(|of| of.usage.net.map(|net| net.up));
+            assert!(ups.eq(reads[..=ix].iter().map(|(_, up)| *up)), "{ix}");
+        }
     }
 
     #[test]
-    fn a_long_reading_is_spread_over_the_steps_it_covers() {
+    fn marks_are_at_their_times() {
         let start = Instant::now();
-        let mut history = History::default();
-        push(&mut history, start, None);
-        let with = |cpu, memory_mb, up, down| {
-            Some(Usage {
-                cpu,
-                memory_mb,
-                net: Some(Net { up, down }),
-            })
-        };
-        // First 5 seconds in step 0, then a 20-second reading from 5s to 25s
-        // covers step 0 (5s), step 1 (10s), and step 2 (5s).
-        history.push(
-            start + seconds(5),
-            with(10.0, 100, 100, 200),
-            seconds(5),
-            seconds(5),
-        );
-        history.push(
-            start + seconds(25),
-            with(30.0, 300, 500, 600),
-            seconds(20),
-            seconds(15),
-        );
-        let steps = history.steps(start + seconds(29));
-        assert_eq!(steps[..57], [None; 57]);
-        // Step 0: cpu/mem averaged over 5s@10 + 5s@30; net has only the 5s@100,200.
-        assert_eq!(steps[57], with(20.0, 200, 100, 200));
-        // Step 1: full 10s of 30/300; net covers 10s..20s (10s) of 500,600.
-        assert_eq!(steps[58], with(30.0, 300, 500, 600));
-        // Step 2: 5s of 30/300; net covers 20s..25s (5s) of 500,600.
-        assert_eq!(steps[59], with(30.0, 300, 500, 600));
-    }
-
-    #[test]
-    fn a_stop_of_thirty_seconds_leaves_a_gap() {
-        let start = Instant::now();
-        let mut history = History::default();
-        push(&mut history, start, None);
-        push(&mut history, start + seconds(1), usage(10.0, 100));
-        push(&mut history, start + seconds(11), usage(10.0, 100));
-        // Off for 30 seconds, then back.
-        push(&mut history, start + seconds(41), usage(20.0, 200));
-        let steps = history.steps(start + seconds(41));
-        assert_eq!(steps[55], usage(10.0, 100));
-        assert_eq!(steps[56], usage(10.0, 100));
-        assert_eq!(steps[57..59], [None; 2]);
-        assert_eq!(steps[59], usage(20.0, 200));
-    }
-
-    #[test]
-    fn a_long_reading_drops_what_is_older_than_ten_minutes() {
-        let start = Instant::now();
-        let mut history = History::default();
-        push(&mut history, start, None);
-        let at = start + step(80) + seconds(5);
-        // Covers 1000 seconds back, well before start and the 10-minute window.
-        history.push(at, usage(42.0, 420), seconds(1000), seconds(1000));
-        let steps = history.steps(at);
-        assert!(steps.iter().all(|u| *u == usage(42.0, 420)));
-        // Past the window, nothing remains.
-        assert_eq!(history.steps(at + step(60)), [None; 60]);
-    }
-
-    #[test]
-    fn marks_are_at_the_step_of_their_value() {
-        let start = Instant::now();
-        let mut history = History::default();
-        push(&mut history, start, usage(1.0, 1));
-        history.mark(start + seconds(9), MarkKind::Joined("a".into()));
+        let mut history = History::since(start);
+        history.mark(start + millis(1300), MarkKind::Joined("a".into()));
         history.mark(start + seconds(11), MarkKind::Crashed);
-        let marks = |now| -> Vec<(u32, MarkKind)> {
+        let marks = |now| -> Vec<Duration> {
             let marks = history.marks(now).into_iter();
-            marks.map(|mark| (mark.steps_ago, mark.kind)).collect()
+            marks.map(|mark| mark.at).collect()
         };
-        let joined = MarkKind::Joined("a".to_string());
-        assert_eq!(
-            marks(start + seconds(12)),
-            [(1, joined), (0, MarkKind::Crashed)]
-        );
-        assert_eq!(marks(start + step(60)), [(59, MarkKind::Crashed)]);
-        assert_eq!(marks(start + step(61)), []);
+        assert_eq!(marks(seconds(12)), [millis(1300), seconds(11)]);
+        assert_eq!(marks(seconds(1802)), [seconds(11)]);
+        assert_eq!(marks(seconds(1812)), []);
     }
 
     #[test]
@@ -726,7 +597,7 @@ mod tests {
         for n in 0..MAX_MARKS * 3 {
             history.mark(start, MarkKind::Joined(n.to_string()));
         }
-        let marks = history.marks(start);
+        let marks = history.marks(Duration::ZERO);
         assert_eq!(marks.len(), MAX_MARKS);
         assert_eq!(marks[0].kind, MarkKind::Crashed);
         let last = MarkKind::Joined((MAX_MARKS * 3 - 1).to_string());
@@ -734,7 +605,7 @@ mod tests {
         for _ in 0..MAX_MARKS * 2 {
             history.mark(start, MarkKind::Crashed);
         }
-        assert_eq!(history.marks(start).len(), MAX_MARKS);
+        assert_eq!(history.marks(Duration::ZERO).len(), MAX_MARKS);
     }
 
     /// Makes files of so many bytes.

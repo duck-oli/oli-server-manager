@@ -2076,7 +2076,7 @@ fn a_long_table_of_ports_scrolls_and_the_steps_and_buttons_stay(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn the_guide_shows_the_name_of_voice_chat_whole_and_cuts_a_longer_one(cx: &mut TestAppContext) {
+fn the_guide_shows_the_name_of_voice_chat_whole_and_wraps_a_longer_one(cx: &mut TestAppContext) {
     let backend = agreed();
     backend.change_kept(OAK, |kept| {
         kept.add_port(OwnPort {
@@ -2095,9 +2095,139 @@ fn the_guide_shows_the_name_of_voice_chat_whole_and_cuts_a_longer_one(cx: &mut T
         // system of tests measures otherwise.
         let cell = window.find(("reach-guide-name", 1usize)).bounds();
         assert!(cell.size.width >= px(100.), "{cell:?}");
-        // A longer name is cut: its line is as high as any other.
-        let short = window.find(("reach-guide-row", 1usize)).bounds();
+        // A longer name takes more lines, and is read whole.
+        let short = window.find(("reach-guide-row", 0usize)).bounds();
         let long = window.find(("reach-guide-row", 2usize)).bounds();
-        assert_eq!(long.size, short.size);
+        assert!(long.size.height > short.size.height, "{long:?} {short:?}");
+        assert_eq!(long.size.width, short.size.width);
     });
+}
+
+// What is seen, what moves and what is waited for
+
+/// The mockup with so many ports of the user that they do not fit a small window.
+fn many_ports() -> DemoBackend {
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        for number in 0..14 {
+            kept.add_port(OwnPort {
+                name: format!("포트{number:02}"),
+                ..own_port(8200 + number)
+            });
+        }
+    });
+    backend
+}
+
+/// The button of this name is wholly in the part of the page that is seen.
+fn in_sight(run: &Run, cx: &mut TestAppContext, name: &str) -> bool {
+    run.step(cx, |window, _| {
+        let view = window.find("reach-cards").bounds();
+        let at = window.find_by_label(name).bounds();
+        at.top() >= view.top() && at.bottom() <= view.bottom()
+    })
+}
+
+#[gpui_kit::test]
+fn the_keyboard_brings_the_port_it_is_on_into_sight(cx: &mut TestAppContext) {
+    let run = page_of(cx, many_ports());
+    let window = run.open(cx);
+    gpui_kit::VisualTestContext::from_window(window, cx)
+        .simulate_resize(gpui_kit::size(px(940.), px(600.)));
+    cx.run_until_parked();
+    let menus: Vec<String> = (0..14).map(|n| format!("포트{n:02} 메뉴")).collect();
+    let mut names: Vec<&str> = menus.iter().map(String::as_str).collect();
+    names.push("포트 추가");
+    let mut reached = 0;
+    for key in ["tab", "shift-tab"] {
+        for _ in 0..40 {
+            run.press(cx, key);
+            let at = names.iter().find(|name| run.focused(cx, name)).copied();
+            if let Some(at) = at {
+                reached += 1;
+                assert!(in_sight(&run, cx, at), "{key}: {at}");
+            }
+        }
+    }
+    assert!(reached > 20, "{reached}");
+
+    // It is the keyboard that moves the page: scrolled away by the wheel, it
+    // stays where it was put.
+    for _ in 0..40 {
+        run.press(cx, "tab");
+        if run.focused(cx, "포트13 메뉴") {
+            break;
+        }
+    }
+    assert!(in_sight(&run, cx, "포트13 메뉴"));
+    run.step(cx, |window, cx| {
+        let up = gpui_kit::point(px(0.), px(4000.));
+        window.scroll("reach-cards", gpui_kit::ScrollDelta::Pixels(up), cx);
+    });
+    run.wait(cx, 10);
+    assert!(!in_sight(&run, cx, "포트13 메뉴"));
+}
+
+/// Lets `ms` of the movements go by.
+fn passes(run: &Run, cx: &mut TestAppContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+    run.step(cx, |window, _| window.refresh());
+}
+
+/// Where the card of the ports begins.
+fn ports_top(run: &Run, cx: &mut TestAppContext) -> Pixels {
+    run.step(cx, |window, _| {
+        window.find_by_label("포트 추가").bounds().top()
+    })
+}
+
+#[gpui_kit::test]
+fn what_may_be_in_the_way_closes_and_does_not_jump(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_wall(OAK, Wall::Open);
+    backend.set_finds(backend.finds(OAK, Answer::Closed));
+    let run = page_of(cx, backend);
+    run.click(cx, "확인");
+    assert!(run.said(cx, ROUTER));
+    let closed = ports_top(&run, cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+
+    // The firewall blocks by now: the line of the router goes.
+    run.backend.set_wall(OAK, Wall::Blocked { by_rule: false });
+    run.wait(cx, 10);
+    passes(&run, cx, 40);
+    assert!(run.said(cx, ROUTER), "it is seen going");
+    let between = ports_top(&run, cx);
+    passes(&run, cx, 300);
+    assert!(!run.said(cx, ROUTER));
+    let without = ports_top(&run, cx);
+    assert!(without < closed, "{without:?} {closed:?}");
+    assert!(between > without && between < closed, "{between:?}");
+
+    // Reachable now: all of what may be in the way goes.
+    run.backend.set_finds(run.backend.finds(OAK, Answer::Open));
+    run.click(cx, "다시 확인");
+    passes(&run, cx, 40);
+    assert!(run.said(cx, "Windows 방화벽"), "it is seen going");
+    let between = ports_top(&run, cx);
+    passes(&run, cx, 300);
+    assert!(!run.said(cx, "Windows 방화벽"));
+    let after = ports_top(&run, cx);
+    assert!(
+        between > after && between < without,
+        "{between:?} {after:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_ring_is_there_until_the_connection_is_read(cx: &mut TestAppContext) {
+    let backend = DemoBackend::reach_mockup();
+    backend.hold_reads();
+    let run = page_of(cx, backend);
+    assert!(run.has(cx, "연결을 확인하는 중"));
+    run.backend.release_reads();
+    cx.run_until_parked();
+    assert!(!run.has(cx, "연결을 확인하는 중"));
+    assert!(run.has(cx, "포트 추가"));
 }

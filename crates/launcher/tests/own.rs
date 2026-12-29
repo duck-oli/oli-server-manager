@@ -229,7 +229,9 @@ impl World {
             on: Arc::new(|_, _| {}),
             cancel: CancellationToken::new(),
         };
-        let to_do = plan(&self.game, &self.pack).await.unwrap();
+        let to_do = plan(&self.game, &self.pack, &CancellationToken::new())
+            .await
+            .unwrap();
         fit(&self.game, &self.pack, to_do, &job).await.unwrap();
     }
 }
@@ -802,7 +804,9 @@ async fn a_folder_that_becomes_minecraft_while_files_come_is_not_changed() {
         on: Arc::new(|_, _| {}),
         cancel: CancellationToken::new(),
     };
-    let to_do = plan(&world.game, &world.pack).await.unwrap();
+    let to_do = plan(&world.game, &world.pack, &CancellationToken::new())
+        .await
+        .unwrap();
     let fitted = fit(&world.game, &world.pack, to_do, &job).await;
     let there = fs::read_dir(minecraft.join("game")).unwrap().count();
     assert_eq!(there, 0, "it is only read");

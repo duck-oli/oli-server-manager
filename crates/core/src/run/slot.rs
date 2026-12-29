@@ -64,7 +64,9 @@ pub(super) struct Shared {
     stop_limit: Duration,
     pub(super) free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
     pace: Mutex<Pace>,
-    pub(super) pace_interval: Arc<PaceInterval>,
+    /// The server the user looks at.
+    looked_at: Mutex<Option<String>>,
+    pace_interval: Arc<PaceInterval>,
     pub(super) look_interval: Duration,
     pub(super) count_interval: Duration,
     pub(super) command_limit: Duration,
@@ -95,6 +97,7 @@ impl Shared {
             stop_limit: options.stop_limit,
             free_memory_mb: options.free_memory_mb,
             pace: Mutex::new(store.settings().look_pace),
+            looked_at: Mutex::default(),
             pace_interval: options.pace_interval,
             look_interval: options.look_interval,
             count_interval: options.count_interval,
@@ -117,6 +120,27 @@ impl Shared {
 
     pub(super) fn set_pace(&self, pace: Pace) {
         *lock(&self.pace) = pace;
+    }
+
+    /// Whether that is new.
+    pub(super) fn look_at(&self, id: Option<&str>) -> bool {
+        let mut looked_at = lock(&self.looked_at);
+        let is_new = looked_at.as_deref() != id;
+        *looked_at = id.map(str::to_string);
+        is_new
+    }
+
+    pub(super) fn is_looked_at(&self, id: &str) -> bool {
+        lock(&self.looked_at).as_deref() == Some(id)
+    }
+
+    /// How often the server is read now.
+    pub(super) fn interval_of(&self, id: &str) -> Duration {
+        (self.pace_interval)(if self.is_looked_at(id) {
+            self.pace()
+        } else {
+            Pace::UNSEEN
+        })
     }
 
     /// Notes where a server will listen, in place of what was noted for it. `Err`

@@ -9,6 +9,7 @@ mod link;
 mod pack;
 mod way;
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -21,7 +22,7 @@ use tempfile::NamedTempFile;
 pub use choose::loaders_for;
 pub use link::{Asked, Keys, Noted, Waited};
 pub(crate) use pack::Listing;
-pub use pack::{calls_server_only, recommended_memory};
+pub use pack::{NotSent, Unsent, calls_server_only, options_not_sent, recommended_memory};
 pub use way::{InTheWay, in_the_way};
 
 use crate::content::facts::facts_of;
@@ -198,35 +199,47 @@ impl Friends {
     }
 
     /// [`Self::put`] that can be taken back with [`Self::unput`]: what it took the
-    /// place of is given too, and its copies are kept until something else is put
-    /// in or set aside.
+    /// place of is given too, and its copies are kept while the app runs.
     pub fn put_over(&self, id: &str, place: Place, own: Own) -> Result<(Added, Vec<Added>)> {
         let _editing = editing();
-        self.sweep_copies(id);
+        self.sweep_left(id);
         self.put_in(id, place, own)
     }
 
     /// Takes back a [`Self::put_over`]: `added` goes and what it replaced is
     /// there again.
     pub fn unput(&self, id: &str, added: &Added, replaced: &[Added]) -> Result<()> {
+        self.unput_all(id, &[(added, replaced)])
+    }
+
+    /// Takes back several puts, the latest first, as one change: where the copy
+    /// of one that is to be brought back is gone, nothing is changed.
+    pub fn unput_all(&self, id: &str, puts: &[(&Added, &[Added])]) -> Result<()> {
         let _editing = editing();
         self.change(id, |chosen| {
-            // Only the very file that was added: one put since stays.
-            chosen
-                .own
-                .retain(|one| (one.place, one.sha512) != (added.place, added.sha512));
-            for old in replaced {
-                put_among(chosen, old.clone());
+            let before = chosen.own.clone();
+            for (added, replaced) in puts.iter().rev() {
+                // Only the very file that was added: one put since stays.
+                chosen
+                    .own
+                    .retain(|one| (one.place, one.sha512) != (added.place, added.sha512));
+                for old in *replaced {
+                    put_among(chosen, old.clone());
+                }
+            }
+            let back = chosen.own.iter().filter(|one| !before.contains(one));
+            for one in back {
+                self.still_there(id, one)?;
             }
             Ok(())
         })
     }
 
     /// [`Self::take_out`] that can be taken back with [`Self::put_back`]: the copy
-    /// stays until something else is put in or set aside.
+    /// stays while the app runs.
     pub fn set_aside(&self, id: &str, place: Place, name: &str) -> Result<Added> {
         let _editing = editing();
-        self.sweep_copies(id);
+        self.sweep_left(id);
         self.change(id, |chosen| {
             let at = position(chosen, place, name)?;
             Ok(chosen.own.remove(at))
@@ -236,11 +249,7 @@ impl Friends {
     /// Puts back what was set aside, unless the same thing was put in since.
     pub fn put_back(&self, id: &str, gone: Added) -> Result<()> {
         let _editing = editing();
-        if matches!(gone.from, AddedFrom::Host { .. })
-            && !self.copies(id).join(gone.sha512.hex()).is_file()
-        {
-            return Err(Error::NotContent);
-        }
+        self.still_there(id, &gone)?;
         self.change(id, |chosen| {
             put_among(chosen, gone);
             Ok(())
@@ -267,7 +276,28 @@ impl Friends {
         })
     }
 
-    /// Removes the copies that nothing added has: of what was set aside before.
+    /// Fails if the copy of one that is to be brought back is gone: it is not
+    /// noted as there when it cannot be sent.
+    fn still_there(&self, id: &str, added: &Added) -> Result<()> {
+        let copy = self.copies(id).join(added.sha512.hex());
+        match matches!(added.from, AddedFrom::Host { .. }) && !copy.is_file() {
+            true => Err(failed(&copy, ErrorKind::NotFound.into())),
+            false => Ok(()),
+        }
+    }
+
+    /// Removes what an earlier run left, at the first change of a run that keeps
+    /// copies. Not later: what was taken out since can be brought back, also
+    /// while more is put in.
+    fn sweep_left(&self, id: &str) {
+        static SWEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+        let mut swept = SWEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if swept.insert(self.copies(id)) {
+            self.sweep_copies(id);
+        }
+    }
+
+    /// Removes the copies that nothing added has.
     fn sweep_copies(&self, id: &str) {
         let _writing = writing();
         let (Ok(chosen), Ok(entries)) = (self.chosen(id), std::fs::read_dir(self.copies(id)))

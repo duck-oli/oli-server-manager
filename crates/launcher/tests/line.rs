@@ -274,6 +274,14 @@ fn an_old_launcher_is_to_be_updated() {
     old()
         .update(Update::Fetching("0.4.0".into()))
         .says(Big::Dead, "업데이트 받는 중", "", &[]);
+    // Fetched, it waits for the end of a game, and nothing turns meanwhile.
+    let fetched = || old().update(Update::Fetched("0.4.0".into()));
+    let ends = fetched();
+    ends.says(Big::Dead, "업데이트 받는 중", "", &[]);
+    assert_eq!(ends.line().mark, Mark::Turns);
+    let waits = fetched().playing("oak");
+    waits.says(Big::Dead, "게임이 끝나면 업데이트합니다", "", &[]);
+    assert_eq!(waits.line().mark, Mark::None);
     let failed = old().update(Update::Failed("0.4.0".into()));
     failed
         .says(Big::Dead, "업데이트를 받지 못했습니다", "", &["업데이트"])

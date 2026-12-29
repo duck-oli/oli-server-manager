@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -52,7 +52,7 @@ use crate::{
     loaders::LoaderVersion,
     logs::{self, Listen, Ran},
     own::{self, Change, Done, New},
-    paths::Paths,
+    paths::{APP_ID, Paths},
     play::{Play, Sizes, Wish},
     shown::{Base, Id, Own},
     start::{Ended, Running},
@@ -146,7 +146,8 @@ pub trait Hands: Send + Sync + 'static {
     fn keep_pack(&self, id: &Id, pack: &Pack);
     /// The list as it was kept last.
     async fn kept_pack(&self, id: &Id) -> Option<Pack>;
-    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan>;
+    /// Stopped by `cancel` only while it waits for the turn of the folder.
+    async fn plan(&self, site: &Site, pack: &Pack, cancel: &CancellationToken) -> Result<Plan>;
     async fn fit(
         &self,
         site: &Site,
@@ -186,6 +187,13 @@ pub trait Hands: Send + Sync + 'static {
     ) -> Result<Set>;
     /// The address of the server if it answers, else a door on this PC.
     async fn way(&self, id: &Id, server: &ServerCard) -> Result<Way, NetError>;
+    /// Sets the settings of a game that is about to be started, for who has the turn of
+    /// its folder: see [`fit::before_start`].
+    async fn before_start(&self, _: &Site, _: &ServerCard, _: &Pack, _: &fit::Turn) {}
+    /// Takes from the store what nothing uses, see [`fit::tidy`].
+    async fn tidy(&self, _: fit::Had, _: Box<dyn Fn() -> bool + Send>) {}
+    /// Takes what was changed in a game that has ended.
+    async fn game_ended(&self) {}
     /// Starts the game, and has it go to this address.
     async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>>;
     /// The game that was started before the launcher was, and the folder it runs in.
@@ -258,12 +266,13 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 impl Real {
     pub fn new(account: Arc<Account>, friends: Friends, paths: &Paths) -> Result<Real> {
-        let http = Arc::new(Http::new(&paths.core())?);
+        // All that is fetched is asked for by the launcher's own name.
+        let http = Arc::new(Http::named(&paths.core(), APP_ID)?);
         own::drop_kept(&paths.state);
         Ok(Real {
             account,
             friends,
-            play: Arc::new(Play::new(paths)?),
+            play: Arc::new(Play::new(paths, http.clone())?),
             modrinth: Arc::new(Modrinth::new(http.clone())),
             icons: Arc::default(),
             http,
@@ -369,19 +378,22 @@ pub fn overlap(one: &Path, other: &Path) -> bool {
 
 /// Whether a folder is the other or in it.
 pub(crate) fn is_in(one: &Path, other: &Path) -> bool {
-    let names = |path: &Path| -> Vec<String> {
-        // Of one that is not there yet that counts which it comes into.
-        let whole = path.ancestors().find_map(|there| {
-            let rest = path.strip_prefix(there).ok()?;
-            Some(there.canonicalize().ok()?.join(rest))
-        });
-        let whole = whole.unwrap_or_else(|| path.to_path_buf());
-        let names = whole.components().map(|name| name.as_os_str());
-        let names = names.map(|name| mcsm_link::folded_name(&name.to_string_lossy()));
-        names.collect()
-    };
     let (one, other) = (names(one), names(other));
     !other.is_empty() && one.starts_with(&other)
+}
+
+/// The names that lead to a folder, by which it is told however it is written. Waits for
+/// the disk.
+fn names(path: &Path) -> Vec<String> {
+    // Of one that is not there yet that counts which it comes into.
+    let whole = path.ancestors().find_map(|there| {
+        let rest = path.strip_prefix(there).ok()?;
+        Some(there.canonicalize().ok()?.join(rest))
+    });
+    let whole = whole.unwrap_or_else(|| path.to_path_buf());
+    let names = whole.components().map(|name| name.as_os_str());
+    let names = names.map(|name| mcsm_link::folded_name(&name.to_string_lossy()));
+    names.collect()
 }
 
 /// Two folders of this PC, as Windows compares names.
@@ -526,8 +538,8 @@ impl Hands for Real {
         blocking(read).await?
     }
 
-    async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan> {
-        fit::plan(&self.own_game(site).await?, pack).await
+    async fn plan(&self, site: &Site, pack: &Pack, cancel: &CancellationToken) -> Result<Plan> {
+        fit::plan(&self.own_game(site).await?, pack, cancel).await
     }
 
     async fn fit(
@@ -615,6 +627,31 @@ impl Hands for Real {
             taken: carried.taken().first().map(|taken| taken.by.clone()),
             door: Some(Box::new(Mutex::new(carried))),
         })
+    }
+
+    async fn before_start(&self, site: &Site, server: &ServerCard, pack: &Pack, turn: &fit::Turn) {
+        // Without the game of the server nothing is to be set, and it is told at its start.
+        let Ok(game) = self.game(site) else {
+            return;
+        };
+        let loader = server.loader.as_ref().map(|loader| loader.kind);
+        fit::before_start(&game, turn, pack, &server.game, loader).await;
+    }
+
+    async fn tidy(&self, had: fit::Had, busy: Box<dyn Fn() -> bool + Send>) {
+        let play = self.play.clone();
+        // Also a game that the work does not know of yet.
+        let busy = move || busy() || play.running().is_some();
+        fit::tidy(&self.paths, had, busy, SystemTime::now()).await;
+    }
+
+    async fn game_ended(&self) {
+        let play = self.play.clone();
+        let runs = move |folder: &Path| {
+            play.running()
+                .is_some_and(|game| same(game.folder(), folder))
+        };
+        fit::after_games(&self.paths.state, runs).await;
     }
 
     async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
@@ -757,6 +794,7 @@ impl Hands for Real {
 
     async fn can_hold(&self, folder: &Path) -> Moved {
         let (folder, minecraft) = (folder.to_path_buf(), self.minecraft.clone());
+        let (root, games) = (self.paths.root.clone(), self.paths.games.clone());
         let can = move || {
             // A whole drive is no folder that could be sent to the Recycle Bin.
             let is_one = folder.is_absolute()
@@ -767,6 +805,13 @@ impl Hands for Real {
             }
             if minecraft.is_some_and(|theirs| is_in(&folder, &theirs)) {
                 return Moved::Closed;
+            }
+            // In the launcher's own folder only what is under `games` is for games:
+            // its removal takes the rest.
+            let (at, games) = (names(&folder), names(&games));
+            if at.starts_with(&names(&root)) && !(at.starts_with(&games) && at.len() > games.len())
+            {
+                return Moved::No;
             }
             match std::fs::read_dir(&folder).map(|mut found| found.next().is_none()) {
                 Ok(false) => Moved::No,

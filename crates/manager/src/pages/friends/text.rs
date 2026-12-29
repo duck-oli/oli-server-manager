@@ -1,6 +1,6 @@
 //! The words of the page of the launcher, and what each line of its list says.
 
-use mcsm_core::friends::{Added, AddedFrom};
+use mcsm_core::friends::{Added, AddedFrom, NotSent, Unsent};
 use mcsm_link::{File, Modpack, Place, Source};
 use mcsm_ui::bar::format_file_size;
 
@@ -46,6 +46,14 @@ pub(super) enum Came {
 }
 
 impl Came {
+    fn of(from: &Source) -> Came {
+        match from {
+            Source::Host => Came::Pc,
+            Source::Modrinth { project, .. } => Came::Modrinth(project.clone()),
+            Source::Web { .. } => Came::Web,
+        }
+    }
+
     fn words(&self) -> &'static str {
         match self {
             Came::Pc => FROM_PC,
@@ -67,6 +75,8 @@ pub(super) struct Row {
     next_start: bool,
     /// For what is for friends only: whether their game may not be without it.
     pub(super) own: Option<bool>,
+    /// Why one that was chosen is not sent.
+    pub(super) unsent: Option<NotSent>,
 }
 
 impl Row {
@@ -74,7 +84,14 @@ impl Row {
     pub(super) fn under(&self) -> String {
         let mut said = Vec::new();
         said.extend(self.number.clone());
-        said.push(self.from.words().to_string());
+        said.push(match self.unsent {
+            Some(NotSent::OnServer) => "서버에 이미 있습니다".to_string(),
+            Some(NotSent::Gone) => "파일이 없습니다".to_string(),
+            Some(NotSent::NameTaken) => "같은 이름의 파일이 서버에 있습니다".to_string(),
+            Some(NotSent::TooLarge) => "너무 커서 보내지 못합니다".to_string(),
+            Some(NotSent::TooMany) => "파일이 너무 많아 보내지 못합니다".to_string(),
+            None => self.from.words().to_string(),
+        });
         if self.next_start {
             said.push("다음에 켤 때 바뀜".to_string());
         }
@@ -82,11 +99,7 @@ impl Row {
     }
 
     fn server(title: &str, name: &str, number: &Option<String>, from: &Source, next: bool) -> Row {
-        let from = match from {
-            Source::Host => Came::Pc,
-            Source::Modrinth { project, .. } => Came::Modrinth(project.clone()),
-            Source::Web { .. } => Came::Web,
-        };
+        let from = Came::of(from);
         Row {
             name: name.to_string(),
             title: title.to_string(),
@@ -94,14 +107,18 @@ impl Row {
             from,
             next_start: next,
             own: None,
+            unsent: None,
         }
     }
 
-    fn own(one: &Added) -> Row {
-        let from = match &one.from {
-            AddedFrom::Host { .. } => Came::Pc,
-            AddedFrom::Modrinth { project, .. } => Came::Modrinth(project.clone()),
-            AddedFrom::Web { .. } => Came::Web,
+    /// `sent` is the file on the list that is this one, `unsent` why there is
+    /// none.
+    fn own(one: &Added, sent: Option<&File>, unsent: Option<NotSent>) -> Row {
+        let from = match (sent, &one.from) {
+            (Some(file), _) => Came::of(&file.from),
+            (None, AddedFrom::Host { .. }) => Came::Pc,
+            (None, AddedFrom::Modrinth { project, .. }) => Came::Modrinth(project.clone()),
+            (None, AddedFrom::Web { .. }) => Came::Web,
         };
         Row {
             name: one.name.clone(),
@@ -110,19 +127,30 @@ impl Row {
             from,
             next_start: false,
             own: Some(one.must),
+            unsent,
         }
     }
 }
 
+/// Why a file that was chosen is not on the list.
+fn why_not(sent: &Sent, one: &Added) -> Option<NotSent> {
+    let is = |other: &&Unsent| other.place == one.place && other.name == one.name;
+    sent.unsent.iter().find(is).map(|other| other.why)
+}
+
 /// The lines of a tab: what comes with the server, then what is for friends only.
 pub(super) fn rows(choices: &Choices, sent: &Sent, place: Place) -> (Vec<Row>, Vec<Row>) {
-    let own: Vec<&Added> = choices
+    let own: Vec<(&Added, Option<NotSent>)> = choices
         .own
         .iter()
         .filter(|one| one.place == place)
+        .map(|one| (one, why_not(sent, one)))
         .collect();
-    let of_server =
-        |file: &&File| file.place == place && !own.iter().any(|one| one.sha512.0 == file.sha512);
+    // A file of the list that is one of those chosen stands among them.
+    let chosen = |file: &File| {
+        own.iter()
+            .any(|(one, why)| why.is_none() && one.sha512.0 == file.sha512)
+    };
     let pack = &sent.pack;
     // The modpack comes first, which is where most of the mods are.
     let modpack = pack.modpack.iter().filter(|_| place == Place::Mod);
@@ -130,18 +158,27 @@ pub(super) fn rows(choices: &Choices, sent: &Sent, place: Place) -> (Vec<Row>, V
         let title = &pack.title;
         Row::server(title, title, &pack.number, &pack.from, false)
     });
-    let files = pack.files.iter().filter(of_server).map(|file| {
+    let files = pack.files.iter();
+    let files = files.filter(|file| file.place == place && !chosen(file));
+    let files = files.map(|file| {
         let next = place == Place::Mod && sent.next_start.contains(&file.name.to_lowercase());
         Row::server(&file.title, &file.name, &file.number, &file.from, next)
     });
     let server = modpack.chain(files).collect();
-    (server, own.into_iter().map(Row::own).collect())
+    let own = own.into_iter().map(|(one, why)| {
+        let listed = |file: &&File| file.place == place && file.sha512 == one.sha512.0;
+        let file = why.is_none().then(|| pack.files.iter().find(listed));
+        Row::own(one, file.flatten(), why)
+    });
+    (server, own.collect())
 }
 
-/// What the tab counts.
-pub(super) fn count(choices: &Choices, sent: &Sent, place: Place) -> usize {
-    let (server, own) = rows(choices, sent, place);
-    server.len() + own.len()
+/// What the tab counts: what is sent.
+pub(super) fn count(sent: &Sent, place: Place) -> usize {
+    let pack = &sent.pack;
+    let files = pack.files.iter().filter(|file| file.place == place);
+    let modpack = place == Place::Mod && pack.modpack.is_some();
+    files.count() + usize::from(modpack)
 }
 
 /// The two ends of the line below the list: what a friend gets now, and how much
@@ -203,6 +240,7 @@ mod tests {
         Sent {
             pack,
             next_start: HashSet::new(),
+            unsent: Vec::new(),
         }
     }
 

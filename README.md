@@ -27,7 +27,7 @@
 - **서버 만들기:** Vanilla, Paper, Purpur, Spigot, Fabric, Quilt, Forge, NeoForge, Arclight. 맞는 Java도 함께 받습니다. Spigot은 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다.
 - **서버 불러오기:** 쓰던 서버 폴더를 옮기지 않고 그 자리에서 씁니다.
 - **현황:** 켜기, 끄기, 다시 시작, 콘솔과 명령어, 접속자, 같은 공유기 안에서 쓰는 접속 주소.
-- **성능:** 서버가 쓰는 CPU, 메모리, 네트워크의 최근 10분과 서버 폴더 크기.
+- **성능:** 서버가 쓰는 CPU, 메모리, 네트워크의 최근 기록과 서버 폴더 크기.
 - **파일:** 서버 폴더를 보고 고칩니다. 지운 파일은 휴지통으로 가고, 휴지통을 쓸 수 없는 드라이브에서는 완전히 지울지 먼저 묻습니다.
 - **설정:** `server.properties`와 서버 종류마다 있는 설정 파일. 모드와 플러그인이 만든 설정 파일은 파일 화면에서 엽니다.
 
@@ -208,10 +208,16 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 | 서버 주인의 PC | 서버 목록, 콘텐츠 목록과 파일, 게임과 음성 접속. 마인크래프트 닉네임과 UUID를 보냅니다 |
 | iroh의 찾기 서비스와 중계 (`dns.iroh.link`, `*.relay.n0.iroh.link`) | 서버 주인의 PC를 찾고, 바로 이어지지 않으면 암호화된 내용을 중계합니다. 중계와 찾기 서비스는 내 IP 주소를 볼 수 있습니다 |
 | Microsoft, Xbox, Minecraft (`login.microsoftonline.com`, `user.auth.xboxlive.com`, `xsts.auth.xboxlive.com`, `api.minecraftservices.com`) | 로그인. 비밀번호는 브라우저의 Microsoft 화면에만 넣습니다 |
-| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `libraries.minecraft.net`, `resources.download.minecraft.net`), Adoptium | 게임 파일과 Java |
-| Fabric, Quilt, Forge, NeoForge | 모드 로더 |
+| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `launcher.mojang.com`, `libraries.minecraft.net`, `resources.download.minecraft.net`) | 버전 목록, 게임 파일, Java |
+| Adoptium (`api.adoptium.net`, `github.com`) | Mojang에 맞는 Java가 없을 때 그 Java |
+| Fabric (`meta.fabricmc.net`, `maven.fabricmc.net`), Quilt (`meta.quiltmc.org`, `maven.quiltmc.org`) | 모드 로더 |
+| Forge (`files.minecraftforge.net`, `maven.minecraftforge.net`), NeoForge (`maven.neoforged.net`) | 모드 로더 |
 | Modrinth (`api.modrinth.com`, `cdn.modrinth.com`) | 모드, 리소스팩, 셰이더 |
+| GitHub (`github.com`) | 런처의 새 버전 |
 
+- 설치 파일로 설치한 런처는 켤 때와 하루에 한 번 새 버전을 확인하고, [업데이트]를 눌러야 받습니다. 이 요청에는 앱 이름과 버전(`oli-launcher/1.0.0`)만 적습니다. 받은 버전은 만든 사람의 서명이 맞을 때만 씁니다. 런처가 켠 게임, 파일 맞추기, 로그인이 끝난 뒤에 바꾸고 다시 켜며, 새 버전이 켜지지 않으면 쓰던 버전으로 돌아옵니다.
+- CurseForge에는 런처도 아무것도 묻지 않습니다. [CurseForge 열기]를 누르면 기본 브라우저로 그 페이지를 열고, 30분 동안 다운로드 폴더에 그 파일이 생기는지 봅니다.
+- Forge와 NeoForge의 설치 프로그램과 게임은 각자 만든 곳의 프로그램이라, 다른 곳에 연결할 수 있습니다.
 - 직접 연결하면 서버 주인과 친구는 서로의 인터넷 주소를 알게 됩니다.
 - 초대 링크의 웹 페이지(`docs/pages/join`, 아직 올리지 않음)는 스스로 아무것도 요청하거나 저장하지 않습니다. 링크의 `#` 뒤는 웹 서버로 가지 않습니다. [받기]를 누르면 GitHub에서 설치 파일을 받습니다.
 
@@ -226,11 +232,9 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 | 네트워크를 재는 Java 도구 `net-agent.jar` | 이 앱의 것. 소스는 [crates/core/agent](crates/core/agent). 다른 라이브러리는 들어 있지 않습니다 | |
 | 화면을 그리는 `gpui-kit` 1.1.0 | Apache License 2.0 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 | 그 밖의 Rust 라이브러리와 Rust 표준 라이브러리 | 저마다 다름 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
-| 런처가 서버 주인의 PC와 잇는 `iroh` 1.7.0 | MIT 또는 Apache License 2.0 | 아직 없음 |
+| 구동기와 런처를 잇는 `iroh` 1.7.0 | MIT 또는 Apache License 2.0 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
-런처에만 든 라이브러리(`iroh`와 그것이 쓰는 것)의 이름과 라이선스 글은 아직 `THIRD-PARTY-NOTICES.txt`에 없습니다. 런처를 공개하기 전에 넣습니다.
-
-`THIRD-PARTY-NOTICES.txt`에는 구동기에 들어간 글꼴, 아이콘, 라이브러리의 이름과 라이선스 글이 모두 있습니다. 앱 파일 안에도 들어 있어 앱 파일만 옮겨도 함께 갑니다. 구동기 설정의 [라이선스 보기]를 누르면 열립니다.
+`THIRD-PARTY-NOTICES.txt`에는 구동기와 런처에 들어간 글꼴, 아이콘, 라이브러리의 이름과 라이선스 글이 모두 있습니다. 두 앱 파일 안에도 들어 있어 앱 파일만 옮겨도 함께 갑니다. 구동기에서는 구동기 설정의 [라이선스 보기]를 누르면 열리고, 런처는 설치한 폴더에 같은 파일을 둡니다.
 
 라이브러리, 글꼴, 아이콘, Rust 버전을 바꾸면 Python 3으로 `python tools/third_party_notices.py`를 실행해 다시 만듭니다. 인터넷은 쓰지 않습니다. 라이브러리가 바뀌었는데 다시 만들지 않으면 테스트가 실패합니다. 라이선스 파일이 들어 있지 않은 라이브러리에는 그 라이브러리가 적어 둔 라이선스의 표준 글을 넣었습니다.
 

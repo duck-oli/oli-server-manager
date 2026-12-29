@@ -438,8 +438,8 @@ fn a_write_of_app_settings_that_fails_puts_the_control_back(cx: &mut TestAppCont
 fn how_often_the_readings_come_is_chosen_in_the_app_settings(cx: &mut TestAppContext) {
     let run = settings(cx);
     run.click(cx, "구동기 설정");
-    assert_eq!(run.backend.settings_now().look_pace, Pace::FiveSeconds);
-    assert!(run.checked(cx, "5초"));
+    assert_eq!(run.backend.settings_now().look_pace, Pace::Second);
+    assert!(run.checked(cx, "1초"));
     // The title and the choices say it all.
     assert!(!run.shows(cx, "짧게 하면"));
     for name in ["백그라운드에서 계속 실행", "서버도 함께 끄기"] {
@@ -469,10 +469,16 @@ fn how_often_the_readings_come_is_chosen_in_the_app_settings(cx: &mut TestAppCon
     );
     run.part(cx, "일반");
 
-    for (name, pace) in [("1초", Pace::Second), ("10초", Pace::TenSeconds)] {
+    for (name, pace) in [
+        ("0.5초", Pace::HalfSecond),
+        ("2초", Pace::TwoSeconds),
+        ("5초", Pace::FiveSeconds),
+        ("1초", Pace::Second),
+    ] {
         run.click(cx, name);
-        assert!(run.checked(cx, name));
-        assert!(!run.checked(cx, "5초"));
+        for other in ["0.5초", "1초", "2초", "5초"] {
+            assert_eq!(run.checked(cx, other), other == name, "{other}");
+        }
         assert_eq!(run.backend.settings_now().look_pace, pace);
     }
 }
@@ -485,7 +491,7 @@ fn a_pace_that_cannot_be_written_is_put_back(cx: &mut TestAppContext) {
         path: PathBuf::new(),
         source: std::io::ErrorKind::PermissionDenied.into(),
     });
-    run.click(cx, "1초");
+    run.click(cx, "0.5초");
 
     assert!(
         run.shows(cx, "설정을 저장하지 못했습니다"),
@@ -493,9 +499,9 @@ fn a_pace_that_cannot_be_written_is_put_back(cx: &mut TestAppContext) {
         run.names(cx)
     );
     run.answer(cx, "닫기");
-    assert!(run.checked(cx, "5초"));
-    assert!(!run.checked(cx, "1초"));
-    assert_eq!(run.backend.settings_now().look_pace, Pace::FiveSeconds);
+    assert!(run.checked(cx, "1초"));
+    assert!(!run.checked(cx, "0.5초"));
+    assert_eq!(run.backend.settings_now().look_pace, Pace::Second);
 }
 
 #[gpui_kit::test]
@@ -1581,4 +1587,27 @@ fn a_long_path_is_one_line_and_whole_under_the_mouse(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
+}
+
+#[gpui_kit::test]
+fn another_part_of_the_app_settings_comes_up_into_its_place(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(stopped_demo()));
+    let top = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find("app-settings-page").bounds().top()
+        })
+    };
+    let still = top(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(top(cx), still, "what is there does not move");
+    for part in ["백업", "정보", "일반"] {
+        run.part(cx, part);
+        assert_eq!(top(cx), still + mcsm_ui::tokens::size::ARRIVE, "{part}");
+        cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+        assert_eq!(top(cx), still, "{part}");
+    }
+    // Without the animations of Windows it is in its place at once.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    run.part(cx, "서버");
+    assert_eq!(top(cx), still);
 }

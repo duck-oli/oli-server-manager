@@ -83,6 +83,8 @@ const TOLD: Duration = Duration::from_millis(100);
 const RATE: Duration = Duration::from_secs(3);
 /// How long what is stopped at the end is waited for.
 const END: Duration = Duration::from_secs(2);
+/// The longest the end of the launcher waits for what is still written.
+const WRITTEN: Duration = Duration::from_secs(60);
 const NOTICES: usize = 8;
 const LATER: &str = "다음 플레이부터 적용됩니다";
 const NOT_PUT: &str = "넣지 못했습니다";
@@ -164,6 +166,16 @@ struct State {
 /// its list.
 type Listed = (u64, ServerCard, Arc<Pack>);
 
+/// Held while something is written that must not be cut off: the launcher neither
+/// exchanges itself nor ends under it.
+struct Writing(Arc<Inner>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.change(|shown| shown.writes -= 1);
+    }
+}
+
 struct Job {
     number: u64,
     id: Id,
@@ -239,6 +251,7 @@ impl Work {
         inner.merge(&now);
         inner.goes_on(|inner| async move { inner.forget_the_taken_out().await });
         inner.find_running();
+        inner.goes_on(|inner| async move { inner.tidy_the_store().await });
         inner.goes_on(|inner| async move {
             while list.changed().await.is_ok() {
                 let now = list.borrow_and_update().clone();
@@ -273,6 +286,8 @@ impl Work {
         if let Some(task) = task {
             let _ = timeout(END, task).await;
         }
+        let mut shown = self.0.shown.subscribe();
+        let _ = timeout(WRITTEN, shown.wait_for(|shown| shown.writes == 0)).await;
         let inner = self.0.clone();
         let _ = tokio::task::spawn_blocking(move || inner.save_now()).await;
     }
@@ -314,6 +329,23 @@ impl Inner {
             own: lock(&self.choices).of(id),
             others: self.folders_of_others(id),
         }
+    }
+
+    fn writing(self: &Arc<Self>) -> Writing {
+        self.change(|shown| shown.writes += 1);
+        Writing(self.clone())
+    }
+
+    /// Work that goes to its end, whether or not it is still waited for.
+    fn to_its_end<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> JoinHandle<T> {
+        let writing = self.writing();
+        self.handle.spawn(async move {
+            let _writing = writing;
+            work.await
+        })
     }
 
     // What the friend chose.
@@ -771,7 +803,8 @@ impl Inner {
             },
         };
         let site = self.site(id);
-        let plan = self.hands.plan(&site, &pack).await;
+        // It is dropped with the launcher, also while it waits.
+        let plan = self.hands.plan(&site, &pack, &self.stop).await;
         let is_planned = plan.is_ok();
         let is_taken = matches!(plan, Err(Error::FolderTaken));
         let mut asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
@@ -893,12 +926,16 @@ impl Inner {
         });
         let before = state.task.take();
         let inner = self.clone();
+        // One that is stopped may write on for a while.
+        let writing = self.writing();
         state.task = Some(self.handle.spawn(async move {
             // What was stopped may still be on its way to its end.
             if let Some(before) = before {
                 let _ = before.await;
             }
             let ended = inner.work(&then, number, &cancel).await;
+            // Before what it came to is shown, which says what goes on then.
+            drop(writing);
             inner.end(then, number, ended);
         }));
     }
@@ -1018,7 +1055,14 @@ impl Inner {
             id, plays, agreed, ..
         } = then;
         let (link, card, pack) = listed;
-        let plan = or_stop(cancel, self.hands.plan(site, pack)).await?;
+        // It may set records right, which goes on though nobody waits for it any more.
+        let plan = {
+            let (hands, site, pack) = (self.hands.clone(), site.clone(), pack.clone());
+            let cancel = cancel.clone();
+            self.to_its_end(async move { hands.plan(&site, &pack, &cancel).await })
+        };
+        let plan = or_stop(cancel, plan).await?;
+        let plan = plan.map_err(|_| Stop::Failed(Failed::Files))?;
         let plan = plan.map_err(|error| why(&error, Bytes::default()))?;
         let now = Consent {
             id: id.clone(),
@@ -1162,6 +1206,8 @@ impl Inner {
         if !self.starts(number, way.door.is_some()) {
             return Err(Stop::Cancelled);
         }
+        let (_, _, pack) = listed;
+        self.hands.before_start(site, &now, pack, &turn).await;
         let game = self.hands.go(set, way.address, &session).await;
         let game = game.map_err(|error| why(&error, Bytes::default()))?;
         drop(turn);
@@ -1411,6 +1457,7 @@ impl Inner {
                 }
                 if let Some(ended) = ended {
                     drop(door);
+                    inner.hands.game_ended().await;
                     inner.game_over(playing.id, ended, ran);
                     return;
                 }
@@ -1627,7 +1674,8 @@ impl Inner {
             number
         };
         let id = id.clone();
-        self.goes_on(|inner| async move {
+        let inner = self.clone();
+        self.to_its_end(async move {
             let site = inner.site(&id);
             match inner.hands.take(&site, &pack, &file).await {
                 Ok(true) => {
@@ -1702,6 +1750,33 @@ impl Inner {
                 self.change(|shown| shown.of.retain(|id, _| id.host != host));
             }
         }
+    }
+
+    /// Once at the start: what no server of the friend's has any more goes from the
+    /// store, but nothing while a game is started or there.
+    async fn tidy_the_store(self: &Arc<Self>) {
+        let managers = self.backend.managers().borrow().clone();
+        let had = {
+            let choices = lock(&self.choices);
+            let kept = managers.iter().flat_map(ids);
+            let kept = kept.filter(|id| !choices.of(id).hidden);
+            let folders = choices.folders();
+            fit::Had {
+                kept: kept.map(|id| (id.host, id.server)).collect(),
+                folders: folders
+                    .map(|(id, folder)| (id.host, id.server.clone(), folder.clone()))
+                    .collect(),
+            }
+        };
+        let inner = self.clone();
+        let busy = move || {
+            let starts = lock(&inner.state)
+                .job
+                .as_ref()
+                .is_some_and(|job| job.starts);
+            starts || inner.shown.borrow().playing.is_some()
+        };
+        self.hands.tidy(had, Box::new(busy)).await;
     }
 
     /// The folders of the games of all other servers, also of those that are out of the

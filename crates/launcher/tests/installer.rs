@@ -3,7 +3,19 @@
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use mcsm_launcher::paths::{APP_ID, Paths};
+use mcsm_core::update::Places;
+use mcsm_launcher::{
+    choices::{Choices, FOLDERS},
+    paths::{APP_ID, Paths},
+    shown::{Id, Own},
+};
+
+fn id(server: &str) -> Id {
+    Id {
+        host: [1; 32],
+        server: server.into(),
+    }
+}
 
 fn script() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/launcher.iss");
@@ -75,8 +87,8 @@ fn what_was_chosen_and_is_still_there_is_said_once_at_the_end() {
     assert_eq!(code[said - 1], "if Left then");
     let last = code.iter().rposition(|line| line.contains(" then Gone('"));
     assert!(last.unwrap() < said);
-    // Whatever of a chosen folder is still there counts.
-    let check = "if FileExists(Path) or DirExists(Path) then";
+    // Whatever of a chosen folder is still there counts, but what is kept for a game.
+    let check = "if (FileExists(Path) or DirExists(Path)) and not HoldsSaved(Path) then";
     let at = code.iter().position(|line| *line == check).unwrap();
     assert_eq!(code[at + 1], "Left := True;");
 }
@@ -170,4 +182,92 @@ fn every_folder_of_the_launcher_goes_only_by_its_own_question() {
     }
     assert!(!code.contains(&"RemoveGames := True;"));
     assert!(!code.contains(&"RemoveRecords := True;"));
+}
+
+/// 게임 파일과 Java would take a game folder the friend set inside one of its folders.
+#[test]
+fn a_saved_game_folder_is_never_cleared() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    // As the launcher writes them.
+    let (folder, id) = (paths.cache.join("내 월드"), id("lab"));
+    fs::create_dir(&folder).unwrap();
+    let mut choices = Choices::open(&paths).unwrap();
+    let own = Own {
+        folder: Some(folder.clone()),
+        ..Own::default()
+    };
+    choices.set(&id, own);
+    choices.save().unwrap();
+    let list = paths.state.join(FOLDERS);
+    let listed = || fs::read_to_string(&list).unwrap();
+    // With the mark by which the installer knows UTF-8, one to a line.
+    let lines: Vec<String> = listed()
+        .strip_prefix('\u{feff}')
+        .expect("the mark")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        lines.contains(&folder.to_string_lossy().into_owned()),
+        "{lines:?}"
+    );
+    // One that was set before there was such a list is in it from the next start.
+    fs::remove_file(&list).unwrap();
+    Choices::open(&paths).unwrap();
+    assert!(listed().contains("내 월드"));
+    // What cannot be read does not empty it.
+    fs::write(paths.state.join("choices.json"), "no").unwrap();
+    Choices::open(&paths).unwrap();
+    assert!(listed().contains("내 월드"));
+    // And the removal reads it there, before it takes a folder.
+    let script = script();
+    let code = section(&script, "Code");
+    let read = format!(r"Data() + '\state\{FOLDERS}'");
+    assert!(code.iter().any(|line| line.contains(&read)), "{read}");
+    let at = |line: &str| {
+        let found = code.iter().position(|one| *one == line);
+        found.unwrap_or_else(|| panic!("{line}"))
+    };
+    assert!(at("if IsLink(Path) or IsSaved(Path) then") > at("procedure Clear(Path: String);"));
+    // Where there are choices and no list of them can be read, a game folder could be
+    // in any of the downloads: they stay, and that is said.
+    at(r"Result := not FileExists(Data() + '\state\choices.json');");
+    let asked = at("if not ReadSaved() and RemoveDownloads then");
+    let stays = [
+        "begin",
+        "RemoveDownloads := False;",
+        "Left := True;",
+        "end;",
+    ];
+    assert_eq!(code[asked + 1..asked + 5], stays);
+    assert!(asked < at("if RemoveDownloads then Gone('minecraft');"));
+}
+
+/// What an update leaves beside the exe would keep the program's folder.
+#[test]
+fn what_an_update_leaves_goes_with_the_launcher() {
+    let script = script();
+    let exe = script
+        .lines()
+        .find_map(|line| line.strip_prefix("#define ExeName "))
+        .unwrap()
+        .trim_matches('"');
+    let gone = section(&script, "UninstallDelete");
+    for left in Places::of(Path::new(exe)).leftovers() {
+        let line = format!(
+            r#"Type: files; Name: "{{app}}\{{#ExeName}}{}""#,
+            left.to_str().unwrap().strip_prefix(exe).unwrap()
+        );
+        assert!(gone.contains(&line.as_str()), "{line} not in {gone:#?}");
+    }
+}
+
+/// The licenses of what is in the exe go where it goes.
+#[test]
+fn setup_puts_the_licenses_beside_the_launcher() {
+    let script = script();
+    let line = r#"Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion"#;
+    assert!(section(&script, "Files").contains(&line));
 }

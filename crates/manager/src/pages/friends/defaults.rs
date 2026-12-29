@@ -5,16 +5,19 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Subscription, Task, Window, component::input::InputEvent, div,
-    prelude::FluentBuilder as _,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, component::input::InputEvent, div, prelude::FluentBuilder as _,
 };
-use mcsm_core::{friends::Defaults, model::ServerKind};
+use mcsm_core::{
+    friends::{Defaults, options_not_sent},
+    model::ServerKind,
+};
 use mcsm_link::{Loader, LoaderKind};
 use mcsm_ui::{
     InputState, SliderState, Surface, card,
     controls::SliderEvent,
-    select, slider, text_input,
+    reveal, select, slider, text_input, tip,
     tokens::{StyledText as _, color, size, text as style},
 };
 
@@ -37,10 +40,10 @@ pub(super) struct Card {
     set: (u32, u32),
     /// What is chosen now, ahead of what was last read while it is written.
     chosen: Option<Defaults>,
-    /// What waits to be written, by server, and whether something is being
-    /// written. What waits stays when another server is shown.
+    /// What waits to be written, by server, and what is being written, of
+    /// which server. Both stay when another server is shown.
     waiting: HashMap<String, Defaults>,
-    writing: bool,
+    writing: Option<(String, Defaults)>,
     /// The builds that were asked for, and the reading of them.
     asked: Option<(LoaderKind, String)>,
     reading: Option<Task<()>>,
@@ -74,7 +77,7 @@ impl Card {
             set: (0, MOST),
             chosen: None,
             waiting: HashMap::new(),
-            writing: false,
+            writing: None,
             asked: None,
             reading: None,
             _heard: [typed, moved],
@@ -110,21 +113,23 @@ fn loader_name(loader: LoaderKind) -> &'static str {
 }
 
 impl FriendsPage {
-    /// Puts what was read into the fields, but not over what is being typed or
-    /// written.
+    /// Puts what was read into the fields, or what is on its way to the disk for
+    /// this server, which is newer.
     pub(super) fn fill_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(choices) = self.choices() else {
             return;
         };
-        let (defaults, loader) = (choices.defaults.clone(), choices.loader.clone());
+        let (read, loader) = (choices.defaults.clone(), choices.loader.clone());
+        let Some(server) = &self.server else {
+            return;
+        };
+        let writing = self.defaults.writing.as_ref();
+        let writing = writing.filter(|(of, _)| of == server).map(|(_, one)| one);
+        let ahead = self.defaults.waiting.get(server).or(writing);
+        let defaults = ahead.cloned().unwrap_or(read);
         let memory = defaults
             .memory_mb
             .or_else(|| self.sent().map(|sent| sent.pack.memory_mb));
-        let server = self.server.as_ref();
-        let waits = server.is_some_and(|id| self.defaults.waiting.contains_key(id));
-        if self.defaults.writing || waits {
-            return;
-        }
         self.defaults.chosen = Some(defaults.clone());
         let card = &mut self.defaults;
         if card.jvm.read(cx).value() != defaults.jvm.as_str() {
@@ -207,7 +212,7 @@ impl FriendsPage {
     /// Writes what waits, unless something is being written: that is followed by
     /// it.
     fn write_defaults(&mut self, cx: &mut Context<Self>) {
-        if self.defaults.writing {
+        if self.defaults.writing.is_some() {
             return;
         }
         let Some(server) = self.defaults.waiting.keys().next().cloned() else {
@@ -216,7 +221,7 @@ impl FriendsPage {
         let Some(defaults) = self.defaults.waiting.remove(&server) else {
             return;
         };
-        self.defaults.writing = true;
+        self.defaults.writing = Some((server.clone(), defaults.clone()));
         let made = self
             .model
             .read(cx)
@@ -225,7 +230,7 @@ impl FriendsPage {
         cx.spawn(async move |page, cx| {
             let made = made.await;
             let _ = page.update(cx, |page, cx| {
-                page.defaults.writing = false;
+                page.defaults.writing = None;
                 if let Err(error) = made {
                     tracing::warn!(kind = kind_of(&error), "cannot save the defaults");
                     let notice = explain(&error);
@@ -259,6 +264,29 @@ impl FriendsPage {
                 .child(div().flex_1().min_w_0().text(style::LABEL).child(name))
         };
         let memory = self.defaults.set.0;
+        let refused = options_not_sent(&chosen.jvm);
+        let refused =
+            (!refused.is_empty()).then(|| format!("보내지 않는 옵션: {}", refused.join(", ")));
+        // One line, cut at its end, and whole under the mouse.
+        let not_sent = reveal("friends-jvm-not-sent", refused, |words, _, _| {
+            let words = SharedString::from(words);
+            let whole = words.clone();
+            div()
+                .flex()
+                .justify_end()
+                .min_w_0()
+                .pb(size::CONTROL_GAP)
+                .text(style::CAPTION)
+                .text_color(color::WAIT)
+                .child(
+                    div()
+                        .id("friends-jvm-unsent-tip")
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(move |window, cx| tip(whole.clone(), window, cx))
+                        .child(line("friends-jvm-unsent", words)),
+                )
+        });
         card()
             .flex()
             .flex_col()
@@ -306,6 +334,7 @@ impl FriendsPage {
                     ),
                 ),
             )
+            .child(not_sent)
             .text_color(color::TEXT)
             .into_any_element()
     }

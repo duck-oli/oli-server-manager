@@ -20,7 +20,7 @@ use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, Element, ElementId, Entity,
     FocusHandle, Global, GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement,
     LayoutId, ParentElement as _, Pixels, Point, Position, RenderOnce, Rgba, SharedString, Style,
-    Styled, WeakFocusHandle, Window, anchored,
+    Styled, TestSupportExt as _, WeakFocusHandle, Window, anchored,
     base::{
         Easing, ElementExt as _, TOP_PRIORITY, Transition, TransitionState,
         motion::Interpolate as _, transition,
@@ -344,6 +344,8 @@ pub struct Reveal<T: Clone + 'static> {
     /// Whether it is seen going.
     closes: bool,
     came_by_itself: bool,
+    born: bool,
+    measured: bool,
 }
 
 /// A part of a column that is there because of a choice, or not: its height
@@ -366,6 +368,8 @@ pub fn reveal<T: Clone + 'static, E: IntoElement>(
         gap: Pixels::ZERO,
         closes: true,
         came_by_itself: false,
+        born: false,
+        measured: false,
     }
 }
 
@@ -388,6 +392,20 @@ impl<T: Clone + 'static> Reveal<T> {
         self
     }
 
+    /// What it shows was not there when the column was drawn last, though this
+    /// part of it was not drawn yet either: it opens as one that was.
+    pub fn born(mut self, born: bool) -> Self {
+        self.born = born;
+        self
+    }
+
+    /// Lets a test find the part by its id, to measure how far it is open.
+    /// Not where something in it has the same id.
+    pub fn measured(mut self) -> Self {
+        self.measured = true;
+        self
+    }
+
     /// Nothing opened it, so a focus in it is lost when it goes: for a page that
     /// says itself where such a focus is to go.
     pub fn came_by_itself(mut self) -> Self {
@@ -399,6 +417,19 @@ impl<T: Clone + 'static> Reveal<T> {
 impl<T: Clone + 'static> RenderOnce for Reveal<T> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let open = self.shown.is_some();
+        let new = Cell::new(false);
+        let kept = window.use_keyed_state((self.id.clone(), "kept"), cx, |_, cx| {
+            new.set(true);
+            Kept {
+                last: None,
+                height: Rc::default(),
+                keys: Keys::new(cx),
+            }
+        });
+        if new.get() && self.born {
+            // From nothing, from where it goes on in this frame.
+            coming_or_going(self.id.clone(), false, window, cx);
+        }
         let part = if open || self.closes {
             coming_or_going(self.id.clone(), open, window, cx)
         } else {
@@ -406,11 +437,6 @@ impl<T: Clone + 'static> RenderOnce for Reveal<T> {
             let at_once = Transition::new(Duration::ZERO);
             transition((self.id.clone(), "coming"), 0., at_once, window, cx)
         };
-        let kept = window.use_keyed_state((self.id.clone(), "kept"), cx, |_, cx| Kept {
-            last: None,
-            height: Rc::default(),
-            keys: Keys::new(cx),
-        });
         let gone = !open && (part <= 0. || !self.closes);
         let (last, height, keys) = kept.update(cx, |kept, cx| {
             kept.keys.follow(open, window, cx);
@@ -449,7 +475,7 @@ impl<T: Clone + 'static> RenderOnce for Reveal<T> {
             })
             .child(content);
         // Columns, so that the margins of what is in them stay theirs.
-        let part = div()
+        let column = div()
             .id(self.id)
             .flex()
             .flex_col()
@@ -461,7 +487,10 @@ impl<T: Clone + 'static> RenderOnce for Reveal<T> {
             })
             .child(inside);
         Part {
-            child: part.into_any_element(),
+            child: match self.measured {
+                true => column.test_support().into_any_element(),
+                false => column.into_any_element(),
+            },
             cut: !still,
             untouched: !open,
             part: keys,

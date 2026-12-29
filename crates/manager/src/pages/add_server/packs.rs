@@ -25,8 +25,8 @@ use mcsm_ui::{
 };
 
 use super::{
-    AddServerPage, LOADERS, NO_PICKER, caption, description, first_line, label, loader_choice,
-    mode_row, narrow, of_chips, progress, row_of, supports_forge, value, warning, wide_label,
+    AddServerPage, LOADERS, NO_PICKER, caption, cell, column, description, filled, first_line,
+    kind_columns, loader_choice, mode_row, pair, progress, spread, supports_forge, value, warning,
 };
 use crate::{
     app::{Look, Narrow, PackForm, Page, WAITS, Wanted, kinds_for, numbers},
@@ -446,11 +446,13 @@ impl AddServerPage {
 
     fn finding_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let failed = progress::failed_note(self, cx);
-        let arrived = self.arrived;
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
         let curseforge = view.curseforge;
+        // What is below the head comes up also when the other source is chosen.
+        let source = arriving("pack-source", curseforge, window, cx);
+        let arrived = self.arrived.min(source);
         let body = match view.web.as_ref().filter(|_| curseforge) {
             Some((web, _)) => div()
                 .flex()
@@ -681,6 +683,14 @@ impl AddServerPage {
             Look::Read(pack, _) if chosen.project().is_none() => pack.name.clone(),
             _ => chosen.title.clone(),
         };
+        // While there are no rows yet, or none to come, the card below says
+        // why; with them it is said beside the pack.
+        let has_rows = !chosen.versions.is_empty() || chosen.pack().is_some();
+        let (beside, within) = if has_rows {
+            (Some(said), None)
+        } else {
+            (None, Some(said))
+        };
         let head = card()
             .id("pack-head")
             .test_support()
@@ -704,33 +714,45 @@ impl AddServerPage {
                             .truncate()
                             .child(line("pack-title", title)),
                     )
-                    .child(said),
+                    .children(beside),
             );
 
         let can = read.request().is_some();
-        let rows = self.pack_rows(form, window, cx);
-        let has_rows = rows.is_some();
-        let came = arriving("pack-rows", has_rows, window, cx).min(arrived);
+        // The card stands from the start; its lines come into it.
+        let came = arriving("pack-rows", has_rows, window, cx);
+        let rows = self.pack_rows(form, came, window, cx);
         let read = form.read(cx);
         let Some(chosen) = read.chosen() else {
             return div().into_any_element();
         };
-        let rows = rows.map(|rows| {
-            let view = self.packs.as_ref().expect("made above");
-            let list = card()
-                .id("pack-form")
-                .test_support()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&view.scroll)
-                .flex()
-                .flex_col()
-                .px(size::FORM_PAD_X)
-                .py(size::FORM_PAD_Y)
-                .children(rows);
-            with_scrollbar(list, "pack-form-bar", &view.scroll, Pixels::ZERO)
-                .risen(came, size::ARRIVE)
-        });
+        let ground = card()
+            .id("pack-form")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .px(size::FORM_PAD_X)
+            .py(size::FORM_PAD_Y);
+        let below = match rows {
+            Some(rows) => {
+                let view = self.packs.as_ref().expect("made above");
+                let list = ground
+                    .overflow_y_scroll()
+                    .track_scroll(&view.scroll)
+                    .children(rows);
+                with_scrollbar(filled(list), "pack-form-bar", &view.scroll, Pixels::ZERO)
+                    .flex_1()
+                    .risen(arrived, size::ARRIVE)
+                    .into_any_element()
+            }
+            None => ground
+                .items_center()
+                .justify_center()
+                .children(within)
+                .risen(arrived, size::ARRIVE)
+                .into_any_element(),
+        };
         // Nothing can be made before the pack is read.
         let refused = read
             .refused()
@@ -796,14 +818,13 @@ impl AddServerPage {
             .child(back);
         div()
             .size_full()
-            .max_w(size::FORM_CARD)
             .min_h_0()
             .flex()
             .flex_col()
             .child(header)
             .child(failed)
             .child(head.risen(arrived, size::ARRIVE))
-            .children(rows)
+            .child(below)
             .children(make)
             .into_any_element()
     }
@@ -812,6 +833,7 @@ impl AddServerPage {
     fn pack_rows(
         &self,
         form: &Entity<PackForm>,
+        came: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<AnyElement>> {
@@ -826,7 +848,7 @@ impl AddServerPage {
         let version = (!chosen.versions.is_empty()).then(|| {
             let options = labels(&chosen.versions);
             let to = form.clone();
-            let control = narrow().child(
+            let control = column().child(
                 select(
                     "pack-version",
                     "모드팩 버전",
@@ -836,7 +858,7 @@ impl AddServerPage {
                 )
                 .on_select(move |ix, _, cx| to.update(cx, |form, cx| form.choose_version(ix, cx))),
             );
-            row_of(label("모드팩 버전", None), control)
+            cell("모드팩 버전", None, control)
         });
         if version.is_none() && pack.is_none() {
             return None;
@@ -844,12 +866,14 @@ impl AddServerPage {
         let own = pack
             .filter(|_| chosen.project().is_none())
             .and_then(|(pack, _)| pack.version.clone());
+        let has_version = !chosen.versions.is_empty() || own.is_some();
         let own = own.map(|version| {
             let shown = first_line().child(value("pack-version-of", version));
-            let control = narrow().child(shown);
-            row_of(label("모드팩 버전", None), control)
+            let control = column().child(shown);
+            cell("모드팩 버전", None, control)
         });
         let asked = pack.filter(|(_, asked)| *asked);
+        let has_kind = asked.is_some();
         let kind = asked.map(|(pack, _)| self.pack_kind_row(form, pack, cx));
         let has_loader = asked.is_some() && read.kind() == Some(ServerKind::Arclight);
         let loader = has_loader.then(|| {
@@ -861,7 +885,7 @@ impl AddServerPage {
             let loaders = loader_choice("pack-loader", selected, move |ix, cx| {
                 to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
             });
-            row_of(wide_label("모드 로더"), of_chips().child(loaders))
+            cell("모드 로더", None, column().child(loaders))
         });
         let game = asked.map(|_| {
             let games = read.games();
@@ -870,7 +894,7 @@ impl AddServerPage {
                 .and_then(|game| games.iter().position(|g| *g == game));
             let options: Vec<SharedString> = games.iter().cloned().map(Into::into).collect();
             let to = form.clone();
-            let control = narrow().child(
+            let control = column().child(
                 select("pack-kind-game", "버전", &options, selected, Surface::Card).on_select(
                     move |ix, _, cx| {
                         let game = games[ix].clone();
@@ -878,7 +902,7 @@ impl AddServerPage {
                     },
                 ),
             );
-            row_of(label("버전", None), control)
+            cell("버전", None, control)
         });
         let name = pack.map(|_| {
             let field = text_input(&view.name, "이름", Surface::Card);
@@ -886,15 +910,17 @@ impl AddServerPage {
                 Some(error) => field.invalid(error),
                 None => field,
             };
-            row_of(label("이름", None), narrow().child(field))
+            cell("이름", None, column().child(field))
         });
         let memory = pack.map(|_| {
             let total = read.memory_total();
-            let note =
-                total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
+            let note = total.map(|total| {
+                let said = format!("이 PC는 {}입니다", gigabytes(total));
+                caption("pc-memory", said).into_any_element()
+            });
             let control =
                 memory_control("메모리", view.memory.as_ref(), read.memory(), total, None);
-            row_of(label("메모리", note), control)
+            cell("메모리", note, control.w_full())
         });
         let row = |id, row| reveal_drawn(id, row).into_any_element();
         let (kind, game) = (row("pack-kind-row", kind), row("pack-game-row", game));
@@ -904,22 +930,42 @@ impl AddServerPage {
         let kind = of_pack("pack-kind", kind);
         let loader = of_pack("pack-loader-of", loader.into_any_element());
         let game = of_pack("pack-game", game);
-        let rows = [
-            row("pack-version-row", version),
-            row("pack-own-row", own),
-            kind,
-            loader,
-            game,
-            row("pack-name-row", name),
-            row("pack-memory-row", memory),
+        // What the pack is for stands over both columns. Below it, at the left
+        // its version, at the right the name. Under them the version of the
+        // game where that is asked and the memory, which else stands at the
+        // left, in the place of the version if the pack names none.
+        let version = div()
+            .child(row("pack-version-row", version))
+            .child(row("pack-own-row", own));
+        let name = div().child(row("pack-name-row", name));
+        let memory = div().child(row("pack-memory-row", memory));
+        let (first, second) = if has_kind {
+            (pair(version, name), Some(pair(div().child(game), memory)))
+        } else if has_version {
+            (pair(version, name), Some(pair(memory, div())))
+        } else {
+            (pair(memory.child(version), name), None)
+        };
+        let lines = [
+            (has_kind, kind),
+            (has_loader, loader),
+            (true, first.into_any_element()),
+            (
+                second.is_some(),
+                second.unwrap_or_else(div).into_any_element(),
+            ),
         ];
-        // Each in a place that knows when the keyboard is in it, as the rows of
-        // the other form are.
-        let rows = rows.into_iter().zip(&self.rows);
-        Some(
-            rows.map(|(row, focus)| div().track_focus(focus).child(row).into_any_element())
-                .collect(),
-        )
+        // Each in a place that knows when the keyboard is in it, with the room
+        // above it, as the lines of the other form are.
+        let mut rows = Vec::new();
+        let mut above = false;
+        for (at, ((there, line), focus)) in lines.into_iter().zip(&self.rows).enumerate() {
+            rows.push(spread(("pack-room", at), there && above).into_any_element());
+            let line = div().track_focus(focus).child(line);
+            rows.push(line.risen(came, size::ARRIVE).into_any_element());
+            above |= there;
+        }
+        Some(rows)
     }
 
     fn pack_kind_row(
@@ -937,14 +983,14 @@ impl AddServerPage {
         let selected = kind.and_then(|kind| kinds.iter().position(|k| *k == kind));
         let to = form.clone();
         let chips = choice_chips("pack-kinds", chips, selected)
-            .at_start()
+            .cells(kind_columns(kinds.len(), self.room))
             .name("종류");
-        let control = of_chips()
+        let control = column()
             .child(chips.on_select(move |ix, _, cx| {
                 to.update(cx, |form, cx| form.set_kind(kinds[ix], cx));
             }))
             .child(supports_forge("pack-forge", kind));
-        row_of(wide_label("종류"), control)
+        cell("종류", None, control)
     }
 
     /// The ways of adding a server, with `end` at the right of them.

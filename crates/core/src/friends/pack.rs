@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use super::{AddedFrom, Chosen, Friends, may_be_required, order};
+use super::{Added, AddedFrom, Chosen, Friends, may_be_required, order};
 use crate::content::facts::Facts;
 use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, written};
 use crate::files::handles::is_link;
@@ -45,6 +45,22 @@ const OPTIONAL: [&str; 3] = [
 ];
 /// What the recommended memory is held to, as the other side holds it.
 const MEMORY: (u32, u32) = (512, 65536);
+
+/// The options a friend's game is recommended: those of `jvm` that the other
+/// side takes, as many as it takes.
+fn options_sent(jvm: &str) -> impl Iterator<Item = &str> {
+    let allowed = jvm.split_whitespace().filter(|option| jvm_allowed(option));
+    allowed.take(MAX_OPTIONS)
+}
+
+/// The options of `jvm` that friends are not sent, in the order they stand.
+pub fn options_not_sent(jvm: &str) -> Vec<&str> {
+    let mut sent = options_sent(jvm).peekable();
+    let options = jvm.split_whitespace();
+    options
+        .filter(|option| sent.next_if(|one| one == option).is_none())
+        .collect()
+}
 
 /// The memory a friend's game is recommended with this many mods, in MiB, where
 /// the host chose none.
@@ -154,6 +170,31 @@ impl Missing {
     }
 }
 
+/// Why a file that was chosen for friends is not on their list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSent {
+    /// The server has it already, or what it would be twice in the game.
+    OnServer,
+    /// The copy that was kept is not there as it was added.
+    Gone,
+    /// Another file of the server has its name.
+    NameTaken,
+    /// It, or the list with it, is larger than may be sent.
+    TooLarge,
+    /// The list has as many files as one may.
+    TooMany,
+}
+
+/// A file that was chosen for friends and is not on their list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsent {
+    pub place: Place,
+    /// By which it is known among what was chosen.
+    pub name: String,
+    pub sha512: [u8; 64],
+    pub why: NotSent,
+}
+
 /// The files of a list as they are gathered: what the server has first, then
 /// what the host added, then what the modpack has for players. None of a later
 /// part is taken that would be an earlier one twice in the game.
@@ -167,10 +208,13 @@ struct Gathered {
 impl Gathered {
     /// Adds what the other side takes. `demands` says that a file that is there
     /// already must be, if this one must.
-    fn add(&mut self, entry: Entry, demands: bool) {
+    fn add(&mut self, entry: Entry, demands: bool) -> Option<NotSent> {
         if !entry.file.is_sendable() {
             self.missing.one(entry.file.must);
-            return;
+            return Some(match entry.file.size > MAX_SIZE {
+                true => NotSent::TooLarge,
+                false => NotSent::Gone,
+            });
         }
         let file = &entry.file;
         let same = self
@@ -179,7 +223,7 @@ impl Gathered {
             .find(|had| had.file.place == file.place && had.file.sha512 == file.sha512);
         if let Some(had) = same {
             had.file.must |= demands && file.must;
-            return;
+            return Some(NotSent::OnServer);
         }
         let name = folded_name(&file.name);
         let taken = self
@@ -190,11 +234,17 @@ impl Gathered {
         // say that two files are one mod.
         let id = entry.mod_id.as_ref();
         if file.place == Place::Mod && id.is_some_and(|id| self.mod_ids.contains(id)) {
-            return;
+            return Some(NotSent::OnServer);
         }
         match taken {
-            true => self.missing.one(file.must),
-            false => self.entries.push(entry),
+            true => {
+                self.missing.one(file.must);
+                Some(NotSent::NameTaken)
+            }
+            false => {
+                self.entries.push(entry);
+                None
+            }
         }
     }
 
@@ -221,6 +271,12 @@ impl Contents {
     /// mods. This PC then sends the files of it that are from [`Source::Host`]
     /// while the server is shown, see [`Self::friends_bytes`].
     pub async fn for_friends(&self, id: &str) -> Result<Pack> {
+        Ok(self.for_friends_told(id).await?.0)
+    }
+
+    /// [`Self::for_friends`], with what was chosen for friends and is not on the
+    /// list.
+    pub async fn for_friends_told(&self, id: &str) -> Result<(Pack, Vec<Unsent>)> {
         let listing = self.listing(id);
         let _turn = listing.turn.lock().await;
         let mods = self.mods_now(id).await?;
@@ -280,7 +336,7 @@ impl Contents {
         }))
     }
 
-    fn put_together(&self, id: &str, listing: &Listing, mods: Mods) -> Result<Pack> {
+    fn put_together(&self, id: &str, listing: &Listing, mods: Mods) -> Result<(Pack, Vec<Unsent>)> {
         let friends = Friends::at(self.state());
         let chosen = friends.chosen(id)?;
         let Mods {
@@ -316,7 +372,7 @@ impl Contents {
             }
         }
         gathered.end_part();
-        self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
+        let mut unsent = self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
         gathered.end_part();
         let (for_players, only_in_pack) = of_players(&server, players);
         for entry in for_players {
@@ -354,13 +410,10 @@ impl Contents {
             modpack
         });
 
-        let options = chosen.defaults.jvm.split_whitespace();
         let mut pack = Pack {
             list: u64::MAX,
             memory_mb: MEMORY.1,
-            jvm: options
-                .filter(|option| jvm_allowed(option))
-                .take(MAX_OPTIONS)
+            jvm: options_sent(&chosen.defaults.jvm)
                 .map(str::to_string)
                 .collect(),
             modpack,
@@ -373,11 +426,25 @@ impl Contents {
             mut missing,
             ..
         } = gathered;
-        for entry in fitting(&pack, entries, &mut missing) {
+        let (fit, dropped) = fitting(&pack, entries, &mut missing);
+        for entry in fit {
             if let Some(one) = entry.given {
                 given.insert(entry.file.sha512, one);
             }
             pack.files.push(entry.file);
+        }
+        // Also one that stood for the very file of the server, which is dropped.
+        for (file, why) in dropped {
+            let is = |one: &&Added| one.place == file.place && one.sha512.0 == file.sha512;
+            for added in chosen.own.iter().filter(is) {
+                unsent.retain(|one| (one.place, &one.name) != (added.place, &added.name));
+                unsent.push(Unsent {
+                    place: added.place,
+                    name: added.name.clone(),
+                    sha512: file.sha512,
+                    why,
+                });
+            }
         }
 
         let mods = pack.files.iter().filter(|file| file.place == Place::Mod);
@@ -396,7 +463,7 @@ impl Contents {
             })
         })?;
         *lock(&listing.given) = given;
-        Ok(pack)
+        Ok((pack, unsent))
     }
 
     /// What was added for friends only. One whose copy is no longer what was
@@ -409,8 +476,17 @@ impl Contents {
         chosen: &Chosen,
         curseforge: &BTreeSet<Sha512>,
         gathered: &mut Gathered,
-    ) {
+    ) -> Vec<Unsent> {
+        let mut unsent = Vec::new();
         for added in &chosen.own {
+            let mut left_out = |why| {
+                unsent.push(Unsent {
+                    place: added.place,
+                    name: added.name.clone(),
+                    sha512: added.sha512.0,
+                    why,
+                });
+            };
             let title = titled(&added.title, &added.name);
             let mut given = None;
             let class = match added.place {
@@ -430,6 +506,7 @@ impl Contents {
                         listing.copy_is(&copy, added.sha512, added.size, *modified)
                     else {
                         gathered.missing.one(added.must);
+                        left_out(NotSent::Gone);
                         continue;
                     };
                     given = Some(Given {
@@ -465,8 +542,11 @@ impl Contents {
                 given,
                 mod_id: added.mod_id.clone(),
             };
-            gathered.add(entry, true);
+            if let Some(why) = gathered.add(entry, true) {
+                left_out(why);
+            }
         }
+        unsent
     }
 
     /// The pack the server was made of, from whose file friends take its
@@ -538,13 +618,19 @@ fn lacks_pack(note: &PackNote, given: bool) -> bool {
 }
 
 /// Those of `entries` that fit into `pack` as it is sent, those the game may
-/// not be without first; the rest is `missing`. In the order they are listed.
-fn fitting(pack: &Pack, mut entries: Vec<Entry>, missing: &mut Missing) -> Vec<Entry> {
+/// not be without first; the rest is `missing`, and is given with why. In the
+/// order they are listed.
+fn fitting(
+    pack: &Pack,
+    mut entries: Vec<Entry>,
+    missing: &mut Missing,
+) -> (Vec<Entry>, Vec<(mcsm_link::File, NotSent)>) {
     let listed = |one: &Entry| (order(one.file.place), folded_name(&one.file.name));
     entries.sort_by_cached_key(|one| (!one.file.must, listed(one)));
     let length = |value: serde_json::Result<Vec<u8>>| value.map_or(MAX_FRAME, |it| it.len());
     let mut used = length(serde_json::to_vec(pack));
     let mut fit = Vec::with_capacity(entries.len().min(MAX_FILES));
+    let mut dropped = Vec::new();
     for entry in entries {
         // With the comma before it.
         let size = length(serde_json::to_vec(&entry.file)).saturating_add(1);
@@ -553,11 +639,18 @@ fn fitting(pack: &Pack, mut entries: Vec<Entry>, missing: &mut Missing) -> Vec<E
                 used += size;
                 fit.push(entry);
             }
-            false => missing.one(entry.file.must),
+            false => {
+                missing.one(entry.file.must);
+                let why = match fit.len() < MAX_FILES {
+                    true => NotSent::TooLarge,
+                    false => NotSent::TooMany,
+                };
+                dropped.push((entry.file, why));
+            }
         }
     }
     fit.sort_by_cached_key(listed);
-    fit
+    (fit, dropped)
 }
 
 /// What is noted of a server's pack that tells of its mods.

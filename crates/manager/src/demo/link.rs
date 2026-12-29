@@ -1,7 +1,7 @@
 //! The friends of the demo, which no connection leads to: how many are on is what
 //! a test says, and nothing that is chosen for them is on a disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -9,14 +9,14 @@ use std::time::{Duration, SystemTime};
 use mcsm_core::{
     Error, Result,
     content::Sha512,
-    friends::{Added, AddedFrom, Asked, Defaults, InTheWay},
+    friends::{Added, AddedFrom, Asked, Defaults, InTheWay, NotSent, Unsent},
     model::ServerKind,
     run::RunState,
 };
 use mcsm_link::{File, Invite, Loader, LoaderKind, Pack, Place, Secret, Source};
 use tokio::sync::watch;
 
-use super::{DemoBackend, config, ready};
+use super::{DemoBackend, config, past, ready};
 use crate::{
     backend::{Fut, WayBack},
     link::chosen::{Choices, Put, Sent},
@@ -47,7 +47,16 @@ struct Kept {
     /// How often what friends get was asked for.
     listed: usize,
     held_lists: Option<watch::Sender<bool>>,
+    held_count: Option<watch::Sender<bool>>,
+    /// Writes that wait to be let through, with the gate of each.
+    held_writes: Option<Vec<(Write, watch::Sender<bool>)>>,
+    /// Readings of the choices that wait, the oldest first, from when this is
+    /// there.
+    held_choices: Option<VecDeque<watch::Sender<bool>>>,
 }
+
+/// What a write does once it is let through.
+type Write = Box<dyn FnOnce(&mut Kept) + Send>;
 
 /// What the demo has of friends for one server.
 #[derive(Debug, Clone, Default)]
@@ -59,6 +68,8 @@ struct DemoFriends {
     /// What the server itself has for friends.
     server: Vec<File>,
     next_start: HashSet<String>,
+    /// The own files that are not sent, by name.
+    unsent: HashMap<String, NotSent>,
 }
 
 /// A hash that is another for another name.
@@ -150,9 +161,53 @@ impl DemoLink {
         invite.link()
     }
 
-    pub(super) fn renew(&self) -> String {
-        self.kept().renewed += 1;
-        self.link()
+    pub(super) fn renew(&self) -> Fut<Result<String>> {
+        let next = self.kept().renewed + 1;
+        let invite = Invite {
+            host: [1; 32],
+            secret: Secret::new([next; 32]),
+        };
+        let link = invite.link();
+        self.write(move |kept| kept.renewed += 1, move || Ok(link.clone()))
+    }
+
+    /// Does `apply`, at once or when the write is let through.
+    fn write<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut Kept) + Send + 'static,
+        answer: impl FnOnce() -> Result<T>,
+    ) -> Fut<Result<T>> {
+        let mut kept = self.kept();
+        match &mut kept.held_writes {
+            Some(held) => {
+                let gate = watch::Sender::new(true);
+                let shut = gate.subscribe();
+                held.push((Box::new(apply), gate));
+                past(Some(shut), answer())
+            }
+            None => {
+                apply(&mut kept);
+                ready(answer())
+            }
+        }
+    }
+
+    /// The same for what is chosen of one server, which can fail.
+    fn choose(
+        &self,
+        id: &str,
+        apply: impl FnOnce(&mut DemoFriends) -> Result<()> + Send + 'static,
+    ) -> Fut<Result<()>> {
+        if self.kept().held_writes.is_none() {
+            return ready(self.change(id, apply));
+        }
+        let id = id.to_string();
+        self.write(
+            move |kept| {
+                let _ = apply(kept.servers.entry(id).or_default());
+            },
+            || Ok(()),
+        )
     }
 
     pub(super) fn shown_app(&self) -> bool {
@@ -259,6 +314,54 @@ impl DemoBackend {
         }
     }
 
+    /// How many servers friends see is not answered until it is let go.
+    pub fn hold_friends_count(&self) {
+        self.friends.kept().held_count = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_friends_count(&self) {
+        if let Some(held) = self.friends.kept().held_count.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Writes of what is chosen, and of a new link, wait to be let through.
+    pub fn hold_friends_writes(&self) {
+        self.friends.kept().held_writes = Some(Vec::new());
+    }
+
+    /// Lets the latest of the writes that wait through. `false` if none does.
+    pub fn release_latest_friends_write(&self) -> bool {
+        let mut kept = self.friends.kept();
+        let Some((apply, gate)) = kept.held_writes.as_mut().and_then(Vec::pop) else {
+            return false;
+        };
+        apply(&mut kept);
+        gate.send_replace(false);
+        true
+    }
+
+    /// The choices of a server, as they are when asked for, are answered only
+    /// when each reading is let go.
+    pub fn hold_friends_choices(&self) {
+        self.friends.kept().held_choices = Some(VecDeque::new());
+    }
+
+    /// Lets the oldest reading of the choices that waits go.
+    pub fn release_oldest_friends_choices(&self) {
+        let mut kept = self.friends.kept();
+        if let Some(gate) = kept.held_choices.as_mut().and_then(VecDeque::pop_front) {
+            gate.send_replace(false);
+        }
+    }
+
+    /// A file for friends only that is not sent.
+    pub fn set_friends_unsent(&self, id: &str, name: &str, why: NotSent) {
+        self.friends.server(id, |server| {
+            server.unsent.insert(name.to_string(), why);
+        });
+    }
+
     /// How often what friends get was asked for.
     pub fn friends_lists_read(&self) -> usize {
         self.friends.kept().listed
@@ -288,13 +391,22 @@ impl DemoBackend {
             one.must &= one.place != Place::Shader;
         }
         let loader = self.loader_of(id, &friends.own);
-        ready(Ok(Choices {
-            shown: !friends.hidden,
-            own: friends.own,
-            defaults: friends.defaults,
-            loader,
-            way: friends.way,
-        }))
+        let gate = self.friends.kept().held_choices.as_mut().map(|held| {
+            let gate = watch::Sender::new(true);
+            let shut = gate.subscribe();
+            held.push_back(gate);
+            shut
+        });
+        past(
+            gate,
+            Ok(Choices {
+                shown: !friends.hidden,
+                own: friends.own,
+                defaults: friends.defaults,
+                loader,
+                way: friends.way,
+            }),
+        )
     }
 
     pub(super) fn sent_of(&self, id: &str) -> Fut<Result<Sent>> {
@@ -308,8 +420,17 @@ impl DemoBackend {
             )
         };
         let mut files = friends.server;
+        let mut unsent = Vec::new();
         for added in friends.own {
-            if files.iter().any(|file| file.sha512 == added.sha512.0) {
+            let there = files.iter().any(|file| file.sha512 == added.sha512.0);
+            let why = friends.unsent.get(&added.name).copied();
+            if let Some(why) = why.or(there.then_some(NotSent::OnServer)) {
+                unsent.push(Unsent {
+                    place: added.place,
+                    name: added.name.clone(),
+                    sha512: added.sha512.0,
+                    why,
+                });
                 continue;
             }
             files.push(File {
@@ -351,6 +472,7 @@ impl DemoBackend {
         let sent = Sent {
             pack,
             next_start: friends.next_start,
+            unsent,
         };
         super::past(gate, Ok(sent))
     }
@@ -358,14 +480,20 @@ impl DemoBackend {
     pub(super) fn shown_count(&self) -> Fut<usize> {
         let ids = self.server_ids();
         let count = ids.iter().filter(|id| self.friends_shown(id)).count();
-        ready(count)
+        let gate = self
+            .friends
+            .kept()
+            .held_count
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, count)
     }
 
     pub(super) fn show(&self, id: &str, shown: bool) -> Fut<Result<()>> {
-        ready(self.friends.change(id, |server| {
+        self.friends.choose(id, move |server| {
             server.hidden = !shown;
             Ok(())
-        }))
+        })
     }
 
     pub(super) fn put_own_file(&self, id: &str, place: Place, file: &Path) -> Fut<Result<Put>> {
@@ -457,18 +585,19 @@ impl DemoBackend {
         name: &str,
         must: bool,
     ) -> Fut<Result<()>> {
-        ready(self.friends.change(id, |server| {
-            let at = position(server, place, name)?;
+        let name = name.to_string();
+        self.friends.choose(id, move |server| {
+            let at = position(server, place, &name)?;
             server.own[at].must = must && place != Place::Shader;
             Ok(())
-        }))
+        })
     }
 
     pub(super) fn set_defaults(&self, id: &str, defaults: Defaults) -> Fut<Result<()>> {
-        ready(self.friends.change(id, |server| {
+        self.friends.choose(id, move |server| {
             server.defaults = defaults;
             Ok(())
-        }))
+        })
     }
 
     pub(super) fn lift_proxies(&self, id: &str) -> Fut<Result<()>> {

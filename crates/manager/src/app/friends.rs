@@ -1,13 +1,14 @@
 //! The launcher of friends, as the model has it: whether anything of it is
-//! shown, and who came to the chosen server and is not on its whitelist. Names
-//! of them go to no log.
+//! shown, who came to the chosen server and is not on its whitelist, and what of
+//! its page is on its way to the disk. Names of those who came go to no log.
 
-use std::time::Duration;
+use std::{collections::VecDeque, mem::discriminant, time::Duration};
 
-use gpui_kit::Context;
+use gpui_kit::{ClipboardItem, Context};
 use mcsm_core::friends::Asked;
+use mcsm_link::Place;
 
-use super::{Act, AppModel, Line};
+use super::{Act, AppModel, Line, Question};
 use crate::{messages::explain, messages::kind_of};
 
 /// Whether the launcher is out. Until the user releases it, the app shows
@@ -28,6 +29,34 @@ pub enum FriendsDemo {
     Copied,
 }
 
+/// A switch of the page that was pressed, to be saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Press {
+    Shown(bool),
+    Must {
+        place: Place,
+        name: String,
+        must: bool,
+    },
+}
+
+impl Press {
+    /// Whether both are of one switch of one server.
+    fn same(&self, other: &Press) -> bool {
+        match (self, other) {
+            (
+                Press::Must { place, name, .. },
+                Press::Must {
+                    place: of_place,
+                    name: of_name,
+                    ..
+                },
+            ) => place == of_place && name == of_name,
+            _ => discriminant(self) == discriminant(other),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FriendsState {
     demo: Option<FriendsDemo>,
@@ -36,6 +65,30 @@ pub(super) struct FriendsState {
     of: Option<String>,
     /// The number of the latest reading: an answer to an earlier one is dropped.
     number: u64,
+    /// What was pressed and waits to be saved, by server, the oldest first.
+    pressed: VecDeque<(String, Press)>,
+    /// One is being saved: they are saved one at a time, in the order pressed.
+    saving: bool,
+    /// How often something was pressed or saved.
+    changes: u64,
+    /// How often an exchange of the link began: what was asked for of the old
+    /// one before is not given out after.
+    exchanges: u64,
+    /// A new link is being made.
+    renewing: bool,
+    /// One was made, which the page has yet to say.
+    renewed: bool,
+}
+
+impl FriendsState {
+    /// Whether nothing of the page is on its way.
+    pub(super) fn settled(&self) -> bool {
+        self.pressed.is_empty() && !self.saving && !self.renewing
+    }
+
+    pub(super) fn renewing(&self) -> bool {
+        self.renewing
+    }
 }
 
 impl AppModel {
@@ -49,6 +102,107 @@ impl AppModel {
 
     pub(crate) fn launcher_shown(&self) -> bool {
         self.backend.launcher_shown()
+    }
+
+    /// Saves a switch that was pressed. What is pressed later for the same
+    /// switch takes the place of what still waits.
+    pub(crate) fn press_switch(&mut self, server: &str, press: Press, cx: &mut Context<Self>) {
+        let waits = &mut self.friends.pressed;
+        waits.retain(|(of, waiting)| of != server || !waiting.same(&press));
+        waits.push_back((server.to_string(), press));
+        self.friends.changes += 1;
+        self.save_presses(cx);
+        cx.notify();
+    }
+
+    fn save_presses(&mut self, cx: &mut Context<Self>) {
+        if self.friends.saving {
+            return;
+        }
+        let Some((server, press)) = self.friends.pressed.pop_front() else {
+            return;
+        };
+        self.friends.saving = true;
+        let made = match press {
+            Press::Shown(on) => self.backend.show_to_friends(&server, on),
+            Press::Must { place, name, must } => {
+                self.backend.friends_must(&server, place, name, must)
+            }
+        };
+        cx.spawn(async move |model, cx| {
+            let made = made.await;
+            let _ = model.update(cx, |model, cx| {
+                model.friends.saving = false;
+                model.friends.changes += 1;
+                if let Err(error) = made {
+                    tracing::warn!(kind = kind_of(&error), "cannot change what friends get");
+                    model.fail("바꾸지 못했습니다", vec![explain(&error)], cx);
+                }
+                model.save_presses(cx);
+                model.leave(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Changes with every press and every saving of one.
+    pub(crate) fn friends_changes(&self) -> u64 {
+        self.friends.changes
+    }
+
+    /// Whether a press is not saved yet: what is read meanwhile can be older.
+    pub(crate) fn friends_saving(&self) -> bool {
+        self.friends.saving || !self.friends.pressed.is_empty()
+    }
+
+    /// Whether a new link is asked about or being made.
+    pub(crate) fn new_link_pending(&self) -> bool {
+        let asked = |(_, question): &(u64, Question)| *question == Question::NewLink;
+        self.friends.renewing || self.questions.iter().any(asked)
+    }
+
+    /// Asks whether to make a new link, which cuts off who came by this one.
+    pub(crate) fn ask_new_link(&mut self, cx: &mut Context<Self>) {
+        if !self.new_link_pending() {
+            self.friends.exchanges += 1;
+            self.ask(Question::NewLink, cx);
+        }
+    }
+
+    /// Changes each time an exchange of the link begins.
+    pub(crate) fn link_exchanges(&self) -> u64 {
+        self.friends.exchanges
+    }
+
+    /// Makes it and puts it on the clipboard.
+    pub(super) fn renew_link(&mut self, cx: &mut Context<Self>) {
+        self.friends.renewing = true;
+        let made = self.backend.renew_link();
+        cx.spawn(async move |model, cx| {
+            let made = made.await;
+            let _ = model.update(cx, |model, cx| {
+                model.friends.renewing = false;
+                match made {
+                    Ok(link) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(link));
+                        model.friends.renewed = model.window.is_some();
+                    }
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot make a new link");
+                        model.fail("링크를 만들지 못했습니다", vec![explain(&error)], cx);
+                    }
+                }
+                model.leave(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Whether a new link was made that is not said yet.
+    pub(crate) fn take_renewed(&mut self) -> bool {
+        std::mem::take(&mut self.friends.renewed)
     }
 
     /// Those who came to the chosen server and are not on its whitelist, the

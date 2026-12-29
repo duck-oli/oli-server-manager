@@ -384,6 +384,8 @@ pub mod size {
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);
     pub const CURVE_LINE: Pixels = px(2.);
+    /// How wide a part of a curve is that has one mean, where values are close.
+    pub const CURVE_COLUMN: Pixels = px(5.);
     /// The value now, or the one under the mouse.
     pub const CURVE_DOT: Pixels = px(9.);
     /// A value with a gap on both sides, which no line can show.
@@ -509,11 +511,7 @@ pub mod size {
     pub const CHOICE_CHIP_PAD: Pixels = px(11.);
     pub const CHOICE_CHIP_GAP: Pixels = px(6.);
 
-    /// A card of settings for something new: one line each, the name on the
-    /// left and the control on the right.
-    /// The widest the form of the server to be added is: farther apart, a name
-    /// and its field are not seen together.
-    pub const FORM_CARD: Pixels = px(720.);
+    /// A card of settings for something new.
     pub const FORM_PAD_X: Pixels = px(18.);
     pub const FORM_PAD_Y: Pixels = px(8.);
     pub const FORM_ROW: Pixels = px(60.);
@@ -521,8 +519,17 @@ pub mod size {
     pub const FORM_ROW_PAD: Pixels = px(8.);
     pub const FORM_ROW_GAP: Pixels = px(24.);
     pub const FORM_CONTROL: Pixels = px(270.);
-    /// The name of a line whose control takes the rest of it.
-    pub const FORM_LABEL: Pixels = px(120.);
+    /// The line of a name that stands above its field, and above and below each
+    /// line of the form to be added.
+    pub const FORM_NAME: Pixels = px(24.);
+    pub const FORM_LINE_PAD: Pixels = px(4.);
+    /// A kind of server to choose in that form: how high its cell is, and the
+    /// narrowest one before the kinds stand on two lines.
+    pub const KIND_CELL: Pixels = px(56.);
+    pub const KIND_CELL_MIN: Pixels = px(80.);
+    /// The most that the lines of that form move apart where the card has room
+    /// for more than them.
+    pub const FORM_SPREAD: Pixels = px(48.);
     /// Between the parts of one control.
     pub const FORM_GAP: Pixels = px(8.);
     /// Between a card and what goes with it outside of it.

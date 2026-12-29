@@ -5,7 +5,7 @@
 //! change of a server runs at a time.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -14,8 +14,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, AsyncWindowContext, Context, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, component::input::InputEvent, div,
+    App, AppContext as _, AsyncWindowContext, Bounds, Context, FocusHandle,
+    InteractiveElement as _, ParentElement as _, Pixels, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    base::ElementExt as _, component::input::InputEvent, div, point,
 };
 use mcsm_core::{
     Error, Result,
@@ -247,6 +249,25 @@ struct Choice {
     /// any of them, by the long name of a short one, which cannot replace.
     source: Option<usize>,
     name: String,
+}
+
+/// Scrolls `list` until `part`, with the line of the focus around it, is in it.
+fn bring_in(list: &ScrollHandle, part: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let (view, part) = (
+        list.bounds(),
+        part.dilate(size::FOCUS_LINE + size::FOCUS_GAP),
+    );
+    let by = if part.top() < view.top() {
+        view.top() - part.top()
+    } else if part.bottom() > view.bottom() {
+        view.bottom() - part.bottom()
+    } else {
+        return;
+    };
+    let offset = list.offset();
+    list.set_offset(point(offset.x, offset.y + by));
+    // What was laid out for this frame does not show it yet.
+    window.defer(cx, |window, _| window.refresh());
 }
 
 fn named(source: &Path) -> String {
@@ -1268,8 +1289,25 @@ impl FilesPage {
             .map(|(at, choice)| (choice.name.clone(), taken.comes_from(at)))
             .collect();
         let shown = picked.clone();
+        // The list goes after the line the keyboard is in.
+        let scroll = ScrollHandle::new();
+        let lines_of: Rc<[FocusHandle]> = rows.iter().map(|_| cx.focus_handle()).collect();
+        let stood = Cell::new(None);
+        // The line whose choice is still to be brought into sight: a line can
+        // be taller than the list.
+        let sought = Rc::new(Cell::new(None));
         dialog("같은 이름이 있습니다. 어떻게 넣을까요?")
-            .body(move |_, _| {
+            .body(move |window, cx| {
+                let focused = lines_of
+                    .iter()
+                    .position(|line| line.contains_focused(window, cx));
+                if stood.replace(focused) != focused
+                    && let Some(at) = focused
+                    && window.last_input_was_keyboard()
+                {
+                    scroll.scroll_to_item(at);
+                    sought.set(Some(at));
+                }
                 let lines = rows.iter().enumerate().map(|(ix, (name, from))| {
                     let (picked, rows) = (shown.clone(), Rc::clone(&rows));
                     let replace = usize::from(shown.borrow()[ix]);
@@ -1278,43 +1316,51 @@ impl FilesPage {
                         Some(from) => format!("{name}, {from}"),
                         None => name.clone(),
                     };
+                    let (sought, scroll) = (sought.clone(), scroll.clone());
                     div()
+                        .track_focus(&lines_of[ix])
                         .flex()
+                        // As high as its words, also where the list scrolls.
+                        .flex_none()
                         .items_center()
                         .gap(size::CONTROL_GAP)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .child(line(("files-line", ix), name.clone())),
-                                )
+                                .child(line(("files-line", ix), name.clone()))
                                 .children(from.map(|from| {
                                     div()
-                                        .truncate()
                                         .text(text::CAPTION)
                                         .text_color(color::DIM)
                                         .child(line(("files-from", ix), from))
                                 })),
                         )
                         .child(
-                            segmented(("choice", ix), &["둘 다 두기", "바꾸기"], replace)
-                                .of(of)
-                                .on_select(move |option, window, _| {
-                                    let mut picked = picked.borrow_mut();
-                                    picked[ix] = option == 1;
-                                    // Only one of a name can take its place.
-                                    if option == 1 {
-                                        let name = &rows[ix].0;
-                                        for (other, row) in rows.iter().enumerate() {
-                                            if other != ix && same_name(&row.0, name) {
-                                                picked[other] = false;
+                            div()
+                                .child(
+                                    segmented(("choice", ix), &["둘 다 두기", "바꾸기"], replace)
+                                        .of(of)
+                                        .on_select(move |option, window, _| {
+                                            let mut picked = picked.borrow_mut();
+                                            picked[ix] = option == 1;
+                                            // Only one of a name can take its place.
+                                            if option == 1 {
+                                                let name = &rows[ix].0;
+                                                for (other, row) in rows.iter().enumerate() {
+                                                    if other != ix && same_name(&row.0, name) {
+                                                        picked[other] = false;
+                                                    }
+                                                }
                                             }
-                                        }
+                                            window.refresh();
+                                        }),
+                                )
+                                .on_prepaint(move |bounds, window, cx| {
+                                    if sought.get() == Some(ix) {
+                                        sought.set(None);
+                                        bring_in(&scroll, bounds, window, cx);
                                     }
-                                    window.refresh();
                                 }),
                         )
                 });
@@ -1335,8 +1381,10 @@ impl FilesPage {
                     .child(
                         div()
                             .id("taken")
+                            .test_support()
                             .max_h(size::MENU_MAX)
                             .overflow_y_scroll()
+                            .track_scroll(&scroll)
                             .flex()
                             .flex_col()
                             .gap(size::CONTROL_GAP)

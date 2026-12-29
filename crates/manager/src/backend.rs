@@ -473,8 +473,11 @@ pub trait Backend: 'static {
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
-    /// A server is looked at as long as someone keeps the receiver.
+    /// A server that is off is looked at as long as someone keeps the receiver.
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>>;
+    /// The user sees what this server uses from now on, or that of none. It is read
+    /// at the pace they chose, the others at one of their own.
+    fn sees(&self, id: Option<&str>);
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
     /// The world a running server was started with.
     fn world(&self, id: &str) -> Option<String>;
@@ -1458,13 +1461,19 @@ pub struct CoreBackend {
 
 impl CoreBackend {
     pub fn new(ctx: CoreCtx, runtime: Handle) -> CoreBackend {
-        CoreBackend::with(ctx, runtime, backup::service::Options::default())
+        CoreBackend::with(ctx, runtime, backup::service::Options::default(), RELEASED)
     }
 
     /// Before this returns nothing is done with a server. On tokio it first makes
     /// the folders whole in which a backup was being put back, and only then are
-    /// servers listed and started, by the user or by a schedule.
-    fn with(ctx: CoreCtx, runtime: Handle, options: backup::service::Options) -> CoreBackend {
+    /// servers listed and started, by the user or by a schedule. Only with the
+    /// launcher `released` is the door for friends opened.
+    fn with(
+        ctx: CoreCtx,
+        runtime: Handle,
+        options: backup::service::Options,
+        released: bool,
+    ) -> CoreBackend {
         let supervisor = Supervisor::new(ctx.clone());
         let backups = Backups::with_options(ctx.clone(), supervisor.clone(), options);
         let joined = Arc::new_cyclic(|me| Joined {
@@ -1542,10 +1551,14 @@ impl CoreBackend {
         let (on, at) = (supervisor.clone(), runtime.clone());
         let link = Link::new(ctx.clone(), on, states, processes, at);
         let (opening, ready) = (link.clone(), joined.clone());
-        // Once the folders are whole, as for the servers.
+        // Once the folders are whole, as for the servers. Before the release
+        // nobody comes, also by a link that was left.
         let door = runtime.spawn(async move {
             ready.until_ready().await;
-            opening.start().await;
+            match released {
+                true => opening.start().await,
+                false => opening.stay_shut(),
+            }
         });
         let (awaited, looked, looking) = (joined.clone(), schedules.clone(), outlook.clone());
         let look = runtime.spawn(async move {
@@ -1705,6 +1718,13 @@ impl CoreBackend {
     /// neither the network nor a server.
     pub fn open(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
         Ok(CoreBackend::new(ctx_of(paths)?, runtime))
+    }
+
+    /// The same, as it is once the launcher is released.
+    #[cfg(test)]
+    pub(crate) fn open_released(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
+        let options = backup::service::Options::default();
+        Ok(CoreBackend::with(ctx_of(paths)?, runtime, options, true))
     }
 
     /// Runs `work` on the folder of a server. What `writes` is not run on one
@@ -2022,6 +2042,11 @@ impl Backend for CoreBackend {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         let closed = || watch::channel(Overview::default()).1;
         blocking(&self.runtime, closed, move || supervisor.overview(&id))
+    }
+
+    // On the thread that draws: its locks are only ever held for a moment.
+    fn sees(&self, id: Option<&str>) {
+        self.supervisor.look_at(id);
     }
 
     // On the thread that draws: its lock is only ever held for the push of a
@@ -2383,9 +2408,11 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         let (contents, link) = (self.ctx.contents.clone(), self.link.clone());
+        let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
+            supervisor.removed(&id);
             open_anew(&files, &id);
             link.forget_server(&id);
             // Its folder stays, and may be added again.
@@ -2398,9 +2425,11 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         let (contents, link) = (self.ctx.contents.clone(), self.link.clone());
+        let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.trash(&id)?;
+            supervisor.removed(&id);
             open_anew(&files, &id);
             link.forget_server(&id);
             contents.forget(&id);
@@ -5090,18 +5119,18 @@ mod tests {
     fn the_pace_that_is_written_is_the_one_the_servers_are_read_at() {
         let (temp, _runtime, backend) = core();
         let mut settings = gpui_kit::block_on(backend.settings());
-        assert_eq!(backend.supervisor.pace(), Pace::FiveSeconds);
-        settings.look_pace = Pace::Second;
-        gpui_kit::block_on(backend.save_settings(settings.clone())).unwrap();
         assert_eq!(backend.supervisor.pace(), Pace::Second);
+        settings.look_pace = Pace::HalfSecond;
+        gpui_kit::block_on(backend.save_settings(settings.clone())).unwrap();
+        assert_eq!(backend.supervisor.pace(), Pace::HalfSecond);
 
         // A write that fails changes nothing: a folder is where the file goes.
         let file = find(temp.path(), "settings.json").unwrap();
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        settings.look_pace = Pace::TenSeconds;
+        settings.look_pace = Pace::TwoSeconds;
         assert!(gpui_kit::block_on(backend.save_settings(settings)).is_err());
-        assert_eq!(backend.supervisor.pace(), Pace::Second);
+        assert_eq!(backend.supervisor.pace(), Pace::HalfSecond);
     }
 
     #[test]
@@ -5381,6 +5410,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         gpui_kit::block_on(backend.trash("a")).unwrap();
         assert!(!record.exists());
+    }
+
+    #[test]
+    fn a_server_that_is_removed_takes_its_history_with_it() {
+        for how in ["forget", "trash"] {
+            let (temp, _runtime, backend) = core();
+            let dir = temp.path().join("a");
+            add_with_world(&backend, &dir, "a", true);
+            gpui_kit::block_on(backend.back_up("a", String::new())).unwrap();
+            let marks = || backend.supervisor.overview("a").borrow().marks.len();
+            assert_eq!(marks(), 1);
+            if how == "forget" {
+                gpui_kit::block_on(backend.forget("a")).unwrap();
+            } else {
+                // Nothing goes to the Recycle Bin of this PC.
+                std::fs::remove_dir_all(&dir).unwrap();
+                gpui_kit::block_on(backend.trash("a")).unwrap();
+            }
+            assert_eq!(marks(), 0, "{how}");
+        }
     }
 
     #[test]
@@ -5876,7 +5925,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = ctx_of(&paths_in(temp)).unwrap();
-        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options);
+        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options, true);
         add_with_world(&backend, &temp.path().join("a"), "a", false);
         (backend, is_reached, go_on)
     }
@@ -6627,7 +6676,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = ctx_of(&paths_in(&temp)).unwrap();
-        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options);
+        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options, true);
         add_with_world(&backend, &temp.path().join("a"), "a", true);
         started(&backend);
         // No more than the last one has room.

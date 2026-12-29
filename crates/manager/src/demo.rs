@@ -37,7 +37,7 @@ use mcsm_core::{
     java::JavaHome,
     jobs::{JobState, JobView},
     layout::{Group, Item, Layout, LayoutChange, check_change},
-    metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
+    metrics::{self, FolderSize, Mark, MarkKind, Net, Overview, Reading, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
     packs::{CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source},
@@ -53,7 +53,7 @@ use mcsm_core::{
     rights::{Need, Use},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
-    store::{AppSettings, CloseBehavior},
+    store::{AppSettings, CloseBehavior, Pace},
     update::Release,
     web_files::WebFile,
 };
@@ -291,6 +291,8 @@ struct Inner {
     // Layout
     layout: DemoLayout,
     overview_calls: Vec<String>,
+    /// The server the user was last said to see.
+    seen: Option<String>,
     cards: DemoCards,
     copying: DemoCopying,
     content: content::DemoContent,
@@ -306,6 +308,7 @@ struct DemoSchedules {
     plans: HashMap<String, Plans>,
     next: HashMap<String, HashMap<String, SystemTime>>,
     plans_error: Option<Error>,
+    held_plans: Option<watch::Sender<bool>>,
     change_error: Option<Error>,
     run_error: Option<Error>,
     hold_changes: bool,
@@ -857,6 +860,11 @@ impl DemoBackend {
     /// Server ids passed to [`Backend::overview`], in call order.
     pub fn overview_calls(&self) -> Vec<String> {
         self.lock().overview_calls.clone()
+    }
+
+    /// Which server the user was last said to see.
+    pub fn seen(&self) -> Option<String> {
+        self.lock().seen.clone()
     }
 
     fn add(&self, config: ServerConfig) {
@@ -1528,6 +1536,13 @@ impl DemoBackend {
         self.running_schedules.borrow().clone()
     }
 
+    /// Reading the plans takes, from now on, until the gate says `false`.
+    pub fn hold_plans(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().schedules.held_plans = Some(gate.clone());
+        gate
+    }
+
     pub fn fail_next_plans(&self, error: Error) {
         self.lock().schedules.plans_error = Some(error);
     }
@@ -1857,47 +1872,79 @@ impl DemoBackend {
         let since = SystemTime::now() - Duration::from_secs(30);
         demo.set_state("oak", RunState::Running { since });
         let mut overview = mockup_overview();
-        overview.history[..56].fill(None);
+        let began = overview.history_now - Duration::from_secs(30);
+        Arc::make_mut(&mut overview.history).retain(|of| of.at >= began);
         overview.history_run = 2;
-        overview.history_step = 3;
         overview.marks = vec![Mark {
-            steps_ago: 2,
+            at: overview.history_now - Duration::from_secs(20),
             kind: MarkKind::Joined("민들레".to_string()),
         }];
         demo.set_overview("oak", overview);
         demo
     }
 
-    /// The server is read once more, as for the `reading`th time, and with
-    /// `step_over` a step of ten seconds has passed since the last one.
-    pub fn read_again(&self, id: &str, reading: u32, step_over: bool) {
+    /// The server is read once more, as for the `reading`th time, `after` the last.
+    pub fn read_again(&self, id: &str, reading: u32, after: Duration) {
         let told = self.with_server_mut(id, |server| server.overview.borrow().clone());
         let Some(mut overview) = told else { return };
-        // Some value that goes up and down from reading to reading.
-        let wave = |by: u32| reading.wrapping_mul(by) % 17;
-        let net = Net {
-            up: 300_000 + u64::from(wave(7)) * 40_000,
-            down: 50_000 + u64::from(wave(11)) * 8_000,
-        };
-        let usage = Usage {
-            cpu: (14 + 3 * wave(5)) as f32,
-            memory_mb: 3900 + 40 * wave(3),
-            net: Some(net),
-        };
-        if step_over {
-            overview.history.rotate_left(1);
-            overview.history_step += 1;
-            for mark in &mut overview.marks {
-                mark.steps_ago += 1;
-            }
-            overview.marks.retain(|mark| mark.steps_ago < 60);
-        }
-        overview.history[59] = Some(usage);
+        let usage = busy_usage(reading, after);
+        overview.history_now += after;
+        let now = overview.history_now;
+        let history = Arc::make_mut(&mut overview.history);
+        history.retain(|of| of.at + KEPT >= now);
+        history.push(Reading {
+            at: now,
+            after_gap: false,
+            usage,
+        });
+        overview.marks.retain(|mark| mark.at + metrics::KEPT >= now);
         overview.usage = Some(usage);
         if let NetState::Measuring { rate, .. } = &mut overview.net {
-            *rate = Some(net);
+            *rate = usage.net;
         }
         self.set_overview(id, overview);
+    }
+
+    /// The mockup whose first server was read at the pace that is chosen for as long as
+    /// readings are kept. Of several the last is chosen, and as far back as the curves
+    /// reach by that, a part was read at each.
+    pub fn read_mockup(paces: &[Pace]) -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        let chosen = paces.last().copied().unwrap_or_default();
+        demo.settings_lock().look_pace = chosen;
+        let long = match paces.len() {
+            0 | 1 => KEPT,
+            _ => chosen.span(),
+        };
+        let mut overview = mockup_overview();
+        // It has been running for longer than that.
+        overview.history_now += long;
+        for mark in &mut overview.marks {
+            mark.at += long;
+        }
+        let mut history = Vec::new();
+        let began = overview.history_now - long;
+        let mut at = began;
+        for (ix, pace) in paces.iter().map(|pace| pace.interval()).enumerate() {
+            let end = began + long * (ix as u32 + 1) / paces.len() as u32;
+            while at + pace <= end {
+                at += pace;
+                let reading = (at.as_millis() / pace.as_millis()) as u32;
+                history.push(Reading {
+                    at,
+                    after_gap: false,
+                    usage: busy_usage(reading, pace),
+                });
+            }
+        }
+        overview.history_now = at;
+        overview.usage = history.last().map(|last| last.usage);
+        if let NetState::Measuring { rate, .. } = &mut overview.net {
+            *rate = overview.usage.and_then(|usage| usage.net);
+        }
+        overview.history = Arc::new(history);
+        demo.set_overview("oak", overview);
+        demo
     }
 
     /// The mockup with its first server turned off a quarter of an hour ago.
@@ -1961,7 +2008,7 @@ impl DemoBackend {
         );
         let mut overview = ended(mockup_overview(), 6);
         overview.marks.push(Mark {
-            steps_ago: 6,
+            at: overview.history_now - steps(6),
             kind: MarkKind::Crashed,
         });
         demo.set_overview("oak", overview);
@@ -1973,11 +2020,9 @@ impl DemoBackend {
         let demo = DemoBackend::mockup();
         let mut overview = mockup_overview();
         overview.net = NetState::Unsupported(NoNet::Java);
-        for usage in overview
-            .usage
-            .iter_mut()
-            .chain(overview.history.iter_mut().flatten())
-        {
+        let past = Arc::make_mut(&mut overview.history).iter_mut();
+        let past = past.map(|of| &mut of.usage);
+        for usage in overview.usage.iter_mut().chain(past) {
             usage.net = None;
         }
         demo.set_overview("oak", overview);
@@ -2156,16 +2201,49 @@ const MOCKUP_LINES: [(u64, Level, &str); 7] = [
     (0, Level::Info, "<이끼돌> 지금 가는 중"),
 ];
 
-/// How a server looks that ended `steps_ago`: nothing since then, and no one
+/// How long a demo keeps its readings: a little longer than the longest curve reaches.
+const KEPT: Duration = metrics::KEPT.saturating_add(Duration::from_secs(10));
+
+/// The time between so many values of the mockup, which has one every five seconds.
+pub fn steps(count: u32) -> Duration {
+    Duration::from_secs(5) * count
+}
+
+/// Some use of a server with people on it, as for the `reading`th time at a pace.
+fn busy_usage(reading: u32, pace: Duration) -> Usage {
+    let time = (pace * reading).as_secs_f32();
+    // Goes up and down from reading to reading, and slower with the time.
+    let jitter = |by: u32| (reading.wrapping_mul(by) ^ (reading >> 3)) % 17;
+    let wave = |long: f32| (time / long).sin();
+    // Now and then much is to be done at once.
+    let burst = if time % 170. < 9. { 45. } else { 0. };
+    let cpu = 26. + 9. * wave(37.) + 5. * wave(11.) + jitter(5) as f32 * 0.6 + burst;
+    // Fills up and is swept.
+    let memory = 3300. + time % 48. * 17. + jitter(3) as f32 * 4.;
+    Usage {
+        cpu,
+        memory_mb: memory as u32,
+        net: Some(Net {
+            up: (420_000. + 190_000. * wave(23.) + jitter(7) as f32 * 9_000.) as u64,
+            down: (70_000. + 20_000. * wave(29.) + jitter(11) as f32 * 1_500.) as u64,
+        }),
+    }
+}
+
+/// How a server looks that ended so many values ago: nothing since then, and no one
 /// there.
-fn ended(mut overview: Overview, steps_ago: usize) -> Overview {
+fn ended(mut overview: Overview, count: u32) -> Overview {
     overview.usage = None;
     overview.players = Players::default();
     overview.net = NetState::Waiting;
-    let gone = overview.history.len() - steps_ago;
-    overview.history[gone..].fill(None);
+    overview.history_holds = false;
+    let end = overview.history_now - steps(count);
+    Arc::make_mut(&mut overview.history).retain(|of| of.at <= end);
     overview
 }
+
+/// How many values the mockup has before the five minutes that were drawn for it.
+const BEFORE: u32 = 302;
 
 /// The CPU values of the mockup.
 fn mockup_cpu() -> [f32; 60] {
@@ -2189,30 +2267,41 @@ fn mockup_overview() -> Overview {
     const MIB: u64 = 1024 * 1024;
     const MB: u64 = 1_000_000;
     let cpu = mockup_cpu();
-    let history = std::array::from_fn(|i| {
-        Some(Usage {
-            cpu: cpu[i],
-            memory_mb: ((38. + i as f32 / 5. + ((i * 3) % 7) as f32) * 81.92) as u32,
-            net: Some(Net {
-                up: 400_000 + (i as u64 % 7) * 40_000,
-                down: 60_000 + (i as u64 % 5) * 8_000,
-            }),
-        })
+    let usage = |i: usize| Usage {
+        cpu: cpu[i],
+        memory_mb: ((38. + i as f32 / 5. + ((i * 3) % 7) as f32) * 81.92) as u32,
+        net: Some(Net {
+            up: 400_000 + (i as u64 % 7) * 40_000,
+            down: 60_000 + (i as u64 % 5) * 8_000,
+        }),
+    };
+    let now = steps(BEFORE + 60);
+    let last = Usage {
+        cpu: 23.,
+        memory_mb: 4198,
+        net: Some(Net {
+            up: 640_000,
+            down: 85_000,
+        }),
+    };
+    // What was long before is as the calm part of it, and one more at the left edge of
+    // it is as its first.
+    let history = (0..=BEFORE + 60).map(|i| Reading {
+        at: steps(i),
+        after_gap: false,
+        usage: match i.checked_sub(BEFORE) {
+            None => usage(i as usize % 20),
+            Some(60) => last,
+            Some(i) => usage((i as usize).saturating_sub(1)),
+        },
     });
-    let joined = |steps_ago, name: &str| Mark {
-        steps_ago,
+    let joined = |ago, name: &str| Mark {
+        at: now - steps(ago),
         kind: MarkKind::Joined(name.to_string()),
     };
     Overview {
         run: None,
-        usage: Some(Usage {
-            cpu: 23.,
-            memory_mb: 4198,
-            net: Some(Net {
-                up: 640_000,
-                down: 85_000,
-            }),
-        }),
+        usage: Some(last),
         space: Space {
             folder: FolderSize {
                 world: 1946 * MIB,
@@ -2224,14 +2313,15 @@ fn mockup_overview() -> Overview {
             drive_free: Some(212 * 1024 * MIB),
             pc_memory_free_mb: 5325,
         },
-        history,
+        history: Arc::new(history.collect()),
         history_run: 1,
-        history_step: 60,
+        history_now: now,
+        history_holds: true,
         marks: vec![
             joined(51, "민들레"),
             joined(39, "도토리"),
             Mark {
-                steps_ago: 20,
+                at: now - steps(20),
                 kind: MarkKind::Backup { manual: false },
             },
         ],
@@ -2504,6 +2594,10 @@ impl Backend for DemoBackend {
             .as_ref()
             .map(watch::Sender::subscribe);
         past(gate, overview)
+    }
+
+    fn sees(&self, id: Option<&str>) {
+        self.lock().seen = id.map(str::to_string);
     }
 
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
@@ -3115,12 +3209,19 @@ impl Backend for DemoBackend {
         if let Some(error) = inner.schedules.plans_error.take() {
             return ready(Err(error));
         }
-        ready(Ok(inner
+        let plans = inner.schedules.plans.get(id).cloned().unwrap_or_default();
+        let Some(mut held) = inner
             .schedules
-            .plans
-            .get(id)
-            .cloned()
-            .unwrap_or_default()))
+            .held_plans
+            .as_ref()
+            .map(watch::Sender::subscribe)
+        else {
+            return ready(Ok(plans));
+        };
+        Box::pin(async move {
+            let _ = held.wait_for(|held| !*held).await;
+            Ok(plans)
+        })
     }
 
     fn change_schedules(&self, id: &str, change: ScheduleChange) -> Fut<Result<Plans>> {
@@ -3933,7 +4034,7 @@ impl Backend for DemoBackend {
     }
 
     fn renew_link(&self) -> Fut<Result<String>> {
-        ready(Ok(self.friends.renew()))
+        self.friends.renew()
     }
 
     fn friends(&self) -> watch::Receiver<usize> {

@@ -238,6 +238,10 @@ pub struct Told {
     pub waits: bool,
     /// The loaders the games were made ready with.
     pub loaders: Vec<Option<LoaderKind>>,
+    /// What was done around the games: their settings, and their starts.
+    pub around: Vec<String>,
+    /// What the store was tidied with, and whether that was to wait then.
+    pub tidied: Vec<(fit::Had, bool)>,
 }
 
 /// A mod of the friend's.
@@ -371,8 +375,15 @@ impl Hands for Fake {
         self.told(|told| told.kept.clone())
     }
 
-    async fn plan(&self, site: &Site, _: &Pack) -> Result<Plan> {
-        self.pass("plan", &site.id.server).await?;
+    async fn plan(&self, site: &Site, _: &Pack, cancel: &CancellationToken) -> Result<Plan> {
+        // Held here as at the turn of the folder, where it can still be stopped.
+        let cancel = match self.told(|told| told.deaf) {
+            true => CancellationToken::new(),
+            false => cancel.clone(),
+        };
+        let passed = self.pass("plan", &site.id.server);
+        let passed = cancel.run_until_cancelled(passed).await;
+        passed.unwrap_or(Err(mcsm_core::Error::Cancelled.into()))?;
         let plan = self.told(|told| told.plans.get(&site.id.server).cloned());
         Ok(plan.unwrap_or_else(|| self::plan(Ask::Nothing, 0, Vec::new())))
     }
@@ -487,7 +498,22 @@ impl Hands for Fake {
         })
     }
 
+    async fn before_start(&self, site: &Site, server: &ServerCard, _: &Pack, _: &fit::Turn) {
+        let said = format!("before {} {}", site.id.server, server.id);
+        self.told(|told| told.around.push(said));
+    }
+
+    async fn tidy(&self, had: fit::Had, busy: Box<dyn Fn() -> bool + Send>) {
+        let busy = busy();
+        self.told(|told| told.tidied.push((had, busy)));
+    }
+
+    async fn game_ended(&self) {
+        self.told(|told| told.around.push("ended".to_string()));
+    }
+
     async fn go(&self, _: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
+        self.told(|told| told.around.push("go".to_string()));
         self.told(|told| told.went.push(to));
         self.pass("go", &session.player.name).await?;
         Ok(Box::new(Game(self.game.subscribe())))

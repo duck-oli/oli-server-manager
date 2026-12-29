@@ -11,7 +11,7 @@
 use std::{panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{AppContext as _, Context, QuitMode};
-use mcsm_core::logfile::LogFile;
+use mcsm_core::{handover, http::Http, installed::note_version, logfile::LogFile, update::Version};
 use mcsm_launcher::{
     Error,
     account::{Account, Ends},
@@ -24,8 +24,9 @@ use mcsm_launcher::{
     one::{self, Heard, Instance, Start},
     paths::{APP_ID, APP_NAME, Paths},
     tray::{Tray, TrayEvent},
+    updates::{self, Came, Updater},
     win,
-    work::Work,
+    work::{Updates, Work},
 };
 use mcsm_link::{Invite, Net};
 use mcsm_ui::system::{animations_enabled, message_box};
@@ -48,7 +49,10 @@ fn main() {
     // from beside the exe. `build.rs` sees to those loaded before.
     // SAFETY: takes a flag only. It cannot fail on a Windows the app runs on.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    match one::read_args(std::env::args_os().skip(1)) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // How a version of the launcher started this one, if one did.
+    let came = Came::of(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
+    match one::read_args(args) {
         Start::Demo(variant) => {
             let (_nobody, heard) = unbounded_channel();
             let demo = Arc::new(Demo::new(&variant));
@@ -57,16 +61,23 @@ fn main() {
                 stage.stage(launcher, cx);
             });
         }
-        Start::Real(link) => real(link),
+        Start::Real(link) => real(link, came),
     }
 }
 
-fn real(link: Option<Invite>) {
+fn real(link: Option<Invite>, came: Came) {
+    // A version that is watched says nothing that would keep it open: ending is what
+    // brings the one before back.
+    let say = |said: &str| {
+        if !came.watched() {
+            message_box(APP_NAME, said);
+        }
+    };
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     else {
-        message_box(APP_NAME, CANNOT_START);
+        say(CANNOT_START);
         return;
     };
     let (tell, heard) = unbounded_channel();
@@ -76,7 +87,8 @@ fn real(link: Option<Invite>) {
     };
     let first = match one::acquire(APP_ID, link.as_ref(), runtime.handle(), said) {
         Ok(Instance::First(first)) => first,
-        Ok(Instance::Second) => return,
+        // One is up, which is all the version before wants to know.
+        Ok(Instance::Second) => return came.origin.say_up(APP_ID),
         // The first one shows why.
         Ok(Instance::Refused) => std::process::exit(1),
         Ok(Instance::Unheard) => {
@@ -85,9 +97,21 @@ fn real(link: Option<Invite>) {
             std::process::exit(1);
         }
         Err(_) => {
-            message_box(APP_NAME, CANNOT_START);
+            say(CANNOT_START);
             return;
         }
+    };
+    let own = updates::own_places();
+    // A version that did not come up and could not be taken back then is now. Not
+    // while the version before still tries this one out: that one decides.
+    let back = came.passed_back();
+    let back: Vec<&str> = back.iter().map(String::as_str).collect();
+    let first = match &own {
+        Some(places) if !came.watched() => match handover::take_back_late(places, &back, first) {
+            Some(first) => first,
+            None => return,
+        },
+        _ => first,
     };
     let mut log = None;
     let opened = Paths::detect().and_then(|paths| {
@@ -100,16 +124,46 @@ fn real(link: Option<Invite>) {
         // All that it begins runs on the runtime.
         let _within = runtime.enter();
         let (shown, hands) = (backend.clone(), Arc::new(hands));
-        let work = Arc::new(Work::open(shown, hands, None, choices, win::memory_mb()));
-        Ok((backend, account, work))
+        let updater = match &own {
+            Some(places) => {
+                // Before any new one can be fetched.
+                places.clean_new();
+                note_version(places.exe());
+                updates::keep_notices(places);
+                Some(Updater::new(
+                    updates::feed(),
+                    Http::named(&paths.core(), APP_ID)?,
+                    places.clone(),
+                    Version::own(),
+                    came.origin,
+                    runtime.handle().clone(),
+                ))
+            }
+            None => None,
+        };
+        let updating = updater.clone().map(|one| one as Arc<dyn Updates>);
+        let memory = win::memory_mb();
+        let work = Arc::new(Work::open(shown, hands, updating, choices, memory));
+        if let Some(updater) = &updater {
+            updater.follow(updates::DAILY);
+        }
+        Ok((backend, account, work, updater))
     });
+    // What is to be put in place once all else is over.
+    let mut leaving = None;
     match opened {
-        Ok((backend, account, work)) => {
+        Ok((backend, account, work, updater)) => {
+            let (attending, came) = (updater.clone(), came.clone());
             run(work.clone(), true, heard, move |launcher, cx| {
                 if let Some(invite) = link {
                     launcher.add(invite, cx);
                 }
+                updates::attend(launcher, cx, attending, came);
             });
+            if let Some(updater) = &updater {
+                updater.close();
+                leaving = updater.leaving();
+            }
             // What is still owed to the disk comes before the managers, who may take
             // their time: Windows can end the launcher meanwhile.
             account.close();
@@ -129,15 +183,24 @@ fn real(link: Option<Invite>) {
                 Error::Core(mcsm_core::Error::UnsafeFolder(_)) => UNSAFE_FOLDER,
                 _ => "런처의 폴더를 읽거나 쓸 수 없습니다. PC를 다시 시작해 주세요.",
             };
-            message_box(APP_NAME, said);
+            say(said);
         }
     }
     if let Some(log) = &log {
         log.flush_at_end(END_LIMIT);
     }
-    drop(first);
     // What still runs on tokio is not waited for.
     runtime.shutdown_timeout(END_LIMIT);
+    match leaving {
+        // Watched until it has come up: this process stays for that, without a
+        // window and with nothing of the friend's open.
+        Some(leaving) => {
+            let passed_on: Vec<&str> = leaving.passed_on.iter().map(String::as_str).collect();
+            let (places, release) = (&leaving.places, &leaving.release);
+            handover::exchange(places, release, first, APP_ID, &passed_on);
+        }
+        None => drop(first),
+    }
 }
 
 /// The log, without what `may_log` keeps out of it: iroh writes addresses and

@@ -187,11 +187,10 @@ pub struct Options {
     /// The free memory of the PC in MB, `None` if it cannot be told.
     pub free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
     /// How often it is looked at what a server uses, at each pace the user can
-    /// choose, as long as someone sees it.
+    /// choose. One that no one looks at has that of `Pace::UNSEEN`.
     pub pace_interval: Arc<PaceInterval>,
     /// How often it is looked who is there, what room there is and whether a
-    /// server that did not say so is ready. What no one sees is looked at only
-    /// this often.
+    /// server that did not say so is ready, whatever the pace.
     pub look_interval: Duration,
     /// How often the folder of a server that runs is counted.
     pub count_interval: Duration,
@@ -230,7 +229,7 @@ impl Default for Options {
         Options {
             stop_limit: STOP_LIMIT,
             free_memory_mb: Arc::new(preflight::free_memory_mb),
-            pace_interval: Arc::new(|pace| Duration::from_secs(pace.seconds())),
+            pace_interval: Arc::new(Pace::interval),
             look_interval: LOOK_INTERVAL,
             count_interval: COUNT_INTERVAL,
             command_limit: COMMAND_LIMIT,
@@ -597,7 +596,7 @@ impl Supervisor {
         self.slot(id).console.read()
     }
 
-    /// What a server uses, its last hour, its room and who is there, now and from
+    /// What a server uses, its last half hour, its room and who is there, now and from
     /// now on. Watchers are told only when something is different.
     ///
     /// The folder is counted when this is first called for a server, and while it
@@ -642,19 +641,36 @@ impl Supervisor {
         self.slot(id).has_other_world(is_bad);
     }
 
-    /// How often processor, memory and network of the servers are read.
+    /// How often processor, memory and network of the server that is looked at are
+    /// read.
     pub fn pace(&self) -> Pace {
         self.shared.pace()
     }
 
-    /// Reads them this often from now on, also those of the servers that run. The
-    /// settings of the app are what holds at the start.
+    /// Reads them this often from now on, also if it runs already. The settings of
+    /// the app are what holds at the start.
     pub fn set_pace(&self, pace: Pace) {
         self.shared.set_pace(pace);
         // Those that wait for their next look see that it may be due now.
         for (_, slot) in self.slots() {
             slot.meter.wake_up();
         }
+    }
+
+    /// The user looks at this server from now on, or at none: at a page without one,
+    /// or not at the app at all. It is read at the chosen pace, and at once if that is
+    /// due by now; every other one that runs is read at `Pace::UNSEEN`.
+    pub fn look_at(&self, id: Option<&str>) {
+        if self.shared.look_at(id)
+            && let Some(id) = id
+        {
+            self.slot(id).meter.wake_up();
+        }
+    }
+
+    /// A server was removed from the list. What was read of it goes too.
+    pub fn removed(&self, id: &str) {
+        self.slot(id).meter.forget();
     }
 
     /// Lets the folder of a server be counted again, after something in it was

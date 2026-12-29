@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use super::record::{is_link, plain_folder};
-use super::{Fetch, Game, IDLE, blocking, failed};
+use super::{Fetch, Game, IDLE, blocking, failed, tidy};
 use crate::Result;
 
 /// How the name of a file ends that the manager is still sending.
@@ -81,7 +81,10 @@ fn mismatch(name: &str) -> crate::Error {
 pub(super) fn checked(store: &Path, sha512: &Sha512, name: &str) -> Result<PathBuf> {
     let file = path(store, sha512);
     match sha512_of(&file) {
-        Ok(found) if found == *sha512 => Ok(file),
+        Ok(found) if found == *sha512 => {
+            tidy::mark(store, sha512);
+            Ok(file)
+        }
         Ok(_) => {
             // A game folder that has it keeps its own name for it.
             let _ = std::fs::remove_file(&file);
@@ -244,6 +247,7 @@ pub(super) fn keep(store: &Path, from: &Path) -> Result<(Sha512, u64)> {
     let sha512 = sha512_of(from).map_err(failed(from))?;
     let size = length(from).unwrap_or(0);
     let dest = path(store, &sha512);
+    tidy::mark(store, &sha512);
     if has(store, &sha512, size) && sha512_of(&dest).is_ok_and(|there| there == sha512) {
         return Ok((sha512, size));
     }
@@ -266,6 +270,8 @@ pub(super) fn take(store: &Path, from: &Path, wanted: &[(u64, Sha512)]) -> Resul
     }
     make(store)?;
     let dest = path(store, &found);
+    // Also one that a copy keeps the old time of is new here.
+    tidy::mark(store, &found);
     if has(store, &found, size) && sha512_of(&dest).is_ok_and(|there| there == found) {
         return Ok(true);
     }

@@ -7,6 +7,10 @@ publish = false
 [features]
 # Lets `GPUI_KIT_DRIVER` click and take screenshots. Off in what is shipped.
 driver = ["gpui-kit/driver"]
+# To try an update out with a release page on this PC: the environment says where the
+# releases are and whose signature to believe. Off in what is shipped, which
+# `tools/release.py` checks.
+update-rehearsal = []
 
 [dependencies]
 # What starts the game is put in place as a trait with `async fn`.

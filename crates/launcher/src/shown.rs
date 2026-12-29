@@ -63,6 +63,8 @@ pub enum Update {
     Newest,
     New(String),
     Fetching(String),
+    /// It is there, and takes this one's place once nothing holds it.
+    Fetched(String),
     Failed(String),
     Done(String),
 }
@@ -254,6 +256,9 @@ pub struct Shown {
     pub update: Update,
     pub doing: Option<Doing>,
     pub playing: Option<Playing>,
+    /// How much is still written that must not be cut off, by work that may be over by
+    /// what else is shown.
+    pub writes: u32,
     pub of: HashMap<Id, Of>,
     /// The server that was played on last.
     pub last: Option<Id>,
@@ -280,6 +285,7 @@ impl Default for Shown {
             update: Update::Never,
             doing: None,
             playing: None,
+            writes: 0,
             of: HashMap::new(),
             last: None,
             fetched: Vec::new(),

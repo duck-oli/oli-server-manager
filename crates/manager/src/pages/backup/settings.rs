@@ -17,8 +17,8 @@ use mcsm_core::{
     plans::{AUTO_BACKUP, BackupPlan, Plans, When},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, Surface, button, card, dialog, focus_mark, icon, segmented,
-    switch, text_input,
+    BtnStyle, IconName, InputState, Surface, button, card, dialog, focus_mark, icon, reveal,
+    segmented, switch, text_input,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
@@ -357,14 +357,16 @@ impl BackupPage {
             return;
         }
         let is = self.model.read(cx).backend().check_parent(dir.clone());
-        self.folder = Some((dir.clone(), false));
+        // Nothing of another folder is said of this one.
+        let known = self.chosen.as_ref().filter(|(of, _)| *of == dir);
+        self.folder = Some((dir.clone(), known.map(|(_, one_drive)| *one_drive)));
         cx.spawn(async move |page, cx| {
             let is = is.await;
             let _ = page.update(cx, |page, cx| {
                 if let Some((seen, one_drive)) = &mut page.folder
                     && *seen == dir
                 {
-                    *one_drive = is.one_drive;
+                    *one_drive = Some(is.one_drive);
                     cx.notify();
                 }
             });
@@ -415,6 +417,7 @@ impl BackupPage {
                 if page.asked != asked || page.server.as_deref() != Some(server.as_str()) {
                     return;
                 }
+                page.chosen = Some((dir.clone(), is.one_drive));
                 if has_backups {
                     page.ask_move(server, dir, is.one_drive, window, cx);
                 } else {
@@ -510,6 +513,7 @@ impl BackupPage {
         // Asked anew: a folder can have come to be inside OneDrive. And the
         // field says what is saved.
         self.folder = None;
+        self.chosen = None;
         self.limit.forget();
         self.sync_settings(window, cx);
         window.focus(&self.back_focus, cx);
@@ -708,21 +712,24 @@ impl BackupPage {
             .gap(size::CONTROL_GAP)
             .child(change_folder)
             .children(open_folder);
-        let one_drive = self
-            .folder
-            .as_ref()
-            .is_some_and(|(_, one_drive)| *one_drive);
+        // `None` until the first answer, which then stands with the page.
+        let one_drive = self.folder.as_ref().and_then(|(_, said)| *said);
+        let of_server = server.to_string();
         let folder_said = div()
             .when_some(plan.dir.as_ref(), |this, dir| {
                 this.child(path_line("backup-folder-path", dir.display().to_string()))
             })
-            .when(one_drive, |this| {
-                this.child(
-                    div()
-                        .text(text::CAPTION)
-                        .text_color(color::WAIT)
-                        .child(line("backup-folder-one-drive", ONE_DRIVE)),
-                )
+            .when_some(one_drive, |this, inside| {
+                this.child(reveal(
+                    format!("backup-one-drive-{of_server}"),
+                    inside.then_some(()),
+                    |(), _, _| {
+                        div()
+                            .text(text::CAPTION)
+                            .text_color(color::WAIT)
+                            .child(line("backup-folder-one-drive", ONE_DRIVE))
+                    },
+                ))
             });
 
         let set_by_schedule = interval.is_none().then(|| {

@@ -22,7 +22,11 @@ use mcsm_link::{
     Friend, Invite, Key, Kind, Linked, Net, NetError, Place, Player, Port, Proto, ServerCard,
     State, Told,
 };
-use tokio::{runtime::Runtime, sync::watch, time::timeout};
+use tokio::{
+    runtime::{Handle, Runtime},
+    sync::watch,
+    time::timeout,
+};
 use uuid::Uuid;
 
 use super::Link;
@@ -45,15 +49,27 @@ impl World {
         World::in_folder(tempfile::tempdir().unwrap())
     }
 
-    /// The app as it is started on what `temp` holds.
+    /// The app as it is started on what `temp` holds, once released.
     fn in_folder(temp: tempfile::TempDir) -> World {
+        World::started(temp, CoreBackend::open_released)
+    }
+
+    /// The app as it is built, started on what `temp` holds.
+    fn as_built(temp: tempfile::TempDir) -> World {
+        World::started(temp, CoreBackend::open)
+    }
+
+    fn started(
+        temp: tempfile::TempDir,
+        open: fn(&Paths, Handle) -> mcsm_core::Result<CoreBackend>,
+    ) -> World {
         let paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        let backend = open(&paths, runtime.handle().clone()).unwrap();
         World {
             temp,
             paths,
@@ -877,6 +893,38 @@ fn jar_of(temp: &Path, name: &str) -> PathBuf {
     let file = temp.join(name);
     std::fs::write(&file, empty).unwrap();
     file
+}
+
+#[test]
+fn before_the_release_a_link_that_was_left_opens_nothing_and_says_nothing() {
+    // A link of a build that had the launcher.
+    let World {
+        temp,
+        paths,
+        runtime,
+        backend,
+    } = World::new();
+    Friends::open(&paths).invite().unwrap();
+    drop(backend);
+    drop(runtime);
+
+    // As the app is built.
+    let world = World::as_built(temp);
+    assert!(world.block(world.backend.link_trouble()).is_none());
+    assert_eq!(world.backend.link_port(), 0, "nobody can come");
+
+    // Nor is anything told of a record that cannot be read.
+    std::fs::write(world.paths.state.join("friends.json"), "{").unwrap();
+    let World {
+        temp,
+        runtime,
+        backend,
+        ..
+    } = world;
+    drop(backend);
+    drop(runtime);
+    let world = World::as_built(temp);
+    assert!(world.block(world.backend.link_trouble()).is_none());
 }
 
 #[test]

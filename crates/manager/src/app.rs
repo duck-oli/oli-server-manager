@@ -84,7 +84,7 @@ use crate::{
     open::Place,
     pages::{
         add_server::{AddForm, Listed as FolderListed, Mode},
-        object,
+        home, object,
         settings::SettingsDemo,
     },
     shell::Shell,
@@ -269,7 +269,7 @@ impl ServerView {
         // the server. What is of a later run than the state knows of stays.
         let is_old = |newest| self.told.history_run < newest;
         if self.newest.is_some_and(is_old) {
-            self.overview.history = Overview::default().history;
+            self.overview.history = Arc::default();
             self.overview.marks.clear();
         }
     }
@@ -438,6 +438,8 @@ pub enum Question {
     CancelDownloads,
     /// So many friends are on, whom the end of the app cuts off. Yes ends it.
     Friends(usize),
+    /// A new invite link cuts off who came by the one before. Yes makes it.
+    NewLink,
     /// Servers of an earlier run that still run. Yes ends them.
     Orphans(Vec<Orphan>),
     /// The window was made small instead of closed, because there is no icon
@@ -807,6 +809,12 @@ impl AppModel {
         self.settings.as_ref()
     }
 
+    /// How far back the curves reach, by the pace that is chosen.
+    pub fn span(&self) -> Duration {
+        let pace = self.settings.as_ref().map(|settings| settings.look_pace);
+        pace.unwrap_or_default().span()
+    }
+
     pub fn folded(&self) -> bool {
         self.folded
             .unwrap_or_else(|| self.settings.as_ref().is_some_and(|s| s.nav_folded))
@@ -821,6 +829,11 @@ impl AppModel {
     /// they say the same.
     pub fn question(&self) -> Option<(u64, &Question)> {
         let (number, question) = self.questions.front()?;
+        // The end of the app is not asked about while a new link is made.
+        let at_the_end = matches!(question, Question::Friends(_) | Question::CancelDownloads);
+        if at_the_end && self.friends.renewing() {
+            return None;
+        }
         Some((*number, question))
     }
 
@@ -1530,6 +1543,11 @@ impl AppModel {
                     self.end_as_asked(cx);
                 }
             }
+            Question::NewLink => {
+                if yes {
+                    self.renew_link(cx);
+                }
+            }
             Question::Minimized | Question::Failed { .. } => {}
             Question::BackupNeedsRights {
                 id, cause, notices, ..
@@ -1635,6 +1653,7 @@ impl AppModel {
                     self.hidden = true;
                     // The next window is not the minimized one.
                     self.minimized = false;
+                    self.tell_what_is_seen();
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
@@ -1860,13 +1879,14 @@ impl AppModel {
         self.leave(cx);
     }
 
-    /// Whether all that the user changed of the settings, the schedules and the
-    /// order of the servers is on the disk.
+    /// Whether all that the user changed of the settings, the schedules, the
+    /// order of the servers and what friends get is on the disk.
     fn written(&self) -> bool {
         self.unsaved.is_empty()
             && self.changes.is_empty()
             && self.layout.pending.is_empty()
             && !self.schedules_unsaved()
+            && self.friends.settled()
     }
 
     /// Ends the app, once that is decided, unless something has come up since
@@ -2289,8 +2309,17 @@ impl AppModel {
         item
     }
 
+    /// Tells the backend which server the user sees now: none while the window is
+    /// minimized or in the notification area. One behind another window counts as
+    /// seen.
+    fn tell_what_is_seen(&self) {
+        let seen = !self.hidden && !self.minimized && self.page.of_a_server();
+        let id = self.selected().filter(|item| seen && item.view().is_some());
+        self.backend.sees(id.map(|item| item.id.as_str()));
+    }
+
     fn watch_overview(&mut self, cx: &mut Context<Self>) {
-        // No one sees it while there is no window, and it is read less often then.
+        self.tell_what_is_seen();
         if self.hidden {
             self.overview = None;
             self.home_overviews.clear();
@@ -2351,17 +2380,21 @@ impl AppModel {
             loop {
                 let now = overview.borrow_and_update().clone();
                 let applied = this.update(cx, |model, cx| {
-                    // Readings come as often as every second. What a page does not
+                    // Readings come as often as twice a second. What a page does not
                     // show, or shows already, is no reason to draw anything anew.
-                    let shows = matches!(
-                        model.page,
-                        Page::Overview | Page::Performance | Page::Users | Page::Home
-                    );
+                    let page = model.page;
                     if let Some(view) = model.view_of(&of) {
                         let before = view.overview.clone();
                         view.told = now;
                         view.show_told();
-                        if shows && view.overview != before {
+                        let now = &view.overview;
+                        let is_new = match page {
+                            Page::Overview | Page::Performance => *now != before,
+                            Page::Users => now.players != before.players,
+                            Page::Home => home::shown_of(now) != home::shown_of(&before),
+                            _ => false,
+                        };
+                        if is_new {
                             cx.notify();
                         }
                     }

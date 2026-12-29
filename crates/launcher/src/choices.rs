@@ -1,7 +1,11 @@
 //! What the friend chose, kept in `state\choices.json`: for each server what they set
 //! in place of what its manager recommends, and which one they played on last.
 
-use std::{collections::HashMap, io::ErrorKind, path::PathBuf};
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
@@ -14,6 +18,9 @@ use crate::{
 };
 
 const FILE: &str = "choices.json";
+/// The folders the friend set for games, one to a line, beside the choices: the removal
+/// of the launcher reads it and leaves them, see `tools/launcher.iss`.
+pub const FOLDERS: &str = "game-folders.txt";
 const SHAPE: u32 = 1;
 const MAX_FILE: u64 = 4 << 20;
 
@@ -99,14 +106,19 @@ impl Choices {
             });
         };
         let own = stored.servers.into_iter();
-        Ok(Choices {
+        let choices = Choices {
             own: own
                 .filter_map(|one| Some((one.id.id()?, one.own)))
                 .collect(),
             last: stored.last.and_then(StoredId::id),
             told_tray: stored.told_tray,
             file,
-        })
+        };
+        // One that was set before there was such a list is in it from here on.
+        if choices.list_folders().is_err() {
+            tracing::warn!("the game folders are not listed");
+        }
+        Ok(choices)
     }
 
     pub fn of(&self, id: &Id) -> Own {
@@ -119,6 +131,12 @@ impl Choices {
         } else {
             self.own.insert(id.clone(), own);
         }
+    }
+
+    /// The servers the friend chose a folder of their own for.
+    pub fn folders(&self) -> impl Iterator<Item = (&Id, &PathBuf)> {
+        let own = self.own.iter();
+        own.filter_map(|(id, own)| Some((id, own.folder.as_ref()?)))
     }
 
     /// Shows all servers of a manager again.
@@ -165,8 +183,40 @@ impl Choices {
             servers,
         };
         let text = serde_json::to_vec(&stored).map_err(|_| Error::NotWritten)?;
-        Ok(write_atomic(&self.file, &text)?)
+        write_atomic(&self.file, &text)?;
+        self.list_folders()
     }
+
+    fn list_folders(&self) -> Result<()> {
+        let mut lines = Vec::new();
+        for folder in self.own.values().filter_map(|own| own.folder.as_deref()) {
+            lines.push(written(folder));
+            // Also where it is, if a link leads there.
+            if let Ok(whole) = folder.canonicalize() {
+                lines.push(written(&whole));
+            }
+        }
+        lines.sort();
+        lines.dedup();
+        // With the mark by which the installer knows UTF-8.
+        let mut text = String::from('\u{feff}');
+        for line in lines {
+            text.push_str(&line);
+            text.push_str("\r\n");
+        }
+        let list = self.file.with_file_name(FOLDERS);
+        Ok(write_atomic(&list, text.as_bytes())?)
+    }
+}
+
+/// A path as the installer writes one.
+fn written(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let path = match path.strip_prefix(r"\\?\UNC\") {
+        Some(shared) => format!(r"\\{shared}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+    };
+    path.trim_end_matches('\\').to_string()
 }
 
 #[cfg(test)]

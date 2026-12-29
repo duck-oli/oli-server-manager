@@ -16,11 +16,11 @@ use mcsm_core::{content::Kind, web_files::WebFile};
 use tokio::sync::watch;
 
 use crate::{
-    BtnStyle, IconName,
+    BtnStyle, IconName, Rise as _,
     bar::format_file_size,
     button, card,
     find::Fut,
-    line,
+    line, newcomers, reveal,
     tokens::{StyledText as _, color, radius, size, text as style},
     with_margin_scrollbar,
 };
@@ -374,7 +374,7 @@ fn title_of(name: &str) -> &str {
 }
 
 impl Render for Web {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let files: Vec<WebFile> = self.offered().cloned().collect();
         let waiting = self.watching.is_some() && files.is_empty();
         let web = cx.entity().downgrade();
@@ -401,16 +401,22 @@ impl Render for Web {
                     .child(line("web-how", "CurseForge는 웹 페이지에서 받습니다")),
             )
             .child(open)
-            .when(waiting, |way| {
-                way.child(
+            // Closes as the card of a file that came takes its turn.
+            .child(
+                reveal("web-waiting-place", waiting.then_some(()), |(), _, _| {
                     div()
                         .text_color(color::DIM)
-                        .child(line("web-waiting", "받은 파일을 기다리는 중")),
-                )
-            });
+                        .child(line("web-waiting", "받은 파일을 기다리는 중"))
+                })
+                .gap(size::CONTENT_GAP),
+            );
+        let paths = files.iter().map(|file| file.path.clone());
+        let came = newcomers("web-came", self.address, paths, window, cx);
         let mut cards = Vec::with_capacity(files.len());
         for (ix, file) in files.iter().enumerate() {
-            cards.push(self.file(ix, file, cx));
+            let part = came.get(&file.path).copied().unwrap_or(1.);
+            let card = self.file(ix, file, cx);
+            cards.push(div().flex_none().risen(part, Pixels::ZERO).child(card));
         }
         let area = div()
             .id("web-list")

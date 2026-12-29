@@ -116,8 +116,8 @@ impl FriendsPage {
                 div()
                     .truncate()
                     .text(style::CAPTION)
-                    .text_color(match row.from {
-                        Came::Web => color::WAIT,
+                    .text_color(match (row.unsent, &row.from) {
+                        (Some(_), _) | (_, Came::Web) => color::WAIT,
                         _ => color::DIM,
                     })
                     .child(under.clone()),
@@ -149,9 +149,9 @@ impl FriendsPage {
             .read_as(format!("{title} 필수"))
             .on_change({
                 let name = name.clone();
-                move |on, window, cx| {
+                move |on, _, cx| {
                     let _ = page.update(cx, |page, cx| {
-                        page.set_must(place, name.clone(), on, window, cx);
+                        page.set_must(place, name.clone(), on, cx);
                     });
                 }
             });

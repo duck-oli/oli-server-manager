@@ -1,0 +1,544 @@
+//! The launcher's own update, done as the server manager does its own with what is
+//! in `mcsm-core`: a new version is looked for at the start and once a day, fetched
+//! only when the friend presses [업데이트], and put in place once the launcher can
+//! end. It never ends for it while a game runs, files are fitted or a sign-in is
+//! under way, nor while a window over the page is open. The page that was in front
+//! is in front again afterwards.
+//!
+//! Only the launcher its setup has put in place does any of this, see [`installed`].
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use gpui_kit::Context;
+use mcsm_core::{
+    handover::{Origin, STUCK, came_up_well},
+    http::Http,
+    update::{Feed, LAUNCHER, Places, Release, Version},
+};
+use tokio::{runtime::Handle, sync::watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    app::{Launcher, Page},
+    backend::Reach,
+    paths::{APP_ID, APP_NAME},
+    shown::{Id, Login, Shown, Update},
+    work::Updates,
+};
+
+/// How often a new version is looked for while the launcher runs.
+pub const DAILY: Duration = Duration::from_secs(24 * 3600);
+/// The name of the exe, as `tools/launcher.iss` has it.
+const EXE: &str = "oli-launcher.exe";
+const NOTICES: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
+/// What says to the version that follows which page was in front.
+const AT: &str = "--at";
+const HOME: &str = "home";
+const SETTINGS: &str = "settings";
+/// How often it is seen whether the launcher can end for a new version, and how many
+/// times in a row that has to be so: a game may follow the files at once.
+const SEE: Duration = Duration::from_millis(500);
+const QUIET: u32 = 4;
+/// How often it is seen whether the window is there, and how long a new version may
+/// take to open it. Well below what the version before waits.
+const LOOK: Duration = Duration::from_millis(100);
+const WINDOW_LIMIT: Duration = Duration::from_secs(30);
+
+/// Where the launcher is, if it was put there by its setup: `%LOCALAPPDATA%` is
+/// `local`. One that stands somewhere else, such as a build, says nothing of updates.
+pub fn installed(exe: &Path, local: &Path) -> Option<Places> {
+    let there = local.join("Programs").join(APP_NAME).join(EXE);
+    let plain = |path: &Path| path.to_string_lossy().to_lowercase();
+    (plain(exe) == plain(&there)).then(|| Places::of(exe))
+}
+
+/// [`installed`] of the exe that runs.
+pub fn own_places() -> Option<Places> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())?;
+    installed(&std::env::current_exe().ok()?, &PathBuf::from(local))
+}
+
+/// Where new versions of the launcher come from.
+pub fn feed() -> Feed {
+    // Never in what is shipped: it lets the environment say whom to believe.
+    #[cfg(feature = "update-rehearsal")]
+    if let (Ok(releases), Ok(key)) = (
+        std::env::var("MCSM_UPDATE_FEED"),
+        std::env::var("MCSM_UPDATE_KEY"),
+    ) && let Ok(key) = std::fs::read(key).unwrap_or_default().try_into()
+    {
+        return Feed::new(&releases, key).for_app(LAUNCHER);
+    }
+    Feed::official().for_app(LAUNCHER)
+}
+
+/// The licenses of what others made and is in the exe, which the setup puts beside
+/// it. An update replaces the exe alone, so the one that runs writes its own there.
+pub fn keep_notices(places: &Places) {
+    let beside = places.exe().with_file_name("THIRD-PARTY-NOTICES.txt");
+    let kept = std::fs::read(&beside).is_ok_and(|kept| kept == NOTICES.as_bytes());
+    if !kept && let Err(error) = std::fs::write(&beside, NOTICES) {
+        tracing::warn!(kind = ?error.kind(), "the licenses cannot be written");
+    }
+}
+
+/// How this start of the launcher came about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Came {
+    pub origin: Origin,
+    /// The page that was in front before the version before ended for this one.
+    pub back_to: Option<Page>,
+}
+
+impl Came {
+    /// From the arguments of the start.
+    pub fn of(args: impl IntoIterator<Item = String>) -> Came {
+        let args: Vec<String> = args.into_iter().collect();
+        let origin = Origin::of(args.iter().cloned());
+        // Read only of a start that a version of the launcher made.
+        let after = match origin {
+            Origin::Updated(_) => 2,
+            Origin::Failed => 1,
+            // The new one that could not be taken back is as the user's own start,
+            // and still has the page of before.
+            Origin::User if args.first().is_some_and(|one| one == STUCK) => 1,
+            Origin::User => args.len(),
+        };
+        let back_to = match args.get(after..) {
+            Some([name, value, ..]) if name == AT => page_of(value),
+            _ => None,
+        };
+        Came { origin, back_to }
+    }
+
+    /// The version before waits to hear how this one gets on, and takes over if it
+    /// ends: nothing is to be shown that would keep it open.
+    pub fn watched(&self) -> bool {
+        matches!(self.origin, Origin::Updated(_))
+    }
+
+    /// What is passed on to the version before, where this start takes it back.
+    pub fn passed_back(&self) -> Vec<String> {
+        self.back_to.as_ref().map(passed_on).unwrap_or_default()
+    }
+}
+
+/// What the version that follows is given, to have `page` in front again.
+pub fn passed_on(page: &Page) -> Vec<String> {
+    let value = match page {
+        // Also: else the start goes to the server that was played on last.
+        Page::Home => HOME.to_string(),
+        Page::Settings => SETTINGS.to_string(),
+        Page::Server(id) => {
+            // What a manager calls a server. No argument can hold some of it.
+            if id.server.chars().any(char::is_control) {
+                return Vec::new();
+            }
+            let host: String = id.host.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("{host}:{}", id.server)
+        }
+    };
+    vec![AT.to_string(), value]
+}
+
+fn page_of(value: &str) -> Option<Page> {
+    match value {
+        HOME => return Some(Page::Home),
+        SETTINGS => return Some(Page::Settings),
+        _ => {}
+    }
+    let (hex, server) = value.split_once(':')?;
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut host = [0; 32];
+    for (at, byte) in host.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok()?;
+    }
+    Some(Page::Server(Id {
+        host,
+        server: server.to_string(),
+    }))
+}
+
+/// Whether the launcher cannot end now: a game it has started runs, files are being
+/// fitted or still written, or a sign-in is under way.
+pub fn holds(shown: &Shown) -> bool {
+    shown.playing.is_some()
+        || shown.doing.is_some()
+        || shown.writes > 0
+        || shown.login == Login::Asking
+}
+
+/// What is to be put in place once the launcher is over.
+#[derive(Debug, Clone)]
+pub struct Leaving {
+    pub places: Places,
+    pub release: Release,
+    /// What whichever version is started next is given.
+    pub passed_on: Vec<String>,
+}
+
+/// What goes on for a new version. One at a time.
+#[derive(Debug, Default)]
+enum Busy {
+    #[default]
+    No,
+    Looking,
+    Fetching,
+    /// It is beside the exe, and waits for the launcher to end.
+    Fetched(Release),
+}
+
+#[derive(Default)]
+struct Known {
+    busy: Busy,
+    /// The newest there is, if it is newer than this one.
+    found: Option<Release>,
+    /// This one is here as the next one did not come up, which is still to be said.
+    came_back: bool,
+    leaving: Option<Leaving>,
+}
+
+/// Finds and fetches new versions, and tells the screens how it goes.
+pub struct Updater(Arc<Inner>);
+
+struct Inner {
+    feed: Feed,
+    http: Http,
+    places: Places,
+    own: Version,
+    handle: Handle,
+    state: watch::Sender<Update>,
+    known: Mutex<Known>,
+    /// Ends all that goes on.
+    stop: CancellationToken,
+}
+
+impl Updater {
+    /// `own` is the version that runs, and `origin` how it was started. What it does
+    /// runs on `handle`.
+    pub fn new(
+        feed: Feed,
+        http: Http,
+        places: Places,
+        own: Version,
+        origin: Origin,
+        handle: Handle,
+    ) -> Arc<Updater> {
+        let state = match origin {
+            Origin::Updated(_) => Update::Done(own.to_string()),
+            Origin::User | Origin::Failed => Update::Newest,
+        };
+        let known = Known {
+            came_back: origin == Origin::Failed,
+            ..Known::default()
+        };
+        Arc::new(Updater(Arc::new(Inner {
+            feed,
+            http,
+            places,
+            own,
+            handle,
+            state: watch::Sender::new(state),
+            known: Mutex::new(known),
+            stop: CancellationToken::new(),
+        })))
+    }
+
+    pub fn places(&self) -> &Places {
+        &self.0.places
+    }
+
+    /// Looks for a new version now, and again each time `every` has gone by. Nobody
+    /// is told of a look that did not work.
+    pub fn follow(&self, every: Duration) {
+        let inner = self.0.clone();
+        let stop = self.0.stop.clone();
+        self.0
+            .handle
+            .spawn(stop.run_until_cancelled_owned(async move {
+                loop {
+                    inner.look(false);
+                    tokio::time::sleep(every).await;
+                }
+            }));
+    }
+
+    /// Whether a new version is fetched and waits for the launcher to end.
+    pub fn waits(&self) -> bool {
+        matches!(self.0.known().busy, Busy::Fetched(_))
+    }
+
+    /// The launcher ends now for the version that waits, with `page` in front.
+    pub fn leave(&self, page: &Page) {
+        let mut known = self.0.known();
+        if let Busy::Fetched(release) = &known.busy {
+            known.leaving = Some(Leaving {
+                places: self.0.places.clone(),
+                release: release.clone(),
+                passed_on: passed_on(page),
+            });
+        }
+    }
+
+    /// What is to be put in place once the launcher is over, if it ends for that.
+    pub fn leaving(&self) -> Option<Leaving> {
+        self.0.known().leaving.clone()
+    }
+
+    /// Gives up what goes on. What is half fetched goes with it.
+    pub fn close(&self) {
+        self.0.stop.cancel();
+    }
+}
+
+impl Updates for Updater {
+    fn state(&self) -> watch::Receiver<Update> {
+        self.0.state.subscribe()
+    }
+
+    /// As the friend asks for it, who is told if it does not work.
+    fn look(&self) {
+        self.0.look(true);
+    }
+
+    fn fetch(&self) {
+        let found = {
+            let mut known = self.0.known();
+            if matches!(known.busy, Busy::Fetching | Busy::Fetched(_)) {
+                return;
+            }
+            // Also in place of a look that is under way.
+            known.busy = Busy::Fetching;
+            known.found.clone()
+        };
+        let version = found.as_ref().map(|one| one.version.to_string());
+        self.0.say(Update::Fetching(version.unwrap_or_default()));
+        let inner = self.0.clone();
+        self.0.handle.spawn(async move { inner.fetch(found).await });
+    }
+}
+
+impl Inner {
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn say(&self, state: Update) {
+        self.state.send_replace(state);
+    }
+
+    fn look(self: &Arc<Self>, asked: bool) {
+        {
+            let mut known = self.known();
+            if !matches!(known.busy, Busy::No) {
+                return;
+            }
+            known.busy = Busy::Looking;
+        }
+        let inner = self.clone();
+        let stop = self.stop.clone();
+        self.handle
+            .spawn(stop.run_until_cancelled_owned(async move {
+                let looked = inner.feed.look(&inner.http, inner.own).await;
+                let mut known = inner.known();
+                // The friend has pressed [업데이트] meanwhile.
+                if !matches!(known.busy, Busy::Looking) {
+                    return;
+                }
+                known.busy = Busy::No;
+                match looked {
+                    Ok(Some(release)) => {
+                        let version = release.version.to_string();
+                        known.found = Some(release);
+                        inner.say(match std::mem::take(&mut known.came_back) {
+                            true => Update::Failed(version),
+                            false => Update::New(version),
+                        });
+                    }
+                    Ok(None) => {
+                        known.found = None;
+                        // That it was updated stays to be read.
+                        let done = matches!(*inner.state.borrow(), Update::Done(_));
+                        if !done {
+                            inner.say(Update::Newest);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(kind = error.kind(), "cannot look for a new version");
+                        if asked {
+                            inner.say(Update::Failed(String::new()));
+                        }
+                    }
+                }
+            }));
+    }
+
+    async fn fetch(self: Arc<Self>, found: Option<Release>) {
+        let release = match found {
+            Some(release) => Ok(Some(release)),
+            None => self.feed.look(&self.http, self.own).await,
+        };
+        let release = match release {
+            Ok(Some(release)) => release,
+            Ok(None) => return self.over(Update::Newest),
+            Err(error) => {
+                tracing::warn!(kind = error.kind(), "cannot look for a new version");
+                return self.over(Update::Failed(String::new()));
+            }
+        };
+        let version = release.version.to_string();
+        self.say(Update::Fetching(version.clone()));
+        tracing::info!(version = %release.version, "the friend wants the new version");
+        let fetched = self
+            .feed
+            .fetch(&self.http, &release, &self.places, &|_, _| {}, &self.stop)
+            .await;
+        match fetched {
+            Ok(()) => {
+                let mut known = self.known();
+                known.came_back = false;
+                known.found = Some(release.clone());
+                known.busy = Busy::Fetched(release);
+                drop(known);
+                self.say(Update::Fetched(version));
+            }
+            Err(error) => {
+                tracing::warn!(kind = error.kind(), "cannot fetch the new version");
+                self.over(Update::Failed(version));
+            }
+        }
+    }
+
+    /// Nothing was fetched: the next try looks again, at what is there then.
+    fn over(&self, state: Update) {
+        let mut known = self.known();
+        known.busy = Busy::No;
+        known.found = None;
+        self.say(state);
+    }
+}
+
+/// What a launcher that has a window does for its updates: it puts the page of
+/// before in front, says that it is up, and ends for a new version that was fetched
+/// once nothing holds it.
+pub fn attend(
+    launcher: &mut Launcher,
+    cx: &mut Context<Launcher>,
+    updater: Option<Arc<Updater>>,
+    came: Came,
+) {
+    match came.back_to {
+        Some(Page::Server(id)) if launcher.desk().shown().borrow().find(&id).is_none() => {
+            open_once_read(launcher, cx, id);
+        }
+        Some(page) => launcher.open(page, cx),
+        None => {}
+    }
+    say_up(
+        cx,
+        updater.as_ref().map(|one| one.places().clone()),
+        came.origin,
+    );
+    let Some(updater) = updater else {
+        return;
+    };
+    let fetched = updater.clone();
+    launcher.ask_for_updates(move || fetched.waits());
+    cx.spawn(async move |this, cx| {
+        let mut quiet = 0;
+        loop {
+            cx.background_executor().timer(SEE).await;
+            let left = this.update(cx, |launcher, cx| {
+                let held = !updater.waits()
+                    || holds(&launcher.desk().shown().borrow())
+                    || mcsm_ui::dialog_is_open(cx);
+                quiet = if held { 0 } else { quiet + 1 };
+                if quiet < QUIET {
+                    return false;
+                }
+                updater.leave(launcher.page());
+                tracing::info!("the launcher ends for the new version");
+                launcher.quit(cx);
+                true
+            });
+            if left.unwrap_or(true) {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Opens the page of a server that is not in the first list, once the list of its manager
+/// has it, unless the friend has gone elsewhere by then.
+fn open_once_read(launcher: &Launcher, cx: &mut Context<Launcher>, id: Id) {
+    let front = launcher.page().clone();
+    let mut shown = launcher.desk().shown();
+    cx.spawn(async move |this, cx| {
+        let over = |shown: &Shown| shown.find(&id).is_some() || !is_being_read(shown, &id.host);
+        let Ok(there) = shown
+            .wait_for(over)
+            .await
+            .map(|shown| shown.find(&id).is_some())
+        else {
+            return;
+        };
+        let _ = this.update(cx, |launcher, cx| {
+            if there && *launcher.page() == front {
+                launcher.open(Page::Server(id), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Whether nothing is heard of the list of this manager yet: there is only what was kept
+/// of it.
+fn is_being_read(shown: &Shown, host: &[u8; 32]) -> bool {
+    shown.managers.iter().any(|manager| {
+        manager.host == *host
+            && match manager.reach {
+                Reach::Connecting => true,
+                Reach::There { .. } => manager.servers.iter().all(|server| server.card.is_none()),
+                _ => false,
+            }
+    })
+}
+
+/// Once there is a window the launcher has come up: what it keeps was read before.
+/// The version before is told so where it waits, and goes.
+fn say_up(cx: &mut Context<Launcher>, places: Option<Places>, origin: Origin) {
+    cx.spawn(async move |this, cx| {
+        let mut waited = Duration::ZERO;
+        loop {
+            let Ok(there) = this.update(cx, |launcher, _| launcher.window().is_some()) else {
+                return;
+            };
+            if there {
+                break;
+            }
+            // Without a window a new version is of no use, and ends so that the
+            // version before comes back. That one would take a silence for slowness.
+            if waited >= WINDOW_LIMIT && matches!(origin, Origin::Updated(_)) {
+                tracing::error!("this new version has no window");
+                let _ = this.update(cx, |launcher, cx| launcher.quit(cx));
+                return;
+            }
+            cx.background_executor().timer(LOOK).await;
+            waited += LOOK;
+        }
+        origin.say_up(APP_ID);
+        // Also where the process that made the exchange is gone by now. It takes its
+        // time: the one before may still wait to hear that this one is up.
+        if let Some(places) = places {
+            std::thread::spawn(move || came_up_well(&places));
+        }
+    })
+    .detach();
+}

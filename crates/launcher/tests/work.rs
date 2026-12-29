@@ -72,6 +72,62 @@ async fn playing_does_one_thing_after_another_up_to_the_game() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_settings_are_set_before_the_game_and_taken_once_it_has_ended() {
+    let world = world().await;
+    world.plays("lab").await;
+    let around = || world.fake.told(|told| told.around.clone());
+    assert_eq!(around(), ["before lab lab", "go"]);
+    world.ends(Ended::Fine).await;
+    assert_eq!(around(), ["before lab lab", "go", "ended"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_settings_of_a_game_of_before_are_taken_too() {
+    let world = world_with(two(), |told| {
+        told.earlier = Some("oak".into());
+    })
+    .await;
+    world.ends(Ended::Fine).await;
+    assert_eq!(world.fake.told(|told| told.around.clone()), ["ended"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_the_start_the_store_is_tidied_by_what_the_launcher_has() {
+    let folder = PathBuf::from(r"D:\games\lab");
+    let chosen = folder.clone();
+    let choose = move |choices: &mut Choices| {
+        let of_lab = Own {
+            folder: Some(chosen),
+            ..Own::default()
+        };
+        choices.set(&id("lab"), of_lab);
+        let out = Own {
+            hidden: true,
+            ..Own::default()
+        };
+        choices.set(&id("oak"), out);
+    };
+    let world = world_after(two(), |_| {}, choose).await;
+    let lab = id("lab").host;
+    let had = fit::Had {
+        kept: vec![(lab, "lab".to_string())],
+        folders: vec![(lab, "lab".to_string(), folder)],
+    };
+    assert_eq!(world.fake.told(|told| told.tidied.clone()), [(had, false)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_store_is_not_tidied_under_a_game_of_before() {
+    let world = world_with(two(), |told| {
+        told.earlier = Some("oak".into());
+    })
+    .await;
+    let tidied = world.fake.told(|told| told.tidied.clone());
+    assert!(tidied.iter().all(|(_, busy)| *busy), "{tidied:?}");
+    assert_eq!(tidied.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_game_starts_in_the_turn_of_its_folder() {
     let world = world().await;
     let folder = world.paths.games.join("lab");
@@ -2251,4 +2307,69 @@ async fn a_mod_that_is_on_again_before_the_start_stops_it() {
     assert!(shown.of[&id("lab")].mine.all_off.is_empty(), "as it was");
     assert_eq!(shown.doing, None);
     assert_eq!(world.line("lab").acts.first(), Some(&Act::PlayWithout));
+}
+
+// What is written at the end.
+
+/// Whether the end of the launcher waits for what is held, and comes once it is let on.
+async fn ends_only_after_what_is_written(world: &World, of: &str) {
+    let closing = world.work.close();
+    tokio::pin!(closing);
+    let early = tokio::time::timeout(Duration::from_secs(10), &mut closing).await;
+    assert!(early.is_err(), "it ends under {of}");
+    world.fake.let_on();
+    closing.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_launcher_does_not_end_under_a_file_that_is_taken_in() {
+    let world = by_hand().await;
+    world.fake.hold("take");
+    world.work.put_in(&id("lab"), Some("X:/right.jar".into()));
+    world.called("take lab").await;
+    assert_eq!(world.now().writes, 1);
+    ends_only_after_what_is_written(&world, "the file").await;
+    assert_eq!(world.now().writes, 0);
+    let left = world.fake.told(|told| told.plans["lab"].by_hand.len());
+    assert_eq!(left, 0, "it is taken in to its end");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_launcher_does_not_end_under_a_cancelled_job_that_still_writes() {
+    // The look for what to fetch goes to its end by itself, and so may the fetching.
+    for point in ["plan", "fit"] {
+        let world = world().await;
+        world.fake.told(|told| told.deaf = true);
+        world.fake.hold(point);
+        world.press("lab");
+        world.called(&format!("{point} lab")).await;
+        world.rest().await;
+        world.work.act(&id("lab"), &Act::Cancel);
+        world.rest().await;
+        assert_eq!(world.now().doing, None, "{point}");
+        assert!(world.now().writes > 0, "{point}");
+        ends_only_after_what_is_written(&world, point).await;
+        assert_eq!(world.now().writes, 0, "{point}");
+    }
+}
+
+/// It would set records right and move files, long after the friend said no.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_is_cancelled_before_its_turn_does_not_begin() {
+    let world = world().await;
+    world.fake.hold("plan");
+    world.press("lab");
+    world.called("plan lab").await;
+    world.work.act(&id("lab"), &Act::Cancel);
+    world.rest().await;
+    assert_eq!(world.now().writes, 0, "nothing waits for the turn any more");
+}
+
+/// Nothing is left as written once work is over.
+#[tokio::test(start_paused = true)]
+async fn what_was_written_is_over_with_the_work() {
+    let world = world().await;
+    world.plays("lab").await;
+    world.rest().await;
+    assert_eq!(world.now().writes, 0);
 }

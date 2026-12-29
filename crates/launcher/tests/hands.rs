@@ -3,14 +3,25 @@
 
 mod common;
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::os::windows::fs::FileTimesExt;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use common::*;
-use mcsm_core::{content::modrinth::Modrinth, http::Http, java::JavaStore};
+use mcsm_core::{
+    content::modrinth::Modrinth,
+    http::{Fetch as _, Http},
+    java::JavaStore,
+};
 use mcsm_launcher::{
     account::{Account, Ends},
     backend::{Backend, Reach, Real as Managers},
     desk::Moved,
+    fit::Had,
     game::Home,
     hands::{Hands, Real, Site, minecraft_in, overlap},
     loaders::Web,
@@ -18,8 +29,10 @@ use mcsm_launcher::{
     play::Play,
     shown::{Id, Own},
 };
-use mcsm_link::{Invite, Net, NetError, Pack, Place, Port, Proto, State};
+use mcsm_link::{File, Invite, Net, NetError, Pack, Place, Port, Proto, Source, State};
+use sha2::{Digest, Sha512};
 use tokio::{net::TcpListener, time::timeout};
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 struct World {
     hands: Real,
@@ -144,6 +157,71 @@ async fn only_an_empty_folder_can_hold_a_game() {
     world.managers.close().await;
 }
 
+/// The removal of the launcher would take it with what can be fetched again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_is_not_put_into_the_launchers_own_folder_but_under_games() {
+    let world = world().await;
+    let paths = Paths::under(world.temp.path());
+    let empty = |folder: PathBuf| {
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    for own in [
+        empty(paths.cache.join("mine")),
+        empty(paths.tmp.join("mine")),
+        empty(paths.java.join("mine")),
+        empty(paths.minecraft.join("saves")),
+        empty(paths.state.join("mine")),
+        empty(paths.root.join("MINE")),
+        // Also by way of a place outside that leads there.
+        {
+            let link = world.temp.path().join("linked");
+            junction(&link, &paths.cache);
+            empty(link.join("by-link"))
+        },
+    ] {
+        assert_eq!(world.hands.can_hold(&own).await, Moved::No, "{own:?}");
+    }
+    let games = empty(paths.games.join("elsewhere"));
+    assert_eq!(world.hands.can_hold(&games).await, Moved::Done);
+    let beside = empty(world.temp.path().join("oli-launcher-worlds"));
+    assert_eq!(world.hands.can_hold(&beside).await, Moved::Done);
+    world.managers.close().await;
+}
+
+#[cfg(windows)]
+fn junction(link: &std::path::Path, to: &std::path::Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// Who serves a file is told that the launcher asks, not the manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_launcher_fetches_is_asked_for_by_its_own_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    let managers = Managers::open(&paths, Net::Here { host: 1 }).await.unwrap();
+    let account = Arc::new(Account::open(&paths.state, Ends::local(1)));
+    let hands = Real::new(account, managers.friends(), &paths).unwrap();
+    let server = MockServer::start().await;
+    let answer = ResponseTemplate::new(200);
+    Mock::given(method("GET"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    hands.http.get(&server.uri()).await.unwrap();
+    let asked = server.received_requests().await.unwrap();
+    let agent = asked[0].headers.get("user-agent").unwrap();
+    let want = concat!("oli-launcher/", env!("CARGO_PKG_VERSION"));
+    assert_eq!(agent.to_str().unwrap(), want);
+    managers.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_server_has_its_folder_or_that_of_the_friend() {
     let world = world().await;
@@ -180,6 +258,54 @@ async fn a_list_that_is_kept_is_only_that_of_its_manager() {
     let mut other = world.id.clone();
     other.host[31] ^= 1;
     assert!(world.hands.kept_pack(&other).await.is_none());
+    world.managers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_kept_list_names_stays_in_the_store() {
+    let world = world().await;
+    let store = world.temp.path().join("oli-launcher/cache/files");
+    fs::create_dir_all(&store).unwrap();
+    let old = |bytes: &[u8]| {
+        let sha512: [u8; 64] = Sha512::digest(bytes).into();
+        let name: String = sha512.iter().map(|byte| format!("{byte:02x}")).collect();
+        let file = store.join(name);
+        fs::write(&file, bytes).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(100 * 24 * 60 * 60);
+        let times = fs::FileTimes::new().set_modified(then).set_created(then);
+        let open = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        open.set_times(times).unwrap();
+        (sha512, file)
+    };
+    let ((named, listed), (_, other)) = (old(b"mod a"), old(b"nobody's"));
+    let pack = Pack {
+        list: 7,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: vec![File {
+            place: Place::Mod,
+            name: "a.jar".to_string(),
+            title: "a".to_string(),
+            number: None,
+            size: 5,
+            sha512: named,
+            must: true,
+            from: Source::Host,
+        }],
+        left_out: 0,
+        left_out_needed: false,
+    };
+    world.hands.keep_pack(&world.id, &pack);
+    let had = Had {
+        kept: vec![(world.id.host, world.id.server.clone())],
+        folders: Vec::new(),
+    };
+
+    world.hands.tidy(had, Box::new(|| false)).await;
+
+    assert!(listed.exists());
+    assert!(!other.exists());
     world.managers.close().await;
 }
 
@@ -279,15 +405,6 @@ async fn what_was_found_is_fetched_and_put_into_the_folder_of_its_server() {
 }
 
 /// Has `link` lead to the folder `to`, as the friend does it in Windows.
-fn junction(link: &std::path::Path, to: &std::path::Path) {
-    let made = std::process::Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([link, to])
-        .output()
-        .unwrap();
-    assert!(made.status.success());
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn no_folder_that_ends_in_minecraft_or_in_another_servers_is_used() {
     use mcsm_launcher::{Error, own::Change};
@@ -457,10 +574,11 @@ async fn a_folder_that_became_minecraft_while_the_turn_was_waited_for_is_left_al
         left_out_needed: false,
     };
     let turn = fit::turn(&above.join("game")).await;
+    let never = tokio_util::sync::CancellationToken::new();
     let all = async {
         tokio::join!(
             world.hands.mine(&site, None, None, Change::Follow),
-            world.hands.plan(&site, &pack),
+            world.hands.plan(&site, &pack, &never),
             world.hands.to_bin(&site),
         )
     };

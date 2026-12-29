@@ -1169,6 +1169,28 @@ fn a_reading_is_drawn_only_where_it_shows_something_new(cx: &mut TestAppContext)
     run.click(cx, "현황");
     assert_eq!(now(cx), last);
     assert!(last.is_some_and(|cpu| cpu > 3.0), "{last:?}");
+
+    // Home shows the players and the memory, and that to a tenth.
+    run.click(cx, "홈");
+    let read = |cx: &mut TestAppContext, cpu: f32, memory_mb: u32| {
+        let before = told.get();
+        let usage = Usage {
+            cpu,
+            memory_mb,
+            net: None,
+        };
+        let overview = Overview {
+            usage: Some(usage),
+            ..Overview::default()
+        };
+        run.backend.set_overview(OAK, overview);
+        cx.run_until_parked();
+        told.get() - before
+    };
+    assert_eq!(read(cx, 1.0, 2048), 1);
+    assert_eq!(read(cx, 9.0, 2048), 0, "the processor");
+    assert_eq!(read(cx, 9.0, 2050), 0, "too little to see");
+    assert_eq!(read(cx, 9.0, 3072), 1);
 }
 
 #[gpui_kit::test]
@@ -2479,5 +2501,116 @@ fn a_window_opened_meanwhile_leaves_the_server_alone(cx: &mut TestAppContext) {
         run.click_id(cx, "power");
         assert_eq!(run.has(cx, ASK_STOP), online > 0);
         assert_eq!(run.count(&Call::Stop(OAK.into())), usize::from(online == 0));
+    }
+}
+
+#[gpui_kit::test]
+fn a_server_that_is_new_in_the_list_of_the_running_fades_in(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.step(cx, |window, cx| window.click("home", cx));
+    run.click(cx, "켜짐");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let asks_for_frames = |cx: &mut TestAppContext| {
+        let window = run.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx) > 0
+        })
+        .unwrap()
+    };
+    let rest = |cx: &mut TestAppContext| {
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            run.step(cx, |_, _| ());
+        }
+    };
+    rest(cx);
+    assert!(!asks_for_frames(cx));
+    let since = SystemTime::now();
+    run.backend.set_state(LAB, RunState::Running { since });
+    cx.run_until_parked();
+    assert!(asks_for_frames(cx));
+    rest(cx);
+    assert!(!asks_for_frames(cx));
+}
+
+#[gpui_kit::test]
+fn the_start_says_that_it_reads_while_it_does(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::mockup());
+    backend.hold_list();
+    let run = launch_on(cx, backend.clone());
+    assert!(run.has(cx, "불러오는 중"));
+    backend.release_list();
+    cx.run_until_parked();
+    assert!(!run.has(cx, "불러오는 중"));
+}
+
+#[gpui_kit::test]
+fn a_server_that_cannot_be_read_comes_up_as_any_other_does(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.break_server(LAB, BrokenWhy::Missing);
+    let run = launch(cx, backend);
+    let top = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find("broken-what").bounds().top())
+    };
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.click(cx, "모드 실험실, 열 수 없음");
+    let first = top(cx);
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+    assert_eq!(first, top(cx) + mcsm_ui::tokens::size::ARRIVE);
+}
+
+#[gpui_kit::test]
+fn the_words_of_a_server_left_running_close_above_the_page(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.leave_running(OAK, SystemTime::now());
+    let run = launch(cx, backend);
+    run.click(cx, "그대로 두기");
+    run.click(cx, "파일");
+    let top =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("file-card").bounds().top());
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+        run.step(cx, |_, _| ());
+    };
+    let under_words = top(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    wait(cx);
+    assert_eq!(top(cx), under_words, "what is there stands");
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(top(cx), under_words, "it closes from where it is");
+    wait(cx);
+    assert!(top(cx) < under_words);
+}
+
+#[gpui_kit::test]
+fn a_page_without_a_server_comes_up_too(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    let top =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("empty").bounds().top());
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.model
+        .update(cx, |model, cx| model.open(Page::Performance, cx));
+    cx.run_until_parked();
+    let first = top(cx);
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+    assert_eq!(first, top(cx) + mcsm_ui::tokens::size::ARRIVE);
+}
+
+#[gpui_kit::test]
+fn a_page_without_a_server_stands_in_the_middle(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    for page in [Page::Home, Page::Overview] {
+        run.model.update(cx, |model, cx| model.open(page, cx));
+        cx.run_until_parked();
+        let (words, height) = run.step(cx, |window, _| {
+            let words = window.find("empty").bounds();
+            (words.center().y, window.viewport_size().height)
+        });
+        assert!(
+            (words - height / 2.).abs() < height / 6.,
+            "{page:?}: {words:?} of {height:?}"
+        );
     }
 }

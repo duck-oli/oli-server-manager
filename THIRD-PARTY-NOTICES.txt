@@ -1,7 +1,7 @@
 THIRD-PARTY NOTICES
 
-What is in oli server manager and was made by others, and the licenses it is
-under. Where there is a choice of licenses, all of them are here.
+What is in oli server manager and oli launcher and was made by others, and the
+licenses it is under. Where there is a choice of licenses, all of them are here.
 Made by tools/third_party_notices.py; do not edit.
 
 Fonts and icons
