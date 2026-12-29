@@ -408,6 +408,9 @@ pub mod size {
 
     /// Around the lines of the console, from the card's edges. Part of it is
     /// outside the lines' own box, where the focus mark goes.
+    /// Between the time of a line of the console and what it says: two letters
+    /// of the console.
+    pub const CONSOLE_TIME_GAP: Pixels = px(13.);
     pub const CONSOLE_PAD_X: Pixels = px(18.);
     pub const CONSOLE_PAD_Y: Pixels = px(14.);
     pub const CONSOLE_FOCUS_ROOM: Pixels = px(4.);

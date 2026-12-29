@@ -48,13 +48,25 @@ impl Typing {
         }
     }
 
+    /// How one looks, in the field that takes one.
     fn placeholder(self) -> &'static str {
         match self {
             Typing::Yes => "명령어 입력 (예: say 안녕하세요)",
-            Typing::Preparing => "서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다",
-            Typing::Left => "구동기 밖에서 켜져 있어 명령어를 보낼 수 없습니다",
-            Typing::Checking => "서버가 켜져 있는지 확인하고 있습니다",
-            Typing::Off => "서버를 켜면 명령어를 보낼 수 있습니다",
+            _ => "",
+        }
+    }
+
+    /// Why no command goes. It is said above the field, where it is read as
+    /// well as any other line: in a field that is off it can hardly be.
+    fn why(self) -> Option<&'static str> {
+        match self {
+            Typing::Yes => None,
+            Typing::Preparing => {
+                Some("서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다")
+            }
+            Typing::Left => Some("구동기 밖에서 켜져 있어 명령어를 보낼 수 없습니다"),
+            Typing::Checking => Some("서버가 켜져 있는지 확인하고 있습니다"),
+            Typing::Off => Some("서버를 켜면 명령어를 보낼 수 있습니다"),
         }
     }
 }
@@ -159,9 +171,11 @@ impl OverviewPage {
         } else {
             let refusal = kept.and_then(CommandLine::refusal).map(str::to_string);
             let cannot = off && !waiting && kept.is_some_and(|kept| !kept.text().is_empty());
+            let why = command.typing.why().map(str::to_string);
             refusal
-                .or_else(|| cannot.then(|| command.typing.placeholder().to_string()))
+                .or_else(|| why.clone().filter(|_| cannot))
                 .map(|why| ("command-refused", why, color::FAIL))
+                .or_else(|| why.map(|why| ("command-off", why, color::DIM)))
         };
         let focused = command.input.focus_handle(cx).is_focused(window) && !off;
         let field = text_input(&command.input, "서버 명령어", Surface::Card)

@@ -7,10 +7,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, FollowMode, HighlightStyle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, StyledText,
-    TestSupportExt as _, Window, div, list, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Entity, FocusHandle, FollowMode, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, list,
+    prelude::FluentBuilder as _, px,
 };
 use mcsm_core::run::{ConsoleLine, Level, message_of};
 use mcsm_ui::{
@@ -23,7 +23,7 @@ use windows_sys::Win32::{
 };
 
 use super::{OverviewPage, plain::plain};
-use crate::app::AppModel;
+use crate::{app::AppModel, shell};
 
 /// The lines on the screen and where the user is in them.
 pub(super) struct Log {
@@ -155,12 +155,21 @@ impl Log {
                     cx.notify();
                 }
             }))
-            .child(rows.size_full())
+            .map(|this| match self.shown {
+                Some(_) => this.child(rows.size_full()),
+                None => this.child(
+                    div()
+                        .text(text::BODY)
+                        .text_color(color::DIM)
+                        .child(shell::line("console-empty", "아직 기록이 없습니다")),
+                ),
+            })
             .children(focus_mark(&self.focus, radius::CONTROL, window))
     }
 }
 
-/// One line: its time, then what it says.
+/// One line: its time, and beside it what it says, which goes on below itself
+/// where it is long.
 fn row(line: &ConsoleLine) -> AnyElement {
     let time = clock(line.time);
     let message = match line.level {
@@ -174,11 +183,6 @@ fn row(line: &ConsoleLine) -> AnyElement {
         Level::Error => format!("오류, {full}"),
         Level::Info | Level::Input => full.clone(),
     };
-    let time_style = HighlightStyle {
-        color: Some(color::FAINT.into()),
-        ..HighlightStyle::default()
-    };
-    let words = StyledText::new(full).with_highlights([(0..time.len(), time_style)]);
     div()
         .id(("console-line", line.seq as usize))
         .test_support()
@@ -186,13 +190,24 @@ fn row(line: &ConsoleLine) -> AnyElement {
         .aria_label(spoken)
         .w_full()
         .min_w_0()
+        .flex()
+        .items_start()
+        .gap(size::CONSOLE_TIME_GAP)
         .when(line.level == Level::Warn, |this| {
             this.text_color(color::WAIT)
         })
         .when(line.level == Level::Error, |this| {
             this.text_color(color::FAIL)
         })
-        .child(words)
+        .child(div().flex_none().text_color(color::FAINT).child(time))
+        .child(
+            div()
+                .id("console-text")
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .child(message),
+        )
         .into_any_element()
 }
 

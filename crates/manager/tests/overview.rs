@@ -342,6 +342,43 @@ fn lines(run: &Run, cx: &mut TestAppContext) -> Vec<String> {
     names.into_iter().filter(marked).collect()
 }
 
+// The looks of 1.0
+
+#[gpui_kit::test]
+fn a_server_that_takes_commands_says_how_one_looks(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    assert_eq!(run.placeholder(cx), "명령어 입력 (예: say 안녕하세요)");
+    assert!(!run.has(cx, "서버를 켜면 명령어를 보낼 수 있습니다"));
+}
+
+#[gpui_kit::test]
+fn a_console_without_lines_says_that_there_are_none(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new().with_server(OAK, "참나무 마을"));
+    run.set_state(cx, OAK, running());
+    assert!(run.has(cx, "아직 기록이 없습니다"));
+    run.line(cx, OAK, Level::Info, "줄 1.");
+    assert!(!run.has(cx, "아직 기록이 없습니다"));
+}
+
+/// A line that is too long for one row goes on below its own words, not below
+/// the time.
+#[gpui_kit::test]
+fn a_long_line_of_the_console_stays_beside_its_time(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let long = format!("{}줄 끝.", "긴 줄 ".repeat(60));
+    run.line(cx, OAK, Level::Info, &long);
+    let label = lines(&run, cx).pop().expect("the line is on the screen");
+    let (row, words) = run.step(cx, |window, _| {
+        let row = window.find_by_label(&label);
+        let id = row.path().last().unwrap().clone();
+        let words = window.within(id).find("console-text").bounds();
+        (row.bounds(), words)
+    });
+    assert!(row.size.height > px(30.), "it takes more than one row: {row:?}");
+    assert!(words.left() > row.left() + px(40.), "{words:?} in {row:?}");
+    assert_eq!(words.size.height, row.size.height);
+}
+
 // What the brief names
 
 #[gpui_kit::test]
@@ -418,7 +455,10 @@ fn command_is_sent_and_kept_in_history(cx: &mut TestAppContext) {
 fn command_input_disabled_when_stopped(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.set_state(cx, OAK, RunState::Stopped);
-    assert_eq!(run.placeholder(cx), "서버를 켜면 명령어를 보낼 수 있습니다");
+    // Why is said in words of their own, not in the faint ones of a field
+    // that is off.
+    assert!(run.has(cx, "서버를 켜면 명령어를 보낼 수 있습니다"));
+    assert_eq!(run.placeholder(cx), "");
     let disabled = run.step(cx, |window, _| window.find_by_label("보내기").disabled());
     assert_eq!(disabled, Some(true));
     run.click(cx, INPUT);
@@ -659,10 +699,9 @@ fn a_server_that_is_prepared_says_why_no_command_goes(cx: &mut TestAppContext) {
     // The start does not end, and the core has no process yet.
     run.backend.hold_starts();
     run.click(cx, "켜기");
-    assert_eq!(
-        run.placeholder(cx),
-        "서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다"
-    );
+    let why = "서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다";
+    assert!(run.has(cx, why));
+    assert_eq!(run.placeholder(cx), "");
     run.click(cx, INPUT);
     run.type_text(cx, "a");
     assert_eq!(run.value(cx), "");
