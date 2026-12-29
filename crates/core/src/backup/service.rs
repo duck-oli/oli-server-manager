@@ -2586,6 +2586,43 @@ pub(crate) mod tests {
         Backups::new(ctx, supervisor)
     }
 
+    /// The server `a` with an empty backup folder, and a copy of a modpack that
+    /// nothing noted names.
+    fn with_a_spare_copy(root: &Path) -> (Arc<Backups>, PathBuf, Server, PathBuf) {
+        let backups = one_server(root);
+        let ctx = &backups.ctx;
+        let server = ctx.store.with_server("a", |server| Ok(server.clone()));
+        let (server, place) = (server.unwrap(), root.join("backups"));
+        drop(Home::create(&place, &server).unwrap());
+        let planned = ctx.plans.change("a", |plans| {
+            plans.backup.dir = Some(place.clone());
+            Ok(())
+        });
+        planned.unwrap();
+        let copy = crate::packs::players_dir(&ctx.paths.state, "a").join("a".repeat(128));
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, "a copy").unwrap();
+        (backups, place, server, copy)
+    }
+
+    /// The tidying takes the folder of the backups with whoever has it, so that
+    /// neither finds it in use, and only while nothing is done with the backups.
+    #[test]
+    fn the_tidying_of_copies_shares_the_backup_folder_and_gives_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backups, place, _, copy) = with_a_spare_copy(dir.path());
+        let home = backups.open("a", &place).unwrap();
+        let turn = backups.turn_now("a").unwrap();
+        backups.ctx.contents.expire_packs(&backups);
+        assert!(copy.exists(), "somebody works with the backups");
+        drop(turn);
+
+        backups.ctx.contents.expire_packs(&backups);
+
+        assert!(!copy.exists());
+        drop(home);
+    }
+
     /// What an automatic backup of a server with four backups reads of their
     /// lists: the newest before anything is copied, each once for the backup
     /// itself, and each of the five there are then once to tidy.
