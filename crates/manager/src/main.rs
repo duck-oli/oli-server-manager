@@ -47,6 +47,9 @@
 //! of the address, `--demo reach-taken` the question before a start whose ports
 //! are taken, and `--demo reach-switch` the switch of that look in the app's
 //! settings.
+//! `--demo motion-kind`, `-mode`, `-page`, `-server` and `-folder` choose one of
+//! two and the other again every two seconds, to look at how it moves.
+//!
 //! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
@@ -102,6 +105,7 @@ use mcsm_core::{
     core_change::{CanChange, Concern, Why},
     elevated,
     jobs::JobState,
+    layout::LayoutChange,
     model::ServerKind,
     packs::PackChanged,
     paths::Paths,
@@ -119,7 +123,10 @@ use mcsm_manager::{
     logfile::LogFile,
     messages::kind_of,
     open_main_window,
-    pages::settings::{CopyDemo, show_copy_demo},
+    pages::{
+        add_server::Mode,
+        settings::{CopyDemo, show_copy_demo},
+    },
     session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
@@ -280,7 +287,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "schedule-running" => DemoBackend::running_schedule_mockup(),
         "many" | "home" | "home-find" | "home-running" | "many-menu" | "many-rail-menu"
         | "many-rename" | "many-rail-rename" | "many-delete" | "many-rail-folder"
-        | "many-folder-rename" | "many-drag-bar" | "many-drag-folder" => DemoBackend::many(),
+        | "many-folder-rename" | "many-drag-bar" | "many-drag-folder" | "motion-server"
+        | "motion-folder" => DemoBackend::many(),
         "backup" | "backup-manual" | "backup-restore" | "backup-settings" | "backup-folder" => {
             DemoBackend::mockup()
         }
@@ -491,6 +499,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     };
     let pointed = variant == "pointed";
     let performance = pace.is_some() || pointed || variant == "started";
+    let moves = match variant {
+        "motion-kind" => Some(Moves::Kind),
+        "motion-mode" => Some(Moves::Mode),
+        "motion-page" => Some(Moves::Page),
+        "motion-server" => Some(Moves::Server),
+        "motion-folder" => Some(Moves::Folder),
+        _ => None,
+    };
     let read = backend.clone();
     let spoken = backend.clone();
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
@@ -512,6 +528,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if pointed {
             point_at_the_cpu_curve(model, cx);
+        }
+        if let Some(moves) = moves {
+            keep_moving(moves, model, cx);
         }
         if copy || copy_demo.is_some() {
             model.update(cx, |model, cx| model.open(Page::Settings, cx));
@@ -733,6 +752,76 @@ fn show_rights_demo(
         }
         cx.background_executor().timer(short).await;
         cx.update(|cx| model.update(cx, |model, cx| model.make_demo_server(cx)));
+    })
+    .detach();
+}
+
+/// What `--demo motion-*` does again and again, to look at how it moves.
+#[derive(Clone, Copy)]
+enum Moves {
+    Kind,
+    Mode,
+    Page,
+    Server,
+    Folder,
+}
+
+/// How long it stands in between.
+const MOVES_EVERY: Duration = Duration::from_secs(2);
+
+/// Goes from one of two to the other and back, as if the user chose them.
+fn keep_moving(moves: Moves, model: &Entity<AppModel>, cx: &mut App) {
+    if matches!(moves, Moves::Kind | Moves::Mode) {
+        model.update(cx, |model, cx| model.open(Page::AddServer, cx));
+    }
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let mut on = false;
+        loop {
+            cx.background_executor().timer(MOVES_EVERY).await;
+            on = !on;
+            cx.update(|cx| {
+                model.update(cx, |model, cx| match moves {
+                    Moves::Kind => {
+                        let kind = match on {
+                            true => ServerKind::Arclight,
+                            false => ServerKind::Paper,
+                        };
+                        let form = model.add_form().clone();
+                        form.update(cx, |form, cx| form.set_kind(kind, cx));
+                    }
+                    Moves::Mode => {
+                        let mode = match on {
+                            true => Mode::Existing,
+                            false => Mode::New,
+                        };
+                        let form = model.add_form().clone();
+                        form.update(cx, |form, cx| form.set_mode(mode, cx));
+                    }
+                    Moves::Page => {
+                        let page = match on {
+                            true => Page::Backup,
+                            false => Page::Overview,
+                        };
+                        model.open(page, cx);
+                    }
+                    Moves::Server => {
+                        let at = if on { 2 } else { 0 };
+                        let server = model.servers().get(at).map(|server| server.id.clone());
+                        if let Some(server) = server {
+                            model.select(&server, cx);
+                        }
+                    }
+                    Moves::Folder => {
+                        let change = LayoutChange::Open {
+                            group: "group-mods".to_string(),
+                            open: !on,
+                        };
+                        model.change_layout(change, cx);
+                    }
+                });
+            });
+        }
     })
     .detach();
 }
