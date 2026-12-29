@@ -15,12 +15,12 @@ use gpui_kit::{
 use crate::{
     controls::{focus_mark, keyed_focus},
     curve::{
-        BLEND, Column, STRIP, Smooth, auto_top, blend, columns, ease_out, on_scale, place_labels,
-        runs, strips,
+        BLEND, STRIP, Smooth, auto_top, blend, columns, ease_out, on_scale, place_labels, runs,
+        strips,
     },
     tokens::{
-        CURVE_BAND_OPACITY, CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color,
-        motion, radius, size as sizes, text,
+        CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color, motion, radius,
+        size as sizes, text,
     },
 };
 
@@ -636,11 +636,9 @@ impl RenderOnce for UsageCurve {
                 }
                 for run in lines.iter().skip(1).flat_map(|line| &line.runs) {
                     let strips = run.strips(plot, window);
-                    run.paint_band(plot, &strips, |_| color::DIM, window);
                     run.paint_line(plot, &strips, |_| color::DIM, window);
                 }
                 for (run, strips) in &own {
-                    run.paint_band(plot, strips, line_color, window);
                     run.paint_line(plot, strips, line_color, window);
                 }
                 paint_pointed(plot, &lines, shown, drawn.now, window);
@@ -784,24 +782,17 @@ impl Line {
                 let own = points[run].iter();
                 let own: Vec<(f64, f32)> = own.filter_map(|of| Some((of.at, value(of)?))).collect();
                 let drawn = columns(&own, left, column);
-                let seen = drawn.partition_point(|of| of.at < left);
-                let line = |columns: &[Column], value: fn(&Column) -> f32| {
-                    let points = columns.iter().map(|of| ((of.at - left) as f32, value(of)));
+                let seen = drawn.partition_point(|of| of.0 < left);
+                let line = |points: &[(f64, f32)]| {
+                    let points = points.iter().map(|of| ((of.0 - left) as f32, of.1));
                     let (x, v) = points.unzip();
                     Smooth::new(x, v)
                 };
-                let curve = line(&drawn, |of| of.mean);
-                // What only leads the line in is in no band, and warns of nothing.
-                let seen = &drawn[seen..];
-                let band = seen.iter().any(|of| of.low < of.high);
-                let band = band.then(|| (line(seen, |of| of.low), line(seen, |of| of.high)));
-                // Also where only a peak is.
-                let highest = line(seen, |of| of.high);
-                let over = limit.map_or(Vec::new(), |limit| highest.over(limit, strip));
+                // What only leads the line in warns of nothing.
+                let over = |limit| line(&drawn[seen..]).over(limit, strip);
                 Run {
-                    curve,
-                    band,
-                    over,
+                    curve: line(&drawn),
+                    over: limit.map_or(Vec::new(), over),
                     blend,
                 }
             })
@@ -823,8 +814,6 @@ impl Line {
 /// which it can begin.
 struct Run {
     curve: Smooth,
-    /// The lowest and the highest values, where the curve is their mean.
-    band: Option<(Smooth, Smooth)>,
     /// Where it is above the limit.
     over: Vec<(f32, f32)>,
     /// Over how many seconds the color changes beside that.
@@ -927,46 +916,6 @@ impl Run {
             path.close();
             if let Ok(path) = path.build() {
                 paint_path(path, gradient(part, (0., 1.), fill_color), window);
-            }
-        }
-    }
-
-    fn paint_band(
-        &self,
-        plot: Plot,
-        strips: &[Strip],
-        color: impl Fn(f32) -> Rgba + Copy,
-        window: &mut Window,
-    ) {
-        let Some((low, high)) = &self.band else {
-            return;
-        };
-        let faint = |part| Rgba {
-            a: CURVE_BAND_OPACITY,
-            ..color(part)
-        };
-        for &Strip { x, part } in strips {
-            // There is none on the way in from before the left edge.
-            let (from, to) = (plot.time(x.0).max(low.start()), plot.time(x.1));
-            if from >= to {
-                continue;
-            }
-            let first = low.x.partition_point(|time| *time <= from);
-            let last = low.x.partition_point(|time| *time < to).max(first);
-            let between = low.x[first..last].iter().copied();
-            let times: Vec<f32> = [from].into_iter().chain(between).chain([to]).collect();
-            let at = |of: &Smooth, time: f32| point(plot.x(time), plot.y(of.value(time)));
-            let mut path = PathBuilder::fill();
-            path.move_to(at(high, from));
-            for time in &times[1..] {
-                path.line_to(at(high, *time));
-            }
-            for time in times.iter().rev() {
-                path.line_to(at(low, *time));
-            }
-            path.close();
-            if let Ok(path) = path.build() {
-                paint_path(path, gradient(part, (0., 1.), faint), window);
             }
         }
     }
@@ -1596,10 +1545,8 @@ mod tests {
     fn a_curve_of_every_pace_is_painted_whole(cx: &mut TestAppContext) {
         for pace in [0.5, 1., 2., 5.] {
             let painted = paint(cx, move || usage_curve("cpu", busy(pace), None, vec![]));
-            // One fill and one line, from edge to edge: there is no hole. And the band
-            // of what is too close for a line.
-            let count = if pace < 0.6 { 3 } else { 2 };
-            assert_eq!(painted.paths.len(), count, "{pace}");
+            // One fill and one line, from edge to edge: there is no hole.
+            assert_eq!(painted.paths.len(), 2, "{pace}");
             for area in &painted.paths {
                 assert!(
                     area.left() <= px(1.) && area.right() >= px(WIDTH - 1.),
@@ -1633,11 +1580,6 @@ mod tests {
             assert!(run.over.is_empty(), "{pace}: {:?}", run.over);
             assert!(run.curve.start() < 0. && run.curve.v[0] == 95.);
             assert!(run.curve.v[1..].iter().all(|value| *value <= 21.));
-            assert_eq!(run.band.is_some(), pace < 1.);
-            if let Some((low, high)) = &run.band {
-                let mut all = low.v.iter().chain(&high.v);
-                assert!(all.all(|value| *value <= 21.), "{pace}: {:?}", high.v);
-            }
         }
     }
 

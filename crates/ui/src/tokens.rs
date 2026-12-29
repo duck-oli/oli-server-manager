@@ -721,9 +721,6 @@ pub mod size {
 
 /// Below a curve, in `color::BAR`.
 pub const CURVE_FILL_OPACITY: f32 = 0.18;
-/// Between the lowest and the highest value around a curve that is their mean, in the
-/// color of its line.
-pub const CURVE_BAND_OPACITY: f32 = 0.35;
 /// Below a curve where it is too high, in `color::WAIT`.
 pub const CURVE_FILL_HIGH_OPACITY: f32 = 0.42;
 
