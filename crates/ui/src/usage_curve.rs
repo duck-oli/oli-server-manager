@@ -781,7 +781,7 @@ impl Line {
             .map(|run| {
                 let own = points[run].iter();
                 let own: Vec<(f64, f32)> = own.filter_map(|of| Some((of.at, value(of)?))).collect();
-                let drawn = columns(&own, left, column);
+                let drawn = columns(&own, left, column, limit);
                 let seen = drawn.partition_point(|of| of.0 < left);
                 let line = |points: &[(f64, f32)]| {
                     let points = points.iter().map(|of| ((of.0 - left) as f32, of.1));
@@ -1553,6 +1553,48 @@ mod tests {
                     "{area:?}"
                 );
             }
+        }
+    }
+
+    /// Whether the line stands for many readings or has room for each, it warns at the
+    /// same times.
+    #[test]
+    fn a_reading_just_over_the_limit_warns_also_where_a_mean_is_drawn() {
+        let line = |column, limit| {
+            // The highest of its column at 150 s, and hardly over the rest of it.
+            let points = (0..=300).map(|ix| CurvePoint {
+                at: f64::from(ix),
+                value: Some(match ix {
+                    150 => 77.,
+                    145..=154 => 72.,
+                    _ => 20. + (ix % 2) as f32,
+                }),
+                after_gap: false,
+            });
+            let view = View {
+                now: 300.,
+                top: 100.,
+            };
+            let past = Past::new(300., 300., points);
+            Line::new(past, view, column, limit).runs.remove(0)
+        };
+        let has_it = |run: &Run| {
+            let mut points = run.curve.x.iter().zip(&run.curve.v);
+            points.any(|(at, value)| (*at, *value) == (150., 77.))
+        };
+        for column in [5., 0.] {
+            let run = line(column, Some(75.));
+            assert!(has_it(&run), "{column}: {:?}", run.curve.v);
+            let [(from, to)] = run.over[..] else {
+                panic!("{column}: {:?}", run.over);
+            };
+            assert!((145. ..150.).contains(&from) && (150. ..155.).contains(&to));
+        }
+        // Without a limit there is nothing to say, and the line is as calm as it was.
+        assert!(!has_it(&line(5., None)));
+        // Nor is anything else drawn where the mean is over it, or nothing is.
+        for limit in [60., 80.] {
+            assert!(!has_it(&line(5., Some(limit))), "{limit}");
         }
     }
 

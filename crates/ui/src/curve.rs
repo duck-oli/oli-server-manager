@@ -36,13 +36,19 @@ const PEAK: f32 = 10.;
 /// Values, in percent of the height, with their times as the line goes through them,
 /// where a column of the curve is `column` seconds wide. Where there are three or more
 /// to a column, their mean stands for all: a line through each would only look thick.
-/// If one of them is a clear peak, that is drawn instead, at its own time. Elsewhere
-/// every value is its own. So are the first and the last of all. The columns stand
+/// If one of them is a clear peak, that is drawn instead, at its own time. So is the
+/// highest where it is over `limit` and the mean is not: the line would hide that.
+/// Elsewhere every value is its own. So are the first and the last of all. The columns stand
 /// still in time, so that a curve that moves on keeps its shape.
 ///
 /// Those before `left` are not seen, and are no part of a column: they stay as they
 /// are, to lead the line in.
-pub(crate) fn columns(points: &[(f64, f32)], left: f64, column: f64) -> Vec<(f64, f32)> {
+pub(crate) fn columns(
+    points: &[(f64, f32)],
+    left: f64,
+    column: f64,
+    limit: Option<f32>,
+) -> Vec<(f64, f32)> {
     if points.len() < 3 || column <= 0. || !column.is_finite() {
         return points.to_vec();
     }
@@ -68,7 +74,8 @@ pub(crate) fn columns(points: &[(f64, f32)], left: f64, column: f64) -> Vec<(f64
                 .iter()
                 .copied()
                 .fold(group[0], |a, b| if b.1 > a.1 { b } else { a });
-            if highest.1 - mean > PEAK {
+            let hides = |limit| highest.1 > limit && mean <= limit;
+            if highest.1 - mean > PEAK || limit.is_some_and(hides) {
                 drawn.extend(Some(highest).filter(inner));
             } else {
                 drawn.push((sum.0 / count as f64, mean));
@@ -440,7 +447,7 @@ mod tests {
                 (3000. + f64::from(ix) / 2., value)
             })
             .collect();
-        let drawn = columns(&points, 0., 4.);
+        let drawn = columns(&points, 0., 4., None);
         assert_eq!(drawn.len(), 75 + 2);
         assert!(drawn.is_sorted_by(|a, b| a.0 < b.0));
         type Drawn = Vec<(f64, f32)>;
@@ -454,7 +461,7 @@ mod tests {
         // The ends are true values.
         assert_eq!((drawn[0], drawn[76]), (points[0], points[600]));
         // Half a second later the ones between are the same.
-        let later = columns(&points[1..], 0., 4.);
+        let later = columns(&points[1..], 0., 4., None);
         assert_eq!(later[2..], drawn[2..]);
     }
 
@@ -465,7 +472,11 @@ mod tests {
                 .map(|ix| (f64::from(ix) * apart, ix as f32))
                 .collect();
             for column in [4., 0., f64::INFINITY, f64::NAN] {
-                assert_eq!(columns(&points, 0., column), points, "{apart} in {column}");
+                assert_eq!(
+                    columns(&points, 0., column, None),
+                    points,
+                    "{apart} in {column}"
+                );
             }
         }
     }
