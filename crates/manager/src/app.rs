@@ -72,7 +72,7 @@ use tokio::sync::broadcast::{
     self,
     error::{RecvError, TryRecvError},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use crate::{
     backend::{Backend, NoAddress, ServerChanges, ServerEntry},
@@ -97,9 +97,6 @@ const AWAKE_AGAIN: Duration = Duration::from_secs(60);
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
 const CONSOLE_LINES: usize = 5000;
-/// How long a window that comes back from the notification area waits for what
-/// its page shows of the server, before it opens without.
-const OPENS_WITHOUT_READINGS: Duration = Duration::from_millis(250);
 /// How often at most the lines that a server prints are taken over: a line is
 /// on the screen within this, and a server that prints without end has the
 /// window drawn no more often for it.
@@ -585,9 +582,6 @@ pub struct AppModel {
     window: Option<AnyWindowHandle>,
     /// What the chosen server uses, while a window shows a page of it.
     overview: Option<Readings>,
-    /// Told when the first of them are there, for a window that waits for them
-    /// to open.
-    first_readings: Option<oneshot::Sender<()>>,
     /// The server whose console is held, and what follows it while a window
     /// shows it.
     console: Option<(String, Option<Task<()>>)>,
@@ -705,7 +699,6 @@ impl AppModel {
                 left: false,
                 window: None,
                 overview: None,
-                first_readings: None,
                 console: None,
                 home_overviews: HashMap::new(),
                 hidden: false,
@@ -1798,28 +1791,6 @@ impl AppModel {
             // A folder can have been moved back, or one added elsewhere.
             self.reload(cx);
         }
-        // A window that was gone is opened with what its page shows of the
-        // server by now, and not with what was read before it closed: it waits
-        // for the backend to say so, which takes a moment, and not for long.
-        let asked = self.overview.as_ref();
-        if reopen && asked.is_some_and(|asked| asked.taken && asked.source.is_none()) {
-            let (came, first) = oneshot::channel();
-            self.first_readings = Some(came);
-            cx.spawn(async move |this, cx| {
-                let limit = cx.background_executor().timer(OPENS_WITHOUT_READINGS);
-                tokio::select! {
-                    biased;
-                    _ = first => {}
-                    _ = limit => {}
-                }
-                let _ = this.update(cx, |_, cx| {
-                    let model = cx.entity();
-                    cx.defer(move |cx| open_main_window(&model, cx));
-                });
-            })
-            .detach();
-            return;
-        }
         let model = cx.entity();
         cx.defer(move |cx| open_main_window(&model, cx));
     }
@@ -2545,9 +2516,6 @@ impl AppModel {
                     if taken {
                         model.take_overview(&of, now, cx);
                     }
-                    if let Some(waiting) = model.first_readings.take() {
-                        let _ = waiting.send(());
-                    }
                     taken
                 });
                 if !goes_on.unwrap_or(false) || source.changed().await.is_err() {
@@ -2591,6 +2559,8 @@ impl AppModel {
             let is_new = match page {
                 Page::Overview | Page::Performance => *now != before,
                 Page::Users => now.players != before.players,
+                // The question before a server is stopped says how many are on.
+                Page::Settings => now.players.online != before.players.online,
                 Page::Home => home::shown_of(now) != home::shown_of(&before),
                 _ => false,
             };

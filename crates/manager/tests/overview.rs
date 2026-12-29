@@ -2032,50 +2032,40 @@ fn a_minimized_window_has_the_readings_of_a_server_that_is_off_when_it_is_back(
     run.backend.release_overview();
 }
 
-/// A window that comes back from the notification area is opened with what the
-/// server uses by then: it waits a moment for that, and not for long.
+/// A window that comes back from the notification area opens at once. What is
+/// not known of the server by then is shown as not known, and never as what it
+/// was when the window closed.
 #[gpui_kit::test]
-fn a_window_from_the_notification_area_opens_with_the_readings_of_now(cx: &mut TestAppContext) {
-    let close = |run: &Run, cx: &mut TestAppContext| {
-        let window = run.open(cx);
-        cx.update_window(window, |_, window, cx| {
-            run.model
-                .update(cx, |model, cx| model.close_requested(window, cx));
-        })
-        .unwrap();
-        cx.run_until_parked();
-    };
-    let reopen = |run: &Run, cx: &mut TestAppContext| {
-        cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
-        cx.run_until_parked();
-    };
+fn a_window_from_the_notification_area_shows_no_old_readings(cx: &mut TestAppContext) {
     let run = mockup(cx);
-    close(&run, cx);
+    let overview = with_cpu(&run, cx, 23.);
+    run.set_overview(cx, OAK, overview);
+    assert!(run.shows(cx, "23%"));
+    let players = run.overview(cx, OAK).players;
+    assert!(players.online > 0);
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
     let overview = with_cpu(&run, cx, 77.);
     run.backend.set_overview(OAK, overview);
     run.backend.hold_overview();
-    reopen(&run, cx);
-    assert!(
-        run.window(cx).is_none(),
-        "not before the readings are there"
-    );
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert!(run.window(cx).is_some(), "it waits for nothing");
+    let shown = run.overview(cx, OAK);
+    assert_eq!((shown.usage, shown.players), (None, Default::default()));
+    assert!(!run.shows(cx, "23%"));
+    assert!(run.has(cx, "—"), "{:?}", run.names(cx));
+
     run.backend.release_overview();
     cx.run_until_parked();
-    assert!(run.window(cx).is_some());
-    assert_eq!(
-        run.overview(cx, OAK).usage.map(|usage| usage.cpu),
-        Some(77.)
-    );
     assert!(run.shows(cx, "77%"));
-
-    // A backend that does not answer keeps no window from opening.
-    close(&run, cx);
-    run.backend.hold_overview();
-    reopen(&run, cx);
-    assert!(run.window(cx).is_none());
-    run.advance(cx, 300);
-    assert!(run.window(cx).is_some());
-    run.backend.release_overview();
+    assert_eq!(run.overview(cx, OAK).players, players);
 }
 
 // Lines that are all gone by the return
