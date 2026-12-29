@@ -2076,7 +2076,7 @@ fn a_long_table_of_ports_scrolls_and_the_steps_and_buttons_stay(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn the_guide_shows_the_name_of_voice_chat_whole_and_cuts_a_longer_one(cx: &mut TestAppContext) {
+fn the_guide_shows_the_name_of_voice_chat_whole_and_wraps_a_longer_one(cx: &mut TestAppContext) {
     let backend = agreed();
     backend.change_kept(OAK, |kept| {
         kept.add_port(OwnPort {
@@ -2095,9 +2095,10 @@ fn the_guide_shows_the_name_of_voice_chat_whole_and_cuts_a_longer_one(cx: &mut T
         // system of tests measures otherwise.
         let cell = window.find(("reach-guide-name", 1usize)).bounds();
         assert!(cell.size.width >= px(100.), "{cell:?}");
-        // A longer name is cut: its line is as high as any other.
-        let short = window.find(("reach-guide-row", 1usize)).bounds();
+        // A longer name takes more lines, and is read whole.
+        let short = window.find(("reach-guide-row", 0usize)).bounds();
         let long = window.find(("reach-guide-row", 2usize)).bounds();
-        assert_eq!(long.size, short.size);
+        assert!(long.size.height > short.size.height, "{long:?} {short:?}");
+        assert_eq!(long.size.width, short.size.width);
     });
 }
