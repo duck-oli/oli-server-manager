@@ -422,3 +422,25 @@ fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
     tell(cx, Origin::Failed);
     assert!(run.has(cx, "업데이트하지 못했습니다"));
 }
+
+/// Whatever is typed or chosen in a window of the app would go with it.
+#[gpui_kit::test]
+fn the_app_does_not_end_for_its_update_while_a_window_of_it_is_open(cx: &mut TestAppContext) {
+    for page in [Page::Home, Page::Schedule, Page::Backup] {
+        let run = launch(cx, with_update());
+        run.click(cx, DOT);
+        run.click(cx, "업데이트");
+        run.open(cx, page);
+        run.step(cx, |window, cx| {
+            mcsm_ui::dialog("언제").cancel_first().open(window, cx)
+        });
+        run.pass(cx, LONG);
+        assert!(!run.left(), "{page:?}");
+        let held = cx.read(|cx| run.model.read(cx).holds_update(cx));
+        assert_eq!(held, Some("열린 창을 닫으면 바꿉니다"), "{page:?}");
+
+        run.click(cx, "취소");
+        run.pass(cx, LONG);
+        assert!(run.left(), "{page:?}");
+    }
+}

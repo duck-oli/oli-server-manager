@@ -4,8 +4,8 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui_kit::{
     Anchor, AnyElement, AnyView, App, ClickEvent, Context, ElementId, EntityId, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyboardButton, MouseButton,
-    ParentElement as _, Pixels, Point, Render, RenderOnce, Role, SharedString,
+    Global, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyboardButton,
+    MouseButton, ParentElement as _, Pixels, Point, Render, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions,
     anchored,
     base::{Button, Popover, Root, RootPlugin, Selectable, TOP_PRIORITY, TransitionState},
@@ -33,6 +33,18 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("tab", LeaveMenu, Some(MENU_KEYS)),
         KeyBinding::new("shift-tab", LeaveMenu, Some(MENU_KEYS)),
     ]);
+}
+
+/// Every dialog holds a part of this until it is gone.
+#[derive(Default)]
+struct Opened(Rc<()>);
+
+impl Global for Opened {}
+
+/// Whether a [`dialog`] is open in any window, also one that is on its way out.
+pub fn dialog_is_open(cx: &App) -> bool {
+    cx.try_global::<Opened>()
+        .is_some_and(|opened| Rc::strong_count(&opened.0) > 1)
 }
 
 /// What a press that may answer with consent was made with.
@@ -449,7 +461,10 @@ impl Dialog {
         let cancel_focus = (starts_on_cancel || actions.iter().any(|action| action.consent))
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
+        let opened = cx.default_global::<Opened>().0.clone();
         let id = window.open_dialog(cx, move |dialog, window, cx| {
+            // Kept for as long as the dialog is.
+            let _opened = &opened;
             let part = if stands.get() {
                 1.
             } else {
