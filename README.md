@@ -119,12 +119,14 @@ target\release\mcsm-manager.exe --demo
 
 `%USERPROFILE%`과 `%LOCALAPPDATA%`는 탐색기 주소 칸에 그대로 넣으면 열립니다. Windows 사용자 이름에 한글이나 띄어쓰기가 있으면 Spigot을 만들거나 네트워크를 잴 때 `%ProgramData%\mc-server-manager`도 쓸 수 있습니다.
 
-다른 PC에서 쓰던 디스크나 Windows를 새로 설치하기 전의 폴더에 쓸 수 없으면, 명령 프롬프트를 관리자 권한으로 열고 폴더 경로를 바꿔 두 줄을 입력합니다. 폴더와 그 안의 모든 것을 지금 계정이 다시 쓸 수 있게 됩니다. 내가 만든 서버나 백업 폴더에만 쓰세요.
+다른 PC에서 쓰던 디스크나 Windows를 새로 설치하기 전의 폴더에 쓸 수 없으면, 먼저 명령 프롬프트를 그냥 열고 `whoami`를 입력해 내 계정 이름을 봅니다. 그다음 명령 프롬프트를 관리자 권한으로 열고, 폴더 경로와 `PC이름\내계정`을 바꿔 두 줄을 입력합니다.
 
 ```
-icacls "D:\내 서버" /setowner "%USERNAME%" /T /C
-icacls "D:\내 서버" /grant "%USERNAME%:(OI)(CI)F" /T /C
+icacls "D:\내 서버" /setowner "PC이름\내계정" /L
+icacls "D:\내 서버" /grant "PC이름\내계정:(OI)(CI)F" /L
 ```
+
+대부분 다시 쓸 수 있게 됩니다. 서버 폴더와 백업 폴더마다 따로 하고, 내가 만든 폴더에만 쓰세요.
 
 ### 제거하기
 
