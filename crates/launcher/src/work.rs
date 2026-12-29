@@ -67,8 +67,21 @@ const LIST: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_millis(500);
 /// A game that shows no window that is seen counts as there after this.
 const NO_WINDOW: Duration = Duration::from_secs(180);
-/// How often is looked whether this PC is on a net, while a manager is away.
+/// How often is looked whether this PC is on a net, while a manager is away. The
+/// hands know it without asking Windows each time, and tell when it is another:
+/// this is for the case that they were not told.
 const NET: Duration = Duration::from_secs(5);
+/// By how much the clock has gone on further than this PC was awake when it has
+/// slept in between.
+const SLEPT: Duration = Duration::from_secs(2);
+
+/// Whether the PC has slept between two looks at `Hands::clocks`.
+fn slept(before: (Duration, Duration), now: (Duration, Duration)) -> bool {
+    let told = now.0.saturating_sub(before.0);
+    let awake = now.1.saturating_sub(before.1);
+    told.saturating_sub(awake) >= SLEPT
+}
+
 /// How often is looked for a file that is downloaded by hand, how long until it is told
 /// that nothing came, and how long it is looked for at all.
 const CAME: Duration = Duration::from_secs(1);
@@ -259,9 +272,24 @@ impl Work {
             }
         });
         inner.goes_on(|inner| async move {
+            let mut clocks = inner.hands.clocks();
             loop {
                 inner.look_at_the_net().await;
                 sleep(NET).await;
+                let now = inner.hands.clocks();
+                // What was dialled before is of no use, and the wait was set then.
+                if slept(clocks, now) {
+                    inner.backend.hurry(None);
+                }
+                clocks = now;
+            }
+        });
+        let mut net = inner.hands.net_changes();
+        inner.goes_on(|inner| async move {
+            while net.changed().await.is_ok() {
+                inner.look_at_the_net().await;
+                // A manager may be reached again, or by another way.
+                inner.backend.hurry(None);
             }
         });
         if let Some(updates) = inner.updates.clone() {
@@ -739,7 +767,12 @@ impl Inner {
     async fn look_at_the_net(&self) {
         let away = |shown: &Shown| shown.managers.iter().any(|one| one.reach == Reach::Away);
         let offline = away(&self.now()) && self.hands.offline().await;
+        let was = self.now().offline;
         self.change(|shown| shown.offline = offline);
+        // Also where nothing told that the net is back.
+        if was && !offline {
+            self.backend.hurry(None);
+        }
     }
 
     async fn watch_updates(&self, updates: &dyn Updates) {
@@ -1918,6 +1951,8 @@ impl Desk for Work {
     }
 
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
+        // The friend wants there: its manager is not waited for.
+        self.0.backend.hurry(Some(id.host));
         self.0.waits_only_for(id);
         let shown = self.0.now();
         if !big.can_be_pressed() || line(&shown, id).big != big {
@@ -1940,6 +1975,10 @@ impl Desk for Work {
                 without: false,
             }),
         }
+    }
+
+    fn window_shown(&self) {
+        self.0.backend.hurry(None);
     }
 
     fn act(&self, id: &Id, act: &Act) {
@@ -2290,10 +2329,12 @@ impl Work {
         };
         if matches!(manager.reach, Reach::Away | Reach::Outdated(_)) {
             let host = id.host;
-            // The door of a game that runs would be shut for good. It is looked for the
-            // manager by itself, too.
+            // The door of a game that runs would be shut for good. So it is only looked
+            // for the manager now, which leaves what goes through as it is.
             if shown.carried().is_none_or(|id| id.host != host) {
                 inner.goes_on(|inner| async move { inner.backend.again(host).await });
+            } else {
+                inner.backend.hurry(Some(host));
             }
             return;
         }

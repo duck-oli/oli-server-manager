@@ -212,3 +212,49 @@ async fn what_is_sent_to_a_server_ends_when_it_has_stopped() {
     let sent = house.while_it_holds(&way, Instant::now(), async { 5 });
     assert_eq!(sent.await, Some(5));
 }
+
+/// All of a reading, and how long each piece of it was.
+async fn read_all(house: &House, reading: &mut Reading, length: usize) -> (Vec<u8>, Vec<usize>) {
+    let (mut whole, mut pieces) = (Vec::new(), Vec::new());
+    while whole.len() < length {
+        let piece = reading.next(house).await.unwrap();
+        pieces.push(piece.len());
+        whole.extend_from_slice(piece);
+    }
+    (whole, pieces)
+}
+
+#[tokio::test]
+async fn a_file_is_read_in_few_jobs_and_sent_in_the_same_pieces() {
+    let (house, _kept) = house(0);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("mod");
+    // Four times what is read at once, two pieces and a part of one.
+    let length = 4 * (64 << 10) + 2 * PIECE + 5000;
+    let bytes: Vec<u8> = (0..length).map(|at| (at / 7) as u8).collect();
+    fs::write(&path, &bytes).unwrap();
+
+    let mut reading = Reading::new(fs::File::open(&path).unwrap(), length as u64);
+    let (whole, pieces) = read_all(&house, &mut reading, length).await;
+    assert!(whole == bytes);
+    let (last, full) = pieces.split_last().unwrap();
+    assert_eq!((full.len(), *last), (18, 5000));
+    assert!(full.iter().all(|piece| *piece == PIECE));
+    assert_eq!(reading.jobs, 5);
+
+    // From a place in it, and not beyond what it was said to be long.
+    let mut file = fs::File::open(&path).unwrap();
+    file.seek(SeekFrom::Start(100)).unwrap();
+    let mut reading = Reading::new(file, 20_000);
+    let (whole, pieces) = read_all(&house, &mut reading, 20_000).await;
+    assert!(whole == bytes[100..20_100]);
+    assert_eq!((pieces, reading.jobs), (vec![PIECE, 20_000 - PIECE], 1));
+
+    // One that has become shorter meanwhile does not come to its end.
+    let mut reading = Reading::new(fs::File::open(&path).unwrap(), length as u64 + 1);
+    read_all(&house, &mut reading, length).await;
+    assert!(matches!(
+        reading.next(&house).await,
+        Err(NetError::NotThere)
+    ));
+}

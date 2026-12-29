@@ -27,7 +27,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    carry::{pipe, read_datagram},
+    carry::{AMISS, Room, datagram_comes, pipe},
     invite::Secret,
     net::{
         CLOSED, FILE_ON_WAY, FILE_READ, FILES, Key, MAX_STREAMS, Net, NetError, NetResult, Side,
@@ -57,6 +57,9 @@ const MAX_KEPT: usize = 4096;
 const MAX_ASK: usize = 4096;
 /// How much of a file is sent at a time.
 const PIECE: usize = 16 << 10;
+/// How much of it is read at a time, by one job that may wait for the disk: some
+/// pieces, so that there are fewer jobs than pieces.
+const READ: usize = 4 * PIECE;
 /// How many files are looked for on the disk at once, of all friends.
 const LOOKS: usize = 4;
 /// How often it is asked whether what is carried may still go to its server.
@@ -567,6 +570,7 @@ async fn serve(
         address: seat.address,
         connection: connection.clone(),
         datagrams: datagrams.clone(),
+        room: Mutex::default(),
         long: Semaphore::new(1),
         files: Semaphore::new(FILES),
         backlog: Backlog::new(),
@@ -605,6 +609,9 @@ struct Guest {
     address: Ipv4Addr,
     connection: Connection,
     datagrams: Arc<Datagrams>,
+    /// What a server sends to this friend is read into it: one room for all their
+    /// flows, not one for each that waits.
+    room: Mutex<Room>,
     /// A list can be of megabytes. A friend has one at a time in the memory, however
     /// many they ask for and do not read.
     long: Semaphore,
@@ -736,18 +743,13 @@ impl Guest {
         })
     }
 
-    async fn send_file(
-        &self,
-        stream: &mut Stream,
-        mut file: fs::File,
-        mut left: u64,
-    ) -> NetResult<()> {
+    async fn send_file(&self, stream: &mut Stream, file: fs::File, mut left: u64) -> NetResult<()> {
         let house = &self.house;
         send(stream, &[1]).await?;
         let servers = self.told();
         let play = || house.play(&servers);
         let mut on_way = OnWay::new(&self.backlog);
-        let mut piece = vec![0; PIECE];
+        let mut reading = Reading::new(file, left);
         while left > 0 {
             while on_way.bytes() + PIECE > FILE_ON_WAY {
                 let mut said = [0; 16];
@@ -755,25 +757,14 @@ impl Guest {
                 let read = read.ok().flatten().ok_or(NetError::Away)?;
                 on_way.read(read * FILE_READ);
             }
-            let most = left.min(PIECE as u64) as usize;
-            let next = move || {
-                let mut file = file;
-                let read = file.read(&mut piece[..most])?;
-                Ok((file, piece, read))
-            };
-            let read;
-            (file, piece, read) = house.on_disk(next).await?;
-            if read == 0 {
-                return Err(NetError::NotThere);
-            }
-            let mut rest = &piece[..read];
+            let mut rest = reading.next(house).await?;
+            left -= rest.len() as u64;
             while !rest.is_empty() {
                 let to = &mut stream.send;
                 let wrote = on_way.write(&house.pace, to, rest, play).await;
                 let wrote = wrote.map_err(|_| NetError::Away)?;
                 rest = &rest[wrote..];
             }
-            left -= read as u64;
         }
         stream.end();
         // Until all has arrived it has its part of what may be on its way.
@@ -812,8 +803,14 @@ impl Guest {
         socket.connect((way.at, port)).await?;
         // Before the first packet.
         self.reaches(&way, socket.local_addr()?).await?;
-        // Asked again at once, as each of these can take a while: a friend may not even
-        // let the answer through.
+        // Asked again at once, as that can take a while. Then it is taken in for the
+        // flow, before the friend is told so: what they send as soon as they hear it
+        // finds the way open. Until here nothing was taken, whatever they sent.
+        if !self.house.holds(&way) {
+            return Ok(());
+        }
+        flow.allow();
+        // And asked once more, as a friend may not even let the answer through.
         let answer = timeout(PATIENCE, send(&mut stream, &[1]));
         tokio::select! {
             biased;
@@ -827,10 +824,11 @@ impl Guest {
         let mut looked = Instant::now();
         let mut more = [0; 1];
         loop {
-            let (datagram, to_server) = tokio::select! {
-                Some(datagram) = flow.next() => (Some(datagram), true),
-                datagram = read_datagram(&socket) => (Some(datagram), false),
-                () = sleep_until(looked + LOOK) => (None, true),
+            // `None` where the server has sent something.
+            let to_server = tokio::select! {
+                Some(datagram) = flow.next() => Some(Some(datagram)),
+                () = datagram_comes(&socket) => None,
+                () = sleep_until(looked + LOOK) => Some(None),
                 // The friend says nothing more here: this is its end.
                 _ = stream.recv.read(&mut more) => return Ok(()),
             };
@@ -841,9 +839,9 @@ impl Guest {
                 }
                 looked = Instant::now();
             }
-            match datagram {
+            match to_server {
                 // The server's port can be closed for a moment.
-                Some(datagram) if to_server => {
+                Some(Some(datagram)) => {
                     let sent = socket.send(&datagram);
                     if self
                         .house
@@ -854,10 +852,82 @@ impl Guest {
                         return Ok(());
                     }
                 }
-                Some(datagram) => flow.send(&datagram),
-                None => {}
+                Some(None) => {}
+                None => {
+                    // Read and sent on in one go, which never waits.
+                    let amiss = {
+                        let mut room = self.room.lock().unwrap();
+                        match room.take(&socket) {
+                            Ok(Some((datagram, _))) => {
+                                flow.send(datagram);
+                                false
+                            }
+                            Ok(None) => false,
+                            Err(_) => true,
+                        }
+                    };
+                    if amiss {
+                        sleep(AMISS).await;
+                    }
+                }
             }
         }
+    }
+}
+
+/// A file that is sent: read `READ` at a time, and given out a `PIECE` at a time.
+struct Reading {
+    /// `None` while a job has it, and after one that did not come back.
+    file: Option<fs::File>,
+    /// How much of the file is still to be read.
+    left: u64,
+    read: Vec<u8>,
+    /// What of `read` is still to be given out.
+    rest: std::ops::Range<usize>,
+    /// How many jobs have read.
+    #[cfg(test)]
+    jobs: usize,
+}
+
+impl Reading {
+    /// `left` bytes of the file, from where it stands.
+    fn new(file: fs::File, left: u64) -> Reading {
+        Reading {
+            file: Some(file),
+            left,
+            read: vec![0; left.min(READ as u64) as usize],
+            rest: 0..0,
+            #[cfg(test)]
+            jobs: 0,
+        }
+    }
+
+    /// The next piece. An error if the file has ended before all of it was read.
+    async fn next(&mut self, house: &House) -> NetResult<&[u8]> {
+        if self.rest.is_empty() {
+            let file = self.file.take().ok_or(NetError::NotThere)?;
+            let mut read = std::mem::take(&mut self.read);
+            let most = self.left.min(read.len() as u64) as usize;
+            let job = move || {
+                let mut file = file;
+                let count = file.read(&mut read[..most])?;
+                Ok((file, read, count))
+            };
+            let (file, read, count) = house.on_disk(job).await?;
+            #[cfg(test)]
+            {
+                self.jobs += 1;
+            }
+            if count == 0 {
+                return Err(NetError::NotThere);
+            }
+            (self.file, self.read) = (Some(file), read);
+            self.left -= count as u64;
+            self.rest = 0..count;
+        }
+        let piece = self.rest.start..self.rest.end.min(self.rest.start + PIECE);
+        self.rest.start = piece.end;
+        Ok(&self.read[piece])
     }
 }
 

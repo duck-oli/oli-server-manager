@@ -117,6 +117,10 @@ pub trait Backend: Send + Sync + 'static {
     /// Looks for a manager anew that is not reached, without waiting for the next
     /// time. What went through the connection to it ends.
     async fn again(&self, host: [u8; 32]);
+    /// Looks for this manager now, or with `None` for all of them, where one is not
+    /// reached and waited to be looked for; and soon again from then on. What goes
+    /// through a connection there is stays as it is.
+    fn hurry(&self, _host: Option<[u8; 32]>) {}
     /// Says to all managers who plays here, `None` for nobody, now and on each
     /// connection that is made from here on.
     fn tell_me(&self, player: Option<Player>);
@@ -328,6 +332,16 @@ impl Backend for Real {
             links.insert(host, link);
         });
         let _ = done.await;
+    }
+
+    fn hurry(&self, host: Option<[u8; 32]>) {
+        let friends = self.inner.friends.lock();
+        let asked = friends
+            .iter()
+            .filter(|(of, _)| host.is_none_or(|host| host == **of));
+        for friend in asked.filter_map(|(_, friend)| friend.upgrade()) {
+            friend.hurry();
+        }
     }
 
     fn tell_me(&self, player: Option<Player>) {

@@ -15,6 +15,7 @@ pub mod hands;
 pub mod line;
 pub mod loaders;
 pub mod logs;
+mod net;
 pub mod one;
 pub mod own;
 mod pages;
