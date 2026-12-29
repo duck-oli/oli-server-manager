@@ -581,6 +581,17 @@ impl AddForm {
         }
     }
 
+    /// The version the chosen Java of this PC says and the one the server needs,
+    /// if it is too old for that. No new server is made then. What a folder needs
+    /// is only inferred, so there it is said and no more.
+    pub fn java_too_old(&self) -> Option<(u32, u32)> {
+        let java = self.java();
+        let own = matches!(java.choice, JavaChoice::Custom { .. });
+        java.major
+            .zip(self.java_needed())
+            .filter(|(has, needs)| own && has < needs)
+    }
+
     /// Whether a chosen Java has not said its version yet.
     pub fn java_checking(&self) -> bool {
         self.java_pending
@@ -646,7 +657,8 @@ impl AddForm {
         let can_make = self.game().is_some()
             && self.memory().is_some()
             && !builds.as_ref().is_some_and(Vec::is_empty)
-            && !self.java_checking();
+            && !self.java_checking()
+            && self.java_too_old().is_none();
         let request = if can_make {
             self.install_request(build.as_ref(), parent.clone())
         } else {

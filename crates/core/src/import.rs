@@ -342,7 +342,7 @@ impl Import<'_> {
             return Ok(());
         };
         let prepared = java
-            .prepare(http, vendor, major, JavaNeed::Run, self.cancel)
+            .prepare_to_run(http, vendor, major, JavaNeed::Run, self.cancel)
             .await?;
         let meter = Meter::new(self.tx, vec![Some(prepared.size())]);
         let on = |done, total| meter.report(0, done, total);
@@ -838,7 +838,13 @@ mod tests {
     fn tools_of(paths: Paths) -> Tools {
         let java = paths.java.join("adoptium-8-jre").join("bin");
         std::fs::create_dir_all(&java).unwrap();
-        std::fs::write(java.join("java.exe"), "").unwrap();
+        // One that runs: another would be got anew from its publisher.
+        static RUNS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let runs = RUNS.get_or_init(|| {
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::read(crate::install::tool::fake_tool(folder.path())).unwrap()
+        });
+        std::fs::write(java.join("java.exe"), runs).unwrap();
         Tools {
             providers: Arc::new(|_, _| Box::new(Unknown)),
             init_limits: InitLimits::default(),

@@ -116,6 +116,7 @@ use mcsm_core::{
     reach::{Answer, Astray, Held, Holder, News, OwnPort, PortKey, Proto, Wall},
     rights::{Need, Never, Use},
     run::RunState,
+    update::Places,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
@@ -131,7 +132,7 @@ use mcsm_manager::{
     session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
-    update::{After, Origin},
+    update::{self, After, Origin},
     win,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -275,6 +276,17 @@ fn main() {
         }
     } else {
         None
+    };
+    // A version that did not come up and could not be taken back then is now.
+    // Not while the version before still tries this one out: that one decides.
+    let instance = match (instance, std::env::current_exe()) {
+        (Some(guard), Ok(exe)) if !matches!(origin, Origin::Updated(_)) => {
+            match update::take_back_late(&Places::of(&exe), in_tray, guard) {
+                Some(guard) => Some(guard),
+                None => return,
+            }
+        }
+        (instance, _) => instance,
     };
 
     match demo.as_deref() {
@@ -1136,24 +1148,27 @@ fn real(
     armed
 }
 
-/// Tells the version before that this one is up, once it has a window and has
-/// read the list of servers.
+/// Once this one has come up, see [`update::has_come_up`], the version before is
+/// told so where it waits, and goes.
 fn came_up(origin: Origin, model: &Entity<AppModel>, cx: &mut App) {
     model.update(cx, |model, cx| model.started_as(origin, cx));
-    if !matches!(origin, Origin::Updated(_)) {
-        return;
-    }
     let said = Rc::new(Cell::new(false));
     let heard = said.clone();
     let up = move |model: &AppModel| {
-        let ready = model.window().is_some() && model.loaded() && model.settings().is_some();
-        if ready && !said.replace(true) {
+        if update::has_come_up(model) && !said.replace(true) {
             origin.say_up();
+            // Also where the process that made the exchange is gone by now.
+            if let Ok(exe) = std::env::current_exe() {
+                std::thread::spawn(move || update::came_up_well(&Places::of(&exe)));
+            }
         }
     };
     up(model.read(cx));
     cx.observe(model, move |model, cx| up(model.read(cx)))
         .detach();
+    if !matches!(origin, Origin::Updated(_)) {
+        return;
+    }
     // Without a window it is of no use, and ends so that the version before comes
     // back. That one would take a silence for slowness.
     let model = model.clone();

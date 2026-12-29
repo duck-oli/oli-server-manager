@@ -18,7 +18,7 @@ use mcsm_manager::{
     AppModel, Desktop, Notification, Page, Part, Update,
     demo::{Call, DemoBackend},
     open_main_window,
-    update::Origin,
+    update::{Origin, has_come_up},
 };
 
 const OAK: &str = "oak";
@@ -363,6 +363,38 @@ fn a_version_that_cannot_be_fetched_can_be_tried_again(cx: &mut TestAppContext) 
     run.click(cx, "다시 해보기");
     run.pass(cx, LONG);
     assert!(run.left());
+}
+
+/// Windows starts it into the tray, where there may be no window for days.
+#[gpui_kit::test]
+fn a_start_into_the_tray_has_come_up_without_a_window(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let model = cx.update(|cx| {
+        let backend = Rc::new(DemoBackend::new());
+        let model = AppModel::launch(backend, Rc::new(Ended::default()), cx);
+        model.update(cx, |model, cx| model.started_hidden(cx));
+        model
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| assert!(has_come_up(model.read(cx))));
+}
+
+/// Without an icon to come back with, a start into the tray opens a window after
+/// all: until that is there, nothing has come up.
+#[gpui_kit::test]
+fn a_start_that_got_no_icon_has_come_up_only_with_its_window(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let model = cx.update(|cx| {
+        let backend = Rc::new(DemoBackend::new());
+        AppModel::launch(backend, Rc::new(Ended::default()), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert!(!has_come_up(model.read(cx))));
+
+    cx.update(|cx| open_main_window(&model, cx));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(has_come_up(model.read(cx))));
 }
 
 #[gpui_kit::test]

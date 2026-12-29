@@ -108,6 +108,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 Type: files; Name: "{app}\{#ExeName}.update-new"
 Type: files; Name: "{app}\{#ExeName}.update-new.part"
 Type: files; Name: "{app}\{#ExeName}.update-old"
+Type: files; Name: "{app}\{#ExeName}.update-undo"
 
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "구동기 켜기"; Flags: nowait postinstall skipifsilent

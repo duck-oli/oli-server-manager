@@ -2396,7 +2396,6 @@ impl Backend for CoreBackend {
 
     fn clean_leftovers(&self) -> Fut<()> {
         let paths = self.ctx.paths.clone();
-        self.runtime.spawn(clean_after_update());
         let tidied = blocking(
             &self.runtime,
             || (),
@@ -4367,21 +4366,6 @@ fn of_windows(source: std::io::Error) -> Error {
     }
 }
 
-/// The version before may still wait to hear that this one is up.
-async fn clean_after_update() {
-    let Ok(places) = own_places() else {
-        return;
-    };
-    for _ in 0..10 {
-        let cleaning = places.clone();
-        let clean = tokio::task::spawn_blocking(move || cleaning.clean_old());
-        if clean.await.unwrap_or(true) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
 /// What the files were opened for. A server can be listed anew in another
 /// folder under the same id, and what is locked in it goes by the rest.
 #[derive(PartialEq)]
@@ -4574,6 +4558,25 @@ mod tests {
             .unwrap();
         let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
         (temp, runtime, backend)
+    }
+
+    /// It may be all there is that works: the one before goes only once the new
+    /// one has come up, which its start alone does not say.
+    #[test]
+    fn the_start_alone_does_not_clean_the_version_before_away() {
+        let (_temp, _runtime, backend) = core();
+        let mut before = std::env::current_exe().unwrap().into_os_string();
+        before.push(".update-old");
+        let before = PathBuf::from(before);
+        std::fs::write(&before, "before").unwrap();
+
+        gpui_kit::block_on(backend.clean_leftovers());
+
+        // What was begun beside it has had its turn.
+        std::thread::sleep(Duration::from_secs(1));
+        let left = before.exists();
+        std::fs::remove_file(&before).ok();
+        assert!(left);
     }
 
     #[test]

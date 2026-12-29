@@ -32,7 +32,9 @@
 //! - `--system-chat` says what goes to all as 26.4.1 does, with that before it.
 //! - `--says <text>` answers `save-all` with this, of which `_` stands for a space.
 //! - `-version` prints what Java prints for it, and nothing else is done. With an
-//!   agent it fails if there is a file `refuses-agents` beside the program.
+//!   agent it fails if there is a file `refuses-agents` beside the program. With a
+//!   file `no-version` there it fails without a word, with `slow-version` it does
+//!   not answer, and with `writes-at-version` it writes `left-by-version`.
 //!
 //! On its console, besides `stop`:
 //!
@@ -146,6 +148,16 @@ fn main() {
         let agent = args.iter().any(|arg| arg.starts_with("-javaagent:"));
         if agent && exe.with_file_name("refuses-agents").exists() {
             exit(1);
+        }
+        let beside = |name: &str| exe.with_file_name(name).exists();
+        if beside("no-version") {
+            exit(1);
+        }
+        if beside("slow-version") {
+            std::thread::sleep(LIFETIME);
+        }
+        if beside("writes-at-version") {
+            std::fs::write(exe.with_file_name("left-by-version"), "").unwrap();
         }
         eprintln!("openjdk version \"25.0.1\"");
         exit(0);

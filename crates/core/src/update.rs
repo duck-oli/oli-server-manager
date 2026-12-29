@@ -225,6 +225,8 @@ pub struct Places {
     exe: PathBuf,
     new: PathBuf,
     old: PathBuf,
+    /// Says which exe is still to be taken back, by its hash.
+    undo: PathBuf,
 }
 
 impl Places {
@@ -238,6 +240,7 @@ impl Places {
             exe: exe.to_path_buf(),
             new: beside(".update-new"),
             old: beside(".update-old"),
+            undo: beside(".update-undo"),
         }
     }
 
@@ -282,11 +285,66 @@ impl Places {
         })
     }
 
-    /// Puts the old exe back in place of the new one, in one step. The new one must
-    /// have ended.
+    /// Puts the old exe back in place of the new one, also while the new one runs.
     pub fn undo(&self) -> Result<()> {
         let old = open_whole(&self.old).map_err(|source| io_error(&self.old, source))?;
-        handle::rename(&old, &self.exe).map_err(|source| io_error(&self.exe, source))
+        if handle::rename(&old, &self.exe).is_err() {
+            // A program that runs cannot be replaced while it has one name only.
+            let linked = self.set_aside()?;
+            handle::rename(&old, &self.exe).map_err(|source| {
+                if linked {
+                    gone(&self.new);
+                } else if let Err(back) = std::fs::rename(&self.new, &self.exe) {
+                    tracing::error!(kind = ?back.kind(), "the app could not be put back");
+                }
+                io_error(&self.exe, source)
+            })?;
+        }
+        self.keep();
+        Ok(())
+    }
+
+    /// Gives the exe the name of a new version as a second one, or as its only one
+    /// where there are no second names. Whether it kept its own.
+    fn set_aside(&self) -> Result<bool> {
+        gone(&self.new);
+        match std::fs::hard_link(&self.exe, &self.new) {
+            Ok(()) => Ok(true),
+            Err(error) if has_no_links(&error) => std::fs::rename(&self.exe, &self.new)
+                .map(|()| false)
+                .map_err(|source| io_error(&self.exe, source)),
+            Err(source) => Err(io_error(&self.new, source)),
+        }
+    }
+
+    /// Notes that the exe of `release`, which is in place, is to be taken back.
+    /// Until it is, a later start of the app can try again.
+    pub fn note_undo(&self, release: &Release) -> Result<()> {
+        std::fs::write(&self.undo, &release.sha256).map_err(|source| io_error(&self.undo, source))
+    }
+
+    /// Whether the exe under the name of the app is the one that is noted to be
+    /// taken back. A note of another one, such as a copy that was put there by
+    /// hand, is dropped.
+    pub fn to_undo(&self) -> bool {
+        let Ok(noted) = std::fs::read_to_string(&self.undo) else {
+            return false;
+        };
+        // Where the exe cannot be read the note stays for another time.
+        let Ok(there) = File::open(&self.exe).and_then(|exe| Hash::Sha256(noted).matches(exe))
+        else {
+            return false;
+        };
+        if !there {
+            self.keep();
+        }
+        there
+    }
+
+    /// Gives up taking a version back: it has come up after all, or another one is
+    /// in its place.
+    pub fn keep(&self) {
+        gone(&self.undo);
     }
 
     /// Removes a new version that was not put in place. Only for the start of the
@@ -299,8 +357,8 @@ impl Places {
         }
     }
 
-    /// Removes the version before. `false` if it is still there, such as while it
-    /// runs.
+    /// Removes the version before. Only once the one in its place has come up.
+    /// `false` if it is still there, such as while it runs.
     pub fn clean_old(&self) -> bool {
         self.exe.is_file() && gone(&self.old)
     }
@@ -492,6 +550,68 @@ mod tests {
         assert!(runs.try_wait().unwrap().is_none());
         runs.kill().unwrap();
         runs.wait().unwrap();
+    }
+
+    /// As at the start after one that could not take it back: it is the new one
+    /// that runs then.
+    #[test]
+    fn a_new_version_that_runs_is_taken_back_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, _) = put(dir.path());
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &places.new).unwrap();
+        let new = std::fs::read(&places.new).unwrap();
+        places
+            .swap(&Release::made_up(Version(9, 0, 0), &new))
+            .unwrap();
+        let mut runs = std::process::Command::new(&places.exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let back = places.undo();
+
+        let still = runs.try_wait().unwrap().is_none();
+        runs.kill().unwrap();
+        runs.wait().unwrap();
+        back.unwrap();
+        assert_eq!(text(&places.exe).as_deref(), Some("old"));
+        assert!(still, "the one that runs is left running");
+    }
+
+    #[test]
+    fn what_is_still_to_be_taken_back_is_noted_until_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, release) = put(dir.path());
+        places.swap(&release).unwrap();
+        assert!(!places.to_undo());
+        places.note_undo(&release).unwrap();
+        assert!(places.to_undo());
+        places.undo().unwrap();
+        assert!(!places.to_undo());
+
+        // Or it has come up after all.
+        places.note_undo(&release).unwrap();
+        places.keep();
+        assert!(!places.to_undo());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1);
+    }
+
+    /// A copy that was put there by hand, say: of the same version, but not the
+    /// file that did not come up.
+    #[test]
+    fn another_exe_than_the_noted_one_is_not_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, release) = put(dir.path());
+        places.swap(&release).unwrap();
+        places.note_undo(&release).unwrap();
+        std::fs::write(&places.exe, "a sound one").unwrap();
+
+        assert!(!places.to_undo());
+        // And the note is gone, also for the day the noted one is back.
+        std::fs::write(&places.exe, "new").unwrap();
+        assert!(!places.to_undo());
     }
 
     #[test]

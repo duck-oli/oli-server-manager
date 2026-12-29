@@ -1673,6 +1673,11 @@ mod making {
 
         /// With a publisher that takes this long to give the server.
         async fn with(free: Option<u64>, slow: Duration) -> World {
+            World::with_server(free, slow, "").await
+        }
+
+        /// With a server that does these orders too when it lists its settings.
+        async fn with_server(free: Option<u64>, slow: Duration, orders: &str) -> World {
             let dir = tempfile::tempdir().unwrap();
             let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
             let server = MockServer::start().await;
@@ -1687,7 +1692,7 @@ mod making {
             );
             let store = Arc::new(Store::open(&paths).unwrap());
             // The server that is installed, which lists its settings when asked.
-            let core = format!("a server\n{LISTED}\nwrite=cache/kept.txt:of the core");
+            let core = format!("a server\n{LISTED}\nwrite=cache/kept.txt:of the core{orders}");
             Mock::given(method("GET"))
                 .and(path("/core/server.jar"))
                 .respond_with(
@@ -2266,6 +2271,28 @@ mod making {
             ports[0] != ports[1] && !ports.contains(&"1".to_string()),
             "{ports:?}"
         );
+    }
+
+    /// The second server takes another port than the first. Listed without it, it
+    /// could not be started beside the first.
+    #[tokio::test]
+    async fn a_pack_whose_port_cannot_be_written_makes_no_server() {
+        let orders = "\nunchangeable=server.properties";
+        let world = World::with_server(None, Duration::ZERO, orders).await;
+        let pack = mrpack(&index_for("0.16.9", vec![]), &[]);
+        let of = |name: &str| PackRequest {
+            name: name.to_string(),
+            ..request(world.file(&format!("{name}.mrpack"), &pack))
+        };
+        let first = world.server(&world.make(of("first")).await);
+
+        let job = world.make(of("second")).await;
+
+        assert!(!matches!(job.state, JobState::Done), "{:?}", job.state);
+        assert_eq!(job.server_id, None);
+        assert_eq!(names(&world.paths.servers), ["first"]);
+        assert_eq!(world.ctx.store.servers(), [Listed::Ok(first)]);
+        assert_eq!(names(&world.paths.state.join("content")).len(), 1);
     }
 
     #[tokio::test]
