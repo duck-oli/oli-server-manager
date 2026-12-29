@@ -719,8 +719,7 @@ fn keep_looking(slot: &Arc<Slot>) {
                 let (of, process, address) = (slot.clone(), process.clone(), *address);
                 let is_asking = asking.clone();
                 let asks = shared.asks.ask(async move {
-                    ask_who_is_there(&of, &process, address).await;
-                    is_asking.store(false, Ordering::SeqCst);
+                    ask_who_is_there(&of, &process, address, Asking(is_asking)).await;
                 });
                 if !asks {
                     asking.store(false, Ordering::SeqCst);
@@ -757,9 +756,24 @@ fn ask_drive(slot: &Arc<Slot>, dir: PathBuf) {
     }
 }
 
+/// That a server is being asked who is there, with what follows of its answer,
+/// until this is let go of.
+struct Asking(Arc<AtomicBool>);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A task of the runtime all servers share: while it waits for the answer it
 /// keeps no thread, so however many do not answer, the others are asked on time.
-async fn ask_who_is_there(slot: &Slot, process: &Arc<Process>, address: SocketAddr) {
+async fn ask_who_is_there(
+    slot: &Arc<Slot>,
+    process: &Arc<Process>,
+    address: SocketAddr,
+    asking: Asking,
+) {
     let listened = slot.starts_at(process, address);
     if process.has_ended() {
         return;
@@ -770,9 +784,17 @@ async fn ask_who_is_there(slot: &Slot, process: &Arc<Process>, address: SocketAd
         return;
     };
     slot.meter.answered(process, answer.clone().flatten());
-    // It may have gone unnoticed that it is ready.
+    // It may have gone unnoticed that it is ready. Seeing to that reads and
+    // writes its settings, on a drive that can be slow or while another program
+    // has the file: in a thread of its own, as the one that asks all servers
+    // is to wait for nothing. Only a server that is starting comes here, and
+    // it is not asked again until this is done.
     if listened {
-        slot.look_if_ready(process, address, answer.is_some());
+        let (of, process, answered) = (slot.clone(), process.clone(), answer.is_some());
+        spawn(format!("ready {}", slot.id), move || {
+            of.look_if_ready(&process, address, answered);
+            drop(asking);
+        });
     }
 }
 

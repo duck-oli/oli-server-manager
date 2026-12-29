@@ -3711,6 +3711,42 @@ async fn a_size_is_old_once_the_folder_was_exchanged() {
     world.seen("a", |now| now.space.folder.logs == 4).await;
 }
 
+/// A server that answers before it has said that it is ready is noted as ready,
+/// in its `server.json`. Where that takes long, as on a slow drive or while
+/// another program has the file, the other servers are asked all the same.
+#[tokio::test]
+async fn settings_that_are_slow_to_write_hold_up_no_question() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let world = World::with(quick()).await;
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+
+    let slow = free_port();
+    let args = format!("--silent --port {slow} --answer-when who");
+    let dir = world.add_with("s", &args, slow);
+    std::fs::write(dir.join("who"), "").unwrap();
+    // Another program has it: it can be read and not be written, which is tried
+    // for two seconds.
+    let mut held = std::fs::OpenOptions::new();
+    held.read(true).share_mode(1);
+    let held = held.open(dir.join("server.json")).unwrap();
+    world.start("s").await.unwrap();
+    pid(&dir).await;
+    // By now it has answered, and what follows of that is under way.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while answering.asked.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = answering.asked.try_iter().count();
+    assert!(asked >= 10, "asked {asked} times in a second");
+    drop(held);
+    world
+        .until("s", |state| matches!(state, RunState::Running { .. }))
+        .await;
+}
+
 /// Each that does not answer is waited for, for seconds. That takes nothing from
 /// the others, however many there are.
 #[tokio::test]

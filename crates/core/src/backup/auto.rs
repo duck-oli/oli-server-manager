@@ -1117,7 +1117,8 @@ impl Home {
                 // The lists are not what was read of them.
                 known.read = None;
             }
-            if lists.unreadable > 0 {
+            // As `sweep`, by what is there at this reading.
+            if lists.unreadable > 0 || !self.lists_dir().is_dir() {
                 return Ok(freed);
             }
             unused.retain(|piece| !used.contains(&piece.id));
