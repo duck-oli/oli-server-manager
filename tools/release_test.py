@@ -80,12 +80,27 @@ class GitHub:
             self.notes[made] = told.read_text(encoding="utf-8")
 
 
+def tree(package, own="", kit="assets"):
+    """What `cargo tree` says a package is built of, with these features of its own and
+    of the kit of its windows."""
+    return "\n".join([
+        f"{package} v7.8.9 (C:\\Users\\somebody\\app\\crates\\x)|{own}",
+        f"gpui-kit v1.1.0|{kit}",
+        "tokio v1.55.0|default,rt",
+        "tokio v1.55.0|default,rt (*)",
+        # Of another maker, where the word means something else.
+        "other v1.0.0|driver",
+    ])
+
+
 class Made:
     """One run of `release.py` in a folder of its own."""
 
-    def __init__(self, folder, *args, github=None, changed="", ahead=False):
+    def __init__(self, folder, *args, github=None, changed="", ahead=False, trees=None):
         self.github = github or GitHub()
+        self.trees = trees or {}
         root = Path(folder)
+        self.root = root
         (root / "Cargo.toml").write_text(
             '[workspace.package]\nversion = "7.8.9"\n', encoding="utf-8")
         launcher = root / "crates" / "launcher"
@@ -123,6 +138,9 @@ class Made:
         def ask(*command):
             if command[0] == "gh":
                 return self.github.ask(*command)
+            if command[:2] == ("cargo", "tree"):
+                package = command[command.index("--package") + 1]
+                return self.trees.get(package, tree(package))
             if command[:2] == ("git", "status"):
                 return changed
             if command == ("git", "rev-parse", "HEAD") and ahead:
@@ -179,6 +197,44 @@ class Release(unittest.TestCase):
         with self.assertRaises(SystemExit) as fault:
             self.made(*args, **how)
         return str(fault.exception)
+
+    def test_the_features_of_the_exe_are_written_down(self):
+        for args, package, folder in [
+            ((), "mcsm-manager", "v7.8.9"),
+            (("--launcher",), "mcsm-launcher", "launcher-v4.5.6"),
+        ]:
+            made = self.made(*args, "--upload", "NOTES")
+            out = made.root / "target" / "releases" / folder
+            told = (out / f"features-{package}.txt").read_text(encoding="utf-8")
+            # Each part once, in order, and without the folders of this PC.
+            self.assertEqual(told.splitlines(), [
+                "gpui-kit v1.1.0: assets",
+                f"{package} v7.8.9:",
+                "other v1.0.0: driver",
+                "tokio v1.55.0: default,rt",
+            ])
+            # It is for who builds, and is not uploaded.
+            self.assertNotIn(f"features-{package}.txt", made.created()["files"])
+
+    def test_an_exe_with_what_is_for_trying_out_only_is_not_built(self):
+        for args, package, own, kit, word in [
+            ((), "mcsm-manager", "driver", "assets,driver", "driver"),
+            ((), "mcsm-manager", "update-rehearsal", "assets", "update-rehearsal"),
+            (("--launcher",), "mcsm-launcher", "", "assets,driver", "driver"),
+            (("--launcher",), "mcsm-launcher", "update-rehearsal", "assets", "update-rehearsal"),
+            (("--launcher",), "mcsm-launcher", "", "assets,test-support", "test-support"),
+        ]:
+            github = GitHub()
+            trees = {package: tree(package, own, kit)}
+            said = self.refused(*args, "--upload", "NOTES", github=github, trees=trees)
+            self.assertIn(word, said)
+            self.assertIn(package, said)
+            made = [one for one in github.ran
+                    if one[0] == "build" or one[:2] in [("cargo", "run"), ("gh", "release")]]
+            self.assertEqual(made, [], said)
+        # Cargo does not say.
+        said = self.refused(trees={"mcsm-manager": "abc"})
+        self.assertIn("mcsm-manager", said)
 
     def test_without_the_launcher_it_makes_the_manager_alone(self):
         made = self.made("--upload", "NOTES")
