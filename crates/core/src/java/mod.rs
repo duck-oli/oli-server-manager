@@ -21,6 +21,7 @@ use futures_util::future::join;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH};
 
 use crate::backup::place::holds_backups;
 use crate::http::{Artifact, Fetch, Http};
@@ -568,10 +569,26 @@ impl JavaStore {
 }
 
 /// Whether the Java of the app in the folder `home` is broken: a file of its
-/// list is missing, or it ran and showed no version. One that could not be
-/// started just now, or did not answer in time, has shown nothing.
+/// list is missing, it ran and showed no version, or Windows says that its
+/// `java.exe` is no program. One that could not be started just now, or did not
+/// answer in time, has shown nothing.
 async fn broken(home: &Path) -> bool {
-    lacks_a_file(home) || matches!(version_of(&java_exe(home)).await, Ok(Answer::NotJava))
+    lacks_a_file(home)
+        || match version_of(&java_exe(home)).await {
+            Ok(answer) => matches!(answer, Answer::NotJava),
+            Err(Error::Io { source, .. }) => is_no_program(&source),
+            Err(_) => false,
+        }
+}
+
+/// Whether Windows says that a file is no program this PC can run. That does not
+/// pass, as a hold or a lack of rights does.
+fn is_no_program(error: &io::Error) -> bool {
+    let code = error.raw_os_error().map(i32::cast_unsigned);
+    matches!(
+        code,
+        Some(ERROR_BAD_EXE_FORMAT | ERROR_EXE_MACHINE_TYPE_MISMATCH)
+    )
 }
 
 fn lacks_a_file(home: &Path) -> bool {

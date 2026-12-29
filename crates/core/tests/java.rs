@@ -1778,12 +1778,42 @@ async fn two_starts_get_a_broken_java_anew_once() {
 #[tokio::test]
 async fn a_java_that_cannot_be_started_just_now_is_not_got_anew() {
     let world = World::new().await;
-    world.installed("adoptium-25-jre");
+    world.broken("adoptium-25-jre");
+    // Held as a virus scanner does: no one else may open it, not even to run it.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(world.java_exe("adoptium-25-jre"))
+        .unwrap();
 
     let java = world.to_run().await.unwrap();
 
     assert_eq!(java.exe, world.java_exe("adoptium-25-jre"));
     assert_eq!(world.requests().await, [""; 0]);
+    drop(held);
+}
+
+/// Windows itself says that it is no program: nothing that will pass.
+#[tokio::test]
+async fn a_java_exe_that_is_no_program_is_got_anew() {
+    // A program for another kind of PC: the field that names the kind is set to
+    // that of ARM.
+    let mut other = fake_server().to_vec();
+    let header = u32::from_le_bytes(other[0x3c..0x40].try_into().unwrap()) as usize;
+    other[header + 4..header + 6].copy_from_slice(&0xAA64u16.to_le_bytes());
+    for (name, body) in [
+        ("text", b"installed".as_slice()),
+        ("empty", b""),
+        ("of another PC", &other),
+    ] {
+        let world = World::new().await;
+        write(&world.java_exe("adoptium-25-jre"), body);
+        world.adoptium(25, "jre", &whole_zip()).await;
+
+        world.to_run().await.unwrap();
+
+        assert!(world.read("bin/java.exe") == fake_server(), "{name}");
+    }
 }
 
 #[tokio::test]
