@@ -284,7 +284,7 @@ impl ContentPage {
             .py(size::CONTENT_CARD_PAD)
             .pr(size::CONTENT_CARD_PAD)
             .pl(size::CONTENT_CARD_PAD_LEFT)
-            .mb(size::CONTENT_GAP)
+            .mb(size::CARD_GAP)
             .child(
                 div().flex_1().min_w_0().text(style::HEADING).children(
                     changed_lines(changed)
@@ -463,7 +463,7 @@ impl ContentPage {
                 // Where the bar of its list stands, open or not.
                 .pr(size::BAR_ROOM)
                 .py(size::PACK_PAD_Y)
-                .mb(size::CONTENT_GAP)
+                .mb(size::CARD_GAP)
                 .child(row)
                 .children(inside)
                 .into_any_element(),

@@ -4,6 +4,8 @@
 //! keyboard, and the same menu on the players of the overview. Nothing here
 //! touches the disk, the network or a server.
 
+mod common;
+
 use std::{
     cell::Cell,
     rc::Rc,
@@ -2317,4 +2319,13 @@ fn the_windows_are_used_with_the_keyboard(cx: &mut TestAppContext) {
     run.tab_to(cx, SWITCH);
     run.press(cx, "space");
     assert!(run.has(cx, "화이트리스트를 켤까요?"));
+}
+
+#[gpui_kit::test]
+fn the_switch_of_the_whitelist_stands_as_far_from_its_list_as_cards_do(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::users_mockup());
+    run.open_page(cx, Page::Users);
+    run.click(cx, "화이트리스트");
+    let gaps = run.step(cx, |window, _| common::card_gaps(window));
+    assert_eq!(gaps, [mcsm_ui::tokens::size::CARD_GAP]);
 }

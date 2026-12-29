@@ -1119,7 +1119,7 @@ impl ContentPage {
             .py(size::CONTENT_CARD_PAD)
             .pr(size::CONTENT_CARD_PAD)
             .pl(size::CONTENT_CARD_PAD_LEFT)
-            .mb(size::CONTENT_GAP)
+            .mb(size::CARD_GAP)
             .min_h(size::CONTROL_COMPACT + size::CONTENT_CARD_PAD * 2.)
             .child(div().text(style::HEADING).child(line(id, words)))
             .children(action)

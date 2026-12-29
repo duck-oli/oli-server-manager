@@ -388,7 +388,7 @@ impl Render for Web {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(size::FOUND_BETWEEN)
+            .gap(size::CARD_GAP)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(way)

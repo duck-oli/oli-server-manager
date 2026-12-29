@@ -500,8 +500,7 @@ pub mod size {
     /// The most an installer's lines take before they scroll.
     pub const OUTPUT_LINES: Pixels = px(220.);
 
-    /// The schedules page: cards, rows, steps, and row menu.
-    pub const SCHEDULE_GAP: Pixels = px(10.);
+    /// The schedules page: rows, steps, and row menu.
     pub const SCHEDULE_ROW: Pixels = px(64.);
     pub const SCHEDULE_PAD_X: Pixels = px(14.);
     pub const SCHEDULE_ROW_GAP: Pixels = px(12.);

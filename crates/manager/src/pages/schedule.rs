@@ -805,7 +805,7 @@ impl Render for SchedulePage {
             .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .gap(size::SCHEDULE_GAP)
+            .gap(size::CARD_GAP)
             .children(cards);
 
         div()

@@ -3,6 +3,8 @@
 //! running and stopping, revert on save failure, concurrent saves, and keyboard
 //! operation.
 
+mod common;
+
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -1243,4 +1245,13 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.tab_to(cx, "만들기");
     run.press(cx, "enter");
     assert_eq!(run.backend.plans_now(OAK).schedules.len(), 4);
+}
+
+#[gpui_kit::test]
+fn the_cards_of_schedules_stand_as_far_apart_as_cards_do(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    let gaps = run.step(cx, |window, _| common::card_gaps(window));
+    assert!(!gaps.is_empty());
+    assert!(gaps.iter().all(|gap| *gap == mcsm_ui::tokens::size::CARD_GAP), "{gaps:?}");
 }

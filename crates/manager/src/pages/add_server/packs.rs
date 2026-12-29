@@ -438,7 +438,7 @@ impl AddServerPage {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .gap(size::CONTENT_GAP)
+                .gap(size::CARD_GAP)
                 .child(
                     div()
                         .flex()

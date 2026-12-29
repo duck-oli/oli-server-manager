@@ -3418,3 +3418,14 @@ fn the_app_is_not_closed_on_a_change_of_the_contents(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(run.desktop.quits.get(), 1);
 }
+
+#[gpui_kit::test]
+fn the_cards_of_received_files_stand_as_far_apart_as_cards_do(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["ShopKeeper-4.0.jar", "Homes-2.1.jar"]);
+    let gaps = run.step(cx, |window, _| common::card_gaps(window));
+    assert!(gaps.len() >= 2, "{gaps:?}");
+    let cards = mcsm_ui::tokens::size::CARD_GAP;
+    assert!(gaps.iter().all(|gap| *gap == cards), "{gaps:?}");
+}

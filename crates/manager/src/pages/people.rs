@@ -713,7 +713,7 @@ impl PeoplePage {
                 .flex_none()
                 .px(size::CONTENT_CARD_PAD_LEFT)
                 .py(size::CONTENT_CARD_PAD)
-                .mb(size::CONTENT_GAP)
+                .mb(size::CARD_GAP)
                 .text(style::HEADING)
                 .child(line(
                     ("user-unread", *list as usize),
