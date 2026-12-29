@@ -696,6 +696,109 @@ fn a_change_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
     assert!(!saved.on && !saved.only_running);
 }
 
+// The looks of 1.0
+
+#[gpui_kit::test]
+fn a_deleted_step_can_be_taken_back(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let before = steps_of(&run, 0);
+
+    run.click(cx, "매일 다시 시작, 2단계 지우기");
+    assert_eq!(steps_of(&run, 0).len(), 2);
+    assert!(run.has(cx, "2단계를 지웠습니다"));
+    run.click(cx, "되돌리기");
+    assert_eq!(steps_of(&run, 0), before, "as it was, in its place");
+    assert!(!run.has(cx, "2단계를 지웠습니다"));
+}
+
+/// What went off with a step comes back with it.
+#[gpui_kit::test]
+fn what_a_deleted_step_switched_off_comes_back(cx: &mut TestAppContext) {
+    let backend = DemoBackend::mockup();
+    let mut plans = backend.plans_now(OAK);
+    plans.schedules[0].steps = vec![Step::Backup];
+    backend.set_plans(OAK, plans);
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+
+    // The only step: without one nothing can be on.
+    run.click(cx, "매일 다시 시작, 1단계 지우기");
+    assert!(!run.backend.plans_now(OAK).schedules[0].on);
+    run.click(cx, "되돌리기");
+    assert!(run.backend.plans_now(OAK).schedules[0].on);
+    assert_eq!(steps_of(&run, 0), [Step::Backup]);
+
+    // Before a step that starts the server, which runs also while it is off.
+    let mut plans = run.backend.plans_now(OAK);
+    plans.schedules[0].steps = vec![
+        Step::Backup,
+        Step::Power {
+            action: Power::Start,
+        },
+    ];
+    plans.schedules[0].only_running = true;
+    run.backend.set_plans(OAK, plans);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.load_schedules(OAK, cx))
+    });
+    cx.run_until_parked();
+    run.click(cx, "매일 다시 시작, 1단계 지우기");
+    assert!(!run.backend.plans_now(OAK).schedules[0].only_running);
+    run.click(cx, "되돌리기");
+    let saved = &run.backend.plans_now(OAK).schedules[0];
+    assert!(saved.only_running);
+    assert_eq!(saved.steps[0], Step::Backup);
+}
+
+/// The place a step would go back to is another one after a further change,
+/// and another server is not the one it was taken from.
+#[gpui_kit::test]
+fn a_further_change_takes_the_way_back_away(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+
+    run.click(cx, "매일 다시 시작, 2단계 지우기");
+    run.click(cx, "매일 다시 시작, 켜져 있을 때만");
+    assert!(!run.has(cx, "되돌리기"));
+
+    run.click(cx, "매일 다시 시작, 1단계 지우기");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select(LAB, cx)));
+    cx.run_until_parked();
+    assert!(!run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_step_that_could_not_be_deleted_has_no_way_back(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let before = steps_of(&run, 0);
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.click(cx, "매일 다시 시작, 2단계 지우기");
+    assert_eq!(steps_of(&run, 0), before);
+    assert!(!run.has(cx, "2단계를 지웠습니다"));
+}
+
+/// The name stands at the left of its switch, as everywhere else.
+#[gpui_kit::test]
+fn only_while_on_is_named_before_its_switch(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let (name, switch) = run.step(cx, |window, _| {
+        let name = window.find_by_label("켜져 있을 때만").bounds();
+        let switch = window.find_by_label("매일 다시 시작, 켜져 있을 때만");
+        (name, switch.bounds())
+    });
+    assert!(name.right() <= switch.left(), "{name:?} {switch:?}");
+}
+
 fn steps_of(run: &Run, schedule: usize) -> Vec<Step> {
     run.backend.plans_now(OAK).schedules[schedule].steps.clone()
 }
