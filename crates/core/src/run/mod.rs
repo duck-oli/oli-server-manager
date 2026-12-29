@@ -41,7 +41,7 @@ use ends::Ends;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
 pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port};
 use process::{Record, time, warn};
-use slot::{Claim, Preparation, Shared, Slot};
+use slot::{Claim, Has, Preparation, Shared, Slot};
 
 use args::fits_windows;
 pub(crate) use args::{arg_files, base_options, launch_args};
@@ -141,6 +141,17 @@ impl RunSnapshot {
         killed: false,
         asked: false,
     };
+}
+
+/// What a server runs with now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunsWith {
+    /// It is off.
+    Nothing,
+    /// This program, whatever its settings say by now.
+    Program(PathBuf),
+    /// It is being prepared for its start, or runs, and it cannot be told with what.
+    Unsure,
 }
 
 /// Why a server was not started. Its state stays as it was.
@@ -335,6 +346,24 @@ impl Supervisor {
         let id = &server.config.id;
         !self.state(id).borrow().state.is_off()
             || self.ctx.store.check_left(id, &server.dir).is_err()
+    }
+
+    /// What the process of a server runs, also of one that was left. One that is being
+    /// prepared counts from the first moment on, before its state says so.
+    pub fn runs_with(&self, server: &Server) -> RunsWith {
+        let pid = match self.slot(&server.config.id).holds() {
+            Has::Nothing if !self.in_use(server) => return RunsWith::Nothing,
+            Has::Nothing => {
+                let left = self.shared.records.alive().unwrap_or_default();
+                let mut left = left.into_iter();
+                left.find(|record| record.server_id == server.config.id)
+                    .map(|record| record.pid)
+            }
+            Has::Preparation => None,
+            Has::Process(pid) => Some(pid),
+        };
+        pid.and_then(program_path)
+            .map_or(RunsWith::Unsure, RunsWith::Program)
     }
 
     /// Runs `work` on the folder of a server, which is neither started nor removed

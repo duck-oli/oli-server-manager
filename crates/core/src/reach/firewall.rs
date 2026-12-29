@@ -11,6 +11,7 @@ mod place;
 mod policy;
 mod rules;
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use self::admin::Wish;
@@ -137,25 +138,36 @@ impl Asked {
         Ok((java, held))
     }
 
-    /// Whether a program of this very `java.exe` listens at `port` now, or one of
-    /// which Windows does not tell the file. Only what Windows says counts: what the
-    /// files of a server say can be for its next start. Not for the thread that draws.
+    /// Whether `file` is this very `java.exe`, as far as that can be told.
+    pub fn is_program(&self, file: &Path) -> bool {
+        self.java().is_some_and(|java| {
+            file.to_str().is_some_and(|file| java.is_at(file))
+                || identity(file).is_ok_and(|id| id == java.id)
+        })
+    }
+
+    /// Whether a program that is known to be this very `java.exe` listens at `port`
+    /// now. Only what Windows says counts: what the files of a server say can be for
+    /// its next start. Not for the thread that draws.
     pub fn listens_at(&self, port: PortKey) -> bool {
         let bound = match port.proto {
             Proto::Tcp => listeners(),
             Proto::Udp => udp_sockets(),
         };
-        let is_this = |file: PathBuf| match self.java() {
-            Some(java) => {
-                file.to_str().is_none_or(|file| java.is_at(file))
-                    || identity(&file).is_ok_and(|id| id == java.id)
-            }
-            None => true,
-        };
-        bound
-            .into_iter()
-            .filter(|(at, _)| at.port() == port.number)
-            .any(|(_, pid)| program_path(pid).is_none_or(is_this))
+        self.is_among(port.number, &bound, program_path)
+    }
+
+    /// [`listens_at`](Asked::listens_at), with what Windows says.
+    fn is_among(
+        &self,
+        number: u16,
+        bound: &[(SocketAddr, u32)],
+        file_of: impl Fn(u32) -> Option<PathBuf>,
+    ) -> bool {
+        // One of which it cannot be told is none of the user's own programs, as a
+        // server is.
+        let mut there = bound.iter().filter(|(at, _)| at.port() == number);
+        there.any(|(_, pid)| file_of(*pid).is_some_and(|file| self.is_program(&file)))
     }
 }
 
@@ -306,6 +318,25 @@ mod tests {
         };
         assert_eq!(keys(&ports), [one]);
         assert_eq!(Asked::of(Path::new(""), &ports).ports(), [one]);
+    }
+
+    #[test]
+    fn only_a_listener_known_to_be_this_java_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let java = java_in(temp.path());
+        let other = java.with_file_name("other.exe");
+        std::fs::write(&other, "").unwrap();
+        let asked = Asked::of(&java, &[]);
+        let bound = [("0.0.0.0:8100".parse().unwrap(), 7)];
+        let by = |file: Option<&Path>| {
+            let file = file.map(Path::to_path_buf);
+            asked.is_among(8100, &bound, |_| file.clone())
+        };
+        assert!(by(Some(&java)));
+        assert!(!by(Some(&other)));
+        // Windows does not tell, as of its own services.
+        assert!(!by(None));
+        assert!(!asked.is_among(8101, &bound, |_| Some(java.clone())));
     }
 
     #[test]

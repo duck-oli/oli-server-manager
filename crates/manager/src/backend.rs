@@ -71,7 +71,7 @@ use mcsm_core::{
         firewall::{self, Asked},
     },
     rights::{self, Need, Use},
-    run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
+    run::{ConsoleLine, Orphan, RunSnapshot, RunState, RunsWith, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
@@ -937,9 +937,9 @@ fn needless(
     left
 }
 
-/// The same, for a run that is not about these ports: none, as long as a server that
-/// has this Java, or may have it, runs or starts. It can listen where its files do not
-/// say so any more.
+/// The same, for a run that is not about these ports: none, as long as a server runs
+/// with this Java, or may, or is being prepared for its start. It can listen where its
+/// files do not say so any more.
 fn needless_at_rest(
     ctx: &CoreCtx,
     supervisor: &Supervisor,
@@ -947,18 +947,18 @@ fn needless_at_rest(
     ours: &[PortKey],
 ) -> Vec<PortKey> {
     let mut left = needless(ctx, supervisor, asked, ours);
-    let has_it = |server: &Server| {
-        let java = java_of(ctx, &server.config);
-        java.is_none_or(|java| Asked::of(&java, &[]).is_same_java(asked))
-    };
     let busy = ctx.store.servers().iter().any(|listed| match listed {
-        Listed::Ok(server) => supervisor.in_use(server) && has_it(server),
+        Listed::Ok(server) => match supervisor.runs_with(server) {
+            RunsWith::Nothing => false,
+            RunsWith::Program(java) => asked.is_program(&java),
+            RunsWith::Unsure => true,
+        },
         _ => true,
     });
     if busy {
         return Vec::new();
     }
-    // One whose Java was changed while it runs has the one before.
+    // Such as one that a server started and left behind.
     left.retain(|port| !asked.listens_at(*port));
     left
 }
@@ -7149,17 +7149,19 @@ mod tests {
         }]);
         std::fs::write(paths.state.join("run.json"), record.to_string()).unwrap();
         let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
-        let asked = Asked::of(&one, &[]);
         let ctx = &backend.ctx;
-        let left = || needless_at_rest(ctx, &backend.supervisor, &asked, &[tcp(8100)]);
+        let left = |java: &Path| {
+            let asked = Asked::of(java, &[]);
+            needless_at_rest(ctx, &backend.supervisor, &asked, &[tcp(8100)])
+        };
         assert!(!backend.supervisor.state("b").borrow().state.is_off());
-        assert_eq!(left(), []);
-        // One with another Java has no say.
-        with_java(&backend, "b", &two);
-        assert_eq!(left(), [tcp(8100)]);
-        // Which Java it has cannot be told.
-        std::fs::remove_file(&two).unwrap();
-        assert_eq!(left(), []);
+        // It is the Java of its run that counts, whatever its settings say.
+        let runs = std::env::current_exe().unwrap();
+        for settings in [&one, &two] {
+            with_java(&backend, "b", settings);
+            assert_eq!(left(&runs), []);
+            assert_eq!(left(&one), [tcp(8100)]);
+        }
     }
 
     #[test]
