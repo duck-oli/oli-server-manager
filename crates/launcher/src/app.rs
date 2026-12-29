@@ -26,7 +26,7 @@ use crate::{
     shown::{Consent, Goto, Id, Login, Shown, Step},
 };
 
-const TOO_MANY: &str = "서버를 더 추가할 수 없습니다. 안 쓰는 서버를 목록에서 빼세요";
+const TOO_MANY: &str = "서버를 더 추가할 수 없습니다. 안 쓰는 서버를 삭제하세요";
 const STAYS: &str = "게임하는 동안 런처가 시계 옆에 남습니다";
 const STAYS_TO_FETCH: &str = "받는 동안 런처가 시계 옆에 남습니다";
 
@@ -507,6 +507,21 @@ impl Launcher {
         // It is played with what stands there.
         self.keep_draft();
         self.desk.press(&id, big, agreed.as_ref());
+    }
+
+    /// The big button of a server from elsewhere, while it is `big`. What is fetched is
+    /// agreed to only where it can be read: its page is opened for that, and a press there
+    /// is the same as one of the button.
+    pub(crate) fn press_of(&mut self, id: &Id, big: Big, cx: &mut Context<Self>) {
+        let page = Page::Server(id.clone());
+        if self.page == page {
+            let now = cx.background_executor().now();
+            return self.press(self.offer(id), now, false);
+        }
+        self.go_to(page, cx);
+        if !matches!(big, Big::Get { .. } | Big::Sizing { .. }) {
+            self.desk.press(id, big, None);
+        }
     }
 
     /// Opens a server and plays on it, from home.

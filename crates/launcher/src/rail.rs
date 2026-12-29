@@ -9,7 +9,8 @@ use gpui_kit::{
     TestSupportExt as _, Window, base::Selectable as _, div,
 };
 use mcsm_ui::{
-    Dot, IconName, Rise as _, glide, icon_button, newcomers, rail_mark, server_tile,
+    Dot, IconName, Rise as _, Side, glide, icon_button, menu_area, newcomers, rail_mark,
+    server_tile,
     tokens::{radius, size},
 };
 
@@ -118,6 +119,9 @@ impl Shell {
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.open(Page::Server(to.clone()), cx);
                 }));
+                let area = SharedString::from(format!("rail-area-{}", key(&tile.id)));
+                let menu = self.server_menu(&tile.id, cx);
+                let shown = menu_area(area, Side::Beside, shown, menu);
                 div().flex_none().risen(part, Pixels::ZERO).child(shown)
             })
             .collect();

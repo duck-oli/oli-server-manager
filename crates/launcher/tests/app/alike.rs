@@ -75,10 +75,12 @@ fn home_adds_by_a_link_in_its_head(cx: &mut TestAppContext) {
 fn the_bar_of_home_stands_beside_its_card(cx: &mut TestAppContext) {
     let run = small(cx, "40");
     let go = named(&run, cx, "생존 1기 열기");
+    let dots = named(&run, cx, "생존 1기 메뉴");
     assert_eq!(
-        go.right(),
+        dots.right(),
         edge() - sizes::HOME_LIST_PAD - sizes::HOME_ROW_PAD_X
     );
+    assert_eq!(go.right(), dots.left() - sizes::HOME_ROW_GAP);
     let bars = grounds(&run, cx, color::RAISED);
     let mut bars = bars.iter().filter(|bar| bar.size.width <= px(10.));
     assert!(bars.any(|bar| bar.left() >= edge()));
@@ -99,9 +101,9 @@ fn the_settings_of_a_server_stand_as_there(cx: &mut TestAppContext) {
     let bars = grounds(&run, cx, color::RAISED).into_iter();
     let mut bars = bars.filter(|at| at.size.height == sizes::BAR && at.top() < now.bottom());
     assert!(bars.any(|bar| bar.left() == right - sizes::SETTINGS_CONTROL));
-    assert!(run.shows(cx, "목록에서 빼기"));
+    assert!(run.shows(cx, "게임 폴더 바꾸기"));
     run.click_id(cx, "take-out");
-    assert!(run.shows(cx, "'모드 실험실'을 목록에서 뺄까요?"));
+    assert!(run.shows(cx, "'모드 실험실'을 삭제할까요?"));
     // Why not now is said where it is, as there.
     let run = small(cx, "set");
     let now = Demo::new("play").shown().borrow().clone();

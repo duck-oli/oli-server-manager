@@ -32,7 +32,8 @@ use crate::{
     shown::{Id, Of, Shown},
 };
 
-const TAKE_OUT: &str = "목록에서 빼기";
+const DELETE: &str = "삭제";
+const ONLY_HERE: &str = "내 런처에서만 사라집니다. 서버는 그대로입니다.";
 
 #[derive(Default)]
 pub(crate) struct Settings {
@@ -99,7 +100,7 @@ pub(crate) fn shown_place(place: &Path) -> String {
 }
 
 /// Why the folder and the server itself are to be left alone now.
-fn busy(shown: &Shown, id: &Id) -> Option<&'static str> {
+pub(crate) fn busy(shown: &Shown, id: &Id) -> Option<&'static str> {
     if shown.plays(id) {
         Some("게임이 끝난 뒤 할 수 있습니다")
     } else if shown.does(id) {
@@ -372,12 +373,12 @@ impl Shell {
             .into_any_element(),
         ];
         let folder = setting(said("folder", "게임 폴더"), below, Some(folder_buttons));
-        let take_out = reasoned(button("take-out", TAKE_OUT, BtnStyle::Secondary).on_click(
+        let take_out = reasoned(button("take-out", DELETE, BtnStyle::Secondary).on_click(
             cx.listener(move |shell, _, window, cx| {
-                shell.ask_to_take_out(&out, window, cx);
+                shell.ask_to_delete(&out, window, cx);
             }),
         ));
-        let take_out = setting("서버 빼기", why("take-out-why"), Some(take_out));
+        let take_out = setting("서버 삭제", why("take-out-why"), Some(take_out));
         let rows = div()
             .id("own-settings")
             .overflow_y_scroll()
@@ -437,7 +438,8 @@ impl Shell {
         .detach();
     }
 
-    fn ask_to_take_out(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks whether the server goes: from its settings and from its menu.
+    pub(crate) fn ask_to_delete(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.shown(cx).name(id).to_string();
         // The one that is asked about, whichever it is once it is answered.
         let shown = self.shown(cx);
@@ -451,7 +453,7 @@ impl Shell {
         let (seen, of_seen) = (self.launcher.clone(), id.clone());
         let (can, of_can) = (self.launcher.clone(), id.clone());
         let quoted = format!("'{name}'");
-        dialog(format!("{} 목록에서 뺄까요?", with(&quoted, "을", "를")))
+        dialog(format!("{} 삭제할까요?", with(&quoted, "을", "를")))
             .body(move |_, cx| {
                 let ticked = ticked.clone();
                 let goes = *ticked.read(cx);
@@ -479,13 +481,18 @@ impl Shell {
                     let why = caption(said("take-out-not", why));
                     why.pt(size::CONTROL_GAP)
                 });
-                div().child(check).child(path).children(why)
+                let only_here = caption(said("take-out-only-here", ONLY_HERE));
+                div()
+                    .child(only_here.pb(size::CONTENT_GAP))
+                    .child(check)
+                    .child(path)
+                    .children(why)
             })
             .live_action(
                 move |cx| {
                     let word = match *word.read(cx) {
-                        true => "빼고 휴지통으로 보내기",
-                        false => TAKE_OUT,
+                        true => "삭제하고 휴지통으로 보내기",
+                        false => DELETE,
                     };
                     let is_free = busy(can.read(cx).shown(), &of_can).is_none();
                     (word.into(), is_free)
@@ -503,7 +510,7 @@ impl Shell {
                     // come back with the server, so neither is offered.
                     if !bin {
                         let id = id.clone();
-                        toast(format!("{} 뺐습니다", with(&name, "을", "를")))
+                        toast(format!("{} 삭제했습니다", with(&name, "을", "를")))
                             .action("되돌리기", move |_, _| desk.put_back(&id))
                             .show(window, cx);
                     }
