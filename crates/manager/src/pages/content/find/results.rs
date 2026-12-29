@@ -625,7 +625,7 @@ impl Results {
     fn asked_line(&self) -> impl IntoElement + use<> {
         let words = self
             .asking
-            .then(|| match self.renewing || self.hits.is_empty() {
+            .then_some(match self.renewing || self.hits.is_empty() {
                 true => "찾는 중",
                 false => "더 가져오는 중",
             });
