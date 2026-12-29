@@ -167,8 +167,27 @@ struct State {
     to_bin: HashSet<Id>,
     /// How the last change of the friend's own files is taken back, by its number.
     undo: Option<Back>,
-    /// The game of each server that failed last.
+    /// The game of each server that failed last, until the launcher ends or a new one
+    /// of it is started.
     last_games: HashMap<Id, Ran>,
+    /// Into which server something of the friend's is on its way, by a number of its own.
+    putting: HashMap<u64, Id>,
+}
+
+/// While it lives, something of the friend's is on its way into a server, of which
+/// what is kept stays.
+struct Putting {
+    inner: Arc<Inner>,
+    number: u64,
+}
+
+impl Drop for Putting {
+    fn drop(&mut self) {
+        lock(&self.inner.state).putting.remove(&self.number);
+        // The server may have gone meanwhile.
+        let managers = self.inner.backend.managers().borrow().clone();
+        self.inner.drop_gone(&managers);
+    }
 }
 
 /// What is worked with: the number of the link, what the manager says of the server, and
@@ -415,6 +434,7 @@ impl Inner {
             all.map(|id| (id.clone(), choices.of(&id))).collect()
         };
         let mut new = Vec::new();
+        let failed: HashSet<Id> = lock(&self.state).last_games.keys().cloned().collect();
         self.change(|shown| {
             let before = bases(shown);
             shown.managers = managers.to_vec();
@@ -465,6 +485,8 @@ impl Inner {
                     let of = Of {
                         own,
                         folder,
+                        // How its last game ended is told still.
+                        failed: failed.contains(&id).then_some(Failed::Crash),
                         ..Of::default()
                     };
                     shown.of.insert(id.clone(), of);
@@ -494,9 +516,12 @@ impl Inner {
             let played = shown.playing.as_ref().and_then(|one| one.id.clone());
             (played, shown.doing.as_ref().map(|one| one.id.clone()))
         };
+        let putting: HashSet<Id> = state.putting.values().cloned().collect();
         let stays = |id: &Id| {
             let busy = [&worked, &played, &done];
-            busy.iter().any(|one| one.as_ref() == Some(id)) || may_have(managers, id)
+            busy.iter().any(|one| one.as_ref() == Some(id))
+                || putting.contains(id)
+                || may_have(managers, id)
         };
         state.looks.retain(|id, (_, look)| {
             let stays = stays(id);
@@ -507,7 +532,6 @@ impl Inner {
         });
         state.lists.retain(|id, _| stays(id));
         state.waits.retain(|id, _| stays(id));
-        state.last_games.retain(|id, _| stays(id));
         let gone: Vec<(Id, PathBuf)> = {
             let shown = self.shown.borrow();
             let gone = shown.of.iter().filter(|(id, _)| !stays(id));
@@ -527,6 +551,18 @@ impl Inner {
     }
 
     // What the friend has of their own.
+
+    /// Keeps what is kept of the server until what is put into it is there.
+    fn putting(self: &Arc<Self>, id: &Id) -> Putting {
+        let mut state = lock(&self.state);
+        state.number += 1;
+        let number = state.number;
+        state.putting.insert(number, id.clone());
+        Putting {
+            inner: self.clone(),
+            number,
+        }
+    }
 
     /// Does something with it, and shows what there is then.
     async fn change_mine(self: &Arc<Self>, id: &Id, change: Change) -> Result<Changed> {
@@ -663,6 +699,7 @@ impl Inner {
         let Some((game, have, used)) = begun else {
             return;
         };
+        let _putting = self.putting(id);
         let got = self.hands.fetch(&game, place, &wanted, &used).await;
         let title = &wanted.title;
         match got {
@@ -1850,7 +1887,9 @@ impl Inner {
         };
         let id = id.clone();
         let inner = self.clone();
+        let putting = self.putting(&id);
         self.to_its_end(async move {
+            let _putting = putting;
             let site = inner.site(&id);
             match inner.hands.take(&site, &pack, &file).await {
                 Ok(true) => {
@@ -1922,7 +1961,12 @@ impl Inner {
                 // The next link of theirs shows them all.
                 lock(&self.choices).show_all(&host);
                 self.save();
-                self.change(|shown| shown.of.retain(|id, _| id.host != host));
+                let putting: HashSet<Id> = lock(&self.state).putting.values().cloned().collect();
+                self.change(|shown| {
+                    shown
+                        .of
+                        .retain(|id, _| id.host != host || putting.contains(id));
+                });
             }
         }
     }
@@ -2176,7 +2220,9 @@ impl Desk for Work {
         files: Vec<PathBuf>,
     ) -> (Vec<PathBuf>, Option<u64>) {
         let (inner, id) = (self.0.clone(), id.clone());
+        let putting = self.0.putting(&id);
         let put = self.0.handle.spawn(async move {
+            let _putting = putting;
             let new = files.iter().map(|file| New {
                 file: file.clone(),
                 name: name_of(file),
@@ -2222,7 +2268,9 @@ impl Desk for Work {
             return false;
         };
         let inner = self.0.clone();
+        let putting = self.0.putting(&last.id);
         let back = self.0.handle.spawn(async move {
+            let _putting = putting;
             let done = inner
                 .do_mine(&last.id, Change::Back(last.undo.clone()))
                 .await;

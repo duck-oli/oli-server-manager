@@ -2704,6 +2704,13 @@ fn unlist(world: &World, server: &str) {
         .send_modify(|list| list[0].servers.retain(|one| one.id != server));
 }
 
+fn relist(world: &World, one: &str) {
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].servers.push(server(one, one, State::On)));
+}
+
 fn is_kept(world: &World, server: &str) -> bool {
     world.now().of.contains_key(&id(server))
 }
@@ -2742,9 +2749,17 @@ async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() 
     unlist(&world, "lab");
     world.rest().await;
     assert!(is_kept(&world, "lab"));
-    // Its last words go with it.
     world.ends(Ended::Failed { report: None }).await;
     assert!(!is_kept(&world, "lab"));
+    // Its last words stay, and are there again once it is listed again.
+    relist(&world, "lab");
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(world.text("lab"), "게임이 오류로 끝났습니다");
+    assert!(!world.work.log(&id("lab")).await.is_empty());
+    // Until it is started anew.
+    world.plays("lab").await;
+    world.ends(Ended::Fine).await;
     assert_eq!(world.work.log(&id("lab")).await, "");
 
     world.fake.hold("fit");
@@ -2756,6 +2771,54 @@ async fn of_a_gone_server_what_is_played_or_worked_for_stays_until_it_is_over() 
     world.fake.let_on();
     world.rest().await;
     assert!(!is_kept(&world, "oak"));
+}
+
+/// A server that is not listed for a while, or whose servers the friend takes out, is
+/// kept while something of theirs is on its way into it.
+#[tokio::test(start_paused = true)]
+async fn what_is_kept_stays_while_something_of_the_friends_is_put_in() {
+    for put in ["found", "files", "by hand", "taken out"] {
+        let world = by_hand().await;
+        world.fake.hold(match put {
+            "files" => "mine",
+            "by hand" => "take",
+            _ => "fetch",
+        });
+        let lab = id("lab");
+        match put {
+            "files" => {
+                let files = vec![PathBuf::from("X:/from/map.jar")];
+                let put = world.work.put_mine(&lab, Place::Mod, files);
+                let while_held = Duration::from_secs(1);
+                assert!(tokio::time::timeout(while_held, put).await.is_err());
+            }
+            "by hand" => world.work.put_in(&lab, Some("X:/right.jar".into())),
+            _ => world.work.put_found(&lab, Place::Mod, &found("map")),
+        }
+        world.rest().await;
+        if put == "taken out" {
+            world.work.take_out(&lab, None);
+            world.work.take_out(&id("oak"), None);
+            sleep(Duration::from_secs(20)).await;
+        } else {
+            unlist(&world, "lab");
+        }
+        world.rest().await;
+        assert!(is_kept(&world, "lab"), "{put}");
+        if put == "found" {
+            // Listed again, it shows that very work still, and takes no second.
+            relist(&world, "lab");
+            world.rest().await;
+            world.work.put_found(&lab, Place::Mod, &found("other"));
+            world.rest().await;
+            let adding = world.now().of[&lab].adding.clone();
+            assert_eq!(adding.as_deref(), Some("map"));
+            unlist(&world, "lab");
+        }
+        world.fake.let_on();
+        world.rest().await;
+        assert!(!is_kept(&world, "lab"), "{put}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
