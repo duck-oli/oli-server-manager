@@ -471,7 +471,9 @@ impl Shell {
             }
         };
         let demo = demo_of_server(model, &self.model, id, menu());
-        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu()).demo(demo);
+        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu())
+            .scrolls(&self.rail.scroll)
+            .demo(demo);
         let came = self.rail.came.get(id).copied().unwrap_or(1.);
         Some(
             self.held_row(Held::Server(id.to_string()), area, cx)
@@ -567,7 +569,9 @@ impl Shell {
             }
         };
         let demo = demo_of_folder(model, &self.model, id);
-        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu()).demo(demo);
+        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu())
+            .scrolls(&self.rail.scroll)
+            .demo(demo);
         let head = self.held_row(Held::Folder(id.to_string()), area, cx);
         let opened = format!("folder-opened-{id}");
         let opened = coming_or_going(opened, group.open, window, cx);

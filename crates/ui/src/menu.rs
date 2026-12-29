@@ -3,9 +3,10 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    AnyElement, App, Bounds, ElementId, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Pixels, Point, RenderOnce, SharedString, Styled as _, Window,
-    base::ElementExt as _, div, point, prelude::FluentBuilder as _,
+    AnyElement, App, Bounds, ClickEvent, ElementId, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, Pixels, Point, RenderOnce, ScrollHandle,
+    SharedString, Styled as _, Window, base::ElementExt as _, div, point,
+    prelude::FluentBuilder as _,
 };
 
 use crate::tokens::size;
@@ -26,6 +27,52 @@ pub enum Side {
     Below,
     /// Right of a tile.
     Beside,
+}
+
+impl MenuAt {
+    /// Under a button that was pressed. One the keyboard is on can be out of view in what
+    /// `scroll` moves: it is brought in first.
+    pub fn of_button(event: &ClickEvent, scroll: &ScrollHandle, window: &mut Window) -> MenuAt {
+        let at = match event {
+            ClickEvent::Keyboard(key) => {
+                // With the whole row it is in, which says of what the menu is.
+                let around = (size::HOME_ROW - key.bounds.size.height) / 2.;
+                let room = point(Pixels::ZERO, around);
+                let row = Bounds::from_corners(
+                    key.bounds.origin - room,
+                    key.bounds.bottom_right() + room,
+                );
+                let moved = bring_in(scroll, row, window);
+                moved.origin + room + point(Pixels::ZERO, key.bounds.size.height)
+            }
+            _ => event.position(),
+        };
+        MenuAt {
+            at,
+            of: Bounds::new(at, Default::default()),
+        }
+    }
+}
+
+/// Moves what `scroll` moves so far that all of `of` can be seen, with the room its marks
+/// take. Tells where it is then.
+fn bring_in(scroll: &ScrollHandle, of: Bounds<Pixels>, window: &mut Window) -> Bounds<Pixels> {
+    let (view, spill) = (
+        scroll.bounds(),
+        size::SERVER_DOT_PAST + size::SERVER_DOT_RING,
+    );
+    let step = if of.top() < view.top() {
+        view.top() - of.top() + spill
+    } else if of.bottom() > view.bottom() {
+        view.bottom() - of.bottom() - spill
+    } else {
+        return of;
+    };
+    let offset = scroll.offset();
+    let y = (offset.y + step).clamp(-scroll.max_offset().y, Pixels::ZERO);
+    scroll.set_offset(point(offset.x, y));
+    window.refresh();
+    of + point(Pixels::ZERO, y - offset.y)
 }
 
 impl Side {
@@ -61,6 +108,7 @@ pub struct MenuArea {
     /// Done once it has its place, for `--demo`.
     demo: Option<Open>,
     full: bool,
+    scroll: Option<ScrollHandle>,
 }
 
 /// Around `child`: `open` opens its menu.
@@ -77,6 +125,7 @@ pub fn menu_area(
         open: Rc::new(open),
         demo: None,
         full: false,
+        scroll: None,
     }
 }
 
@@ -84,6 +133,13 @@ impl MenuArea {
     /// As wide as what it is in.
     pub fn full(mut self) -> Self {
         self.full = true;
+        self
+    }
+
+    /// It is among what `scroll` moves, and is brought into view before the keyboard opens
+    /// its menu: nothing is done to what is not seen.
+    pub fn scrolls(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
         self
     }
 
@@ -106,6 +162,7 @@ impl RenderOnce for MenuArea {
         let shown = window.use_keyed_state((key, "shown"), cx, |_, _| false);
         let demo = self.demo.filter(|_| !*shown.read(cx));
         let (open, keys, side) = (self.open.clone(), self.open, self.side);
+        let scroll = self.scroll;
         let (by_mouse, by_key) = (bounds.clone(), bounds.clone());
         div()
             .relative()
@@ -137,7 +194,10 @@ impl RenderOnce for MenuArea {
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if asks_for_menu(event) {
                     cx.stop_propagation();
-                    let of = by_key.get();
+                    let of = match &scroll {
+                        Some(scroll) => bring_in(scroll, by_key.get(), window),
+                        None => by_key.get(),
+                    };
                     keys(
                         MenuAt {
                             at: side.place(of),

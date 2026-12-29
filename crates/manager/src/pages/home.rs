@@ -5,7 +5,7 @@
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Image,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FocusHandle, Image,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, TestSupportExt as _, Window, base::Button, component::input::InputEvent,
@@ -729,11 +729,12 @@ impl HomePage {
             &format!("{} 메뉴", row.name),
         )
         .small()
-        .on_click(move |event: &ClickEvent, window, cx| {
-            cx.stop_propagation();
-            let at = event.position();
-            let of = Bounds::new(at, Default::default());
-            menu(MenuAt { at, of }, window, cx);
+        .on_click({
+            let scroll = self.scroll.clone();
+            move |event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                menu(MenuAt::of_button(event, &scroll, window), window, cx);
+            }
         });
 
         let shown = div()
@@ -763,6 +764,7 @@ impl HomePage {
             self.menu_of(&id, cx),
         )
         .full()
+        .scrolls(&self.scroll)
         .demo(demo.then(|| Rc::new(self.menu_of(&id, cx)) as Open))
         .into_any_element()
     }
@@ -813,6 +815,7 @@ impl HomePage {
                 group_menu(&model, &group, at, rename.clone(), window, cx);
             },
         )
+        .scrolls(&self.scroll)
         .into_any_element()
     }
 }
