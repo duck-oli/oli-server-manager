@@ -246,6 +246,11 @@ pub trait Hands: Send + Sync + 'static {
     fn net_changes(&self) -> watch::Receiver<u64> {
         watch::channel(0).1
     }
+    /// Whether `net_changes` is told of all that makes another way to the net, also of
+    /// each sleep of the PC. Else it has to be looked for.
+    async fn tells_of_net(&self) -> bool {
+        false
+    }
     /// The time as the clock tells it, and for how long this PC has been awake. Where
     /// the first has gone on further than the second, the PC has slept.
     fn clocks(&self) -> (Duration, Duration) {
@@ -906,6 +911,10 @@ impl Hands for Real {
 
     fn net_changes(&self) -> watch::Receiver<u64> {
         net::changes()
+    }
+
+    async fn tells_of_net(&self) -> bool {
+        net::tells().await
     }
 
     fn clocks(&self) -> (Duration, Duration) {

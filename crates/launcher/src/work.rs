@@ -343,6 +343,9 @@ impl Work {
             }
         });
         inner.goes_on(|inner| async move {
+            if inner.hands.tells_of_net().await {
+                return inner.look_at_the_net().await;
+            }
             let mut clocks = inner.hands.clocks();
             loop {
                 inner.look_at_the_net().await;

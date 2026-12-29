@@ -1874,6 +1874,23 @@ async fn a_manager_is_looked_for_at_once_when_the_net_is_back_or_the_pc_has_slep
     assert!(world.managers.took_hurried().is_empty());
 }
 
+/// Where Windows tells of both, nothing looks for them while nothing happens.
+#[tokio::test(start_paused = true)]
+async fn where_it_is_told_of_the_net_and_of_sleep_nobody_looks_for_them() {
+    let world = world_with(two(), |told| told.tells = true).await;
+    world.rest().await;
+    let asked = world.fake.told(|told| told.clocks_asked);
+    world.managers.took_hurried();
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(world.fake.told(|told| told.clocks_asked), asked);
+    assert!(world.managers.took_hurried().is_empty());
+    // The PC was asleep.
+    let tell = |told: &mut Told| told.net.send_modify(|times| *times += 1);
+    world.fake.told(tell);
+    world.rest().await;
+    assert_eq!(world.managers.took_hurried(), [None]);
+}
+
 /// Looking for it anew would shut the door of the game.
 #[tokio::test(start_paused = true)]
 async fn a_manager_that_carries_a_game_is_looked_for_without_ending_what_goes_through() {

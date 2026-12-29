@@ -235,6 +235,10 @@ pub struct Told {
     pub net: watch::Sender<u64>,
     /// What the clock tells, and for how long the PC was awake.
     pub clocks: (Duration, Duration),
+    /// How often that was asked.
+    pub clocks_asked: usize,
+    /// Windows tells of the net and of sleep.
+    pub tells: bool,
     pub kept: Option<Pack>,
     /// The server whose game runs before the launcher does.
     pub earlier: Option<String>,
@@ -744,8 +748,15 @@ impl Hands for Fake {
         self.told(|told| told.net.subscribe())
     }
 
+    async fn tells_of_net(&self) -> bool {
+        self.told(|told| told.tells)
+    }
+
     fn clocks(&self) -> (Duration, Duration) {
-        self.told(|told| told.clocks)
+        self.told(|told| {
+            told.clocks_asked += 1;
+            told.clocks
+        })
     }
 
     fn browse(&self, address: &str) {

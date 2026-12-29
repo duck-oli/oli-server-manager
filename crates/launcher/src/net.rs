@@ -1,6 +1,7 @@
 //! Whether this PC is on a net. Windows is asked once, for all who want to know, and
 //! tells of itself from then on whenever that is another, or the addresses this PC
-//! has are: the way to the net can be another while Windows says the same of it.
+//! has are: the way to the net can be another while Windows says the same of it. It
+//! also tells when the PC was asleep, after which no way to the net is what it was.
 
 use std::{
     ffi::c_void,
@@ -27,7 +28,14 @@ use windows_sys::Win32::{
         AF_UNSPEC, NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintLocalAccess,
         NetworkConnectivityLevelHintNone,
     },
-    System::WindowsProgramming::QueryUnbiasedInterruptTime,
+    System::{
+        Power::{
+            DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetPwrCapabilities,
+            PowerRegisterSuspendResumeNotification, SYSTEM_POWER_CAPABILITIES,
+        },
+        WindowsProgramming::QueryUnbiasedInterruptTime,
+    },
+    UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC},
 };
 
 /// For how long one answer of Windows serves all who ask, where it does not tell of
@@ -43,6 +51,8 @@ static LEVEL: AtomicI32 = AtomicI32::new(NOT_TOLD);
 static CHANGES: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
 /// Whether Windows tells of itself, once it was asked to.
 static TOLD: OnceLock<bool> = OnceLock::new();
+/// Whether it tells of all: also when the PC has slept.
+static TOLD_OF_SLEEP: OnceLock<bool> = OnceLock::new();
 #[cfg(test)]
 static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -62,6 +72,48 @@ unsafe extern "system" fn address_changed(
     if is_new_or_gone(kind) {
         CHANGES.send_modify(|times| *times += 1);
     }
+}
+
+/// Called by Windows, on a thread of its own, when the PC goes to sleep and when it is
+/// back.
+unsafe extern "system" fn power_changed(_: *const c_void, kind: u32, _: *const c_void) -> u32 {
+    if kind == PBT_APMRESUMEAUTOMATIC {
+        CHANGES.send_modify(|times| *times += 1);
+    }
+    0
+}
+
+/// Has Windows tell of each sleep. `false` where it may not: nothing was found that says
+/// it does so for the light sleep of newer PCs, in which some programs go on.
+fn watch_sleep() -> bool {
+    let mut can = SYSTEM_POWER_CAPABILITIES::default();
+    // SAFETY: `can` outlives the call.
+    if !unsafe { GetPwrCapabilities(&mut can) } || can.AoAc {
+        return false;
+    }
+    // Windows reads it at any time until the program ends.
+    let told = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(power_changed),
+        Context: null_mut(),
+    }));
+    let mut handle = null_mut();
+    // SAFETY: `told` and `power_changed` are there as long as the program is, and
+    // `handle` outlives the call. It is not given back, as with the net.
+    let tells = unsafe {
+        PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK,
+            (&raw mut *told).cast(),
+            &mut handle,
+        )
+    };
+    tells == 0
+}
+
+/// Whether Windows tells of itself when the net is another and when the PC has slept, so
+/// that nobody has to look now and then.
+pub(crate) async fn tells() -> bool {
+    let both = || watched() && *TOLD_OF_SLEEP.get_or_init(watch_sleep);
+    spawn_blocking(both).await.unwrap_or(false)
 }
 
 /// Whether what Windows tells of an address is that it is new or gone.
@@ -192,6 +244,12 @@ mod tests {
         let changes = changes();
         // SAFETY: it looks at the kind alone.
         unsafe { address_changed(null(), null(), MibAddInstance) };
+        assert!(changes.has_changed().unwrap());
+        // So does the end of a sleep.
+        let mut changes = self::changes();
+        changes.mark_unchanged();
+        // SAFETY: as above.
+        unsafe { power_changed(null(), PBT_APMRESUMEAUTOMATIC, null()) };
         assert!(changes.has_changed().unwrap());
         let (told, awake) = clocks();
         assert!(!told.is_zero() && !awake.is_zero());
