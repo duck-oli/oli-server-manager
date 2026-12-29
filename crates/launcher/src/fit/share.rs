@@ -36,6 +36,15 @@ const FIRST_NAMED: &str = "1519";
 /// gone is a choice too: it is kept as the empty value.
 const LEFT_OUT: &str = "fullscreenResolution";
 
+/// Lines that every version of the game writes, and never leaves out. Others
+/// it may: of keys it does not know, of mods that are gone.
+const ALWAYS: [&str; 4] = [
+    "lang",
+    "key_key.jump",
+    "key_key.attack",
+    "soundCategory_master",
+];
+
 /// One at a time reads and writes these files.
 static ONE: Mutex<()> = Mutex::new(());
 
@@ -45,7 +54,11 @@ pub(super) struct Version(u32, u32, u32);
 
 impl Version {
     pub(super) fn of(name: &str) -> Option<Version> {
-        let release = name.split_once('-').map_or(name, |(release, _)| release);
+        if let Some(version) = Version::of_snapshot(name) {
+            return Some(version);
+        }
+        // What comes before a release counts as it.
+        let release = name.split(['-', ' ']).next().unwrap_or(name);
         let mut numbers = release.split('.').map(|it| it.parse::<u32>().ok());
         let version = Version(
             numbers.next()??,
@@ -53,6 +66,25 @@ impl Version {
             numbers.next().unwrap_or(Some(0))?,
         );
         numbers.next().is_none().then_some(version)
+    }
+
+    /// A snapshot named by its week, as `24w14a`, from 2018 on: it counts as a
+    /// release it led to, as far as values are written differently there, and
+    /// as the newest where that is not known.
+    fn of_snapshot(name: &str) -> Option<Version> {
+        let (year, rest) = name.split_once('w')?;
+        let (week, letter) = rest.split_at_checked(2)?;
+        let is_one = letter.len() == 1 && letter.bytes().all(|byte| byte.is_ascii_lowercase());
+        let (year, week) = (year.parse::<u32>().ok()?, week.parse::<u32>().ok()?);
+        if !is_one || year < 18 {
+            return None;
+        }
+        Some(match (year, week) {
+            _ if (year, week) < (22, 11) => Version(1, 14, 0),
+            _ if (year, week) < (23, 3) => Version(1, 19, 0),
+            (..26, _) => Version(1, 19, 4),
+            _ => Version(u32::MAX, 0, 0),
+        })
     }
 
     /// Since 1.13 keys have names, and a pack is listed as `file/<name>`.
@@ -160,6 +192,20 @@ struct Started {
     held: bool,
     of_pack: bool,
     values: BTreeMap<String, String>,
+    /// What was read of the folder and could not be taken over yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<Changes>,
+    /// The folder went to the bin: nothing there is looked at any more.
+    #[serde(default)]
+    gone: bool,
+}
+
+/// What the friend changed in a game: keys, the ways their values are written,
+/// and the values, from a file of this time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Changes {
+    changed: Vec<(String, String, String)>,
+    at: u64,
 }
 
 /// What is noted of the folder of a game.
@@ -212,34 +258,36 @@ fn read_shared(state: &Path) -> Option<Shared> {
     }
 }
 
-/// Takes what was changed in the folder of one game that has ended. `false`
-/// where that is to be tried again.
-fn take_from(state: &Path, started: &Started) -> bool {
-    let file = started.folder.join(options::FILE);
-    let text = match lines::read(&file) {
-        Read::Is(text) => text,
-        Read::Not => return true,
-        Read::Held => return false,
+/// Whether a file of settings was broken off while it was written, as far as
+/// that can be told: its last line has no end, or a line is gone that stood there
+/// when the game was started and that no game leaves out.
+fn is_cut(text: &Lines, started: Option<&Started>) -> bool {
+    let lacks = |started: &Started| {
+        let mut always = ALWAYS.iter();
+        always.any(|key| started.values.contains_key(*key) && text.get(key).is_none())
     };
-    let Some(version) = Version::of(&started.version) else {
-        return true;
-    };
+    text.is_cut() || started.is_some_and(lacks)
+}
+
+/// What was changed in this file of settings since the game was started.
+fn changes(started: &Started, file: &Path, text: &Lines) -> Option<Changes> {
+    let version = Version::of(&started.version)?;
     let writes = Writes {
         version,
         held: started.held,
     };
-    let at = std::fs::metadata(&file)
+    let at = std::fs::metadata(file)
         .and_then(|found| found.modified())
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_millis() as u64);
-    let mut now = shared_of(&text, started.of_pack);
+    let mut now = shared_of(text, started.of_pack);
     // Only of a file that the game wrote, one that knows the key.
     let is_gone = text.get(LEFT_OUT).is_none() && text.get("version").is_some();
     if is_gone && version.has_named_keys() && started.values.contains_key(LEFT_OUT) {
         now.insert(LEFT_OUT.to_string(), String::new());
     }
-    let changed: Vec<(String, String, String)> = now
+    let changed = now
         .into_iter()
         .filter(|(key, value)| started.values.get(key) != Some(value))
         .filter_map(|(key, value)| {
@@ -247,14 +295,39 @@ fn take_from(state: &Path, started: &Started) -> bool {
             Some((key, form, value))
         })
         .collect();
-    if changed.is_empty() {
+    Some(Changes { changed, at })
+}
+
+/// Takes what was changed in the folder of one game that has ended. `false`
+/// where that is to be tried again: what was read is noted in `started` then.
+fn take_from(state: &Path, started: &mut Started) -> bool {
+    let file = started.folder.join(options::FILE);
+    let read = match (!started.gone).then(|| lines::read(&file)) {
+        // Nothing is taken over from a file that was cut.
+        Some(Read::Is(text)) if is_cut(&text, Some(started)) => return false,
+        Some(Read::Is(text)) => changes(started, &file, &text),
+        Some(Read::Held) => return false,
+        // What was read before it went, or nothing.
+        Some(Read::Not) | None => started.read.clone(),
+    };
+    let Some(read) = read else {
+        return true;
+    };
+    if read.changed.is_empty() || put_shared(state, &read) {
         return true;
     }
+    started.read = Some(read);
+    false
+}
+
+/// Puts what was changed into the file of the launcher.
+fn put_shared(state: &Path, changes: &Changes) -> bool {
     let Some(mut shared) = read_shared(state) else {
         return false;
     };
     shared.schema = SCHEMA;
-    for (key, form, value) in changed {
+    let at = changes.at;
+    for (key, form, value) in changes.changed.iter().cloned() {
         if shared.values.len() >= MAX_KEYS && !shared.values.contains_key(&key) {
             continue;
         }
@@ -276,11 +349,13 @@ fn take_all(state: &Path, runs: &dyn Fn(&Path) -> bool) {
         let Some(mut note) = read_json::<Note>(&file) else {
             continue;
         };
-        let ended = note.started.as_ref().filter(|it| !runs(&it.folder));
-        if ended.is_some_and(|started| take_from(state, started)) {
+        let Some(started) = note.started.as_mut().filter(|it| !runs(&it.folder)) else {
+            continue;
+        };
+        if take_from(state, started) {
             note.started = None;
-            write_json(&file, &note);
         }
+        write_json(&file, &note);
     }
 }
 
@@ -342,14 +417,24 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
     let mut note: Note = read_json(&file).unwrap_or_default();
     note.schema = SCHEMA;
     let options = game.folder.join(options::FILE);
-    if let (Some(known), Read::Is(mut text)) = (Version::of(version), lines::read(&options)) {
+    // While something of an earlier game could not be taken over, its note
+    // stays, and nothing shared is written over what is there.
+    let waits = note.started.is_some();
+    // A file that was cut is not written.
+    let of_here = note.started.as_ref();
+    let of_here = of_here.filter(|it| it.folder == game.folder && !it.gone);
+    let read = match lines::read(&options) {
+        Read::Is(text) if !is_cut(&text, of_here) => Some(text),
+        _ => None,
+    };
+    if let (Some(known), Some(mut text)) = (Version::of(version), read) {
         let writes = Writes {
             version: known,
             held: matches!(loader, Some(LoaderKind::Forge | LoaderKind::NeoForge)),
         };
         let of_pack = pack.modpack.is_some();
         let before = text.bytes();
-        if let Some(shared) = read_shared(&game.state) {
+        if let Some(shared) = read_shared(&game.state).filter(|_| !waits) {
             put(&shared, writes, of_pack, &mut text);
         }
         let done = packs::switch(game, pack, known, &mut text, note.packs.as_ref());
@@ -361,13 +446,17 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
             tracing::warn!("the settings of a game are not written");
             text = Lines::of(&before);
         }
-        note.started = Some(Started {
-            folder: game.folder.clone(),
-            version: version.to_string(),
-            held: writes.held,
-            of_pack,
-            values: shared_of(&text, of_pack),
-        });
+        if !waits {
+            note.started = Some(Started {
+                folder: game.folder.clone(),
+                version: version.to_string(),
+                held: writes.held,
+                of_pack,
+                values: shared_of(&text, of_pack),
+                read: None,
+                gone: false,
+            });
+        }
     }
     write_json(&file, &note);
 }
@@ -378,10 +467,20 @@ pub(super) fn after_games(state: &Path, runs: &dyn Fn(&Path) -> bool) {
     take_all(state, runs);
 }
 
-/// Forgets what was noted of the folder of this game, which goes.
+/// Forgets what was noted of the folder of this game, which goes. What could
+/// not be taken over from it stays noted.
 pub(super) fn forget(game: &Game) {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    match std::fs::remove_file(note_of(&game.state, &game.name)) {
+    let file = note_of(&game.state, &game.name);
+    if let Some(mut note) = read_json::<Note>(&file)
+        && let Some(started) = &mut note.started
+    {
+        started.gone = true;
+        note.packs = None;
+        write_json(&file, &note);
+        return;
+    }
+    match std::fs::remove_file(file) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             tracing::warn!("what was noted of a game folder stays");
         }

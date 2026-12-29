@@ -338,7 +338,7 @@ async fn before_1_13_a_pack_is_listed_by_its_name_alone() {
 #[tokio::test]
 async fn of_a_version_that_is_not_known_no_pack_is_listed() {
     let world = World::new();
-    let one = server(&world, ONE, "24w14a");
+    let one = server(&world, ONE, "17w06a");
     one.writes("version:3815\nresourcePacks:[]\n");
 
     one.start(&pack(vec![look(&world, "a.zip", b"a")])).await;
@@ -785,11 +785,11 @@ async fn lines_and_their_ends_stay_as_they_are() {
     one.start(&list).await;
     one.changes("fov", "0.5");
     ended(&world).await;
-    two.writes("version:3955\r\nsomething new\r\n\r\nfov:0.1\r\nother:a:b\r\nlast:1");
+    two.writes("version:3955\r\nsomething new\r\n\r\nfov:0.1\r\nother:a:b\r\n");
 
     two.start(&list).await;
 
-    let now = "version:3955\r\nsomething new\r\n\r\nfov:0.5\r\nother:a:b\r\nlast:1";
+    let now = "version:3955\r\nsomething new\r\n\r\nfov:0.5\r\nother:a:b\r\n";
     assert_eq!(two.text(), now);
 }
 
@@ -853,4 +853,223 @@ async fn a_damaged_file_of_the_launchers_is_kept_aside_and_sharing_goes_on() {
     assert_eq!(two.value("fov").unwrap(), "0.5");
     let aside = world.dir.path().join("state/shared-options.json.damaged");
     assert_eq!(fs::read(aside).unwrap(), b"{ torn");
+}
+
+// What could not be taken over stays noted.
+
+fn shared_is_only_read(world: &World, only_read: bool) {
+    let file = world.dir.path().join("state/shared-options.json");
+    let mut rights = fs::metadata(&file).unwrap().permissions();
+    rights.set_readonly(only_read);
+    fs::set_permissions(&file, rights).unwrap();
+}
+
+#[tokio::test]
+async fn what_could_not_be_taken_stays_noted_and_nothing_shared_is_written_over_it() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(Vec::new());
+    one.writes("version:3955\nfov:0.0\n");
+    one.start(&list).await;
+    one.changes("fov", "0.5");
+    ended(&world).await;
+    one.start(&list).await;
+    one.changes("fov", "0.9");
+    shared_is_only_read(&world, true);
+    ended(&world).await;
+
+    // The game starts as always, and keeps what the friend chose there.
+    one.start(&list).await;
+    assert_eq!(one.value("fov").unwrap(), "0.9");
+    ended(&world).await;
+    shared_is_only_read(&world, false);
+    two.start(&list).await;
+
+    assert_eq!(two.value("fov").unwrap(), "0.9");
+}
+
+#[tokio::test]
+async fn a_folder_that_goes_to_the_bin_leaves_what_could_not_be_taken_noted() {
+    let world = World::new();
+    theirs(&world, "version:3955\nfov:0.1\n");
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(Vec::new());
+    one.start(&list).await;
+    one.changes("fov", "0.5");
+    ended(&world).await;
+    one.start(&list).await;
+    one.changes("fov", "0.9");
+    shared_is_only_read(&world, true);
+    take_away(&one.game, |folder| {
+        fs::remove_dir_all(folder).unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // A new folder there says nothing of the one that went.
+    one.start(&list).await;
+    shared_is_only_read(&world, false);
+    ended(&world).await;
+    two.start(&list).await;
+
+    assert_eq!(two.value("fov").unwrap(), "0.9");
+}
+
+#[tokio::test]
+async fn a_file_that_was_cut_is_taken_over_by_none() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(Vec::new());
+    one.writes("version:3955\nsoundCategory_music:0.8\n");
+    one.start(&list).await;
+    one.changes("soundCategory_music", "0.7");
+    ended(&world).await;
+    one.start(&list).await;
+    // Broken off in the middle of its last line.
+    one.writes("version:3955\nsoundCategory_music:0");
+    ended(&world).await;
+
+    one.start(&list).await;
+
+    assert_eq!(one.text(), "version:3955\nsoundCategory_music:0");
+    two.start(&list).await;
+    assert_eq!(two.value("soundCategory_music").unwrap(), "0.7");
+}
+
+#[tokio::test]
+async fn a_file_that_lost_a_line_every_game_writes_is_taken_over_by_none() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(vec![look(&world, "a.zip", b"a")]);
+    let whole = "version:3955\nfov:0.0\nlang:ko_kr\nkey_key.attack:key.mouse.left\n\
+        key_key.jump:key.keyboard.space\nsoundCategory_master:1.0\n";
+    // Each time other values, so that each is seen to be taken over.
+    for (line, later) in [
+        ("lang:", "0.6"),
+        ("key_key.attack:", "0.7"),
+        ("key_key.jump:", "0.8"),
+        ("soundCategory_master:", "0.9"),
+    ] {
+        one.writes(whole);
+        one.start(&pack(Vec::new())).await;
+        // Cut at the end of a line, or anything else that lost it.
+        let cut: String = whole
+            .replace("fov:0.0", "fov:0.5")
+            .split_inclusive('\n')
+            .filter(|it| !it.starts_with(line))
+            .collect();
+        one.writes(&cut);
+        ended(&world).await;
+
+        // Nothing is written into it, not even the pack of the server.
+        one.start(&list).await;
+
+        assert_eq!(one.text(), cut, "{line}");
+        two.start(&pack(Vec::new())).await;
+        assert_ne!(two.value("fov").as_deref(), Some("0.5"), "{line}");
+        // The game writes it whole again, and it is taken over.
+        one.writes(&whole.replace("fov:0.0", &format!("fov:{later}")));
+        ended(&world).await;
+        two.start(&pack(Vec::new())).await;
+        assert_eq!(two.value("fov").unwrap(), later, "{line}");
+        ended(&world).await;
+    }
+}
+
+#[tokio::test]
+async fn a_line_that_a_game_leaves_out_does_not_make_its_file_a_cut_one() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(Vec::new());
+    one.writes("version:3955\nlang:ko_kr\nfov:0.0\ngraphicsPreset:\"fancy\"\nkey_key.of.a_mod:key.keyboard.m\n");
+    one.start(&list).await;
+    // A version that does not know the one, and a mod that is gone.
+    one.writes("version:3955\nlang:ko_kr\nfov:0.5\n");
+    ended(&world).await;
+
+    two.start(&list).await;
+
+    assert_eq!(two.value("fov").unwrap(), "0.5");
+}
+
+// Packs that left, and versions that are no releases.
+
+#[tokio::test]
+async fn a_pack_the_friend_switched_off_stays_off_when_it_comes_back() {
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    one.writes("version:3955\nresourcePacks:[]\n");
+    let with = pack(vec![
+        look(&world, "off-v1.zip", b"one"),
+        look(&world, "on.zip", b"on"),
+    ]);
+    one.start(&with).await;
+    one.changes("resourcePacks", "[\"file/on.zip\"]");
+    one.start(&pack(Vec::new())).await;
+    assert!(one.packs().is_empty());
+
+    one.start(&pack(vec![
+        look(&world, "off-v2.zip", b"two"),
+        look(&world, "on.zip", b"on"),
+    ]))
+    .await;
+
+    assert_eq!(one.packs(), strings(&["file/on.zip"]));
+}
+
+#[tokio::test]
+async fn packs_of_two_projects_are_never_one_by_their_names() {
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    one.writes("version:3955\nresourcePacks:[]\n");
+    one.start(&pack(vec![of_project(
+        &world,
+        "first",
+        "Look-1.zip",
+        b"one",
+    )]))
+    .await;
+    one.changes("resourcePacks", "[]");
+
+    one.start(&pack(vec![of_project(
+        &world,
+        "second",
+        "Look-2.zip",
+        b"two",
+    )]))
+    .await;
+
+    assert_eq!(one.packs(), strings(&["file/Look-2.zip"]));
+}
+
+#[tokio::test]
+async fn a_snapshot_counts_as_the_release_it_belongs_to() {
+    let world = World::new();
+    let from = server(&world, ONE, "1.21.1");
+    let list = pack(vec![look(&world, "a.zip", b"a")]);
+    from.writes("version:3955\n");
+    from.start(&pack(Vec::new())).await;
+    from.changes("ao", "false");
+    from.changes("renderClouds", "\"fast\"");
+    ended(&world).await;
+    for (version, ao, clouds) in [
+        ("24w14a", true, true),
+        ("1.21.5-pre1", true, true),
+        ("1.20.2-rc1", true, true),
+        ("26.3-snapshot-2", true, true),
+        // Of 1.19 before its fourth release.
+        ("22w45a", false, true),
+        ("21w37a", false, false),
+    ] {
+        let name = format!("abcd1234-{}", version.replace(['.', '-'], ""));
+        let one = server(&world, &name, version);
+        one.writes("version:2000\n");
+
+        one.start(&list).await;
+
+        assert_eq!(one.packs(), strings(&["file/a.zip"]), "{version}");
+        assert_eq!(one.value("ao").is_some(), ao, "{version}");
+        assert_eq!(one.value("renderClouds").is_some(), clouds, "{version}");
+    }
 }

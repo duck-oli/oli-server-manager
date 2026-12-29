@@ -72,6 +72,12 @@ impl Lines {
         lines.collect()
     }
 
+    /// Whether the last line has no end: the file was broken off while it was
+    /// written, as far as anyone can tell. The game ends every line.
+    pub(super) fn is_cut(&self) -> bool {
+        self.0.last().is_some_and(|line| line.end.is_empty())
+    }
+
     /// Every line that can be read, by its key.
     pub(super) fn all(&self) -> impl Iterator<Item = (&str, &str)> {
         let lines = self.0.iter();
@@ -92,10 +98,7 @@ impl Lines {
 
     /// The end the lines of this file have.
     fn end(&self) -> &'static str {
-        self.0.first().map_or("\n", |line| match line.end {
-            "" => "\n",
-            end => end,
-        })
+        self.0.first().map_or("\n", |line| line.end)
     }
 
     pub(super) fn set(&mut self, key: &str, value: &str) {
@@ -105,17 +108,10 @@ impl Lines {
             line.text.clone_from(&text);
             had = true;
         }
-        if had {
-            return;
+        if !had {
+            let end = self.end();
+            self.0.push(Line { text, end });
         }
-        let end = self.end();
-        // The line that had no end gets one, and the new one has none then.
-        let mut new_end = end;
-        if let Some(last) = self.0.last_mut().filter(|last| last.end.is_empty()) {
-            last.end = end;
-            new_end = "";
-        }
-        self.0.push(Line { text, end: new_end });
     }
 
     pub(super) fn remove(&mut self, key: &str) {

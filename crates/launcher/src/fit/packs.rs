@@ -21,11 +21,17 @@ const ON: &str = "resourcePacks";
 /// the game. Without it the game drops them; one that fits it takes out itself.
 const ANYWAY: &str = "incompatibleResourcePacks";
 
+/// How many packs that left are remembered as switched off.
+const MAX_OFF: usize = 200;
+
 /// What was done for the packs of the server in the folder of a game.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Done {
     folder: PathBuf,
     packs: Vec<One>,
+    /// Those that left the list while the friend had them off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    off: Vec<One>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,7 +93,12 @@ fn stem(name: &str) -> String {
 
 /// Which of `new` takes the place of `gone`, if one does.
 fn next_of(gone: &One, new: &[One], taken: &[Option<bool>]) -> Option<usize> {
-    let free = || (0..new.len()).filter(|at| taken[*at].is_none());
+    // Packs of two projects are never one, however they are named.
+    let may_be = |at: &usize| {
+        let other = new[*at].project.as_ref();
+        other.is_none() || gone.project.is_none() || other == gone.project.as_ref()
+    };
+    let free = || (0..new.len()).filter(|at| taken[*at].is_none() && may_be(at));
     let project = gone.project.as_ref();
     let of_project =
         project.and_then(|project| free().find(|at| new[*at].project.as_ref() == Some(project)));
@@ -184,6 +195,7 @@ pub(super) fn switch(
 
     // A note of another folder says nothing of this one.
     let before = done.filter(|done| done.folder == game.folder);
+    let mut off = before.map_or_else(Vec::new, |done| done.off.clone());
     let before = before.map_or(&[][..], |done| &done.packs);
     let same = |one: &One, other: &One| key(&one.name) == key(&other.name);
     let new: Vec<One> = now
@@ -198,6 +210,9 @@ pub(super) fn switch(
         .filter(|had| !now.iter().any(|one| same(had, one)))
     {
         let Some(at) = next_of(gone, &new, &taken) else {
+            if on.position(&gone.name).is_none() {
+                off.push(gone.clone());
+            }
             // One the friend had themselves, and still has, stays.
             let file = format!("{}/{}", folder_of(Place::ResourcePack), gone.name);
             if gone.added || !path_of(&game.folder, &file).exists() {
@@ -218,6 +233,17 @@ pub(super) fn switch(
         }
         anyway.push(name, &entry(name));
     }
+
+    // One that comes back stays off.
+    off.retain(|left| {
+        let same_name = (0..new.len()).find(|at| taken[*at].is_none() && same(left, &new[*at]));
+        let Some(at) = same_name.or_else(|| next_of(left, &new, &taken)) else {
+            return true;
+        };
+        taken[at] = Some(left.added);
+        false
+    });
+    off.drain(..off.len().saturating_sub(MAX_OFF));
 
     for one in &mut now {
         if let Some(had) = before.iter().find(|had| same(had, one)) {
@@ -250,5 +276,6 @@ pub(super) fn switch(
     Some(Done {
         folder: game.folder.clone(),
         packs: now,
+        off,
     })
 }
