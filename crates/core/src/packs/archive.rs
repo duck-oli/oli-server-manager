@@ -285,7 +285,43 @@ pub(super) fn extract(
     each: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<()> {
     make_above(to)?;
-    let mut out = File::create(to).map_err(|source| unwritten(to, source))?;
+    let out = File::create(to).map_err(|source| unwritten(to, source))?;
+    write_out(zip, entry, size, to, out, each)
+}
+
+/// `extract` to where nothing is: it makes a new file, and never writes into one
+/// that is there, which is [`Error::Exists`].
+pub(super) fn extract_new(
+    zip: &mut Zip,
+    entry: usize,
+    size: u64,
+    to: &Path,
+    each: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    make_above(to)?;
+    let mut new = std::fs::OpenOptions::new();
+    let out = new.write(true).create_new(true).open(to);
+    let out = out.map_err(|source| match source.kind() {
+        std::io::ErrorKind::AlreadyExists => Error::Exists {
+            name: to
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        },
+        _ => unwritten(to, source),
+    })?;
+    write_out(zip, entry, size, to, out, each)
+}
+
+fn write_out(
+    zip: &mut Zip,
+    entry: usize,
+    size: u64,
+    to: &Path,
+    mut out: File,
+    each: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<()> {
     drain(zip, entry, size, &mut |piece| {
         out.write_all(piece)
             .map_err(|source| unwritten(to, source))?;

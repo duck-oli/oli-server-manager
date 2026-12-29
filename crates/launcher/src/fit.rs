@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -56,10 +56,13 @@ const HELD: Duration = Duration::from_secs(2);
 /// The folder of the store among what was fetched.
 const STORE: &str = "files";
 
-/// How many files come at a time, from Modrinth and the manager together. The
-/// manager sends no more of its own.
+/// How many files come at a time in the whole launcher, from Modrinth and the
+/// managers together. A manager sends no more of its own at a time, so none
+/// that has its place here waits for one there.
 const AT_A_TIME: usize = 4;
-/// How long the manager may send nothing of a file before that counts as gone.
+static PLACES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(AT_A_TIME));
+/// How long the manager may send nothing of a file before that counts as gone,
+/// from when the file has its place among those that come.
 const IDLE: Duration = Duration::from_secs(30);
 
 /// The turns of the game folders, by their paths as Windows compares them.
@@ -353,7 +356,8 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<()
         return Err(crate::Error::ByHand);
     }
     let (game, cancel) = (game.clone(), job.cancel.clone());
-    blocking(move || lay::lay(&game, &wanted, own, &cancel)).await
+    let agreed = plan.from_host;
+    blocking(move || lay::lay(&game, &wanted, own, &agreed, &cancel)).await
 }
 
 /// Takes a file the friend downloaded into the store, if it is one that the list
@@ -423,18 +427,20 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
         let need = Some(need - free);
         return Err(CoreError::DiskFull { need }.into());
     }
-    let turns = Arc::new(Semaphore::new(AT_A_TIME));
+    let stopped = Arc::new(AtomicBool::new(false));
     let mut tasks = JoinSet::new();
     for file in files {
-        let (game, job, told, turns) = (game.clone(), job.clone(), told.clone(), turns.clone());
+        let (game, job, told) = (game.clone(), job.clone(), told.clone());
+        let stopped = stopped.clone();
         tasks.spawn(async move {
-            let Some(turn) = job.cancel.run_until_cancelled(turns.acquire()).await else {
+            let place = job.cancel.run_until_cancelled(PLACES.acquire()).await;
+            let Some(Ok(_place)) = place else {
                 return Err(CoreError::Cancelled.into());
             };
-            // Closed: another one failed.
-            let Ok(_turn) = turn else {
+            // Another one failed.
+            if stopped.load(Ordering::SeqCst) {
                 return Ok(());
-            };
+            }
             let lacking = file.size - file.part;
             let before = AtomicU64::new(0);
             let on = |so_far: u64| {
@@ -460,7 +466,7 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
     while let Some(done) = tasks.join_next().await {
         let done = done.unwrap_or(Err(crate::Error::Closed));
         if let (Err(error), None) = (done, &failed) {
-            turns.close();
+            stopped.store(true, Ordering::SeqCst);
             failed = Some(error);
         }
     }

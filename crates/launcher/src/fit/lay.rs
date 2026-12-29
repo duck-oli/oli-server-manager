@@ -11,17 +11,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mcsm_core::Error as CoreError;
-use mcsm_core::content::facts::facts_of;
 use mcsm_core::content::{Sha512, sha512_of};
 use mcsm_core::exchange::{Purpose, Unit, spot};
 use mcsm_core::packs::{Inside, PackFile, for_players, unpack_for_players};
 use mcsm_core::store::read_up_to;
-use mcsm_link::{File, Modpack, Place, Source};
+use mcsm_link::{Modpack, Place, Source};
 use tokio_util::sync::CancellationToken;
 
-use super::check::{Want, Wanted, folder_of};
-use super::look::{Entry, Gone, Lay, Listing, Looked, Over, hash_of, listing, look};
-use super::record::{self, Coming, Ours, State, Turned, plain_folder, written};
+use super::check::{Wanted, folder_of};
+use super::look::{Entry, Gone, Lay, Listing, Looked, Over, hash_of, look, mod_id};
+use super::record::{
+    self, Brought, BroughtMod, Coming, Ours, State, Turned, plain_folder, written,
+};
 use super::{Fetch, Game, OFF, failed, key, options, path_of, store};
 use crate::Result;
 
@@ -33,6 +34,9 @@ pub(super) struct Own {
     /// The file of the pack, in the store.
     file: PathBuf,
     sha512: Sha512,
+    title: String,
+    /// The manager sends it itself.
+    from_host: bool,
     /// `false` for a file that is no pack that is read: nothing of it is laid,
     /// and it is not noted as laid.
     read: bool,
@@ -95,6 +99,8 @@ pub(super) fn own(
     let mut own = Own {
         file,
         sha512,
+        title: modpack.title.clone(),
+        from_host: modpack.from == Source::Host,
         read: false,
         inside: Vec::new(),
         downloads: Vec::new(),
@@ -119,9 +125,15 @@ pub(super) fn own(
         .partition(|one| is_mod_at(&one.at));
     // What the list names comes by the list, also what is turned off there.
     let free = |at: &str| !wanted.listed.contains(&key(at)) && is_free(&game.folder, at);
+    // Settings that are too long to be read are none that are used.
+    let usable = |at: &str, size: u64| key(at) != key(options::FILE) || size <= options::MAX;
+    let inside = inside.into_iter().filter(|one| usable(&one.at, one.size));
+    let downloads = downloads
+        .into_iter()
+        .filter(|one| usable(&one.at, one.size));
     if new {
-        own.inside = inside.into_iter().filter(|one| free(&one.at)).collect();
-        own.downloads = downloads.into_iter().filter(|one| free(&one.at)).collect();
+        own.inside = inside.filter(|one| free(&one.at)).collect();
+        own.downloads = downloads.filter(|one| free(&one.at)).collect();
     }
     own.mods = listed
         .into_iter()
@@ -177,67 +189,27 @@ impl Own {
         lacking.collect()
     }
 
-    /// The mods of the pack that the game gets: none at a place of the list,
-    /// none that the list has under another name, and none that the friend
-    /// turned off.
-    fn wants(&self, game: &Game, wanted: &Wanted) -> Result<Vec<Want>> {
-        let store = &game.store;
-        let record = record::read(game)?;
-        let record = record.map(|record| record.now).unwrap_or_default();
-        // What the mods of the list call themselves.
-        let listed = wanted
-            .files
+    /// The mods it brings by itself, as they are noted: with what each calls
+    /// itself, as far as its file is in the store.
+    fn brought(&self, store: &Path) -> Brought {
+        let mut mods: Vec<BroughtMod> = self
+            .mods
             .iter()
-            .filter(|want| want.file.place == Place::Mod);
-        let ids: HashSet<String> = listed
-            .filter_map(|want| {
-                let sha512 = Sha512(want.file.sha512);
-                let mut ours = record.ours.iter();
-                let noted = ours.find(|ours| {
-                    key(ours.listed()) == key(&want.at) && ours.sha512 == sha512.hex()
-                });
-                match noted {
-                    Some(ours) => ours.mod_id.clone(),
-                    None if store::has(store, &sha512, want.file.size) => {
-                        mod_id(&store::path(store, &sha512))
-                    }
-                    None => None,
-                }
+            .map(|one| BroughtMod {
+                at: one.at.clone(),
+                sha512: one.sha512.hex(),
+                size: one.size,
+                mod_id: match store::has(store, &one.sha512, one.size) {
+                    true => mod_id(&store::path(store, &one.sha512)),
+                    false => None,
+                },
             })
             .collect();
-        let mods = listing(&game.folder.join(folder_of(Place::Mod)))?;
-        let mut places = HashSet::new();
-        let wants = self.mods.iter().filter(|one| {
-            let name = last(&one.at);
-            let turned_off = mods.contains_key(&key(&format!("{name}{OFF}")));
-            let twice =
-                mod_id(&store::path(store, &one.sha512)).is_some_and(|id| ids.contains(&id));
-            !wanted.listed.contains(&key(&one.at))
-                && !turned_off
-                && store::has(store, &one.sha512, one.size)
-                && !twice
-                && places.insert(key(&one.at))
-        });
-        let want = |one: &PackMod| Want {
-            file: File {
-                place: Place::Mod,
-                name: last(&one.at).to_string(),
-                title: last(&one.at).to_string(),
-                number: None,
-                size: one.size,
-                sha512: one.sha512.0,
-                must: true,
-                // It is in the store, and comes with the pack.
-                from: Source::Modrinth {
-                    url: String::new(),
-                    project: String::new(),
-                    version: String::new(),
-                },
-            },
-            at: one.at.clone(),
-            of_pack: true,
-        };
-        Ok(wants.map(want).collect())
+        mods.sort_by(|a, b| a.at.cmp(&b.at));
+        Brought {
+            of: self.sha512.hex(),
+            mods,
+        }
     }
 }
 
@@ -324,11 +296,6 @@ impl Places {
     }
 }
 
-/// What a mod calls itself, if its file says.
-fn mod_id(file: &Path) -> Option<String> {
-    facts_of(file).ok()?.id
-}
-
 fn is_jar(name: &str) -> bool {
     let ending = name.len().checked_sub(4).and_then(|at| name.get(at..));
     ending.is_some_and(|ending| ending.eq_ignore_ascii_case(".jar"))
@@ -353,12 +320,20 @@ fn turns(
     comes: &[Comes],
     ids: &HashSet<String>,
 ) -> Result<(Vec<Turn>, Vec<Turn>, Vec<Turned>)> {
+    // What the mods that the pack brings call themselves.
+    let hex = wanted
+        .modpack
+        .as_ref()
+        .map(|pack| Sha512(pack.sha512).hex());
+    let brought = wanted.brought.as_ref().or(looked.record.brought.as_ref());
+    let brought = brought.filter(|brought| Some(&brought.of) == hex.as_ref());
+    let brought = brought.iter().flat_map(|brought| &brought.mods);
+    let of_pack: HashSet<&String> = brought.filter_map(|one| one.mod_id.as_ref()).collect();
     let root = &game.folder;
     let mods = &looked.folders[&Place::Mod];
     let folder = folder_of(Place::Mod);
     // The places that are the server's once all is done.
-    let pack_mods = wanted.pack_mods.iter().flatten();
-    let wants = wanted.files.iter().chain(pack_mods);
+    let wants = wanted.files.iter();
     let mut servers: HashSet<String> = wants.map(|want| key(&want.at)).collect();
     servers.extend(looked.kept.iter().map(|ours| key(&ours.at)));
     servers.extend(comes.iter().map(|one| key(&one.lay.at)));
@@ -418,7 +393,9 @@ fn turns(
     }
 
     let (mut on, mut stays) = (Vec::new(), Vec::new());
-    for turned in &looked.record.turned_off {
+    // One comes on at a place: of those that wait for it, the newest.
+    let mut coming_on = HashSet::new();
+    for turned in looked.record.turned_off.iter().rev() {
         let entry = entry_of(mods, &turned.now).filter(|entry| entry.is_file());
         // Gone or another thing: the friend has seen to it.
         let Some(entry) = entry else {
@@ -426,7 +403,10 @@ fn turns(
         };
         let there = format!("{folder}/{}", entry.name);
         let id = mod_id(&path_of(root, &there));
-        if id.is_some_and(|id| ids.contains(&id)) || servers.contains(&key(&turned.was)) {
+        // Also one of the pack's that the friend turned off holds it off: the
+        // server has that mod, and which of the two is on is the friend's.
+        let has = |id: String| ids.contains(&id) || of_pack.contains(&id);
+        if id.is_some_and(has) || servers.contains(&key(&turned.was)) {
             stays.push(turned.clone());
             continue;
         }
@@ -441,6 +421,10 @@ fn turns(
                 continue;
             }
         };
+        if !coming_on.insert(key(&turned.was)) {
+            stays.push(turned.clone());
+            continue;
+        }
         on.push(Turn {
             sha512: hash_of(root, &there)?,
             there,
@@ -449,6 +433,7 @@ fn turns(
             over,
         });
     }
+    stays.reverse();
     Ok((off, on, stays))
 }
 
@@ -463,6 +448,7 @@ pub(super) fn lay(
     game: &Game,
     wanted: &Wanted,
     own: Option<Own>,
+    agreed: &[[u8; 64]],
     cancel: &CancellationToken,
 ) -> Result<()> {
     let root = &game.folder;
@@ -471,9 +457,7 @@ pub(super) fn lay(
     // The mods of a pack that was read go the way of those of the list.
     let mut wanted = wanted.clone();
     let read = own.as_ref().filter(|own| own.read);
-    if let Some(own) = read {
-        wanted.pack_mods = Some(own.wants(game, &wanted)?);
-    }
+    wanted.brought = read.map(|own| own.brought(store));
     let wanted = &wanted;
     let mut looked = look(game, wanted)?;
 
@@ -498,6 +482,20 @@ pub(super) fn lay(
     let ids: HashSet<String> = kept_ids
         .chain(comes.iter().filter_map(|one| one.mod_id.clone()))
         .collect();
+    // The friend agreed to the very bytes of what is laid now of the manager's
+    // own: what is there may be other than when it was looked at first.
+    let unseen = |sha512: &[u8; 64]| {
+        !agreed.contains(sha512) && !looked.record.agreed.contains(&Sha512(*sha512).hex())
+    };
+    let of_host = comes.iter().map(|one| &one.lay.file);
+    let of_host = of_host.filter(|file| file.from == Source::Host);
+    let asked = of_host.map(|file| (&file.name, file.sha512));
+    let pack = own.as_ref().filter(|own| own.from_host);
+    let pack = pack.map(|own| (&own.title, own.sha512.0));
+    if let Some((name, _)) = asked.chain(pack).find(|(_, sha512)| unseen(sha512)) {
+        let name = name.clone();
+        return Err(CoreError::Changed { name }.into());
+    }
     let (off, on, stays) = turns(game, wanted, &looked, &comes, &ids)?;
 
     // What the folder is once all is done.
@@ -506,6 +504,7 @@ pub(super) fn lay(
         turned_off: stays,
         agreed: looked.record.agreed.clone(),
         pack: looked.record.pack.clone(),
+        brought: wanted.brought.clone().or(looked.record.brought.clone()),
     };
     let from_host = |one: &&Comes| one.lay.file.from == Source::Host;
     let agreed = comes.iter().filter(from_host);

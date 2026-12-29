@@ -8,6 +8,7 @@ use mcsm_core::Error as CoreError;
 use mcsm_link::{File, MAX_FILES, MAX_SIZE, Modpack, Pack, Place, Source, folded_name};
 use reqwest::Url;
 
+use super::record::Brought;
 use super::{Game, MAX_BYTES};
 use crate::Result;
 
@@ -22,9 +23,9 @@ pub(super) struct Wanted {
     /// The places of all the list names, also of what is turned off.
     pub(super) listed: HashSet<String>,
     pub(super) modpack: Option<Modpack>,
-    /// The mods that only the modpack brings, once its file was read. Until
-    /// then those of them that are in the folder stay as they are.
-    pub(super) pack_mods: Option<Vec<Want>>,
+    /// The mods that only the modpack brings, where its file was read just
+    /// now. Else what was noted of it when it was read counts.
+    pub(super) brought: Option<Brought>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,7 +120,7 @@ pub(super) fn wanted(game: &Game, pack: &Pack) -> Result<Wanted> {
         files: files.collect(),
         listed: listed.collect(),
         modpack: pack.modpack.clone(),
-        pack_mods: None,
+        brought: None,
     })
 }
 

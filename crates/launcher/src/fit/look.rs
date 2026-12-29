@@ -9,12 +9,13 @@ use std::fs::Metadata;
 use std::path::Path;
 
 use mcsm_core::Error as CoreError;
+use mcsm_core::content::facts::facts_of;
 use mcsm_core::content::{Sha512, sha512_of};
 use mcsm_core::packs::for_players;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
 
 use super::check::{Want, Wanted, folder_of};
-use super::record::{self, Ours, State, is_link, plain_folder, written};
+use super::record::{self, Brought, Ours, State, is_link, plain_folder, written};
 use super::{Ask, Fetch, Game, OFF, Plan, Web, failed, key, path_of, store};
 use crate::Result;
 
@@ -64,7 +65,7 @@ pub(super) struct Looked {
     pub(super) lay: Vec<Lay>,
     pub(super) gone: Vec<Gone>,
     /// The modpack whose own file is to be read: its settings are not laid
-    /// yet, or a mod that it brought is not as it was laid.
+    /// yet, or it is not known or not had what mods it brings.
     pub(super) pack: Option<Modpack>,
     /// Whether it is another version than the one whose settings were laid.
     pub(super) pack_is_new: bool,
@@ -158,8 +159,19 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
         .map(|ours| (key(ours.listed()), ours))
         .collect();
 
-    let pack_mods = wanted.pack_mods.iter().flatten();
-    let wants: Vec<&Want> = wanted.files.iter().chain(pack_mods).collect();
+    // What the game is to have: the files of the list, and of the mods that
+    // only the pack brings those that nothing else has.
+    let hex = wanted
+        .modpack
+        .as_ref()
+        .map(|pack| Sha512(pack.sha512).hex());
+    let brought = wanted.brought.as_ref().or(record.brought.as_ref());
+    let brought = brought.filter(|brought| Some(&brought.of) == hex.as_ref());
+    let of_pack = match brought {
+        Some(brought) => of_pack(game, wanted, &record, &folders[&Place::Mod], brought),
+        None => Vec::new(),
+    };
+    let wants: Vec<&Want> = wanted.files.iter().chain(&of_pack).collect();
     // Every name of the list is known before a file is given another one.
     let mut listed = wanted.listed.clone();
     listed.extend(wants.iter().map(|want| key(&want.at)));
@@ -242,48 +254,41 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
         lay_at(free, Some(at.clone()), Over::Nothing)?;
     }
 
-    // The mods the modpack brought stay as they are until its file is read.
-    let pack_unread = wanted.pack_mods.is_none() && wanted.modpack.is_some();
-    let mut pack_is_stale = false;
+    // Until the file of a pack is read, the mods it brought stay as they are.
+    let pack_unread = brought.is_none() && wanted.modpack.is_some();
     let mut gone = Vec::new();
     for ours in &record.ours {
         if is_wanted.contains(&key(ours.listed())) {
             continue;
         }
-        let entry = entry_at(&ours.at).filter(|entry| entry.is_file());
-        if ours.of_pack && pack_unread {
-            let as_laid = match entry {
-                Some(entry) => {
-                    hash_now(root, &spelled(&ours.at, entry), entry, ours)?.hex() == ours.sha512
-                }
-                // One the friend turned off stays off.
-                None => entry_at(&format!("{}{OFF}", ours.at)).is_some(),
-            };
-            match as_laid {
-                true => kept.push(ours.clone()),
-                false => pack_is_stale = true,
-            }
-            continue;
-        }
-        // What the server has no longer goes, if it is still what was laid.
-        let Some(entry) = entry else {
+        let Some(entry) = entry_at(&ours.at).filter(|entry| entry.is_file()) else {
             continue;
         };
         let there = spelled(&ours.at, entry);
         let now = hash_now(root, &there, entry, ours)?;
         // Changed since, it is the friend's by now.
-        if now.hex() == ours.sha512 {
-            gone.push(Gone { there, sha512: now });
+        if now.hex() != ours.sha512 {
+            continue;
+        }
+        match ours.of_pack && pack_unread {
+            true => kept.push(ours.clone()),
+            // What the server has no longer goes.
+            false => gone.push(Gone { there, sha512: now }),
         }
     }
 
-    let hex = wanted
-        .modpack
-        .as_ref()
-        .map(|pack| Sha512(pack.sha512).hex());
+    // The file of the pack is read where its settings are not laid, or where
+    // it is not known what mods it brings, or one of them is not had.
     let pack_is_new = hex.is_some() && record.pack != hex;
+    let lacks = |brought: &Brought| {
+        let had = |one: &record::BroughtMod| {
+            let sha512 = Sha512::from_hex(&one.sha512);
+            sha512.is_some_and(|sha512| store::has(&game.store, &sha512, one.size))
+        };
+        !brought.mods.iter().all(had)
+    };
     let pack = wanted.modpack.clone();
-    let pack = pack.filter(|_| pack_is_new || pack_is_stale);
+    let pack = pack.filter(|_| pack_is_new || brought.is_none_or(lacks));
     Ok(Looked {
         first,
         record,
@@ -294,6 +299,98 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
         pack_is_new,
         folders,
     })
+}
+
+/// What a mod calls itself, if its file says.
+pub(super) fn mod_id(file: &Path) -> Option<String> {
+    facts_of(file).ok()?.id
+}
+
+/// Of the mods that a pack brings by itself, those the game is to have: each
+/// mod once, by what it calls itself and by its place. The list goes before the
+/// pack, and of two of the pack's the first; none comes at a place of the list,
+/// and none that the friend turned off, under whatever name its file has now.
+fn of_pack(
+    game: &Game,
+    wanted: &Wanted,
+    record: &State,
+    mods: &Listing,
+    brought: &Brought,
+) -> Vec<Want> {
+    let store = &game.store;
+    let folder = folder_of(Place::Mod);
+    // What the mods of the list call themselves.
+    let listed = wanted.files.iter();
+    let listed = listed.filter(|want| want.file.place == Place::Mod);
+    let mut ids: HashSet<String> = listed
+        .filter_map(|want| {
+            let sha512 = Sha512(want.file.sha512);
+            let mut ours = record.ours.iter();
+            let noted = ours
+                .find(|ours| key(ours.listed()) == key(&want.at) && ours.sha512 == sha512.hex());
+            match noted {
+                Some(ours) => ours.mod_id.clone(),
+                None if store::has(store, &sha512, want.file.size) => {
+                    mod_id(&store::path(store, &sha512))
+                }
+                None => None,
+            }
+        })
+        .collect();
+    // What is off there and was not turned off by the app, the friend turned
+    // off: by its name, and by what it calls itself.
+    let by_app: HashSet<String> = record.turned_off.iter().map(|one| key(&one.now)).collect();
+    let off = |entry: &&Entry| {
+        let ending = entry.name.len().checked_sub(OFF.len());
+        let ending = ending.and_then(|at| entry.name.get(at..));
+        entry.is_file()
+            && ending.is_some_and(|ending| ending.eq_ignore_ascii_case(OFF))
+            && !by_app.contains(&key(&format!("{folder}/{}", entry.name)))
+    };
+    let off: Vec<&Entry> = mods.values().filter(off).collect();
+    let off_names: HashSet<String> = off.iter().map(|entry| key(&entry.name)).collect();
+    ids.extend(
+        off.iter()
+            .filter_map(|entry| mod_id(&game.folder.join(folder).join(&entry.name))),
+    );
+
+    let mut places = HashSet::new();
+    let mut wants = Vec::new();
+    for one in &brought.mods {
+        let name = one.at.rsplit('/').next().unwrap_or(&one.at);
+        let Some(sha512) = Sha512::from_hex(&one.sha512) else {
+            continue;
+        };
+        let taken = wanted.listed.contains(&key(&one.at))
+            || off_names.contains(&key(&format!("{name}{OFF}")))
+            || one.mod_id.as_ref().is_some_and(|id| ids.contains(id))
+            || !store::has(store, &sha512, one.size)
+            || !places.insert(key(&one.at));
+        if taken {
+            continue;
+        }
+        ids.extend(one.mod_id.clone());
+        wants.push(Want {
+            file: File {
+                place: Place::Mod,
+                name: name.to_string(),
+                title: name.to_string(),
+                number: None,
+                size: one.size,
+                sha512: sha512.0,
+                must: true,
+                // It is in the store, and comes with the pack.
+                from: Source::Modrinth {
+                    url: String::new(),
+                    project: String::new(),
+                    version: String::new(),
+                },
+            },
+            at: one.at.clone(),
+            of_pack: true,
+        });
+    }
+    wants
 }
 
 impl Looked {

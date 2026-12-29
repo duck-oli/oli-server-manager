@@ -52,6 +52,30 @@ pub(super) struct State {
     /// The hash of the modpack whose own files were laid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pack: Option<String>,
+    /// The mods that the modpack that was read last brings by itself. They are
+    /// noted apart from what is laid: the game has them while the list has that
+    /// pack, as far as neither the list nor the friend has it otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) brought: Option<Brought>,
+}
+
+/// What a modpack brings of mods beside those of the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Brought {
+    /// The hash of the file of the pack.
+    pub(super) of: String,
+    /// In the order of their places.
+    pub(super) mods: Vec<BroughtMod>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct BroughtMod {
+    pub(super) at: String,
+    pub(super) sha512: String,
+    pub(super) size: u64,
+    /// What it calls itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mod_id: Option<String>,
 }
 
 /// A file of the server in the folder of the game.
@@ -205,10 +229,12 @@ pub(super) fn write(game: &Game, now: State, coming: Option<Coming>) -> Result<(
 /// own record says, and then notes which of the two the folder is. Whoever calls
 /// it has seen that no game runs from the folder.
 pub(super) fn settle(game: &Game) -> Result<()> {
+    // Whose folder it is is asked before anything of it is moved or removed.
+    let record = read(game)?;
     if plain_folder(&game.folder)? {
         swap(game).recover(|| Ok(()), &|_| {})?;
     }
-    let Some(record) = read(game)? else {
+    let Some(record) = record else {
         return Ok(());
     };
     let Some(coming) = record.coming else {
@@ -260,5 +286,7 @@ fn settled(folder: &Path, old: State, coming: Coming) -> State {
             true => coming.state.pack,
             false => old.pack,
         },
+        // What the pack has does not hang on what came of the exchange.
+        brought: coming.state.brought,
     }
 }

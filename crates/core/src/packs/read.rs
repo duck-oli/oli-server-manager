@@ -14,8 +14,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{
-    Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, list, open, put,
-    read_entry,
+    Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, extract_new, list,
+    open, put, read_entry,
 };
 use super::players::is_for_servers;
 use super::tell::tell;
@@ -618,7 +618,9 @@ pub fn for_players(file: &Path) -> Result<ForPlayers> {
 
 /// Writes those of `inside`, which [`for_players`] read of the pack in `file`,
 /// below `into`: a folder of the app's own making, in which nothing is at their
-/// places. A call that does not succeed leaves what it has written.
+/// places. Each is made as a new file: where one is there already nothing is
+/// written into it, and that is [`Error::Exists`]. A call that does not succeed
+/// leaves what it has written.
 pub fn unpack_for_players(
     file: &Path,
     inside: &[Inside],
@@ -641,7 +643,7 @@ pub fn unpack_for_players(
         }
         drop(name);
         drop(entry);
-        extract(
+        extract_new(
             zip,
             one.entry,
             one.size,
@@ -1081,6 +1083,22 @@ mod tests {
         assert_eq!(text("config/a.toml"), "players");
         assert_eq!(text("options.txt"), "lang:ko_kr");
         assert!(!into.path().join("server.properties").exists());
+    }
+
+    #[test]
+    fn what_is_unpacked_for_a_player_is_never_written_into_a_file_that_is_there() {
+        let (_folder, path) = written(json!([]), &[("overrides/config/a.toml", b"new")]);
+        let read = for_players(&path).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let there = into.path().join("config/a.toml");
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::write(&there, "as it was").unwrap();
+        let cancel = CancellationToken::new();
+
+        let refused = unpack_for_players(&path, &read.inside, into.path(), &cancel);
+
+        assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "as it was");
     }
 
     #[test]

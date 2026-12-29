@@ -1533,8 +1533,16 @@ async fn a_fit_keeps_its_turn_to_its_end_also_when_nobody_waits_for_it() {
         // Whoever asked goes away in the middle of a download.
         let fitting = fit(&game, &pack, planned, &job);
         tokio::pin!(fitting);
-        assert!(timeout(short, &mut fitting).await.is_err());
-        assert_eq!(world.asked().len(), 1);
+        // The places of the launcher may be those of other tests for a while.
+        let mut asked = 0;
+        for _ in 0..100 {
+            assert!(timeout(short, &mut fitting).await.is_err());
+            asked += world.asked().len();
+            if asked > 0 {
+                break;
+            }
+        }
+        assert_eq!(asked, 1);
     }
     // No game is started from the folder meanwhile.
     let folder = world.folder();
@@ -1609,7 +1617,289 @@ async fn at_most_four_files_come_at_a_time() {
     world.fit(&pack(files)).await.unwrap();
 
     assert_eq!(world.files().len(), 13);
-    assert_eq!(world.fake.most.load(Ordering::SeqCst), 4);
+    // Other tests fetch at this time too, and count among the four.
+    let most = world.fake.most.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&most), "{most}");
+}
+
+/// Two servers are fitted at once.
+#[tokio::test]
+async fn four_at_a_time_are_those_of_the_whole_launcher() {
+    let world = World::new();
+    world.fake.slow.store(true, Ordering::SeqCst);
+    let files = |start: &str| -> Vec<File> {
+        let file = |number: u32| {
+            let bytes = format!("{start} {number}");
+            world.modrinth(
+                Place::Mod,
+                &format!("{start}{number}.jar"),
+                bytes.as_bytes(),
+            )
+        };
+        (0..8).map(file).collect()
+    };
+    let (one, two) = (pack(files("one")), pack(files("two")));
+    let other = world.game_of("abcd1234-two");
+    let second = async {
+        let planned = plan(&other, &two).await.unwrap();
+        fit(&other, &two, planned, &job()).await
+    };
+
+    let (first, second) = tokio::join!(world.fit(&one), second);
+
+    first.unwrap();
+    second.unwrap();
+    let most = world.fake.most.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&most), "{most}");
+}
+
+#[tokio::test]
+async fn a_name_of_a_pack_that_can_stand_for_another_file_is_not_laid() {
+    let world = World::new();
+    let own = mrpack(
+        json!([]),
+        &[
+            ("overrides/mods/ABCDEF~1.JAR", b"an alias"),
+            ("overrides/config/SETTIN~1.TOM", b"another"),
+            ("overrides/config/a.toml", b"a = 1"),
+        ],
+    );
+    let long = world.modrinth(Place::Mod, "abcdefgh-long.jar", b"the long one");
+    let mut pack = pack(vec![long]);
+    pack.modpack = modpack_of(&world, &own);
+
+    world.fit(&pack).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(
+        names(&now),
+        ["config/a.toml", "mods/abcdefgh-long.jar", "options.txt"]
+    );
+    assert_eq!(now["mods/abcdefgh-long.jar"], b"the long one");
+    assert_eq!(stored(&world, b"the long one"), b"the long one");
+}
+
+/// What is laid is looked at again right before, and may be more by then.
+#[tokio::test]
+async fn nothing_of_the_managers_own_is_laid_that_the_friend_did_not_agree_to() {
+    let world = World::new();
+    let own = world.host(Place::Mod, "own.jar", b"the host's own");
+    // The store has it, of another server.
+    let other = world.game_of("abcd1234-two");
+    let theirs = pack(vec![own.clone()]);
+    let planned = plan(&other, &theirs).await.unwrap();
+    fit(&other, &theirs, planned, &job()).await.unwrap();
+    world.asked();
+    // Here the friend has the very file as their own, so nothing is asked.
+    world.write("mods/own.jar", b"the host's own");
+    let pack = pack(vec![own, world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    let game = world.game();
+    let planned = plan(&game, &pack).await.unwrap();
+    assert!(planned.from_host.is_empty());
+    let hold = Arc::new(Semaphore::new(0));
+    *world.fake.hold.lock().unwrap() = Some(hold.clone());
+    let job = job();
+    let fitting = fit(&game, &pack, planned, &job);
+    tokio::pin!(fitting);
+    assert!(
+        timeout(Duration::from_millis(300), &mut fitting)
+            .await
+            .is_err()
+    );
+    // While the rest is fetched, theirs goes.
+    fs::remove_file(world.folder().join("mods/own.jar")).unwrap();
+    hold.add_permits(10);
+
+    let refused = timeout(common_long(), fitting).await.unwrap();
+
+    let error = core_error(refused);
+    assert!(matches!(error, CoreError::Changed { .. }), "{error:?}");
+    assert!(world.files().is_empty());
+}
+
+#[tokio::test]
+async fn nothing_of_another_managers_game_is_taken_back_or_tidied() {
+    let world = World::new();
+    let pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    world.fit(&pack).await.unwrap();
+    // What an exchange that never began left there.
+    world.write(".mcsm-restore/id", b"00000000-0000-4000-8000-000000000000");
+    world.write(".mcsm-restore/new/mods/b.jar", b"mod b");
+    let before = world.files();
+    let mut other = world.game();
+    other.manager[31] ^= 1;
+
+    let refused = plan(&other, &pack).await;
+
+    let error = core_error(refused);
+    assert!(matches!(error, CoreError::Exists { .. }), "{error:?}");
+    assert_eq!(world.files(), before);
+    // Whose game it is tidies it.
+    plan(&world.game(), &pack).await.unwrap();
+    assert!(!world.folder().join(".mcsm-restore").exists());
+}
+
+#[tokio::test]
+async fn of_two_of_the_friends_that_wait_for_one_name_the_newest_comes_on() {
+    let world = World::new();
+    world.write("mods/thing.jar", b"the first of the friend's");
+    let with = pack(vec![world.host(Place::Mod, "thing.jar", b"the server's")]);
+    world.fit(&with).await.unwrap();
+    // The friend puts another in its place, which is turned off as well.
+    fs::remove_file(world.folder().join("mods/thing.jar")).unwrap();
+    world.write("mods/thing.jar", b"the second of the friend's");
+    world.fit(&with).await.unwrap();
+    let now = world.files();
+    assert_eq!(now["mods/thing.jar"], b"the server's");
+    assert_eq!(now["mods/thing.jar.disabled"], b"the first of the friend's");
+    assert_eq!(
+        now["mods/thing.jar.2.disabled"],
+        b"the second of the friend's"
+    );
+
+    world.fit(&self::pack(Vec::new())).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(now["mods/thing.jar"], b"the second of the friend's");
+    assert_eq!(now["mods/thing.jar.disabled"], b"the first of the friend's");
+    assert_eq!(now.len(), 3);
+    let turned = world.record()["now"]["turned_off"].clone();
+    assert_eq!(
+        turned,
+        json!([{ "was": "mods/thing.jar", "now": "mods/thing.jar.disabled" }])
+    );
+}
+
+/// The mods of the game with their bytes, after a fit.
+async fn mods_after(world: &World, game: &Game, pack: &Pack) -> BTreeMap<String, Vec<u8>> {
+    let planned = plan(game, pack).await.unwrap();
+    fit(game, pack, planned, &job()).await.unwrap();
+    let mut now = world.files();
+    now.retain(|at, _| at.starts_with("mods/"));
+    now
+}
+
+#[tokio::test]
+async fn a_mod_is_on_once_whether_the_list_or_the_pack_has_it() {
+    let world = World::new();
+    let of_pack = jar("minimap", "of the pack");
+    let own = mrpack(
+        json!([]),
+        &[("client-overrides/mods/minimap-1.jar", &of_pack)],
+    );
+    let mut pack = pack(Vec::new());
+    pack.modpack = modpack_of(&world, &own);
+    let game = world.game();
+    assert_eq!(
+        names(&mods_after(&world, &game, &pack).await),
+        ["mods/minimap-1.jar"]
+    );
+
+    // The list gets the same mod under another name, and the pack stays.
+    let of_list = jar("minimap", "of the list");
+    pack.files = vec![world.modrinth(Place::Mod, "map-of-the-list.jar", &of_list)];
+    assert_eq!(
+        names(&mods_after(&world, &game, &pack).await),
+        ["mods/map-of-the-list.jar"]
+    );
+
+    // And once the list has it no more, the pack's is back.
+    pack.files = Vec::new();
+    world.asked();
+    let now = mods_after(&world, &game, &pack).await;
+    assert_eq!(names(&now), ["mods/minimap-1.jar"]);
+    assert_eq!(now["mods/minimap-1.jar"], of_pack);
+    assert!(world.asked().is_empty());
+}
+
+#[tokio::test]
+async fn of_two_of_one_mod_in_a_pack_the_first_is_laid() {
+    let world = World::new();
+    let (one, two) = (jar("amap", "1"), jar("amap", "2"));
+    let own = mrpack(
+        json!([]),
+        &[
+            ("client-overrides/mods/amap-1.jar", &one),
+            ("client-overrides/mods/amap-2.jar", &two),
+        ],
+    );
+    let mut pack = pack(Vec::new());
+    pack.modpack = modpack_of(&world, &own);
+
+    let now = mods_after(&world, &world.game(), &pack).await;
+
+    assert_eq!(names(&now), ["mods/amap-1.jar"]);
+}
+
+#[tokio::test]
+async fn a_mod_the_friend_turned_off_stays_off_under_another_name() {
+    let world = World::new();
+    let own = mrpack(
+        json!([]),
+        &[("client-overrides/mods/minimap-1.jar", &jar("minimap", "1"))],
+    );
+    let mut pack = pack(Vec::new());
+    pack.modpack = modpack_of(&world, &own);
+    let game = world.game();
+    mods_after(&world, &game, &pack).await;
+    let folder = world.folder().join("mods");
+    fs::rename(
+        folder.join("minimap-1.jar"),
+        folder.join("minimap-1.jar.disabled"),
+    )
+    .unwrap();
+
+    // The next version of the pack calls its file otherwise.
+    let newer = mrpack(
+        json!([]),
+        &[("client-overrides/mods/minimap-2.jar", &jar("minimap", "2"))],
+    );
+    pack.modpack = modpack_of(&world, &newer);
+    let now = mods_after(&world, &game, &pack).await;
+
+    assert_eq!(names(&now), ["mods/minimap-1.jar.disabled"]);
+}
+
+#[tokio::test]
+async fn the_mods_of_a_pack_come_back_when_the_pack_does() {
+    let world = World::new();
+    let map = jar("minimap", "1");
+    let own = mrpack(json!([]), &[("client-overrides/mods/minimap-1.jar", &map)]);
+    let mut pack = pack(Vec::new());
+    pack.modpack = modpack_of(&world, &own);
+    let game = world.game();
+    mods_after(&world, &game, &pack).await;
+    let modpack = pack.modpack.take();
+    assert!(mods_after(&world, &game, &pack).await.is_empty());
+
+    pack.modpack = modpack;
+    let now = mods_after(&world, &game, &pack).await;
+
+    assert_eq!(now["mods/minimap-1.jar"], map);
+}
+
+#[tokio::test]
+async fn settings_of_a_pack_that_are_too_long_are_left_out() {
+    let world = World::new();
+    let long = vec![b'a'; (1 << 20) + 1];
+    let own = mrpack(
+        json!([]),
+        &[
+            ("overrides/options.txt", &long),
+            ("overrides/config/a.toml", b"a = 1"),
+        ],
+    );
+    let mut pack = pack(Vec::new());
+    pack.modpack = modpack_of(&world, &own);
+
+    world.fit(&pack).await.unwrap();
+
+    let now = world.files();
+    assert_eq!(names(&now), ["config/a.toml", "options.txt"]);
+    assert_eq!(
+        now["options.txt"],
+        b"skipMultiplayerWarning:true\nonboardAccessibility:false\n"
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {
