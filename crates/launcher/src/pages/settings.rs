@@ -7,7 +7,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    line::with,
+    line::{AFTER_THE_GAME, with},
     parts::{caption, header, said, setting},
     shell::Shell,
     shown::{Login, Update},
@@ -119,7 +119,8 @@ impl Shell {
                     Some(get("업데이트")),
                 )
             }
-            Update::Fetching(_) => {
+            Update::Fetched(_) if shown.playing.is_some() => (Some(AFTER_THE_GAME.into()), None),
+            Update::Fetching(_) | Update::Fetched(_) => {
                 let turns = Some(spinner().into_any_element());
                 (Some("업데이트 받는 중".into()), turns)
             }

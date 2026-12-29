@@ -126,6 +126,9 @@ var
   RemoveDownloads, RemoveRecords, RemoveGames: Boolean;
   { Something that was chosen is still there. }
   Left: Boolean;
+  { The folders the friend set for games, but those under `games`, which go by their
+    own question. }
+  Saved: TArrayOfString;
 
 { Removing }
 
@@ -216,15 +219,67 @@ begin
   end;
 end;
 
-{ Removes a folder with all in it, but nothing that a link leads to: the link stays, and
-  so do the folders around it. `saves` in a game folder can be a link to the worlds of
-  the friend's own Minecraft. }
+function Data(): String;
+begin
+  Result := ExpandConstant('{localappdata}\oli-launcher');
+end;
+
+{ Whether `Path` is `Folder` or in it, however the letters are written. }
+function IsIn(Path, Folder: String): Boolean;
+begin
+  Result := Pos(AnsiLowercase(Folder) + '\', AnsiLowercase(Path) + '\') = 1;
+end;
+
+{ Reads what the launcher lists, see `choices.rs`. }
+procedure ReadSaved();
+var
+  Lines: TArrayOfString;
+  I, Count: Integer;
+begin
+  SetArrayLength(Saved, 0);
+  if not LoadStringsFromFile(Data() + '\state\game-folders.txt', Lines) then
+    exit;
+  Count := 0;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if (Lines[I] <> '') and not IsIn(Lines[I], Data() + '\games') then
+    begin
+      SetArrayLength(Saved, Count + 1);
+      Saved[Count] := Lines[I];
+      Count := Count + 1;
+    end;
+end;
+
+{ Whether `Path` is a saved game folder or in one. }
+function IsSaved(Path: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to GetArrayLength(Saved) - 1 do
+    if IsIn(Path, Saved[I]) then
+      Result := True;
+end;
+
+{ Whether `Path` is kept for a saved game folder that it is or has in it. }
+function HoldsSaved(Path: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := IsSaved(Path);
+  for I := 0 to GetArrayLength(Saved) - 1 do
+    if IsIn(Saved[I], Path) then
+      Result := True;
+end;
+
+{ Removes a folder with all in it, but no saved game folder, and nothing that a link
+  leads to: the link stays, and so do the folders around it. `saves` in a game folder
+  can be a link to the worlds of the friend's own Minecraft. }
 procedure Clear(Path: String);
 var
   Found: TFindRec;
   Below: String;
 begin
-  if IsLink(Path) then
+  if IsLink(Path) or IsSaved(Path) then
     exit;
   if FindFirst(Path + '\*', Found) then
   try
@@ -245,12 +300,7 @@ begin
   RemoveDir(Path);
 end;
 
-function Data(): String;
-begin
-  Result := ExpandConstant('{localappdata}\oli-launcher');
-end;
-
-{ Removes one folder of the launcher's. What is held or linked stays. }
+{ Removes one folder of the launcher's. What is held, linked or saved stays. }
 procedure Gone(Name: String);
 var
   Path: String;
@@ -258,7 +308,7 @@ begin
   Path := Data() + '\' + Name;
   if not IsLink(Data()) then
     Clear(Path);
-  if FileExists(Path) or DirExists(Path) then
+  if (FileExists(Path) or DirExists(Path)) and not HoldsSaved(Path) then
     Left := True;
 end;
 
@@ -270,6 +320,8 @@ begin
   if not (RemoveDownloads or RemoveRecords or RemoveGames) then
     exit;
   Left := False;
+  { Before the records go, among which the list is. }
+  ReadSaved();
   if RemoveDownloads then Gone('minecraft');
   if RemoveDownloads then Gone('java');
   if RemoveDownloads then Gone('cache');

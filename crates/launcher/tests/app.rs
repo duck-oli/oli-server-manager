@@ -1464,6 +1464,7 @@ fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext
             Some("업데이트"),
         ),
         (Update::Fetching(new()), "업데이트 받는 중", None),
+        (Update::Fetched(new()), "업데이트 받는 중", None),
         (
             Update::Failed(new()),
             "업데이트를 받지 못했습니다",
@@ -1478,6 +1479,15 @@ fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext
             assert!(names.iter().any(|name| name == button), "{button}");
         }
     }
+    // It waits for a game only: what is fetched for another still says it is fetched.
+    let playing = Demo::new("play").shown().borrow().playing.clone();
+    run.change(cx, |shown| {
+        (shown.update, shown.playing) = (Update::Fetched(new()), playing);
+    });
+    assert!(run.shows(cx, "게임이 끝나면 업데이트합니다"));
+    assert!(!run.shows(cx, "업데이트 받는 중"));
+    run.change(cx, |shown| shown.update = Update::Fetching(new()));
+    assert!(run.shows(cx, "업데이트 받는 중"));
     // A launcher that cannot update itself says nothing of it.
     run.change(cx, |shown| shown.update = Update::Never);
     for word in ["버전입니다", "업데이트", "지금 확인"] {
@@ -1522,6 +1532,30 @@ fn a_download_goes_on_without_a_window_and_without_a_notice(cx: &mut TestAppCont
     run.close(cx);
     assert!(!run.quits(cx));
     assert!(run.corner.notices.borrow().is_empty());
+}
+
+/// A file that is taken in by hand, or what a cancelled download still writes.
+#[gpui_kit::test]
+fn the_launcher_stays_without_a_window_until_all_is_written(cx: &mut TestAppContext) {
+    let run = launch(cx, "ready");
+    run.change(cx, |shown| shown.writes = 1);
+    run.close(cx);
+    assert!(!run.quits(cx) && run.has_window(cx).is_none());
+    assert!(run.corner.notices.borrow().is_empty());
+    run.change(cx, |shown| shown.writes = 0);
+    assert!(run.quits(cx));
+}
+
+/// The new version would be lost with the launcher.
+#[gpui_kit::test]
+fn after_a_game_the_launcher_stays_for_a_fetched_update(cx: &mut TestAppContext) {
+    use mcsm_launcher::shown::Update;
+    let run = launch(cx, "play");
+    run.close(cx);
+    run.change(cx, |shown| shown.update = Update::Fetched("0.4.0".into()));
+    run.change(cx, |shown| shown.playing = None);
+    assert!(!run.quits(cx) && run.has_window(cx).is_none());
+    assert!(*run.corner.there.borrow());
 }
 
 /// What the friend has to read brings the window back.

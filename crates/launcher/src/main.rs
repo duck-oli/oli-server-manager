@@ -104,8 +104,10 @@ fn real(link: Option<Invite>, came: Came) {
     let own = updates::own_places();
     // A version that did not come up and could not be taken back then is now. Not
     // while the version before still tries this one out: that one decides.
+    let back = came.passed_back();
+    let back: Vec<&str> = back.iter().map(String::as_str).collect();
     let first = match &own {
-        Some(places) if !came.watched() => match handover::take_back_late(places, &[], first) {
+        Some(places) if !came.watched() => match handover::take_back_late(places, &back, first) {
             Some(first) => first,
             None => return,
         },

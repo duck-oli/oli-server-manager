@@ -299,7 +299,13 @@ impl At<'_> {
             return None;
         }
         Some(match &self.shown.update {
-            Update::Fetching(_) => Line::new(Big::Dead, "업데이트 받는 중").mark(Mark::Turns),
+            // Nothing is worked on while the game is waited for.
+            Update::Fetched(_) if self.shown.playing.is_some() => {
+                Line::new(Big::Dead, AFTER_THE_GAME)
+            }
+            Update::Fetching(_) | Update::Fetched(_) => {
+                Line::new(Big::Dead, "업데이트 받는 중").mark(Mark::Turns)
+            }
             Update::Failed(_) => Line::new(Big::Dead, "업데이트를 받지 못했습니다")
                 .mark(Mark::Fail)
                 .acts([Act::Update]),
@@ -595,6 +601,8 @@ pub const AWAY: &str = "서버 주인의 PC에 연결할 수 없습니다";
 pub const OFFLINE: &str = "인터넷에 연결되어 있지 않습니다";
 pub const REFUSED: &str = "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요";
 pub const OLD_LAUNCHER: &str = "런처를 업데이트해야 합니다";
+/// A new version is fetched, and takes this one's place with the end of the game.
+pub const AFTER_THE_GAME: &str = "게임이 끝나면 업데이트합니다";
 pub const OLD_MANAGER: &str = "서버 주인이 업데이트해야 합니다";
 pub const NOT_KEPT: &str = "저장하지 못했습니다. 디스크의 남은 공간을 확인해 주세요.";
 const NOT_OWNED: &str = "이 계정에는 마인크래프트가 없습니다. Game Pass면 기본 런처를 한 번 켜세요";

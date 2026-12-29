@@ -20,7 +20,8 @@ use mcsm_core::{
     update::{App, Feed, LAUNCHER, MANAGER, Places, Release, Version, manifest_of},
 };
 use mcsm_launcher::{
-    app::{Launcher, NoDesktop, Page, open_window},
+    app::{Desktop, Launcher, NoDesktop, Page, open_window},
+    backend::Reach,
     demo::Demo,
     desk::Desk as _,
     paths::{APP_ID, APP_NAME},
@@ -216,7 +217,7 @@ fn a_new_version_is_fetched_only_when_asked_and_then_waits() {
 
     updater.fetch();
     until("it is fetched", || updater.waits());
-    assert_eq!(now(&updater), Update::Fetching("1.2.0".into()));
+    assert_eq!(now(&updater), Update::Fetched("1.2.0".into()));
     assert_eq!(std::fs::read(site.new_exe()).unwrap(), NEW);
     assert_eq!(std::fs::read(site.places().exe()).unwrap(), b"old");
     // Looking and pressing again change nothing now.
@@ -235,7 +236,7 @@ fn pressed_before_anything_was_found_it_looks_and_fetches() {
     let updater = site.updater(Origin::User);
     updater.fetch();
     until("it is fetched", || updater.waits());
-    assert_eq!(now(&updater), Update::Fetching("1.2.0".into()));
+    assert_eq!(now(&updater), Update::Fetched("1.2.0".into()));
 }
 
 #[test]
@@ -416,13 +417,20 @@ fn the_page_in_front_is_handed_on_to_the_version_that_follows() {
     let server = Page::Server(id(0xab, "lab of \"friends\""));
     for page in [Page::Home, Page::Settings, server] {
         let passed = updates::passed_on(&page);
-        for how in [&["--updated", "7"][..], &["--update-failed"]] {
+        // Also of the new version that could not be taken back, and tries itself.
+        for how in [
+            &["--updated", "7"][..],
+            &["--update-failed"],
+            &["--update-stuck"],
+        ] {
             let args = how.iter().map(ToString::to_string);
             let came = Came::of(args.chain(passed.clone()));
-            let back = (page != Page::Home).then(|| page.clone());
-            assert_eq!(came.back_to, back, "{how:?} {passed:?}");
+            assert_eq!(came.back_to, Some(page.clone()), "{how:?} {passed:?}");
+            // And so it goes on to the version before, where that is taken back late.
+            assert_eq!(came.passed_back(), passed);
         }
     }
+    assert!(Came::of(std::iter::empty()).passed_back().is_empty());
     let of = |args: &[&str]| Came::of(args.iter().map(ToString::to_string));
     assert_eq!(of(&[]).origin, Origin::User);
     assert!(of(&["--updated", "7"]).watched());
@@ -491,12 +499,29 @@ struct Window {
 
 /// The launcher over the demo, which `updater` belongs to.
 fn launch(cx: &mut TestAppContext, updater: Arc<Updater>, came: Came) -> Window {
+    launch_on(cx, Rc::new(NoDesktop { goes_on: false }), updater, came)
+}
+
+fn launch_on(
+    cx: &mut TestAppContext,
+    desktop: Rc<dyn Desktop>,
+    updater: Arc<Updater>,
+    came: Came,
+) -> Window {
+    launch_over(cx, Arc::new(Demo::new("home")), desktop, updater, came)
+}
+
+fn launch_over(
+    cx: &mut TestAppContext,
+    demo: Arc<Demo>,
+    desktop: Rc<dyn Desktop>,
+    updater: Arc<Updater>,
+    came: Came,
+) -> Window {
     cx.update(mcsm_ui::init);
     cx.update(|cx| cx.set_reduce_motion(true));
-    let demo = Arc::new(Demo::new("home"));
     let desk = demo.clone();
     let launcher = cx.update(|cx| {
-        let desktop = Rc::new(NoDesktop { goes_on: false });
         let launcher = cx.new(|cx| Launcher::new(desk, desktop, cx));
         open_window(&launcher, cx);
         launcher.update(cx, |launcher, cx| {
@@ -551,7 +576,8 @@ fn it_ends_for_the_new_version_only_once_nothing_holds_it(cx: &mut TestAppContex
             launcher.open(Page::Server(server.clone()), cx);
         });
     });
-    let holds: [fn(&mut Shown); 3] = [
+    let holds: [fn(&mut Shown); 4] = [
+        |shown| shown.writes = 1,
         |shown| shown.playing = Some(playing()),
         |shown| shown.doing = Some(doing()),
         |shown| shown.login = Login::Asking,
@@ -559,6 +585,7 @@ fn it_ends_for_the_new_version_only_once_nothing_holds_it(cx: &mut TestAppContex
     for hold in holds {
         window.demo.change(|shown| {
             (shown.playing, shown.doing, shown.login) = (None, None, Login::In);
+            shown.writes = 0;
             hold(shown);
         });
         window.wait(cx, 10);
@@ -610,6 +637,51 @@ fn nothing_is_left_for_without_a_new_version(cx: &mut TestAppContext) {
     assert!(updater.leaving().is_none());
 }
 
+/// A notification area that takes the icon.
+struct Corner;
+
+impl Desktop for Corner {
+    fn stay(&self) -> bool {
+        true
+    }
+
+    fn leave(&self) {}
+
+    fn notify(&self, _: &str) {}
+}
+
+/// The launcher is without a window then, and the new version has to get in all the same.
+#[gpui_kit::test]
+fn a_window_closed_in_a_game_does_not_lose_the_update(cx: &mut TestAppContext) {
+    let site = Site::new();
+    let updater = waiting(&site);
+    let window = launch_on(
+        cx,
+        Rc::new(Corner),
+        updater.clone(),
+        Came::of(std::iter::empty()),
+    );
+    window.demo.change(|shown| {
+        shown.playing = Some(playing());
+        shown.update = Update::Fetched("1.2.0".into());
+    });
+    cx.run_until_parked();
+    let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
+    cx.update_window(handle, |_, handle, cx| {
+        window
+            .launcher
+            .update(cx, |launcher, cx| launcher.close_requested(handle, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    window.demo.change(|shown| shown.playing = None);
+    window.wait(cx, 1);
+    assert!(!window.quits(cx), "it ends only for the new version");
+    window.wait(cx, 5);
+    assert!(window.quits(cx));
+    assert!(updater.leaving().is_some(), "it is armed");
+}
+
 #[gpui_kit::test]
 fn the_page_of_before_is_in_front_again(cx: &mut TestAppContext) {
     let site = Site::new();
@@ -637,6 +709,61 @@ fn the_page_of_before_is_in_front_again(cx: &mut TestAppContext) {
     };
     let window = launch(cx, site.updater(Origin::User), gone);
     assert_eq!(window.page(cx), always);
+}
+
+/// The list of a manager may not be read to its end when the window opens.
+#[gpui_kit::test]
+fn a_server_that_is_still_being_read_is_waited_for(cx: &mut TestAppContext) {
+    let site = Site::new();
+    // What the list will have, and is not in the first.
+    let whole = Demo::new("home").shown().borrow().clone();
+    let (id, _, server) = whole.servers().last().unwrap();
+    let server = server.clone();
+    for then in ["comes", "is not in it", "comes to one who went elsewhere"] {
+        let demo = Arc::new(Demo::new("home"));
+        demo.change(|shown| {
+            for manager in &mut shown.managers {
+                manager.reach = Reach::Connecting;
+                manager.servers.retain(|one| one.id != id.server);
+            }
+            shown.last = None;
+        });
+        let came = Came {
+            origin: Origin::Failed,
+            back_to: Some(Page::Server(id.clone())),
+        };
+        let window = launch_over(
+            cx,
+            demo,
+            Rc::new(NoDesktop { goes_on: false }),
+            site.updater(Origin::User),
+            came,
+        );
+        let first = window.page(cx);
+        assert_ne!(first, Page::Server(id.clone()));
+        if then == "comes to one who went elsewhere" {
+            cx.update(|cx| {
+                window.launcher.update(cx, |launcher, cx| {
+                    launcher.open(Page::Settings, cx);
+                });
+            });
+        }
+        window.demo.change(|shown| {
+            let of = shown.managers.iter_mut().find(|one| one.host == id.host);
+            let of = of.unwrap();
+            of.reach = Reach::There { relayed: false };
+            if then != "is not in it" {
+                of.servers.push(server.clone());
+            }
+        });
+        cx.run_until_parked();
+        let want = match then {
+            "comes" => Page::Server(id.clone()),
+            "is not in it" => first,
+            _ => Page::Settings,
+        };
+        assert_eq!(window.page(cx), want, "{then}");
+    }
 }
 
 /// An update replaces the exe alone: the licenses of what is in it go beside it.

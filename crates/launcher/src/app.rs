@@ -21,7 +21,7 @@ use crate::{
     one::Taken,
     paths::APP_NAME,
     shell::Shell,
-    shown::{Consent, Goto, Id, Login, Shown},
+    shown::{Consent, Goto, Id, Login, Shown, Update},
 };
 
 const TOO_MANY: &str = "서버를 더 추가할 수 없습니다";
@@ -204,7 +204,6 @@ impl Launcher {
     /// Without a window: tells once that the launcher stays, and ends it with the game,
     /// unless there is something to tell the friend.
     fn go_on_hidden(&mut self, before: &Shown, cx: &mut Context<Self>) {
-        let goes_on = |shown: &Shown| shown.playing.is_some() || shown.doing.is_some();
         if goes_on(&self.shown) {
             return self.tell_that_it_stays();
         }
@@ -225,6 +224,11 @@ impl Launcher {
                 || matches!(line.big, Big::Get { .. })
         });
         let Some(id) = has_to_say else {
+            // A fetched update would be lost with this launcher, which ends for it in a
+            // moment: see `updates::attend`.
+            if matches!(self.shown.update, Update::Fetched(_)) {
+                return;
+            }
             return self.quit(cx);
         };
         // Whatever page was left in front.
@@ -388,9 +392,8 @@ impl Launcher {
         }
     }
 
-    /// A game or a download is there that the launcher stays for.
     fn goes_on(&self) -> bool {
-        self.shown.playing.is_some() || self.shown.doing.is_some()
+        goes_on(&self.shown)
     }
 
     /// The window could not be made. The launcher ends with that only if it has nothing to
@@ -440,6 +443,12 @@ impl Launcher {
         self.desktop.leave();
         cx.quit();
     }
+}
+
+/// A game or a download is there that the launcher stays for, or something is still
+/// written.
+fn goes_on(shown: &Shown) -> bool {
+    shown.playing.is_some() || shown.doing.is_some() || shown.writes > 0
 }
 
 /// Opens the one window of the launcher.

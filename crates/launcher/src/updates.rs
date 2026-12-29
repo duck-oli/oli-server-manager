@@ -15,7 +15,7 @@ use std::{
 
 use gpui_kit::Context;
 use mcsm_core::{
-    handover::{Origin, came_up_well},
+    handover::{Origin, STUCK, came_up_well},
     http::Http,
     update::{Feed, LAUNCHER, Places, Release, Version},
 };
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     app::{Launcher, Page},
+    backend::Reach,
     paths::{APP_ID, APP_NAME},
     shown::{Id, Login, Shown, Update},
     work::Updates,
@@ -36,6 +37,7 @@ const EXE: &str = "oli-launcher.exe";
 const NOTICES: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
 /// What says to the version that follows which page was in front.
 const AT: &str = "--at";
+const HOME: &str = "home";
 const SETTINGS: &str = "settings";
 /// How often it is seen whether the launcher can end for a new version, and how many
 /// times in a row that has to be so: a game may follow the files at once.
@@ -101,6 +103,9 @@ impl Came {
         let after = match origin {
             Origin::Updated(_) => 2,
             Origin::Failed => 1,
+            // The new one that could not be taken back is as the user's own start,
+            // and still has the page of before.
+            Origin::User if args.first().is_some_and(|one| one == STUCK) => 1,
             Origin::User => args.len(),
         };
         let back_to = match args.get(after..) {
@@ -115,12 +120,18 @@ impl Came {
     pub fn watched(&self) -> bool {
         matches!(self.origin, Origin::Updated(_))
     }
+
+    /// What is passed on to the version before, where this start takes it back.
+    pub fn passed_back(&self) -> Vec<String> {
+        self.back_to.as_ref().map(passed_on).unwrap_or_default()
+    }
 }
 
 /// What the version that follows is given, to have `page` in front again.
 pub fn passed_on(page: &Page) -> Vec<String> {
     let value = match page {
-        Page::Home => return Vec::new(),
+        // Also: else the start goes to the server that was played on last.
+        Page::Home => HOME.to_string(),
         Page::Settings => SETTINGS.to_string(),
         Page::Server(id) => {
             // What a manager calls a server. No argument can hold some of it.
@@ -135,8 +146,10 @@ pub fn passed_on(page: &Page) -> Vec<String> {
 }
 
 fn page_of(value: &str) -> Option<Page> {
-    if value == SETTINGS {
-        return Some(Page::Settings);
+    match value {
+        HOME => return Some(Page::Home),
+        SETTINGS => return Some(Page::Settings),
+        _ => {}
     }
     let (hex, server) = value.split_once(':')?;
     if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -153,9 +166,12 @@ fn page_of(value: &str) -> Option<Page> {
 }
 
 /// Whether the launcher cannot end now: a game it has started runs, files are being
-/// fitted, or a sign-in is under way.
+/// fitted or still written, or a sign-in is under way.
 pub fn holds(shown: &Shown) -> bool {
-    shown.playing.is_some() || shown.doing.is_some() || shown.login == Login::Asking
+    shown.playing.is_some()
+        || shown.doing.is_some()
+        || shown.writes > 0
+        || shown.login == Login::Asking
 }
 
 /// What is to be put in place once the launcher is over.
@@ -389,6 +405,8 @@ impl Inner {
                 known.came_back = false;
                 known.found = Some(release.clone());
                 known.busy = Busy::Fetched(release);
+                drop(known);
+                self.say(Update::Fetched(version));
             }
             Err(error) => {
                 tracing::warn!(kind = error.kind(), "cannot fetch the new version");
@@ -416,7 +434,9 @@ pub fn attend(
     came: Came,
 ) {
     match came.back_to {
-        Some(Page::Server(id)) if launcher.desk().shown().borrow().find(&id).is_none() => {}
+        Some(Page::Server(id)) if launcher.desk().shown().borrow().find(&id).is_none() => {
+            open_once_read(launcher, cx, id);
+        }
         Some(page) => launcher.open(page, cx),
         None => {}
     }
@@ -451,6 +471,42 @@ pub fn attend(
         }
     })
     .detach();
+}
+
+/// Opens the page of a server that is not in the first list, once the list of its manager
+/// has it, unless the friend has gone elsewhere by then.
+fn open_once_read(launcher: &Launcher, cx: &mut Context<Launcher>, id: Id) {
+    let front = launcher.page().clone();
+    let mut shown = launcher.desk().shown();
+    cx.spawn(async move |this, cx| {
+        let over = |shown: &Shown| shown.find(&id).is_some() || !is_being_read(shown, &id.host);
+        let Ok(there) = shown
+            .wait_for(over)
+            .await
+            .map(|shown| shown.find(&id).is_some())
+        else {
+            return;
+        };
+        let _ = this.update(cx, |launcher, cx| {
+            if there && *launcher.page() == front {
+                launcher.open(Page::Server(id), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Whether nothing is heard of the list of this manager yet: there is only what was kept
+/// of it.
+fn is_being_read(shown: &Shown, host: &[u8; 32]) -> bool {
+    shown.managers.iter().any(|manager| {
+        manager.host == *host
+            && match manager.reach {
+                Reach::Connecting => true,
+                Reach::There { .. } => manager.servers.iter().all(|server| server.card.is_none()),
+                _ => false,
+            }
+    })
 }
 
 /// Once there is a window the launcher has come up: what it keeps was read before.

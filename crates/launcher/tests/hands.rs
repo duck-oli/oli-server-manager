@@ -6,7 +6,10 @@ mod common;
 use std::{fs, path::PathBuf, sync::Arc};
 
 use common::*;
-use mcsm_core::{http::Http, java::JavaStore};
+use mcsm_core::{
+    http::{Fetch as _, Http},
+    java::JavaStore,
+};
 use mcsm_launcher::{
     account::{Account, Ends},
     backend::{Backend, Reach, Real as Managers},
@@ -20,6 +23,7 @@ use mcsm_launcher::{
 };
 use mcsm_link::{Invite, Net, NetError, Pack, Port, Proto, State};
 use tokio::{net::TcpListener, time::timeout};
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 struct World {
     hands: Real,
@@ -139,6 +143,71 @@ async fn only_an_empty_folder_can_hold_a_game() {
         assert_eq!(world.hands.can_hold(&none).await, Moved::No);
     }
     world.managers.close().await;
+}
+
+/// The removal of the launcher would take it with what can be fetched again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_is_not_put_into_the_launchers_own_folder_but_under_games() {
+    let world = world().await;
+    let paths = Paths::under(world.temp.path());
+    let empty = |folder: PathBuf| {
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    for own in [
+        empty(paths.cache.join("mine")),
+        empty(paths.tmp.join("mine")),
+        empty(paths.java.join("mine")),
+        empty(paths.minecraft.join("saves")),
+        empty(paths.state.join("mine")),
+        empty(paths.root.join("MINE")),
+        // Also by way of a place outside that leads there.
+        {
+            let link = world.temp.path().join("linked");
+            junction(&link, &paths.cache);
+            empty(link.join("by-link"))
+        },
+    ] {
+        assert_eq!(world.hands.can_hold(&own).await, Moved::No, "{own:?}");
+    }
+    let games = empty(paths.games.join("elsewhere"));
+    assert_eq!(world.hands.can_hold(&games).await, Moved::Done);
+    let beside = empty(world.temp.path().join("oli-launcher-worlds"));
+    assert_eq!(world.hands.can_hold(&beside).await, Moved::Done);
+    world.managers.close().await;
+}
+
+#[cfg(windows)]
+fn junction(link: &std::path::Path, to: &std::path::Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// Who serves a file is told that the launcher asks, not the manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_launcher_fetches_is_asked_for_by_its_own_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(temp.path());
+    paths.make().unwrap();
+    let managers = Managers::open(&paths, Net::Here { host: 1 }).await.unwrap();
+    let account = Arc::new(Account::open(&paths.state, Ends::local(1)));
+    let hands = Real::new(account, managers.friends(), &paths).unwrap();
+    let server = MockServer::start().await;
+    let answer = ResponseTemplate::new(200);
+    Mock::given(method("GET"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    hands.http.get(&server.uri()).await.unwrap();
+    let asked = server.received_requests().await.unwrap();
+    let agent = asked[0].headers.get("user-agent").unwrap();
+    let want = concat!("oli-launcher/", env!("CARGO_PKG_VERSION"));
+    assert_eq!(agent.to_str().unwrap(), want);
+    managers.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

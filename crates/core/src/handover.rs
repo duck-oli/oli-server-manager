@@ -41,7 +41,7 @@ const UPDATED: &str = "--updated";
 const FAILED: &str = "--update-failed";
 /// Of the new version, which did not come up and could not be taken back. It
 /// tries itself as it starts, see [`take_back_late`].
-const STUCK: &str = "--update-stuck";
+pub const STUCK: &str = "--update-stuck";
 
 /// How this start of the app came about.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
