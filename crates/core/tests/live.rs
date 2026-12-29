@@ -65,6 +65,10 @@ mod stage2;
 #[path = "live/stage25.rs"]
 mod stage25;
 
+/// The trials of players and the connection from outside.
+#[path = "live/stage4.rs"]
+mod stage4;
+
 /// The trials of mods, plugins, data packs and modpacks.
 #[path = "live/stage3.rs"]
 mod stage3;

@@ -47,7 +47,7 @@ use mcsm_core::{
         Step as ScheduleStep, TimeOfDay, When,
     },
     provider::{Build, Channel, GameVersion},
-    reach::{Found as FoundOutside, Held},
+    reach::{Found as FoundOutside, Held, PortKey, firewall::Asked},
     rights::{Need, Use},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
@@ -91,10 +91,11 @@ pub enum Call {
     ChangeConnection(String, ConnectionChange),
     /// The last says whether rules that block the Java are switched off.
     Allow(String, bool),
+    /// A rule of the app's own for this port is taken away.
+    Close(String, PortKey),
     /// Windows asks for a folder.
     AllowFolder(PathBuf, Use),
     /// The automatic backup that failed as this job is made anew.
-    BackUpAgain(String, u64),
     /// Who has the ports of the server is looked at, before it is started.
     PortsHeld(String),
     /// The server and what was asked to become of its contents.
@@ -191,6 +192,8 @@ pub enum Call {
     /// The server, the name and the reason.
     BanWithIp(String, String, Option<String>),
     FindPlayer(String, String),
+    /// The server and the name of a row.
+    PlayerAnew(String, String),
 }
 
 struct DemoServer {
@@ -258,6 +261,8 @@ struct Inner {
     held_config: Option<watch::Sender<bool>>,
     /// The same for reads of them, which answer what the file held when asked.
     held_reads: VecDeque<watch::Sender<bool>>,
+    /// The same for looks for worlds.
+    held_worlds: VecDeque<watch::Sender<bool>>,
     held_trash: Option<watch::Sender<bool>>,
     /// Holds the checks of one folder back.
     held_checks: HashMap<PathBuf, VecDeque<watch::Sender<bool>>>,
@@ -701,6 +706,16 @@ impl DemoBackend {
         backend
     }
 
+    /// The mockup with a newer version and every download done, one of them not
+    /// looked at: each of the two buttons at the foot of the rail has its dot.
+    pub fn arrived_mockup() -> DemoBackend {
+        let backend = DemoBackend::update_mockup();
+        let mut jobs = backend.jobs_now();
+        jobs.retain(|job| matches!(job.state, JobState::Done));
+        backend.set_jobs(jobs);
+        backend
+    }
+
     /// Java and the cache are kept here.
     pub fn set_kept(&self, kept: [KeptIn; 2]) {
         self.lock().kept = kept;
@@ -776,6 +791,7 @@ impl DemoBackend {
                 backups_limit_gb: None,
                 asked_outside: false,
                 look_at_address: true,
+                keep_awake: true,
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
@@ -1023,6 +1039,25 @@ impl DemoBackend {
     /// Lets the reads of the oldest [`DemoBackend::hold_config_reads`] answer.
     pub fn release_config_reads(&self) {
         if let Some(held) = self.lock().held_reads.pop_front() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Holds back the looks for worlds asked from now on, which answer what was
+    /// there when asked.
+    pub fn hold_worlds(&self) {
+        self.lock().held_worlds.push_back(watch::Sender::new(true));
+    }
+
+    /// Looks asked from now on answer at once again, while those that are held
+    /// stay held.
+    pub fn pass_worlds(&self) {
+        self.lock().held_worlds.push_back(watch::Sender::new(false));
+    }
+
+    /// Lets the looks of the oldest [`DemoBackend::hold_worlds`] answer.
+    pub fn release_worlds(&self) {
+        if let Some(held) = self.lock().held_worlds.pop_front() {
             held.send_replace(false);
         }
     }
@@ -2431,6 +2466,10 @@ impl Backend for DemoBackend {
         self.player_named(id, &name)
     }
 
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<FoundPlayer>> {
+        self.player_of_row(id, who)
+    }
+
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.with_server_mut(id, |server| server.state.subscribe())
             .unwrap_or_else(|| watch::channel(RunSnapshot::STOPPED).1)
@@ -2472,8 +2511,13 @@ impl Backend for DemoBackend {
         self.start_with(id)
     }
 
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>> {
         self.call(Call::Restart(id.to_string()));
+        self.lock().rights.restart_runs.push(run);
+        // As the core: asked about before the server is stopped.
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(StartError::Other(refused)));
+        }
         self.start_with(id)
     }
 
@@ -2924,32 +2968,47 @@ impl Backend for DemoBackend {
         reach::change(self, id, change)
     }
 
-    fn allow_in_firewall(&self, id: &str, over_block: bool, _: Option<isize>) -> Fut<Result<()>> {
-        reach::allow(self, id, over_block)
+    fn allow_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        over_block: bool,
+        _: Option<isize>,
+    ) -> Fut<Result<()>> {
+        reach::rules(self, id, &asked, reach::Wish::Allow { over_block })
+    }
+
+    fn close_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        port: PortKey,
+        _: Option<isize>,
+    ) -> Fut<Result<()>> {
+        reach::rules(self, id, &asked, reach::Wish::Close(port))
     }
 
     fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>> {
-        ready(self.checked_rights(&folder, what))
+        let checked = self.checked_rights(&folder, what);
+        past(self.check_gate(), checked)
     }
 
     fn allow_folder(&self, folder: PathBuf, what: Use, _: Option<isize>) -> Fut<Result<()>> {
         self.prompted(folder, what)
     }
 
-    fn check_backup_folder(&self, _: &str) -> Fut<Result<()>> {
-        ready(self.refused_for_rights().map_or(Ok(()), Err))
+    fn check_backup_folder(&self, id: &str) -> Fut<Result<()>> {
+        let listed = self.lock().servers.iter().any(|one| one.config.id == id);
+        let checked = match listed {
+            true => self.refused_for_rights().map_or(Ok(()), Err),
+            // As the core: there is no folder of a server that is not there.
+            false => Err(Error::UnknownServer(id.to_string())),
+        };
+        past(self.check_gate(), checked)
     }
 
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>> {
-        self.call(Call::BackUpAgain(id.to_string(), job));
-        if let Some(refused) = self.refused_for_rights() {
-            return ready(Err(refused));
-        }
-        self.backed(id, |overview, number| {
-            let info = made_up(number, Cause::OnStop, String::new());
-            overview.auto.backups.insert(0, info.clone());
-            Auto::Made(info)
-        })
+    fn take_backup_cause(&self, job: u64) -> Option<Cause> {
+        self.lock().rights.causes.remove(&job)
     }
 
     fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
@@ -3542,7 +3601,9 @@ impl Backend for DemoBackend {
     }
 
     fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
-        ready(Ok(self.worlds_of(id)))
+        let worlds = Ok(self.worlds_of(id));
+        let gate = self.lock().held_worlds.back().map(watch::Sender::subscribe);
+        past(gate, worlds)
     }
 
     fn world_size(&self, id: &str, world: World, _: CancellationToken) -> Fut<Result<u64>> {
@@ -3602,7 +3663,8 @@ impl Backend for DemoBackend {
 
     fn back_up_auto(&self, id: &str, cause: Cause) -> Fut<Result<Auto>> {
         self.call(Call::BackUpAuto(id.to_string(), cause.clone()));
-        if let Some(refused) = self.refused_for_rights() {
+        let failed = self.lock().rights.auto_backup_fails.take();
+        if let Some(refused) = failed.or_else(|| self.refused_for_rights()) {
             return ready(Err(refused));
         }
         self.backed(id, |overview, number| {
@@ -3705,7 +3767,10 @@ impl Backend for DemoBackend {
             plan.clone(),
             take_along,
         ));
-        if let Some(refused) = self.refused_for_rights() {
+        // As the core: only a folder that is chosen is asked about.
+        if plan.dir.is_some()
+            && let Some(refused) = self.refused_for_rights()
+        {
             return self.held(ready(Err(refused)));
         }
         let mut inner = self.lock();

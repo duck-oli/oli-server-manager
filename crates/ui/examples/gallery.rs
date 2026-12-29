@@ -5,12 +5,13 @@ use gpui_kit::{
     Styled as _, Window, div, prelude::FluentBuilder as _, px, size,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, CurveMark, Dot, IconName, InputState, RingState, Scale, SliderState, Surface,
-    TabItem, WARN_AT, WindowButtons, assets, breadcrumb, button, card,
+    Badge, BtnStyle, CurveMark, Dot, IconName, InputState, RingState, Scale, SideItem, SideMark,
+    SideRow, SliderState, Surface, TabItem, WARN_AT, WindowButtons, assets, breadcrumb, button,
+    card,
     controls::label,
     icon_button, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring,
-    radio_rows, segmented, select, slider, split_bar, status_dot, switch, tabs, text_input,
-    title_bar, toast,
+    radio_rows, segmented, select, side_list, slider, split_bar, status_dot, switch, tabs,
+    text_input, title_bar, toast,
     tokens::{StyledText as _, color, radius, size as sizes, text},
     usage_curve, window_options,
 };
@@ -20,6 +21,7 @@ struct Gallery {
     page: usize,
     usage: usize,
     tab: usize,
+    section: usize,
     close: usize,
     whitelist: bool,
     difficulty: usize,
@@ -45,6 +47,7 @@ impl Gallery {
             page: 0,
             usage: 0,
             tab: 1,
+            section: 0,
             close: 0,
             whitelist: true,
             difficulty: 1,
@@ -531,6 +534,42 @@ impl Gallery {
     }
 }
 
+impl Gallery {
+    /// The list at the left of the settings pages, with a heading and both marks.
+    fn sections(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let item = |title: &'static str| SideRow::Item(SideItem::new(title));
+        let rows = [
+            item("자주 쓰는 것"),
+            item("서버 실행"),
+            SideRow::Item(SideItem::new("접속과 보안").marked(Some(SideMark::Wrong))),
+            item("월드"),
+            item("몹과 플레이"),
+            item("성능"),
+            SideRow::Item(SideItem::new("고급").marked(Some(SideMark::News))),
+            SideRow::Heading("서버 파일".into()),
+            SideRow::Item(SideItem::new("Paper 전체").tooltip("config/paper-global.yml")),
+            SideRow::Item(SideItem::new("Bukkit").tooltip("bukkit.yml")),
+        ];
+        let this = cx.entity();
+        div()
+            .w(sizes::SIDE_WIDTH)
+            .h_full()
+            .pb(sizes::PAGE_PAD_BOTTOM)
+            .flex()
+            .flex_col()
+            .child(
+                side_list("sections", &rows, self.section)
+                    .name("설정 분류")
+                    .on_select(move |ix, _, cx| {
+                        this.update(cx, |this, cx| {
+                            this.section = ix;
+                            cx.notify();
+                        })
+                    }),
+            )
+    }
+}
+
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let files = [
@@ -587,9 +626,15 @@ impl Render for Gallery {
                                         ),
                                     ),
                             )
-                            // "성능" in the menu.
+                            // "성능" and "설정" in the menu.
                             .child(if self.page == 1 {
                                 self.curves(cx).into_any_element()
+                            } else if self.page == 3 {
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.sections(cx))
+                                    .into_any_element()
                             } else {
                                 div()
                                     .flex()

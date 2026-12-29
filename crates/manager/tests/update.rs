@@ -15,10 +15,10 @@ use mcsm_core::{
     schedule::Running,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page, Update,
+    AppModel, Desktop, Notification, Page, Part, Update,
     demo::{Call, DemoBackend},
     open_main_window,
-    update::Origin,
+    update::{Origin, has_come_up},
 };
 
 const OAK: &str = "oak";
@@ -82,6 +82,15 @@ impl Run {
             .unwrap();
         cx.run_until_parked();
         result
+    }
+
+    /// Chooses the part of the app's settings that is about the versions.
+    fn about(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let model = &self.model;
+            model.update(cx, |model, cx| model.show_part(Part::About, cx));
+        });
+        cx.run_until_parked();
     }
 
     fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
@@ -162,6 +171,7 @@ fn without_a_new_version_nothing_is_said(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::new());
     assert!(run.has(cx, "구동기 설정"));
     run.click(cx, "구동기 설정");
+    run.about(cx);
     assert!(run.has(cx, "가장 새 버전입니다"));
     // One comes out while the app runs.
     run.backend.set_update(Some(NEW));
@@ -177,6 +187,7 @@ fn only_the_user_is_told_that_looking_did_not_work(cx: &mut TestAppContext) {
     let run = launch(cx, backend);
     assert_eq!(run.state(cx), Update::Unknown);
     run.click(cx, "구동기 설정");
+    run.about(cx);
     run.backend.fail_next_look(Error::Offline);
     run.click(cx, "지금 확인");
     assert!(matches!(run.state(cx), Update::NotFound(_)));
@@ -354,6 +365,38 @@ fn a_version_that_cannot_be_fetched_can_be_tried_again(cx: &mut TestAppContext) 
     assert!(run.left());
 }
 
+/// Windows starts it into the tray, where there may be no window for days.
+#[gpui_kit::test]
+fn a_start_into_the_tray_has_come_up_without_a_window(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let model = cx.update(|cx| {
+        let backend = Rc::new(DemoBackend::new());
+        let model = AppModel::launch(backend, Rc::new(Ended::default()), cx);
+        model.update(cx, |model, cx| model.started_hidden(cx));
+        model
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| assert!(has_come_up(model.read(cx))));
+}
+
+/// Without an icon to come back with, a start into the tray opens a window after
+/// all: until that is there, nothing has come up.
+#[gpui_kit::test]
+fn a_start_that_got_no_icon_has_come_up_only_with_its_window(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let model = cx.update(|cx| {
+        let backend = Rc::new(DemoBackend::new());
+        AppModel::launch(backend, Rc::new(Ended::default()), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert!(!has_come_up(model.read(cx))));
+
+    cx.update(|cx| open_main_window(&model, cx));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(has_come_up(model.read(cx))));
+}
+
 #[gpui_kit::test]
 fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::new());
@@ -366,6 +409,7 @@ fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
     };
     tell(cx, Origin::Updated(1));
     run.click(cx, "구동기 설정");
+    run.about(cx);
     assert!(run.has(cx, "새 버전으로 바꿨습니다. 가장 새 버전입니다"));
     tell(cx, Origin::Failed);
     assert!(run.has(cx, "업데이트하지 못했습니다"));

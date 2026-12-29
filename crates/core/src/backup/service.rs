@@ -256,9 +256,10 @@ impl Backups {
     }
 
     /// Why the automatic backup was to be made that failed as the job `job`, so
-    /// that it can be made anew for the same: `None` if that job was none.
-    pub fn cause_of(&self, job: u64) -> Option<Cause> {
-        locked(&self.board.causes).get(&job).cloned()
+    /// that it can be made anew for the same: `None` if that job was none. It is
+    /// given once, to whoever tells of the failure.
+    pub fn take_cause(&self, job: u64) -> Option<Cause> {
+        locked(&self.board.causes).remove(&job)
     }
 
     /// Asks a job to stop. It counts as active until it has cleaned up.
@@ -1273,7 +1274,7 @@ impl Backups {
         rights::check(&self.ctx.paths, dir, Use::Backups)?;
         let mut folders = NewFolders::default();
         folders
-            .make_chosen(&self.ctx.paths, dir)
+            .make_chosen(&self.ctx.paths, dir, Use::Backups)
             .map_err(|error| match error.kind() {
                 ErrorKind::StorageFull => Error::DiskFull { need: None },
                 ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),
@@ -2117,8 +2118,8 @@ struct Board {
     last_id: AtomicU64,
     /// Those no one has asked for yet.
     failed: Mutex<Vec<BackupJob>>,
-    /// Why each automatic backup that failed was made, by its job: see
-    /// [`Backups::cause_of`].
+    /// Why each automatic backup that failed was made, by its job, until it is
+    /// taken: see [`Backups::take_cause`].
     causes: Mutex<HashMap<u64, Cause>>,
 }
 
@@ -2603,9 +2604,11 @@ pub(crate) mod tests {
             "{:?}",
             job.state
         );
-        // It can be made anew for the cause it had.
-        assert_eq!(backups.cause_of(job.id), Some(Cause::OnStop));
-        assert_eq!(backups.cause_of(job.id + 1), None);
+        // It can be made anew for the cause it had, which goes with whoever
+        // takes it.
+        assert_eq!(backups.take_cause(job.id + 1), None);
+        assert_eq!(backups.take_cause(job.id), Some(Cause::OnStop));
+        assert_eq!(backups.take_cause(job.id), None);
     }
 
     #[tokio::test]
@@ -2633,7 +2636,7 @@ pub(crate) mod tests {
                 panic!("{failed:?}");
             };
             assert_eq!(job.work, Work::Auto);
-            assert_eq!(backups.cause_of(job.id), Some(cause));
+            assert_eq!(backups.take_cause(job.id), Some(cause));
             assert!(
                 matches!(&job.state, JobState::Failed(error) if needs(error)),
                 "{:?}",
@@ -2672,5 +2675,37 @@ pub(crate) mod tests {
         assert!(backups.ask_ahead("a").await.is_err());
         backups.check_before_stop("a", Cause::OnStop).await.unwrap();
         assert!(backups.take_failed().is_empty());
+    }
+
+    #[test]
+    fn backups_in_a_folder_all_may_change_are_only_read_by_others() {
+        use crate::install::private::tests::{
+            access_of, folder_for_all, others_only_read, took_over_reading,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let backups = one_server_with(paths);
+        let theirs = dir.path().join("games");
+        folder_for_all(&theirs);
+        let before = access_of(&theirs);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = theirs.clone();
+        backups.ctx.store.save_settings(&settings).unwrap();
+
+        // The folder they go to unless the user chooses, and one that is chosen.
+        let first = backups.first_home("a").unwrap().dir().to_path_buf();
+        let chosen = theirs.join("chosen");
+        let made = |server: &Server| backups.make_home(server, &chosen);
+        let mut other = backups.ctx.store.with_server("a", made).unwrap();
+        other.make_folder(&theirs.join(r"chosen\manual")).unwrap();
+
+        for folder in [&first, first.parent().unwrap(), &theirs.join("chosen")] {
+            assert!(others_only_read(folder), "{}", access_of(folder));
+        }
+        for inside in [first.join(RECORD), theirs.join(r"chosen\manual")] {
+            assert!(took_over_reading(&inside), "{}", access_of(&inside));
+        }
+        assert_eq!(access_of(&theirs), before);
     }
 }

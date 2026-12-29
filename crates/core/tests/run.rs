@@ -27,8 +27,8 @@ use mcsm_core::paths::Paths;
 use mcsm_core::places::{self, Kind};
 use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
-    Supervisor, command_line, split_args,
+    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, RunsWith, StartError,
+    Step, Supervisor, command_line, split_args,
 };
 use mcsm_core::store::{Listed, Pace, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -978,6 +978,27 @@ async fn a_server_that_does_not_know_the_slash_can_still_be_stopped() {
     assert_eq!(world.now("a"), RunState::Stopped);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_runs_with_the_program_of_its_process_and_a_prepared_one_with_any() {
+    let (world, gate) = World::held_at(Step::Preparing).await;
+    world.add("a", "");
+    let Some(Listed::Ok(server)) = world.ctx.store.servers().first().cloned() else {
+        panic!("there is one");
+    };
+    let supervisor = world.supervisor.clone();
+    assert_eq!(supervisor.runs_with(&server), RunsWith::Nothing);
+    let starting = tokio::spawn(async move { supervisor.start("a", false).await });
+    gate.wait();
+    assert_eq!(world.supervisor.runs_with(&server), RunsWith::Unsure);
+    gate.open();
+    starting.await.unwrap().unwrap();
+    let RunsWith::Program(java) = world.supervisor.runs_with(&server) else {
+        panic!("it runs");
+    };
+    assert!(java.is_file(), "{java:?}");
+    world.supervisor.kill("a").unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_finds_a_start_that_has_just_begun() {
     for how in ["stop", "stop_all", "kill"] {
@@ -1263,6 +1284,50 @@ async fn restart_waits_for_exit() {
     assert_eq!(order, ["start", "end", "start"]);
     assert_eq!(runs[0].1, runs[1].1);
     assert_ne!(runs[0].1, runs[2].1);
+}
+
+#[tokio::test]
+async fn a_restart_stops_only_the_run_it_was_asked_for() {
+    let world = World::new().await;
+    world.add("a", "");
+    let run = || world.supervisor.state("a").borrow().run;
+    let restarting = async |of| world.supervisor.stop_to_restart("a", of, |_| {}).await;
+    let running = |state: &RunState| matches!(state, RunState::Running { .. });
+
+    world.run("a").await;
+    let first = run();
+    world.supervisor.stop("a").await.unwrap();
+    // Somebody stopped it: it stays off.
+    assert_eq!(restarting(first).await, None);
+
+    world.run("a").await;
+    let second = run();
+    // Another run is there by now: it is left alone.
+    assert_eq!(restarting(first).await, None);
+    assert!(running(&world.now("a")));
+    // Its own run is stopped, and was not started in spite of low memory.
+    assert_eq!(restarting(second).await, Some(false));
+    assert!(world.now("a").is_off());
+
+    world.run("a").await;
+    let third = run();
+    world.supervisor.send("a", "exit 3").unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Crashed { .. }))
+        .await;
+    // One that ended by itself is to be started, one before it is not.
+    assert_eq!(restarting(second).await, None);
+    assert_eq!(restarting(third).await, Some(false));
+    // Off when it was asked for, and off still.
+    assert_eq!(restarting(None).await, Some(false));
+    world.run("a").await;
+    assert_eq!(restarting(None).await, None);
+    assert!(running(&world.now("a")));
+
+    let last = run();
+    world.supervisor.kill("a").unwrap();
+    world.until("a", RunState::is_off).await;
+    assert_eq!(restarting(last).await, None);
 }
 
 #[tokio::test]
@@ -1781,6 +1846,41 @@ async fn a_start_that_is_let_go_can_be_made_again() {
     std::fs::write(java.join("java.exe"), fake_server()).unwrap();
     world.run("a").await;
     world.supervisor.stop("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_start_asks_for_java_anew_when_the_one_there_does_not_run() {
+    let world = World::new().await;
+    world.add("a", "");
+    let list = java_exe(&world.paths).with_file_name("../mcsm-files");
+    std::fs::write(list, "lib/gone\n").unwrap();
+
+    // No publisher has it here, so it is started with it all the same.
+    world.run("a").await;
+
+    assert!(!world.http.received_requests().await.unwrap().is_empty());
+    world.supervisor.stop("a").await.unwrap();
+}
+
+/// Why a server ended says nothing of its Java.
+#[tokio::test]
+async fn a_server_that_ended_badly_does_not_have_java_got_anew() {
+    let world = World::new().await;
+    let dir = world.add("a", "--exit-before-ready");
+    world.start("a").await.unwrap();
+    world.until("a", RunState::is_off).await;
+
+    world.start("a").await.unwrap();
+    world.until("a", RunState::is_off).await;
+
+    assert_eq!(
+        runs(&dir)
+            .iter()
+            .filter(|(what, _)| what == "start")
+            .count(),
+        2
+    );
+    assert!(world.http.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

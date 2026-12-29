@@ -22,8 +22,13 @@ const DEEPER: i32 = 27;
 fn temp() -> (TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let real = std::fs::canonicalize(temp.path()).unwrap();
-    let plain = real.to_str().unwrap().trim_start_matches(r"\\?\");
-    (temp, PathBuf::from(plain))
+    let text = real.to_str().unwrap();
+    // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+    let plain = PathBuf::from(
+        text.replacen(r"\\?\UNC\", r"\\", 1)
+            .trim_start_matches(r"\\?\"),
+    );
+    (temp, plain)
 }
 
 /// The SID of the user the tests run as.

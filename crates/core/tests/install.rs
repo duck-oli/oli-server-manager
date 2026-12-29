@@ -1098,6 +1098,55 @@ async fn a_java_of_the_users_own_is_tried_before_any_download() {
     world.assert_nothing_in(&world.paths.servers);
 }
 
+/// The server would be listed and could not be started. The same for a core that
+/// is downloaded and for one that was kept.
+#[tokio::test]
+async fn a_java_of_the_users_own_that_is_too_old_makes_no_server() {
+    let world = World::new().await;
+    let own = world.outside("own.exe");
+    // It says that it is Java 25.
+    std::fs::copy(fake_tool(), &own).unwrap();
+    let mut fake = world.jar().await;
+    let mut req = request("a");
+    req.java = JavaChoice::Custom { path: own };
+    let too_old = |result: Result<Server>| {
+        assert!(
+            matches!(result, Err(Error::JavaTooOld { has: 25, needs: 26 })),
+            "{result:?}"
+        );
+    };
+
+    fake.plan.java_major = 26;
+    let before = world.requests().await;
+    too_old(world.install(&fake, req.clone()).await.0);
+    assert_eq!(world.requests().await, before, "nothing is set up");
+    world.assert_nothing_in(&world.paths.servers);
+
+    fake.plan.java_major = 25;
+    let made = world.install(&fake, request("kept")).await.0.unwrap();
+    fake.plan.java_major = 26;
+    too_old(world.install(&fake, req).await.0);
+    assert_eq!(world.ctx.store.servers(), [Listed::Ok(made)]);
+}
+
+#[tokio::test]
+async fn making_a_server_asks_for_java_anew_when_the_one_there_does_not_run() {
+    let world = World::new().await;
+    let list = world.paths.java.join("mojang-25-jre/mcsm-files");
+    std::fs::write(list, "lib/gone\n").unwrap();
+    let fake = world.jar().await;
+
+    // No publisher has it here.
+    world.install(&fake, request("a")).await.0.ok();
+
+    let asked = world.server.received_requests().await.unwrap();
+    assert!(
+        asked
+            .iter()
+            .any(|request| request.url.path() == "/all.json")
+    );
+}
+
 #[tokio::test]
 async fn spigot_hash_difference_is_a_warning() {
     let world = World::new().await;
@@ -1454,7 +1503,12 @@ async fn a_refused_parent_leaves_no_new_folders() {
 fn deep(root: &Path, length: usize) -> PathBuf {
     let units = |path: &Path| path.as_os_str().encode_wide().count();
     let root = std::fs::canonicalize(root).unwrap();
-    let mut dir = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let text = root.to_str().unwrap();
+    // Of a share too: with only `\\?\` gone it would be a place in the checkout.
+    let mut dir = PathBuf::from(
+        text.replacen(r"\\?\UNC\", r"\\", 1)
+            .trim_start_matches(r"\\?\"),
+    );
     while units(&dir) < length {
         let left = length - units(&dir) - 1;
         // Never one character left over, which a separator alone would take.
@@ -2144,24 +2198,22 @@ async fn a_server_whose_folder_is_away_counts_with_the_usual_port() {
     assert_eq!(port_of(&world.made(&fake, "b").await), "25566");
 }
 
+/// Listed it would keep the usual port, which another server has, and could not
+/// be started beside that one.
 #[tokio::test]
-// Only so that the temporary folder can be removed; on Windows it opens nothing to others.
-#[expect(clippy::permissions_set_readonly_false)]
-async fn a_port_that_cannot_be_written_leaves_the_usual_one() {
+async fn a_port_that_cannot_be_written_ends_the_install() {
     let world = World::new().await;
-    world.made(&world.jar().await, "a").await;
+    let first = world.made(&world.jar().await, "a").await;
     // It leaves an empty list that cannot be changed.
     let orders = b"readonly=server.properties";
     let fake = world.provider("server.jar", orders, Method::RunJar).await;
 
     let (result, _) = world.install(&fake, request("b")).await;
 
-    let server = result.unwrap();
-    let file = server.dir.join("server.properties");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
-    let mut permissions = std::fs::metadata(&file).unwrap().permissions();
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&file, permissions).unwrap();
+    assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+    assert_eq!(names(&world.paths.servers), ["a"]);
+    assert_eq!(world.ctx.store.servers(), [Listed::Ok(first)]);
+    assert!(world.installing().is_empty());
 }
 
 // The cores that are kept

@@ -22,6 +22,17 @@ impl Policy {
         let on = self.profiles.iter().filter(|profile| profile.on);
         on.fold(0, |all, profile| all | profile.bit)
     }
+
+    /// The ports that the app's own rules let in, each once.
+    pub(super) fn ours(&self) -> Vec<PortKey> {
+        let mut ours = Vec::new();
+        for port in self.rules.iter().filter_map(Rule::own_port) {
+            if !ours.contains(&port) {
+                ours.push(port);
+            }
+        }
+        ours
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +139,25 @@ impl Rule {
             (false, _) if self.ports.more => Hit::Maybe,
             (false, _) => Hit::No,
         }
+    }
+
+    /// The port it lets in, if it is on and just as the app puts one in, on whatever
+    /// kinds of network: nobody else's rule, and none that lets in more.
+    pub(super) fn own_port(&self) -> Option<PortKey> {
+        let [(first, last)] = self.ports.ranges[..] else {
+            return None;
+        };
+        let own = self.on
+            && self.ours
+            && !self.blocks
+            && self.app == App::This
+            && first == last
+            && !self.ports.more
+            && self.scope == Scope::Everyone;
+        self.proto.filter(|_| own).map(|proto| PortKey {
+            number: first,
+            proto,
+        })
     }
 
     /// Whether it is one of ours that is off and just what would be put in for this
@@ -353,6 +383,37 @@ pub(super) mod tests {
 
     fn within(rule: Rule, scope: Scope) -> Rule {
         Rule { scope, ..rule }
+    }
+
+    #[test]
+    fn only_a_rule_just_as_the_app_makes_it_counts_as_its_own() {
+        let own = || lets(App::This, "25565");
+        assert_eq!(own().own_port(), Some(GAME));
+        assert_eq!(on(own(), PUBLIC).own_port(), Some(GAME));
+        for other in [
+            Rule { on: false, ..own() },
+            Rule {
+                ours: false,
+                ..own()
+            },
+            Rule {
+                proto: None,
+                ..own()
+            },
+            within(own(), Scope::Some),
+            blocks(App::This, "25565"),
+            lets(App::Any, "25565"),
+            lets(App::Unsure, "25565"),
+            lets(App::Other, "25565"),
+            lets(App::This, "25565-25566"),
+            lets(App::This, "25565,25566"),
+            lets(App::This, "25565,RPC"),
+            lets(App::This, "*"),
+        ] {
+            assert_eq!(other.own_port(), None);
+        }
+        let twice = policy(vec![own(), on(own(), PUBLIC), blocks(App::This, "*")]);
+        assert_eq!(twice.ours(), [GAME]);
     }
 
     const SHUT: Wall = Wall::Blocked { by_rule: false };

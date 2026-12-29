@@ -62,6 +62,11 @@ impl Contents {
             before.chain(gone).map(|sha| sha.hex()).collect()
         };
         let mut memory = lock(&held.memory);
+        // Into the record itself: while that cannot be read nothing is
+        // noted, and what waits to be stays for the next try.
+        if memory.record.is_none() {
+            memory.record = Some(self.load(id)?);
+        }
         let record = self.record(id, &mut memory);
         // In the record already: of this run of the app, where it could not
         // be written, or written before the app ended.

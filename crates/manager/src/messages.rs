@@ -238,6 +238,14 @@ pub fn explain(e: &Error) -> Notice {
             format!("받을 수 있는 Java {major}이(가) 없습니다."),
             "Java 제공처를 바꾸거나 이 PC의 Java를 직접 고르세요.",
         ),
+        // As the form says it of the same Java.
+        Error::JavaTooOld { has, needs } => Notice::new(
+            format!(
+                "Java {has}입니다. 이 버전에는 Java {needs}{} 필요합니다.",
+                subject(needs)
+            ),
+            "Java를 다시 고르세요.",
+        ),
         Error::NotJava(_) => n(
             "고른 파일은 쓸 수 있는 Java가 아닙니다.",
             "java.exe 파일을 다시 고르세요.",
@@ -619,8 +627,13 @@ fn explain_firewall(why: NotAllowed) -> Notice {
             "이 서버의 Java가 있는 곳은 방화벽 규칙에 넣을 수 없습니다.",
             "이 PC의 드라이브에 있고 폴더 이름에 %가 없는 Java로 바꾼 뒤 다시 시도하세요.",
         ),
+        // The page shows it anew and says nothing.
+        NotAllowed::Changed => n(
+            "그동안 서버의 Java나 포트가 바뀌었습니다.",
+            "다시 시도하세요.",
+        ),
         NotAllowed::Failed => n(
-            "Windows 방화벽에 규칙을 넣지 못했습니다.",
+            "Windows 방화벽 규칙을 바꾸지 못했습니다.",
             "잠시 뒤 다시 시도하세요.",
         ),
     }

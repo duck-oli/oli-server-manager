@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use super::*;
-use crate::install::private::tests::{access_of, folder_with, is_as_new, junction};
+use crate::install::private::tests::{
+    access_of, folder_for_all, folder_with, is_as_new, junction, others_only_read,
+};
 use crate::rights::testing::{self, Locked};
 use crate::rights::{Elevation, Never, Use};
 
@@ -496,7 +498,7 @@ fn a_damaged_file_is_told_and_an_unknown_folder_in_it_never_removed() {
     // The installer takes the places the user chooses then.
     let mut wanted = home.spots();
     wanted.java = home.place("d");
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     assert_eq!(home.paths().java, wanted.java.join(JAVA_FOLDER));
     assert!(file.with_extension("damaged-1.json").exists());
 }
@@ -643,7 +645,7 @@ fn what_the_user_has_already_is_not_refused() {
     let present = home.spots();
     assert_eq!(present.servers, home.root.path());
     check(&home.base, &present, &present).unwrap();
-    take(&home.base, &present).unwrap();
+    take(&home.base, None, &present).unwrap();
 }
 
 #[test]
@@ -655,7 +657,7 @@ fn the_installer_hands_over_all_places() {
         java: home.place("자바"),
         cache: home.place("캐시"),
     };
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     let now = home.spots();
     assert_eq!((&now.servers, &now.java), (&wanted.servers, &wanted.java));
     let paths = home.paths();
@@ -666,7 +668,7 @@ fn the_installer_hands_over_all_places() {
     );
     // A second time nothing changes, and a folder that was removed is made anew.
     std::fs::remove_dir(&paths.java).unwrap();
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     let repaired = home.paths();
     assert_eq!(repaired.java, paths.java);
     assert_ne!(repaired.chosen, paths.chosen);
@@ -847,7 +849,7 @@ fn what_0_1_0_chose_stays_where_it_is() {
         assert!(paths.own.contains(&own), "{own:?}");
     }
     // Installed over, with the same places: nothing moves and nothing is written.
-    take(&home.base, &home.spots()).unwrap();
+    take(&home.base, None, &home.spots()).unwrap();
     assert_eq!(std::fs::read(file_of(&home.base.app)).unwrap(), written);
     assert!(is_full(&paths.java) && is_full(&paths.cache));
     assert!(!java.join("java").exists() && !cache.join("cache").exists());
@@ -960,7 +962,7 @@ fn a_java_or_cache_of_someone_else_is_not_taken_over() {
         let why = Refused::Taken(spot);
         assert_eq!(refused(check(&home.base, &home.spots(), &wanted)), why);
         assert_eq!(refused(change(&home.base, kind, &parent)), why);
-        assert_eq!(refused(take(&home.base, &wanted)), why);
+        assert_eq!(refused(take(&home.base, None, &wanted)), why);
         // A file of that name is refused too.
         std::fs::remove_dir_all(&theirs).unwrap();
         std::fs::write(&theirs, "keep").unwrap();
@@ -1028,15 +1030,16 @@ fn installed_again_after_a_removal_the_folders_are_made_anew() {
         java: one.clone(),
         cache: one.clone(),
     };
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     let downloads = Removal {
         downloads: true,
         records: false,
     };
     assert!(remove(&home.base, downloads).unwrap());
-    // The folder was empty then, so the installer's removal took it too.
+    // Both were empty then, so the installer's removal took them too.
+    std::fs::remove_dir(one.join("app")).unwrap();
     std::fs::remove_dir(&one).unwrap();
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     let paths = home.paths();
     paths.present().unwrap();
     assert_eq!(paths.java, one.join("java"));
@@ -1055,7 +1058,7 @@ fn one_folder_holds_all_four_side_by_side() {
         cache: one.clone(),
     };
     assert_eq!(wanted, all);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     let paths = home.paths();
     assert_eq!(paths.java, one.join("java"));
     assert_eq!(paths.cache, one.join("cache").join("cache"));
@@ -1239,7 +1242,7 @@ fn a_move_that_can_be_settled_only_later_is_not_taken_back() {
             wanted.cache = home.place("cache");
         }
         // The drive is back after the first look at the journal.
-        let _ = take_with(&home.base, &wanted, || {
+        let _ = take_with(&home.base, None, &wanted, || {
             std::fs::rename(&aside, &to).unwrap();
         });
         assert_eq!(home.paths().java, to, "{servers} {cache}");
@@ -1254,7 +1257,7 @@ fn while_a_move_is_still_open_no_wish_is_taken() {
     let before = std::fs::read(file_of(&home.base.app)).unwrap();
     let mut wanted = as_it_is();
     wanted.servers = home.place("servers");
-    let result = take(&home.base, &wanted);
+    let result = take(&home.base, None, &wanted);
     assert!(
         matches!(result, Err(Error::PlaceAway(Kind::Java))),
         "{result:?}"
@@ -1262,7 +1265,7 @@ fn while_a_move_is_still_open_no_wish_is_taken() {
     assert!(!home.base.state.join(SETTINGS_FILE).exists());
     assert_eq!(std::fs::read(file_of(&home.base.app)).unwrap(), before);
     // Without one setup goes on.
-    take(&home.base, &as_it_is()).unwrap();
+    take(&home.base, None, &as_it_is()).unwrap();
 }
 
 #[test]
@@ -1300,7 +1303,7 @@ fn installed_again(home: &Home, others: bool) -> Result<()> {
         wanted.java = home.place("new java");
         wanted.cache = home.place("new cache");
     }
-    take(&home.base, &wanted)?;
+    take(&home.base, None, &wanted)?;
     home.paths().present()
 }
 
@@ -1725,10 +1728,10 @@ fn a_chosen_folder_that_went_is_made_again_for_this_user_alone() {
         java: parent.clone(),
         ..home.spots()
     };
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     std::fs::remove_dir_all(&parent).unwrap();
 
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
 
     assert!(is_as_new(&parent), "{}", access_of(&parent));
 }
@@ -1829,7 +1832,7 @@ fn the_one_folder_that_is_given_takes_every_place_also_a_second_time() {
 
     setup_check(&home, &one).unwrap();
     let (_, wanted) = setup_of(&home, &one);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     let paths = home.paths();
     paths.present().unwrap();
     assert_eq!(paths.java, one.join("java"));
@@ -1842,7 +1845,7 @@ fn the_one_folder_that_is_given_takes_every_place_also_a_second_time() {
     lay_program(&one);
     std::fs::create_dir(one.join("servers")).unwrap();
     setup_check(&home, &one).unwrap();
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
 
     // And where the app is asked to keep Java there again, after it was elsewhere.
     change(&home.base, Kind::Java, &home.place("java")).unwrap();
@@ -1868,7 +1871,7 @@ fn what_stays_after_a_removal_does_not_keep_the_app_from_coming_back() {
 
     setup_check(&home, &one).unwrap();
     let (_, wanted) = setup_of(&home, &one);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     assert!(one.join("servers").join("oak").join("world").is_dir());
 }
 
@@ -1908,6 +1911,41 @@ fn a_folder_of_another_program_is_not_taken_for_the_one_folder() {
             "{}: {told:?}",
             one.display()
         );
+    }
+}
+
+/// Setup without windows shows no page that checks before: what writes checks the
+/// same, also of the program.
+#[test]
+fn a_fresh_setup_that_only_writes_refuses_what_the_page_refuses() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let programs = drive.join("Program Files");
+    let elsewhere = home.place("data").join("new");
+    // All of it can be written to, as by an administrator.
+    for one in [
+        programs.join("Other").join("oli"),
+        programs.join("Other"),
+        drive.join(r"ProgramData\oli"),
+    ] {
+        let (present, mut wanted) = setup_of(&home, &one);
+        // Only the program is to go there.
+        wanted.servers = elsewhere.join("servers");
+        wanted.java.clone_from(&elsewhere);
+        wanted.cache.clone_from(&elsewhere);
+        let page = refused(check(&home.base, &present, &wanted));
+        assert_eq!(page, Refused::Locked(Spot::Program));
+        assert_eq!(refused(take(&home.base, None, &wanted)), page);
+        // Nothing was made or written by that.
+        assert!(!one.join("app").exists() && !elsewhere.exists());
+
+        // An installation that is there already is not refused for where it is.
+        let before = wanted.program.as_deref();
+        take(&home.base, before, &wanted).unwrap();
+        change(&home.base, Kind::Java, &home.base.app).unwrap();
+        change(&home.base, Kind::Cache, &home.base.app).unwrap();
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+        std::fs::remove_file(home.base.state.join("settings.json")).unwrap();
     }
 }
 
@@ -1958,9 +1996,84 @@ fn a_new_one_folder_right_below_a_drive_is_for_this_user_alone() {
     wanted.cache.clone_from(&elsewhere);
 
     check(&home.base, &present, &wanted).unwrap();
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
 
     assert!(is_as_new(&one), "{}", access_of(&one));
+}
+
+#[test]
+fn others_may_only_read_the_folder_of_the_program_wherever_it_is_made() {
+    let home = Home::new();
+    let theirs = home.place("games");
+    // There already, and new, as the installer adds the name of the app.
+    let there = theirs.join("there");
+    folder_for_all(&there);
+    let before = access_of(&there);
+    let above = theirs.join("above");
+    folder_for_all(&above);
+    for one in [there.clone(), above.join("oli")] {
+        let (_, wanted) = setup_of(&home, &one);
+        take(&home.base, None, &wanted).unwrap();
+        let app = one.join("app");
+        assert!(others_only_read(&app), "{}", access_of(&app));
+        // Over what is there nothing is changed, and it is no hindrance.
+        take(&home.base, None, &wanted).unwrap();
+        assert!(others_only_read(&app), "{}", access_of(&app));
+    }
+    assert_eq!(access_of(&there), before);
+    assert!(others_only_read(&above.join("oli")));
+}
+
+#[test]
+fn an_empty_folder_for_the_program_is_made_anew_before_the_program_is_laid_into_it() {
+    let mut home = Home::new();
+    home.base.alone = true;
+    let one = home.place("games").join("oli");
+    folder_for_all(&one);
+    let app = one.join("app");
+    let (_, wanted) = setup_of(&home, &one);
+
+    // Somebody was there first.
+    folder_for_all(&app);
+    take(&home.base, None, &wanted).unwrap();
+    assert!(others_only_read(&app), "{}", access_of(&app));
+
+    // As a link to where they can change it. What it leads to stays.
+    std::fs::remove_dir(&app).unwrap();
+    let elsewhere = home.place("elsewhere");
+    junction(&app, &elsewhere);
+    take(&home.base, None, &wanted).unwrap();
+    assert!(others_only_read(&app), "{}", access_of(&app));
+    assert!(elsewhere.is_dir());
+
+    // An installation that is there stays as it is.
+    std::fs::remove_dir(&app).unwrap();
+    folder_for_all(&app);
+    lay_program(&one);
+    let before = access_of(&app);
+    take(&home.base, None, &wanted).unwrap();
+    assert_eq!(access_of(&app), before);
+}
+
+#[test]
+fn nothing_is_installed_into_a_folder_another_account_made() {
+    let mut home = Home::new();
+    let one = home.place("oli");
+    let (present, wanted) = setup_of(&home, &one);
+    std::fs::create_dir(one.join("app")).unwrap();
+    std::fs::write(one.join("app").join("theirs.dll"), "theirs").unwrap();
+    for theirs in [one.clone(), one.join("app")] {
+        home.base.of_another = Some(theirs);
+        for told in [
+            check(&home.base, &present, &wanted),
+            take(&home.base, None, &wanted),
+        ] {
+            assert_eq!(refused(told), Refused::Locked(Spot::Program));
+        }
+    }
+    // Over an installation nobody is asked whose it is.
+    lay_program(&one);
+    check(&home.base, &present, &wanted).unwrap();
 }
 
 /// What the run with rights leaves the user with is enough for what comes after:
@@ -2002,7 +2115,7 @@ fn installed_again_after_a_removal_the_one_folder_takes_rights_again() {
     let drive = a_pc(&mut home);
     let one = drive.join("Program Files").join("oli");
     let (_, wanted) = setup_of(&home, &one);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     let downloads = Removal {
         downloads: true,
         records: false,
@@ -2159,7 +2272,7 @@ fn setup_with_administrator_rights_has_a_new_folder_among_the_programs_given() {
     testing::give(&drive, &one);
     setup_check(&home, &one).unwrap();
     let (_, wanted) = setup_of(&home, &one);
-    take(&home.base, &wanted).unwrap();
+    take(&home.base, None, &wanted).unwrap();
     // Theirs by name, whoever makes them.
     assert!(is_as_new(&one.join("java")));
     assert!(is_as_new(&one.join("cache")));

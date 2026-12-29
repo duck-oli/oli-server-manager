@@ -60,6 +60,36 @@ impl Contents {
         self.apply_what_waits(backups, id).await
     }
 
+    /// What the next start takes rights for, asked before a server that is on
+    /// is stopped to be started again: the backup that is made before what
+    /// waits is done. Fails only for lack of rights, with nothing begun and
+    /// nothing written; what else is wrong the start tells.
+    pub async fn ask_before_start(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+    ) -> Result<()> {
+        let held = self.held(id);
+        let next = {
+            let _changing = held.changing.lock().await;
+            let (of, kept) = (id.to_string(), held.clone());
+            self.blocking(move |contents| contents.read_next_anew(&of, &kept))
+                .await
+        };
+        // Done, and only to be noted, or nothing at all: no backup for that.
+        let moves = next
+            .ok()
+            .flatten()
+            .is_some_and(|next| !next.steps.is_empty() && next.noting.is_none());
+        if !moves || !self.backs_up(backups, id).await.unwrap_or(false) {
+            return Ok(());
+        }
+        match backups.ask_ahead(id).await {
+            Err(error @ (Error::NeedsRights { .. } | Error::NoRights(_))) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether an exchange of the contents of the server was left open in
     /// its folder. This reads the disk.
     async fn is_left_open(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> bool {

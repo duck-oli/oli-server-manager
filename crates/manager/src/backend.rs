@@ -67,10 +67,11 @@ use mcsm_core::{
     provider::{Build, GameVersion},
     reach::{
         self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
-        OwnPort, Port, PortKey, ServerSays, Started, Wall, firewall,
+        OwnPort, Port, PortKey, ServerSays, Started, Wall,
+        firewall::{self, Asked},
     },
     rights::{self, Need, Use},
-    run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
+    run::{ConsoleLine, Orphan, RunSnapshot, RunState, RunsWith, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
@@ -336,6 +337,9 @@ pub enum Changed {
     /// The server did not take it. `said` are the first lines its console had,
     /// and none where nothing was sent to it.
     NotTaken { said: Vec<String>, sent: bool },
+    /// The server did not take a name it has never had. It can be added while
+    /// the server is off.
+    NewName,
 }
 
 /// What the page of the connection shows of a server, read anew each time.
@@ -353,10 +357,17 @@ pub struct Connection {
     /// The addresses of this PC at home and of its router.
     pub lan: Option<Ipv4Addr>,
     pub gateway: Option<Ipv4Addr>,
-    /// Whether there is a Java of this server that the firewall can be told of.
-    pub java: bool,
+    /// What the firewall can be asked for: the Java of this server, if there is one,
+    /// and the ports that are to be open.
+    pub asked: Option<Asked>,
     /// What the firewall does, where the page asks: `None` otherwise.
     pub wall: Option<Wall>,
+    /// The ports that the user does not want open or took out of the list, and that
+    /// a rule of the app's own still lets in. None that another server needs.
+    pub left_open: Vec<PortKey>,
+    /// Those of them that a server with this Java listens at now: they cannot be
+    /// closed before it is off.
+    pub left_in_use: Vec<PortKey>,
 }
 
 /// What the start of a server found that the user is to be told of its address.
@@ -393,11 +404,26 @@ pub trait Backend: 'static {
     fn note_check(&self, id: &str, found: FoundOutside) -> Fut<Result<()>>;
     fn change_connection(&self, id: &str, change: ConnectionChange) -> Fut<Result<()>>;
     /// Lets the server's Java through the firewall of Windows, which asks the
-    /// user, in front of the window `owner`.
+    /// user, in front of the window `owner`. The app's own rules for this Java that
+    /// no server needs any more go with it.
+    ///
+    /// `asked` is what the user saw. If the server has another Java or other ports
+    /// by now, it is [`NotAllowed::Changed`] and Windows is not asked.
     fn allow_in_firewall(
         &self,
         id: &str,
+        asked: Asked,
         over_block: bool,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>>;
+    /// Takes away the app's own rule for one of [`Connection::left_open`], as above.
+    /// It is [`NotAllowed::Changed`] too if a server needs the port by now or listens
+    /// there.
+    fn close_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        port: PortKey,
         owner: Option<isize>,
     ) -> Fut<Result<()>>;
     /// What the starts of servers found of their addresses, from now on.
@@ -411,9 +437,9 @@ pub trait Backend: 'static {
     /// [`Self::check_folder_rights`] for the folder that the next backup of a
     /// server is made in, if there is none yet. Makes nothing.
     fn check_backup_folder(&self, id: &str) -> Fut<Result<()>>;
-    /// Makes anew the automatic backup that failed as the job `job`, for the
-    /// cause that one had.
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>>;
+    /// Why the automatic backup was to be made that failed as the job `job`.
+    /// It is given once. Never waits.
+    fn take_backup_cause(&self, job: u64) -> Option<Cause>;
     /// The ports of a server that is off which something else has: asked before
     /// it is started by hand. Nothing where it cannot be told.
     fn ports_held(&self, id: &str) -> Fut<Vec<Held>>;
@@ -430,6 +456,9 @@ pub trait Backend: 'static {
     fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>>;
     /// Whom a name stands for on the server.
     fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>>;
+    /// Whom the name of `who`, a row of the players, stands for now: see
+    /// [`Names::anew`].
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>>;
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
@@ -442,7 +471,10 @@ pub trait Backend: 'static {
     fn recount(&self, id: &str);
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>>;
+    /// Stops the run `run` of a server, `None` for one that is off, and starts
+    /// it. `Error::Cancelled` if another run is there by then, or that one was
+    /// told to stop by someone else: it is left alone.
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>>;
     /// Writes the user's own yes to the EULA into the server's `eula.txt` and
     /// starts it.
     fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
@@ -879,6 +911,77 @@ fn java_of(ctx: &CoreCtx, config: &ServerConfig) -> Option<PathBuf> {
     found.map(|java| java.exe)
 }
 
+/// Those of `ours`, the ports that rules of the app let the Java of `asked` be
+/// reached at, that no server in the list needs any more. None, if that cannot be
+/// told of every server.
+fn needless(
+    ctx: &CoreCtx,
+    supervisor: &Supervisor,
+    asked: &Asked,
+    ours: &[PortKey],
+) -> Vec<PortKey> {
+    let mut left = ours.to_vec();
+    left.retain(|port| !asked.ports().contains(port));
+    if left.is_empty() {
+        return left;
+    }
+    for listed in ctx.store.servers() {
+        let Listed::Ok(server) = listed else {
+            return Vec::new();
+        };
+        let Some(java) = java_of(ctx, &server.config) else {
+            continue;
+        };
+        let Ok(kept) = ctx.reach.read(&server.config.id) else {
+            return Vec::new();
+        };
+        // As it listens now, and as it will after its next start.
+        let mut ports = ports_of(&server, &kept, supervisor);
+        ports.extend(reach::ports(&server.dir, &kept));
+        let needs = Asked::of(&java, &ports);
+        if needs.is_same_java(asked) {
+            left.retain(|port| !needs.ports().contains(port));
+        }
+    }
+    left
+}
+
+/// The same, for a run that is not about these ports: none, as long as a server runs
+/// with this Java, or may, or is being prepared for its start. It can listen where its
+/// files do not say so any more.
+fn needless_at_rest(
+    ctx: &CoreCtx,
+    supervisor: &Supervisor,
+    asked: &Asked,
+    ours: &[PortKey],
+) -> Vec<PortKey> {
+    let mut left = needless(ctx, supervisor, asked, ours);
+    let busy = ctx.store.servers().iter().any(|listed| match listed {
+        Listed::Ok(server) => match supervisor.runs_with(server) {
+            RunsWith::Nothing => false,
+            RunsWith::Program(java) => asked.is_program(&java),
+            RunsWith::Unsure => true,
+        },
+        _ => true,
+    });
+    if busy {
+        return Vec::new();
+    }
+    // Such as one that a server started and left behind.
+    left.retain(|port| !asked.listens_at(*port));
+    left
+}
+
+/// What the firewall can be asked for now, if it is still about the Java of `seen`.
+fn asked_now(ctx: &CoreCtx, supervisor: &Supervisor, id: &str, seen: &Asked) -> Result<Asked> {
+    let server = server_of(&ctx.store, id)?;
+    let ports = ports_of(&server, &ctx.reach.get(id), supervisor);
+    let asked = java_of(ctx, &server.config).map(|java| Asked::of(&java, &ports));
+    asked
+        .filter(|asked| asked.is_same_java(seen))
+        .ok_or(Error::Firewall(NotAllowed::Changed))
+}
+
 /// Reads what is shown of a connection. Files and Windows are asked: not for
 /// the thread that draws.
 fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Connection> {
@@ -897,16 +1000,30 @@ fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Con
     let looks = kept
         .checked(server_port)
         .is_some_and(|checked| checked.java != Answer::Open);
-    let java = java_of(ctx, &server.config);
-    let wall = java.as_deref().filter(|_| looks);
-    let wall = wall.map(|java| firewall::look(java, &ports));
+    let left = !kept.closed().is_empty() || !kept.taken_out().is_empty();
+    let asked = java_of(ctx, &server.config).map(|java| Asked::of(&java, &ports));
+    let look = asked.as_ref().filter(|_| looks || left);
+    let look = look.map(|asked| (asked, firewall::look(asked)));
+    let mut left_open = look.as_ref().map_or_else(Vec::new, |(asked, look)| {
+        needless(ctx, supervisor, asked, &look.ours)
+    });
+    // Of others, this page has nothing to say.
+    left_open.retain(|key| {
+        let is_it = |port: &Port| (port.number, port.proto) == (key.number, key.proto);
+        ports.iter().any(is_it) || kept.taken_out().contains(key)
+    });
+    let mut left_in_use = left_open.clone();
+    left_in_use.retain(|key| asked.as_ref().is_some_and(|asked| asked.listens_at(*key)));
+    let wall = look.filter(|_| looks).map(|(_, look)| look.wall);
     Ok(Connection {
         says: ServerSays::of(&server.dir),
         bedrock: reach::bedrock_ping(&server.dir),
         lan: lan_ip(),
         gateway: reach::gateway(),
-        java: java.is_some(),
+        asked,
         wall,
+        left_open,
+        left_in_use,
         taken,
         ports,
         kept,
@@ -992,8 +1109,8 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let server_port = ports.first().map_or(25565, |port| port.number);
     let says = ServerSays::of(&server.dir);
     let java = java_of(ctx, &server.config);
-    let blocked =
-        java.is_some_and(|java| matches!(firewall::look(&java, &ports), Wall::Blocked { .. }));
+    let wall = java.map(|java| firewall::look(&Asked::of(&java, &ports)).wall);
+    let blocked = matches!(wall, Some(Wall::Blocked { .. }));
     Ok(Asks {
         shut_here: says.only_here || blocked,
         port: kept.asked_port(server_port),
@@ -1200,6 +1317,7 @@ fn changed(told: live::Told) -> Changed {
     match told {
         live::Told::Done(back) => Changed::Done(way_back(back, true)),
         live::Told::NotTaken { said, sent } => Changed::NotTaken { said, sent },
+        live::Told::NewName => Changed::NewName,
     }
 }
 
@@ -1528,6 +1646,7 @@ impl Backend for CoreBackend {
             backups_limit_gb: None,
             asked_outside: false,
             look_at_address: true,
+            keep_awake: true,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
@@ -1600,17 +1719,37 @@ impl Backend for CoreBackend {
     fn allow_in_firewall(
         &self,
         id: &str,
+        asked: Asked,
         over_block: bool,
         owner: Option<isize>,
     ) -> Fut<Result<()>> {
         let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
         let id = id.to_string();
         result(&self.runtime, move || {
-            let server = server_of(&ctx.store, &id)?;
-            let java = java_of(&ctx, &server.config).ok_or(Error::Firewall(NotAllowed::Failed))?;
-            let kept = ctx.reach.get(&id);
-            let ports = ports_of(&server, &kept, &supervisor);
-            firewall::allow(&java, &ports, over_block, owner)
+            if asked_now(&ctx, &supervisor, &id, &asked)? != asked {
+                return Err(Error::Firewall(NotAllowed::Changed));
+            }
+            let needless = |ours: &[PortKey]| needless_at_rest(&ctx, &supervisor, &asked, ours);
+            firewall::allow(&asked, needless, over_block, owner)
+        })
+    }
+
+    fn close_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        port: PortKey,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            let now = asked_now(&ctx, &supervisor, &id, &asked)?;
+            let needed = needless(&ctx, &supervisor, &now, &[port]).is_empty();
+            if needed || now.listens_at(port) {
+                return Err(Error::Firewall(NotAllowed::Changed));
+            }
+            firewall::close(&now, port, owner)
         })
     }
 
@@ -1632,11 +1771,8 @@ impl Backend for CoreBackend {
         self.with_backups(move |backups| async move { backups.ask_ahead(&id).await })
     }
 
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>> {
-        // What is made anew for a job of which nothing is known any more is
-        // made as at a stop, which every automatic backup can be told as.
-        let cause = self.joined.backups.cause_of(job).unwrap_or(Cause::OnStop);
-        self.back_up_auto(id, cause)
+    fn take_backup_cause(&self, job: u64) -> Option<Cause> {
+        self.joined.backups.take_cause(job)
     }
 
     fn address_news(&self) -> broadcast::Receiver<AddressNews> {
@@ -1756,6 +1892,18 @@ impl Backend for CoreBackend {
         })
     }
 
+    fn player_anew(&self, id: &str, who: Account) -> Fut<Result<Found>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        let names = Names::new(self.ctx.http.clone());
+        task(&self.runtime, async move {
+            let dir = tokio::task::spawn_blocking(move || {
+                listed_dir(&store, &id).ok_or(Error::UnknownServer(id))
+            });
+            let dir = dir.await.unwrap_or_else(|_| Err(broke_off()))?;
+            names.anew(&dir, &who).await
+        })
+    }
+
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.supervisor.state(id)
     }
@@ -1788,10 +1936,10 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>> {
         let (joined, id) = (self.joined.clone(), id.to_string());
         let of = id.clone();
-        self.start_of(&of, async move { joined.restart(&id).await })
+        self.start_of(&of, async move { joined.restart(&id, run).await })
     }
 
     fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
@@ -2078,7 +2226,10 @@ impl Backend for CoreBackend {
         changes: Vec<Change>,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| config::save(dir, &file, &changes))
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config(&id, &file, &changes)
+        })
     }
 
     fn save_config_raw(
@@ -2089,8 +2240,9 @@ impl Backend for CoreBackend {
         edited: String,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, true, move |dir| {
-            config::save_raw(dir, &file, &original, &edited)
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || {
+            supervisor.save_config_raw(&id, &file, &original, &edited)
         })
     }
 
@@ -2245,7 +2397,6 @@ impl Backend for CoreBackend {
 
     fn clean_leftovers(&self) -> Fut<()> {
         let paths = self.ctx.paths.clone();
-        self.runtime.spawn(clean_after_update());
         let tidied = blocking(
             &self.runtime,
             || (),
@@ -3202,12 +3353,13 @@ impl Drop for Restoring {
     }
 }
 
-/// A restart that goes on. Dropping it ends it, whatever came of it.
-struct Restarting<'a>(&'a Joined, &'a str);
+/// A restart that goes on, with the run it noted as ending to be started again.
+/// Dropping it ends it, whatever came of it.
+struct Restarting<'a>(&'a Joined, &'a str, Option<u64>);
 
 impl Drop for Restarting<'_> {
     fn drop(&mut self) {
-        self.0.stays_off(self.1);
+        self.0.stays_off(self.1, self.2);
     }
 }
 
@@ -3536,15 +3688,32 @@ impl Joined {
         }
     }
 
-    /// Stops a server, if it runs, and starts it. No backup is made in between,
-    /// and too little memory that was accepted is accepted again.
-    async fn restart(&self, id: &str) -> Result<(), StartError> {
+    /// Stops the run `run` of a server and starts it. No backup is made in
+    /// between, and too little memory that was accepted is accepted again.
+    async fn restart(&self, id: &str, run: Option<u64>) -> Result<(), StartError> {
         self.until_ready().await;
         self.takes_starts()?;
-        let ignore_low_memory = self.ends_to_start_again(id);
-        let _restarting = Restarting(self, id);
-        self.supervisor.stop(id).await?;
-        self.start_when_free(id, ignore_low_memory).await
+        // Where what is done on the way takes rights, the server runs on.
+        self.ctx
+            .contents
+            .ask_before_start(&self.backups, id)
+            .await?;
+        // Only once the stop is taken up: a restart that is not has noted
+        // nothing, and leaves what another one noted.
+        let mut _restarting = None;
+        let stopping = |accepted| {
+            self.ended_to_start_again(id, run, accepted);
+            _restarting = Some(Restarting(self, id, run));
+        };
+        let stopped = self.supervisor.stop_to_restart(id, run, stopping);
+        let Some(ignore_low_memory) = stopped.await else {
+            return Err(Error::Cancelled.into());
+        };
+        match self.start_when_free(id, ignore_low_memory).await {
+            // Another run came up meanwhile: it is left alone.
+            Err(StartError::Other(Error::AlreadyRunning(_))) => Err(Error::Cancelled.into()),
+            started => started,
+        }
     }
 
     /// Notes that the run a server has ends to be started again. Gives whether
@@ -3572,12 +3741,14 @@ impl Joined {
     }
 
     /// The restart of a server is over. If it was not started since, it is owed the
-    /// backup at its stop.
-    fn stays_off(&self, id: &str) {
+    /// backup at its stop. `noted`: nothing but the note of this run is seen to.
+    fn stays_off(&self, id: &str, noted: Option<u64>) {
         let last = self.state_of(id).borrow().last_run;
         let owed = {
             let mut restarted = locked(&self.restarted);
-            let ended = restarted.get_mut(id).filter(|one| Some(one.run) == last);
+            let ended = restarted
+                .get_mut(id)
+                .filter(|one| Some(one.run) == last && noted.is_none_or(|noted| one.run == noted));
             let Some(ended) = ended else {
                 return;
             };
@@ -4156,7 +4327,7 @@ impl Hands for Joined {
     }
 
     fn restart_over(&self, id: &str) {
-        self.stays_off(id);
+        self.stays_off(id, None);
     }
 
     async fn ask_before_stop(&self, id: &str, cause: Cause) -> Result<()> {
@@ -4199,21 +4370,6 @@ fn of_windows(source: std::io::Error) -> Error {
     Error::Io {
         path: PathBuf::new(),
         source,
-    }
-}
-
-/// The version before may still wait to hear that this one is up.
-async fn clean_after_update() {
-    let Ok(places) = own_places() else {
-        return;
-    };
-    for _ in 0..10 {
-        let cleaning = places.clone();
-        let clean = tokio::task::spawn_blocking(move || cleaning.clean_old());
-        if clean.await.unwrap_or(true) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -4409,6 +4565,25 @@ mod tests {
             .unwrap();
         let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
         (temp, runtime, backend)
+    }
+
+    /// It may be all there is that works: the one before goes only once the new
+    /// one has come up, which its start alone does not say.
+    #[test]
+    fn the_start_alone_does_not_clean_the_version_before_away() {
+        let (_temp, _runtime, backend) = core();
+        let mut before = std::env::current_exe().unwrap().into_os_string();
+        before.push(".update-old");
+        let before = PathBuf::from(before);
+        std::fs::write(&before, "before").unwrap();
+
+        gpui_kit::block_on(backend.clean_leftovers());
+
+        // What was begun beside it has had its turn.
+        std::thread::sleep(Duration::from_secs(1));
+        let left = before.exists();
+        std::fs::remove_file(&before).ok();
+        assert!(left);
     }
 
     #[test]
@@ -4802,7 +4977,7 @@ mod tests {
                 let gate = backend.hold_starts();
                 let starting = match how {
                     "start" => backend.start("a", false),
-                    _ => backend.restart("a"),
+                    _ => backend.restart("a", None),
                 };
                 match asked {
                     "stop" => gpui_kit::block_on(backend.stop("a")).unwrap(),
@@ -5223,7 +5398,9 @@ mod tests {
 
         drop(lock);
         gpui_kit::block_on(backend.check_backup_folder("a")).unwrap();
-        let made = gpui_kit::block_on(backend.back_up_again("a", job.id)).unwrap();
+        let taken = backend.take_backup_cause(job.id).unwrap();
+        assert_eq!(backend.take_backup_cause(job.id), None);
+        let made = gpui_kit::block_on(backend.back_up_auto("a", taken)).unwrap();
 
         assert!(
             matches!(&made, Auto::Made(info) if info.cause == cause),
@@ -5444,7 +5621,7 @@ mod tests {
             );
         };
         refused(gpui_kit::block_on(backend.start("a", false)));
-        refused(gpui_kit::block_on(backend.restart("a")));
+        refused(gpui_kit::block_on(backend.restart("a", None)));
         refused(gpui_kit::block_on(backend.start_agreeing("a", false)));
         assert!(!dir.join("eula.txt").exists());
         // By a schedule, or after a crash.
@@ -5496,7 +5673,7 @@ mod tests {
             wait();
             let started = match way {
                 0 => gpui_kit::block_on(backend.start("a", false)),
-                1 => gpui_kit::block_on(backend.restart("a")),
+                1 => gpui_kit::block_on(backend.restart("a", None)),
                 2 => runtime.block_on(hands.start("a", hands.stops("a"))),
                 _ => runtime.block_on(hands.start_after_crash("a", 1, hands.stops("a"))),
             };
@@ -5637,7 +5814,7 @@ mod tests {
         gpui_kit::block_on(backing_up).unwrap();
 
         given_up(gpui_kit::block_on(backend.start("a", false)));
-        given_up(gpui_kit::block_on(backend.restart("a")));
+        given_up(gpui_kit::block_on(backend.restart("a", None)));
         given_up(runtime.block_on(Hands::start(&*backend.joined, "a", 0)));
         // It stays after all.
         backend.take_starts(true);
@@ -6462,7 +6639,7 @@ mod tests {
 
         // By the user: there is nothing to start it with.
         states.send_replace(snapshot(RunState::Running { since }, 5));
-        let restarting = runtime.spawn(backend.restart("a"));
+        let restarting = runtime.spawn(backend.restart("a", Some(5)));
         gpui_kit::block_on(async {
             // It finds the server still on, and that is the end of it.
             let started = restarting.await.unwrap();
@@ -6477,6 +6654,39 @@ mod tests {
         gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
         assert_eq!(read_note(&note), ["a"]);
         assert_eq!(count(), 3, "there is no time for it");
+    }
+
+    #[test]
+    fn a_restart_that_is_not_taken_up_leaves_another_restart_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let work = backend.backup_work();
+        let count = || {
+            until("nothing is in hand", || *work.borrow() == 0);
+            automatic(&backend, "a").len()
+        };
+
+        // A schedule restarts the run 2, which has ended and is to be started.
+        backend.joined.ended_to_start_again("a", Some(2), false);
+        ends(&backend, &states, 2, 0, (true, false));
+        assert_eq!(count(), 0);
+
+        // A restart that was pressed for the run 1 comes late.
+        let started = runtime.block_on(backend.restart("a", Some(1)));
+
+        assert!(
+            matches!(started, Err(StartError::Other(Error::Cancelled))),
+            "{started:?}"
+        );
+        assert_eq!(count(), 0, "the schedule's start is still to come");
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1);
     }
 
     #[test]
@@ -6765,6 +6975,7 @@ mod tests {
             name: "a (2)".into(),
             pick: Default::default(),
             eula_accepted: false,
+            parent_dir: None,
         });
         let mut jobs = backend.jobs();
         let ended = |jobs: &Vec<JobView>| {
@@ -6868,7 +7079,7 @@ mod tests {
         assert!(!shown.says.answers);
         assert_eq!(shown.taken, [None, None]);
         // Nothing is known of it outside, so the firewall is not looked at.
-        assert_eq!((shown.wall, shown.java), (None, false));
+        assert_eq!((shown.wall, shown.asked), (None, None));
     }
 
     #[test]
@@ -6941,8 +7152,206 @@ mod tests {
         // Without a Java there is nothing the firewall can be told of, and
         // Windows is not asked for anything.
         server_with(&backend, &temp.path().join("a"), "");
-        let allowed = gpui_kit::block_on(backend.allow_in_firewall("a", false, None));
-        assert!(matches!(allowed, Err(Error::Firewall(_))), "{allowed:?}");
+        let none = Asked::of(Path::new(""), &[]);
+        let allowed = gpui_kit::block_on(backend.allow_in_firewall("a", none, false, None));
+        assert!(is_changed(&allowed), "{allowed:?}");
+    }
+
+    fn is_changed(told: &Result<()>) -> bool {
+        matches!(told, Err(Error::Firewall(NotAllowed::Changed)))
+    }
+
+    /// Gives the server a Java of its own, which is none: no rule is about it.
+    fn with_java(backend: &CoreBackend, id: &str, java: &Path) {
+        std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+        if !java.exists() {
+            std::fs::write(java, "").unwrap();
+        }
+        let store = &backend.ctx.store;
+        let path = java.to_path_buf();
+        let custom = |config: &mut ServerConfig| {
+            config.java = JavaChoice::Custom { path: path.clone() };
+        };
+        store.change(id, custom).unwrap();
+    }
+
+    const fn tcp(number: u16) -> PortKey {
+        PortKey {
+            number,
+            proto: Proto::Tcp,
+        }
+    }
+
+    /// No question of Windows can come in a test: nobody has noted the file of the
+    /// app, see `elevated::note_app`.
+    #[test]
+    fn what_changed_since_the_question_is_not_let_through_the_firewall() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        server_with(&backend, &dir, "server-port=25570\n");
+        let java = temp.path().join("one").join("java.exe");
+        with_java(&backend, "a", &java);
+        let seen = || {
+            let shown = gpui_kit::block_on(backend.connection("a")).unwrap();
+            shown.asked.unwrap()
+        };
+        let allow = |asked| gpui_kit::block_on(backend.allow_in_firewall("a", asked, true, None));
+        let before = seen();
+        assert_eq!(before.ports(), [tcp(25570)]);
+
+        // Another port, written by whoever can write to the folder.
+        std::fs::write(dir.join("server.properties"), "server-port=25571\n").unwrap();
+        assert!(is_changed(&allow(before)));
+        // Asked again, it is about what is there now.
+        let before = seen();
+        assert_eq!(before.ports(), [tcp(25571)]);
+
+        // One more port.
+        let own = OwnPort {
+            name: "지도".to_string(),
+            number: 8100,
+            proto: Proto::Tcp,
+        };
+        let add = ConnectionChange::AddPort(own);
+        gpui_kit::block_on(backend.change_connection("a", add)).unwrap();
+        assert!(is_changed(&allow(before)));
+
+        // Another file at the same place, and another Java.
+        let before = seen();
+        std::fs::rename(&java, java.with_file_name("before.exe")).unwrap();
+        std::fs::write(&java, "").unwrap();
+        assert!(is_changed(&allow(before)));
+        let before = seen();
+        with_java(&backend, "a", &temp.path().join("two").join("java.exe"));
+        assert!(is_changed(&allow(before)));
+    }
+
+    #[test]
+    fn only_a_rule_that_no_server_with_this_java_needs_is_needless() {
+        let (temp, _runtime, backend) = core();
+        let java = temp.path().join("one").join("java.exe");
+        for (id, properties) in [("a", "server-port=25570\n"), ("b", "server-port=25571\n")] {
+            let dir = temp.path().join(id);
+            add(&backend, &dir, id);
+            std::fs::write(dir.join("server.properties"), properties).unwrap();
+            with_java(&backend, id, &java);
+        }
+        let ctx = &backend.ctx;
+        let asked = || {
+            let shown = gpui_kit::block_on(backend.connection("a")).unwrap();
+            shown.asked.unwrap()
+        };
+        let ours = [tcp(25570), tcp(25571), tcp(8100)];
+        let left = || needless(ctx, &backend.supervisor, &asked(), &ours);
+        assert_eq!(left(), [tcp(8100)]);
+
+        // The other one has a port of its own there, until it is not to be open.
+        let own = OwnPort {
+            name: "지도".to_string(),
+            number: 8100,
+            proto: Proto::Tcp,
+        };
+        let change = |change| gpui_kit::block_on(backend.change_connection("b", change)).unwrap();
+        change(ConnectionChange::AddPort(own));
+        assert_eq!(left(), []);
+        let close = || {
+            let close = backend.close_in_firewall("a", asked(), tcp(8100), None);
+            gpui_kit::block_on(close)
+        };
+        assert!(is_changed(&close()));
+        change(ConnectionChange::OpenPort(tcp(8100), false));
+        assert_eq!(left(), [tcp(8100)]);
+        // There is no such rule for this file, so nothing is left to do.
+        close().unwrap();
+
+        // With another Java it needs none of these.
+        with_java(&backend, "b", &temp.path().join("two").join("java.exe"));
+        assert_eq!(left(), [tcp(25571), tcp(8100)]);
+        // What cannot be read may need any of them.
+        let record = ctx.paths.state.join("connection").join("b.json");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert_eq!(left(), []);
+    }
+
+    /// When this process was started, as Windows counts.
+    fn own_start() -> u64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut times = [FILETIME::default(); 4];
+        let [started, ended, kernel, user] = &mut times;
+        // SAFETY: the handle of this process needs no closing, and the times outlive
+        // the call.
+        let done = unsafe { GetProcessTimes(GetCurrentProcess(), started, ended, kernel, user) };
+        assert_ne!(done, 0);
+        u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime)
+    }
+
+    #[test]
+    fn old_rules_stay_while_a_server_with_this_java_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let paths = paths_in(&temp);
+        let (one, two) = (temp.path().join("one"), temp.path().join("two"));
+        let (one, two) = (one.join("java.exe"), two.join("java.exe"));
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        for id in ["a", "b"] {
+            add(&backend, &temp.path().join(id), id);
+            with_java(&backend, id, &one);
+        }
+        drop(backend);
+        // The server "b" was left running by an earlier run: it is this process.
+        let record = serde_json::json!([{
+            "server_id": "b", "pid": std::process::id(), "started": own_start(),
+        }]);
+        std::fs::write(paths.state.join("run.json"), record.to_string()).unwrap();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        let ctx = &backend.ctx;
+        let left = |java: &Path| {
+            let asked = Asked::of(java, &[]);
+            needless_at_rest(ctx, &backend.supervisor, &asked, &[tcp(8100)])
+        };
+        assert!(!backend.supervisor.state("b").borrow().state.is_off());
+        // It is the Java of its run that counts, whatever its settings say.
+        let runs = std::env::current_exe().unwrap();
+        for settings in [&one, &two] {
+            with_java(&backend, "b", settings);
+            assert_eq!(left(&runs), []);
+            assert_eq!(left(&one), [tcp(8100)]);
+        }
+    }
+
+    #[test]
+    fn a_port_that_a_server_with_this_java_listens_at_is_not_closed() {
+        let (temp, _runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        // This process stands for the server that runs, whatever its files say.
+        let java = std::env::current_exe().unwrap();
+        with_java(&backend, "a", &java);
+        let asked = Asked::of(&java, &[]);
+        let listens = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp(listens.local_addr().unwrap().port());
+        let udp = PortKey {
+            proto: Proto::Udp,
+            ..port
+        };
+        assert!(asked.listens_at(port) && !asked.listens_at(udp));
+        let other = temp.path().join("java.exe");
+        std::fs::write(&other, "").unwrap();
+        assert!(!Asked::of(&other, &[]).listens_at(port));
+
+        let ctx = &backend.ctx;
+        let at_rest = || needless_at_rest(ctx, &backend.supervisor, &asked, &[port]);
+        assert_eq!(at_rest(), []);
+        let close = || {
+            let close = backend.close_in_firewall("a", asked.clone(), port, None);
+            gpui_kit::block_on(close)
+        };
+        assert!(is_changed(&close()));
+        drop(listens);
+        assert_eq!(at_rest(), [port]);
+        // It gets as far as the rules now, which this file can have none of.
+        assert!(!is_changed(&close()));
     }
 
     // The look at the address when a server starts, and the ports before it

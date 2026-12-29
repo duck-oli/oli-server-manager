@@ -790,9 +790,12 @@ fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Res
     if what == What::World && loads_programs(contents.level_name()) {
         return Err(Error::WorldLoadsPrograms(contents.level_name().to_string()));
     }
+    // What the app noted of the contents is no file of the server, where
+    // the backup says that it holds that.
+    let carries = contents.carries();
     let is_wanted = |path: &str| match what {
         What::World => worlds.iter().any(|world| is_below(path, world)),
-        What::Whole => !is_own(path),
+        What::Whole => !is_own(path) && !(carries && path == CARRIED),
     };
     let size = |entry: &Entry| match entry.kind {
         EntryKind::File { size, .. } => size,
@@ -831,7 +834,7 @@ fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Res
         if entry.path.eq_ignore_ascii_case(SERVER_FILE) {
             config = read(MAX_CONFIG)?.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         }
-        if entry.path == CARRIED {
+        if carries && entry.path == CARRIED {
             carried = read(MAX_CARRIED)?;
         }
         if !is_wanted(&entry.path) {

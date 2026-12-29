@@ -97,6 +97,11 @@ struct About {
     /// nothing.
     #[serde(default)]
     left_out: Vec<String>,
+    /// The zip holds, under [`CARRIED`], what the app noted of the contents
+    /// of the server. In a zip that does not say so, a file of that name is
+    /// one of the server's as any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    carried: bool,
     /// Last, so that a change of it that is cut short harms nothing before.
     note: String,
 }
@@ -160,8 +165,9 @@ impl Home {
     /// counts every byte twice: when it is packed and when it is read back.
     ///
     /// `carried` is what the app notes of the contents of the server, which
-    /// the zip holds under a name of its own: nothing of the server folder
-    /// has that name in the zip, and nothing is written into the folder.
+    /// the zip holds under a name of its own and says so. Nothing is written
+    /// into the folder, and if the folder has something of that name, that
+    /// goes in instead.
     #[expect(clippy::too_many_arguments)]
     pub fn back_up_whole(
         &self,
@@ -197,6 +203,7 @@ impl Home {
             level_name: worlds.level_name.clone(),
             bytes: 0,
             left_out: Vec::new(),
+            carried: false,
             note: shortened(note),
         };
         let left = LeftOut::new(running, &worlds.folders);
@@ -271,6 +278,7 @@ impl Home {
         contents.worlds = about.worlds;
         contents.level_name = about.level_name;
         contents.kind = Some(about.kind);
+        contents.carries = about.carried;
         Ok(Box::new(contents))
     }
 
@@ -488,13 +496,9 @@ fn pack_server(
         dirs = walked.dirs.into_iter().collect();
         links = walked.links.into_iter().collect();
         packing.follow(root, all, &walked.files)?;
-        // The name of what the app notes of the contents is the app's in the
-        // zip: what the user has under that name stays where it is.
-        let is_free = |path: &String| !is_below(&path.to_lowercase(), CARRIED);
-        dirs.retain(is_free);
-        walked.files.retain(|(path, _)| {
-            !packing.put.contains_key(path) && !left.names.contains(path) && is_free(path)
-        });
+        walked
+            .files
+            .retain(|(path, _)| !packing.put.contains_key(path) && !left.names.contains(path));
         if walked.files.is_empty() {
             return Ok((false, Vec::new()));
         }
@@ -534,8 +538,15 @@ fn pack_server(
         packing.check()?;
         packing.dir(path)?;
     }
-    if let Some(carried) = carried {
+    // What the user has under the name of what the app notes is theirs, and
+    // goes in as any other: then nothing that is noted goes with it.
+    // So is a link of that name, which is not followed and not taken.
+    let is_theirs = |path: &String| is_below(&path.to_lowercase(), CARRIED);
+    let there = dirs.iter().chain(packing.put.keys()).chain(&links);
+    let theirs = there.chain(&left.names).any(is_theirs);
+    if let Some(carried) = carried.filter(|_| !theirs) {
         packing.add(CARRIED, carried, about.at)?;
+        about.carried = true;
     }
     about.worlds = worlds.folders.clone();
     about.bytes = packing.put.values().flatten().sum();
@@ -920,6 +931,8 @@ struct ZipContents {
     /// Where each entry is in the zip.
     places: Vec<usize>,
     left_out: Vec<String>,
+    /// It says that it holds what the app noted of the contents.
+    carries: bool,
 }
 
 impl ZipContents {
@@ -988,6 +1001,7 @@ impl ZipContents {
             entries,
             places,
             left_out,
+            carries: false,
         })
     }
 
@@ -1016,6 +1030,10 @@ impl Contents for ZipContents {
 
     fn left_out(&self) -> &[String] {
         &self.left_out
+    }
+
+    fn carries(&self) -> bool {
+        self.carries
     }
 
     fn copy(&mut self, entry: usize, to: &mut dyn Write) -> Result<()> {

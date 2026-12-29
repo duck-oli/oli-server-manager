@@ -42,13 +42,14 @@ const COMPANY_RULES: &[&str] = &[
 ];
 
 /// The `java.exe` that is asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Java {
     pub(super) path: PathBuf,
     pub(super) id: Identity,
 }
 
 impl Java {
-    fn is_at(&self, path: &str) -> bool {
+    pub(super) fn is_at(&self, path: &str) -> bool {
         self.path.to_str().is_some_and(|java| same_name(path, java))
     }
 }
@@ -341,6 +342,11 @@ impl Site for OfThisPc<'_> {
         matches!(told, Ok(Some(rule)) if rule.on && rule.blocks && rule.app == App::This)
     }
 
+    fn own_port(&self, rule: &INetFwRule) -> Option<PortKey> {
+        // SAFETY: COM is on.
+        unsafe { rule_of(rule, self.java) }.ok()??.own_port()
+    }
+
     fn remove(&self, own: &str) -> bool {
         // SAFETY: COM is on.
         unsafe { list().and_then(|list| list.Remove(&BSTR::from(own))) }.is_ok()
@@ -387,7 +393,7 @@ mod tests {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     use super::super::Wall;
-    use super::super::admin::{change, own_name};
+    use super::super::admin::{change, own_name, take_away};
     use super::super::place::tests::{java_in, junction};
     use super::super::policy::reckon;
     use super::*;
@@ -564,6 +570,12 @@ mod tests {
                 assert_eq!(of(one), open);
                 assert_eq!(run(two, true, &|| false), Ok(()));
                 assert_eq!((of(one), of(two)), (open.clone(), open.clone()));
+                // One of the app's own rules goes, of this Java alone.
+                assert_eq!(read(one).unwrap().policy.ours().len(), 2);
+                let site = OfThisPc { java: one };
+                assert_eq!(take_away(&site, &PORTS[..1], &|| false), Ok(()));
+                assert_eq!(of(one).1, [&open.1[1..]].concat());
+                assert_eq!(of(two), open);
             }));
             for java in &javas {
                 clean(java);

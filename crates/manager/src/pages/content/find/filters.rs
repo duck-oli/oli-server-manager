@@ -94,6 +94,12 @@ impl Filters {
             .flex()
             .items_center()
             .h(size::CONTROL_SMALL)
+            // The piece cuts what it holds square: each half has the round
+            // corners of its side itself.
+            .map(|this| match taken {
+                true => this.rounded_l(radius::CHIP),
+                false => this.rounded_r(radius::CHIP),
+            })
             .cursor_pointer()
             .when(on, |this| this.bg(color::RAISED).text_color(color::TEXT))
             .hover(|style| style.text_color(color::TEXT))

@@ -13,9 +13,9 @@ use std::{
 
 use gpui_kit::{
     Anchor, AnyElement, AppContext as _, Context, Div, Entity, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, base::Button,
-    component::input::InputEvent, div,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    base::Button, component::input::InputEvent, div,
 };
 use mcsm_core::{
     plans::{AUTO_BACKUP, RunResult, Schedule, Step},
@@ -25,7 +25,7 @@ use mcsm_ui::{
     BtnStyle, Dot, IconName, InputState, Surface, button, card, dialog, focus_mark, icon,
     icon_button, keyed_focus, popover, status_dot, switch, text_input,
     tokens::{StyledText as _, color, radius, size, text as text_style},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 use crate::{
@@ -798,6 +798,7 @@ impl Render for SchedulePage {
 
         let list = div()
             .id("schedule-list")
+            .test_support()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -814,7 +815,7 @@ impl Render for SchedulePage {
             .flex_col()
             .child(top)
             .child(
-                with_scrollbar(list, "schedule-bar", &self.scroll, Pixels::ZERO)
+                with_margin_scrollbar(list, "schedule-bar", &self.scroll)
                     .flex_1()
                     .min_h_0(),
             )
