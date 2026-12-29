@@ -876,7 +876,7 @@ fn a_row_starts_and_stops_its_own_server(cx: &mut TestAppContext) {
     run.click(cx, "둘 켜기");
     assert_eq!(
         run.title(cx).as_deref(),
-        Some("'둘' · 메모리가 부족한데 그래도 켤까요?")
+        Some("메모리가 부족한데 '둘'을 켤까요?")
     );
     run.click(cx, "그래도 켜기");
     assert!(run.backend.calls().contains(&Call::Start("b".into(), true)));

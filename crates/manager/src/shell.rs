@@ -37,7 +37,7 @@ use crate::{
     },
     downloads,
     eula::{self, eula_dialog},
-    pages::{Pages, connection::words_of_astray, settings, subject},
+    pages::{Pages, connection::words_of_astray, object, settings, subject},
     put_off,
     rail::RailState,
     win,
@@ -320,8 +320,9 @@ impl Shell {
                     Some(("강제로 끄기", BtnStyle::Secondary)),
                 )
             }
+            // The reason first, then what is asked.
             Question::LowMemory { id, notices } => (
-                format!("'{}' · 메모리가 부족한데 그래도 켤까요?", model.name_of(id)),
+                format!("메모리가 부족한데 {} 켤까요?", named(model.name_of(id))),
                 notices
                     .iter()
                     .flat_map(|n| [n.what.clone(), n.fix.clone()])
@@ -423,7 +424,7 @@ impl Shell {
                     .open(window, cx);
             }
             Question::PortsHeld { id, held } => (
-                format!("'{}' · 그래도 켤까요?", model.name_of(id)),
+                format!("포트가 겹치는데 {} 켤까요?", named(model.name_of(id))),
                 held.iter().map(said_of_held).collect(),
                 "취소",
                 Some(("그래도 켜기", BtnStyle::Primary)),
@@ -431,7 +432,7 @@ impl Shell {
             Question::AddressMoved { servers, .. } => {
                 // No server is named where it is of more than one.
                 let title = match servers.as_slice() {
-                    [only] => format!("'{}' · 접속 주소가 바뀌었습니다", model.name_of(&only.id)),
+                    [only] => format!("'{}'의 접속 주소가 바뀌었습니다", model.name_of(&only.id)),
                     _ => "접속 주소가 바뀌었습니다".to_string(),
                 };
                 let astray = servers
@@ -1037,6 +1038,12 @@ impl Render for Shell {
 }
 
 /// A port that something else has, as it is said before a start.
+/// "'참나무 마을'을", for a question that does something to it.
+fn named(name: impl std::fmt::Display) -> String {
+    let name = format!("'{name}'");
+    format!("{name}{}", object(&name))
+}
+
 fn said_of_held(held: &Held) -> String {
     let kind = match held.proto {
         Proto::Tcp => "TCP",

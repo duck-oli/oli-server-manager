@@ -1467,7 +1467,7 @@ fn looks_at_ports(run: &Run) -> usize {
     run.count(|call| matches!(call, Call::PortsHeld(_)))
 }
 
-const ASKS: &str = "'참나무 마을' · 그래도 켤까요?";
+const ASKS: &str = "포트가 겹치는데 '참나무 마을'을 켤까요?";
 
 #[gpui_kit::test]
 fn a_port_that_another_has_is_asked_about_before_a_start_by_hand(cx: &mut TestAppContext) {
@@ -1654,7 +1654,7 @@ fn all_the_same_starts_nothing_once_the_server_came_on(cx: &mut TestAppContext) 
 // What a start found of the address
 
 const NEW_ADDRESS: &str = "203.0.113.9:25570";
-const MOVED_TITLE: &str = "'참나무 마을' · 접속 주소가 바뀌었습니다";
+const MOVED_TITLE: &str = "'참나무 마을'의 접속 주소가 바뀌었습니다";
 const HOME_TITLE: &str = "이 PC의 주소가 바뀌었습니다";
 const HOME_WHAT: &str = "공유기의 포트포워딩도 고쳐야 합니다";
 
