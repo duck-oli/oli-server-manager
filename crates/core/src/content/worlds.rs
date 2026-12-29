@@ -23,7 +23,7 @@ use crate::backup::world::{loads_programs, path_of, resolved};
 use crate::backup::{Backups, Cause, Work};
 use crate::config::{level_name, load, save_changes, world_path};
 use crate::core_change::{DATA_FILES, Lands, Move, Verdict, Why, world_moves};
-use crate::files::handles::{failed, hold, is_sharing_violation, move_new};
+use crate::files::handles::{failed, hold, is_sharing_violation, locate_directory, move_new};
 use crate::files::{RelPath, Staging};
 use crate::level::{LevelVersion, level_version};
 use crate::model::{Server, ServerKind};
@@ -382,10 +382,15 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
         let root = resolved(&server.dir)?;
         // Only what the settings name: one beside it may be a world of its own.
         let used = real_place(&server.dir, &level)?;
-        let is_used = used == Some(root.join(&world.name));
-        Ok((!is_used).then_some(world.name))
+        let folder = root.join(&world.name);
+        if used.as_ref() == Some(&folder) {
+            return Ok(None);
+        }
+        // Which folder it is, by which it is known again after the backup.
+        let chosen = locate_directory(&folder).map_err(|error| failed(&folder, error))?;
+        Ok(Some((world.name, chosen.0)))
     })?;
-    let Some(name) = other else {
+    let Some((name, chosen)) = other else {
         return Ok(false);
     };
     if this.restore_unfinished(id) {
@@ -427,6 +432,17 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
     job.check()?;
     this.ctx.store.with_server_to_write(id, |server| {
         refuse_running(this, server)?;
+        // The backup took a while: a world that is named and not there is made
+        // anew by the game.
+        let folder = resolved(&server.dir)?.join(&name);
+        let is_still = match locate_directory(&folder) {
+            Ok(found) => found.0 == chosen && folder.join(LEVEL_FILE).is_file(),
+            Err(error) if is_nothing(&error) => false,
+            Err(error) => return Err(failed(&folder, error)),
+        };
+        if !is_still {
+            return Err(Error::Changed { name: name.clone() });
+        }
         let change = BTreeMap::from([("level-name".to_string(), name.clone())]);
         save_changes(&server.dir, &change).map(drop)
     })?;

@@ -34,12 +34,17 @@ use zip::{CompressionMethod, ZipWriter};
 use fake::{Unwritable, config, fake_server, free_port, java_exe};
 use restore::{PATIENCE, Place, all_in, differences, noise, write};
 
+type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 struct Sandbox {
     place: Place,
     /// What every drive has left.
     free: Arc<AtomicU64>,
     /// Where what is trashed goes.
     bin: PathBuf,
+    /// Done once, the next time it is asked what a drive has left, as a backup
+    /// does while it is made.
+    meanwhile: Meanwhile,
     servers: Mutex<Vec<PathBuf>>,
     dir: TempDir,
 }
@@ -51,8 +56,15 @@ impl Sandbox {
         fs::create_dir(&bin).unwrap();
         let free = Arc::new(AtomicU64::new(1 << 40));
         let (told, into) = (free.clone(), bin.clone());
+        let meanwhile = Meanwhile::default();
+        let then = meanwhile.clone();
         let place = Place::open(dir.path(), |options: &mut Options| {
-            options.free_disk = Arc::new(move |_| Some(told.load(Ordering::SeqCst)));
+            options.free_disk = Arc::new(move |_| {
+                if let Some(meanwhile) = then.lock().unwrap().take() {
+                    meanwhile();
+                }
+                Some(told.load(Ordering::SeqCst))
+            });
             let moved = AtomicU64::new(0);
             options.bin = Some(Arc::new(move |path: &Path| {
                 let number = moved.fetch_add(1, Ordering::SeqCst);
@@ -64,6 +76,7 @@ impl Sandbox {
             place,
             free,
             bin,
+            meanwhile,
             servers: Mutex::default(),
             dir,
         }
@@ -1326,4 +1339,35 @@ async fn two_names_of_a_folder_that_differ_only_in_letters_are_refused() {
         assert!(matches!(put, Err(Error::NamesAlike(_))), "{put:?}");
     }
     assert_eq!(differences(&all_in(&dir), &before), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_world_that_is_gone_or_another_by_the_end_of_its_backup_is_not_named() {
+    for what in ["moved away", "another", "no level.dat"] {
+        let sandbox = Sandbox::new();
+        let dir = sandbox.add("a", ServerKind::Paper);
+        write(&dir, "world/level.dat", b"the one before");
+        write(&dir, "other/level.dat", b"the other one");
+        let (chosen, aside) = (dir.join("other"), sandbox.outside().join("aside"));
+        *sandbox.meanwhile.lock().unwrap() = Some(Box::new(move || match what {
+            "no level.dat" => fs::remove_file(chosen.join("level.dat")).unwrap(),
+            _ => {
+                fs::rename(&chosen, aside).unwrap();
+                if what == "another" {
+                    write(&chosen, "level.dat", b"another one");
+                }
+            }
+        }));
+
+        let used = sandbox.place.backups.use_world("a", "other", false).await;
+        assert!(
+            sandbox.meanwhile.lock().unwrap().is_none(),
+            "{what}: nothing was done meanwhile"
+        );
+        assert!(
+            matches!(&used, Err(Error::Changed { name }) if name == "other"),
+            "{what}: {used:?}"
+        );
+        assert_eq!(settings(&dir), "motd=oak\n", "{what}");
+    }
 }
