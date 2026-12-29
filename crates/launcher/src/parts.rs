@@ -141,9 +141,9 @@ pub(crate) fn setting(
     div()
         .flex()
         .items_center()
-        .gap(size::FORM_ROW_GAP)
-        .min_h(size::FORM_ROW)
-        .py(size::FORM_ROW_PAD)
+        .gap(size::SETTINGS_ROW_GAP)
+        .min_h(size::SETTINGS_ROW)
+        .py(size::SETTINGS_ROW_PAD)
         .child(
             div()
                 .flex_1()

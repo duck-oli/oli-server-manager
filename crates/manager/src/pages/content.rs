@@ -1471,7 +1471,7 @@ impl ContentPage {
         let on = wished_on(&item);
         let said = text::subtitle(&item, receiving);
         let dimmed = if item.on { 1. } else { tokens::OFF_OPACITY };
-        let tile = color::SERVER_TILES[ix % color::SERVER_TILES.len()];
+        let tile = color::tile_of(&item.name);
         let letter: SharedString = item
             .name
             .chars()

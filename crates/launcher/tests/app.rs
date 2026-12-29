@@ -37,6 +37,8 @@ use mcsm_ui::{
 };
 use tokio::sync::watch;
 
+#[path = "app/alike.rs"]
+mod alike;
 #[path = "app/looks.rs"]
 mod looks;
 #[path = "app/motion.rs"]
@@ -525,7 +527,7 @@ fn the_rail_has_home_the_servers_and_the_buttons(cx: &mut TestAppContext) {
         "참나무 마을, 꺼짐",
         "링크로 추가",
         "다운로드",
-        "설정",
+        "런처 설정",
         "2개, 켜짐 1",
     ] {
         assert!(names.iter().any(|one| one == name), "{name}: {names:?}");
@@ -1494,12 +1496,12 @@ fn another_folder_is_taken_if_it_is_empty_and_what_was_left_is_told(cx: &mut Tes
 fn a_server_that_is_taken_out_can_be_put_back(cx: &mut TestAppContext) {
     let run = launch(cx, "set");
     run.click_id(cx, "take-out");
-    assert!(run.shows(cx, "'모드 실험실' 서버를 뺄까요?"));
+    assert!(run.shows(cx, "'모드 실험실'을 목록에서 뺄까요?"));
     run.press(cx, "enter");
     assert!(run.asked().is_empty(), "Enter goes to [취소]");
     run.click_id(cx, "take-out");
     run.wait(cx, 600);
-    run.click(cx, "빼기");
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
     assert_eq!(run.asked(), ["take out lab alone"]);
     assert_eq!(run.page(cx), Page::Home);
     assert!(run.shows(cx, "모드 실험실을 뺐습니다"));
@@ -1774,7 +1776,7 @@ fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext
         (
             Update::NotFound,
             "새 버전을 확인하지 못했습니다",
-            Some("다시 확인"),
+            Some("지금 확인"),
         ),
         (
             Update::New(new()),

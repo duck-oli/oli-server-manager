@@ -13,18 +13,18 @@ const WIDE: f32 = 940.;
 const HIGH: f32 = 600.;
 
 /// Opens the launcher as `variant` in its smallest window.
-fn small(cx: &mut TestAppContext, variant: &str) -> Run {
+pub fn small(cx: &mut TestAppContext, variant: &str) -> Run {
     let run = launch(cx, variant);
     run.resize(cx, WIDE, HIGH);
     run
 }
 
-fn of_id(run: &Run, cx: &mut TestAppContext, id: &'static str) -> Bounds<Pixels> {
+pub fn of_id(run: &Run, cx: &mut TestAppContext, id: &'static str) -> Bounds<Pixels> {
     run.step(cx, |window, _| window.find(id).bounds())
 }
 
 /// The first that has this name.
-fn named(run: &Run, cx: &mut TestAppContext, name: &str) -> Bounds<Pixels> {
+pub fn named(run: &Run, cx: &mut TestAppContext, name: &str) -> Bounds<Pixels> {
     run.step(cx, |window, _| {
         let all = window.find_all_by_label(name);
         all.first().expect(name).bounds()
@@ -61,7 +61,7 @@ fn framed(run: &Run, cx: &mut TestAppContext, ink: Rgba) -> Vec<Bounds<Pixels>> 
 }
 
 /// Where something of this ground is drawn.
-fn grounds(run: &Run, cx: &mut TestAppContext, ground: Rgba) -> Vec<Bounds<Pixels>> {
+pub fn grounds(run: &Run, cx: &mut TestAppContext, ground: Rgba) -> Vec<Bounds<Pixels>> {
     run.step(cx, |window, _| {
         let scale = window.scale_factor();
         let quads = window.painted_quads().into_iter();
@@ -79,7 +79,7 @@ fn bar() -> Pixels {
     px(WIDE) - sizes::PAGE_PAD_X - sizes::BAR_ROOM
 }
 
-fn is_within(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+pub fn is_within(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
     inner.left() >= outer.left()
         && inner.right() <= outer.right()
         && inner.top() >= outer.top()

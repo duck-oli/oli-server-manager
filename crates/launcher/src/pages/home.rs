@@ -15,7 +15,7 @@ use mcsm_ui::{
     focus_mark, icon, keyed_focus, newcomers, nothing_found, progress_bar, reveal_drawn, segmented,
     status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 use crate::{
@@ -184,11 +184,15 @@ impl Shell {
             false => format!("{}개", rows.len()),
         };
         let title = div().text(text::TITLE).child(said("title", "서버"));
-        let head = header(
-            title,
-            Some(chip("home-count", None, count)),
-            None::<AnyElement>,
-        );
+        // One button is blue: that which plays, where there is one below.
+        let style = match rows.iter().any(|row| matches!(row.act, Act::Play)) {
+            true => BtnStyle::Secondary,
+            false => BtnStyle::Primary,
+        };
+        let add = button("home-add-link", line::Act::AddLink.word(), style)
+            .icon(IconName::Plus)
+            .on_click(cx.listener(|shell, _, window, cx| shell.ask_link(window, cx)));
+        let head = header(title, Some(chip("home-count", None, count)), Some(add));
 
         let many = rows.len() >= MANY;
         let wanted = match many {
@@ -222,17 +226,14 @@ impl Shell {
                 .test_support()
                 .overflow_y_scroll()
                 .track_scroll(&self.home.scroll)
-                .children(lines);
-            let area = card()
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .p(size::HOME_LIST_PAD)
-                // The scroll bar has its place beside the rows.
-                .pr(size::BAR_ROOM)
-                .child(list);
-            with_scrollbar(area, "home-scroll", &self.home.scroll, size::HOME_LIST_PAD)
-                .into_any_element()
+                .child(
+                    card()
+                        .flex()
+                        .flex_col()
+                        .p(size::HOME_LIST_PAD)
+                        .children(lines),
+                );
+            with_margin_scrollbar(list, "home-scroll", &self.home.scroll).into_any_element()
         };
         div()
             .flex_1()
@@ -474,7 +475,7 @@ impl Shell {
         // [플레이] is there.
         let acts = button(part(if plays { "play" } else { "go" }), word, style)
             .name(format!("{} {word}", row.name))
-            .compact()
+            .small()
             .width(size::LAUNCHER_ROW_BUTTON)
             .on_click(cx.listener(move |shell, event, window, cx| {
                 let to = to.clone();

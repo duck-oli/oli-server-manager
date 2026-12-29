@@ -315,7 +315,7 @@ impl AddLink {
 
 impl Render for AddLink {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let input = text_input(&self.input, "초대 링크", Surface::Card).mono();
+        let input = text_input(&self.input, "초대 링크", Surface::Card);
         match self.wrong {
             true => input.invalid(NOT_A_LINK),
             false => input,

@@ -738,9 +738,9 @@ impl Shell {
         });
         let menu_of = mine.clone().map(|one| (id.clone(), one));
         let pad = match dots {
-            Some(_) => size::CONTENT_MENU_PAD,
+            Some(_) => size::CONTENT_ROW_PAD_X,
             // The menu of a line has its place here, as the friend's own have one.
-            None => size::CONTENT_MENU_PAD + size::CONTENT_ROW_GAP + size::ICON_BUTTON_SMALL,
+            None => size::CONTENT_ROW_PAD_X + size::CONTENT_ROW_GAP + size::ICON_BUTTON_SMALL,
         };
         div()
             // By its file, so that what has the focus in it keeps it where the line goes.
@@ -763,6 +763,7 @@ impl Shell {
             .pl(size::CONTENT_ROW_PAD_X)
             .pr(pad)
             .rounded(radius::CONTROL)
+            .hover(|row| row.bg(color::RAIL))
             .on_mouse_down(MouseButton::Left, {
                 let file = file.clone();
                 cx.listener(move |shell, _, _, cx| {
@@ -953,7 +954,7 @@ fn group(high: Pixels) -> Div {
         .gap(size::CONTENT_ROW_GAP)
         .pl(size::CONTENT_ROW_PAD_X)
         // Its switch stands over those of the lines.
-        .pr(size::CONTENT_MENU_PAD + size::CONTENT_ROW_GAP + size::ICON_BUTTON_SMALL)
+        .pr(size::CONTENT_ROW_PAD_X + size::CONTENT_ROW_GAP + size::ICON_BUTTON_SMALL)
         .text(text::CAPTION)
         .text_color(color::DIM)
 }

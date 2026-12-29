@@ -238,7 +238,7 @@ impl Btn {
         self
     }
 
-    /// For the big button of the launcher.
+    /// For the big button of the launcher, which keeps its width while its words change.
     pub fn large(mut self) -> Self {
         self.large = true;
         self
@@ -345,9 +345,7 @@ impl RenderOnce for Btn {
             BtnStyle::Secondary => (color::RAISED, color::OVER, color::TEXT, text::LABEL),
             BtnStyle::Danger => (color::FAIL_BG, color::FAIL_BG, color::FAIL, text::LABEL),
         };
-        let (height, padding, corner) = if self.large {
-            (size::LAUNCHER_BUTTON, size::CONTROL_PAD, radius::CONTROL)
-        } else if self.small {
+        let (height, padding, corner) = if self.small {
             (size::CONTROL_SMALL, size::CONTROL_SMALL_PAD, radius::BADGE)
         } else if self.compact {
             (

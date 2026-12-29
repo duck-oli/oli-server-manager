@@ -181,8 +181,8 @@ pub mod size {
     pub const FIELD_ERROR_GAP: Pixels = px(4.);
     /// A field for a number such as a port.
     pub const NUMBER_FIELD: Pixels = px(96.);
-    /// The big button of the launcher: how high, and how wide it is at least.
-    pub const LAUNCHER_BUTTON: Pixels = px(44.);
+    /// How wide the big button of the launcher is at least, so that it stays as it is while
+    /// its words change.
     pub const LAUNCHER_BUTTON_WIDTH: Pixels = px(128.);
     /// The one line of the launcher that says what stands in the way.
     pub const LAUNCHER_LINE: Pixels = px(52.);
@@ -191,8 +191,8 @@ pub mod size {
     pub const LAUNCHER_GROUP: Pixels = px(26.);
     pub const LAUNCHER_GROUP_ABOVE: Pixels = px(8.);
     pub const LAUNCHER_GROUP_OWN: Pixels = px(32.);
-    /// The button in a line of its home, whatever it says.
-    pub const LAUNCHER_ROW_BUTTON: Pixels = px(84.);
+    /// The button in a line of its home, as wide as the longest words need: "확인하는 중".
+    pub const LAUNCHER_ROW_BUTTON: Pixels = px(88.);
     /// The game's own words, in their window.
     pub const LAUNCHER_LOG: Pixels = px(320.);
     /// Icon buttons: in a row, next to the menu title, on the rail.
@@ -582,8 +582,6 @@ pub mod size {
     pub const CONTENT_ROW: Pixels = px(56.);
     pub const CONTENT_ROW_PAD_X: Pixels = px(10.);
     pub const CONTENT_ROW_GAP: Pixels = px(14.);
-    /// Right of the menu of a line.
-    pub const CONTENT_MENU_PAD: Pixels = px(6.);
     pub const CONTENT_TILE: Pixels = px(36.);
     /// The column of the button of a line.
     pub const CONTENT_ACT: Pixels = px(100.);

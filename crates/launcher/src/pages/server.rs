@@ -175,6 +175,7 @@ impl Shell {
             style,
         )
         .large()
+        .when(big.plays(), |go| go.icon(IconName::Play))
         .says(matches!(big, Big::Busy(_)))
         .disabled(matches!(big, Big::Dead | Big::Sizing { .. }))
         .track_focus(&self.server.go)
@@ -310,6 +311,7 @@ impl Shell {
         let sign = match act {
             Act::OpenPage => Some(IconName::Globe),
             Act::PutIn => Some(IconName::Plus),
+            Act::OpenFolder => Some(IconName::FolderOpen),
             _ => None,
         };
         // What it does and for whom is part of its id, so a press that began on another

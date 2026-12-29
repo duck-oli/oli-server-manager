@@ -429,7 +429,7 @@ impl ContentPage {
                     .justify_center()
                     .size(size::CONTENT_TILE)
                     .rounded(radius::CONTROL)
-                    .bg(color::SERVER_TILES[1])
+                    .bg(color::tile_of(&name))
                     .text(style::HEADING)
                     .text_color(color::NAV)
                     .child(letter),

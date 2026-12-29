@@ -15,9 +15,10 @@ use mcsm_ui::{
 
 use crate::{
     app::Page,
+    pages::settings::TITLE,
     parts::{colour_of, first_letter, state_of},
     shell::Shell,
-    shown::Id,
+    shown::{Id, Update},
 };
 
 /// Above and below the row, so that the dot past the lower corner of a tile is not cut off.
@@ -53,6 +54,11 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         let page = self.launcher.read(cx).page().clone();
         let shown = self.shown(cx);
+        let is_new = matches!(shown.update, Update::New(_));
+        let settings = match is_new {
+            true => format!("{TITLE}, 새 버전 있음"),
+            false => TITLE.to_string(),
+        };
         let servers = shown.servers().enumerate();
         let tiles: Vec<Tile> = servers
             .map(|(number, (id, manager, server))| {
@@ -164,8 +170,9 @@ impl Shell {
             .child(self.downloads_button(cx))
             .child(
                 div().flex_none().mt(size::RAIL_FOOT_GAP).child(
-                    icon_button("settings", IconName::Settings, "설정")
+                    icon_button("settings", IconName::Settings, &settings)
                         .large()
+                        .dot(is_new.then_some(Dot::New))
                         .selected(page == Page::Settings)
                         .mark(&ground)
                         .on_click(cx.listener(|shell, _, _, cx| shell.open(Page::Settings, cx))),

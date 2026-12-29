@@ -480,7 +480,7 @@ impl ContentPage {
         let cursor = cursor_at == ix;
         let name = world.name.clone();
         let page = cx.entity().downgrade();
-        let tile = color::SERVER_TILES[(ix + 2) % color::SERVER_TILES.len()];
+        let tile = color::tile_of(&name);
         let letter: SharedString = name
             .chars()
             .next()

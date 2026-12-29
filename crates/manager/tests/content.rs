@@ -1090,6 +1090,33 @@ fn a_change_that_could_not_be_taken_back_is_offered_again(cx: &mut TestAppContex
     assert!(!run.has(cx, "바꾼 것 되돌리기"));
 }
 
+/// So that a mod has one colour here, where it is found, and in the launcher.
+#[gpui_kit::test]
+fn a_tile_goes_by_the_name_of_what_it_is_of(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    for tab in ["플러그인", "월드"] {
+        run.click(cx, tab);
+        let names = match tab {
+            "월드" => ["world", "하늘섬"],
+            _ => ["LuckPerms", "Vault"],
+        };
+        for name in names {
+            let is_so = run.step(cx, |window, _| {
+                let scale = window.scale_factor();
+                let row = window.find_by_label(name).bounds();
+                let ground = Background::from(color::tile_of(name));
+                window.painted_quads().iter().any(|quad| {
+                    let at = quad.bounds.map(|part| px(part.0 / scale));
+                    quad.background == ground
+                        && at.size.width == sizes::CONTENT_TILE
+                        && row.contains(&at.center())
+                })
+            });
+            assert!(is_so, "{name}");
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn the_list_marks_the_focus_when_its_line_is_out_of_sight(cx: &mut TestAppContext) {
     let backend = DemoBackend::content_mockup();

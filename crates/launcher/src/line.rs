@@ -45,6 +45,15 @@ impl Big {
         }
     }
 
+    /// Whether it says that it plays.
+    pub fn plays(self) -> bool {
+        match self {
+            Big::Play | Big::Dead => true,
+            Big::Get { early } | Big::Sizing { early } => !early,
+            Big::SignIn | Big::Busy(_) => false,
+        }
+    }
+
     pub fn can_be_pressed(self) -> bool {
         matches!(self, Big::SignIn | Big::Get { .. } | Big::Play)
     }

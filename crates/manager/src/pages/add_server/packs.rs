@@ -647,7 +647,7 @@ impl AddServerPage {
             .justify_center()
             .size(size::PACK_TILE)
             .rounded(radius::SERVER)
-            .bg(color::SERVER_TILES[1])
+            .bg(color::tile_of(&chosen.title))
             .text(text::NUMBER)
             .text_color(color::NAV)
             .child(letter);

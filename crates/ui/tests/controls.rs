@@ -1060,7 +1060,8 @@ fn tokens_hold_the_dimensions_of_design_md() {
             pair((sizes::CHECKBOX, sizes::CHECKBOX)),
             one(radius::BADGE)
         ),
-        format!("런처의 큰 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
+        format!("너비는 {}부터", one(sizes::LAUNCHER_BUTTON_WIDTH)),
+        format!("버튼은 폭 {}", one(sizes::LAUNCHER_ROW_BUTTON)),
         format!(
             "| 왼쪽 목록 | 한 줄 높이 {}, 모서리 {}, 줄 사이 {}, 좌우 안쪽 {}",
             one(sizes::SIDE_ROW),

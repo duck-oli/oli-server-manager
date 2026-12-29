@@ -11,12 +11,12 @@ use gpui_kit::{
 };
 use mcsm_core::run::split_args;
 use mcsm_ui::{
-    BtnStyle, InputState, SliderState, Surface, button, card, checkbox,
+    BtnStyle, IconName, InputState, SliderState, Surface, button, card, checkbox,
     controls::SliderEvent,
     dialog,
     fields::InputEvent,
     reveal, reveal_drawn, slider, text_input, toast,
-    tokens::{FONT_MONO, StyledText as _, TextStyle, color, size, text},
+    tokens::{StyledText as _, color, size, text},
     whole_words, with_scrollbar,
 };
 
@@ -31,10 +31,7 @@ use crate::{
     shown::{Id, Of, Shown},
 };
 
-const PATH: TextStyle = TextStyle {
-    family: FONT_MONO,
-    ..text::CAPTION
-};
+const TAKE_OUT: &str = "목록에서 빼기";
 
 /// The steps the memory goes in, the least a game gets, and what is left to Windows at
 /// the most.
@@ -266,7 +263,8 @@ impl Shell {
         let memory = fields.map(|fields| {
             let now = fields.memory.read(cx).value().end().round() as u32;
             let control = div()
-                .w(size::FORM_CONTROL)
+                .w(size::SETTINGS_CONTROL)
+                .min_h(size::CONTROL)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -295,8 +293,16 @@ impl Shell {
                 true => field.invalid("따옴표를 닫아 주세요"),
                 false => field,
             };
-            let control = div().w(size::FORM_CONTROL).flex_none().child(field);
-            setting("JVM 옵션", None::<AnyElement>, Some(control))
+            // As wide as the card, below its name.
+            div()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(size::SETTINGS_WIDE_GAP)
+                .min_h(size::SETTINGS_ROW)
+                .py(size::SETTINGS_WIDE_PAD)
+                .child(div().text(text::LABEL).child("JVM 옵션"))
+                .child(field)
         });
         let reasoned = |button: mcsm_ui::controls::Btn| match busy {
             Some(why) => button.disabled(true).reason(why),
@@ -309,6 +315,7 @@ impl Shell {
             .gap(size::CONTROL_GAP)
             .child(
                 button("open-folder", "열기", BtnStyle::Secondary)
+                    .icon(IconName::FolderOpen)
                     .name("게임 폴더 열기")
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.launcher.read(cx).desk().open_folder(&opened);
@@ -332,7 +339,7 @@ impl Shell {
         };
         let path = div()
             .text_color(color::DIM)
-            .child(cut("game-folder", folder, PATH, false).at_its_front());
+            .child(cut("game-folder", folder, text::CONSOLE, false).at_its_front());
         // Of each server its own, so that none closes on another.
         let of_it = |what: &str| SharedString::from(format!("{what}-{}", key(id)));
         let below = [
@@ -343,14 +350,13 @@ impl Shell {
             .into_any_element(),
         ];
         let folder = setting(said("folder", "게임 폴더"), below, Some(folder_buttons));
-        let take_out = reasoned(
-            button("take-out", "서버 빼기", BtnStyle::Secondary).on_click(cx.listener(
-                move |shell, _, window, cx| {
-                    shell.ask_to_take_out(&out, window, cx);
-                },
-            )),
-        );
-        let take_out = setting("서버 빼기", None::<AnyElement>, Some(take_out));
+        let take_out = reasoned(button("take-out", TAKE_OUT, BtnStyle::Secondary).on_click(
+            cx.listener(move |shell, _, window, cx| {
+                shell.ask_to_take_out(&out, window, cx);
+            }),
+        ));
+        let why = busy.map(|why| caption(said("take-out-why", why)));
+        let take_out = setting("서버 빼기", why, Some(take_out));
         let rows = div()
             .id("own-settings")
             .overflow_y_scroll()
@@ -415,7 +421,8 @@ impl Shell {
         let bin = cx.new(|_| false);
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
-        dialog(format!("'{name}' 서버를 뺄까요?"))
+        let quoted = format!("'{name}'");
+        dialog(format!("{} 목록에서 뺄까요?", with(&quoted, "을", "를")))
             .body(move |_, cx| {
                 let ticked = ticked.clone();
                 let goes = *ticked.read(cx);
@@ -433,7 +440,7 @@ impl Shell {
                         .role(Role::Label)
                         .aria_label(path.clone())
                         .pt(size::CONTROL_GAP)
-                        .text(PATH)
+                        .text(text::CONSOLE)
                         .text_color(color::DIM)
                         .child(whole_words(path))
                 });
@@ -443,11 +450,11 @@ impl Shell {
                 move |cx| {
                     let word = match *word.read(cx) {
                         true => "빼고 휴지통으로 보내기",
-                        false => "빼기",
+                        false => TAKE_OUT,
                     };
                     (word.into(), true)
                 },
-                BtnStyle::Primary,
+                BtnStyle::Secondary,
                 move |window, cx| {
                     let bin = *answer.read(cx);
                     let desk = launcher.read(cx).desk().clone();

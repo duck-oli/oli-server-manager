@@ -211,7 +211,11 @@ impl Shell {
         for id in fetched {
             let name = shown.name(id);
             if !name.is_empty() {
-                let line = entry(&key(id), name, "다운로드 완료", false);
+                let line = entry(&key(id), name, "다운로드 완료", false).child(icon(
+                    IconName::Check,
+                    size::ICON,
+                    color::TEXT,
+                ));
                 entries.push((id.clone(), line, None));
             }
         }
@@ -226,12 +230,14 @@ impl Shell {
                 .accessibility_label(format!("{name}, {why}"))
                 .relative()
                 .w_full()
-                .rounded(radius::BADGE)
+                .gap(size::DOWNLOAD_GAP)
+                .rounded(radius::CONTROL)
+                .hover(|style| style.bg(color::OVER))
                 .cursor_pointer()
                 .text_left()
                 .child(line.flex_1().min_w_0())
                 .child(icon(IconName::ChevronRight, size::ICON, color::TEXT))
-                .children(focus_mark(&focus, radius::BADGE, window))
+                .children(focus_mark(&focus, radius::CONTROL, window))
                 .on_click(cx.listener(move |shell, event, window, cx| {
                     shell.close_downloads(window, cx);
                     shell.open(Page::Server(to.clone()), cx);

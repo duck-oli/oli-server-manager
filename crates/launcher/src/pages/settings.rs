@@ -23,12 +23,18 @@ use crate::{
     shown::{Bytes, Login, Update},
 };
 
+/// As the button in the rail is called, too.
+pub(crate) const TITLE: &str = "런처 설정";
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl Shell {
     pub(crate) fn settings_page(&self, arrived: f32, cx: &mut Context<Self>) -> AnyElement {
-        let title = div().text(text::TITLE).child(said("title", "설정"));
-        let row = |row: gpui_kit::Div| row.min_h(size::APP_ROW).py(size::APP_ROW_PAD);
+        let title = div().text(text::TITLE).child(said("title", TITLE));
+        let row = |row: gpui_kit::Div| {
+            let row = row.min_h(size::APP_ROW).py(size::APP_ROW_PAD);
+            row.gap(size::FORM_ROW_GAP)
+        };
         let rows = card()
             .flex_none()
             .px(size::FORM_PAD_X)
@@ -174,7 +180,7 @@ impl Shell {
                 (under("새 버전이 있는지 확인하는 중"), Some(look))
             }
             Update::NotFound => {
-                let look = look("다시 확인").into_any_element();
+                let look = look("지금 확인").into_any_element();
                 (fault("새 버전을 확인하지 못했습니다"), Some(look))
             }
             Update::Newest => {
@@ -183,8 +189,11 @@ impl Shell {
             }
             Update::New(new) => {
                 let new = with(new, "이", "가");
-                let text = format!("새 버전 {new} 나왔습니다");
-                (under(&text), Some(get("업데이트")))
+                head = format!("새 버전 {new} 나왔습니다");
+                (
+                    under(&format!("지금 버전 {VERSION}")),
+                    Some(get("업데이트")),
+                )
             }
             Update::Fetching(new, bytes) if bytes.total > 0 => {
                 head = format!("새 버전 {new} 받는 중");
@@ -196,10 +205,13 @@ impl Shell {
                 (Some(far), Some(stop()))
             }
             Update::Fetching(..) => (under(FETCHES_UPDATE), Some(stop())),
-            Update::Fetched(_) => match waits_for(shown) {
-                Some(waits) => (under(waits), Some(stop())),
-                None => (under(SOON_BACK), Some(spinner().into_any_element())),
-            },
+            Update::Fetched(new) => {
+                head = format!("새 버전 {} 받았습니다", with(new, "을", "를"));
+                match waits_for(shown) {
+                    Some(waits) => (under(waits), Some(stop())),
+                    None => (under(SOON_BACK), Some(spinner().into_any_element())),
+                }
+            }
             Update::Failed(_) => (fault(NOT_UPDATED), Some(get("다시 시도"))),
             Update::Done(new) => {
                 head = format!("버전 {new}");
