@@ -161,6 +161,7 @@ async fn java_finds_the_main_class_of_each_version_and_loader() {
             outside: outside.clone(),
             tx,
             cancel: CancellationToken::new(),
+            seen: Arc::default(),
         };
         let made = async {
             let loader = match kind {

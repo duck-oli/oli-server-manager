@@ -11,9 +11,10 @@
 //! and what it leaves there is looked at before any of it is moved.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
 use mcsm_core::http::{Artifact, Fetch, Http};
@@ -30,6 +31,7 @@ use self::lay::{Made, lay};
 pub(crate) use self::version::{MAX_VERSION, inside, maven_path};
 use self::whole::is_whole;
 pub(crate) use self::whole::sha1_of;
+use crate::hands::lock;
 use crate::{Error, Result};
 
 mod installer;
@@ -61,6 +63,35 @@ pub struct Job {
     /// prints hold paths with the user's name: for the screen, never for a log.
     pub tx: UnboundedSender<Progress>,
     pub cancel: CancellationToken,
+    pub seen: Arc<Seen>,
+}
+
+/// What one step towards a game has seen, for the next: it is neither asked for nor read
+/// anew. Each is used once.
+#[derive(Default)]
+pub struct Seen {
+    /// The list of the versions of the game.
+    versions: Mutex<Option<Vec<u8>>>,
+    /// The files of the loader that were read and have this SHA-1, by their way from the
+    /// folder of the game files.
+    right: Mutex<Right>,
+}
+
+/// Files with the SHA-1 they were read to have.
+pub(crate) type Right = HashMap<PathBuf, String>;
+
+impl Seen {
+    pub(crate) fn keep_versions(&self, list: Vec<u8>) {
+        *lock(&self.versions) = Some(list);
+    }
+
+    pub(crate) fn take_versions(&self) -> Option<Vec<u8>> {
+        lock(&self.versions).take()
+    }
+
+    pub(crate) fn take_right(&self) -> Right {
+        std::mem::take(&mut lock(&self.right))
+    }
 }
 
 /// A loader that is in the folder of the game files.
@@ -157,6 +188,7 @@ pub async fn ready(game: &str, loader: &Loader, job: &Job) -> Result<LoaderVersi
     if loader.kind == LoaderKind::Forge && too_old(game, loader.version.as_deref()) {
         return Err(Error::LoaderTooOld);
     }
+    job.seen.take_right();
     let turn = job
         .stoppable(async { Ok(TURN.clone().lock_owned().await) })
         .await?;
@@ -200,7 +232,8 @@ async fn find(game: &str, loader: &Loader, job: &Job) -> Result<Found> {
             let (id, game) = (id.clone(), game.to_owned());
             blocking(move || is_whole(&minecraft, &notes, &id, &game, !meta)).await?
         };
-        if whole {
+        if let Some(right) = whole {
+            *lock(&job.seen.right) = right;
             return Ok(Found::Whole(LoaderVersion { id, version }));
         }
         if !meta {

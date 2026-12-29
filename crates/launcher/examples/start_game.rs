@@ -119,6 +119,7 @@ async fn trial(game: &str, paths: &Paths, account: &Account) {
         }),
         tx,
         cancel: CancellationToken::new(),
+        seen: Arc::default(),
     };
     let launch = Launch {
         game: game.to_owned(),

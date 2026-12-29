@@ -10,6 +10,7 @@ use mcsm_link::is_file_name;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::count::{Does, count};
 use crate::{Error, Result};
 
 /// Far more than any version file takes.
@@ -133,17 +134,24 @@ impl Listed {
     /// Whether the file at `at` is the one that is named. One that is there and cannot
     /// be read is neither: that is an error.
     pub fn is_at(&self, at: &Path) -> io::Result<bool> {
-        let found = match at.metadata() {
-            Ok(found) => found,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if !found.is_file() || self.size.is_some_and(|size| size != found.len()) {
+        if !self.is_as_large(at)? {
             return Ok(false);
         }
         match &self.sha1 {
-            Some(sha1) => Hash::Sha1(sha1.clone()).matches(File::open(at)?),
+            Some(sha1) => {
+                count(Does::Reads, at);
+                Hash::Sha1(sha1.clone()).matches(File::open(at)?)
+            }
             None => Ok(true),
+        }
+    }
+
+    /// Whether a file of its size is at `at`.
+    pub fn is_as_large(&self, at: &Path) -> io::Result<bool> {
+        match at.metadata() {
+            Ok(found) => Ok(found.is_file() && self.size.is_none_or(|size| size == found.len())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
     }
 }

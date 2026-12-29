@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::account::Session;
 use crate::game::{self, Home, Launch, Options, Ready};
-use crate::loaders::{self, Job, LoaderVersion, Outside, Web};
+use crate::loaders::{self, Job, LoaderVersion, Outside, Seen, Web};
 use crate::paths::Paths;
 use crate::start::{Direct, Running, Start};
 use crate::{Error, Result};
@@ -41,6 +41,7 @@ pub struct Play {
     notes: PathBuf,
     home: Home,
     outside: Arc<dyn Outside>,
+    seen: Arc<Seen>,
     start: Arc<dyn Start>,
 }
 
@@ -65,6 +66,7 @@ impl Play {
             notes: paths.state.join("loaders"),
             home,
             outside,
+            seen: Arc::default(),
             start: Arc::new(Direct::new(&paths.state)),
         }
     }
@@ -155,6 +157,7 @@ impl Play {
             outside: self.outside.clone(),
             tx,
             cancel: cancel.clone(),
+            seen: self.seen.clone(),
         }
     }
 

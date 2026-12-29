@@ -10,8 +10,8 @@ use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
-use super::failed;
 use super::version::{Listed, MAX_VERSION, VersionFile, inside};
+use super::{Right, failed};
 use crate::{Error, Result};
 
 /// Far more than any note takes.
@@ -189,6 +189,7 @@ pub(super) fn text_at(path: &Path) -> Result<Option<Vec<u8>>> {
 /// that of this game and the libraries it names are there. Where the app has noted a
 /// run, that run is through, and the version file and every file of it are as noted.
 /// With `all` not set, the libraries the launcher can fetch by itself are left to it.
+/// Tells of a whole one which files were read and are right.
 ///
 /// A version file that cannot be one of a loader, and is not one the app laid, is the
 /// user's to see to: [`Error::LoaderDiffers`].
@@ -198,26 +199,26 @@ pub(super) fn is_whole(
     id: &str,
     game: &str,
     all: bool,
-) -> Result<bool> {
+) -> Result<Option<Right>> {
     let version = version_path(id);
     no_link(minecraft, &version)?;
     if all {
         no_link(minecraft, Path::new("libraries"))?;
     }
     let Some(text) = text_at(&minecraft.join(&version))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let note = Note::of(notes, id, game, Some(&text));
     let Some(file) = VersionFile::usable(&text, id, game) else {
         return match note {
-            Some(note) if note.claims(&text) => Ok(false),
+            Some(note) if note.claims(&text) => Ok(None),
             _ => Err(Error::LoaderDiffers(format!("{id}.json"))),
         };
     };
     let mut files = file.named(all)?;
     if let Some(note) = note {
         if !note.whole || note.version != sha1_of(&text) {
-            return Ok(false);
+            return Ok(None);
         }
         for noted in &note.files {
             files.push(noted.listed()?);
@@ -228,12 +229,22 @@ pub(super) fn is_whole(
     for listed in &files {
         no_link(minecraft, &libraries.join(&listed.path))?;
     }
-    let libraries = minecraft.join(libraries);
+    let mut right = Right::new();
     for listed in &files {
-        let at = libraries.join(&listed.path);
-        if !listed.is_at(&at).map_err(failed(&at))? {
-            return Ok(false);
+        let way = libraries.join(&listed.path);
+        let at = minecraft.join(&way);
+        // The version file and the note can both name it.
+        let is_read = |sha1: &String| right.get(&way) == Some(sha1);
+        let is_it = match listed.sha1.as_ref().is_some_and(is_read) {
+            true => listed.is_as_large(&at),
+            false => listed.is_at(&at),
+        };
+        if !is_it.map_err(failed(&at))? {
+            return Ok(None);
+        }
+        if let Some(sha1) = &listed.sha1 {
+            right.insert(way, sha1.clone());
         }
     }
-    Ok(true)
+    Ok(Some(right))
 }

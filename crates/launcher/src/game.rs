@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -19,14 +20,20 @@ use mcsm_core::store::{read_up_to, write_atomic};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+};
 
 use self::files::{Assets, Version, VersionFile, Wanted};
-use crate::loaders::{Job, LoaderVersion, MAX_VERSION, blocking, failed, is_plain, sha1_of};
+use crate::count::{Does, count};
+use crate::loaders::{Job, LoaderVersion, MAX_VERSION, Right, blocking, failed, is_plain, sha1_of};
 use crate::paths::APP_ID;
 use crate::start::memory_mb;
 use crate::{Error, Result};
 
 mod args;
+#[cfg(test)]
+mod counted;
 mod files;
 #[cfg(test)]
 mod trial;
@@ -152,12 +159,13 @@ pub(crate) enum Jvm {
     File(Vec<u8>),
 }
 
-/// What is to be fetched before the game can be made ready. It fetches the lists that
-/// tell of it, which stay.
+/// What is to be fetched before the game can be made ready, as far as the files that are
+/// there tell by their sizes: [`ready`] reads them. It fetches the lists that tell of it,
+/// which stay.
 pub async fn need(launch: &Launch, home: &Home, job: &Job) -> Result<Need> {
     let _turn = my_turn(job).await?;
-    let plan = Plan::new(launch, home, job).await?;
-    let missing = look(plan.all_files(), home, job).await?;
+    let plan = Plan::new(launch, home, job, Look::Sizes).await?;
+    let missing = look(&plan, home, job, Look::Sizes).await?;
     let fetched = || missing.iter().filter(|(_, place)| *place == Place::Nowhere);
     let major = plan.version.java;
     let java = async { Ok(job.outside.java_size(major, &job.cancel).await?) };
@@ -175,10 +183,10 @@ pub async fn ready(launch: &Launch, home: &Home, job: &Job) -> Result<Ready> {
     }
     let turn = my_turn(job).await?;
     job.tell(Progress::Step(Step::Download));
-    let plan = Plan::new(launch, home, job).await?;
+    let plan = Plan::new(launch, home, job, Look::Whole).await?;
     // Told before anything large is fetched for a folder that is of no use.
     let words = plan.words(launch, job)?;
-    let missing = look(plan.all_files(), home, job).await?;
+    let missing = look(&plan, home, job, Look::Whole).await?;
     let missing = copy_theirs(missing, home, job, &turn).await?;
     fetch(missing, job, &turn).await?;
 
@@ -217,6 +225,16 @@ struct Plan {
     id: String,
     version: Version,
     assets: Assets,
+    /// The files that were read already and are right.
+    right: Right,
+}
+
+/// How the files that are there are looked at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Sizes,
+    /// Each is read, unless that was done for this very start.
+    Whole,
 }
 
 struct WordsOf {
@@ -227,7 +245,7 @@ struct WordsOf {
 }
 
 impl Plan {
-    async fn new(launch: &Launch, home: &Home, job: &Job) -> Result<Plan> {
+    async fn new(launch: &Launch, home: &Home, job: &Job, how: Look) -> Result<Plan> {
         let game = &launch.game;
         if !is_plain(game) {
             return Err(mcsm_core::Error::UnknownVersion(game.clone()).into());
@@ -236,8 +254,16 @@ impl Plan {
             Some(loader) => Some(loader_file(&job.minecraft, &loader.id, game)?),
             None => None,
         };
-        let manifest = job.stoppable(get(job, MANIFEST)).await?;
+        // Asked for the sizes, it is not asked for again right after for the files.
+        let known = job.seen.take_versions().filter(|_| how == Look::Whole);
+        let manifest = match known {
+            Some(manifest) => manifest,
+            None => job.stoppable(get(job, MANIFEST)).await?,
+        };
         let (url, sha1) = files::listed_in(&manifest, game)?;
+        if how == Look::Sizes {
+            job.seen.keep_versions(manifest);
+        }
         let file = Wanted {
             way: Path::new("versions")
                 .join(game)
@@ -253,8 +279,12 @@ impl Plan {
             return Err(Error::BadVersion("its file is of another version"));
         }
         let mut version = Version::new(file, loader, launch.address.is_some())?;
+        let mut right = match how {
+            Look::Whole => job.seen.take_right(),
+            Look::Sizes => Right::new(),
+        };
         for file in &mut version.files {
-            ask_for_sha1(file, job).await?;
+            ask_for_sha1(file, job, &mut right).await?;
         }
         let assets = Assets::read(&list(&version.index, home, job).await?)?;
         Ok(Plan {
@@ -264,6 +294,7 @@ impl Plan {
             },
             version,
             assets,
+            right,
         })
     }
 
@@ -381,7 +412,7 @@ impl Plan {
             minecraft.join(&game.way),
             minecraft.join(files::jar(&self.id)),
         );
-        if from != to && !fits(&to, game).map_err(failed(&to))? {
+        if from != to && !is_one(&from, &to) && !fits(&to, game).map_err(failed(&to))? {
             match std::fs::remove_file(&to) {
                 Err(error) if error.kind() != ErrorKind::NotFound => {
                     return Err(failed(&to)(error).into());
@@ -489,7 +520,7 @@ async fn list(file: &Wanted, home: &Home, job: &Job) -> Result<Vec<u8>> {
 /// Finds out the hash of a library that its version file tells none of, which lies
 /// beside it at its maker's. It is kept beside ours too, and asked for again only when
 /// that is not the file it speaks of.
-async fn ask_for_sha1(file: &mut Wanted, job: &Job) -> Result<()> {
+async fn ask_for_sha1(file: &mut Wanted, job: &Job, right: &mut Right) -> Result<()> {
     let (Some(url), None) = (&file.url, &file.sha1) else {
         return Ok(());
     };
@@ -498,8 +529,9 @@ async fn ask_for_sha1(file: &mut Wanted, job: &Job) -> Result<()> {
     name.push(".sha1");
     let kept = PathBuf::from(name);
     if let Some(sha1) = read_up_to(&kept, 1024).ok().and_then(|it| sha1_in(&it)) {
-        file.sha1 = Some(sha1);
+        file.sha1 = Some(sha1.clone());
         if fits(&ours, file).map_err(failed(&ours))? {
+            right.insert(file.way.clone(), sha1);
             return Ok(());
         }
     }
@@ -543,17 +575,41 @@ fn mismatch(path: &Path) -> Error {
 /// Whether the file at `path` is the one that is wanted. One that is there and cannot be
 /// read is an error.
 fn fits(path: &Path, wanted: &Wanted) -> std::io::Result<bool> {
-    let found = match path.metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        found => found?,
-    };
-    if !found.is_file() || wanted.size.is_some_and(|size| size != found.len()) {
+    if !is_as_large(path, wanted)? {
         return Ok(false);
     }
     match &wanted.sha1 {
-        Some(sha1) => Hash::Sha1(sha1.clone()).matches(File::open(path)?),
+        Some(sha1) => {
+            count(Does::Reads, path);
+            Hash::Sha1(sha1.clone()).matches(File::open(path)?)
+        }
         None => Ok(true),
     }
+}
+
+/// Whether a file of the size that is wanted is at `path`.
+fn is_as_large(path: &Path, wanted: &Wanted) -> std::io::Result<bool> {
+    match path.metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        found => {
+            let found = found?;
+            Ok(found.is_file() && wanted.size.is_none_or(|size| size == found.len()))
+        }
+    }
+}
+
+/// Whether the two are names of one file on the disk.
+fn is_one(one: &Path, other: &Path) -> bool {
+    let which = |path: &Path| {
+        let file = File::open(path).ok()?;
+        // SAFETY: a structure of numbers, for which zeroes are values.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle stays open for the call, which fills `info`.
+        let told = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        let number = (info.nFileIndexHigh, info.nFileIndexLow);
+        (told != 0).then_some((info.dwVolumeSerialNumber, number))
+    };
+    which(one).is_some_and(|it| which(other) == Some(it))
 }
 
 /// Copies a file into its place, whole; whether it could be read and the copy is what is
@@ -592,14 +648,24 @@ enum Place {
     Nowhere,
 }
 
-/// Which of the files are not there as they should be. Each is read as a whole.
-async fn look(files: Vec<Wanted>, home: &Home, job: &Job) -> Result<Vec<(Wanted, Place)>> {
+/// Which of the files are not there as they should be, as far as `how` tells.
+async fn look(plan: &Plan, home: &Home, job: &Job, how: Look) -> Result<Vec<(Wanted, Place)>> {
+    let (files, right) = (plan.all_files(), plan.right.clone());
     let (ours, theirs) = (job.minecraft.clone(), home.theirs.clone());
     let cancel = job.cancel.clone();
     let look = move |file: &Wanted| -> Result<Option<(Wanted, Place)>> {
         going_on(&cancel)?;
+        let fits = match how {
+            Look::Sizes => is_as_large,
+            Look::Whole => fits,
+        };
+        let is_read = file.sha1.is_some() && right.get(&file.way) == file.sha1.as_ref();
         let at = ours.join(&file.way);
-        if fits(&at, file).map_err(failed(&at))? {
+        let is_there = match is_read {
+            true => is_as_large(&at, file),
+            false => fits(&at, file),
+        };
+        if is_there.map_err(failed(&at))? {
             return Ok(None);
         }
         let has = |theirs: &PathBuf| fits(&theirs.join(&file.way), file).unwrap_or(false);

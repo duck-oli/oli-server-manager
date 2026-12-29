@@ -200,6 +200,7 @@ impl World {
             outside: self.fake.clone(),
             tx,
             cancel: self.cancel.clone(),
+            seen: Arc::default(),
         }
     }
 
@@ -1086,12 +1087,13 @@ async fn what_the_friend_has_is_copied_if_it_fits_and_stays_as_it_was() {
     ];
     fetched.sort();
     assert_eq!(world.fake.asked(), fetched);
-    let bytes = (log4j.len() + "a text".len() + "<Configuration/>".len()) as u64;
+    // The one that is as long as the right one is only found when it is read.
+    let bytes = ("a text".len() + "<Configuration/>".len()) as u64;
     assert_eq!(
         told,
         Need {
             bytes,
-            files: 3,
+            files: 2,
             java: 0
         }
     );

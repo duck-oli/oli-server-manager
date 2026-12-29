@@ -159,6 +159,7 @@ impl Pc {
             outside: self.fake.clone(),
             tx,
             cancel: self.cancel.clone(),
+            seen: Arc::default(),
         }
     }
 
@@ -1658,6 +1659,7 @@ async fn the_newest_of_the_four_real_loaders_are_made_ready() {
             outside: outside.clone(),
             tx,
             cancel: CancellationToken::new(),
+            seen: Arc::default(),
         };
         let watch = tokio::spawn(async move {
             let mut lines = Vec::new();
@@ -1697,6 +1699,7 @@ async fn the_newest_of_the_four_real_loaders_are_made_ready() {
             outside: outside.clone(),
             tx,
             cancel: CancellationToken::new(),
+            seen: Arc::default(),
         };
         assert_eq!(ready(game, &loader, &job).await.unwrap(), made);
         assert!(rx.try_recv().is_err(), "{kind:?} was made again");
@@ -1733,6 +1736,7 @@ async fn told_while_ready(
         outside: outside.clone(),
         tx,
         cancel: CancellationToken::new(),
+        seen: Arc::default(),
     };
     let watch = tokio::spawn(async move {
         let mut told = 0;
