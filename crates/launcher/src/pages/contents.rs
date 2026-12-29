@@ -36,6 +36,10 @@ pub(crate) struct Contents {
     /// The list that is of.
     of: Option<(Id, Place)>,
     scroll: ScrollHandle,
+    /// How much of the list was seen at once last.
+    tall: Pixels,
+    /// Of the switch of all that the friend put in.
+    all: FocusHandle,
     /// Below the button of the menu of the line the keyboard stands at.
     below: Below,
     pub(crate) lines: Lines,
@@ -53,6 +57,8 @@ impl Contents {
             cursor: Cursor::default(),
             of: None,
             scroll: ScrollHandle::new(),
+            tall: Pixels::ZERO,
+            all: cx.focus_handle(),
             below: Rc::default(),
             lines: Lines::default(),
             was: None,
@@ -80,6 +86,23 @@ impl Contents {
             offset.y = offset.y.min(Pixels::ZERO);
             self.scroll.set_offset(offset);
         }
+    }
+
+    /// Scrolls no further than the line needs to be seen, with the words over the first of
+    /// each group.
+    fn bring_into_view(&self, places: Places, at: usize) {
+        let (top, seen) = (places.top(at), self.scroll.bounds().size.height);
+        let above = match at {
+            0 => top,
+            at if at == places.own => size::LAUNCHER_GROUP,
+            _ => Pixels::ZERO,
+        };
+        let mut offset = self.scroll.offset();
+        offset.y = offset
+            .y
+            .min(seen - top - size::CONTENT_ROW)
+            .max(above - top);
+        self.scroll.set_offset(offset);
     }
 }
 
@@ -401,6 +424,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let list = self.contents_list(id, place, window, cx);
+        // Nothing but the friend's own is known yet: the rest is said to come below it.
+        let waits = self.server.contents.was.is_some() && waits(self.shown(cx), id);
         let id = id.clone();
         div()
             .id("contents-area")
@@ -416,7 +441,54 @@ impl Shell {
                 shell.put_files(&id, place, dropped.paths().to_vec(), cx);
             }))
             .child(list)
+            .when(waits, |this| this.child(waiting().min_h(size::CONTENT_ROW)))
             .into_any_element()
+    }
+
+    /// Keeps the keyboard in the list when what it was at goes: at no line, from which the
+    /// arrows go on, or at what adds a file once there is no list.
+    pub(crate) fn follow_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = &self.server.contents;
+        if !list.focus.contains_focused(window, cx) {
+            return;
+        }
+        let lines = self.lines_in_front(cx);
+        let lines = lines.filter(|(made, _)| !made.rows.is_empty());
+        let list = &self.server.contents;
+        let to = match lines {
+            None => &self.server.find,
+            Some((made, here)) => {
+                let is_there = match list.all.is_focused(window) {
+                    true => made.places.own > 0,
+                    false => here.is_some(),
+                };
+                if is_there || list.focus.is_focused(window) {
+                    return;
+                }
+                &list.focus
+            }
+        };
+        to.clone().focus(window, cx);
+    }
+
+    /// The line of the keyboard is not left under what opens below the list. One that was
+    /// not seen before stays where it is.
+    fn contents_resized(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let list = &mut self.server.contents;
+        let now = list.scroll.bounds().size.height;
+        let was = std::mem::replace(&mut list.tall, now);
+        if now >= was || !list.focus.contains_focused(window, cx) {
+            return;
+        }
+        let Some((made, Some(at))) = self.lines_in_front(cx) else {
+            return;
+        };
+        let list = &self.server.contents;
+        let top = made.places.top(at) + list.scroll.offset().y;
+        if top < was && top + size::CONTENT_ROW > Pixels::ZERO {
+            list.bring_into_view(made.places, at);
+            cx.notify();
+        }
     }
 
     fn contents_list(
@@ -432,6 +504,7 @@ impl Shell {
             self.server.contents.cursor = Cursor::default();
             self.server.contents.was = None;
             self.server.contents.scroll = ScrollHandle::new();
+            self.server.contents.tall = Pixels::ZERO;
         }
         let name = name_of(place);
         let shown = self.shown(cx);
@@ -460,6 +533,7 @@ impl Shell {
         }
         let places = made.places;
         let scroll = self.server.contents.scroll.clone();
+        let all_focus = self.server.contents.all.clone();
         // Until it was laid out once, what the largest window shows.
         let seen = match scroll.bounds().size.height {
             Pixels::ZERO => size::CONTENT_ROW * FIRST as f32,
@@ -502,11 +576,11 @@ impl Shell {
                         .top_0()
                         .child(div().flex_1().child(said("contents-own", words)))
                         .child(
-                            switch("contents-all", "내가 넣은 것 모두 켜기", !all_off).on_change(
-                                move |on, _, cx| {
+                            switch("contents-all", "내가 넣은 것 모두 켜기", !all_off)
+                                .track_focus(&all_focus)
+                                .on_change(move |on, _, cx| {
                                     launcher.read(cx).desk().turn_all(&id, place, on);
-                                },
-                            ),
+                                }),
                         ),
                 )
             })
@@ -539,7 +613,16 @@ impl Shell {
                 shell.contents_key(event, window, cx);
             }))
             .child(all);
+        // Where no line can show the focus, the list does.
+        let is_seen = here.is_some_and(|at| {
+            let top = places.top(at);
+            top < from + seen && top + size::CONTENT_ROW > from
+        });
+        let mark = focus_mark(&self.server.contents.focus, radius::CARD, window);
+        let (shell, tall) = (cx.entity().downgrade(), self.server.contents.tall);
+        let shown = scroll.clone();
         let area = card()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -547,7 +630,15 @@ impl Shell {
             .p(size::FILE_LIST_PAD)
             // The scroll bar has its place beside the lines.
             .pr(size::BAR_ROOM)
-            .child(list);
+            .child(list)
+            .children(mark.filter(|_| !is_seen))
+            .on_prepaint(move |_, window, cx| {
+                if shown.bounds().size.height != tall {
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.contents_resized(window, cx));
+                    });
+                }
+            });
         with_scrollbar(area, "contents-bar", &scroll, size::FILE_LIST_PAD)
             .h(places.high() + size::FILE_LIST_PAD * 2.)
             .flex_shrink(1.)
@@ -774,20 +865,7 @@ impl Shell {
         };
         let file = Some(made.rows[at].file());
         list.cursor = Cursor { at, file };
-        // Into view, with the words over the first of each group.
-        let places = made.places;
-        let (top, seen) = (places.top(at), list.scroll.bounds().size.height);
-        let above = match at {
-            0 => top,
-            at if at == places.own => size::LAUNCHER_GROUP,
-            _ => Pixels::ZERO,
-        };
-        let mut offset = list.scroll.offset();
-        offset.y = offset
-            .y
-            .min(seen - top - size::CONTENT_ROW)
-            .max(above - top);
-        list.scroll.set_offset(offset);
+        list.bring_into_view(made.places, at);
         cx.stop_propagation();
         cx.notify();
     }

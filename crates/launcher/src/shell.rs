@@ -109,6 +109,7 @@ impl Shell {
             self.show_finding(find, window, cx);
         }
         self.follow_finding(window, cx);
+        self.follow_contents(window, cx);
         if asks {
             self.ask_to_quit(window, cx);
         }
@@ -267,11 +268,18 @@ impl Render for Shell {
             .text(text::BODY)
             .text_color(color::TEXT)
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                if shell.downloads.open && event.keystroke.key == "escape" {
-                    cx.stop_propagation();
+                let closes = shell.downloads.open || shell.server.finding.is_some();
+                if event.keystroke.key != "escape" || !closes {
+                    return;
+                }
+                cx.stop_propagation();
+                // Held on, it is the press that was answered already.
+                if event.is_held {
+                    return;
+                }
+                if shell.downloads.open {
                     shell.close_downloads(window, cx);
-                } else if event.keystroke.key == "escape" && shell.server.finding.is_some() {
-                    cx.stop_propagation();
+                } else {
                     shell.leave_finding(window, cx);
                 }
             }))

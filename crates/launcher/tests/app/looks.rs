@@ -1,6 +1,9 @@
 //! Where things stand, how they look, and where the keyboard goes.
 
-use gpui_kit::{Background, Bounds, Hsla, Pixels, Rgba, px};
+use gpui_kit::{
+    Background, Bounds, Hsla, KeyDownEvent, Keystroke, Pixels, Rgba, ScrollDelta, ScrollEvent,
+    point, px,
+};
 use mcsm_launcher::app::Tab;
 use mcsm_ui::tokens::{color, size as sizes};
 
@@ -83,6 +86,31 @@ fn is_within(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
         && inner.bottom() <= outer.bottom()
 }
 
+/// The repeat of a key that is held.
+fn hold(run: &Run, cx: &mut TestAppContext, key: &'static str) {
+    let event = KeyDownEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    run.step(cx, |window, cx| {
+        window.dispatch_event(event.to_platform_input(), cx);
+    });
+}
+
+/// Turns the wheel over `part`: up by so much.
+fn scroll(run: &Run, cx: &mut TestAppContext, part: &'static str, by: f32) {
+    let position = of_id(run, cx, part).center();
+    let event = ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(by))),
+        ..ScrollEvent::default()
+    };
+    run.step(cx, |window, cx| {
+        window.dispatch_event(event.to_platform_input(), cx);
+    });
+}
+
 // The list of a server
 
 #[gpui_kit::test]
@@ -130,6 +158,97 @@ fn the_list_stays_where_it_is_when_something_comes_in_above(cx: &mut TestAppCont
     run.step(cx, |_, _| ());
     assert!(!run.shows(cx, "new.jar"));
     assert_eq!(named(&run, cx, "Mod 280").top(), before);
+}
+
+/// Presses `name` with the keyboard, which goes there from the list.
+fn use_with_the_keyboard(run: &Run, cx: &mut TestAppContext, name: &str) {
+    tab_to(run, cx, name);
+    run.press(cx, "enter");
+}
+
+/// What is taken out by its menu does not take the keyboard with it.
+#[gpui_kit::test]
+fn the_keyboard_stays_in_the_list_when_its_line_goes(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    tab_to(&run, cx, "모드 목록");
+    run.press(cx, "down");
+    use_with_the_keyboard(&run, cx, "내 모드 2.jar 메뉴");
+    run.press(cx, "end");
+    run.press(cx, "enter");
+    assert_eq!(run.asked(), ["take out mine 내 모드 2.jar"]);
+    assert!(!run.shows(cx, "내 모드 2.jar 메뉴"));
+    assert!(focused(&run, cx, "모드 목록"));
+    // It is seen where the keyboard is, though it stands at no line.
+    let area = of_id(&run, cx, "contents-area");
+    let lines = framed(&run, cx, color::BAR);
+    assert!(
+        lines.iter().any(|line| line.contains(&area.origin)),
+        "{lines:?}"
+    );
+    // No other file is turned by it, and the arrows go on from there.
+    run.press(cx, "space");
+    assert_eq!(run.asked(), Vec::<String>::new());
+    run.press(cx, "down");
+    run.press(cx, "space");
+    let asked = run.asked();
+    assert!(
+        asked.len() == 1 && asked[0].starts_with("turn mine"),
+        "{asked:?}"
+    );
+}
+
+/// With the last line it goes to what adds one.
+#[gpui_kit::test]
+fn the_keyboard_goes_on_when_nothing_is_left_of_a_list(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-only");
+    let empty = |shown: &mut Shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        Arc::make_mut(&mut of.mine).files.clear();
+    };
+    tab_to(&run, cx, "모드 목록");
+    run.change(cx, empty);
+    assert!(run.shows(cx, "모드가 없습니다"));
+    assert!(focused(&run, cx, "모드 찾기"));
+    // And from the switch of all that is one's own, where the server has some.
+    let run = small(cx, "mine");
+    tab_to(&run, cx, "내가 넣은 것 모두 켜기");
+    run.change(cx, empty);
+    assert!(focused(&run, cx, "모드 목록"));
+}
+
+#[gpui_kit::test]
+fn a_button_of_a_line_keeps_the_keyboard_where_the_line_goes(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    tab_to(&run, cx, "모드 목록");
+    run.press(cx, "down");
+    let button = "내 모드 2.jar 메뉴";
+    tab_to(&run, cx, button);
+    drop_on(&run, cx, "contents-area", &["가.jar"]);
+    assert!(focused(&run, cx, button));
+}
+
+/// The line of the keyboard is not left under what opens below the list.
+#[gpui_kit::test]
+fn a_notice_does_not_cover_the_line_of_the_keyboard(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    tab_to(&run, cx, "모드 목록");
+    run.press(cx, "end");
+    run.desk.demo.tell("알림", false, None);
+    cx.run_until_parked();
+    run.wait(cx, 300);
+    run.step(cx, |_, _| ());
+    let area = of_id(&run, cx, "contents-area");
+    assert!(is_within(named(&run, cx, "Mod 300"), area));
+    // Who looks elsewhere with the wheel is left there.
+    let run = small(cx, "mine-many");
+    tab_to(&run, cx, "모드 목록");
+    run.press(cx, "end");
+    scroll(&run, cx, "contents-list", 2000.);
+    let before = named(&run, cx, "Mod 300").top();
+    run.desk.demo.tell("알림", false, None);
+    cx.run_until_parked();
+    run.wait(cx, 300);
+    assert_eq!(named(&run, cx, "Mod 300").top(), before);
 }
 
 /// The arrows move the list only as far as their line needs to be seen.
@@ -287,6 +406,26 @@ fn until_the_list_has_come_it_is_said_so(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, WAITS));
 }
 
+/// What is one's own is known sooner than what the server has.
+#[gpui_kit::test]
+fn below_ones_own_it_is_said_that_the_list_of_the_server_comes(cx: &mut TestAppContext) {
+    const WAITS: &str = "파일을 확인하는 중";
+    let run = small(cx, "mine-many");
+    assert!(!run.shows(cx, WAITS));
+    let await_it = |shown: &mut Shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        (of.pack, of.files) = (None, Files::Unknown);
+    };
+    run.change(cx, await_it);
+    assert!(run.shows(cx, "내 모드 1.jar"));
+    let (area, words) = (
+        of_id(&run, cx, "contents-area"),
+        of_id(&run, cx, "contents-wait"),
+    );
+    assert!(is_within(words, area), "{words:?} {area:?}");
+    assert!(of_id(&run, cx, "contents-list").bottom() <= words.top());
+}
+
 /// Below what can be under a notice there is room for it.
 #[gpui_kit::test]
 fn a_notice_lies_over_no_list(cx: &mut TestAppContext) {
@@ -347,6 +486,24 @@ fn the_servers_of_the_rail_are_one_stop_of_tab(cx: &mut TestAppContext) {
     assert!(focused(&run, cx, second));
 }
 
+/// Also where it was scrolled away while the focus was elsewhere.
+#[gpui_kit::test]
+fn a_server_that_gets_the_focus_is_brought_into_sight(cx: &mut TestAppContext) {
+    let run = small(cx, "40");
+    let last = "마을 5기, 꺼짐";
+    tab_to(&run, cx, "모드 실험실, 켜짐");
+    run.press(cx, "end");
+    run.press(cx, "enter");
+    run.press(cx, "tab");
+    assert!(focused(&run, cx, "링크로 추가"));
+    scroll(&run, cx, "servers", 5000.);
+    let servers = of_id(&run, cx, "servers");
+    assert!(!is_within(named(&run, cx, last), servers));
+    run.press(cx, "shift-tab");
+    assert!(focused(&run, cx, last));
+    assert!(is_within(named(&run, cx, last), servers));
+}
+
 // Searching
 
 #[gpui_kit::test]
@@ -371,6 +528,9 @@ fn escape_takes_the_words_first_and_then_closes_the_finding(cx: &mut TestAppCont
     run.wait(cx, 1000);
     let last = run.desk.searched.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.text, "");
+    // Held on, it is the same press.
+    hold(&run, cx, "escape");
+    assert!(run.shows(cx, "찾은 것"));
     run.press(cx, "escape");
     assert!(run.shows(cx, "모드 목록"));
 }

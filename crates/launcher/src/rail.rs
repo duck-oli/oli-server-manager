@@ -30,8 +30,9 @@ pub(crate) struct Rail {
     scroll: ScrollHandle,
     /// Kept by the server, so that the focus stays on a tile that moves.
     focus: HashMap<Id, FocusHandle>,
-    /// The tile that was brought into view last.
+    /// The tile that was brought into view last, and whether it had the focus.
     seen: Option<Id>,
+    had_focus: bool,
 }
 
 /// What a tile of the rail shows.
@@ -208,16 +209,18 @@ impl Shell {
     }
 
     /// Scrolls the row to the tile the keyboard has reached, or else to that of the page,
-    /// when it is another than before.
+    /// when it is another than before. One that gets the focus may have been scrolled away.
     fn bring_into_view(&mut self, tiles: &[Tile], page: &Page, window: &Window) {
         let mut focused = self.rail.focus.iter();
         let focused = focused.find(|(_, focus)| focus.is_focused(window));
+        let has_focus = focused.is_some();
+        let got_focus = !std::mem::replace(&mut self.rail.had_focus, has_focus) && has_focus;
         let now = match (focused, page) {
             (Some((id, _)), _) => Some(id.clone()),
             (None, Page::Server(id)) => Some(id.clone()),
             _ => None,
         };
-        if now != self.rail.seen {
+        if now != self.rail.seen || got_focus {
             let at = tiles.iter().find(|tile| Some(&tile.id) == now.as_ref());
             if let Some(tile) = at {
                 let scroll = &self.rail.scroll;
