@@ -1377,15 +1377,12 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
     // With them what only the pack would have brought.
     assert_eq!((told.left_out, told.left_out_needed), (4, true));
 
-    // The server has another game by now: the mods would not load there.
+    // The server has another game by now: nothing of the pack is for it, so
+    // nothing of it is missing.
     fs::write(folder.join("a.json"), pack("1.20.1").to_string()).unwrap();
     let older = pack_of(&world.again()).await;
-    // Mods of another game would not load: they are not missing.
-    assert_eq!((older.left_out, older.left_out_needed), (2, true));
-    assert_eq!(
-        names(&older),
-        ["optional.jar", "shared.jar", "pretty.zip", "shine.zip"]
-    );
+    assert_eq!((older.left_out, older.left_out_needed), (0, false));
+    assert_eq!(names(&older), ["optional.jar", "shared.jar"]);
 }
 
 /// Writes what is noted of the modpack of the one server.
