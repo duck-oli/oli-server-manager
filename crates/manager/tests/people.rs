@@ -1057,6 +1057,40 @@ fn nothing_is_read_while_the_window_is_not_seen(cx: &mut TestAppContext) {
     assert_eq!(run.backend.people_reads(), back + 1);
 }
 
+/// A reading that waited for the one before it does not begin for a page that
+/// is not seen any more.
+#[gpui_kit::test]
+fn a_reading_that_waited_does_not_begin_once_the_page_is_not_seen(cx: &mut TestAppContext) {
+    let run = players(cx);
+    run.backend.hold_people_reads();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    let reads = run.backend.people_reads();
+    // Another is wanted while that one is under way.
+    let mut overview = run.backend.overview_now(OAK);
+    overview.players.online = 1;
+    overview.players.names = vec!["Haneul7".to_string()];
+    run.backend.set_overview(OAK, overview);
+    cx.run_until_parked();
+    assert_eq!(run.backend.people_reads(), reads, "one at a time");
+
+    run.open_page(cx, Page::Files);
+    run.backend.release_people_read(0);
+    cx.run_until_parked();
+    assert_eq!(
+        run.backend.people_reads(),
+        reads,
+        "nothing begins for a page that is left"
+    );
+
+    // Back, it is read anew.
+    run.open_page(cx, Page::Users);
+    assert_eq!(run.backend.people_reads(), reads + 1);
+    run.backend.release_people_read(1);
+    cx.run_until_parked();
+    assert_eq!(run.description(cx, "Haneul7"), "접속 중");
+}
+
 #[gpui_kit::test]
 fn a_change_of_who_is_there_is_read_at_once(cx: &mut TestAppContext) {
     let run = players(cx);
