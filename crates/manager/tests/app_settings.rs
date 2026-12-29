@@ -1588,3 +1588,26 @@ fn a_long_path_is_one_line_and_whole_under_the_mouse(cx: &mut TestAppContext) {
     cx.run_until_parked();
     run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
 }
+
+#[gpui_kit::test]
+fn another_part_of_the_app_settings_comes_up_into_its_place(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(stopped_demo()));
+    let top = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find("app-settings-page").bounds().top()
+        })
+    };
+    let still = top(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(top(cx), still, "what is there does not move");
+    for part in ["백업", "정보", "일반"] {
+        run.part(cx, part);
+        assert_eq!(top(cx), still + mcsm_ui::tokens::size::ARRIVE, "{part}");
+        cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
+        assert_eq!(top(cx), still, "{part}");
+    }
+    // Without the animations of Windows it is in its place at once.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    run.part(cx, "서버");
+    assert_eq!(top(cx), still);
+}

@@ -1159,7 +1159,9 @@ impl Render for ToastHost {
             self.last = self.toast.clone();
         }
         let Some(Toast { message, action }) = self.last.clone() else {
-            return div().into_any_element();
+            // Also where it goes at once, without animations: a focus in it goes
+            // back to what had it.
+            return usable("notice", false, gpui_kit::Empty, window, cx).into_any_element();
         };
         let has_action = action.is_some();
         let action = action.map(|(label, handler)| -> Btn {

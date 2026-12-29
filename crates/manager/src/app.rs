@@ -82,7 +82,7 @@ use crate::{
     open::Place,
     pages::{
         add_server::{AddForm, Listed as FolderListed, Mode},
-        object,
+        home, object,
         settings::SettingsDemo,
     },
     shell::Shell,
@@ -781,6 +781,12 @@ impl AppModel {
 
     pub fn settings(&self) -> Option<&AppSettings> {
         self.settings.as_ref()
+    }
+
+    /// How far back the curves reach, by the pace that is chosen.
+    pub fn span(&self) -> Duration {
+        let pace = self.settings.as_ref().map(|settings| settings.look_pace);
+        pace.unwrap_or_default().span()
     }
 
     pub fn folded(&self) -> bool {
@@ -2298,9 +2304,7 @@ impl AppModel {
                         let is_new = match page {
                             Page::Overview | Page::Performance => *now != before,
                             Page::Users => now.players != before.players,
-                            Page::Home => {
-                                (&now.players, now.usage) != (&before.players, before.usage)
-                            }
+                            Page::Home => home::shown_of(now) != home::shown_of(&before),
                             _ => false,
                         };
                         if is_new {

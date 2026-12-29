@@ -3134,7 +3134,8 @@ async fn usage_is_measured_while_it_runs() {
     assert!((1..1000).contains(&usage.memory_mb), "{usage:?}");
     assert_eq!(usage.net, None);
     let last = seen.history.last().unwrap();
-    assert_eq!((last.at, last.usage), (seen.history_now, usage));
+    assert_eq!(last.usage, usage);
+    assert!(last.at <= seen.history_now && seen.history_holds);
 
     world.supervisor.stop("a").await.unwrap();
     let after = world.supervisor.overview("a").borrow().clone();
@@ -3454,8 +3455,9 @@ async fn a_look_that_hangs_holds_up_no_other_server() {
     for id in ["a", "b", "c"] {
         world.run(id).await;
     }
-    for id in ["b", "c"] {
-        world.seen(id, |now| now.usage.is_some()).await;
+    // The one with the drive is read too, again and again.
+    for id in ["a", "b", "c"] {
+        world.seen(id, |now| now.history.len() > 5).await;
     }
     // It can be used all the same.
     world.log("a", "x joined the game");

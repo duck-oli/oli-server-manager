@@ -1,9 +1,11 @@
 //! What the chosen server uses of processor, memory, disk and network, now and
-//! in the last ten minutes: four cards of one size.
+//! in the last minutes: four cards of one size.
 //!
 //! The page only reads [`AppModel`]. Sizes of files, folders and drives are
 //! counted in 1024, as Explorer does, and memory too, as it is set; rates and
 //! amounts of the network in thousands.
+
+use std::time::Duration;
 
 use gpui_kit::{
     AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -16,7 +18,7 @@ use mcsm_core::{
     net_agent::{NetState, NoNet},
 };
 use mcsm_ui::{
-    BtnStyle, FULL_AT, Pointing, Scale, WARN_AT, button, card, split_bar,
+    BtnStyle, FULL_AT, Pointing, Scale, WARN_AT, button, card, recent, split_bar,
     tokens::{StyledText as _, color, radius, size as sizes, text},
     usage_curve,
     usage_curve::UsageCurve,
@@ -113,11 +115,11 @@ fn at_least(bytes: u64) -> String {
 }
 
 /// The top of the network's curve: 1, 2 or 5 times a power of ten that holds the
-/// highest rate of the ten minutes, and at least 1 MB/s. So a new value moves the
+/// highest rate of the last `span`, and at least 1 MB/s. So a new value moves the
 /// scale only when it passes such a step.
-pub fn net_top(overview: &Overview) -> f32 {
+pub fn net_top(overview: &Overview, span: Duration) -> f32 {
     let highest = overview
-        .lately()
+        .lately(span)
         .filter_map(|of| of.usage.net)
         .map(|net| net.up.max(net.down))
         .max()
@@ -170,19 +172,27 @@ struct Reading {
     /// Whether this app runs it, and so can measure it.
     ours: bool,
     overview: Overview,
+    /// How far back the curves reach.
+    span: Duration,
     memory_mb: u32,
     kind: ServerKind,
 }
 
 impl Reading {
-    fn of(view: &ServerView) -> Reading {
+    fn of(view: &ServerView, span: Duration) -> Reading {
         Reading {
             live: !view.state.is_off(),
             ours: view.state.is_ours(),
             overview: view.overview.clone(),
+            span,
             memory_mb: view.config.memory_mb,
             kind: view.config.kind,
         }
+    }
+
+    /// "최근 5분", or how long the curves are.
+    fn recent(&self) -> String {
+        recent(self.span.as_secs_f64())
     }
 
     /// Why its network is not measured, if it has a process and that is so.
@@ -213,7 +223,7 @@ impl Reading {
     /// What is pointed at on a curve that points at `ago`, and when that was.
     /// Pointing at now is as pointing at nothing.
     fn pointed(&self, ago: Option<f64>) -> Option<(Pointing, String)> {
-        let at = pages::past(&self.overview, |_| None).pointing(ago?);
+        let at = pages::past(&self.overview, self.span, |_| None).pointing(ago?);
         Some((at, pages::ago(at)?))
     }
 }
@@ -252,7 +262,7 @@ impl PerformancePage {
         // one that is gone cannot say that it was left.
         let gone = model
             .current()
-            .is_some_and(|view| Reading::of(view).unsupported().is_some());
+            .is_some_and(|view| Reading::of(view, model.span()).unsupported().is_some());
         if gone {
             self.pointed[Metric::Net as usize] = None;
         }
@@ -295,24 +305,28 @@ impl PerformancePage {
             Metric::Cpu => usage.cpu,
             _ => memory::height(usage.memory_mb, given),
         };
-        let past = pages::past(&reading.overview, |usage| Some(height(usage)));
+        let past = pages::past(&reading.overview, reading.span, |usage| Some(height(usage)));
         let now = reading.now(say);
         let pointed = reading.pointed(self.pointed[metric as usize]);
         let (value, note) = match pointed {
             Some((at, ago)) => (reading.then(at, |usage| Some(say(usage))), ago),
-            None => (now.clone(), "최근 10분".into()),
+            None => (now.clone(), reading.recent()),
         };
 
         let highest = reading
             .overview
-            .lately()
+            .lately(reading.span)
             .map(|of| of.usage)
             .max_by(|a, b| height(*a).total_cmp(&height(*b)))
             .map_or_else(
                 || "기록 없음".into(),
                 |usage| format!("최고 {}", say(usage)),
             );
-        let name = format!("{} 최근 10분, 지금 {now}, {highest}", metric.title());
+        let name = format!(
+            "{} {}, 지금 {now}, {highest}",
+            metric.title(),
+            reading.recent()
+        );
         let history = reading.overview.history.clone();
         let spoken = move |at| {
             let value = |point: usize| history.get(point).map(|of| say(of.usage));
@@ -327,7 +341,7 @@ impl PerformancePage {
         let curve = self.pointing(metric, curve, cx);
 
         let (line_id, sentence) = match metric {
-            Metric::Cpu => ("cpu-line", highest_line(&reading.overview)),
+            Metric::Cpu => ("cpu-line", highest_line(reading)),
             _ => ("memory-line", free_memory_line(reading)),
         };
         let (value_id, note_id, title_id, card_id) = match metric {
@@ -391,7 +405,8 @@ impl PerformancePage {
 
         let rates = match state {
             _ if !reading.live => None,
-            NetState::Measuring { rate, .. } => Some(rate),
+            // That of the last reading, as the end of the curve is.
+            NetState::Measuring { .. } => Some(reading.overview.usage.and_then(|usage| usage.net)),
             _ => None,
         };
         let value = match (pointed, rates) {
@@ -418,7 +433,7 @@ impl PerformancePage {
         };
 
         let of = |pick: fn(Net) -> u64| {
-            pages::past(&reading.overview, |usage| {
+            pages::past(&reading.overview, reading.span, |usage| {
                 usage.net.map(|net| pick(net) as f32)
             })
         };
@@ -431,21 +446,21 @@ impl PerformancePage {
         };
         let highest = reading
             .overview
-            .lately()
+            .lately(reading.span)
             .filter_map(|of| of.usage.net)
             .reduce(|a, b| Net {
                 up: a.up.max(b.up),
                 down: a.down.max(b.down),
             })
             .map_or_else(|| "기록 없음".into(), |net| format!("최고 {}", both(net)));
-        let name = format!("네트워크 최근 10분, 지금 {now}, {highest}");
+        let name = format!("네트워크 {}, 지금 {now}, {highest}", reading.recent());
         let history = reading.overview.history.clone();
         let spoken = move |at| {
             let value = |point: usize| history.get(point)?.usage.net.map(both);
             pages::say_pointed(at, &now, value)
         };
         let scale = Scale::Auto {
-            min_top: net_top(&reading.overview),
+            min_top: net_top(&reading.overview, reading.span),
         };
         let id = curve_id(Metric::Net, server);
         let curve = usage_curve(id, of(|net| net.up), None, Vec::new())
@@ -526,9 +541,10 @@ fn both(net: Net) -> String {
 }
 
 /// The highest value and when it was, the latest of those that are as high.
-fn highest_line(overview: &Overview) -> String {
+fn highest_line(reading: &Reading) -> String {
+    let overview = &reading.overview;
     let highest = overview
-        .lately()
+        .lately(reading.span)
         .max_by(|a, b| a.usage.cpu.total_cmp(&b.usage.cpu));
     let Some(highest) = highest else {
         return "아직 기록이 없습니다".into();
@@ -691,7 +707,7 @@ impl Render for PerformancePage {
         let model = self.model.read(cx);
         let found = model
             .selected()
-            .and_then(|item| Some((item.id.clone(), Reading::of(item.view()?))));
+            .and_then(|item| Some((item.id.clone(), Reading::of(item.view()?, model.span()))));
         let Some((id, reading)) = found else {
             return div().into_any_element();
         };

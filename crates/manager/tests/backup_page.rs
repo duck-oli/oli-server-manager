@@ -26,6 +26,7 @@ use mcsm_core::{
     jobs::JobState,
     model::ServerKind,
     plans::{AUTO_BACKUP, BackupPlan, Plans, TimeOfDay, When},
+    rights::Use,
     run::RunState,
     schedule::{Clock as _, Local, WindowsClock},
 };
@@ -35,7 +36,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend},
     open_main_window,
 };
-use mcsm_ui::tokens::motion;
+use mcsm_ui::tokens::{color, motion};
 
 const OAK: &str = "oak";
 const NAME: &str = "참나무 마을";
@@ -2219,4 +2220,298 @@ fn a_limit_switched_off_stays_off_whatever_a_count_says(cx: &mut TestAppContext)
     assert!(!run.shows(cx, "지워집니다"));
     assert!(!run.checked(cx, "전체 용량 제한 켜기"));
     assert_eq!(run.value(cx, "전체 용량 제한, GB"), "30");
+}
+
+// What is seen, what moves and what is waited for
+
+fn resize(run: &Run, cx: &mut TestAppContext, width: f32, height: f32) {
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx)
+        .simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+    cx.run_until_parked();
+}
+
+/// The one of `names` that has the keyboard.
+fn focused_of<'a>(run: &Run, cx: &mut TestAppContext, names: &'a [String]) -> Option<&'a String> {
+    run.step(cx, |window, _| {
+        names.iter().find(|name| {
+            let found = window.try_find_by_label(name.as_str());
+            found.is_some_and(|found| found.focused() == Some(true))
+        })
+    })
+}
+
+/// The button of this name is wholly in the part of the list that is seen.
+fn in_sight(run: &Run, cx: &mut TestAppContext, name: &str) -> bool {
+    run.step(cx, |window, _| {
+        let view = window.find("backup-list").bounds();
+        let at = window.find_by_label(name).bounds();
+        at.top() >= view.top() && at.bottom() <= view.bottom()
+    })
+}
+
+#[gpui_kit::test]
+fn the_keyboard_brings_the_backup_it_is_on_into_sight(cx: &mut TestAppContext) {
+    let mut overview = sample_overview();
+    overview.auto.backups = (0..16)
+        .map(|n| {
+            let id = format!("m{n}");
+            auto_info(&id, local_at(-n, 12, 0), Cause::OnStop, MIB, false)
+        })
+        .collect();
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, overview);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    resize(&run, cx, 940., 600.);
+    let mut names = run.names(cx);
+    names.retain(|name| name.ends_with(", 되살리기"));
+    names.dedup();
+    assert_eq!(names.len(), 16, "{names:?}");
+
+    let mut reached = 0;
+    for key in ["tab", "shift-tab"] {
+        for _ in 0..45 {
+            run.press(cx, key);
+            if let Some(at) = focused_of(&run, cx, &names) {
+                reached += 1;
+                assert!(in_sight(&run, cx, at), "{key}: {at}");
+            }
+        }
+    }
+    assert!(reached >= 24, "{reached}");
+
+    // It is the keyboard that moves the list: scrolled away by the wheel, it
+    // stays where it was put.
+    let last = &names[15];
+    run.tab_to(cx, last);
+    assert!(in_sight(&run, cx, last));
+    run.step(cx, |window, cx| {
+        let up = gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(4000.));
+        window.scroll("backup-list", gpui_kit::ScrollDelta::Pixels(up), cx);
+    });
+    run.step(cx, |window, _| window.refresh());
+    assert!(!in_sight(&run, cx, last));
+}
+
+/// Where the list of the backups begins.
+fn list_top(run: &Run, cx: &mut TestAppContext) -> Pixels {
+    run.step(cx, |window, _| {
+        window.find("backup-list-place").bounds().top()
+    })
+}
+
+fn manual_job() -> BackupJob {
+    BackupJob {
+        id: 7,
+        server_id: OAK.into(),
+        work: Work::Manual,
+        stage: Stage::Copying,
+        done: 1,
+        total: Some(4),
+        state: JobState::Active,
+    }
+}
+
+/// Lets `ms` of the movements go by, and draws.
+fn passes(run: &Run, cx: &mut TestAppContext, ms: u64) {
+    wait(cx, ms);
+    run.step(cx, |window, _| window.refresh());
+}
+
+#[gpui_kit::test]
+fn the_card_of_a_job_takes_its_place_by_its_height(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let jobs = |cx: &mut TestAppContext, jobs: Vec<BackupJob>| {
+        run.backend.set_backup_jobs(jobs);
+        cx.run_until_parked();
+    };
+    let without = list_top(&run, cx);
+    jobs(cx, vec![manual_job()]);
+    let with = list_top(&run, cx);
+    assert_ne!(with, without);
+    jobs(cx, Vec::new());
+    assert_eq!(list_top(&run, cx), without);
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let between = |at: Pixels| at > without.min(with) && at < without.max(with);
+    for (to, shown) in [(with, vec![manual_job()]), (without, Vec::new())] {
+        jobs(cx, shown);
+        passes(&run, cx, 40);
+        let at = list_top(&run, cx);
+        assert!(between(at), "{without:?} {at:?} {with:?}");
+        passes(&run, cx, 300);
+        assert_eq!(list_top(&run, cx), to);
+    }
+}
+
+#[gpui_kit::test]
+fn the_word_on_one_drive_opens_and_does_not_jump(cx: &mut TestAppContext) {
+    let inside = r"C:\Users\me\OneDrive\백업";
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    backend.set_parent(
+        inside,
+        ParentFolder {
+            writable: true,
+            one_drive: true,
+            own: false,
+            rights: mcsm_core::rights::Need::Nothing,
+        },
+    );
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    let at = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find_by_label("백업 폴더 바꾸기").bounds().top()
+        })
+    };
+    let closed = at(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.choose_folder(cx, inside);
+    run.answer(cx, "그대로 두기");
+    passes(&run, cx, 40);
+    let between = at(cx);
+    passes(&run, cx, 300);
+    let open = at(cx);
+    assert!(run.shows(cx, ONE_DRIVE));
+    assert_ne!(open, closed);
+    assert!(
+        between > closed.min(open) && between < closed.max(open),
+        "{closed:?} {between:?} {open:?}"
+    );
+
+    // What is there with the page stands at once.
+    run.click(cx, "백업 설정 닫기");
+    passes(&run, cx, 300);
+    run.click(cx, "백업 설정");
+    passes(&run, cx, 210);
+    assert_eq!(at(cx), open);
+}
+
+#[gpui_kit::test]
+fn a_ring_is_there_until_the_backups_are_read(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.hold_backup_listing();
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    assert!(run.has(cx, "백업을 불러오는 중"));
+    run.backend.release_backup_listing();
+    cx.run_until_parked();
+    assert!(!run.has(cx, "백업을 불러오는 중"));
+    assert!(run.has(cx, "지금 백업"));
+}
+
+#[gpui_kit::test]
+fn an_empty_tab_says_so_in_the_middle_of_its_room(cx: &mut TestAppContext) {
+    let mut overview = sample_overview();
+    overview.manual.backups.clear();
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, overview);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "수동 백업");
+    run.step(cx, |window, _| {
+        let said = window.find_by_label("아직 백업이 없습니다").bounds();
+        let tabs = window.find_by_label("백업 종류").bounds();
+        let settings = window.find_by_label("백업 설정").bounds();
+        let middle = (tabs.left() + settings.right()) / 2.;
+        let off = (said.center().x - middle).abs();
+        assert!(off < gpui_kit::px(2.), "{said:?} {middle:?}");
+        // As wide as its words, not as a card.
+        assert!(said.size.width < gpui_kit::px(400.), "{said:?}");
+        // The button above is not there a second time.
+        assert_eq!(window.find_all_by_label("지금 백업").len(), 1);
+    });
+}
+
+/// Whether the button of this id has the blue ground.
+fn blue(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
+    run.step(cx, |window, _| {
+        let at = window.find(id).bounds();
+        let scale = window.scale_factor();
+        let accent = gpui_kit::Background::from(color::ACCENT);
+        window.painted_quads().iter().any(|quad| {
+            let quad_at = quad.bounds.map(|part| gpui_kit::px(part.0 / scale));
+            quad.background == accent && at.contains(&quad_at.center())
+        })
+    })
+}
+
+#[gpui_kit::test]
+fn the_start_in_the_head_is_not_blue_beside_that_of_the_page(cx: &mut TestAppContext) {
+    let backend = backend_with_backups().with_server("lab", "모드 실험실");
+    backend.set_state(OAK, RunState::Stopped);
+    let run = launch(cx, backend);
+    assert!(blue(&run, cx, "power"), "on the first page");
+    run.open_backups(cx);
+    assert!(!blue(&run, cx, "power"));
+    assert!(blue(&run, cx, "backup-now"));
+    // The settings have no blue button of their own.
+    run.click(cx, "백업 설정");
+    assert!(blue(&run, cx, "power"));
+    run.click(cx, "백업 설정 닫기");
+    assert!(!blue(&run, cx, "power"));
+    run.click(cx, "예약");
+    assert!(!blue(&run, cx, "power"));
+    assert!(blue(&run, cx, "add-schedule"));
+    run.click(cx, "현황");
+    assert!(blue(&run, cx, "power"));
+}
+
+#[gpui_kit::test]
+fn the_word_on_one_drive_is_of_the_folder_that_is_shown(cx: &mut TestAppContext) {
+    let (inside, plain) = (r"C:\Users\me\OneDrive\백업", r"D:\new");
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    backend.set_parent(
+        inside,
+        ParentFolder {
+            writable: true,
+            one_drive: true,
+            own: false,
+            rights: mcsm_core::rights::Need::Nothing,
+        },
+    );
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    // The second look at a folder that was chosen does not come back yet: what
+    // the choice found out is said of it.
+    for (dir, told) in [(inside, true), (plain, false)] {
+        run.choose_folder(cx, dir);
+        run.backend.hold_check(dir);
+        run.answer(cx, "그대로 두기");
+        assert!(run.shows(cx, dir), "{dir} is shown");
+        assert_eq!(run.shows(cx, ONE_DRIVE), told, "{dir}");
+        run.backend.release_check(dir);
+        cx.run_until_parked();
+        assert_eq!(run.shows(cx, ONE_DRIVE), told, "{dir}");
+    }
+}
+
+/// Grey only while the blue button of the page can be pressed.
+#[gpui_kit::test]
+fn the_start_in_the_head_is_blue_while_that_of_the_page_waits(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    backend.need_rights(r"D:\old", Use::Backups);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    assert!(!blue(&run, cx, "power"));
+    // While something else is done with the backups.
+    run.backend.set_backup_jobs(vec![manual_job()]);
+    cx.run_until_parked();
+    assert!(run.disabled(cx, "지금 백업"));
+    assert!(blue(&run, cx, "power"));
+    run.backend.set_backup_jobs(Vec::new());
+    cx.run_until_parked();
+    assert!(!blue(&run, cx, "power"));
+    // While Windows is asked for the rights of a backup.
+    run.backend.hold_rights();
+    run.click(cx, "지금 백업");
+    run.answer(cx, "백업하기");
+    assert!(blue(&run, cx, "power"));
+    run.backend.release_rights();
 }

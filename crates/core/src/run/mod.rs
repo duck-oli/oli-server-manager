@@ -590,7 +590,7 @@ impl Supervisor {
         self.slot(id).console.read()
     }
 
-    /// What a server uses, its last ten minutes, its room and who is there, now and from
+    /// What a server uses, its last half hour, its room and who is there, now and from
     /// now on. Watchers are told only when something is different.
     ///
     /// The folder is counted when this is first called for a server, and while it
@@ -660,6 +660,11 @@ impl Supervisor {
         {
             self.slot(id).meter.wake_up();
         }
+    }
+
+    /// A server was removed from the list. What was read of it goes too.
+    pub fn removed(&self, id: &str) {
+        self.slot(id).meter.forget();
     }
 
     /// Lets the folder of a server be counted again, after something in it was

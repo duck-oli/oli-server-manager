@@ -1052,7 +1052,7 @@ fn tokens_hold_the_dimensions_of_design_md() {
             (tokens::CURVE_FILL_OPACITY * 100.).round()
         ),
         format!("CPU가 {WARN_AT}%를 넘은"),
-        format!("바깥 양쪽 {}초", mcsm_ui::BLEND_SECONDS as u32),
+        format!("바깥 양쪽 폭의 {}분의 1", (1. / mcsm_ui::BLEND).round()),
         format!("서버 줄({})", one(sizes::RAIL)),
         format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
         format!(
@@ -1502,9 +1502,9 @@ fn split_bar_puts_a_large_rest_first() {
     assert!(pieces.is_sorted_by(|a, b| a.0 >= b.0));
 }
 
-/// When the value `ix` of sixty was, which are ten minutes together.
+/// When the value `ix` of sixty was, which are five minutes together.
 fn time_of(ix: usize) -> f64 {
-    ix as f64 * 600. / 59.
+    ix as f64 * mcsm_ui::usage_curve::SPAN / 59.
 }
 
 /// Sixty values, `at` those places and gaps elsewhere.
@@ -1561,12 +1561,12 @@ fn curve_says_the_value_now_and_the_highest(cx: &mut TestAppContext) {
     });
     step(cx, window, |window, _| {
         for (id, name) in [
-            ("cpu", "최근 10분, 지금 23, 최고 92"),
-            ("off", "최근 10분, 지금 값 없음, 최고 40"),
-            ("empty", "최근 10분, 기록 없음"),
+            ("cpu", "최근 5분, 지금 23, 최고 92"),
+            ("off", "최근 5분, 지금 값 없음, 최고 40"),
+            ("empty", "최근 5분, 기록 없음"),
             (
                 "net",
-                "최근 10분, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
+                "최근 5분, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
             ),
         ] {
             assert!(window.try_find_by_label(name).is_some(), "{id}: {name}");
@@ -1598,7 +1598,7 @@ fn curve_keeps_odd_values_on_the_scale(cx: &mut TestAppContext) {
     step(cx, window, |window, _| {
         assert!(
             window
-                .try_find_by_label("최근 10분, 지금 100, 최고 100")
+                .try_find_by_label("최근 5분, 지금 100, 최고 100")
                 .is_some()
         );
         // The dot stays at the top of the curve.
@@ -1670,7 +1670,7 @@ fn curve_reports_the_time_under_the_mouse(cx: &mut TestAppContext) {
     assert_eq!(
         *seen.borrow(),
         // Of the values 20, 21 and 59.
-        vec![Some(397), Some(386), Some(0), None],
+        vec![Some(198), Some(193), Some(0), None],
         "once for every change"
     );
 }
@@ -1727,15 +1727,15 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
             Some(20),
             Some(80),
             Some(20),
-            Some(600),
-            Some(590),
+            Some(300),
+            Some(290),
             Some(0),
             None,
             Some(0)
         ],
     );
     step(cx, window, |window, cx| window.press("left", cx));
-    assert_eq!(value(cx), "Some(58)번째");
+    assert_eq!(value(cx), "Some(57)번째");
     step(cx, window, |window, _| {
         assert_eq!(painted(window, color::OVER).len(), 1, "a line at that time");
     });
@@ -1891,7 +1891,11 @@ fn moving(cx: &mut TestAppContext, told: Told) -> Moving {
                 value,
                 after_gap: false,
             };
-            let past = Past::new(time(59), told.values.into_iter().enumerate().map(point));
+            let past = Past::new(
+                time(59),
+                mcsm_ui::usage_curve::SPAN,
+                told.values.into_iter().enumerate().map(point),
+            );
             let curve = usage_curve("cpu", past, None, marks.into_iter().collect()).moves(told.of);
             div().w(px(590.)).children(told.drawn.then_some(curve))
         }
@@ -1960,7 +1964,7 @@ fn curve_glides_to_new_values_in_six_tenths_of_a_second(cx: &mut TestAppContext)
     step(cx, curve.window, |window, _| {
         assert!(
             window
-                .try_find_by_label("최근 10분, 지금 80, 최고 80")
+                .try_find_by_label("최근 5분, 지금 80, 최고 80")
                 .is_some()
         );
     });

@@ -446,11 +446,13 @@ impl AddServerPage {
 
     fn finding_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let failed = progress::failed_note(self, cx);
-        let arrived = self.arrived;
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
         let curseforge = view.curseforge;
+        // What is below the head comes up also when the other source is chosen.
+        let source = arriving("pack-source", curseforge, window, cx);
+        let arrived = self.arrived.min(source);
         let body = match view.web.as_ref().filter(|_| curseforge) {
             Some((web, _)) => div()
                 .flex()

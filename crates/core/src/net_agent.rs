@@ -228,10 +228,7 @@ pub(crate) fn net_since(
 ) -> NetRead {
     let before = *told;
     match rate_since(told, newest, now) {
-        Some(rate) => {
-            let since = before.map_or(now, |before| before.at);
-            NetRead::New(rate, now.saturating_duration_since(since))
-        }
+        Some(rate) => NetRead::New(rate),
         // The next report is to come yet.
         None if before.is_some()
             && *told == before

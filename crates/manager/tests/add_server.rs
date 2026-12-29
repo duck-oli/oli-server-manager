@@ -2857,3 +2857,142 @@ fn an_old_java_of_mojang_is_said_below_a_card_that_scrolls(cx: &mut TestAppConte
     cx.run_until_parked();
     assert_eq!(said(cx), 2);
 }
+
+fn has_id(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
+    run.step(cx, |window, _| window.try_find(id).is_some())
+}
+
+/// How high the record is seen, as far as nothing cuts its ground.
+fn record_height(run: &Run, cx: &mut TestAppContext) -> Pixels {
+    run.step(cx, |window, _| {
+        let Some(record) = window.try_find("job-lines") else {
+            return px(0.);
+        };
+        let scale = window.scale_factor();
+        // Whatever its colour: it fades as it comes. It is painted in pieces.
+        let seen = window
+            .painted_quads()
+            .iter()
+            .filter(|quad| quad.bounds.map(|part| px(part.0 / scale)) == record.bounds())
+            .map(|quad| {
+                let cut = quad.content_mask.bounds.map(|part| px(part.0 / scale));
+                record.bounds().intersect(&cut)
+            })
+            .filter(|at| at.size.height > px(0.))
+            .reduce(|one, other| one.union(&other));
+        seen.map_or(px(0.), |at| at.size.height)
+    })
+}
+
+#[gpui_kit::test]
+fn the_record_of_an_installer_opens_and_does_not_jump(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    assert_eq!(record_height(&run, cx), px(0.));
+    run.click(cx, "설치 기록 보기");
+    let open = record_height(&run, cx);
+    assert!(open > px(100.), "{open:?}");
+    run.click(cx, "설치 기록 접기");
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let passes = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        run.step(cx, |window, _| window.refresh());
+    };
+    passes(cx, 300);
+    run.click(cx, "설치 기록 보기");
+    passes(cx, 40);
+    let between = record_height(&run, cx);
+    assert!(between > px(0.) && between < open, "{between:?}");
+    passes(cx, 300);
+    assert_eq!(record_height(&run, cx), open);
+
+    run.click(cx, "설치 기록 접기");
+    passes(cx, 40);
+    assert!(has_id(&run, cx, "job-lines"), "it is seen going");
+    passes(cx, 200);
+    assert!(!has_id(&run, cx, "job-lines"));
+}
+
+/// With the smallest window, warnings, a fault and a full record the buttons of
+/// a job are all in sight, where they were without the record.
+#[gpui_kit::test]
+fn the_buttons_of_a_job_stand_at_its_foot_outside_what_scrolls(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    let stay = |cx: &mut TestAppContext, names: &[&str]| {
+        let at = |cx: &mut TestAppContext| {
+            run.step(cx, |window, _| {
+                let at = names.iter().map(|name| window.find_by_label(name).bounds());
+                at.collect::<Vec<_>>()
+            })
+        };
+        let closed = at(cx);
+        run.click(cx, "설치 기록 보기");
+        assert_eq!(at(cx), closed, "{names:?}");
+        let (card, scrolled) = (bounds(&run, cx, "job-card"), bounds(&run, cx, "job-view"));
+        assert!(card.bottom() <= px(600.), "{card:?}");
+        for button in closed {
+            assert!(button.top() >= scrolled.bottom(), "{button:?} {scrolled:?}");
+            assert!(button.bottom() <= card.bottom(), "{button:?} {card:?}");
+        }
+        run.click(cx, "설치 기록 접기");
+    };
+    stay(cx, &["만들기 취소"]);
+    run.backend.update_job(job, |job| {
+        job.warnings = vec![
+            InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
+            InstallWarning::NotVerified,
+        ];
+    });
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    stay(cx, &["다시 시도", "고쳐서 다시 만들기"]);
+}
+
+#[gpui_kit::test]
+fn a_job_of_unknown_length_has_a_moving_bar(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let mut job = run.backend.jobs_now()[0].clone();
+    job.total = None;
+    run.backend.set_jobs(vec![job.clone()]);
+    cx.run_until_parked();
+    assert!(run.has(cx, "겨울 서버 진행"));
+    assert!(has_id(&run, cx, "moving-piece"));
+
+    job.total = Some(4);
+    run.backend.set_jobs(vec![job]);
+    cx.run_until_parked();
+    assert!(!has_id(&run, cx, "moving-piece"));
+}
+
+/// In the smallest window, with no warning, the first way into the Java and
+/// into the folder is seen whole without scrolling.
+#[gpui_kit::test]
+fn the_java_and_the_folder_are_in_sight_in_the_smallest_window(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    for name in ["Java", "만들 폴더 바꾸기"] {
+        assert!(
+            inside(&run, cx, name, Some("add-form")),
+            "{name} is in view"
+        );
+    }
+}

@@ -2308,9 +2308,11 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         let contents = self.ctx.contents.clone();
+        let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
+            supervisor.removed(&id);
             open_anew(&files, &id);
             // Its folder stays, and may be added again.
             contents.unlist(&id);
@@ -2322,9 +2324,11 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         let contents = self.ctx.contents.clone();
+        let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.trash(&id)?;
+            supervisor.removed(&id);
             open_anew(&files, &id);
             contents.forget(&id);
             Ok(())
@@ -5157,6 +5161,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         gpui_kit::block_on(backend.trash("a")).unwrap();
         assert!(!record.exists());
+    }
+
+    #[test]
+    fn a_server_that_is_removed_takes_its_history_with_it() {
+        for how in ["forget", "trash"] {
+            let (temp, _runtime, backend) = core();
+            let dir = temp.path().join("a");
+            add_with_world(&backend, &dir, "a", true);
+            gpui_kit::block_on(backend.back_up("a", String::new())).unwrap();
+            let marks = || backend.supervisor.overview("a").borrow().marks.len();
+            assert_eq!(marks(), 1);
+            if how == "forget" {
+                gpui_kit::block_on(backend.forget("a")).unwrap();
+            } else {
+                // Nothing goes to the Recycle Bin of this PC.
+                std::fs::remove_dir_all(&dir).unwrap();
+                gpui_kit::block_on(backend.trash("a")).unwrap();
+            }
+            assert_eq!(marks(), 0, "{how}");
+        }
     }
 
     #[test]

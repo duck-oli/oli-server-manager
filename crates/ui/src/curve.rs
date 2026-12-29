@@ -8,11 +8,11 @@ pub const WARN_AT: f32 = 75.0;
 /// The limit for a curve that warns where it is at its top. Values above the top
 /// are drawn there, so none is ever above 100.
 pub const FULL_AT: f32 = 99.9;
-/// How long the warning color takes to fade, on each side.
-pub const BLEND_SECONDS: f32 = 20.0;
-/// Length of the pieces that a change of color is made of. Between two times over
-/// the limit that are no further apart the color would not be seen to change.
-pub(crate) const STRIP: f32 = 2.5;
+/// The part of the width of a curve over which the warning color fades, on each side.
+pub const BLEND: f32 = 1. / 15.;
+/// The part of it that one piece of such a change of color is wide. Between two times
+/// over the limit that are no further apart the color would not be seen to change.
+pub(crate) const STRIP: f32 = 1. / 120.;
 
 /// The parts without a gap, of values each with whether it is after one.
 pub(crate) fn runs(v: impl IntoIterator<Item = (Option<f32>, bool)>) -> Vec<Range<usize>> {
@@ -29,39 +29,63 @@ pub(crate) fn runs(v: impl IntoIterator<Item = (Option<f32>, bool)>) -> Vec<Rang
     runs
 }
 
-/// Of values with their times, those that can be told apart where a column of pixels
-/// is `column` seconds wide: the lowest and the highest of each column, and the first
-/// and the last of all. The columns stand still in time, so that a curve that moves
-/// on keeps its shape.
-pub(crate) fn thin(points: &[(f64, f32)], column: f64) -> Vec<(f64, f32)> {
+/// How far above the mean of a column its highest value has to be to be a peak that is
+/// drawn, in percent of the height.
+const PEAK: f32 = 10.;
+
+/// Values, in percent of the height, with their times as the line goes through them,
+/// where a column of the curve is `column` seconds wide. Where there are three or more
+/// to a column, their mean stands for all: a line through each would only look thick.
+/// If one of them is a clear peak, that is drawn instead, at its own time. So is the
+/// highest where it is over `limit` and the mean is not: the line would hide that.
+/// Elsewhere every value is its own. So are the first and the last of all. The columns stand
+/// still in time, so that a curve that moves on keeps its shape.
+///
+/// Those before `left` are not seen, and are no part of a column: they stay as they
+/// are, to lead the line in.
+pub(crate) fn columns(
+    points: &[(f64, f32)],
+    left: f64,
+    column: f64,
+    limit: Option<f32>,
+) -> Vec<(f64, f32)> {
     if points.len() < 3 || column <= 0. || !column.is_finite() {
         return points.to_vec();
     }
     let of = |at: f64| (at / column).floor();
-    let mut kept = Vec::with_capacity(points.len());
-    let mut start = 0;
-    for group in points.chunk_by(|a, b| of(a.0) == of(b.0)) {
-        let by = |a: &usize, b: &usize| group[*a].1.total_cmp(&group[*b].1);
-        let low = (0..group.len()).min_by(by).unwrap_or(0);
-        let high = (0..group.len()).max_by(by).unwrap_or(0);
-        let mut chosen = [Some(low), Some(high), None, None];
-        if start == 0 {
-            chosen[2] = Some(0);
-        }
-        start += group.len();
-        if start == points.len() {
-            chosen[3] = Some(group.len() - 1);
-        }
-        chosen.sort();
-        let mut last = None;
-        for ix in chosen.into_iter().flatten() {
-            if last != Some(ix) {
-                kept.push(group[ix]);
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let before = points.partition_point(|point| point.0 < left);
+    let mut drawn = points[..before.max(1)].to_vec();
+    if before == points.len() {
+        return drawn;
+    }
+    let inner = |point: &(f64, f32)| *point != first && *point != last;
+    for group in points[before..].chunk_by(|a, b| of(a.0) == of(b.0)) {
+        let count = group.len();
+        // How far they are apart, and not how many there are: that changes from
+        // column to column. Readings come a little early or late.
+        let apart = (group[count - 1].0 - group[0].0) / (count - 1).max(1) as f64;
+        if count > 1 && apart <= column / 3. * 1.05 {
+            let sum = group.iter().fold((0., 0.), |(at, sum), point| {
+                (at + point.0, sum + f64::from(point.1))
+            });
+            let mean = narrow(sum.1 / count as f64);
+            let highest = group
+                .iter()
+                .copied()
+                .fold(group[0], |a, b| if b.1 > a.1 { b } else { a });
+            let hides = |limit| highest.1 > limit && mean <= limit;
+            if highest.1 - mean > PEAK || limit.is_some_and(hides) {
+                drawn.extend(Some(highest).filter(inner));
+            } else {
+                drawn.push((sum.0 / count as f64, mean));
             }
-            last = Some(ix);
+        } else {
+            drawn.extend(group.iter().copied().filter(inner));
         }
     }
-    kept
+    drawn.push(last);
+    drawn
 }
 
 /// Back from the wider numbers that the math below needs: products and
@@ -158,14 +182,14 @@ impl Smooth {
     }
 
     /// Where it is above `limit`, from and to, in the order of time. Two that are
-    /// so near that no change of color fits between them are one.
-    pub fn over(&self, limit: f32) -> Vec<(f32, f32)> {
+    /// so near that no change of color fits between them, `strip` seconds, are one.
+    pub fn over(&self, limit: f32, strip: f32) -> Vec<(f32, f32)> {
         let Some(first) = self.v.first() else {
             return Vec::new();
         };
         let mut ranges: Vec<(f32, f32)> = Vec::new();
         let mut add = |from: f32, to: f32| match ranges.last_mut() {
-            Some(last) if from - last.1 <= STRIP => last.1 = to,
+            Some(last) if from - last.1 <= strip => last.1 = to,
             _ => ranges.push((from, to)),
         };
         let mut since = (*first > limit).then(|| self.start());
@@ -356,7 +380,7 @@ mod tests {
     #[test]
     fn over_finds_where_the_curve_crosses() {
         let curve = Smooth::new(TIMES.to_vec(), SPIKE.to_vec());
-        let r = curve.over(75.0);
+        let r = curve.over(75.0, 2.5);
         assert_eq!(r.len(), 1);
         let (a, b) = r[0];
         assert!(a > 6.0 && a < 11.0 && b > 17.0 && b < 18.0, "{r:?}");
@@ -369,11 +393,11 @@ mod tests {
         let quick: Vec<f32> = (0..60)
             .map(|ix| if ix % 2 == 0 { 90. } else { 10. })
             .collect();
-        assert_eq!(even(&quick).over(75.).len(), 1);
+        assert_eq!(even(&quick).over(75., 2.5).len(), 1);
         let mut far = vec![10.; 60];
         far[10] = 90.;
         far[30] = 90.;
-        assert_eq!(even(&far).over(75.).len(), 2);
+        assert_eq!(even(&far).over(75., 2.5).len(), 2);
     }
 
     #[test]
@@ -409,43 +433,51 @@ mod tests {
         assert!(runs([(None, false), (None, false)]).is_empty());
     }
 
-    /// Ten minutes at half a second in 450 columns.
+    /// Five minutes at half a second, two readings to a pixel and eight to a column.
     #[test]
-    fn peaks_survive_where_points_are_put_together() {
-        let column = 600. / 450.;
-        let mut points: Vec<(f64, f32)> = (0..=1200)
-            .map(|ix| (3000. + f64::from(ix) / 2., 20. + (ix % 7) as f32))
+    fn close_values_become_a_calm_line_that_keeps_its_peaks() {
+        let points: Vec<(f64, f32)> = (0..=600)
+            .map(|ix| {
+                let value = match ix {
+                    401 => 97.,
+                    // Hardly over the rest.
+                    301 => 33.,
+                    _ => 20. + (ix % 2) as f32 * 10.,
+                };
+                (3000. + f64::from(ix) / 2., value)
+            })
             .collect();
-        points[401].1 = 97.;
-        points[777].1 = 1.;
-        let kept = thin(&points, column);
-        assert!(kept.len() <= 2 * 451 + 2, "{}", kept.len());
-        assert!(kept.is_sorted_by(|a, b| a.0 < b.0));
-        assert!(kept.iter().all(|point| points.contains(point)));
-        assert_eq!((kept[0], kept[kept.len() - 1]), (points[0], points[1200]));
-        assert!(kept.contains(&points[401]) && kept.contains(&points[777]));
-        // Of every column the lowest and the highest.
-        let of = |at: f64| (at / column).floor();
-        for group in points.chunk_by(|a, b| of(a.0) == of(b.0)) {
-            let own = |kept: &[(f64, f32)]| {
-                let own = kept.iter().filter(|point| of(point.0) == of(group[0].0));
-                own.fold((f32::MAX, f32::MIN), |(low, high), point| {
-                    (low.min(point.1), high.max(point.1))
-                })
-            };
-            assert_eq!(own(&kept), own(&points));
-        }
-        // Half a second later all but the newest and the oldest are the same.
-        let later = thin(&points[1..], column);
-        assert_eq!(later[3..], kept[kept.len() - (later.len() - 3)..]);
+        let drawn = columns(&points, 0., 4., None);
+        assert_eq!(drawn.len(), 75 + 2);
+        assert!(drawn.is_sorted_by(|a, b| a.0 < b.0));
+        type Drawn = Vec<(f64, f32)>;
+        let (peaks, calm): (Drawn, Drawn) = drawn[1..76].iter().partition(|of| of.1 > 30.);
+        assert!(
+            calm.iter().all(|of| (of.1 - 25.).abs() < 1.),
+            "{calm:?} is to be calm"
+        );
+        // At the time it was read.
+        assert_eq!(peaks, [points[401]]);
+        // The ends are true values.
+        assert_eq!((drawn[0], drawn[76]), (points[0], points[600]));
+        // Half a second later the ones between are the same.
+        let later = columns(&points[1..], 0., 4., None);
+        assert_eq!(later[2..], drawn[2..]);
     }
 
     #[test]
-    fn points_with_room_are_all_kept() {
-        let points: Vec<(f64, f32)> = (0..120).map(|ix| (f64::from(ix) * 5., ix as f32)).collect();
-        assert_eq!(thin(&points, 1.3), points);
-        for column in [0., f64::INFINITY, f64::NAN] {
-            assert_eq!(thin(&points, column), points);
+    fn values_with_room_are_all_drawn() {
+        for apart in [1.5, 5.] {
+            let points: Vec<(f64, f32)> = (0..120)
+                .map(|ix| (f64::from(ix) * apart, ix as f32))
+                .collect();
+            for column in [4., 0., f64::INFINITY, f64::NAN] {
+                assert_eq!(
+                    columns(&points, 0., column, None),
+                    points,
+                    "{apart} in {column}"
+                );
+            }
         }
     }
 
@@ -464,21 +496,21 @@ mod tests {
                 assert_eq!(curve.value(x), if v.is_empty() { 0.0 } else { 80.0 });
                 assert_eq!(curve.slope(x), 0.0);
             }
-            assert_eq!(curve.over(90.0), vec![]);
-            assert_eq!(curve.over(75.0).len(), usize::from(!v.is_empty()));
+            assert_eq!(curve.over(90.0, 2.5), vec![]);
+            assert_eq!(curve.over(75.0, 2.5).len(), usize::from(!v.is_empty()));
         }
     }
 
     #[test]
     fn range_open_at_the_edges() {
         let v = [80.0, 90.0, 95.0, 85.0];
-        assert_eq!(even(&v).over(75.0), vec![(0.0, 3.0)]);
+        assert_eq!(even(&v).over(75.0, 2.5), vec![(0.0, 3.0)]);
     }
 
     /// A value exactly at the limit is not above it.
     #[test]
     fn the_limit_itself_is_not_over() {
-        assert_eq!(even(&[75.0, 75.0]).over(75.0), vec![]);
+        assert_eq!(even(&[75.0, 75.0]).over(75.0, 2.5), vec![]);
     }
 
     #[test]

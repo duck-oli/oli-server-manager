@@ -32,6 +32,7 @@ pub(super) struct DemoReach {
     /// What the next checks find instead of the mockup's.
     finds: Option<Found>,
     held_checks: Option<watch::Sender<bool>>,
+    held_reads: Option<watch::Sender<bool>>,
     held_allows: Option<watch::Sender<bool>>,
     /// What others have of the ports of each server.
     held: HashMap<String, Vec<Held>>,
@@ -213,7 +214,13 @@ fn known<'a>(inner: &'a mut Inner, id: &str) -> Result<&'a mut Known> {
 pub(super) fn connection(demo: &DemoBackend, id: &str) -> Fut<Result<Connection>> {
     let mut inner = demo.lock();
     inner.reach.reads += 1;
-    ready(known(&mut inner, id).map(|known| known.shown()))
+    let shown = known(&mut inner, id).map(|known| known.shown());
+    let gate = inner
+        .reach
+        .held_reads
+        .as_ref()
+        .map(watch::Sender::subscribe);
+    past(gate, shown)
 }
 
 pub(super) fn check_outside(demo: &DemoBackend, id: &str) -> Fut<Result<Found>> {
@@ -319,6 +326,17 @@ impl DemoBackend {
     /// What others have of the ports of a server, as asked before a start.
     pub fn set_held(&self, id: &str, held: Vec<Held>) {
         self.lock().reach.held.insert(id.to_string(), held);
+    }
+
+    /// From now on the connection is not given until it is let go.
+    pub fn hold_reads(&self) {
+        self.lock().reach.held_reads = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_reads(&self) {
+        if let Some(gate) = self.lock().reach.held_reads.take() {
+            gate.send_replace(false);
+        }
     }
 
     pub fn hold_held(&self) {

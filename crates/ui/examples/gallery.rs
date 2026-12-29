@@ -454,7 +454,7 @@ impl Gallery {
         let received = sent.map(|value| Some(value * 0.3 + 0.05));
 
         let mark = |ix: usize, label: &'static str| CurveMark {
-            at: ix as f64 * 600. / 59.,
+            at: ix as f64 * mcsm_ui::usage_curve::SPAN / 59.,
             label: label.into(),
         };
         let marks = vec![
@@ -486,7 +486,7 @@ impl Gallery {
                 };
                 format!("{:.0}%, {ago}", cpu[point])
             }
-            _ => "23%, 최근 10분".into(),
+            _ => "23%, 최근 5분".into(),
         };
         let titled = |title: gpui_kit::SharedString, curve: mcsm_ui::usage_curve::UsageCurve| {
             card()

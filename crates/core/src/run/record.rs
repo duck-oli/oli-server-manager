@@ -147,6 +147,9 @@ impl Minutes {
             from = from.max(last);
         }
         self.last = Some(at);
+        if self.net_told.is_zero() || self.net_told > at {
+            self.net_told = from;
+        }
         for (number, share) in minutes_of(from, at) {
             let minute = self.minute(number);
             minute.cpu.take(usage.cpu.into(), share);
@@ -154,9 +157,9 @@ impl Minutes {
             minute.players.take(players.into(), share);
         }
         match net {
-            NetRead::New(net, over) => {
+            NetRead::New(net) => {
                 // Also of the readings that waited for it.
-                for (number, share) in minutes_of(at.saturating_sub(over), at) {
+                for (number, share) in minutes_of(self.net_told, at) {
                     if let Some(minute) = self.open.iter_mut().find(|of| of.number == number) {
                         minute.up.take(net.up as f64, share);
                         minute.down.take(net.down as f64, share);
@@ -643,8 +646,8 @@ mod tests {
         }
     }
 
-    fn net(up: u64, down: u64, over: f64) -> NetRead {
-        NetRead::New(Net { up, down }, secs(over))
+    fn net(up: u64, down: u64) -> NetRead {
+        NetRead::New(Net { up, down })
     }
 
     #[test]
@@ -656,18 +659,11 @@ mod tests {
             0.5,
             100.0,
             1000,
-            net(10240, 2048, 0.5),
+            net(10240, 2048),
             1,
         );
-        read.take("2026-12-29 18:40:05", 4.5, 10.0, 2000, net(0, 0, 4.5), 1);
-        read.take(
-            "2026-12-29 18:40:10",
-            5.0,
-            0.0,
-            1000,
-            net(1024, 1024, 5.0),
-            3,
-        );
+        read.take("2026-12-29 18:40:05", 4.5, 10.0, 2000, net(0, 0), 1);
+        read.take("2026-12-29 18:40:10", 5.0, 0.0, 1000, net(1024, 1024), 3);
         assert!(read.lines.is_empty(), "{:?}", read.lines);
         read.end();
         // 95 / 10, and 1500 of 10 s at 2000 for 4.5 of them.
@@ -736,7 +732,7 @@ mod tests {
     fn a_value_that_is_not_known_is_empty_and_counts_for_nothing() {
         let mut read = Read::new();
         read.take("2026-12-29 18:40:10", 10.0, 1.0, 1, NetRead::Unknown, 0);
-        read.take("2026-12-29 18:40:20", 10.0, 1.0, 1, net(2048, 0, 10.0), 0);
+        read.take("2026-12-29 18:40:20", 10.0, 1.0, 1, net(2048, 0), 0);
         read.end();
         // A 0 that was read is one.
         assert_eq!(read.lines, ["2026-12-29 18:40:00,1.0,1.0,1,1,2.0,0.0,0"]);
@@ -745,18 +741,11 @@ mod tests {
     #[test]
     fn a_minute_waits_for_what_the_network_tells_of_it_later() {
         let mut read = Read::new();
-        read.take("2026-12-29 18:40:50", 1.0, 1.0, 1, net(0, 0, 1.0), 0);
+        read.take("2026-12-29 18:40:50", 1.0, 1.0, 1, net(0, 0), 0);
         read.take("2026-12-29 18:41:01", 11.0, 1.0, 1, NetRead::Awaited, 0);
         assert!(read.lines.is_empty(), "{:?}", read.lines);
         // Of the 12 s since the last report.
-        read.take(
-            "2026-12-29 18:41:02",
-            1.0,
-            1.0,
-            1,
-            net(12288, 1024, 12.0),
-            0,
-        );
+        read.take("2026-12-29 18:41:02", 1.0, 1.0, 1, net(12288, 1024), 0);
         assert_eq!(
             read.lines,
             // 1 s at nothing and 10 at 12.

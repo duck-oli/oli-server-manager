@@ -2024,3 +2024,27 @@ fn the_card_of_a_pack_stays_and_says_what_keeps_it_empty(cx: &mut TestAppContext
     assert!(run.shows(cx, "모드팩 파일을 읽는 중"));
     filled(cx, "read");
 }
+
+#[gpui_kit::test]
+fn another_source_of_packs_comes_up_below_a_head_that_stays(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let top = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().top())
+    };
+    let head = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds())
+    };
+    let (filters, switch) = (top(cx, "pack-filters"), head(cx));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(top(cx, "pack-filters"), filters, "what is there stands");
+    run.click(cx, "CurseForge");
+    let first = top(cx, "web-list");
+    assert_eq!(head(cx), switch);
+    cx.executor().advance_clock(motion::MOVE);
+    assert_eq!(first, top(cx, "web-list") + sizes::ARRIVE);
+    run.click(cx, "Modrinth");
+    assert_eq!(top(cx, "pack-filters"), filters + sizes::ARRIVE);
+    assert_eq!(head(cx), switch);
+    cx.executor().advance_clock(motion::MOVE);
+    assert_eq!(top(cx, "pack-filters"), filters);
+}
