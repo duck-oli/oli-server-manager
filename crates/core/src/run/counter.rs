@@ -19,7 +19,14 @@ use crate::metrics::measure;
 /// Lets the folder of a server be counted soon, with all that is in it by now.
 pub(super) fn count(slot: &Arc<Slot>) {
     slot.meter.count_begins();
-    slot.shared.counter.add(slot);
+    slot.shared.counter.add(slot, false);
+}
+
+/// `count` for who looks at the room of the server. If they have gone when its
+/// turn comes, it is not counted, and its size is as old as it was.
+pub(super) fn count_for_look(slot: &Arc<Slot>) {
+    slot.meter.count_begins();
+    slot.shared.counter.add(slot, true);
 }
 
 /// The folders that are to be counted.
@@ -32,18 +39,22 @@ pub(super) struct Counter {
 #[derive(Default)]
 struct Queue {
     /// One that is being counted is not among them any more, so that it can be
-    /// added again.
-    waiting: VecDeque<Arc<Slot>>,
+    /// added again. And whether it is only for who looks at it.
+    waiting: VecDeque<(Arc<Slot>, bool)>,
     has_thread: bool,
 }
 
 impl Counter {
-    fn add(&self, slot: &Arc<Slot>) {
+    fn add(&self, slot: &Arc<Slot>, for_look: bool) {
         let mut queue = self.lock();
         let shared = &slot.shared;
-        if shared.over.load(Ordering::SeqCst)
-            || queue.waiting.iter().any(|other| Arc::ptr_eq(other, slot))
-        {
+        if shared.over.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut waiting = queue.waiting.iter_mut();
+        if let Some((_, only_for_look)) = waiting.find(|(other, _)| Arc::ptr_eq(other, slot)) {
+            // Once it is asked for on purpose it is counted whoever looks.
+            *only_for_look &= for_look;
             return;
         }
         if !queue.has_thread {
@@ -51,7 +62,7 @@ impl Counter {
             queue.has_thread = spawn("count folders".to_string(), move || keep_counting(&shared));
         }
         if queue.has_thread {
-            queue.waiting.push_back(slot.clone());
+            queue.waiting.push_back((slot.clone(), for_look));
             self.added.notify_one();
         }
     }
@@ -65,7 +76,7 @@ impl Counter {
     }
 
     /// The next one, once there is one. `None` when it is over.
-    fn next(&self, shared: &Shared) -> Option<Arc<Slot>> {
+    fn next(&self, shared: &Shared) -> Option<(Arc<Slot>, bool)> {
         let mut queue = self.lock();
         loop {
             if shared.over.load(Ordering::SeqCst) {
@@ -85,7 +96,11 @@ impl Counter {
 }
 
 fn keep_counting(shared: &Arc<Shared>) {
-    while let Some(slot) = shared.counter.next(shared) {
+    while let Some((slot, for_look)) = shared.counter.next(shared) {
+        if for_look && shared.shows_room(&slot.id).is_none() {
+            slot.meter.size_is_old();
+            continue;
+        }
         (shared.on_step)(Step::Counting);
         let Some((dir, world)) = slot.meter.place().or_else(|| {
             let dir = shared.store.dir(&slot.id)?;

@@ -282,6 +282,8 @@ impl Slot {
 
     /// Nothing if it runs by now.
     pub(super) fn has_other_world(&self, is_bad: bool) {
+        // Its folder is another too, whether it runs or not.
+        self.meter.size_is_old();
         let phase = self.lock();
         if !matches!(*phase, Phase::Live(_)) {
             self.shared.ends.set(&self.id, is_bad.then_some(End::Bad));

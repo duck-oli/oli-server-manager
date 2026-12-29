@@ -705,9 +705,11 @@ impl Supervisor {
     }
 
     /// Whether `seen_online` can be relied on for a server that runs: it says who is
-    /// there when it is asked.
+    /// there when it is asked, and has said so within the last three looks. An
+    /// older answer says nothing of who came since.
     pub(crate) fn tells_who_is_there(&self, id: &str) -> bool {
-        self.slot(id).meter.tells_who_is_there()
+        let within = 3 * self.shared.look_interval;
+        self.slot(id).meter.tells_who_is_there(within)
     }
 
     /// The number and the start time of the process of this run, `None` once it is
