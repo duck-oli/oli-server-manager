@@ -621,10 +621,21 @@ fn aside_of(target: &Path) -> PathBuf {
 /// Whether a program runs from the Java in `home`: what Windows has loaded cannot
 /// be opened to be written to. Nothing is written.
 fn in_use(home: &Path) -> bool {
-    let files = match files_under(home) {
+    in_use_with(home, |_| {})
+}
+
+/// `in_use`, with `before` called with each folder before it is looked through,
+/// so that a test can remove one there.
+fn in_use_with(home: &Path, before: impl FnMut(&Path)) -> bool {
+    let files = match files_under_with(home, before) {
         Ok(files) => files,
-        // What cannot be looked through may well have a program that runs.
-        Err(error) => return error.kind() != io::ErrorKind::NotFound,
+        // What cannot be looked through may well have a program that runs, also
+        // where a folder in it went meanwhile. Nothing runs from a Java that is
+        // not there at all.
+        Err(_) => {
+            return !std::fs::symlink_metadata(home)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        }
     };
     files.iter().any(|file| {
         let loaded = file.extension().is_some_and(|extension| {
@@ -640,9 +651,14 @@ fn in_use(home: &Path) -> bool {
 
 /// The files in `dir` and in the folders in it. Links are not followed.
 fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    files_under_with(dir, |_| {})
+}
+
+fn files_under_with(dir: &Path, mut before: impl FnMut(&Path)) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut folders = vec![dir.to_path_buf()];
     while let Some(folder) = folders.pop() {
+        before(&folder);
         for entry in std::fs::read_dir(folder)? {
             let entry = entry?;
             let kind = entry.file_type()?;
@@ -1367,6 +1383,23 @@ mod tests {
 
         drop(held);
         assert!(!in_use(&root.path().join("gone")));
+    }
+
+    /// Only the Java's own folder may be gone with nothing running from it.
+    #[test]
+    fn a_folder_that_vanishes_while_it_is_looked_through_counts_as_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("java");
+        std::fs::create_dir_all(home.join("lib")).unwrap();
+        let lib = home.join("lib");
+
+        let in_use = in_use_with(&home, |folder| {
+            if folder == lib {
+                std::fs::remove_dir(folder).unwrap();
+            }
+        });
+
+        assert!(in_use);
     }
 
     #[test]
