@@ -1385,7 +1385,7 @@ fn the_guide_lists_the_ports_to_open_and_opens_the_router(cx: &mut TestAppContex
 }
 
 const BEHIND: &str = "공유기의 인터넷 주소(WAN)가 위 주소와 다르면 통신사나 다른 공유기가 하나 \
-                      더 있는 것입니다. 이때는 포트를 열어도 접속되지 않습니다";
+                      더 있는 것입니다. 이때는 포트를 열어도 접속되지 않습니다.";
 
 #[gpui_kit::test]
 fn after_more_than_two_failed_checks_the_guide_says_what_else_it_can_be(cx: &mut TestAppContext) {

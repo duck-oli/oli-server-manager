@@ -1522,7 +1522,7 @@ fn the_eula_is_not_asked_while_something_else_is_in_the_way(cx: &mut TestAppCont
 }
 
 /// Said of every folder that is added.
-const TRUST: &str = "서버를 켜면 이 폴더의 파일이 실행됩니다. 믿는 폴더만 추가하세요";
+const TRUST: &str = "서버를 켜면 이 폴더의 파일이 실행됩니다. 믿는 폴더만 추가하세요.";
 
 #[gpui_kit::test]
 fn what_an_added_folder_can_do_is_said_before(cx: &mut TestAppContext) {

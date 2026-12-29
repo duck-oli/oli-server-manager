@@ -447,7 +447,8 @@ impl SettingsPage {
                 ];
                 let model = model.read(cx);
                 let players = players_on(model, &of);
-                said.extend(players.map(|players| ("core-undo-players", players)));
+                // Among other sentences it ends as they do.
+                said.extend(players.map(|players| ("core-undo-players", format!("{players}."))));
                 let why = unheld(model, &of);
                 said.extend(why.map(|why| ("core-unheld", why.to_string())));
                 lines(said)

@@ -32,7 +32,7 @@ const STEPS: [&str; 4] = [
     "저장한 뒤 여기서 [확인]을 누릅니다.",
 ];
 const BEHIND: &str = "공유기의 인터넷 주소(WAN)가 위 주소와 다르면 통신사나 다른 공유기가 하나 \
-                      더 있는 것입니다. 이때는 포트를 열어도 접속되지 않습니다";
+                      더 있는 것입니다. 이때는 포트를 열어도 접속되지 않습니다.";
 
 /// The router's own page, which the gateway of the PC serves.
 pub(super) fn open_router(gateway: std::net::Ipv4Addr, cx: &mut App) {
