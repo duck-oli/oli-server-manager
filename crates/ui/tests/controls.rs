@@ -126,6 +126,28 @@ fn hex_values(text: &str) -> Vec<String> {
 }
 
 #[test]
+fn faint_letters_can_be_read_on_the_grounds_they_stand_on() {
+    let light = |color: gpui_kit::Rgba| {
+        let part = |value: f32| {
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
+    };
+    let contrast = |a, b| (light(a) + 0.05) / (light(b) + 0.05);
+    // The page, the menu, a card, and the title bar, rail and a field that has
+    // the cursor. Popups and hovered buttons are lighter still; no faint
+    // letters stand there.
+    for ground in [color::MAIN, color::NAV, color::CARD, color::RAIL] {
+        let ratio = contrast(color::FAINT, ground);
+        assert!(ratio >= 4.5, "{ratio:.2} on {ground:?}");
+    }
+}
+
+#[test]
 fn tokens_match_design_md() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../DESIGN.md");
     let design = std::fs::read_to_string(path).unwrap();

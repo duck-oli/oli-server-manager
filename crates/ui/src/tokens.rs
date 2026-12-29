@@ -46,8 +46,8 @@ pub mod color {
         TEXT "text" 0xF3F3F4;
         /// Secondary text. Not on `OVER`.
         DIM "dim" 0xA0A1A8;
-        /// Only for text that may be missed.
-        FAINT "faint" 0x7C7D85;
+        /// Only for text that may be missed. Not on `RAISED` or `OVER`.
+        FAINT "faint" 0x8F9098;
         ACCENT "accent" 0x3D5FF0;
         /// Curves, bars, sliders and the keyboard focus mark.
         BAR "bar" 0x5B7BFF;
