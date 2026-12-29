@@ -169,8 +169,9 @@ impl Contents {
         }
         let unfit = not_for_friends(place, kind, &game, &facts, known.as_ref());
         let mut chosen = Friends::at(self.state()).chosen(id)?;
-        if let Some(known) = &known {
-            let project = known.project.clone();
+        // By what the putting goes by, also where only an earlier look told it.
+        let project = super::found().get(&sha512).cloned();
+        if let Some(project) = project {
             chosen.projects.insert(sha512.hex(), project);
         }
         let replaces = replaced_by(chosen, place, &name, sha512, &facts);

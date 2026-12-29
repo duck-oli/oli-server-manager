@@ -1001,6 +1001,31 @@ async fn a_mod_from_curseforge_and_the_same_one_from_modrinth_are_one() {
 }
 
 #[tokio::test]
+async fn what_is_asked_about_is_replaced_also_where_modrinth_does_not_answer() {
+    let menu = fabric("joinedmenu", "Joined Menu", "client");
+    let listed = [of(&menu, "joinedproject", "client_only")];
+    let first = World::knowing(ServerKind::Fabric, &listed).await;
+    let file = first.chosen("joined.jar", &menu);
+    let asks = first.contents.asks_for_friends(ID, Place::Mod, file);
+    asks.await.unwrap();
+    // Another server, where the same file is looked at while nothing is known.
+    let world = World::new(ServerKind::Fabric).await;
+    let own = found("joinedproject", "Menu of the shop");
+    world.friends.put(ID, Place::Mod, own).unwrap();
+    let file = world.chosen("joined.jar", &menu);
+
+    let asks = world
+        .contents
+        .asks_for_friends(ID, Place::Mod, file.clone());
+    let asks = asks.await.unwrap();
+
+    let friends = &world.friends;
+    let (_, gone) = friends.put_over(ID, Place::Mod, Own::File(file)).unwrap();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(asks.map(|asks| asks.replaces), Some(gone));
+}
+
+#[tokio::test]
 async fn where_modrinth_does_not_know_a_file_the_title_tells_the_same_mod() {
     let world = World::new(ServerKind::Fabric).await;
     world.add(
