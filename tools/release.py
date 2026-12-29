@@ -108,21 +108,28 @@ def build_setup(compiler, number, out):
     return hashlib.sha256((out / SETUP).read_bytes()).hexdigest()
 
 
+def in_file(data, address, length=1):
+    """Where in the file of an exe of 64 bits lies what Windows loads to this address.
+    None if the file does not have all of it."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    sections, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    for number in range(sections):
+        at = pe + 24 + optional_size + number * 40
+        _, start, size, raw = struct.unpack_from("<4I", data, at + 8)
+        if start <= address and address + length <= start + size:
+            return address - start + raw
+    return None
+
+
 def directory(data, entry):
     """Where in the file one of the directories of an exe of 64 bits begins, as its
     header says. None if it has none."""
     pe = struct.unpack_from("<I", data, 0x3C)[0]
-    sections, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
     optional = pe + 24
     if data[pe:pe + 4] != b"PE\0\0" or data[optional:optional + 2] != b"\x0b\x02":
         sys.exit("this is no exe of 64 bits")
     found = struct.unpack_from("<I", data, optional + 112 + entry * 8)[0]
-    for number in range(sections):
-        at = optional + optional_size + number * 40
-        size, start, _, raw = struct.unpack_from("<4I", data, at + 8)
-        if found and start <= found < start + size:
-            return found - start + raw
-    return None
+    return in_file(data, found) if found else None
 
 
 def dll_flags(data):
@@ -138,18 +145,30 @@ def has_manifest(data):
     that lies beside the exe counts as its manifest and can name other DLLs."""
     # Entry 2 is the resources: folders in each other, by kind, name and language.
     resources = directory(data, 2)
+    if resources is None:
+        return False
+
+    def numbered(folder):
+        """The entries of a folder that have a number for a name: it, and where."""
+        named, count = struct.unpack_from("<2H", data, resources + folder + 12)
+        return [struct.unpack_from("<2I", data, resources + folder + 16 + at * 8)
+                for at in range(named, named + count)]
+
     folder = 0
     # RT_MANIFEST, and in it CREATEPROCESS_MANIFEST_RESOURCE_ID.
     for wanted in (24, 1):
-        if resources is None or folder is None:
-            return False
-        named, numbered = struct.unpack_from("<2H", data, resources + folder + 12)
-        entries = (struct.unpack_from("<2I", data, resources + folder + 16 + at * 8)
-                   for at in range(named, named + numbered))
         # The highest bit says that it is a folder.
-        folder = next((to & 0x7FFFFFFF for number, to in entries
+        folder = next((to & 0x7FFFFFFF for number, to in numbered(folder)
                        if number == wanted and to >> 31), None)
-    return folder is not None
+        if folder is None:
+            return False
+    for _, to in numbered(folder):
+        if not to >> 31:
+            address, size = struct.unpack_from("<2I", data, resources + to)
+            at = in_file(data, address, size)
+            if at is not None and data[at:at + size].strip(b"\0 \t\r\n"):
+                return True
+    return False
 
 
 def check(exe):
