@@ -8,11 +8,11 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Task, TestSupportExt as _, UniformListScrollHandle, Window, base::Button, div, img,
-    prelude::FluentBuilder as _, uniform_list,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Task, TestSupportExt as _, UniformListScrollHandle, Window, base::Button,
+    div, img, prelude::FluentBuilder as _, uniform_list,
 };
 use mcsm_core::{
     Error,
@@ -592,7 +592,10 @@ impl Render for Results {
         if self.hits.is_empty() {
             let nothing = (self.total.is_some() && !self.asking).then(|| {
                 let words = "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요.";
-                let clear = self.search_box.as_ref().and_then(|input| clearing(input, cx));
+                let clear = self
+                    .search_box
+                    .as_ref()
+                    .and_then(|input| clearing(input, cx));
                 nothing_found("found-none", words, clear)
             });
             return div()

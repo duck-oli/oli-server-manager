@@ -26,10 +26,9 @@ use super::BackupPage;
 use crate::{
     app::{AppModel, WAITS, Wanted},
     messages::{Notice, explain, kind_of},
-    pages::app_settings::ONE_DRIVE,
+    pages::{app_settings::ONE_DRIVE, path_line},
     shell::line,
 };
-use crate::pages::path_line;
 
 const INTERVALS: [(&str, Option<u32>); 4] = [
     ("1시간", Some(60)),

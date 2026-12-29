@@ -5,18 +5,17 @@ use std::{
     time::Duration,
 };
 
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Background, Bounds, Context, ElementId,
-    Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Rgba,
-    Role, ScrollDelta, Styled as _, TestAppContext, TestSupportExt as _, VisualTestContext, Window,
-    WindowVisibility,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    Render, Rgba, Role, ScrollDelta, Styled as _, TestAppContext, TestSupportExt as _,
+    VisualTestContext, Window, WindowVisibility,
     base::Root,
     div, point, px, size,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
-use gpui_kit::component::input::InputEvent;
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
     SideItem, SideMark, SideRow, Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar,
@@ -330,9 +329,7 @@ fn a_button_whose_press_is_waited_for_keeps_its_width_and_its_colour(cx: &mut Te
                 .flex_col()
                 .items_start()
                 .gap(px(10.))
-                .child(
-                    button("plain", "서버 만들기", BtnStyle::Primary).turns(waits.get(), "가"),
-                )
+                .child(button("plain", "서버 만들기", BtnStyle::Primary).turns(waits.get(), "가"))
                 .child(
                     button("iconed", "켜기", BtnStyle::Primary)
                         .icon(IconName::Power)
@@ -3230,4 +3227,3 @@ fn korean_text_is_wrapped_between_its_words(cx: &mut TestAppContext) {
         assert_eq!(window.find("narrow").bounds().size.height, px(60.));
     });
 }
-

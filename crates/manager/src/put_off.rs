@@ -8,8 +8,8 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _,
 };
 use mcsm_core::run::RunState;
-use mcsm_ui::{reveal, 
-    BtnStyle, dialog,
+use mcsm_ui::{
+    BtnStyle, dialog, reveal,
     tokens::{color, size},
 };
 

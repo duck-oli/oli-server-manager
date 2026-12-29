@@ -1423,4 +1423,3 @@ fn a_long_path_is_one_line_and_whole_under_the_mouse(cx: &mut TestAppContext) {
     cx.run_until_parked();
     run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
 }
-

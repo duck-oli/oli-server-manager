@@ -17,9 +17,8 @@ use super::{
 };
 use crate::{
     messages::{explain, kind_of},
-    pages::{subject, vendor_name},
+    pages::{path_line, subject, vendor_name},
 };
-use crate::pages::path_line;
 
 const OLD_JAVA_8: &str =
     "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";

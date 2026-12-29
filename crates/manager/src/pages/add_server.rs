@@ -43,10 +43,10 @@ use crate::{
     app::{AppModel, WAITS, Wanted},
     eula::eula_dialog,
     messages::{Notice, explain_warning},
+    pages::path_line,
     shell::{kind_name, line},
     win,
 };
-use crate::pages::path_line;
 
 pub use form::{
     AddForm, Existing, Field, Java, KINDS, LOADERS, Listed, Look, MAX_NAME, Mode, NewServer,
@@ -802,8 +802,10 @@ impl AddServerPage {
             )
             .child(warns("java-old", old.then_some(OLD_JAVA_8)))
             .child(
-                reveal("java-custom", custom, |path, _, _| path_line("java-path", path))
-                    .gap(size::FORM_GAP),
+                reveal("java-custom", custom, |path, _, _| {
+                    path_line("java-path", path)
+                })
+                .gap(size::FORM_GAP),
             )
             .child(warns("java-too-old", too_old))
             .child(

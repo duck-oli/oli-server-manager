@@ -25,10 +25,12 @@ use crate::{
     app::{WAITS, Wanted},
     backend::ServerChanges,
     open::Place,
-    pages::memory::{MemoryField, memory_control},
+    pages::{
+        memory::{MemoryField, memory_control},
+        path_line,
+    },
     shell::line,
 };
-use crate::pages::path_line;
 
 /// The longest name a server is given here.
 pub(super) const NAME_MAX: usize = 64;

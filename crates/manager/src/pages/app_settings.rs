@@ -36,10 +36,9 @@ use crate::{
     backend::{Fut, ParentFolder},
     messages::{Notice, explain, kind_of},
     open::OpenError,
-    pages::{OWN_FOLDER, said_of_locked, update},
+    pages::{OWN_FOLDER, path_line, said_of_locked, update},
     shell::line,
 };
-use crate::pages::path_line;
 
 pub const TITLE: &str = "구동기 설정";
 

@@ -1253,5 +1253,9 @@ fn the_cards_of_schedules_stand_as_far_apart_as_cards_do(cx: &mut TestAppContext
     run.open_schedules(cx);
     let gaps = run.step(cx, |window, _| common::card_gaps(window));
     assert!(!gaps.is_empty());
-    assert!(gaps.iter().all(|gap| *gap == mcsm_ui::tokens::size::CARD_GAP), "{gaps:?}");
+    assert!(
+        gaps.iter()
+            .all(|gap| *gap == mcsm_ui::tokens::size::CARD_GAP),
+        "{gaps:?}"
+    );
 }

@@ -22,7 +22,6 @@ use gpui_kit::{
 pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 use crate::{
-    words::whole_words,
     fields::Surface,
     icons::{IconName, icon},
     motion::{Glide, Rise as _, glide, mix, slowing, turn},
@@ -33,6 +32,7 @@ use crate::{
         size::{self, FOCUS_GAP, FOCUS_LINE},
         text,
     },
+    words::whole_words,
 };
 
 pub(crate) type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -95,15 +95,15 @@ pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
             .test_support()
             .child(whole_words(name.clone()))
     })
-        .border_0()
-        .shadow(Vec::new())
-        .rounded(radius::BADGE)
-        .bg(color::RAISED)
-        .text_color(color::TEXT)
-        .px(size::TOOLTIP_PAD_X)
-        .py(size::TOOLTIP_PAD_Y)
-        .text(text::CAPTION)
-        .build(window, cx)
+    .border_0()
+    .shadow(Vec::new())
+    .rounded(radius::BADGE)
+    .bg(color::RAISED)
+    .text_color(color::TEXT)
+    .px(size::TOOLTIP_PAD_X)
+    .py(size::TOOLTIP_PAD_Y)
+    .text(text::CAPTION)
+    .build(window, cx)
 }
 
 /// Says whether `control` is open, and has `activate` open and close it for

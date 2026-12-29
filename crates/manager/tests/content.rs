@@ -809,7 +809,10 @@ fn a_server_of_another_kind_has_its_own_tab(cx: &mut TestAppContext) {
     let (words, page) = run.step(cx, |window, _| {
         (window.find("content-none").bounds(), window.viewport_size())
     });
-    assert!((words.center().y - page.height / 2.).abs() < page.height / 5., "{words:?}");
+    assert!(
+        (words.center().y - page.height / 2.).abs() < page.height / 5.,
+        "{words:?}"
+    );
 }
 
 /// A server that is off has `items`, and its page of contents is in front.

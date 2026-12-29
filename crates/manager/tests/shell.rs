@@ -2268,7 +2268,9 @@ fn the_head_of_a_page_without_buttons_is_as_high_as_one_with_them(cx: &mut TestA
     let heights = [Page::Home, Page::AddServer, Page::AppSettings].map(|page| {
         cx.update(|cx| run.model.update(cx, |model, cx| model.open(page, cx)));
         cx.run_until_parked();
-        run.step(cx, |window, _| window.find("page-head").bounds().size.height)
+        run.step(cx, |window, _| {
+            window.find("page-head").bounds().size.height
+        })
     });
     assert_eq!(heights, [size::CONTROL; 3]);
 }
