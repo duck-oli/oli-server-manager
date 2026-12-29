@@ -29,6 +29,7 @@ use crate::{
         memory::{MemoryField, memory_control},
         path_line,
     },
+    server_menu::{Act, sign},
     shell::line,
 };
 
@@ -403,7 +404,7 @@ impl SettingsPage {
         let copy_why = not_copyable(self.model.read(cx), &id);
         let waits = self.model.read(cx).asks_rights(&Wanted::Copy(id.clone()));
         let copy = button("copy-server", "서버 복사", BtnStyle::Secondary)
-            .icon(IconName::Copy)
+            .icon(sign(Act::Copy))
             .disabled(copy_why.is_some())
             .turns(waits, WAITS)
             .when_some(copy_why.clone(), |button, why| button.reason(why))

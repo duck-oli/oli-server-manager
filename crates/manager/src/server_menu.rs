@@ -198,7 +198,7 @@ impl RenderOnce for MenuArea {
 
 /// What an entry of the menu of a server does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Act {
+pub(crate) enum Act {
     Start,
     Stop,
     Restart,
@@ -324,7 +324,7 @@ pub fn server_menu(
     menu.open(at.at, window, cx);
 }
 
-fn sign(act: Act) -> IconName {
+pub(crate) fn sign(act: Act) -> IconName {
     match act {
         Act::Start | Act::Stop => IconName::Power,
         Act::Restart => IconName::RotateCw,
