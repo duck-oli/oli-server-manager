@@ -210,7 +210,8 @@ fn point_at(
 /// Where a key takes the keyboard from the time `now`, in seconds ago: the arrows go
 /// to the next whole step, and none past `span`. `None` if the key is not one for it.
 fn walk_to(key: &str, now: Option<f64>, span: f64) -> Option<Option<f64>> {
-    let from = now.unwrap_or(0.);
+    // It is shown at the left edge if there is less to see now than there was.
+    let from = now.unwrap_or(0.).min(span);
     let steps = from / KEY_STEP;
     let to = match key {
         "left" => ((steps + 1e-6).floor() + 1.) * KEY_STEP,
@@ -782,17 +783,20 @@ impl Line {
             .map(|run| {
                 let own = points[run].iter();
                 let own: Vec<(f64, f32)> = own.filter_map(|of| Some((of.at, value(of)?))).collect();
-                let drawn = columns(&own, column);
-                let line = |value: fn(&Column) -> f32| {
-                    let points = drawn.iter().map(|of| ((of.at - left) as f32, value(of)));
+                let drawn = columns(&own, left, column);
+                let seen = drawn.partition_point(|of| of.at < left);
+                let line = |columns: &[Column], value: fn(&Column) -> f32| {
+                    let points = columns.iter().map(|of| ((of.at - left) as f32, value(of)));
                     let (x, v) = points.unzip();
                     Smooth::new(x, v)
                 };
-                let band = drawn.iter().any(|of| of.low < of.high);
-                let band = band.then(|| (line(|of| of.low), line(|of| of.high)));
-                let curve = line(|of| of.mean);
+                let curve = line(&drawn, |of| of.mean);
+                // What only leads the line in is in no band, and warns of nothing.
+                let seen = &drawn[seen..];
+                let band = seen.iter().any(|of| of.low < of.high);
+                let band = band.then(|| (line(seen, |of| of.low), line(seen, |of| of.high)));
                 // Also where only a peak is.
-                let highest = band.as_ref().map_or(&curve, |(_, high)| high);
+                let highest = line(seen, |of| of.high);
                 let over = limit.map_or(Vec::new(), |limit| highest.over(limit, strip));
                 Run {
                     curve,
@@ -942,7 +946,11 @@ impl Run {
             ..color(part)
         };
         for &Strip { x, part } in strips {
-            let (from, to) = (plot.time(x.0), plot.time(x.1));
+            // There is none on the way in from before the left edge.
+            let (from, to) = (plot.time(x.0).max(low.start()), plot.time(x.1));
+            if from >= to {
+                continue;
+            }
             let first = low.x.partition_point(|time| *time <= from);
             let last = low.x.partition_point(|time| *time < to).max(first);
             let between = low.x[first..last].iter().copied();
@@ -1601,6 +1609,38 @@ mod tests {
         }
     }
 
+    /// Close together, so that one line stands for many, and far apart.
+    #[test]
+    fn what_was_before_the_left_edge_only_leads_the_line_in() {
+        for (pace, column) in [(0.5, 30.), (5., 5.)] {
+            // The left edge is at 3610, and right before it there was a peak.
+            let count = (1800. / pace) as usize;
+            let points = (0..=count + 1).map(|ix| CurvePoint {
+                at: 3610. + (ix as f64 - 1.) * pace + pace / 4.,
+                value: Some(if ix == 0 { 95. } else { 20. + (ix % 2) as f32 }),
+                after_gap: false,
+            });
+            let now = 5410. + pace / 4.;
+            let past = Past::new(now, 1800., points);
+            let view = View {
+                now: 5410.,
+                top: 100.,
+            };
+            let line = Line::new(past, view, column, Some(75.));
+            let [run] = &line.runs[..] else {
+                panic!("{} parts", line.runs.len());
+            };
+            assert!(run.over.is_empty(), "{pace}: {:?}", run.over);
+            assert!(run.curve.start() < 0. && run.curve.v[0] == 95.);
+            assert!(run.curve.v[1..].iter().all(|value| *value <= 21.));
+            assert_eq!(run.band.is_some(), pace < 1.);
+            if let Some((low, high)) = &run.band {
+                let mut all = low.v.iter().chain(&high.v);
+                assert!(all.all(|value| *value <= 21.), "{pace}: {:?}", high.v);
+            }
+        }
+    }
+
     /// The same readings and marks, of which less is shown or more.
     #[gpui_kit::test]
     fn a_curve_shows_as_much_as_it_is_told_to(cx: &mut TestAppContext) {
@@ -1682,6 +1722,9 @@ mod tests {
         assert_eq!((from("home", None), from("end", Some(9.))), (SPAN, 0.));
         assert_eq!(walk_to("home", None, 120.), Some(Some(120.)));
         assert_eq!(walk_to("pagedown", Some(90.), 120.), Some(Some(120.)));
+        // From where it is shown, when it was further back than there is now.
+        assert_eq!(walk_to("right", Some(1800.), 120.), Some(Some(110.)));
+        assert_eq!(walk_to("pageup", Some(1800.), 120.), Some(Some(60.)));
         assert_eq!(walk_to("escape", Some(3.), SPAN), Some(None));
         let none = |key| walk_to(key, None, SPAN);
         assert_eq!((none("escape"), none("a")), (None, None));

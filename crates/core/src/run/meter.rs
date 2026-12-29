@@ -289,7 +289,7 @@ impl Meter {
         }
     }
 
-    /// The process was found at `read` to have used this over the time `over`, and the
+    /// The process was found at `read`, which can be a while ago, to have used this over the time `over`, and the
     /// PC to have so much memory left.
     fn used(
         &self,
@@ -309,13 +309,17 @@ impl Meter {
             state.awake_at_read = read.awake;
             let free = &mut state.space.pc_memory_free_mb;
             *free = memory_mb.unwrap_or(*free);
-            self.publish_at(&mut state, read);
+            self.publish(&mut state);
         }
     }
 
     /// It is read this often from now on.
     fn is_read_every(&self, pace: Duration) {
         let mut state = self.lock();
+        if state.pace != pace {
+            let slowest = state.slowest;
+            state.history.pace_ends((self.clock)().at, slowest);
+        }
         state.pace = pace;
         state.slowest = state.slowest.max(pace);
     }
@@ -491,10 +495,7 @@ impl Meter {
     /// Tells the watchers how it is now, if that is new. Under the lock, so that
     /// the last to change something also tells it last.
     fn publish(&self, state: &mut State) {
-        self.publish_at(state, (self.clock)());
-    }
-
-    fn publish_at(&self, state: &mut State, now: Moment) {
+        let now = (self.clock)();
         // What was told of is not taken back, whoever comes with an earlier moment.
         state.told = state.told.max(state.history.time(now.at));
         let state = &*state;
@@ -1092,6 +1093,56 @@ mod tests {
             .map(|of| of.after_gap)
             .collect();
         assert_eq!(gaps, [false, false, false, true]);
+    }
+
+    /// One whose counters were read long before it could be told of.
+    #[test]
+    fn a_reading_that_is_told_of_late_does_not_reach_to_now() {
+        for sleeps in [false, true] {
+            let (meter, process, hands) = begun(500);
+            read(&meter, &process, &hands, 1_000, 1_000);
+            hands.set(1_500);
+            let moment = hands.moment();
+            if sleeps {
+                hands.sleep_until(2_900);
+            } else {
+                hands.set(5_000);
+                meter.backed_up(true);
+                assert!(!shown(&meter).history_holds);
+            }
+            let over = millis(500);
+            meter.used(&process, moment, usage(5.), over, NetRead::Unknown, None);
+            let late = shown(&meter);
+            let now = if sleeps { 2_900 } else { 5_000 };
+            assert_eq!(late.history_now, millis(now));
+            assert_eq!(late.history[1].at, millis(1_500));
+            assert!(!late.history_holds, "{sleeps}");
+        }
+    }
+
+    #[test]
+    fn what_was_overdue_stays_a_gap_at_a_slower_pace() {
+        let (meter, process, hands) = begun(500);
+        read(&meter, &process, &hands, 1_000, 1_000);
+        // Not overdue yet: no gap.
+        hands.set(2_900);
+        meter.is_read_every(millis(5_000));
+        read(&meter, &process, &hands, 6_000, 5_000);
+        meter.is_read_every(millis(500));
+        read(&meter, &process, &hands, 6_500, 500);
+        hands.set(9_600);
+        meter.is_read_every(millis(5_000));
+        meter.has_memory(None);
+        assert!(!shown(&meter).history_holds);
+        read(&meter, &process, &hands, 10_500, 4_000);
+        assert!(shown(&meter).history_holds);
+        read(&meter, &process, &hands, 15_500, 5_000);
+        let gaps: Vec<bool> = shown(&meter)
+            .history
+            .iter()
+            .map(|of| of.after_gap)
+            .collect();
+        assert_eq!(gaps, [false, false, false, true, false]);
     }
 
     #[test]

@@ -44,7 +44,10 @@ pub(crate) struct Column {
 /// all: a line through each would only look thick. Elsewhere every value is its own.
 /// So are the first and the last of all. The columns stand still in time, so that a
 /// curve that moves on keeps its shape.
-pub(crate) fn columns(points: &[(f64, f32)], column: f64) -> Vec<Column> {
+///
+/// Those before `left` are not seen, and are no part of a column: they stay as they
+/// are, to lead the line in.
+pub(crate) fn columns(points: &[(f64, f32)], left: f64, column: f64) -> Vec<Column> {
     let own = |&(at, value): &(f64, f32)| Column {
         at,
         mean: value,
@@ -56,8 +59,12 @@ pub(crate) fn columns(points: &[(f64, f32)], column: f64) -> Vec<Column> {
     }
     let of = |at: f64| (at / column).floor();
     let (first, last) = (points[0], points[points.len() - 1]);
-    let mut columns = vec![own(&first)];
-    for group in points.chunk_by(|a, b| of(a.0) == of(b.0)) {
+    let before = points.partition_point(|point| point.0 < left);
+    let mut columns: Vec<Column> = points[..before.max(1)].iter().map(own).collect();
+    if before == points.len() {
+        return columns;
+    }
+    for group in points[before..].chunk_by(|a, b| of(a.0) == of(b.0)) {
         let count = group.len();
         // How far they are apart, and not how many there are: that changes from
         // column to column. Readings come a little early or late.
@@ -439,7 +446,7 @@ mod tests {
                 (3000. + f64::from(ix) / 2., value)
             })
             .collect();
-        let drawn = columns(&points, 4.);
+        let drawn = columns(&points, 0., 4.);
         assert_eq!(drawn.len(), 75 + 2);
         assert!(drawn.is_sorted_by(|a, b| a.at < b.at));
         // The line is calm, and the band has all.
@@ -454,7 +461,7 @@ mod tests {
         assert_eq!((ends.0.at, ends.0.mean), points[0]);
         assert_eq!((ends.1.at, ends.1.mean), points[600]);
         // Half a second later the ones between are the same.
-        let later = columns(&points[1..], 4.);
+        let later = columns(&points[1..], 0., 4.);
         assert_eq!(later[2..], drawn[2..]);
     }
 
@@ -465,7 +472,7 @@ mod tests {
                 .map(|ix| (f64::from(ix) * apart, ix as f32))
                 .collect();
             for column in [4., 0., f64::INFINITY, f64::NAN] {
-                let drawn = columns(&points, column);
+                let drawn = columns(&points, 0., column);
                 let drawn = drawn.iter().map(|column| (column.at, column.mean));
                 assert!(drawn.eq(points.iter().copied()), "{apart} in {column}");
             }

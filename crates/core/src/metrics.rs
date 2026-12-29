@@ -177,6 +177,8 @@ pub struct History {
     start: Option<Instant>,
     /// When the last reading was.
     read: Option<Instant>,
+    /// Whether some were missed since then, at the pace they were to come at.
+    missed: bool,
     readings: Arc<Vec<Reading>>,
     /// The oldest first.
     marks: VecDeque<(Duration, MarkKind)>,
@@ -211,8 +213,9 @@ impl History {
         }
         let after_gap = last.is_some_and(|last| {
             let since = time - last.at;
-            since > over + CLOCKS_APART || since > overdue(pace)
+            self.missed || since > over + CLOCKS_APART || since > overdue(pace)
         });
+        self.missed = false;
         let net = match net {
             NetRead::New(net) => Some(net),
             NetRead::Awaited => last.and_then(|last| last.usage.net),
@@ -235,13 +238,20 @@ impl History {
         &self.readings
     }
 
+    /// The readings were to come every `pace` until `now`, and are to come at another
+    /// from then on. What is overdue by then stays missing.
+    pub(crate) fn pace_ends(&mut self, now: Instant, pace: Duration) {
+        let since = |at| now.saturating_duration_since(at);
+        self.missed |= self.read.is_some_and(|at| since(at) > overdue(pace));
+    }
+
     /// Whether at `now` nothing is missing: the next reading is not overdue by its
     /// `pace`. And the PC has not slept since the last: it was `awake` for all of the
     /// time.
     pub(crate) fn is_up_to_date(&self, now: Instant, pace: Duration, awake: Duration) -> bool {
         self.read.is_some_and(|at| {
             let since = now.saturating_duration_since(at);
-            since <= overdue(pace) && since <= awake + CLOCKS_APART
+            !self.missed && since <= overdue(pace) && since <= awake + CLOCKS_APART
         })
     }
 
