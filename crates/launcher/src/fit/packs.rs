@@ -110,6 +110,12 @@ fn next_of(gone: &One, new: &[One], taken: &[Option<bool>]) -> Option<usize> {
     })
 }
 
+/// Whether the two are one pack: under one name, and not of two projects.
+fn same(one: &One, other: &One) -> bool {
+    let of_two = one.project.is_some() && other.project.is_some() && one.project != other.project;
+    key(&one.name) == key(&other.name) && !of_two
+}
+
 /// A list of names as the game writes one, of which every entry keeps the letters
 /// it was written with.
 #[derive(Clone, PartialEq, Eq)]
@@ -197,7 +203,6 @@ pub(super) fn switch(
     let before = done.filter(|done| done.folder == game.folder);
     let mut off = before.map_or_else(Vec::new, |done| done.off.clone());
     let before = before.map_or(&[][..], |done| &done.packs);
-    let same = |one: &One, other: &One| key(&one.name) == key(&other.name);
     let new: Vec<One> = now
         .iter()
         .filter(|one| !before.iter().any(|had| same(had, one)))

@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{Metadata, OpenOptions};
 use std::io::ErrorKind;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -17,6 +19,9 @@ use mcsm_core::content::Sha512;
 use mcsm_core::store::read_up_to;
 use mcsm_link::{MAX_FRAME, Pack};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+};
 
 use super::record::{self, is_link, plain_folder};
 use super::{Had, STORE, key};
@@ -47,19 +52,33 @@ pub(super) async fn in_use(store: &Path) -> OwnedRwLockReadGuard<()> {
     lock_of(store).read_owned().await
 }
 
-fn note_of(store: &Path, hex: &str) -> Option<PathBuf> {
-    Some(store.parent()?.join(USED).join(hex))
+/// The folder of the notes, if a plain one is there: nothing is looked at or
+/// removed through a link.
+fn notes_of(store: &Path) -> Option<PathBuf> {
+    let notes = store.parent()?.join(USED);
+    plain_folder(&notes).ok()?.then_some(notes)
+}
+
+/// A note that is there, itself: a link is left alone.
+fn plain_note(note: &Path) -> Option<Metadata> {
+    let found = std::fs::symlink_metadata(note).ok()?;
+    (found.is_file() && !is_link(&found)).then_some(found)
 }
 
 fn mark_at(store: &Path, hex: &str, at: SystemTime) {
-    let Some(note) = note_of(store, hex) else {
-        return;
-    };
     let written = || {
-        std::fs::create_dir_all(note.parent()?).ok()?;
+        let notes = store.parent()?.join(USED);
+        if !plain_folder(&notes).ok()? {
+            std::fs::create_dir(&notes).ok()?;
+        }
+        let note = notes_of(store)?.join(hex);
         let mut options = OpenOptions::new();
-        let file = options.write(true).create(true).truncate(false).open(&note);
-        file.ok()?.set_modified(at).ok()
+        let options = options.write(true).create(true).truncate(false);
+        // One that is a link is opened itself, and not what it leads to.
+        let options = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(note).ok()?;
+        (!is_link(&file.metadata().ok()?)).then_some(())?;
+        file.set_modified(at).ok()
     };
     // Else the times of the file itself count.
     let _ = written();
@@ -159,9 +178,8 @@ fn all_of(folder: &Path, most: u64) -> Option<Vec<(String, Vec<u8>)>> {
         };
         match read_up_to(&path, most) {
             Ok(bytes) => all.push((name.to_string(), bytes)),
-            // Gone meanwhile, or nothing that is read by anyone.
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => {
-            }
+            // Gone meanwhile.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
@@ -169,14 +187,13 @@ fn all_of(folder: &Path, most: u64) -> Option<Vec<(String, Vec<u8>)>> {
 }
 
 /// The hashes of all that a game folder or a list uses, as they are written in
-/// the names of the store. `None` where that cannot be told.
+/// the names of the store. `None` where that cannot be told: also of a record or
+/// a list that is there and cannot be read as one.
 fn used(paths: &Paths, had: &Had) -> Option<HashSet<String>> {
     let servers = Servers::of(paths, had);
     let mut used = HashSet::new();
     for (name, bytes) in all_of(&paths.state.join(record::RECORDS), record::MAX_RECORD)? {
-        let Some(record) = record::parse(&bytes) else {
-            continue;
-        };
+        let record = record::parse(&bytes)?;
         let (manager, id) = record.of();
         if servers.has_folder(manager, id, &name) {
             used.extend(record.hashes().map(str::to_string));
@@ -185,19 +202,13 @@ fn used(paths: &Paths, had: &Had) -> Option<HashSet<String>> {
     // A list as it is kept: whose it is in the first line, see `hands`.
     let most = MAX_FRAME as u64 + 1024;
     for (name, bytes) in all_of(&paths.state.join(LISTS), most)? {
-        let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else {
-            continue;
-        };
-        let whose = std::str::from_utf8(&bytes[..end]).ok();
-        let Some((manager, id)) = whose.and_then(|line| line.split_once(' ')) else {
-            continue;
-        };
+        let end = bytes.iter().position(|byte| *byte == b'\n')?;
+        let whose = std::str::from_utf8(&bytes[..end]).ok()?;
+        let (manager, id) = whose.split_once(' ')?;
+        let list = Pack::read(&bytes[end + 1..]).ok()?;
         if !servers.is_kept(manager, id) && !servers.has_folder(manager, id, &name) {
             continue;
         }
-        let Ok(list) = Pack::read(&bytes[end + 1..]) else {
-            continue;
-        };
         let files = list.files.iter().map(|file| file.sha512);
         let modpack = list.modpack.iter().map(|pack| pack.sha512);
         used.extend(files.chain(modpack).map(|sha512| Sha512(sha512).hex()));
@@ -212,6 +223,20 @@ fn born(found: &Metadata) -> Option<SystemTime> {
 
 fn is_old(since: Option<SystemTime>, now: SystemTime, than: Duration) -> bool {
     since.is_some_and(|since| now.duration_since(since).is_ok_and(|age| age >= than))
+}
+
+/// How many names the file has on the disk: a game folder has one of its own of
+/// a jar or zip it was given. `None` if Windows does not tell.
+fn names_of(file: &Path) -> Option<u32> {
+    let mut options = OpenOptions::new();
+    // For what is told of it alone, which nobody who holds it keeps from others.
+    let options = options.access_mode(0);
+    let options = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(file).ok()?;
+    let mut told = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file is open, and `told` outlives the call.
+    let done = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut told) };
+    (done != 0).then_some(told.nNumberOfLinks)
 }
 
 /// Removes a file unless it is only to be read. One that something holds stays
@@ -250,6 +275,13 @@ pub(super) fn tidy(paths: &Paths, had: &Had, busy: &dyn Fn() -> bool, now: Syste
         let Some(found) = found.ok().filter(|it| it.is_file() && !is_link(it)) else {
             continue;
         };
+        // One with another name is in use, and so is one that cannot be asked.
+        if names_of(&file) != Some(1) {
+            if let Named::Whole(hex) = named {
+                mark_at(&store, hex, now);
+            }
+            continue;
+        }
         match named {
             Named::Broken => {
                 if is_old(born(&found), now, BROKEN) {
@@ -258,18 +290,18 @@ pub(super) fn tidy(paths: &Paths, had: &Had, busy: &dyn Fn() -> bool, now: Syste
             }
             Named::Whole(hex) if used.contains(hex) => mark_at(&store, hex, now),
             Named::Whole(hex) => {
-                let note = note_of(&store, hex);
-                let noted = note
-                    .as_ref()
-                    .and_then(|note| std::fs::metadata(note).ok()?.modified().ok());
-                if is_old(born(&found).max(noted), now, UNUSED) && remove(&file, &found) {
+                let note = notes_of(&store).map(|notes| notes.join(hex));
+                let noted = note.as_deref().and_then(plain_note);
+                let written = noted.as_ref().and_then(|it| it.modified().ok());
+                let is_unused = is_old(born(&found).max(written), now, UNUSED);
+                if is_unused && remove(&file, &found) && noted.is_some() {
                     note.map(std::fs::remove_file);
                 }
             }
         }
     }
     // What was written down of files that are no longer there.
-    let Some(notes) = store.parent().map(|cache| cache.join(USED)) else {
+    let Some(notes) = notes_of(&store) else {
         return;
     };
     for entry in std::fs::read_dir(notes).into_iter().flatten().flatten() {
@@ -279,7 +311,7 @@ pub(super) fn tidy(paths: &Paths, had: &Had, busy: &dyn Fn() -> bool, now: Syste
         };
         let gone = std::fs::symlink_metadata(store.join(hex))
             .is_err_and(|error| error.kind() == ErrorKind::NotFound);
-        if gone {
+        if gone && plain_note(&entry.path()).is_some() {
             let _ = std::fs::remove_file(entry.path());
         }
     }

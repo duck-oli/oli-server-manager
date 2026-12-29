@@ -1088,3 +1088,84 @@ async fn a_snapshot_counts_as_the_release_it_belongs_to() {
         assert_eq!(one.value("renderClouds").is_some(), clouds, "{version}");
     }
 }
+
+// A note that cannot be read is not the same as none.
+
+fn note_of(world: &World, name: &str) -> std::path::PathBuf {
+    world.dir.path().join(format!("state/options/{name}.json"))
+}
+
+#[tokio::test]
+async fn while_the_note_of_a_folder_cannot_be_read_nothing_is_written_into_it() {
+    let world = World::new();
+    let (one, two) = (server(&world, ONE, "1.21.1"), server(&world, TWO, "1.21.1"));
+    let list = pack(vec![look(&world, "a.zip", b"a")]);
+    one.writes("version:3955\nfov:0.0\nresourcePacks:[]\n");
+    one.start(&list).await;
+    one.changes("fov", "0.5");
+    ended(&world).await;
+    one.start(&list).await;
+    // The friend changes both, and nothing told that the game has ended.
+    one.changes("fov", "0.9");
+    one.changes("resourcePacks", "[]");
+    let note = note_of(&world, ONE);
+    let noted = fs::read(&note).unwrap();
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&note)
+        .unwrap();
+    let before = one.text();
+
+    one.ready(&list).await;
+
+    assert_eq!(one.text(), before);
+    drop(held);
+    assert_eq!(fs::read(&note).unwrap(), noted);
+    ended(&world).await;
+    two.start(&list).await;
+    assert_eq!(two.value("fov").unwrap(), "0.9");
+}
+
+#[tokio::test]
+async fn a_note_that_is_torn_is_put_aside_and_sharing_goes_on() {
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    let list = pack(Vec::new());
+    one.writes("version:3955\nfov:0.0\n");
+    one.start(&list).await;
+    fs::write(note_of(&world, ONE), b"{ torn").unwrap();
+
+    one.start(&list).await;
+    one.changes("fov", "0.5");
+    ended(&world).await;
+
+    let two = server(&world, TWO, "1.21.1");
+    two.start(&list).await;
+    assert_eq!(two.value("fov").unwrap(), "0.5");
+    let aside = note_of(&world, ONE).with_extension("json.damaged");
+    assert_eq!(fs::read(aside).unwrap(), b"{ torn");
+}
+
+#[tokio::test]
+async fn packs_of_two_projects_are_two_also_under_one_name() {
+    let world = World::new();
+    let one = server(&world, ONE, "1.21.1");
+    one.writes("version:3955\nresourcePacks:[]\n");
+    let first = pack(vec![of_project(&world, "first", "Look.zip", b"one")]);
+    let second = pack(vec![of_project(&world, "second", "Look.zip", b"two")]);
+    one.start(&first).await;
+    one.changes("resourcePacks", "[]");
+
+    // The one takes the other's place in the same list.
+    one.start(&second).await;
+    assert_eq!(one.packs(), strings(&["file/Look.zip"]));
+    one.changes("resourcePacks", "[]");
+
+    // And one comes after the other has left.
+    one.start(&pack(Vec::new())).await;
+    one.start(&first).await;
+    assert!(one.packs().is_empty(), "the first was off");
+    one.start(&second).await;
+    assert!(one.packs().is_empty(), "and so was the second");
+}

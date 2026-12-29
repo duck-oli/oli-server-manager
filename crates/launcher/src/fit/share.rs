@@ -223,10 +223,6 @@ fn note_of(state: &Path, name: &str) -> PathBuf {
     state.join(NOTES).join(format!("{name}.json"))
 }
 
-fn read_json<T: DeserializeOwned>(file: &Path) -> Option<T> {
-    serde_json::from_slice(&read_up_to(file, MAX_FILE).ok()?).ok()
-}
-
 fn write_json<T: Serialize>(file: &Path, what: &T) -> bool {
     let written = || {
         std::fs::create_dir_all(file.parent()?).ok()?;
@@ -239,23 +235,34 @@ fn write_json<T: Serialize>(file: &Path, what: &T) -> bool {
     written
 }
 
-/// The values as they are kept, `None` while they cannot be had. A file that is
-/// torn is put aside as it is, and one of a newer launcher stays where it is.
-fn read_shared(state: &Path) -> Option<Shared> {
-    let file = state.join(SHARED);
-    let bytes = match read_up_to(&file, MAX_FILE) {
+/// A file of the launcher's own: what is in it, or nothing yet where there is
+/// none. `None` while it cannot be had. One that is torn is put aside as it is,
+/// and one of a newer launcher stays where it is.
+fn read_own<T: DeserializeOwned + Default>(file: &Path, schema: fn(&T) -> u32) -> Option<T> {
+    let bytes = match read_up_to(file, MAX_FILE) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Some(Shared::default()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Some(T::default()),
         Err(_) => return None,
     };
-    match serde_json::from_slice::<Shared>(&bytes) {
-        Ok(shared) => (shared.schema == SCHEMA).then_some(shared),
+    match serde_json::from_slice::<T>(&bytes) {
+        Ok(read) => (schema(&read) == SCHEMA).then_some(read),
         Err(_) => {
-            let aside = state.join(format!("{SHARED}.damaged"));
-            std::fs::rename(&file, aside).ok()?;
-            Some(Shared::default())
+            let mut aside = file.as_os_str().to_owned();
+            aside.push(".damaged");
+            std::fs::rename(file, aside).ok()?;
+            Some(T::default())
         }
     }
+}
+
+/// The values as they are kept.
+fn read_shared(state: &Path) -> Option<Shared> {
+    read_own(&state.join(SHARED), |shared: &Shared| shared.schema)
+}
+
+/// What is noted of the folder of a game.
+fn read_note(file: &Path) -> Option<Note> {
+    read_own(file, |note: &Note| note.schema)
 }
 
 /// Whether a file of settings was broken off while it was written, as far as
@@ -345,8 +352,10 @@ fn take_all(state: &Path, runs: &dyn Fn(&Path) -> bool) {
     let Ok(notes) = std::fs::read_dir(state.join(NOTES)) else {
         return;
     };
-    for file in notes.flatten().map(|entry| entry.path()) {
-        let Some(mut note) = read_json::<Note>(&file) else {
+    let notes = notes.flatten().map(|entry| entry.path());
+    for file in notes.filter(|file| file.extension().is_some_and(|it| it == "json")) {
+        // One that cannot be had is left as it is.
+        let Some(mut note) = read_note(&file) else {
             continue;
         };
         let Some(started) = note.started.as_mut().filter(|it| !runs(&it.folder)) else {
@@ -414,7 +423,11 @@ pub(super) fn before_start(game: &Game, pack: &Pack, version: &str, loader: Opti
     }
     take_all(&game.state, &|folder| game.outside.runs(folder));
     let file = note_of(&game.state, &game.name);
-    let mut note: Note = read_json(&file).unwrap_or_default();
+    // While it cannot be told what was noted of this folder, nothing is written
+    // into it, and no new note is made.
+    let Some(mut note) = read_note(&file) else {
+        return;
+    };
     note.schema = SCHEMA;
     let options = game.folder.join(options::FILE);
     // While something of an earlier game could not be taken over, its note
@@ -472,9 +485,11 @@ pub(super) fn after_games(state: &Path, runs: &dyn Fn(&Path) -> bool) {
 pub(super) fn forget(game: &Game) {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let file = note_of(&game.state, &game.name);
-    if let Some(mut note) = read_json::<Note>(&file)
-        && let Some(started) = &mut note.started
-    {
+    // One that cannot be had may hold what is not yet taken.
+    let Some(mut note) = read_note(&file) else {
+        return;
+    };
+    if let Some(started) = &mut note.started {
         started.gone = true;
         note.packs = None;
         write_json(&file, &note);

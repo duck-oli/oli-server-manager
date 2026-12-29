@@ -368,11 +368,106 @@ async fn what_was_written_down_of_a_file_goes_with_it() {
     let world = World::new();
     let list = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
     world.fit(&list).await.unwrap();
-    let note = world.dir.path().join("cache/used").join(name(b"mod a"));
+    let note = world
+        .dir
+        .path()
+        .join("cache")
+        .join("used")
+        .join(name(b"mod a"));
     assert!(note.exists(), "it was laid");
     fs::remove_file(store(&world).join(name(b"mod a"))).unwrap();
 
     run(&world, Had::default(), 0).await;
 
     assert!(!note.exists());
+}
+
+#[tokio::test]
+async fn nothing_is_looked_at_or_removed_through_a_link_in_place_of_the_notes() {
+    let world = World::new();
+    let theirs = world.dir.path().join("theirs");
+    fs::create_dir(&theirs).unwrap();
+    let file = theirs.join(name(b"theirs"));
+    fs::write(&file, b"x").unwrap();
+    fs::create_dir_all(world.dir.path().join("cache")).unwrap();
+    super::junction(&world.dir.path().join("cache").join("used"), &theirs);
+    let list = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+
+    world.fit(&list).await.unwrap();
+    run(&world, Had::default(), 0).await;
+
+    assert!(file.exists());
+    assert_eq!(
+        fs::read_dir(&theirs).unwrap().count(),
+        1,
+        "nothing is noted"
+    );
+}
+
+#[tokio::test]
+async fn a_note_that_is_a_link_is_left_and_not_read_through() {
+    let world = World::new();
+    let file = stored(&world, b"old");
+    age(&file, 100);
+    let fresh = world.dir.path().join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    let notes = world.dir.path().join("cache").join("used");
+    fs::create_dir_all(&notes).unwrap();
+    let note = notes.join(name(b"old"));
+    super::junction(&note, &fresh);
+
+    run(&world, Had::default(), 0).await;
+
+    assert!(!file.exists());
+    assert!(note.exists() && fresh.exists());
+}
+
+#[tokio::test]
+async fn a_record_or_a_list_that_cannot_be_read_as_one_ends_the_look() {
+    let world = World::new();
+    let old = stored(&world, b"old");
+    let folder = world.dir.path().join("state");
+    let long_list = vec![b'x'; 5 << 20];
+    let long_record = vec![b' '; 17 << 20];
+    for (at, bytes) in [
+        ("fit/abcd1234-two.json", &b"{ torn"[..]),
+        // Of a newer launcher.
+        ("fit/abcd1234-two.json", br#"{"schema":99}"#),
+        ("fit/abcd1234-two.json", &long_record),
+        ("lists/abcd1234-two.json", b"no line of whose it is"),
+        ("lists/abcd1234-two.json", b"ab two\nnot a list"),
+        ("lists/abcd1234-two.json", &long_list),
+    ] {
+        let file = folder.join(at);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, bytes).unwrap();
+        age(&old, 100);
+
+        run(&world, Had::default(), 0).await;
+
+        let start = String::from_utf8_lossy(&bytes[..bytes.len().min(20)]).into_owned();
+        assert!(old.exists(), "{at}: {start}");
+        fs::remove_file(file).unwrap();
+    }
+    run(&world, Had::default(), 0).await;
+    assert!(!old.exists());
+}
+
+#[tokio::test]
+async fn a_file_that_has_another_name_on_the_disk_is_in_use() {
+    let world = World::new();
+    let file = stored(&world, b"linked");
+    age(&file, 100);
+    let in_a_game = world.dir.path().join("in-a-game.zip");
+    fs::hard_link(&file, &in_a_game).unwrap();
+
+    run(&world, Had::default(), 0).await;
+    assert!(file.exists());
+
+    // A month from the last time it was so.
+    fs::remove_file(&in_a_game).unwrap();
+    run(&world, Had::default(), 29).await;
+    assert!(file.exists());
+    run(&world, Had::default(), 31).await;
+    assert!(!file.exists());
 }
