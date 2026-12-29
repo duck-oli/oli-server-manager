@@ -629,6 +629,10 @@ impl At<'_> {
                     line.acts.push(act);
                 }
             }
+            // Why the big button cannot be pressed for now.
+            if matches!(line.big, Big::Sizing { .. }) {
+                line.aside = SIZE.into();
+            }
             return Some(line);
         }
         self.asks(get)

@@ -922,6 +922,8 @@ fn nobody_agrees_to_a_size_that_is_not_told_also_after_a_fault() {
         let line = unsized_.line();
         let sizing = Big::Sizing { early: false };
         assert_eq!((line.big, &*line.text), (sizing, text));
+        // Why the button cannot be pressed for now.
+        assert_eq!(line.aside, "파일 크기 확인 중");
         assert!(!line.acts.contains(&Act::Again));
         // It cannot be had at all.
         let without = put()
