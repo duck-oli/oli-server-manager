@@ -845,6 +845,7 @@ impl AddServerPage {
         let own = pack
             .filter(|_| chosen.project().is_none())
             .and_then(|(pack, _)| pack.version.clone());
+        let has_version = !chosen.versions.is_empty() || own.is_some();
         let own = own.map(|version| {
             let shown = first_line().child(value("pack-version-of", version));
             let control = column().child(shown);
@@ -909,24 +910,28 @@ impl AddServerPage {
         let loader = of_pack("pack-loader-of", loader.into_any_element());
         let game = of_pack("pack-game", game);
         // What the pack is for stands over both columns. Below it, at the left
-        // its version and the game's, at the right the name and the memory.
+        // its version, at the right the name. Under them the version of the
+        // game where that is asked and the memory, which else stands at the
+        // left, in the place of the version if the pack names none.
         let version = div()
             .child(row("pack-version-row", version))
             .child(row("pack-own-row", own));
+        let name = div().child(row("pack-name-row", name));
+        let memory = div().child(row("pack-memory-row", memory));
+        let (first, second) = if has_kind {
+            (pair(version, name), Some(pair(div().child(game), memory)))
+        } else if has_version {
+            (pair(version, name), Some(pair(memory, div())))
+        } else {
+            (pair(memory.child(version), name), None)
+        };
         let lines = [
             (has_kind, kind),
             (has_loader, loader),
+            (true, first.into_any_element()),
             (
-                true,
-                pair(version, div().child(row("pack-name-row", name))).into_any_element(),
-            ),
-            (
-                true,
-                pair(
-                    div().child(game),
-                    div().child(row("pack-memory-row", memory)),
-                )
-                .into_any_element(),
+                second.is_some(),
+                second.map_or_else(div, |line| line).into_any_element(),
             ),
         ];
         // Each in a place that knows when the keyboard is in it, with the room

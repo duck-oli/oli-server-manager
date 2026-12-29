@@ -527,34 +527,39 @@ impl AddServerPage {
         let to = self.form.clone();
         let page = cx.entity();
 
+        // As the folder is: a text with the way on right behind it, in a line
+        // as high as a field.
+        let line = div()
+            .flex()
+            .items_center()
+            .gap(size::FORM_GAP)
+            .min_h(size::CONTROL)
+            .child(summary)
+            .when(has_builds, |this| {
+                this.child(
+                    button("change-build", "바꾸기", BtnStyle::Secondary)
+                        .name("빌드 바꾸기")
+                        .expanded(open)
+                        .on_click(move |_, _, cx| {
+                            page.update(cx, |page, cx| {
+                                page.builds_open = !page.builds_open;
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
+            .when(again, |this| {
+                this.child(
+                    button("builds-again", "다시 받기", BtnStyle::Secondary)
+                        .name("빌드 목록 다시 받기")
+                        .on_click(move |_, _, cx| {
+                            retry.update(cx, |form, cx| form.retry_builds(cx));
+                        }),
+                )
+            });
+
         let control = column()
-            .child(
-                // As a field, with the way to the others inside it.
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .min_h(size::CONTROL)
-                    .gap(size::FORM_GAP)
-                    .pl(size::FIELD_PAD)
-                    .pr((size::CONTROL - size::FIELD_BUTTON) / 2.)
-                    .rounded(radius::CONTROL)
-                    .bg(color::MAIN)
-                    .child(summary.flex_1().min_w_0())
-                    .when(has_builds, |this| {
-                        this.child(
-                            button("change-build", "빌드 바꾸기", BtnStyle::Secondary)
-                                .small()
-                                .expanded(open)
-                                .on_click(move |_, _, cx| {
-                                    page.update(cx, |page, cx| {
-                                        page.builds_open = !page.builds_open;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    }),
-            )
+            .child(line)
             .child(
                 reveal(
                     "builds-list",
@@ -568,19 +573,6 @@ impl AddServerPage {
                         )
                     },
                 )
-                .gap(size::FORM_GAP),
-            )
-            .child(
-                reveal("builds-retry", again.then_some(()), move |(), _, _| {
-                    div().flex().justify_end().child(
-                        button("builds-again", "다시 받기", BtnStyle::Secondary)
-                            .small()
-                            .name("빌드 목록 다시 받기")
-                            .on_click(move |_, _, cx| {
-                                retry.update(cx, |form, cx| form.retry_builds(cx));
-                            }),
-                    )
-                })
                 .gap(size::FORM_GAP),
             )
             .child(warns("dropped", dropped));
@@ -598,30 +590,30 @@ impl AddServerPage {
             Some(_) => existing.launch_unsure().then_some(LAUNCH_UNSURE),
         };
         let (to, picked) = (self.form.clone(), self.form.clone());
+        let list = select(
+            "launch",
+            "실행 파일",
+            &options,
+            existing.launch,
+            Surface::Card,
+        )
+        .on_select(move |ix, _, cx| {
+            to.update(cx, |form, cx| form.set_launch(ix, cx));
+        });
+        let another =
+            button("pick-jar", "jar 파일 고르기", BtnStyle::Secondary).on_click(move |_, _, cx| {
+                pick(false, Field::Jar, &picked, cx, |form, file, _, cx| {
+                    form.pick_jar(&file, cx);
+                });
+            });
+        let line = div()
+            .flex()
+            .items_center()
+            .gap(size::FORM_GAP)
+            .child(div().flex_1().min_w_0().child(list))
+            .child(another);
         let control = column()
-            .child(
-                select(
-                    "launch",
-                    "실행 파일",
-                    &options,
-                    existing.launch,
-                    Surface::Card,
-                )
-                .on_select(move |ix, _, cx| {
-                    to.update(cx, |form, cx| form.set_launch(ix, cx));
-                }),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    button("pick-jar", "jar 파일 고르기", BtnStyle::Secondary)
-                        .small()
-                        .on_click(move |_, _, cx| {
-                            pick(false, Field::Jar, &picked, cx, |form, file, _, cx| {
-                                form.pick_jar(&file, cx);
-                            });
-                        }),
-                ),
-            )
+            .child(line)
             .child(warns("launch-mark", mark))
             .child(warns(
                 "jar-outside",
@@ -850,10 +842,8 @@ impl AddServerPage {
         self.stands(Mode::New, &mut rows, line);
         let line = pair(self.build_row(drawn, cx), self.memory_row(cx));
         self.stands(Mode::New, &mut rows, line);
-        let line = pair(self.java_row(cx), div());
-        self.stands(Mode::New, &mut rows, line);
         let parent = (drawn.parent.clone(), drawn.default_parent.clone());
-        let line = self.parent_row(parent, cx);
+        let line = pair(self.java_row(cx), self.parent_row(parent, cx));
         self.stands(Mode::New, &mut rows, line);
         rows
     }
@@ -1004,7 +994,7 @@ impl AddServerPage {
         });
         self.comes(&mut rows, "java-row", there, cx, |page, (), cx| {
             page.form.read(cx).existing()?;
-            Some(pair(page.java_row(cx), div()))
+            Some(pair(div(), page.java_row(cx)))
         });
         rows
     }

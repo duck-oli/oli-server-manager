@@ -2735,3 +2735,77 @@ fn the_lines_of_the_form_spread_evenly_up_to_a_limit(cx: &mut TestAppContext) {
     let spread = pitches[1] - pitches[0];
     assert!((spread - sizes::FORM_SPREAD).abs() < px(1.), "{pitches:?}");
 }
+
+/// The build and the folder of a new server are each a text with the way to
+/// another one right behind it, and the folder is the third of the right column.
+#[gpui_kit::test]
+fn the_columns_of_a_new_server_are_full_and_the_ways_stand_behind_their_text(
+    cx: &mut TestAppContext,
+) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    let window = run.open(cx);
+    let long = format!(r"D:\{}servers", r"a-rather-long-name\".repeat(12));
+    for folder in [None, Some(long)] {
+        if let Some(dir) = &folder {
+            run.click(cx, "만들 폴더 바꾸기");
+            let dir = PathBuf::from(dir);
+            cx.simulate_path_prompt_response(move |_| Some(vec![dir]));
+            cx.run_until_parked();
+        }
+        for (width, height) in [(940., 600.), (1600., 900.)] {
+            VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+            cx.run_until_parked();
+            let label = |cx: &mut TestAppContext, name: &'static str| {
+                run.step(cx, move |window, _| {
+                    window
+                        .find(SharedString::from(format!("label-{name}")))
+                        .bounds()
+                })
+            };
+            let button = |cx: &mut TestAppContext, name: &'static str| {
+                run.step(cx, move |window, _| window.find_by_label(name).bounds())
+            };
+            let (java, parent) = (label(cx, "Java"), label(cx, "만들 폴더"));
+            assert_eq!(parent.left(), label(cx, "이름").left(), "{width}");
+            assert_eq!(parent.top(), java.top(), "{width}");
+            assert_eq!(label(cx, "빌드").top(), label(cx, "메모리").top());
+
+            let (text, path) = (bounds(&run, cx, "build"), bounds(&run, cx, "parent"));
+            let build = button(cx, "빌드 바꾸기");
+            let other = button(cx, "만들 폴더 바꾸기");
+            assert_eq!(build.left() - text.right(), sizes::FORM_GAP, "{width}");
+            assert_eq!(other.left() - path.right(), sizes::FORM_GAP, "{width}");
+            assert_eq!(build.size, other.size, "{width}");
+            let edge = bounds(&run, cx, "add-form").right() - sizes::FORM_PAD_X;
+            assert!(other.right() <= edge, "{width}: {other:?}");
+        }
+    }
+}
+
+/// Java stands at the right of a folder, and the way to another jar right
+/// behind the file that is run.
+#[gpui_kit::test]
+fn the_columns_of_a_folder_are_even(cx: &mut TestAppContext) {
+    let run = launch(cx, with_folder(Folder::Server(found())));
+    run.add_folder(cx, OLD);
+    let label = |cx: &mut TestAppContext, name: &'static str| {
+        run.step(cx, move |window, _| {
+            window
+                .find(SharedString::from(format!("label-{name}")))
+                .bounds()
+        })
+    };
+    let (java, memory) = (label(cx, "Java"), label(cx, "메모리"));
+    assert_eq!(java.left(), label(cx, "이름").left());
+    assert!(java.top() > memory.bottom());
+    let (launch_, jar) = run.step(cx, |window, _| {
+        (
+            window.find_by_label("실행 파일").bounds(),
+            window.find_by_label("jar 파일 고르기").bounds(),
+        )
+    });
+    assert_eq!(jar.left() - launch_.right(), sizes::FORM_GAP);
+    assert_eq!(jar.center().y, launch_.center().y);
+}

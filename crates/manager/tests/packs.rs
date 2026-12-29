@@ -1959,3 +1959,28 @@ fn the_form_of_a_pack_follows_the_keyboard(cx: &mut TestAppContext) {
     });
     assert!(note.bottom() <= form.bottom(), "{note:?} {form:?}");
 }
+
+/// Where a pack asks nothing, its memory stands below its version, and the name
+/// alone at the right. What it asks about takes that place.
+#[gpui_kit::test]
+fn the_memory_of_a_pack_that_asks_nothing_stands_below_its_version(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let places = |cx: &mut TestAppContext| {
+        ["label-모드팩 버전", "label-이름", "label-메모리"]
+            .map(|id| run.step(cx, move |window, _| window.find(id).bounds()))
+    };
+    let village = |mods| pack("Sky Village", ServerKind::Fabric, "1.21.1", mods, 1 << 20);
+    run.backend.set_pack_read(Ok(Read::Pack(village(5))));
+    run.pick_file(cx, "D:\\packs\\SkyVillage.mrpack");
+    let [version, name, memory] = places(cx);
+    assert_eq!(memory.left(), version.left());
+    assert!(memory.top() > version.bottom());
+    assert!(name.left() > version.left());
+    run.click(cx, "목록으로");
+
+    run.backend.set_pack_read(Ok(Read::AskKind(village(5))));
+    run.pick_file(cx, "D:\\packs\\SkyVillage-Server.zip");
+    let [version, name, memory] = places(cx);
+    assert_eq!(memory.left(), name.left());
+    assert!(memory.left() > version.left());
+}
