@@ -356,10 +356,7 @@ mod tests {
     #[test]
     fn the_folder_that_is_offered_is_where_the_rest_is_kept() {
         let pc = pc(Path::new(r"X:\pc"));
-        assert_eq!(
-            default_folder(&pc),
-            Path::new(r"X:\pc\local\oli-launcher")
-        );
+        assert_eq!(default_folder(&pc), Path::new(r"X:\pc\local\oli-launcher"));
     }
 
     /// With a user's name the code page lacks, Java finds nothing below the profile.
@@ -370,7 +367,10 @@ mod tests {
         let offered = default_folder(&pc);
         let name = offered.file_name().unwrap().to_str().unwrap().to_owned();
         assert_eq!(offered.parent(), Some(Path::new(r"X:\pc\data")));
-        assert!(name.starts_with("oli-launcher-") && name.len() == 29, "{name}");
+        assert!(
+            name.starts_with("oli-launcher-") && name.len() == 29,
+            "{name}"
+        );
         assert!(name.is_ascii() && !name.contains("1001"), "{name}");
         // The same one each time, and another for another user.
         assert_eq!(default_folder(&pc), offered);
@@ -393,7 +393,10 @@ mod tests {
         assert_eq!(settle(&pc, &slashed), Ok(new.clone()));
         // Nothing is made by asking.
         assert_eq!(std::fs::read_dir(&new).unwrap().count(), 0);
-        assert_eq!(settle(&pc, Path::new(r"C:\")), Ok(r"C:\oli launcher".into()));
+        assert_eq!(
+            settle(&pc, Path::new(r"C:\")),
+            Ok(r"C:\oli launcher".into())
+        );
     }
 
     #[test]
@@ -450,10 +453,19 @@ mod tests {
         assert_eq!(said(&pc, &at("stick")), Why::Away);
         assert_eq!(said(&pc, &at("fat")), Why::NoRights);
         assert_eq!(said(&pc, &temp.path().join("WINDOWS")), Why::Windows);
-        assert_eq!(said(&pc, &temp.path().join(r"windows\Temp\oli")), Why::Windows);
+        assert_eq!(
+            said(&pc, &temp.path().join(r"windows\Temp\oli")),
+            Why::Windows
+        );
         assert_eq!(said(&pc, &temp.path().join(r"onedrive\문서")), Why::Letters);
-        assert_eq!(said(&pc, &temp.path().join(r"onedrive\Docs")), Why::OneDrive);
-        assert_eq!(settle(&pc, &temp.path().join("Windows10")), Ok(temp.path().join("Windows10")));
+        assert_eq!(
+            said(&pc, &temp.path().join(r"onedrive\Docs")),
+            Why::OneDrive
+        );
+        assert_eq!(
+            settle(&pc, &temp.path().join("Windows10")),
+            Ok(temp.path().join("Windows10"))
+        );
         pc.free = |_| Some(ROOM - 1);
         assert_eq!(said(&pc, &at("small")), Why::Room);
         // Where Windows does not say, the work tells if it is full.

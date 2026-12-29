@@ -27,7 +27,7 @@ use mcsm_launcher::{
     backend::Reach,
     demo::Demo,
     desk::Desk as _,
-    paths::{APP_ID, APP_NAME},
+    paths::APP_ID,
     shown::{Bytes, Doing, Id, Login, Playing, Shown, Step, Update},
     updates::{self, Came, Updater, attend, holds, installed},
     work::Updates as _,

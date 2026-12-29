@@ -118,7 +118,11 @@ fn answer_with<'a>(
     };
     // With the mark by which the installer knows UTF-8.
     let written = write!(file, "\u{feff}{said}").is_ok();
-    Some(if written || code != DONE { code } else { REFUSED })
+    Some(if written || code != DONE {
+        code
+    } else {
+        REFUSED
+    })
 }
 
 fn set_up(pc: &Pc, how: &str, args: &[OsString], rights: &Rights) -> Said {
@@ -230,15 +234,27 @@ mod tests {
         let mut all = args(&["--setup", words[0]]);
         all.push(file.clone().into_os_string());
         all.extend(args(&words[1..]));
-        let code = answer_with(all.into_iter(), || Some(pc.clone()), |_| rights(check, allow));
+        let code = answer_with(
+            all.into_iter(),
+            || Some(pc.clone()),
+            |_| rights(check, allow),
+        );
         let said = std::fs::read_to_string(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
-        (code.unwrap(), said.trim_start_matches('\u{feff}').to_owned())
+        (
+            code.unwrap(),
+            said.trim_start_matches('\u{feff}').to_owned(),
+        )
     }
 
     #[test]
     fn a_usual_start_is_none_of_this() {
-        for usual in [&[][..], &["--demo"], &["oli-launcher:abc"], &["--at", "home"]] {
+        for usual in [
+            &[][..],
+            &["--demo"],
+            &["oli-launcher:abc"],
+            &["--at", "home"],
+        ] {
             assert_eq!(answer(args(usual).into_iter()), None);
         }
         // Without the rest it is refused rather than taken for a start.
@@ -335,7 +351,10 @@ mod tests {
             let (code, said) = ask(&pc, &[how, &before, r"D:\elsewhere"], &never, &never);
             assert_eq!((code, said), (DONE, one.display().to_string()), "{how}");
         }
-        assert_eq!(std::fs::read_to_string(one.join("notes.txt")).unwrap(), "kept");
+        assert_eq!(
+            std::fs::read_to_string(one.join("notes.txt")).unwrap(),
+            "kept"
+        );
     }
 
     #[test]
@@ -346,7 +365,11 @@ mod tests {
         let wanted = one.display().to_string();
         for how in ["check", "write"] {
             let (code, said) = ask(&pc, &[how, "", &wanted], &needs, &never);
-            assert_eq!((code, said.as_str()), (NEEDS, Why::Declined.words()), "{how}");
+            assert_eq!(
+                (code, said.as_str()),
+                (NEEDS, Why::Declined.words()),
+                "{how}"
+            );
         }
         assert!(!one.exists());
         // Given, and all is well then.
