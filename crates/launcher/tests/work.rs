@@ -373,6 +373,11 @@ async fn an_answer_belongs_to_the_server_it_was_asked_for() {
     world.work.look(&id("oak"));
     world.fake.let_on();
     world.rest().await;
+    // The look at lab ended with its page.
+    assert_eq!(world.line("lab").aside, "");
+    assert_eq!(world.line("oak").aside, "모두 430 MB");
+    world.work.look(&id("lab"));
+    world.rest().await;
     assert_eq!(world.line("lab").aside, "모두 429 MB");
     assert_eq!(world.line("oak").aside, "모두 430 MB");
     // The same for what goes wrong with the work.
@@ -2537,6 +2542,24 @@ async fn leaving_a_page_ends_the_look_at_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn going_to_another_page_ends_what_the_one_before_asked_for() {
+    let world = world().await;
+    world.fake.hold("pack");
+    // Those of the start are of no page.
+    world.fake.told(|told| told.looked.clear());
+    world.work.look(&id("lab"));
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 2);
+    world.work.look(&id("oak"));
+    world.rest().await;
+    assert_eq!(Arc::strong_count(&world.fake.asking), 2, "of one page");
+    // Also where it waits for the folder of its game.
+    let looked = world.fake.told(|told| told.looked.clone());
+    let given_up: Vec<bool> = looked.iter().map(|one| one.is_cancelled()).collect();
+    assert_eq!(given_up, [true, false]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_ends_behind_a_page_that_is_not_seen_is_not_looked_through() {
     let world = world().await;
     world.work.look(&id("lab"));
@@ -2694,6 +2717,30 @@ async fn a_wait_ends_with_the_window() {
     sleep(Duration::from_secs(60)).await;
     assert_eq!(walks(&world), before);
     assert_eq!(world.line("lab").acts, [Act::OpenPage]);
+}
+
+/// What a wait was doing when the window was closed comes to nothing.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_was_closed_says_nothing_any_more() {
+    // Before the page of the file was opened.
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    world.work.leave(true);
+    sleep(Duration::from_secs(3)).await;
+    let calls = world.fake.calls();
+    assert!(!calls.iter().any(|call| call.starts_with("browse ")));
+
+    // While a file that had come was looked at.
+    let world = by_hand().await;
+    world.fake.hold("is_it");
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(1)).await;
+    came(&world, "right.jar");
+    world.called("is_it").await;
+    world.work.leave(true);
+    world.fake.let_on();
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(stage(&world), None);
 }
 
 /// The manager lists the server no more.

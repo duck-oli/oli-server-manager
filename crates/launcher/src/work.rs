@@ -157,8 +157,6 @@ struct State {
     lists: HashMap<Id, Option<(u64, Base)>>,
     /// The number of the newest wait for a file by hand.
     waits: HashMap<Id, u64>,
-    /// How often the window was closed, which ends what is waited for by then.
-    closes: u64,
     /// The managers of new links, whose servers are told of once they are known.
     awaited: HashSet<[u8; 32]>,
     /// The number of the last time a server of each manager was taken out or put back.
@@ -187,6 +185,14 @@ impl Drop for Putting {
         // The server may have gone meanwhile.
         let managers = self.inner.backend.managers().borrow().clone();
         self.inner.drop_gone(&managers);
+    }
+}
+
+impl State {
+    fn give_up_look(&mut self, id: &Id) {
+        if let Some((_, look)) = self.looks.remove(id) {
+            look.cancel();
+        }
     }
 }
 
@@ -878,7 +884,7 @@ impl Inner {
         };
         let id = id.clone();
         self.goes_on(|inner| async move {
-            let look = inner.look_through(&id, number);
+            let look = inner.look_through(&id, number, &stop);
             stop.run_until_cancelled(look).await;
         });
     }
@@ -901,8 +907,9 @@ impl Inner {
         true
     }
 
-    async fn look_through(self: &Arc<Self>, id: &Id, number: u64) {
-        let mine = self.change_mine(id, Change::Look).await;
+    /// `stop` ends it, also where it waits for the turn of the folder.
+    async fn look_through(self: &Arc<Self>, id: &Id, number: u64, stop: &CancellationToken) {
+        let mine = self.change_mine_until(id, Change::Look, stop).await;
         let mine = mine.map(|done| done.list).unwrap_or_default();
         let Some(card) = self.card(id) else {
             return;
@@ -927,8 +934,7 @@ impl Inner {
             },
         };
         let site = self.site(id);
-        // It is dropped with the launcher, also while it waits.
-        let plan = self.hands.plan(&site, &pack, &self.stop).await;
+        let plan = self.hands.plan(&site, &pack, stop).await;
         let is_planned = plan.is_ok();
         let is_taken = matches!(plan, Err(Error::FolderTaken));
         let mut asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
@@ -963,9 +969,8 @@ impl Inner {
         if !found || !is_planned || !asks_size || size.is_some() {
             return;
         }
-        let cancel = self.stop.child_token();
         let dressed = mine.dress(&card);
-        let sizes = self.hands.sizes(&site, &dressed, &pack, &cancel).await;
+        let sizes = self.hands.sizes(&site, &dressed, &pack, stop).await;
         self.found(id, number, |of, now| match (&mut of.files, sizes) {
             // It is looked at anew.
             _ if now.as_ref() != Some(&of_which) => {}
@@ -1732,11 +1737,14 @@ impl Inner {
             number
         };
         self.hand(id, number, web.sha512, HandStage::Waiting);
-        let closes = lock(&self.state).closes;
         let id = id.clone();
         self.goes_on(|inner| async move {
             // Begun before the page is opened: what is there already is not new.
             let begun = inner.watching().await;
+            // The window may have been closed meanwhile.
+            if lock(&inner.state).waits.get(&id) != Some(&number) {
+                return;
+            }
             inner.hands.browse(&web.page);
             let Some(mut watching) = begun else {
                 inner.hand(&id, number, web.sha512, HandStage::Missing);
@@ -1749,7 +1757,7 @@ impl Inner {
             let mut told_nothing = false;
             loop {
                 sleep(CAME).await;
-                if !inner.until_seen(&id, number, closes).await {
+                if !inner.until_seen(&id, number).await {
                     return;
                 }
                 let Some((came, again)) = inner.came_since(watching).await else {
@@ -1785,14 +1793,14 @@ impl Inner {
     }
 
     /// Rests while the page of `id` is not seen, which costs nothing. `false` if the
-    /// wait of this number is over by then, or the window was closed since it began.
-    async fn until_seen(&self, id: &Id, number: u64, closes: u64) -> bool {
+    /// wait of this number is over by then.
+    async fn until_seen(&self, id: &Id, number: u64) -> bool {
         let mut seen = self.seen.subscribe();
         loop {
             let here = seen.borrow_and_update().as_ref() == Some(id);
             {
                 let state = lock(&self.state);
-                if state.closes != closes || state.waits.get(id) != Some(&number) {
+                if state.waits.get(id) != Some(&number) {
                     return false;
                 }
             }
@@ -2098,7 +2106,12 @@ impl Desk for Work {
     fn look(&self, id: &Id) {
         {
             let mut state = lock(&self.0.state);
-            state.open = Some(id.clone());
+            // What the page before has asked for is asked no more.
+            if let Some(before) = state.open.replace(id.clone())
+                && before != *id
+            {
+                state.give_up_look(&before);
+            }
             state.lists.remove(id);
         }
         self.0.seen.send_replace(Some(id.clone()));
@@ -2108,18 +2121,17 @@ impl Desk for Work {
     fn leave(&self, closed: bool) {
         let mut state = lock(&self.0.state);
         if closed {
-            // What is waited for in the browser is given up with the window.
-            state.closes += 1;
+            // What is waited for is given up with the window, also what a wait does
+            // just now.
+            state.waits.clear();
             self.0.change(|shown| {
                 for of in shown.of.values_mut() {
                     of.hand.take_if(|hand| hand.stage == HandStage::Waiting);
                 }
             });
         }
-        if let Some(left) = state.open.take()
-            && let Some((_, look)) = state.looks.remove(&left)
-        {
-            look.cancel();
+        if let Some(left) = state.open.take() {
+            state.give_up_look(&left);
         }
         self.0.seen.send_replace(None);
     }

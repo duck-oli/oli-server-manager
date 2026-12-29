@@ -247,6 +247,8 @@ pub struct Told {
     pub looks: (u32, u32),
     /// How often the folder of downloads was walked through.
     pub walks: u32,
+    /// What gives up each look at what the friend has of their own, as it was asked.
+    pub looked: Vec<CancellationToken>,
 }
 
 /// A mod of the friend's.
@@ -442,6 +444,7 @@ impl Hands for Fake {
     }
 
     async fn is_it(&self, file: &Path, _: [u8; 64]) -> bool {
+        let _ = self.pass("is_it", "").await;
         self.told(|told| told.right.iter().any(|one| one == file))
     }
 
@@ -541,8 +544,11 @@ impl Hands for Fake {
         _: Option<Base>,
         _: Option<Arc<Pack>>,
         change: Change,
-        _: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<Done> {
+        if matches!(change, Change::Look) {
+            self.told(|told| told.looked.push(cancel.clone()));
+        }
         // What is only looked at is no call.
         let call = match &change {
             Change::Look | Change::Follow => None,
