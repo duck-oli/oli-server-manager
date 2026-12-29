@@ -1,4 +1,5 @@
-"""Writes THIRD-PARTY-NOTICES.txt: the license texts of all that goes into the exe.
+"""Writes THIRD-PARTY-NOTICES.txt: the license texts of all that goes into the exes of
+the server manager and of the launcher.
 
     python tools/third_party_notices.py
 
@@ -20,7 +21,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ROOT / "THIRD-PARTY-NOTICES.txt"
 TARGET = "x86_64-pc-windows-msvc"
-APP = "mcsm-manager"
+# With what they link of this repository, such as `mcsm-link`.
+APPS = ["mcsm-manager", "mcsm-launcher"]
 FONTS = ROOT / "crates" / "ui" / "assets" / "fonts"
 
 LICENSE_FILE = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
@@ -41,12 +43,13 @@ def run(*command):
 
 
 def linked_crates():
-    """The crates of others that are linked into the exe for Windows, as Cargo
+    """The crates of others that are linked into the exes for Windows, as Cargo
     tells of them: not what only tests, builds or macros use.
 
     `crates/manager/tests/notices.rs` asks in the same way.
     """
-    tree = run("cargo", "tree", "--package", APP, "--edges", "normal,no-proc-macro",
+    packages = [word for app in APPS for word in ("--package", app)]
+    tree = run("cargo", "tree", *packages, "--edges", "normal,no-proc-macro",
                "--target", TARGET, "--prefix", "none", "--format", "{p}",
                "--offline", "--locked")
     linked = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
@@ -173,8 +176,8 @@ def main():
     out = [
         "THIRD-PARTY NOTICES",
         "",
-        "What is in oli server manager and was made by others, and the licenses it is",
-        "under. Where there is a choice of licenses, all of them are here.",
+        "What is in oli server manager and oli launcher and was made by others, and the",
+        "licenses it is under. Where there is a choice of licenses, all of them are here.",
         "Made by tools/third_party_notices.py; do not edit.",
         "",
         "Fonts and icons",

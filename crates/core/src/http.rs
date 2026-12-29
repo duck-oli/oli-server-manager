@@ -142,8 +142,15 @@ pub struct Http {
 }
 
 impl Http {
-    pub fn new(_paths: &Paths) -> Result<Http> {
+    pub fn new(paths: &Paths) -> Result<Http> {
+        Http::named(paths, APP_ID)
+    }
+
+    /// As [`Http::new`], for another app than the server manager: `app` is what its
+    /// requests say they come from.
+    pub fn named(_paths: &Paths, app: &str) -> Result<Http> {
         let client = client()
+            .user_agent(agent(app))
             .redirect(Policy::custom(|attempt| {
                 if may_follow(attempt.previous(), attempt.url()) {
                     attempt.follow()
@@ -361,10 +368,15 @@ impl Fetch for Http {
     }
 }
 
+/// The name and version of `app`, which is all a request says of who asks.
+fn agent(app: &str) -> String {
+    format!("{app}/{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// A client as every request of the app's is made.
 fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .user_agent(format!("{APP_ID}/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(agent(APP_ID))
         // An address is not told to where it sends on: its path or what it asks
         // with may be for its host alone.
         .referer(false)
