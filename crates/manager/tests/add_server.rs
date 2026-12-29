@@ -2666,3 +2666,73 @@ fn the_form_in_front_keeps_its_tab_once_the_watched_job_is_cleared(cx: &mut Test
     run.add_page(cx);
     assert_eq!(way(&run, cx), "서버 불러오기");
 }
+
+#[gpui_kit::test]
+fn more_is_followed_from_wherever_the_form_stood_at_the_press(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::mockup(), px(940.), px(480.));
+    run.add_page(cx);
+    // The press, and then time that goes by before anything is drawn.
+    let press = |cx: &mut TestAppContext, late: u64| {
+        let window = run.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let at = window.find("more").bounds().center();
+            let (button, modifiers) = (MouseButton::Left, Default::default());
+            let down = MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            let up = MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            cx.background_executor()
+                .advance_clock(Duration::from_millis(late));
+        })
+        .unwrap();
+        run.step(cx, |window, _| window.refresh());
+    };
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        run.step(cx, |window, _| window.refresh());
+    };
+    let scroll = |cx: &mut TestAppContext, pixels: f32| {
+        run.step(cx, |window, cx| {
+            let delta = ScrollDelta::Pixels(point(px(0.), px(pixels)));
+            window.scroll("add-form", delta, cx);
+        });
+    };
+    let below = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let form = window.find("add-form").bounds();
+            window.find_by_label("Java").bounds().bottom() - form.bottom()
+        })
+    };
+    for animated in [true, false] {
+        cx.update(|cx| cx.set_reduce_motion(!animated));
+        wait(cx, 1000);
+        scroll(cx, 2000.);
+        press(cx, 30);
+        if animated {
+            // Longer from the press than it opens, but not from the first frame.
+            for _ in 0..14 {
+                wait(cx, 15);
+            }
+        }
+        assert!(below(cx) <= px(0.), "animated: {animated}");
+        // It is over: neither a late frame nor a scroll brings it back.
+        wait(cx, 1000);
+        scroll(cx, 2000.);
+        assert!(below(cx) > px(0.));
+        wait(cx, 1000);
+        assert!(below(cx) > px(0.));
+        press(cx, 0);
+    }
+}
