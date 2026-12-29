@@ -4764,6 +4764,26 @@ mod updating {
     }
 
     #[tokio::test]
+    async fn a_record_that_cannot_be_read_is_not_backed_up_as_an_empty_one() {
+        let root = tempfile::tempdir().unwrap();
+        let id = {
+            let world = World::open(root.path()).await;
+            world.make(&simple(&world, "1.0.0", &[]).await).await.0
+        };
+        // Started anew, nothing of it is in memory.
+        let world = World::open(root.path()).await;
+        let other = held(&record_file(&world, &id));
+        let made = world.backups.manual(&id, "").await.unwrap().info.id;
+        drop(other);
+        assert_eq!(said_in(&world, &made), None);
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, &made, What::Whole, true);
+        put_back.await.unwrap();
+        assert_eq!(world.noted(&id)["number"], "1.0.0");
+    }
+
+    #[tokio::test]
     async fn what_the_user_has_under_that_name_is_backed_up_and_put_back_as_any_other() {
         let world = World::new().await;
         let one = simple(&world, "1.0.0", &[]).await;

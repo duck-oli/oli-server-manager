@@ -694,12 +694,17 @@ impl Contents {
     }
 
     /// What is noted of the contents of a server, as a whole backup that is
-    /// made now holds it.
+    /// made now holds it. `None` while that cannot be read: the empty record
+    /// that stands in for it would be put back over it.
     pub(crate) fn carried(&self, id: &str) -> Option<Vec<u8>> {
+        let record = self.record_read(id).inspect_err(|error| {
+            let why = kind_of(error);
+            tracing::warn!(server = id, "the record of content is not read: {why}");
+        });
         let said = Carried {
             schema: 1,
             server: id.to_string(),
-            record: self.record_now(id),
+            record: record.ok()?,
         };
         serde_json::to_vec(&said).ok()
     }

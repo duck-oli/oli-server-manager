@@ -44,6 +44,8 @@ struct FakeDesktop {
     quits: Cell<usize>,
     /// What it was told about keeping the PC awake, oldest first.
     awake: RefCell<Vec<bool>>,
+    /// Whether Windows says no to that.
+    refuses_awake: Cell<bool>,
 }
 
 impl Desktop for FakeDesktop {
@@ -55,8 +57,9 @@ impl Desktop for FakeDesktop {
 
     fn set_live(&self, _: usize) {}
 
-    fn keep_awake(&self, on: bool) {
+    fn keep_awake(&self, on: bool) -> bool {
         self.awake.borrow_mut().push(on);
+        !self.refuses_awake.get()
     }
 
     fn has_tray(&self) -> bool {
@@ -1476,6 +1479,41 @@ fn the_pc_stays_awake_while_a_server_runs(cx: &mut TestAppContext) {
     run.set_state(cx, OAK, RunState::Stopped);
     run.set_state(cx, LAB, RunState::Stopped);
     assert_eq!(told(&run), [true, false, true, false, true, false]);
+}
+
+#[gpui_kit::test]
+fn what_windows_refuses_is_asked_again_while_it_is_needed(cx: &mut TestAppContext) {
+    let run = launch_in(cx, all_off());
+    let since = SystemTime::now();
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+    };
+    run.desktop.refuses_awake.set(true);
+    run.set_state(cx, OAK, RunState::Starting { since });
+    assert_eq!(told(&run), [true]);
+    run.set_state(cx, OAK, running());
+    assert_eq!(told(&run), [true, true], "at the next change");
+    wait(cx);
+    wait(cx);
+    assert_eq!(told(&run), [true; 4], "and each minute");
+
+    run.desktop.refuses_awake.set(false);
+    wait(cx);
+    assert_eq!(told(&run), [true; 5]);
+    wait(cx);
+    run.set_state(cx, LAB, running());
+    assert_eq!(told(&run), [true; 5], "taken, it is not asked again");
+
+    // What is needed no more is not asked for.
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, LAB, RunState::Stopped);
+    run.desktop.refuses_awake.set(true);
+    run.set_state(cx, OAK, running());
+    run.set_state(cx, OAK, RunState::Stopped);
+    let before = told(&run);
+    wait(cx);
+    assert_eq!(told(&run), before);
 }
 
 #[gpui_kit::test]

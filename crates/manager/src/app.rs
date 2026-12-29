@@ -90,6 +90,8 @@ use crate::{
 
 /// How long the user's "keep waiting" lasts before the question comes again.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// How long after Windows says no to keeping the PC awake it is asked again.
+const AWAKE_AGAIN: Duration = Duration::from_secs(60);
 /// How long the end of the app waits for the last settings to be written.
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
@@ -223,9 +225,12 @@ pub trait Desktop: 'static {
     fn notify(&self, notice: Notification);
     /// How many servers run or are about to, for when Windows shuts down.
     fn set_live(&self, servers: usize);
-    /// Whether the PC is to be kept from going to sleep by itself. Told only when
-    /// that changes. A desktop with nothing to keep awake leaves it.
-    fn keep_awake(&self, _on: bool) {}
+    /// Whether the PC is to be kept from going to sleep by itself. Told when
+    /// that changes, and again as long as it says no. Gives whether it is as
+    /// asked. A desktop with nothing to keep awake leaves it.
+    fn keep_awake(&self, _on: bool) -> bool {
+        true
+    }
     /// Whether there is an icon in the notification area to come back with.
     fn has_tray(&self) -> bool;
     fn minimize(&self, window: &mut Window);
@@ -486,8 +491,10 @@ type SettingsChange = Box<dyn FnOnce(&mut AppSettings)>;
 pub struct AppModel {
     backend: Rc<dyn Backend>,
     desktop: Rc<dyn Desktop>,
-    /// What the desktop was last told of keeping the PC awake.
+    /// What the desktop last took of keeping the PC awake.
     awake: bool,
+    /// Asks it again after what it did not take.
+    awake_again: Option<Task<()>>,
     servers: Vec<ServerItem>,
     /// Whether the list has been read.
     loaded: bool,
@@ -628,6 +635,7 @@ impl AppModel {
                 backend,
                 desktop,
                 awake: false,
+                awake_again: None,
                 servers: Vec::new(),
                 loaded: false,
                 lists_asked: 0,
@@ -1298,7 +1306,7 @@ impl AppModel {
                 change(settings);
                 let after = settings.clone();
                 self.save_settings(before, after, cx);
-                self.keep_awake();
+                self.keep_awake(cx);
                 cx.notify();
             }
             None => self.changes.push(Box::new(change)),
@@ -1927,7 +1935,7 @@ impl AppModel {
         }
         self.folded = None;
         self.settings = Some(settings);
-        self.keep_awake();
+        self.keep_awake(cx);
         // The end of the app may have waited for this.
         if self.quit_asked && self.written() {
             self.leave(cx);
@@ -1969,7 +1977,7 @@ impl AppModel {
                                 carry(&mut shown, before, after);
                             }
                             model.settings = Some(shown);
-                            model.keep_awake();
+                            model.keep_awake(cx);
                         }
                         model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
                         cx.notify();
@@ -2445,17 +2453,24 @@ impl AppModel {
     fn update_live(&mut self, cx: &mut Context<Self>) {
         self.settle_unread(cx);
         self.desktop.set_live(self.live().len());
-        self.keep_awake();
+        self.keep_awake(cx);
         self.check_quit(cx);
     }
 
     /// Keeps the PC awake while a server is in use, unless that is switched off.
-    fn keep_awake(&mut self) {
+    fn keep_awake(&mut self, cx: &mut Context<Self>) {
         let wanted = self.settings.as_ref().is_some_and(|s| s.keep_awake);
         let on = wanted && self.servers.iter().any(|item| self.in_use(item));
-        if std::mem::replace(&mut self.awake, on) != on {
-            self.desktop.keep_awake(on);
+        if on != self.awake && self.desktop.keep_awake(on) {
+            self.awake = on;
         }
+        // Windows may say no: asked at the next change, and after a while.
+        self.awake_again = (on != self.awake).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(AWAKE_AGAIN).await;
+                let _ = this.update(cx, |model, cx| model.keep_awake(cx));
+            })
+        });
     }
 
     // Starting

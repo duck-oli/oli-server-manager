@@ -201,8 +201,8 @@ impl Desktop for Windows {
         }
     }
 
-    fn keep_awake(&self, on: bool) {
-        self.awake.set(on);
+    fn keep_awake(&self, on: bool) -> bool {
+        self.awake.set(on)
     }
 
     fn has_tray(&self) -> bool {
