@@ -46,6 +46,7 @@ use crate::{
     backend::{Fut, Settings},
     messages::{Notice, explain, kind_of},
     pages::{files::pointer_is_back, object, toward},
+    put_off,
     shell::line,
 };
 
@@ -1144,9 +1145,9 @@ impl ContentPage {
                 .name("다시 시작해 적용")
                 .icon(IconName::RotateCw)
                 .compact()
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     if let Some(server) = &server {
-                        model.update(cx, |model, cx| model.restart(server, cx));
+                        put_off::restart(&model, server, window, cx);
                     }
                 })
                 .into_any_element()

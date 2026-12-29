@@ -330,6 +330,7 @@ fn an_update_of_a_running_server_says_that_it_comes_with_the_next_start(cx: &mut
     assert!(run.has(cx, "LuckPerms 5.5.4로 업데이트했습니다"));
 
     run.click(cx, "다시 시작해 적용");
+    run.answer(cx, "다시 시작");
     assert_eq!(run.count(&Call::Restart(OAK.into())), 1);
     assert!(!run.has(cx, "다시 시작해 적용"));
     assert!(run.shows(cx, "5.5.4"));
@@ -347,6 +348,7 @@ fn a_change_that_waits_for_a_server_that_is_off_comes_when_it_is_started(cx: &mu
     );
 
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     assert!(run.shows(cx, "바뀐 것 1개는 켜면 적용됩니다"));
     assert!(!run.has(cx, "다시 시작해 적용"));
 
@@ -415,6 +417,7 @@ fn what_is_turned_off_after_an_update_goes_for_the_new_version(cx: &mut TestAppC
     run.click(cx, "LuckPerms 켜기");
 
     run.click(cx, "다시 시작해 적용");
+    run.answer(cx, "다시 시작");
     assert!(!run.checked(cx, "LuckPerms 켜기"));
     assert!(run.shows(cx, "5.5.4"));
 }
@@ -494,6 +497,7 @@ fn both_reasons_to_ask_stand_in_one_question(cx: &mut TestAppContext) {
 fn what_is_taken_out_can_be_brought_back(cx: &mut TestAppContext) {
     let run = contents(cx);
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
 
     run.click(cx, "WorldEdit 메뉴");
     run.click(cx, "빼기");
@@ -623,6 +627,7 @@ fn an_unfinished_restore_offers_nothing_about_the_contents(cx: &mut TestAppConte
     let run = contents(cx);
     run.click(cx, "LuckPerms 업데이트");
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.backend
         .fail_next_start(StartError::Other(Error::RestoreUnfinished(OAK.into())));
     run.click(cx, "켜기");
@@ -637,6 +642,7 @@ fn a_start_that_kept_what_waits_offers_to_start_without_it(cx: &mut TestAppConte
     let run = contents(cx);
     run.click(cx, "LuckPerms 업데이트");
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.backend
         .fail_next_start(StartError::Other(Error::NoRoom { need: 1, free: 0 }));
     run.click(cx, "켜기");
@@ -668,6 +674,7 @@ fn what_a_start_left_as_it_was_is_told_once(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "Vault, LuckPerms"));
     run.answer(cx, "닫기");
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.click(cx, "켜기");
     assert!(cx.read(|cx| run.model.read(cx).question().is_none()));
 }
@@ -837,6 +844,7 @@ fn a_folder_is_not_offered_back_whatever_it_is_called(cx: &mut TestAppContext) {
 fn the_cursor_goes_to_the_neighbour_of_what_was_taken_out(cx: &mut TestAppContext) {
     let run = contents(cx);
     run.click(cx, "끄기");
+    run.answer(cx, "끄기");
     run.tab_to(cx, "플러그인 목록");
     for _ in 0..4 {
         run.press(cx, "down");

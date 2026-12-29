@@ -31,6 +31,7 @@ use crate::{
         Left, object,
         settings::{self, AskFirst, wrong_name},
     },
+    put_off,
 };
 
 const REMOVING: &str = "서버를 삭제하고 있습니다";
@@ -359,8 +360,8 @@ fn use_entry(asked: &Asked, act: Act, window: &mut Window, cx: &mut App) {
     }
     match act {
         Act::Start => model.update(cx, |model, cx| model.press_start(id, cx)),
-        Act::Stop => model.update(cx, |model, cx| model.stop(id, cx)),
-        Act::Restart => model.update(cx, |model, cx| model.restart(id, cx)),
+        Act::Stop => put_off::stop(model, id, window, cx),
+        Act::Restart => put_off::restart(model, id, window, cx),
         Act::Address => copy_address(model, id, window, cx),
         Act::Rename => match &asked.rename {
             Rename::InRow(in_row) => in_row(window, cx),

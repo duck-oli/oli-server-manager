@@ -22,6 +22,7 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, Content, HomeDemo, Page, ServerItem, WAITS, Wanted},
     pages::settings::AskFirst,
+    put_off,
     server_menu::{
         Ended, MenuAt, NameField, Named, Open, Rename, Side, ask_delete, group_menu, menu_area,
         name_field, server_menu,
@@ -691,17 +692,15 @@ impl HomePage {
         .disabled(disabled)
         .turns(waits, WAITS)
         .when_some(reason, |btn, reason| btn.reason(reason))
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            action_model.update(cx, |model, cx| {
-                if is_start {
-                    model.press_start(&action_server_id, cx);
-                } else if is_force {
-                    model.ask_left(&action_server_id, cx);
-                } else {
-                    model.stop(&action_server_id, cx);
-                }
-            });
+            if is_start {
+                action_model.update(cx, |model, cx| model.press_start(&action_server_id, cx));
+            } else if is_force {
+                action_model.update(cx, |model, cx| model.ask_left(&action_server_id, cx));
+            } else {
+                put_off::stop(&action_model, &action_server_id, window, cx);
+            }
         });
 
         let menu = self.menu_of(&id, cx);

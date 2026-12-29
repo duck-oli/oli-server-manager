@@ -38,6 +38,7 @@ use crate::{
     downloads,
     eula::{self, eula_dialog},
     pages::{Pages, connection::words_of_astray, settings, subject},
+    put_off,
     rail::RailState,
     win,
 };
@@ -733,8 +734,8 @@ impl Shell {
                     button("power", "끄기", BtnStyle::Secondary)
                         .icon(IconName::Power)
                         .disabled(stopping)
-                        .on_click(move |_, _, cx| {
-                            power.update(cx, |model, cx| model.stop(&power_id, cx));
+                        .on_click(move |_, window, cx| {
+                            put_off::stop(&power, &power_id, window, cx);
                         })
                 };
                 let restart_waits = self
@@ -751,8 +752,8 @@ impl Shell {
                                 .icon(IconName::RotateCw)
                                 .disabled(!running || starting)
                                 .turns(restart_waits, WAITS)
-                                .on_click(move |_, _, cx| {
-                                    restart.update(cx, |model, cx| model.restart(&restart_id, cx));
+                                .on_click(move |_, window, cx| {
+                                    put_off::restart(&restart, &restart_id, window, cx);
                                 }),
                         )
                     })
