@@ -18,7 +18,7 @@ use gpui_kit::{
     base::Button, component::input::InputEvent, div,
 };
 use mcsm_core::{
-    plans::{AUTO_BACKUP, RunResult, Schedule, Step},
+    plans::{AUTO_BACKUP, Power, RunResult, Schedule, Step},
     schedule::Running,
 };
 use mcsm_ui::{
@@ -34,6 +34,7 @@ use crate::{
         schedule::{ScheduleDemo, SchedulePatch},
     },
     pages::object,
+    put_off::{self, PutOff},
     shell::line,
 };
 
@@ -425,12 +426,48 @@ impl SchedulePage {
         }
     }
 
-    fn run_now(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
+    /// Runs a schedule now. One that turns the server off or starts it again
+    /// is asked about while someone is on; by its own time it never asks.
+    fn run_now(&mut self, schedule_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone() else {
             return;
         };
-        self.model
-            .update(cx, |model, cx| model.run_schedule(&server, schedule_id, cx));
+        let schedules = self.model.read(cx).schedules_of(&server);
+        let found = schedules.and_then(|all| all.iter().find(|one| one.id == schedule_id));
+        let Some(schedule) = found else {
+            return;
+        };
+        let puts_off = schedule.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::Power {
+                    action: Power::Stop | Power::Restart
+                }
+            )
+        });
+        let asked = PutOff {
+            title: format!(
+                "{}{} 지금 실행할까요?",
+                schedule.name,
+                object(&schedule.name)
+            ),
+            yes: "지금 실행".into(),
+            more: None,
+        };
+        let (model, id) = (self.model.clone(), schedule_id.to_string());
+        if !puts_off {
+            model.update(cx, |model, cx| model.run_schedule(&server, &id, cx));
+            return;
+        }
+        let of = server.clone();
+        put_off::ask_if_anyone(&self.model, &server, asked, window, cx, move |_, cx| {
+            model.update(cx, |model, cx| {
+                // Its own time can have come while this was asked.
+                if model.running_schedule(&of, &id).is_none() {
+                    model.run_schedule(&of, &id, cx);
+                }
+            });
+        });
     }
 
     fn stop_run(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
@@ -679,7 +716,7 @@ impl SchedulePage {
             .disabled(schedule.steps.is_empty())
             .on_click(cx.listener({
                 let sched_id = sched_id.clone();
-                move |page, _, _, cx| page.run_now(&sched_id, cx)
+                move |page, _, window, cx| page.run_now(&sched_id, window, cx)
             }))
             .into_any_element()
         };
