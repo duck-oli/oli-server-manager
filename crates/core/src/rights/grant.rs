@@ -64,9 +64,7 @@ use crate::elevated::place::{is_plain_path, on_local_drive};
 use crate::elevated::wide;
 use crate::files::handles::{id_of, is_at, is_link, open_held};
 use crate::http::handle;
-use crate::install::private::{
-    Descriptor, INSTALLER, User, check, keeps_rights, reading_of_others, taken_text,
-};
+use crate::install::private::{Descriptor, INSTALLER, User, check, keeps_rights, taken_text};
 use crate::paths::known_folder;
 
 /// Where Windows keeps which folder is whose.
@@ -114,10 +112,10 @@ pub(super) enum Step {
 }
 
 /// A SID that Windows made of its text.
-struct Sid(PSID);
+pub(super) struct Sid(pub(super) PSID);
 
 impl Sid {
-    fn parse(text: &str) -> Option<Sid> {
+    pub(super) fn parse(text: &str) -> Option<Sid> {
         let text = wide(text.as_ref());
         let mut sid = null_mut();
         // SAFETY: the text ends in a zero and `sid` outlives the call.
@@ -484,6 +482,11 @@ fn find(ask: &Ask, pc: &Pc, access: u32) -> Result<Found, Stop> {
         Some(folder) => what_is(folder, ask.path)?,
     };
     policy::may_give(inside, ask.what).map_err(Stop::Never)?;
+    if let Some(folder) = &folder
+        && owner_is(folder, is_windows).map_err(|_| Stop::Failed)?
+    {
+        return Err(Stop::Never(Never::System));
+    }
     Ok(Found {
         folder,
         parent,
@@ -575,8 +578,8 @@ fn is_empty(folder: &File) -> io::Result<bool> {
 /// Looks at the folder that is asked for, as the app does before it asks the
 /// user: whether it may be given, and what there is of it. Changes nothing.
 ///
-/// Who owns a folder that is there is not looked at: the account that will agree
-/// is not known yet, and its own folder is one it may give. A folder the app
+/// Of who owns a folder that is there only Windows is told apart: the account that
+/// will agree is not known yet, and its own folder is one it may give. A folder the app
 /// cannot look into is refused by it, and another one is to be chosen.
 pub(super) fn look(ask: &Ask, pc: &Pc) -> Result<Seen, Stop> {
     let found = find(ask, pc, LOOK)?;
@@ -633,35 +636,44 @@ pub(super) fn give(
 }
 
 /// Whether the folder was made by someone who could do anything with it anyway:
-/// the user, Windows, an administrator, or the account that agreed to this run.
+/// the user, an administrator, or the account that agreed to this run.
 /// Another user of the PC who made it stays its owner, and could put programs in
 /// beside those of the user.
 fn has_trusted_owner(folder: &File, asker: &Sid, agreed: &User) -> io::Result<bool> {
+    let owned = |owner| is_trusted(owner, asker, agreed.sid());
+    owner_is(folder, owned)
+}
+
+/// Whether `is` holds for the owner of the folder, if it has one.
+fn owner_is(folder: &File, is: impl FnOnce(PSID) -> bool) -> io::Result<bool> {
     let access = Kept::of(folder)?;
     let (mut owner, mut defaulted) = (null_mut(), 0);
     // SAFETY: the descriptor is valid and the rest outlives the call.
     check(unsafe { GetSecurityDescriptorOwner(access.get(), &mut owner, &mut defaulted) })?;
-    Ok(!owner.is_null() && is_trusted(owner, asker, agreed.sid()))
+    Ok(!owner.is_null() && is(owner))
 }
 
 fn is_trusted(owner: PSID, asker: &Sid, agreed: PSID) -> bool {
-    let same = |sid: PSID| {
-        // SAFETY: both SIDs are valid.
-        unsafe { EqualSid(owner, sid) != 0 }
-    };
-    // SAFETY: the SID is valid.
-    let of_windows = unsafe {
-        IsWellKnownSid(owner, WinLocalSystemSid) != 0
+    // SAFETY: the SIDs are valid.
+    unsafe {
+        EqualSid(owner, asker.0) != 0
+            || EqualSid(owner, agreed) != 0
             || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-    };
-    same(asker.0)
-        || same(agreed)
-        || of_windows
-        || Sid::parse(INSTALLER).is_some_and(|installer| same(installer.0))
+    }
 }
 
-/// Makes the folder and then lets the user in, with the list of every folder the app
-/// makes for the user: see `private::make_own`. It is made in the folder that is
+/// Whether this owner is Windows itself. People make no folder that is: an empty one
+/// is there for a reason, such as to keep others from making it.
+fn is_windows(owner: PSID) -> bool {
+    // SAFETY: the SIDs are valid.
+    unsafe {
+        IsWellKnownSid(owner, WinLocalSystemSid) != 0
+            || Sid::parse(INSTALLER).is_some_and(|installer| EqualSid(owner, installer.0) != 0)
+    }
+}
+
+/// Makes the folder and then lets the user in, with the list of a folder the app makes
+/// right below a drive: nobody else gets in. It is made in the folder that is
 /// held, by the one call that also hands back the handle on it: nothing is opened
 /// by a name a second time, and all that follows goes through that handle. It is
 /// made without the user, who is let in once it is known to be a folder at its
@@ -678,9 +690,8 @@ fn make(
     let parsed = |rights: &str| Descriptor::parse(rights).map_err(|_| Stop::Failed);
     let first = parsed(&pc.making)?;
     let last = parsed(&format!(
-        "D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){}",
-        ask.sid,
-        reading_of_others(parent)
+        "D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        ask.sid
     ))?;
     let (made_with, made_marks) = list_of(first.0).map_err(|_| Stop::Failed)?;
     let (list, marks) = list_of(last.0).map_err(|_| Stop::Failed)?;

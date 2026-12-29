@@ -1279,7 +1279,7 @@ impl Backups {
         rights::check(&self.ctx.paths, dir, Use::Backups)?;
         let mut folders = NewFolders::default();
         folders
-            .make_chosen(dir)
+            .make_chosen(&self.ctx.paths, dir, Use::Backups)
             .map_err(|error| match error.kind() {
                 ErrorKind::StorageFull => Error::DiskFull { need: None },
                 ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),

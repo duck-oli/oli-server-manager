@@ -1989,6 +1989,58 @@ fn others_may_only_read_the_folder_of_the_program_wherever_it_is_made() {
     assert!(others_only_read(&above.join("oli")));
 }
 
+#[test]
+fn an_empty_folder_for_the_program_is_made_anew_before_the_program_is_laid_into_it() {
+    let mut home = Home::new();
+    home.base.alone = true;
+    let one = home.place("games").join("oli");
+    folder_for_all(&one);
+    let app = one.join("app");
+    let (_, wanted) = setup_of(&home, &one);
+
+    // Somebody was there first.
+    folder_for_all(&app);
+    take(&home.base, &wanted).unwrap();
+    assert!(others_only_read(&app), "{}", access_of(&app));
+
+    // As a link to where they can change it. What it leads to stays.
+    std::fs::remove_dir(&app).unwrap();
+    let elsewhere = home.place("elsewhere");
+    junction(&app, &elsewhere);
+    take(&home.base, &wanted).unwrap();
+    assert!(others_only_read(&app), "{}", access_of(&app));
+    assert!(elsewhere.is_dir());
+
+    // An installation that is there stays as it is.
+    std::fs::remove_dir(&app).unwrap();
+    folder_for_all(&app);
+    lay_program(&one);
+    let before = access_of(&app);
+    take(&home.base, &wanted).unwrap();
+    assert_eq!(access_of(&app), before);
+}
+
+#[test]
+fn nothing_is_installed_into_a_folder_another_account_made() {
+    let mut home = Home::new();
+    let one = home.place("oli");
+    let (present, wanted) = setup_of(&home, &one);
+    std::fs::create_dir(one.join("app")).unwrap();
+    std::fs::write(one.join("app").join("theirs.dll"), "theirs").unwrap();
+    for theirs in [one.clone(), one.join("app")] {
+        home.base.of_another = Some(theirs);
+        for told in [
+            check(&home.base, &present, &wanted),
+            take(&home.base, &wanted),
+        ] {
+            assert_eq!(refused(told), Refused::Locked(Spot::Program));
+        }
+    }
+    // Over an installation nobody is asked whose it is.
+    lay_program(&one);
+    check(&home.base, &present, &wanted).unwrap();
+}
+
 /// What the run with rights leaves the user with is enough for what comes after:
 /// the folder above lets nothing of the user's be changed.
 #[test]

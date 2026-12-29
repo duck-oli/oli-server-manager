@@ -17,23 +17,44 @@ use crate::plans::BackupPlan;
 #[tokio::test]
 #[ignore = "uses the Recycle Bin of this PC, for what it takes back out of it"]
 async fn a_server_keeps_its_rights_through_all_that_happens_to_it() {
+    for alone in [false, true] {
+        println!("nobody else signs in on this PC: {alone}");
+        try_out(alone).await;
+    }
+}
+
+async fn try_out(alone: bool) {
     let within = std::env::var_os("MCSM_TRY_IN").expect("MCSM_TRY_IN names a folder");
     let temp = tempfile::tempdir_in(within).unwrap();
     let games = temp.path().join("games");
     std::fs::create_dir(&games).unwrap();
     println!("the folder that was there: {}", access_of(&games));
     let before = access_of(&games);
+    // With nobody else on the PC all is as the drive gives it, and somebody with
+    // another account can go on with it on another PC.
+    let as_the_drive = |path: &Path| access_of(path).contains("ID;0x1301bf;;;AU)");
     let own = |folder: &Path| {
         println!("{}: {}", folder.display(), access_of(folder));
-        assert!(others_only_read(folder), "{}", folder.display());
+        let good = if alone {
+            as_the_drive
+        } else {
+            others_only_read
+        };
+        assert!(good(folder), "{}", folder.display());
     };
     let inside = |path: &Path| {
         println!("{}: {}", path.display(), access_of(path));
-        assert!(took_over_reading(path), "{}", path.display());
+        let good = if alone {
+            as_the_drive
+        } else {
+            took_over_reading
+        };
+        assert!(good(path), "{}", path.display());
     };
 
     let home = temp.path().join("home");
     let mut paths = Paths::with_roots(&home, &temp.path().join("local"));
+    paths.alone = alone;
     paths.servers = games.join("servers");
     let backups = one_server_with(paths);
     let store = &backups.ctx.store;
@@ -100,12 +121,13 @@ async fn a_server_keeps_its_rights_through_all_that_happens_to_it() {
     let ours = |item: &trash::TrashItem| item.original_path() == copy.dir;
     let ours: Vec<_> = items.into_iter().filter(ours).collect();
     assert_eq!(ours.len(), 1, "look into the Recycle Bin");
-    let rights = access_of(&server);
+    let entries = |access: String| access.split_once('(').unwrap().1.to_string();
+    let rights = entries(access_of(&server));
     trash::os_limited::restore_all(ours).unwrap();
-    // The same entries. The shell adds the mark that they were handed down.
+    // The same entries. The shell adds a mark for how they were handed down.
     let back = access_of(&copy.dir);
     println!("out of the Recycle Bin: {back}");
-    assert_eq!(back.replacen("D:PAI(", "D:P(", 1), rights);
+    assert_eq!(entries(back), rights);
     inside(&copy.dir.join(r"world\level.dat"));
 
     assert_eq!(access_of(&games), before);

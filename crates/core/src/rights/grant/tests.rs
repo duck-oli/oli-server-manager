@@ -148,7 +148,7 @@ fn a_new_folder_lets_in_this_user_and_administrators_only() {
 }
 
 #[test]
-fn others_may_read_a_new_folder_where_they_could_before_and_change_nothing() {
+fn others_do_not_even_read_a_new_folder_where_the_drive_would_let_them() {
     let pc = made_up();
     let me = me();
     // Below a drive as Windows has one that is not its own.
@@ -166,8 +166,7 @@ fn others_may_read_a_new_folder_where_they_could_before_and_change_nothing() {
     let new = drive.join("oli");
     assert_eq!(run(&pc, &new, Use::Program), Ok(()));
     let rights = access_of(&new);
-    let wanted =
-        format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)");
+    let wanted = format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
     assert!(rights.ends_with(&wanted), "{rights}");
     // It counts as given.
     assert!(is_given(&new));
@@ -490,8 +489,14 @@ fn only_who_could_do_anything_anyway_is_trusted_as_the_owner() {
         let owner = Sid::parse(owner).unwrap();
         is_trusted(owner.0, &asker, agreed.0)
     };
-    for owner in [me.as_str(), "S-1-5-18", "S-1-5-32-544", INSTALLER] {
+    for owner in [me.as_str(), "S-1-5-32-544"] {
         assert!(owned_by(owner, &third), "{owner}");
+        assert!(!is_windows(Sid::parse(owner).unwrap().0), "{owner}");
+    }
+    // What Windows made is there for Windows.
+    for owner in ["S-1-5-18", INSTALLER] {
+        assert!(!owned_by(owner, &third), "{owner}");
+        assert!(is_windows(Sid::parse(owner).unwrap().0), "{owner}");
     }
     for owner in [
         "S-1-5-21-1-2-3-1002",

@@ -94,7 +94,8 @@ impl Stage {
         // And before anything is downloaded, stopped or copied.
         rights::check(paths, &full, Use::Servers)?;
         let mut made = NewFolders::default();
-        made.make_chosen(&full).map_err(unusable)?;
+        made.make_chosen(paths, &full, Use::Servers)
+            .map_err(unusable)?;
         let parent = simplified(std::fs::canonicalize(&full).map_err(unusable)?);
         check_not_ours(paths, &parent.join(name))?;
         let holder = parent.join(HOLDER);
@@ -107,7 +108,7 @@ impl Stage {
         loop {
             // With the folders above: another install that ended may have taken
             // those it made away.
-            match made.make_chosen(&holder) {
+            match made.make_chosen(paths, &holder, Use::Servers) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => {
                     tries += 1;
                     continue;
@@ -121,7 +122,7 @@ impl Stage {
             }
             // With rights of its own, which it keeps under the server's name: the folder
             // above can be one of the user's that others may write to.
-            match rights::make_folder(&dir) {
+            match rights::make_folder(paths, &dir, Use::Servers) {
                 // Another install that ended took the empty folder away.
                 Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => tries += 1,
                 folder => break folder.map_err(unusable)?,

@@ -3,7 +3,7 @@
 //! else may be able to put files in.
 //!
 //! And the folders of the user's own that the app makes wherever the user wants
-//! them, for servers and their backups: others may read those, and no more.
+//! them: others may read those, and no more.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -142,7 +142,7 @@ pub(crate) fn make_own(dir: &Path) -> io::Result<()> {
 
 /// The entry for the other accounts of the PC in the list of a folder that is made in
 /// `above`: that they may read, if they could read what takes over from `above`.
-pub(crate) fn reading_of_others(above: &File) -> &'static str {
+fn reading_of_others(above: &File) -> &'static str {
     match Descriptor::of(above) {
         Ok(access) if access.hands_down_reading() => OTHERS_READ,
         _ => "",
@@ -154,6 +154,24 @@ pub(crate) fn reading_of_others(above: &File) -> &'static str {
 /// exist cannot. On a drive that keeps no rights every account may.
 pub(crate) fn others_may_change(file: &File) -> io::Result<bool> {
     Ok(!keeps_rights(file)? || !Descriptor::of(file)?.is_safe(&User::current()?))
+}
+
+/// Whether what is at `path`, a link itself, belongs to neither this user, SYSTEM nor
+/// the administrators, nor to one of whom `trusts` says that it is one of these. Also
+/// if that cannot be told. Not on a drive that keeps no rights. `trusts` is handed a
+/// valid SID.
+pub(crate) fn is_of_another(path: &Path, trusts: impl FnOnce(PSID) -> bool) -> bool {
+    let ours = || -> io::Result<bool> {
+        let file = open_attributes(path)?;
+        if !keeps_rights(&file)? {
+            return Ok(true);
+        }
+        let (access, user) = (Descriptor::of(&file)?, User::current()?);
+        Ok(access
+            .owner()
+            .is_some_and(|owner| user.trusts(owner) || trusts(owner)))
+    };
+    !ours().unwrap_or(false)
 }
 
 /// Whether the drive `file` is on keeps rights at all. Many USB sticks do not.
