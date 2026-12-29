@@ -103,9 +103,10 @@ impl Purpose {
         *self == Purpose::Restore
     }
 
-    /// Whether it is written down what came of it, see [`concluded`].
+    /// Whether it is written down what came of it, see [`concluded`]: of
+    /// all but a change of contents, which notes its own steps.
     fn is_concluded(&self) -> bool {
-        matches!(self, Purpose::Core | Purpose::Pack)
+        *self != Purpose::Content
     }
 }
 
@@ -558,7 +559,8 @@ fn forget_intent(state: &Path, id: &str) {
     }
 }
 
-/// What came of an exchange for another core, or for another modpack.
+/// What came of an exchange for another core or modpack, or of a backup
+/// that was put back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// All of it is in its place.
@@ -578,10 +580,9 @@ const UNKNOWN: &str = "?";
 
 /// Writes down what came of the exchange of `record`, before the record says
 /// that the folder is whole: from then on nothing else tells which of the two
-/// it is. Only of one for another core or modpack, in the note that said so: whoever
-/// asked for it brings its own notes up to that, also at a later start of the
-/// app, and takes it away then. Of a backup that is put back nothing is
-/// written.
+/// it is. In the note that says what an exchange is for: whoever asked for
+/// it brings its own notes up to that, also at a later start of the app, and
+/// takes it away then. Not of a change of contents.
 fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result<()> {
     let Some(file) = intent_file(state, id).filter(|_| record.purpose.is_concluded()) else {
         return Ok(());
@@ -597,7 +598,7 @@ fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result
 }
 
 /// Writes down that the exchange of the record at `record` is given up as
-/// lost, if it was for another core as far as anything says. With its mark,
+/// lost, unless it was a change of contents as far as anything says. With its mark,
 /// or [`UNKNOWN`] if the record cannot be read.
 fn conclude_lost(state: &Path, id: &str, record: &Path) -> Result<()> {
     let record = read_record(record, id).ok().flatten();
@@ -3875,10 +3876,11 @@ mod tests {
     }
 
     #[test]
-    fn of_a_backup_that_is_put_back_nothing_more_is_written_than_before() {
+    fn of_a_backup_that_is_put_back_only_what_came_of_it_is_written_more_than_before() {
         let place = Place::new();
         let swap = place.swap();
         let begun = swap.new_folder(Purpose::Restore).unwrap();
+        let mark = begun.mark().to_string();
         std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
         let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
         // What its record says is what it said before there was another core.
@@ -3895,9 +3897,13 @@ mod tests {
         let mut keys: Vec<&String> = seen.as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(keys, ["done", "files", "id", "schema", "units"]);
-        // And nothing is left among the records, as nothing was added.
+        // What came of it is left for whoever notes what the backup said,
+        // until the next exchange begins.
+        assert_eq!(names_of(&place.state.join(RECORDS)), ["a.core"]);
+        let said = concluded(&place.state, "a").unwrap();
+        assert_eq!(said, Some((mark, Outcome::Came)));
+        swap.new_folder(Purpose::Restore).unwrap().discard();
         assert!(names_of(&place.state.join(RECORDS)).is_empty());
-        assert_eq!(concluded(&place.state, "a").unwrap(), None);
     }
 
     #[test]
