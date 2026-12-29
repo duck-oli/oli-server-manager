@@ -3095,7 +3095,7 @@ async fn starting_again_and_again_leaves_no_threads() {
     }
     lookers.until(0).await;
     let overview = world.supervisor.overview("a").borrow().clone();
-    assert!(overview.history.iter().any(Option::is_some));
+    assert!(!overview.history.is_empty());
 }
 
 #[tokio::test]
@@ -3133,33 +3133,32 @@ async fn usage_is_measured_while_it_runs() {
     assert!((0.0..=100.0).contains(&usage.cpu), "{usage:?}");
     assert!((1..1000).contains(&usage.memory_mb), "{usage:?}");
     assert_eq!(usage.net, None);
-    // The step may just have passed, though the running server fills the last one.
-    let last = |now: &Overview| now.history[59].or(now.history[58]);
-    assert!(last(&seen).is_some());
+    let last = seen.history.last().unwrap();
+    assert_eq!((last.at, last.usage), (seen.history_now, usage));
 
     world.supervisor.stop("a").await.unwrap();
     let after = world.supervisor.overview("a").borrow().clone();
     assert_eq!(after.usage, None);
-    assert!(after.history.iter().any(Option::is_some));
+    assert!(!after.history.is_empty());
     assert!(!after.marks.is_empty());
 
-    // The next run begins its curve anew: just started, it has its first step at
-    // most, and nothing is marked on it.
+    // The next run begins its curve anew, and nothing is marked on it.
     world.start("a").await.unwrap();
     let again = world.supervisor.overview("a").borrow().clone();
-    assert!(again.history[..58].iter().all(Option::is_none));
+    assert!(again.history_now < after.history_now + PATIENCE);
+    assert!(again.history.iter().all(|of| of.at <= again.history_now));
     assert_eq!(again.marks, []);
     assert!(again.history_run > after.history_run);
 }
 
 // How often processor, memory and network are read.
 
-/// A second is soon, the other paces are not within a test, and neither is what
-/// is not of the pace.
+/// Half a second is soon, the other paces are not within a test, and neither is
+/// what is not of the pace.
 fn paced() -> Options {
     Options {
         pace_interval: Arc::new(|pace| match pace {
-            Pace::Second => Duration::from_millis(20),
+            Pace::HalfSecond => Duration::from_millis(20),
             _ => 20 * PATIENCE,
         }),
         look_interval: 20 * PATIENCE,
@@ -3196,37 +3195,32 @@ async fn until_counted(count: &AtomicU32, at_least: u32) {
 }
 
 #[tokio::test]
-async fn a_change_of_the_pace_holds_at_once_also_for_servers_that_run() {
+async fn a_change_of_the_pace_holds_at_once_also_for_a_server_that_runs() {
     let world = World::with(paced()).await;
-    for id in ["a", "b"] {
-        // Without a port no one is asked who is there, which could take long.
-        world.add_with(id, "", 0);
-        world.run(id).await;
-    }
-    let mut watched = ["a", "b"].map(|id| world.supervisor.overview(id));
+    // Without a port no one is asked who is there, which could take long.
+    world.add_with("a", "", 0);
+    world.run("a").await;
+    world.supervisor.look_at(Some("a"));
+    let mut overview = world.supervisor.overview("a");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    for overview in &watched {
-        assert_eq!(overview.borrow().usage, None);
-    }
+    assert_eq!(overview.borrow().usage, None);
 
-    world.supervisor.set_pace(Pace::Second);
-    assert_eq!(world.supervisor.pace(), Pace::Second);
-    // The threads slept until long after this test: they are woken.
-    for overview in &mut watched {
-        let read = overview.wait_for(|now| now.usage.is_some());
-        tokio::time::timeout(PATIENCE, read).await.unwrap().unwrap();
-    }
+    world.supervisor.set_pace(Pace::HalfSecond);
+    assert_eq!(world.supervisor.pace(), Pace::HalfSecond);
+    // The thread slept until long after this test: it is woken.
+    let read = overview.wait_for(|now| now.usage.is_some());
+    tokio::time::timeout(PATIENCE, read).await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn the_pace_of_the_settings_holds_from_the_first() {
     let world = World::with(paced()).await;
     let mut settings = world.ctx.store.settings();
-    assert_eq!(world.supervisor.pace(), Pace::FiveSeconds);
-    settings.look_pace = Pace::Second;
+    assert_eq!(world.supervisor.pace(), Pace::Second);
+    settings.look_pace = Pace::HalfSecond;
     world.ctx.store.save_settings(&settings).unwrap();
     let anew = supervisor(&world.ctx, &world.free_mb, paced());
-    assert_eq!(anew.pace(), Pace::Second);
+    assert_eq!(anew.pace(), Pace::HalfSecond);
 }
 
 #[tokio::test]
@@ -3282,39 +3276,95 @@ async fn a_slow_pace_leaves_the_drive_at_its_own() {
     })
     .await;
     world.add_with("a", "", 0);
-    // Seen from before its start: what no one sees is read at the other pace.
     let seen = world.supervisor.overview("a");
+    world.supervisor.look_at(Some("a"));
     world.run("a").await;
     until_counted(&drives, 20).await;
     // What the server uses was read once, to begin from.
     assert_eq!(seen.borrow().usage, None);
 }
 
+/// The pace the user chose is that of the server they look at. The others that run
+/// have one of their own, and so has that one while the app is out of sight.
 #[tokio::test]
-async fn what_no_one_sees_is_read_no_more_often() {
-    let looks = Arc::new(AtomicU32::new(0));
+async fn only_the_server_that_is_looked_at_is_read_at_the_chosen_pace() {
+    let world = World::with(paced()).await;
+    world.supervisor.set_pace(Pace::HalfSecond);
+    for id in ["a", "b"] {
+        world.add_with(id, "", 0);
+        world.run(id).await;
+    }
+    let [mut a, mut b] = ["a", "b"].map(|id| world.supervisor.overview(id));
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+    pause().await;
+    // Whoever is told of them, no one looks at them.
+    assert_eq!((a.borrow().usage, b.borrow().usage), (None, None));
+
+    world.supervisor.look_at(Some("a"));
+    let many = a.wait_for(|now| now.history.len() > 5);
+    tokio::time::timeout(PATIENCE, many).await.unwrap().unwrap();
+    assert_eq!(b.borrow().usage, None);
+
+    world.supervisor.look_at(Some("b"));
+    let many = b.wait_for(|now| now.history.len() > 5);
+    tokio::time::timeout(PATIENCE, many).await.unwrap().unwrap();
+
+    // Out of sight. What was under way is done, and no more comes.
+    world.supervisor.look_at(None);
+    pause().await;
+    let count = |of: &tokio::sync::watch::Receiver<Overview>| of.borrow().history.len();
+    let (of_a, of_b) = (count(&a), count(&b));
+    pause().await;
+    assert_eq!((count(&a), count(&b)), (of_a, of_b));
+
+    // Back, at once.
+    world.supervisor.look_at(Some("a"));
+    let more = a.wait_for(|now| now.history.len() > of_a);
+    tokio::time::timeout(PATIENCE, more).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_server_no_one_looks_at_is_read_at_the_pace_of_those() {
     let world = World::with(Options {
-        pace_interval: Arc::new(|_| Duration::from_millis(5)),
-        free_memory_mb: counting_looks(&looks),
+        pace_interval: Arc::new(|pace| match pace {
+            Pace::UNSEEN => Duration::from_millis(20),
+            _ => 20 * PATIENCE,
+        }),
         ..paced()
     })
     .await;
     world.add_with("a", "", 0);
     world.run("a").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let unseen = looks.load(Ordering::SeqCst);
-    assert!(unseen <= 4, "{unseen}");
+    // Its curve is there when it is opened.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let overview = world.supervisor.overview("a");
+    assert!(overview.borrow().history.len() > 3);
+}
 
-    let seen = world.supervisor.overview("a");
-    until_counted(&looks, unseen + 20).await;
-    assert!(seen.borrow().usage.is_some());
-    drop(seen);
-    // What was under way is done, and no more comes.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let gone = looks.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let after = looks.load(Ordering::SeqCst);
-    assert!(after <= gone + 1, "{gone} then {after}");
+/// A server that is slow to answer who is there is read all the same.
+#[tokio::test]
+async fn a_server_that_does_not_answer_is_read_at_its_pace() {
+    let world = World::with(Options {
+        pace_interval: Arc::new(|_| Duration::from_millis(20)),
+        look_interval: Duration::from_millis(20),
+        ..options()
+    })
+    .await;
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    // It takes the question and says nothing, for as long as it is waited for.
+    let _silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut overview = world.supervisor.overview("a");
+    let begun = overview.borrow().history.len();
+    let start = Instant::now();
+    let many = overview.wait_for(|now| now.history.len() > begun + 20);
+    tokio::time::timeout(PATIENCE, many).await.unwrap().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[tokio::test]

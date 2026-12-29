@@ -5,18 +5,19 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, InputEvent as _, Modifiers,
     MouseMoveEvent, Pixels, Point, Role, ScrollDelta, TestAppContext, VisualTestContext, Window,
-    point, px, size,
+    WindowVisibility, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
     Error,
-    metrics::{Overview, Usage},
+    metrics::{Overview, Reading, Usage},
     net_agent::NetState,
     ping::Players,
     run::{Level, RunState},
@@ -267,7 +268,7 @@ impl Run {
     fn curve_at(&self, cx: &mut TestAppContext, step: usize) -> Point<Pixels> {
         let bounds = self.step(cx, |window, _| window.find("usage-oak").bounds());
         point(
-            bounds.left() + bounds.size.width * (step as f32 / 59.),
+            bounds.left() + bounds.size.width * ((step + 1) as f32 / 60.),
             bounds.top() + px(48.),
         )
     }
@@ -382,6 +383,17 @@ fn a_long_line_of_the_console_stays_beside_its_time(cx: &mut TestAppContext) {
     assert_eq!(words.size.height, row.size.height);
 }
 
+/// `overview` with one more reading, so many seconds after the last.
+fn read_on(mut overview: Overview, seconds: u64, change: impl FnOnce(&mut Usage)) -> Overview {
+    let mut next = *overview.history.last().unwrap();
+    overview.history_now += Duration::from_secs(seconds);
+    next.at = overview.history_now;
+    change(&mut next.usage);
+    Arc::make_mut(&mut overview.history).push(next);
+    overview.usage = Some(next.usage);
+    overview
+}
+
 // What the brief names
 
 #[gpui_kit::test]
@@ -430,8 +442,7 @@ fn the_curve_moves_to_new_values_of_the_same_metric(cx: &mut TestAppContext) {
         .unwrap()
     };
     assert!(!asks_for_frames(cx));
-    let mut overview = run.overview(cx, OAK);
-    overview.history[59].as_mut().unwrap().cpu = 60.;
+    let overview = read_on(run.overview(cx, OAK), 1, |usage| usage.cpu = 60.);
     run.set_overview(cx, OAK, overview);
     assert!(asks_for_frames(cx));
     // The other metric is another curve.
@@ -752,9 +763,11 @@ fn keyboard_walks_the_curve(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "3분 10초 전"));
     assert_eq!(run.node(cx, curve)["value"], "3분 10초 전, 92%");
     run.press(cx, "home");
-    assert!(run.shows(cx, "9분 50초 전"));
+    assert!(run.shows(cx, "10분 전"));
     run.press(cx, "left");
-    assert!(run.shows(cx, "9분 50초 전"), "there is nothing older");
+    assert!(run.shows(cx, "10분 전"), "there is nothing older");
+    run.press(cx, "pageup");
+    assert!(run.shows(cx, "9분 전"));
     run.press(cx, "end");
     assert!(!run.shows(cx, "초 전"));
     assert!(!run.shows(cx, "분 전"));
@@ -778,12 +791,15 @@ fn no_zero_before_the_first_measurement(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let mut overview = run.overview(cx, OAK);
     overview.usage = None;
-    overview.history = [None; 60];
-    overview.history[30] = Some(Usage {
-        cpu: 40.,
-        memory_mb: 1024,
-        net: None,
-    });
+    overview.history = Arc::new(vec![Reading {
+        at: Duration::from_secs(310),
+        after_gap: false,
+        usage: Usage {
+            cpu: 40.,
+            memory_mb: 1024,
+            net: None,
+        },
+    }]);
     run.set_overview(cx, OAK, overview);
     let names = run.names(cx);
     assert!(names.iter().any(|name| name == "—"), "{names:?}");
@@ -1279,7 +1295,7 @@ fn nothing_of_an_earlier_run_is_shown_for_a_newer_one(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let has_curve = |cx: &mut TestAppContext| {
         let overview = run.overview(cx, OAK);
-        let values = overview.history.iter().any(Option::is_some);
+        let values = !overview.history.is_empty();
         assert_eq!(values, !overview.marks.is_empty());
         values
     };
@@ -1310,7 +1326,7 @@ fn a_run_that_came_and_went_unseen_leaves_no_old_curve(cx: &mut TestAppContext) 
     run.backend.set_state(OAK, RunState::Stopped);
     cx.run_until_parked();
     let overview = run.overview(cx, OAK);
-    assert_eq!(overview.history, [None; 60]);
+    assert!(overview.history.is_empty());
     assert_eq!(overview.marks, []);
 }
 
@@ -1553,8 +1569,8 @@ fn the_demo_of_a_stopped_server_with_settings_ends_its_history(cx: &mut TestAppC
     let overview = run.overview(cx, OAK);
     assert_eq!(overview.usage, None);
     assert_eq!(overview.players.online, 0);
-    assert!(overview.history[46..].iter().all(Option::is_none));
-    assert!(overview.history[45].is_some());
+    let last = overview.history.last().unwrap();
+    assert_eq!(overview.history_now - last.at, Duration::from_secs(140));
 }
 
 #[gpui_kit::test]
@@ -1656,4 +1672,49 @@ fn the_page_of_another_server_comes_once_and_its_bar_is_its_own(cx: &mut TestApp
             assert!((begin - end).abs() <= 8.1, "{page:?}: {begin} to {end}");
         }
     }
+}
+
+/// The backend is told which server is seen, which it reads at the chosen pace: none
+/// while no one can see it.
+#[gpui_kit::test]
+fn only_what_is_in_sight_is_seen(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let seen = || run.backend.seen();
+    assert_eq!(seen().as_deref(), Some(OAK));
+    let show = |cx: &mut TestAppContext, visibility| {
+        let window = run.open(cx);
+        cx.simulate_window_visibility_change(window, visibility);
+        cx.run_until_parked();
+    };
+    show(cx, WindowVisibility::Hidden);
+    assert_eq!(seen(), None, "minimized");
+    show(cx, WindowVisibility::Visible);
+    assert_eq!(seen().as_deref(), Some(OAK));
+
+    run.click(cx, "모드 실험실, 꺼짐");
+    assert_eq!(seen().as_deref(), Some("lab"));
+    run.click(cx, "참나무 마을, 켜짐");
+    // Pages of no server, one of which shows a little of all.
+    for page in [Page::Home, Page::AppSettings] {
+        run.model.update(cx, |model, cx| model.open(page, cx));
+        cx.run_until_parked();
+        assert_eq!(seen(), None, "{page:?}");
+    }
+    run.model
+        .update(cx, |model, cx| model.open(Page::Performance, cx));
+    cx.run_until_parked();
+    assert_eq!(seen().as_deref(), Some(OAK));
+
+    // Closed to the notification area, and opened again.
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen(), None, "in the notification area");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(seen().as_deref(), Some(OAK));
 }

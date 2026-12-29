@@ -5,9 +5,9 @@ use gpui_kit::{
     Styled as _, Window, div, prelude::FluentBuilder as _, px, size,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, CurveMark, Dot, IconName, InputState, RingState, Scale, SideItem, SideMark,
-    SideRow, SliderState, Surface, TabItem, WARN_AT, WindowButtons, assets, breadcrumb, button,
-    card,
+    Badge, BtnStyle, CurveMark, Dot, IconName, InputState, Past, Pointing, RingState, Scale,
+    SideItem, SideMark, SideRow, SliderState, Surface, TabItem, WARN_AT, WindowButtons, assets,
+    breadcrumb, button, card,
     controls::label,
     icon_button, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring,
     radio_rows, segmented, select, side_list, slider, split_bar, status_dot, switch, tabs,
@@ -30,7 +30,7 @@ struct Gallery {
     find: Entity<InputState>,
     command: Entity<InputState>,
     memory: Entity<SliderState>,
-    step: Option<usize>,
+    ago: Option<f64>,
 }
 
 impl Gallery {
@@ -62,7 +62,7 @@ impl Gallery {
                     .step(1.)
                     .default_value(6.)
             }),
-            step: None,
+            ago: None,
         }
     }
 
@@ -453,8 +453,8 @@ impl Gallery {
         });
         let received = sent.map(|value| Some(value * 0.3 + 0.05));
 
-        let mark = |step, label: &'static str| CurveMark {
-            step,
+        let mark = |ix: usize, label: &'static str| CurveMark {
+            at: ix as f64 * 600. / 59.,
             label: label.into(),
         };
         let marks = vec![
@@ -465,21 +465,26 @@ impl Gallery {
             mark(58, "이끼돌 접속"),
         ];
         let this = cx.entity();
-        let on_hover = move |step, _: &mut Window, cx: &mut App| {
+        let on_hover = move |ago, _: &mut Window, cx: &mut App| {
             this.update(cx, |this, cx| {
-                this.step = step;
+                this.ago = ago;
                 cx.notify();
             })
         };
-        let number = match self.step {
-            Some(step) if step < 59 => {
-                let secs = (59 - step) * 10;
+        let past = Past::from(cpu.map(Some));
+        let pointed = self.ago.map(|ago| past.pointing(ago));
+        let number = match pointed {
+            Some(Pointing {
+                ago,
+                point: Some(point),
+            }) if ago > 0. => {
+                let secs = ago.round() as u32;
                 let ago = match (secs / 60, secs % 60) {
                     (0, secs) => format!("{secs}초 전"),
                     (mins, 0) => format!("{mins}분 전"),
                     (mins, secs) => format!("{mins}분 {secs}초 전"),
                 };
-                format!("{:.0}%, {ago}", cpu[step])
+                format!("{:.0}%, {ago}", cpu[point])
             }
             _ => "23%, 최근 10분".into(),
         };
@@ -500,7 +505,7 @@ impl Gallery {
             .gap(sizes::CARD_GAP)
             .child(row().child(titled(
                 number.into(),
-                usage_curve("cpu", cpu.map(Some), Some(WARN_AT), marks).on_hover(on_hover),
+                usage_curve("cpu", past, Some(WARN_AT), marks).on_hover(on_hover),
             )))
             .child(
                 row()
