@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use mcsm_core::backup::{BackupInfo, Tab, What};
 use mcsm_ui::{
-    BtnStyle, InputState, Surface, dialog, radio_rows, text_input,
+    BtnStyle, InputState, Surface, dialog, radio_rows, reveal, text_input,
     tokens::{color, size},
 };
 
@@ -338,14 +338,21 @@ impl BackupPage {
                         )
                     })
                     // All of the folder is asked for, and this is not all of it.
-                    .when(selected == 1 && left_out > 0, |this| {
-                        let said = format!("이 백업에 빠진 파일 {left_out}개는 되살리지 않습니다.");
-                        this.child(
-                            div()
-                                .text_color(color::WAIT)
-                                .child(line("restore-left-out", said)),
+                    .child(
+                        reveal(
+                            "restore-left-out-part",
+                            (selected == 1 && left_out > 0).then_some(()),
+                            move |(), _, _| {
+                                let said = format!(
+                                    "이 백업에 빠진 파일 {left_out}개는 되살리지 않습니다."
+                                );
+                                div()
+                                    .text_color(color::WAIT)
+                                    .child(line("restore-left-out", said))
+                            },
                         )
-                    })
+                        .gap(size::DIALOG_GAP),
+                    )
             })
             .careful_action(action_label, BtnStyle::Primary, move |window, cx| {
                 let what = if is_manual && *choice.read(cx) == 1 {

@@ -3,7 +3,7 @@
 //! limit is that of all of them. The questions of the page of backups and of
 //! the app's settings both have it.
 
-use std::time::SystemTime;
+use std::{rc::Rc, time::SystemTime};
 
 use gpui_kit::{
     AnyElement, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use mcsm_core::backup::Doomed;
 use mcsm_ui::{
-    BtnStyle, IconName, button, keyboard_scroll,
+    BtnStyle, IconName, button, keyboard_scroll, reveal,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -32,7 +32,7 @@ struct Group {
 }
 
 pub(crate) struct DoomedView {
-    groups: Vec<Group>,
+    groups: Rc<Vec<Group>>,
     /// Stays so when the question is asked again.
     open: bool,
     changed: bool,
@@ -43,7 +43,7 @@ pub(crate) struct DoomedView {
 impl DoomedView {
     pub(crate) fn new(cx: &mut Context<Self>) -> DoomedView {
         DoomedView {
-            groups: Vec::new(),
+            groups: Rc::default(),
             open: false,
             changed: false,
             scroll: ScrollHandle::new(),
@@ -76,7 +76,7 @@ impl DoomedView {
             made.sort();
             made
         };
-        self.groups = match servers {
+        self.groups = Rc::new(match servers {
             None => vec![Group {
                 server: None,
                 made: said(made_of(None)),
@@ -90,60 +90,66 @@ impl DoomedView {
                     made: said(made),
                 })
                 .collect(),
-        };
+        });
         self.changed = changed;
         cx.notify();
     }
+}
 
-    fn list(&self, window: &mut Window) -> impl IntoElement + use<> {
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for group in &self.groups {
-            if let Some(server) = &group.server {
-                rows.push(
-                    div()
-                        .flex_none()
-                        .pt(size::PACK_PAD_Y)
-                        .text(text::LABEL)
-                        .child(line(("doomed-server", rows.len()), server.clone()))
-                        .into_any_element(),
-                );
-            }
-            for at in &group.made {
-                rows.push(
-                    div()
-                        .flex_none()
-                        .text_color(color::DIM)
-                        .tabular()
-                        .child(line(("doomed-at", rows.len()), at.clone()))
-                        .into_any_element(),
-                );
-            }
+/// When each of them was made, in a list that scrolls.
+fn list(
+    groups: &[Group],
+    scroll: &ScrollHandle,
+    focus: &FocusHandle,
+    window: &mut Window,
+) -> impl IntoElement + use<> {
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for group in groups {
+        if let Some(server) = &group.server {
+            rows.push(
+                div()
+                    .flex_none()
+                    .pt(size::PACK_PAD_Y)
+                    .text(text::LABEL)
+                    .child(line(("doomed-server", rows.len()), server.clone()))
+                    .into_any_element(),
+            );
         }
-        let list = div()
-            .id("doomed-list")
-            .test_support()
-            .max_h(size::BACKUP_DOOMED_LIST)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .children(rows);
-        // The bar stands in the margin of the window: the lines end where the
-        // buttons below them do.
-        let list = keyboard_scroll(
-            list.pr(size::BAR_ROOM),
-            "지울 백업 목록",
-            radius::CONTROL,
-            &self.scroll,
-            &self.focus,
-            window,
-        );
-        with_scrollbar(list, "doomed-bar", &self.scroll, Pixels::ZERO).mr(-size::BAR_ROOM)
+        for at in &group.made {
+            rows.push(
+                div()
+                    .flex_none()
+                    .text_color(color::DIM)
+                    .tabular()
+                    .child(line(("doomed-at", rows.len()), at.clone()))
+                    .into_any_element(),
+            );
+        }
     }
+    let list = div()
+        .id("doomed-list")
+        .test_support()
+        .max_h(size::BACKUP_DOOMED_LIST)
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .flex()
+        .flex_col()
+        .children(rows);
+    // The bar stands in the margin of the window: the lines end where the
+    // buttons below them do.
+    let list = keyboard_scroll(
+        list.pr(size::BAR_ROOM),
+        "지울 백업 목록",
+        radius::CONTROL,
+        scroll,
+        focus,
+        window,
+    );
+    with_scrollbar(list, "doomed-bar", scroll, Pixels::ZERO).mr(-size::BAR_ROOM)
 }
 
 impl Render for DoomedView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let see = button("doomed-see", SEE, BtnStyle::Secondary)
             .icon(match self.open {
                 true => IconName::ChevronDown,
@@ -155,6 +161,12 @@ impl Render for DoomedView {
                 view.open = !view.open;
                 cx.notify();
             }));
+        let kept = (self.groups.clone(), self.scroll.clone(), self.focus.clone());
+        let part = reveal(
+            "doomed-part",
+            self.open.then_some(kept),
+            |(groups, scroll, focus), window, _| list(&groups, &scroll, &focus, window),
+        );
         div()
             .flex()
             .flex_col()
@@ -167,6 +179,6 @@ impl Render for DoomedView {
                 )
             })
             .child(div().flex().child(see))
-            .when(self.open, |this| this.child(self.list(window)))
+            .child(part.gap(size::DIALOG_GAP))
     }
 }

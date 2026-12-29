@@ -514,8 +514,8 @@ impl BackupPage {
             .when_some(usage_bar, |this, (label, fraction)| {
                 // Another server's is another bar: it does not fill from what
                 // the one before held.
-                let bar = progress_bar(fraction, label.into())
-                    .id(format!("backup-usage-bar-{server}"));
+                let bar =
+                    progress_bar(fraction, label.into()).id(format!("backup-usage-bar-{server}"));
                 this.child(div().mt(size::BACKUP_BAR_ABOVE).child(bar))
             });
 

@@ -13,7 +13,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, TestAppContext,
+    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, Pixels, TestAppContext,
     VisualTestContext, Window,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
@@ -1560,6 +1560,65 @@ fn what_a_backup_does_not_hold_is_told_before_all_is_put_back(cx: &mut TestAppCo
         !run.shows_in_dialog(cx, "빠진 파일"),
         "nothing is left out of it"
     );
+}
+
+/// How far it is from the line that says `top` to the buttons of its question.
+fn height_of_question(run: &Run, cx: &mut TestAppContext, top: &str) -> Pixels {
+    run.step(cx, |window, _| {
+        window.find_by_label("취소").bounds().bottom() - window.find_by_label(top).bounds().top()
+    })
+}
+
+/// Lets `ms` of the movements go by.
+fn wait(cx: &mut TestAppContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+/// With motion on, what `choose` adds to a question opens and does not jump.
+fn opens_gradually(run: &Run, cx: &mut TestAppContext, top: &str, choose: &str, back: &str) {
+    let closed = height_of_question(run, cx, top);
+    run.click(cx, choose);
+    let open = height_of_question(run, cx, top);
+    assert!(open > closed, "{choose}: {open:?}");
+    run.click(cx, back);
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    wait(cx, 300);
+    run.click(cx, choose);
+    wait(cx, 40);
+    let between = height_of_question(run, cx, top);
+    assert!(
+        between > closed && between < open,
+        "{choose}: {closed:?} {between:?} {open:?}"
+    );
+    wait(cx, 300);
+    assert_eq!(height_of_question(run, cx, top), open, "{choose}");
+}
+
+#[gpui_kit::test]
+fn what_is_left_out_opens_in_its_question(cx: &mut TestAppContext) {
+    let mut overview = sample_overview();
+    overview.manual.backups[0].left_out = 2;
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, overview);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "수동 백업");
+    run.click(cx, "오늘 13:20, 되살리기");
+    let top = "지금 상태는 먼저 백업합니다.";
+    opens_gradually(&run, cx, top, "서버 전체", "월드만");
+}
+
+#[gpui_kit::test]
+fn what_goes_opens_in_its_question(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_plan_deletes(3);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    run.click(cx, "7일, 오래된 자동 백업 지우기");
+    let top = "자동 백업 3개가 지워집니다. 바꿀까요?";
+    opens_gradually(&run, cx, top, "지울 백업 보기", "지울 백업 보기");
 }
 
 fn restores(run: &Run) -> Vec<(String, bool)> {
