@@ -497,3 +497,38 @@ fn setup_puts_the_licenses_beside_the_launcher() {
     let line = r#"Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion"#;
     assert!(section(&script, "Files").contains(&line));
 }
+
+/// After a removal that left games or downloads, the next setup offers their folder:
+/// only while the folder still bears the mark, and before the usual one.
+#[test]
+fn the_folder_a_removal_left_is_offered_while_it_bears_the_mark() {
+    let script = seen(&script(), false);
+    let code = section(&script, "Code");
+    let at = |line: &str| {
+        let found = code.iter().position(|one| *one == line);
+        found.unwrap_or_else(|| panic!("{line}"))
+    };
+    let mark = mcsm_launcher::place::MARK;
+    // The removal notes it after the mark went or stayed.
+    let note = at("if Made() then");
+    assert!(at("DropMark();") < note);
+    assert!(
+        code[note + 1]
+            .starts_with("RegWriteStringValue(HKCU, 'Software\\{#AppName}', 'Kept', Place())")
+    );
+    let kept = at("function Kept(): String;");
+    let read = "if not RegQueryStringValue(HKCU, 'Software\\{#AppName}', 'Kept', Result)";
+    assert_eq!(code[kept + 2], read);
+    assert_eq!(
+        code[kept + 3],
+        format!("or not FileExists(Result + '\\{mark}')")
+    );
+    let offered = at("else if Kept() <> '' then");
+    assert_eq!(code[offered + 1], "Result := Kept()");
+    assert!(
+        offered
+            < at("else if (AskSetup('default', '', Said) = 0) and (GetArrayLength(Said) = 1) then")
+    );
+    // A trial setup neither notes nor reads it.
+    assert!(!seen(&self::script(), true).contains("'Kept'"));
+}
