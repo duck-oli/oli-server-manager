@@ -458,6 +458,14 @@ fn so_much() -> Bytes {
     }
 }
 
+fn part_of_update() -> Bytes {
+    Bytes {
+        done: 22 * MB,
+        total: 55 * MB,
+        left: None,
+    }
+}
+
 fn by_hand(shown: &mut Shown, stage: Option<Stage>) {
     not_fetched(shown);
     let boss = boss();
@@ -522,6 +530,11 @@ pub const VARIANTS: &[&str] = &[
     "waiting",
     "came",
     "missing",
+    "wrong",
+    "notstored",
+    "differs",
+    "folder",
+    "foldertaken",
     "new",
     "check",
     "start",
@@ -529,8 +542,10 @@ pub const VARIANTS: &[&str] = &[
     "play",
     "relayed",
     "voice",
+    "voice-unnamed",
     "quit",
     "crash",
+    "crash-off",
     "shutout",
     "stopped",
     "off",
@@ -544,6 +559,8 @@ pub const VARIANTS: &[&str] = &[
     "update",
     "updating",
     "updatefail",
+    "updatewaits",
+    "restarts",
     "updated",
     "cannotupdate",
     "oldhost",
@@ -560,7 +577,28 @@ pub const VARIANTS: &[&str] = &[
     "long-line",
     "set-aside",
     "none-visible",
+    "none-away",
+    "none-offline",
+    "none-oldhost",
+    "none-update",
+    "none-updating",
+    "none-updatefail",
+    "none-cannotupdate",
     "app-out",
+    "app-browser",
+    "app-loginfail",
+    "app-notowned",
+    "app-noname",
+    "app-xbox",
+    "app-nonet",
+    "app-unknown",
+    "app-looking",
+    "app-notfound",
+    "app-update",
+    "app-updating",
+    "app-restarts",
+    "app-updatefail",
+    "app-cannotupdate",
     "mine",
     "mine-off",
     "mine-only",
@@ -575,13 +613,26 @@ pub const VARIANTS: &[&str] = &[
     "find-web",
     "find-waiting",
     "find-came",
+    "find-missing",
 ];
 
 fn of_variant(variant: &str) -> Shown {
+    // The same state, seen in the settings, or at home while no server is known.
+    if let Some(state) = variant.strip_prefix("app-") {
+        return of_variant(if state == "out" { "login" } else { state });
+    }
+    if let Some(state) = variant
+        .strip_prefix("none-")
+        .filter(|one| *one != "visible")
+    {
+        let mut shown = of_variant(state);
+        shown.managers[0].servers.clear();
+        return shown;
+    }
     let mut shown = ready();
     let it = &mut shown;
     match variant {
-        "login" | "app-out" => out(it, Login::Out(None)),
+        "login" => out(it, Login::Out(None)),
         "browser" => out(it, Login::Asking),
         "loginfail" => out(it, Login::Out(Some(Out::NotSignedIn))),
         "notowned" => out(it, Login::Out(Some(Out::NotOwned))),
@@ -615,6 +666,14 @@ fn of_variant(variant: &str) -> Shown {
         "waiting" => by_hand(it, Some(Stage::Waiting)),
         "came" => by_hand(it, Some(Stage::Came("BossArena-26.4.1-3.2.jar".into()))),
         "missing" => by_hand(it, Some(Stage::Missing)),
+        "wrong" => by_hand(it, Some(Stage::Wrong)),
+        "notstored" => {
+            let file = "BossArena-26.4.1-3.2.jar".into();
+            by_hand(it, Some(Stage::NotStored(file)));
+        }
+        "differs" => failed(it, Failed::Differs("fabric-loader-0.19.2.jar".into())),
+        "folder" => failed(it, Failed::Folder),
+        "foldertaken" => failed(it, Failed::FolderTaken),
         "new" => new_mod(it),
         "check" => doing(it, "lab", Step::Checking),
         "start" => doing(it, "lab", Step::Preparing),
@@ -625,7 +684,12 @@ fn of_variant(variant: &str) -> Shown {
             playing(it, "lab");
         }
         "voice" => playing(it, "lab").taken = Some(Some("discord.exe".into())),
+        "voice-unnamed" => playing(it, "lab").taken = Some(None),
         "crash" => failed(it, Failed::Crash),
+        "crash-off" => {
+            state(it, State::Off);
+            failed(it, Failed::Crash);
+        }
         "shutout" => failed(it, Failed::ShutOut),
         "stopped" => {
             state(it, State::Off);
@@ -649,15 +713,22 @@ fn of_variant(variant: &str) -> Shown {
             let card = it.managers[0].servers[0].card.as_mut();
             card.expect("it has one").let_in = Some(false);
         }
-        "update" | "updating" | "updatefail" | "cannotupdate" => {
+        "unknown" => it.update = Update::Unknown,
+        "looking" => it.update = Update::Looking,
+        "notfound" => it.update = Update::NotFound,
+        "update" | "updating" | "updatefail" | "cannotupdate" | "updatewaits" | "restarts" => {
             reach(it, Reach::Outdated(Who::Launcher));
             let new = "0.4.0".to_string();
             it.update = match variant {
                 "update" => Update::New(new),
-                "updating" => Update::Fetching(new),
+                "updating" => Update::Fetching(new, part_of_update()),
+                "updatewaits" | "restarts" => Update::Fetched(new),
                 "updatefail" => Update::Failed(new),
                 _ => Update::Never,
             };
+            if variant == "updatewaits" {
+                playing(it, "oak");
+            }
         }
         "updated" => it.update = Update::Done("0.4.0".into()),
         "oldhost" => reach(it, Reach::Outdated(Who::Manager)),
@@ -667,7 +738,9 @@ fn of_variant(variant: &str) -> Shown {
         "elsewhere-start" => doing(it, "oak", Step::Preparing),
         "fetched" => it.fetched = vec![id("lab")],
         "mine" | "find" | "find-none" | "find-fail" => of(it).mine = my_mods().into(),
-        "find-web" | "find-waiting" | "find-came" => of(it).mine = my_mods().into(),
+        "find-web" | "find-waiting" | "find-came" | "find-missing" => {
+            of(it).mine = my_mods().into();
+        }
         "mine-off" => {
             of(it).mine = my_mods().into();
             Arc::make_mut(&mut of(it).mine).all_off = vec![Place::Mod];
@@ -754,17 +827,21 @@ impl Demo {
     /// Opens the page that the variant is about.
     pub fn stage(&self, launcher: &mut Launcher, cx: &mut Context<Launcher>) {
         match self.variant.as_str() {
-            "home" | "0" | "1" | "40" | "long-home" | "set-aside" | "none-visible" => {
+            "home" | "0" | "1" | "40" | "long-home" | "set-aside" => {
                 launcher.open(Page::Home, cx);
             }
-            "app" | "app-out" | "updated" => launcher.open(Page::Settings, cx),
+            none if none.starts_with("none-") => launcher.open(Page::Home, cx),
+            "app" | "updated" => launcher.open(Page::Settings, cx),
+            app if app.starts_with("app-") => launcher.open(Page::Settings, cx),
             "set" | "set-long" => launcher.choose(Tab::Settings, cx),
             "quit" => launcher.quit_requested(cx),
             "find" | "find-adding" | "find-none" | "find-fail" | "find-down" => {
                 launcher.ask_to_find(Find::Modrinth);
             }
             "find-web" => launcher.ask_to_find(Find::CurseForge),
-            "find-waiting" | "find-came" => launcher.ask_to_find(Find::Watching),
+            "find-waiting" | "find-came" | "find-missing" => {
+                launcher.ask_to_find(Find::Watching);
+            }
             _ => {}
         }
     }
@@ -827,26 +904,42 @@ impl Desk for Demo {
             Big::SignIn => shown.login = Login::Asking,
             Big::Get { .. } => doing(shown, &id.server, Step::Fetching(so_much())),
             Big::Play => doing(shown, &id.server, Step::Checking),
-            Big::Busy(_) | Big::Dead => {}
+            Big::Sizing { .. } | Big::Busy(_) | Big::Dead => {}
         });
     }
 
     fn act(&self, id: &Id, act: &Act) {
         match act {
             Act::Cancel => self.cancel(),
+            Act::Update | Act::UpdateAgain => self.update(),
+            Act::StopUpdate => self.stop_update(),
+            Act::StopSignIn | Act::OtherAccount | Act::OpenProfile | Act::OpenXbox => {
+                self.act_on_account(act);
+            }
+            Act::OpenPage => self.change(|shown| by_hand(shown, Some(Stage::Waiting))),
+            Act::PutIn => self.put_in(id, None),
+            Act::Again => self.reach_again(id.host),
+            _ => {}
+        }
+    }
+
+    fn act_on_account(&self, act: &Act) {
+        match act {
             Act::StopSignIn => self.stop_sign_in(),
             Act::OtherAccount => self.sign_in(),
             Act::OpenProfile | Act::OpenXbox => self.change(|shown| shown.helped = true),
-            Act::Update => self.update(),
-            Act::OpenPage => self.change(|shown| by_hand(shown, Some(Stage::Waiting))),
-            Act::PutIn => self.put_in(id, None),
-            Act::Again => self.change(|shown| {
-                if shown.managers[0].reach == Reach::Away {
-                    shown.managers[0].reach = Reach::Connecting;
-                }
-            }),
             _ => {}
         }
+    }
+
+    fn reach_again(&self, host: [u8; 32]) {
+        self.change(|shown| {
+            for one in &mut shown.managers {
+                if one.host == host && one.reach == Reach::Away {
+                    one.reach = Reach::Connecting;
+                }
+            }
+        });
     }
 
     fn cancel(&self) {
@@ -1003,10 +1096,16 @@ impl Desk for Demo {
         });
     }
 
-    fn look_for_update(&self) {}
+    fn look_for_update(&self) {
+        self.change(|shown| shown.update = Update::Looking);
+    }
 
     fn update(&self) {
-        self.change(|shown| shown.update = Update::Fetching("0.4.0".into()));
+        self.change(|shown| shown.update = Update::Fetching("0.4.0".into(), part_of_update()));
+    }
+
+    fn stop_update(&self) {
+        self.change(|shown| shown.update = Update::New("0.4.0".into()));
     }
 
     fn saw_fetched(&self) {
@@ -1042,7 +1141,11 @@ impl Finds for Demo {
 
 impl Downloads for Demo {
     fn watch(&self) -> watch::Receiver<Vec<WebFile>> {
-        self.came.subscribe()
+        match self.variant.as_str() {
+            // The folder cannot be watched.
+            "find-missing" => watch::channel(Vec::new()).1,
+            _ => self.came.subscribe(),
+        }
     }
 
     fn gone(&self, _: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
@@ -1064,7 +1167,6 @@ mod tests {
                 "set",
                 "set-long",
                 "app",
-                "app-out",
                 "quit",
                 "0",
                 "1",
@@ -1072,7 +1174,6 @@ mod tests {
                 "long",
                 "long-home",
                 "set-aside",
-                "none-visible",
                 "updated",
                 "fetched",
                 "relayed",
@@ -1082,7 +1183,8 @@ mod tests {
                 "mine-many",
                 "listing",
             ];
-            !elsewhere.contains(variant) && !variant.starts_with("find")
+            let begins = ["find", "app-", "none-"];
+            !elsewhere.contains(variant) && !begins.iter().any(|one| variant.starts_with(one))
         };
         let mut seen: Vec<(crate::line::Line, &str)> = Vec::new();
         for variant in VARIANTS.iter().filter(own_page) {

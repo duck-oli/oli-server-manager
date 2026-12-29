@@ -110,6 +110,8 @@ pub trait Updates: Send + Sync + 'static {
     fn state(&self) -> watch::Receiver<Update>;
     fn look(&self);
     fn fetch(&self);
+    /// Gives up what is fetched or waits.
+    fn stop(&self);
 }
 
 pub struct Work(Arc<Inner>);
@@ -1754,16 +1756,36 @@ impl Inner {
 
     /// Asks once more whether the account is let in, where it could not be told. What was
     /// to be done goes on only if it is of the server `of`, where the friend asks.
-    fn ask_the_account(self: &Arc<Self>, of: &Id) {
-        self.change(|shown| shown.login = Login::In);
-        let mut state = lock(&self.state);
-        if let Some(then) = state.then.take().filter(|then| then.id == *of) {
-            return self.begin_in(state, then);
-        }
-        drop(state);
+    fn ask_the_account(self: &Arc<Self>, of: Option<&Id>) {
+        let number = {
+            let mut state = lock(&self.state);
+            state.then.take_if(|then| Some(&then.id) != of);
+            state.number += 1;
+            let number = state.number;
+            let asked = (number, self.stop.child_token());
+            if let Some((_, before)) = state.signing.replace(asked) {
+                before.cancel();
+            }
+            self.change(|shown| shown.login = Login::Checking);
+            number
+        };
         self.goes_on(|inner| async move {
-            if let Err(out) = inner.hands.session().await {
-                inner.change(|shown| shown.login = Login::Out(Some(out)));
+            let session = inner.hands.session().await;
+            let mut state = lock(&inner.state);
+            // The friend may have signed out or in anew by now.
+            if state.signing.take_if(|(one, _)| *one == number).is_none() {
+                return;
+            }
+            inner.change(|shown| {
+                shown.login = match session {
+                    Ok(_) => Login::In,
+                    Err(out) => Login::Out(Some(out)),
+                };
+            });
+            if inner.now().login == Login::In
+                && let Some(then) = state.then.take()
+            {
+                inner.begin_in(state, then);
             }
         });
     }
@@ -1814,8 +1836,10 @@ impl Inner {
                 };
                 watching = again;
                 time += CAME;
-                let mut wrong = !told_nothing && time >= NOTHING_CAME;
-                told_nothing |= wrong;
+                let is_time = !told_nothing && time >= NOTHING_CAME;
+                told_nothing |= is_time;
+                // That the friend picked another says more.
+                let mut wrong = is_time && !inner.has_picked_another(&id);
                 for file in came {
                     let stamp = watching.watching.stamp(&file.name);
                     if others.get(&file.path) == Some(&stamp) {
@@ -1902,7 +1926,14 @@ impl Inner {
         looked.await.ok()
     }
 
-    /// Writes how far a file by hand is, if it is still waited for by this number.
+    fn has_picked_another(&self, id: &Id) -> bool {
+        let shown = self.shown.borrow();
+        let hand = shown.of.get(id).and_then(|of| of.hand.as_ref());
+        hand.is_some_and(|hand| hand.stage == HandStage::Wrong)
+    }
+
+    /// Writes how far a file by hand is, if it is still waited for by this number. What
+    /// came of another file takes nothing from one that is there.
     fn hand(&self, id: &Id, number: u64, sha512: [u8; 64], stage: HandStage) -> bool {
         let state = lock(&self.state);
         if state.waits.get(id) != Some(&number) {
@@ -1910,7 +1941,16 @@ impl Inner {
         }
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
-                of.hand = Some(Hand { sha512, stage });
+                let has = of.hand.as_ref().filter(|hand| hand.sha512 == sha512);
+                let has = has.and_then(|hand| hand.stage.file());
+                let stays = has.is_some_and(|has| match &stage {
+                    HandStage::Wrong | HandStage::Missing => true,
+                    HandStage::NotStored(file) => file != has,
+                    HandStage::Waiting | HandStage::Came(_) => false,
+                });
+                if !stays {
+                    of.hand = Some(Hand { sha512, stage });
+                }
             }
         });
         true
@@ -1922,25 +1962,23 @@ impl Inner {
             let Some(of) = shown.of.get(id) else {
                 return;
             };
-            let came = match of.hand.as_ref().map(|hand| &hand.stage) {
-                Some(HandStage::Came(file)) => Some(file.clone()),
-                _ => None,
-            };
+            let came = of.hand.as_ref().and_then(|hand| hand.stage.file().cloned());
             let web = match &of.files {
                 Files::Known(known) => first_by_hand(&known.plan).map(|web| web.sha512),
                 _ => None,
             };
             (of.pack.clone(), came, web)
         };
-        let (Some(pack), Some(file), Some(sha512)) = (pack, file.or(came), sha512) else {
+        let (Some(pack), Some(file), Some(sha512)) = (pack, file.or(came.clone()), sha512) else {
             return;
         };
+        // Until the right one is there the other way to it stays open: a download that is
+        // waited for can still come.
         let number = {
             let mut state = lock(&self.state);
             state.number += 1;
-            let number = state.number;
-            state.waits.insert(id.clone(), number);
-            number
+            let new = state.number;
+            *state.waits.entry(id.clone()).or_insert(new)
         };
         let id = id.clone();
         let inner = self.clone();
@@ -1950,6 +1988,7 @@ impl Inner {
             let site = inner.site(&id);
             match inner.hands.take(&site, &pack, &file).await {
                 Ok(true) => {
+                    lock(&inner.state).waits.remove(&id);
                     inner.change(|shown| {
                         if let Some(of) = shown.of.get_mut(&id) {
                             of.hand = None;
@@ -1957,8 +1996,28 @@ impl Inner {
                     });
                     inner.look_at(&id);
                 }
-                _ => {
-                    inner.hand(&id, number, sha512, HandStage::Missing);
+                failed => {
+                    // One that cannot be read is as good as none. All else goes wrong only
+                    // where it is written to.
+                    let is_gone = match &failed {
+                        Err(Error::Core(mcsm_core::Error::Io { path, .. })) => *path == file,
+                        Ok(_) => came.as_ref() == Some(&file),
+                        _ => false,
+                    };
+                    if is_gone {
+                        inner.change(|shown| {
+                            if let Some(of) = shown.of.get_mut(&id) {
+                                let it = |hand: &mut Hand| hand.stage.file() == Some(&file);
+                                of.hand.take_if(it);
+                            }
+                        });
+                    }
+                    let stage = match failed {
+                        _ if is_gone => HandStage::Missing,
+                        Ok(_) => HandStage::Wrong,
+                        Err(_) => HandStage::NotStored(file),
+                    };
+                    inner.hand(&id, number, sha512, stage);
                 }
             }
         });
@@ -2225,21 +2284,25 @@ impl Desk for Work {
     fn act(&self, id: &Id, act: &Act) {
         let inner = &self.0;
         match act {
-            Act::Update => self.update(),
+            Act::Update | Act::UpdateAgain => self.update(),
+            Act::StopUpdate => self.stop_update(),
             Act::Cancel => self.cancel(),
-            Act::StopSignIn => self.stop_sign_in(),
             Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(Some(id)),
-            Act::OpenProfile | Act::OpenXbox => {
-                inner.hands.browse(match act {
-                    Act::OpenXbox => XBOX,
-                    _ => PROFILE,
-                });
-                inner.change(|shown| shown.helped = true);
-            }
+            Act::StopSignIn | Act::OpenProfile | Act::OpenXbox => self.act_on_account(act),
             Act::AskAgain => inner.backend.tell_me(inner.now().player),
             Act::OpenPage => inner.open_page(id),
             Act::PutIn => inner.put_in(id, None),
-            Act::OpenFolder => self.open_folder(id),
+            Act::OpenFolder => {
+                // The files of a loader are of all servers, and in another folder.
+                let file = match inner.now().of.get(id).and_then(|of| of.failed.clone()) {
+                    Some(Failed::Differs(file)) => Some(file),
+                    _ => None,
+                };
+                match file.as_deref().and_then(std::path::Path::parent) {
+                    Some(folder) => inner.hands.open_folder(folder),
+                    None => self.open_folder(id),
+                }
+            }
             Act::Again => self.again(id),
             Act::PlayWithout => {
                 inner.waits_only_for(id);
@@ -2247,7 +2310,8 @@ impl Desk for Work {
                 inner.goes_on(|inner| async move { inner.play_without(&id).await });
             }
             // The window sees to these.
-            Act::CannotUpdate
+            Act::GetSetup
+            | Act::ChangeFolder
             | Act::AddLink
             | Act::CopyName
             | Act::PickFile
@@ -2255,6 +2319,27 @@ impl Desk for Work {
             | Act::CopyLog
             | Act::ShowLog => {}
         }
+    }
+
+    fn act_on_account(&self, act: &Act) {
+        let inner = &self.0;
+        match act {
+            Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(None),
+            Act::StopSignIn => self.stop_sign_in(),
+            Act::OpenProfile | Act::OpenXbox => {
+                inner.hands.browse(match act {
+                    Act::OpenXbox => XBOX,
+                    _ => PROFILE,
+                });
+                inner.change(|shown| shown.helped = true);
+            }
+            Act::Again => inner.ask_the_account(None),
+            _ => {}
+        }
+    }
+
+    fn reach_again(&self, host: [u8; 32]) {
+        self.look_for(host);
     }
 
     fn cancel(&self) {
@@ -2383,6 +2468,15 @@ impl Desk for Work {
                 return Moved::No;
             }
             inner.set(&id, |own| own.folder = Some(folder));
+            // What was wrong was of the one before.
+            inner.change(|shown| {
+                if let Some(of) = shown.of.get_mut(&id) {
+                    let of_folder = |failed: &mut Failed| {
+                        matches!(failed, Failed::Folder | Failed::FolderTaken)
+                    };
+                    of.failed.take_if(of_folder);
+                }
+            });
             inner.look_at(&id);
             match left {
                 true => Moved::LeftSome,
@@ -2470,12 +2564,24 @@ impl Desk for Work {
         if shown.playing.is_some() || shown.doing.is_some() {
             return;
         }
-        lock(&self.0.state).then = None;
+        {
+            let mut state = lock(&self.0.state);
+            state.then = None;
+            // What is answered from here on is of no account any more.
+            if let Some((_, cancel)) = state.signing.take() {
+                cancel.cancel();
+            }
+        }
         // Not ended with the launcher: what it began is to be ended.
         let inner = self.0.clone();
         self.0.handle.spawn(async move {
             if inner.hands.sign_out().await.is_err() {
                 inner.tell("로그아웃하지 못했습니다");
+                inner.change(|shown| {
+                    if shown.login == Login::Checking {
+                        shown.login = Login::Out(Some(Out::NoNet));
+                    }
+                });
                 return;
             }
             inner.backend.tell_me(None);
@@ -2495,6 +2601,12 @@ impl Desk for Work {
     fn update(&self) {
         if let Some(updates) = &self.0.updates {
             updates.fetch();
+        }
+    }
+
+    fn stop_update(&self) {
+        if let Some(updates) = &self.0.updates {
+            updates.stop();
         }
     }
 
@@ -2585,6 +2697,18 @@ impl Work {
             .goes_on(|inner| async move { _ = inner.do_mine(&id, change).await });
     }
 
+    /// Looks for a manager that is not reached.
+    fn look_for(&self, host: [u8; 32]) {
+        let inner = &self.0;
+        // The door of a game that runs would be shut for good. So it is only looked
+        // for the manager now, which leaves what goes through as it is.
+        if inner.now().carried().is_none_or(|id| id.host != host) {
+            inner.goes_on(|inner| async move { inner.backend.again(host).await });
+        } else {
+            inner.backend.hurry(Some(host));
+        }
+    }
+
     /// Tries what the line says did not work.
     fn again(&self, id: &Id) {
         let inner = &self.0;
@@ -2594,18 +2718,10 @@ impl Work {
             return;
         };
         if matches!(manager.reach, Reach::Away | Reach::Outdated(_)) {
-            let host = id.host;
-            // The door of a game that runs would be shut for good. So it is only looked
-            // for the manager now, which leaves what goes through as it is.
-            if shown.carried().is_none_or(|id| id.host != host) {
-                inner.goes_on(|inner| async move { inner.backend.again(host).await });
-            } else {
-                inner.backend.hurry(Some(host));
-            }
-            return;
+            return self.look_for(id.host);
         }
         if shown.login == Login::Out(Some(Out::NoNet)) {
-            return inner.ask_the_account(id);
+            return inner.ask_the_account(Some(id));
         }
         match shown.of.get(id).and_then(|of| of.failed.as_ref()) {
             Some(Failed::ShutOut) if shown.playing.is_some() => {}
@@ -2719,7 +2835,7 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         ) => Failed::Broken(bytes),
         Error::GameOpen | Error::Core(Core::AlreadyRunning(_)) => Failed::GameOpen,
         Error::LoaderTooOld => Failed::LoaderTooOld,
-        Error::LoaderDiffers(name) => Failed::Differs(name.clone()),
+        Error::LoaderDiffers(file) => Failed::Differs(file.clone()),
         Error::BadFolder => Failed::Folder,
         Error::FolderTaken => Failed::FolderTaken,
         Error::TooLong => Failed::TooLong,

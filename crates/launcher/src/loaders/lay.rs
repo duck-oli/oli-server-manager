@@ -79,7 +79,7 @@ pub(super) fn lay(
         no_link(minecraft, &libraries.join(&library.path))?;
     }
 
-    let name = format!("{}.json", made.id);
+    let version_at = minecraft.join(&version_file);
     let usable = |text: &[u8]| VersionFile::usable(text, &made.id, &made.game);
     let there = text_at(&minecraft.join(&version_file))?;
     let note = Note::of(notes, &made.id, &made.game, there.as_deref());
@@ -89,7 +89,9 @@ pub(super) fn lay(
         .filter(|text| note.as_ref().is_some_and(|it| it.claims(text)));
     // One that is another's stays, and its list counts.
     let theirs = match (&there, own) {
-        (Some(text), None) => Some(usable(text).ok_or_else(|| Error::LoaderDiffers(name.clone()))?),
+        (Some(text), None) => {
+            Some(usable(text).ok_or_else(|| Error::LoaderDiffers(version_at.clone()))?)
+        }
         _ => None,
     };
     let list = match &theirs {
@@ -154,7 +156,7 @@ pub(super) fn lay(
     if let Some(file) = &theirs
         && !satisfied(file, made.all, minecraft, &planned)?
     {
-        return Err(Error::LoaderDiffers(name));
+        return Err(Error::LoaderDiffers(version_at));
     }
     let step = match &there {
         None => Step::Lay,
@@ -206,7 +208,7 @@ pub(super) fn lay(
             // Another's, which came first, such as the user's own install.
             match usable(&text) {
                 Some(file) if satisfied(&file, made.all, minecraft, &planned)? => Ok(Step::Keep),
-                _ => Err(Error::LoaderDiffers(name.clone())),
+                _ => Err(Error::LoaderDiffers(version_at.clone())),
             }
         };
         if settle(minecraft, &version_file, &write, &judge)? {
@@ -334,7 +336,7 @@ fn free_aside(minecraft: &Path, way: &Path) -> Result<PathBuf> {
             Err(error) => return Err(failed(&at)(error).into()),
         }
     }
-    Err(differs(way))
+    Err(differs(&minecraft.join(way)))
 }
 
 /// Moves a broken file beside itself, over nothing.
@@ -366,8 +368,7 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 
 /// The file at `path` is there and cannot be used.
 fn differs(path: &Path) -> Error {
-    let name = path.file_name().unwrap_or_default();
-    Error::LoaderDiffers(name.to_string_lossy().into_owned())
+    Error::LoaderDiffers(path.to_path_buf())
 }
 
 /// Whether two files have the same contents.

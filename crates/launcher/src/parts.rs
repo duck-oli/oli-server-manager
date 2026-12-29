@@ -29,7 +29,12 @@ pub(crate) fn said(id: impl Into<ElementId>, text: impl Into<SharedString>) -> i
 }
 
 /// The dot of a server, and its state in words. Without a dot while nobody knows it.
-pub(crate) fn state_of(manager: &Manager, server: &Server) -> (Option<Dot>, &'static str) {
+/// Whether this PC is `offline` tells why a manager is away.
+pub(crate) fn state_of(
+    offline: bool,
+    manager: &Manager,
+    server: &Server,
+) -> (Option<Dot>, &'static str) {
     let there = matches!(manager.reach, Reach::There { .. });
     match server
         .card
@@ -40,8 +45,16 @@ pub(crate) fn state_of(manager: &Manager, server: &Server) -> (Option<Dot>, &'st
         Some(State::On) => (Some(Dot::Run), "켜짐"),
         Some(State::Starting) => (Some(Dot::Wait), "켜는 중"),
         Some(State::Off) => (Some(Dot::Off), "꺼짐"),
-        None if manager.reach == Reach::Connecting => (None, "연결하는 중"),
-        None => (None, "연결 안 됨"),
+        None => {
+            let word = match manager.reach {
+                Reach::Connecting => "연결하는 중",
+                Reach::Refused => "새 링크 필요",
+                Reach::Outdated(_) => "업데이트 필요",
+                Reach::Away if offline => "인터넷 끊김",
+                Reach::Away | Reach::There { .. } => "연결 안 됨",
+            };
+            (None, word)
+        }
     }
 }
 

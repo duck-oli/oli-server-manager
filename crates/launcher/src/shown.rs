@@ -49,6 +49,8 @@ pub enum Login {
     In,
     /// The page is open in the browser.
     Asking,
+    /// Whether the account is still let in is being asked.
+    Checking,
     /// `None` where nobody has tried.
     Out(Option<Out>),
 }
@@ -59,10 +61,16 @@ pub enum Update {
     /// The launcher cannot update itself.
     #[default]
     Never,
+    /// Nobody has looked yet, or it could not be told.
+    Unknown,
+    Looking,
+    /// The friend asked for a look, which did not work.
+    NotFound,
     /// This one is the newest that is known.
     Newest,
     New(String),
-    Fetching(String),
+    /// With nothing in all while its size is not known.
+    Fetching(String, Bytes),
     /// It is there, and takes this one's place once nothing holds it.
     Fetched(String),
     Failed(String),
@@ -170,7 +178,7 @@ pub enum Failed {
     Files,
     LoaderTooOld,
     /// This file is in the way.
-    Differs(String),
+    Differs(PathBuf),
     Folder,
     /// The folder of the game is in that of another server or of the official launcher.
     FolderTaken,
@@ -198,6 +206,20 @@ pub enum Stage {
     Came(PathBuf),
     /// Nothing came, or something else.
     Missing,
+    /// The file that the friend picked is another.
+    Wrong,
+    /// This file is the one, and could not be written to where it is kept.
+    NotStored(PathBuf),
+}
+
+impl Stage {
+    /// The right file, where there is one.
+    pub fn file(&self) -> Option<&PathBuf> {
+        match self {
+            Stage::Came(file) | Stage::NotStored(file) => Some(file),
+            Stage::Waiting | Stage::Missing | Stage::Wrong => None,
+        }
+    }
 }
 
 /// What is known of a server beyond what its manager says.
@@ -249,6 +271,8 @@ pub struct Shown {
     pub links: HashMap<[u8; 32], u64>,
     /// The list that was kept could not be read.
     pub set_aside: bool,
+    /// A window lies over the page. Only the app itself knows.
+    pub covered: bool,
     /// This PC is on no net.
     pub offline: bool,
     pub player: Option<Player>,
@@ -280,6 +304,7 @@ impl Default for Shown {
             managers: Vec::new(),
             links: HashMap::new(),
             set_aside: false,
+            covered: false,
             offline: false,
             player: None,
             login: Login::Out(None),

@@ -10,7 +10,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{BackgroundExecutor, Context};
@@ -19,14 +19,15 @@ use mcsm_core::{
     http::Http,
     update::{Feed, LAUNCHER, Places, Release, Version},
 };
-use tokio::{runtime::Handle, sync::watch};
+use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     app::{Launcher, Page},
     backend::Reach,
+    line::waits_for,
     paths::{APP_ID, APP_NAME},
-    shown::{Id, Login, Shown, Update},
+    shown::{Bytes, Id, Shown, Update},
     work::Updates,
 };
 
@@ -47,6 +48,8 @@ const QUIET: u32 = 4;
 /// take to open it. Well below what the version before waits.
 const LOOK: Duration = Duration::from_millis(100);
 const WINDOW_LIMIT: Duration = Duration::from_secs(30);
+/// How far the download is is told no more often than this.
+const TOLD: Duration = Duration::from_millis(100);
 
 /// Where the launcher is, if it was put there by its setup: `%LOCALAPPDATA%` is
 /// `local`. One that stands somewhere else, such as a build, says nothing of updates.
@@ -168,10 +171,7 @@ fn page_of(value: &str) -> Option<Page> {
 /// Whether the launcher cannot end now: a game it has started runs, files are being
 /// fitted or still written, or a sign-in is under way.
 pub fn holds(shown: &Shown) -> bool {
-    shown.playing.is_some()
-        || shown.doing.is_some()
-        || shown.writes > 0
-        || shown.login == Login::Asking
+    waits_for(shown).is_some()
 }
 
 /// What is to be put in place once the launcher is over.
@@ -202,6 +202,10 @@ struct Known {
     /// This one is here as the next one did not come up, which is still to be said.
     came_back: bool,
     leaving: Option<Leaving>,
+    /// Ends the fetching that is under way, or was last.
+    fetching: CancellationToken,
+    /// Its task: the next one writes to the same file, and waits for it.
+    task: Option<JoinHandle<()>>,
 }
 
 /// Finds and fetches new versions, and tells the screens how it goes.
@@ -232,7 +236,7 @@ impl Updater {
     ) -> Arc<Updater> {
         let state = match origin {
             Origin::Updated(_) => Update::Done(own.to_string()),
-            Origin::User | Origin::Failed => Update::Newest,
+            Origin::User | Origin::Failed => Update::Unknown,
         };
         let known = Known {
             came_back: origin == Origin::Failed,
@@ -308,19 +312,38 @@ impl Updates for Updater {
     }
 
     fn fetch(&self) {
-        let found = {
-            let mut known = self.0.known();
-            if matches!(known.busy, Busy::Fetching | Busy::Fetched(_)) {
-                return;
-            }
-            // Also in place of a look that is under way.
-            known.busy = Busy::Fetching;
-            known.found.clone()
-        };
+        let mut known = self.0.known();
+        if matches!(known.busy, Busy::Fetching | Busy::Fetched(_)) {
+            return;
+        }
+        // Also in place of a look that is under way.
+        known.busy = Busy::Fetching;
+        known.fetching = self.0.stop.child_token();
+        let (found, cancel) = (known.found.clone(), known.fetching.clone());
         let version = found.as_ref().map(|one| one.version.to_string());
-        self.0.say(Update::Fetching(version.unwrap_or_default()));
-        let inner = self.0.clone();
-        self.0.handle.spawn(async move { inner.fetch(found).await });
+        let nothing = Bytes::default();
+        self.0
+            .say(Update::Fetching(version.unwrap_or_default(), nothing));
+        let (inner, before) = (self.0.clone(), known.task.take());
+        known.task = Some(self.0.handle.spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            inner.fetch(found, cancel).await;
+        }));
+    }
+
+    fn stop(&self) {
+        let mut known = self.0.known();
+        if !matches!(known.busy, Busy::Fetching | Busy::Fetched(_)) || known.leaving.is_some() {
+            return;
+        }
+        known.fetching.cancel();
+        known.busy = Busy::No;
+        self.0.say(match &known.found {
+            Some(release) => Update::New(release.version.to_string()),
+            None => Update::Unknown,
+        });
     }
 }
 
@@ -334,12 +357,17 @@ impl Inner {
     }
 
     fn look(self: &Arc<Self>, asked: bool) {
+        let before = self.state.borrow().clone();
         {
             let mut known = self.known();
             if !matches!(known.busy, Busy::No) {
                 return;
             }
             known.busy = Busy::Looking;
+            // What else is told is of more use than that it is looked for.
+            if matches!(before, Update::Unknown | Update::Newest | Update::NotFound) {
+                self.say(Update::Looking);
+            }
         }
         let inner = self.clone();
         let stop = self.stop.clone();
@@ -372,52 +400,82 @@ impl Inner {
                     Err(error) => {
                         tracing::warn!(kind = error.kind(), "cannot look for a new version");
                         if asked {
-                            inner.say(Update::Failed(String::new()));
+                            inner.say(Update::NotFound);
+                        } else if *inner.state.borrow() == Update::Looking {
+                            inner.say(before);
                         }
                     }
                 }
             }));
     }
 
-    async fn fetch(self: Arc<Self>, found: Option<Release>) {
+    /// Nothing is told any more once `cancel` says that it was given up.
+    async fn fetch(self: Arc<Self>, found: Option<Release>, cancel: CancellationToken) {
         let release = match found {
             Some(release) => Ok(Some(release)),
-            None => self.feed.look(&self.http, self.own).await,
+            None => {
+                let look = self.feed.look(&self.http, self.own);
+                let Some(looked) = cancel.run_until_cancelled(look).await else {
+                    return;
+                };
+                looked
+            }
         };
         let release = match release {
             Ok(Some(release)) => release,
-            Ok(None) => return self.over(Update::Newest),
+            Ok(None) => return self.over(Update::Newest, &cancel),
             Err(error) => {
                 tracing::warn!(kind = error.kind(), "cannot look for a new version");
-                return self.over(Update::Failed(String::new()));
+                return self.over(Update::Failed(String::new()), &cancel);
             }
         };
         let version = release.version.to_string();
-        self.say(Update::Fetching(version.clone()));
+        let far = |done| {
+            let known = self.known();
+            if !cancel.is_cancelled() {
+                let (total, left) = (release.size, None);
+                let bytes = Bytes { done, total, left };
+                self.say(Update::Fetching(version.clone(), bytes));
+            }
+            known
+        };
+        far(0).found = Some(release.clone());
         tracing::info!(version = %release.version, "the friend wants the new version");
+        let told = Mutex::new(Instant::now());
+        let on = |done, _| {
+            let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+            if told.elapsed() >= TOLD {
+                *told = Instant::now();
+                drop(far(done));
+            }
+        };
         let fetched = self
             .feed
-            .fetch(&self.http, &release, &self.places, &|_, _| {}, &self.stop)
+            .fetch(&self.http, &release, &self.places, &on, &cancel)
             .await;
         match fetched {
             Ok(()) => {
                 let mut known = self.known();
+                if cancel.is_cancelled() {
+                    return;
+                }
                 known.came_back = false;
-                known.found = Some(release.clone());
                 known.busy = Busy::Fetched(release);
-                drop(known);
                 self.say(Update::Fetched(version));
             }
             Err(error) => {
                 tracing::warn!(kind = error.kind(), "cannot fetch the new version");
-                self.over(Update::Failed(version));
+                self.over(Update::Failed(version), &cancel);
             }
         }
     }
 
     /// Nothing was fetched: the next try looks again, at what is there then.
-    fn over(&self, state: Update) {
+    fn over(&self, state: Update, cancel: &CancellationToken) {
         let mut known = self.known();
+        if cancel.is_cancelled() {
+            return;
+        }
         known.busy = Busy::No;
         known.found = None;
         self.say(state);
@@ -476,6 +534,7 @@ pub fn attend(
                 quiet = 0;
             }
             let left = this.update(cx, |launcher, cx| {
+                launcher.cover(mcsm_ui::dialog_is_open(cx), cx);
                 let held = !updater.waits()
                     || holds(&launcher.desk().shown().borrow())
                     || mcsm_ui::dialog_is_open(cx);

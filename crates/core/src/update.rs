@@ -29,7 +29,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::http::{Artifact, Hash, Http, handle, part_name};
 use crate::{APP_ID, Error, Result};
 
-const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
+/// The page of all releases, which people read too.
+pub const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
 /// Belongs to the key `tools/release.py` signs with.
 const KEY: [u8; 32] = *include_bytes!("../assets/update-key.pub");
 /// The files of a release of the server manager.

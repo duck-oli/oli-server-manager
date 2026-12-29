@@ -7,12 +7,13 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     base::Button, div, prelude::FluentBuilder as _,
 };
+use mcsm_core::update::RELEASES;
 use mcsm_link::Who;
 use mcsm_ui::{
     BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, clearing,
     fields::InputEvent,
-    focus_mark, icon, keyed_focus, newcomers, nothing_found, reveal_drawn, segmented, status_dot,
-    text_input,
+    focus_mark, icon, keyed_focus, newcomers, nothing_found, progress_bar, reveal_drawn, segmented,
+    status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -20,11 +21,11 @@ use mcsm_ui::{
 use crate::{
     app::Page,
     backend::Reach,
-    line::{AWAY, Big, OFFLINE, OLD_LAUNCHER, OLD_MANAGER, REFUSED, kind_and_version, line},
+    line::{self, Big, Mark, kind_and_version, line, of_manager, so_far},
     parts::{chip, colour_of, cut, header, nothing_here, said, state_of, tile},
     rail::key,
     shell::{Shell, go_on_at},
-    shown::{Id, Shown},
+    shown::{Bytes, Id, Shown},
 };
 
 /// From so many servers on they can be searched.
@@ -81,30 +82,59 @@ fn folded(text: &str) -> String {
     small.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// What home says while there is no server to show, and whether it offers to add a link.
-fn no_server(shown: &Shown) -> (&'static str, bool) {
-    let any = |reach: fn(Reach) -> bool| shown.managers.iter().any(|one| reach(one.reach));
+/// What home says while there is no server to show, and what can be done then.
+struct Nothing {
+    text: String,
+    bar: Option<Bytes>,
+    acts: Vec<line::Act>,
+    /// The manager that is told of.
+    host: [u8; 32],
+}
+
+fn no_server(shown: &Shown) -> Nothing {
+    let says = |text: &str, acts: Vec<line::Act>| Nothing {
+        text: text.into(),
+        bar: None,
+        acts,
+        host: [0; 32],
+    };
     if shown.managers.is_empty() {
-        ("아직 서버가 없습니다", true)
-    } else if any(|reach| reach == Reach::Connecting) {
-        ("연결하는 중", false)
-    } else if any(|reach| matches!(reach, Reach::There { .. })) {
-        ("보이는 서버가 없습니다", true)
-    } else if any(|reach| reach == Reach::Away) {
-        (if shown.offline { OFFLINE } else { AWAY }, false)
-    } else if any(|reach| reach == Reach::Refused) {
-        (REFUSED, true)
-    } else if any(|reach| reach == Reach::Outdated(Who::Launcher)) {
-        (OLD_LAUNCHER, false)
-    } else {
-        (OLD_MANAGER, false)
+        return says("아직 서버가 없습니다", vec![line::Act::AddLink]);
+    }
+    let mut all = shown.managers.iter();
+    if all.any(|one| one.reach == Reach::Connecting) {
+        return says("연결하는 중", Vec::new());
+    }
+    // Of more than one that is not reached the one that can be reached soonest is told, and
+    // that a manager shows nothing only where nothing is to be done for another.
+    let first = shown.managers.iter().min_by_key(|one| match one.reach {
+        Reach::Away => 0,
+        Reach::Refused => 1,
+        Reach::Outdated(Who::Launcher) => 2,
+        Reach::Outdated(Who::Manager) => 3,
+        Reach::There { .. } | Reach::Connecting => 4,
+    });
+    // The same as on the page of a server.
+    let told = first.and_then(|one| Some((one.host, of_manager(shown, one.reach)?)));
+    let Some((host, line)) = told else {
+        return says("보이는 서버가 없습니다", vec![line::Act::AddLink]);
+    };
+    let (text, bar) = match line.mark {
+        Mark::Bar(bytes) => (line.aside, Some(bytes)),
+        _ => (line.text, None),
+    };
+    Nothing {
+        text,
+        bar,
+        acts: line.acts,
+        host,
     }
 }
 
 fn rows(shown: &Shown) -> Vec<Row> {
     let servers = shown.servers().enumerate();
     let row = |(number, (id, manager, server)): (usize, (Id, &_, &_))| {
-        let (dot, word) = state_of(manager, server);
+        let (dot, word) = state_of(shown.offline, manager, server);
         let now = line(shown, &id);
         let act = match now.big {
             // What went wrong the last time is told on the page.
@@ -142,8 +172,7 @@ impl Shell {
         let shown = self.shown(cx);
         let rows = rows(shown);
         if rows.is_empty() {
-            let (text, offers) = no_server(shown);
-            return self.no_server_page(text, offers, arrived, cx);
+            return self.no_server_page(no_server(shown), arrived, cx);
         }
         let there = shown
             .managers
@@ -237,20 +266,65 @@ impl Shell {
 
     fn no_server_page(
         &self,
-        text: &'static str,
-        offers: bool,
+        Nothing {
+            text,
+            bar,
+            acts,
+            host,
+        }: Nothing,
         arrived: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let bar = bar.map(|bytes| {
+            let far = so_far(bytes);
+            let part = bytes.done as f32 / bytes.total.max(1) as f32;
+            div()
+                .w(size::DOWNLOADS)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(size::FORM_GAP)
+                .child(progress_bar(part, format!("{text} {far}").into()).id("update-bar"))
+                .child(
+                    div()
+                        .text(text::CAPTION)
+                        .text_color(color::DIM)
+                        .tabular()
+                        .child(said("update-far", far)),
+                )
+        });
+        let acts = acts.into_iter().map(|act| {
+            let style = match act {
+                line::Act::StopUpdate => BtnStyle::Secondary,
+                _ => BtnStyle::Primary,
+            };
+            // What it does and for whom is part of its id, as in the line of a server.
+            let id = match act {
+                line::Act::AddLink => "home-add".into(),
+                _ => SharedString::from(format!("home-{host:?}-{}", act.key(&text))),
+            };
+            let shown = button(id, act.word(), style);
+            let shown = match act {
+                line::Act::AddLink => shown.icon(IconName::Plus),
+                _ => shown,
+            };
+            shown.on_click(cx.listener(move |shell, _, window, cx| {
+                let desk = shell.launcher.read(cx).desk().clone();
+                match act {
+                    line::Act::AddLink => shell.ask_link(window, cx),
+                    line::Act::GetSetup => cx.open_url(RELEASES),
+                    line::Act::Again => desk.reach_again(host),
+                    line::Act::Update | line::Act::UpdateAgain => desk.update(),
+                    line::Act::StopUpdate => desk.stop_update(),
+                    _ => {}
+                }
+            }))
+        });
+        let acts: Vec<_> = acts.collect();
         nothing_here("empty", text)
             .risen(arrived, size::ARRIVE)
-            .when(offers, |this| {
-                this.child(
-                    button("home-add", "링크로 추가", BtnStyle::Primary)
-                        .icon(IconName::Plus)
-                        .on_click(cx.listener(|shell, _, window, cx| shell.ask_link(window, cx))),
-                )
-            })
+            .children(bar)
+            .children(acts)
             .into_any_element()
     }
 

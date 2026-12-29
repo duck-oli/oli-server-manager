@@ -246,7 +246,7 @@ pub struct Told {
     /// Something of the friend's was turned as the folder followed.
     pub moved: bool,
     /// How often the folder followed.
-    pub looks: usize,
+    pub followed: usize,
     /// Where the games were sent to.
     pub went: Vec<SocketAddr>,
     /// The plans that were fitted.
@@ -595,7 +595,7 @@ impl Hands for Fake {
             self.pass("mine", &call).await?;
         }
         Ok(self.told(|told| {
-            told.looks += usize::from(matches!(change, Change::Follow));
+            told.followed += usize::from(matches!(change, Change::Follow));
             let mut done = Done {
                 waits: told.waits,
                 moved: told.moved,

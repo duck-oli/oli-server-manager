@@ -1678,6 +1678,37 @@ mod tests {
         });
     }
 
+    /// The copy goes with the next change: by then the file itself has to be in the bin.
+    #[test]
+    fn what_can_no_longer_be_taken_back_is_in_the_bin() {
+        for turn in [Turn::Ours, Turn::Runs] {
+            let world = world();
+            for name in ["a", "b"] {
+                world.change(world.put(&format!("{name}.jar"), name, "1"));
+            }
+            let mods = world.game.folder.join("mods");
+            let whole = std::fs::read(mods.join("a.jar")).unwrap();
+            let copies = || {
+                let folder = world.game.state.join(NOTES).join(KEPT);
+                std::fs::read_dir(folder).unwrap().count()
+            };
+            // While a game runs nothing goes until it has ended.
+            world.turn.set(turn);
+            for name in ["a", "b"] {
+                let files = world.change(Change::Look).list.files;
+                let one = files.iter().find(|one| one.name == format!("{name}.jar"));
+                world.change(Change::TakeOut(one.unwrap().at.clone()));
+                assert_eq!(copies(), 1, "only the last can be taken back");
+            }
+            world.turn.set(Turn::Ours);
+            world.change(Change::Follow);
+            let bin = world.temp.path().join("bin");
+            assert_eq!(std::fs::read(bin.join("a.jar")).unwrap(), whole);
+            assert!(bin.join("b.jar").exists());
+            assert!(world.names().is_empty());
+        }
+    }
+
     #[test]
     fn who_has_no_turn_names_and_clears_nothing_that_lies_ready() {
         let mut parts = 0;

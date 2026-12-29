@@ -51,10 +51,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let page = self.launcher.read(cx).page().clone();
-        let servers = self.shown(cx).servers().enumerate();
+        let shown = self.shown(cx);
+        let servers = shown.servers().enumerate();
         let tiles: Vec<Tile> = servers
             .map(|(number, (id, manager, server))| {
-                let (dot, word) = state_of(manager, server);
+                let (dot, word) = state_of(shown.offline, manager, server);
                 Tile {
                     id,
                     name: server.name.clone(),

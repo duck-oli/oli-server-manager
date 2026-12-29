@@ -622,7 +622,7 @@ async fn watch(inner: Arc<Inner>, host: [u8; 32], friend: Friend, stop: Cancella
                 }
             }
         }
-        let now = reach(linked, waited);
+        let now = reach(linked, waited, heard.is_some());
         let there = matches!(now, Reach::There { .. });
         let servers = match &heard {
             Some(heard) if there => heard.servers.iter().map(live).collect(),
@@ -689,13 +689,15 @@ fn key(state: &Path) -> Result<Key> {
 }
 
 /// What is said of a connection. `waited` once the first attempt has had its time,
-/// or has ended.
-fn reach(linked: Linked, waited: bool) -> Reach {
+/// or has ended, and `heard` once there was a first list: until then nothing is known of
+/// the servers.
+fn reach(linked: Linked, waited: bool, heard: bool) -> Reach {
     match linked {
         Linked::Away if !waited => Reach::Connecting,
         Linked::Away => Reach::Away,
         Linked::Refused => Reach::Refused,
         Linked::Outdated { who } => Reach::Outdated(who),
+        Linked::Direct | Linked::Relayed if !heard => Reach::Connecting,
         Linked::Direct => Reach::There { relayed: false },
         Linked::Relayed => Reach::There { relayed: true },
     }
@@ -780,22 +782,30 @@ mod tests {
     }
 
     #[test]
+    fn a_manager_is_connecting_until_its_first_list_has_come() {
+        for linked in [Linked::Direct, Linked::Relayed] {
+            assert_eq!(reach(linked, true, false), Reach::Connecting);
+            assert_ne!(reach(linked, true, true), Reach::Connecting);
+        }
+    }
+
+    #[test]
     fn a_manager_is_connecting_until_the_first_attempt_is_over() {
-        assert_eq!(reach(Linked::Away, false), Reach::Connecting);
-        assert_eq!(reach(Linked::Away, true), Reach::Away);
+        assert_eq!(reach(Linked::Away, false, true), Reach::Connecting);
+        assert_eq!(reach(Linked::Away, true, true), Reach::Away);
         for waited in [false, true] {
-            assert_eq!(reach(Linked::Refused, waited), Reach::Refused);
+            assert_eq!(reach(Linked::Refused, waited, true), Reach::Refused);
             let who = Who::Launcher;
             assert_eq!(
-                reach(Linked::Outdated { who }, waited),
+                reach(Linked::Outdated { who }, waited, true),
                 Reach::Outdated(who)
             );
             assert_eq!(
-                reach(Linked::Direct, waited),
+                reach(Linked::Direct, waited, true),
                 Reach::There { relayed: false }
             );
             assert_eq!(
-                reach(Linked::Relayed, waited),
+                reach(Linked::Relayed, waited, true),
                 Reach::There { relayed: true }
             );
         }

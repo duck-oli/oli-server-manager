@@ -21,11 +21,12 @@ use crate::{
     one::Taken,
     paths::APP_NAME,
     shell::Shell,
-    shown::{Consent, Goto, Id, Login, Shown},
+    shown::{Consent, Goto, Id, Login, Shown, Step},
 };
 
 const TOO_MANY: &str = "서버를 더 추가할 수 없습니다";
 const STAYS: &str = "게임하는 동안 런처가 알림 영역에 남습니다";
+const STAYS_TO_FETCH: &str = "받는 동안 런처가 알림 영역에 남습니다";
 
 /// What the launcher asks of the notification area.
 pub trait Desktop {
@@ -179,6 +180,13 @@ impl Launcher {
         &self.page
     }
 
+    /// Whether a window lies over the page, for which an update waits.
+    pub(crate) fn cover(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.shown.covered, covered) != covered {
+            cx.notify();
+        }
+    }
+
     /// Whether the launcher is at its end.
     pub fn quits(&self) -> bool {
         self.quits
@@ -199,6 +207,7 @@ impl Launcher {
     /// Takes in how it stands now.
     fn follow(&mut self, now: Shown, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.shown, now);
+        self.shown.covered = before.covered;
         let notices = self.shown.notices.clone();
         let followed = self.followed;
         for notice in notices.iter().filter(|one| one.number > followed) {
@@ -284,8 +293,14 @@ impl Launcher {
     }
 
     fn tell_that_it_stays(&mut self) {
-        if self.shown.playing.is_some() && !self.shown.told_tray {
-            self.desktop.notify(STAYS);
+        let step = self.shown.doing.as_ref().map(|doing| doing.step);
+        let why = match (&self.shown.playing, step) {
+            (Some(_), _) => STAYS,
+            (None, Some(Step::Fetching(_))) => STAYS_TO_FETCH,
+            _ => return,
+        };
+        if !self.shown.told_tray {
+            self.desktop.notify(why);
             // Before the desk says so.
             self.shown.told_tray = true;
             self.desk.told_tray();

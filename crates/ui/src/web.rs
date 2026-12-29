@@ -85,6 +85,11 @@ pub struct Chosen(pub WebFile);
 
 impl EventEmitter<Chosen> for Web {}
 
+/// A file is to be picked by hand, as it is in another folder. See [`Web::let_pick`].
+pub struct Pick;
+
+impl EventEmitter<Pick> for Web {}
+
 pub struct Web {
     downloads: Rc<dyn Downloads>,
     address: &'static str,
@@ -93,6 +98,11 @@ pub struct Web {
     watching: Option<Task<()>>,
     /// Ends the watching. Set anew each time the page is opened.
     ending: Option<Task<()>>,
+    /// The app has a way for a file that did not come into the folder.
+    picks: bool,
+    /// The watching ended by itself, and whether anything came in it.
+    ended: bool,
+    came: bool,
     /// While it is asked whether the file whose button was pressed is there.
     choosing: Option<Task<()>>,
     /// What the watching that is under way, or was last, has found.
@@ -129,6 +139,9 @@ impl Web {
             offer,
             watching: None,
             ending: None,
+            picks: false,
+            ended: false,
+            came: false,
             choosing: None,
             found: Vec::new(),
             earlier: Vec::new(),
@@ -139,6 +152,17 @@ impl Web {
         }
     }
 
+    /// Offers [`Pick`] from the moment something is waited for, and says so if nothing came.
+    pub fn let_pick(&mut self) {
+        self.picks = true;
+    }
+
+    fn end(&mut self, cx: &mut Context<Self>) {
+        self.watching = None;
+        self.ended = true;
+        cx.notify();
+    }
+
     /// Watches the downloads folder from now, for half an hour. Asked while it
     /// is watched, only the half hour begins anew: what has come stays new.
     pub fn watch(&mut self, cx: &mut Context<Self>) {
@@ -146,6 +170,8 @@ impl Web {
             let mut told = self.downloads.watch();
             self.earlier = self.offered().cloned().collect();
             self.found = told.borrow_and_update().clone();
+            self.came = !self.found.is_empty();
+            self.ended = false;
             self.watching = Some(cx.spawn(async move |this, cx| {
                 while told.changed().await.is_ok() {
                     let found = told.borrow_and_update().clone();
@@ -155,10 +181,7 @@ impl Web {
                     }
                 }
                 // The folder cannot be watched.
-                let _ = this.update(cx, |this, cx| {
-                    this.watching = None;
-                    cx.notify();
-                });
+                let _ = this.update(cx, |this, cx| this.end(cx));
             }));
         }
         // The watching tells nothing of what an earlier one found.
@@ -166,10 +189,7 @@ impl Web {
         let half_an_hour = cx.background_executor().timer(FOR);
         self.ending = Some(cx.spawn(async move |this, cx| {
             half_an_hour.await;
-            let _ = this.update(cx, |this, cx| {
-                this.watching = None;
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.end(cx));
         }));
         cx.notify();
     }
@@ -178,6 +198,7 @@ impl Web {
     /// seen.
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         self.choosing = None;
+        self.ended = false;
         if self.watching.is_none() && self.found.is_empty() && self.earlier.is_empty() {
             return;
         }
@@ -190,6 +211,7 @@ impl Web {
     }
 
     fn came(&mut self, found: Vec<WebFile>, cx: &mut Context<Self>) {
+        self.came |= !found.is_empty();
         self.found = found;
         // One that is gone, and comes again, is offered again.
         let (found, earlier) = (&self.found, &self.earlier);
@@ -268,6 +290,8 @@ impl Web {
 
     /// These were put in.
     pub fn put_in(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
+        // Also one that was picked: then nothing is missing.
+        self.came |= !files.is_empty();
         self.taken.extend(files.iter().cloned());
         cx.notify();
     }
@@ -377,6 +401,12 @@ impl Render for Web {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let files: Vec<WebFile> = self.offered().cloned().collect();
         let waiting = self.watching.is_some() && files.is_empty();
+        let picks = self.picks && (self.watching.is_some() || self.ended);
+        let missing = picks && self.ended && !self.came && files.is_empty();
+        let pick = picks.then(|| {
+            button("web-pick", "파일 고르기", BtnStyle::Secondary)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(Pick)))
+        });
         let web = cx.entity().downgrade();
         let open = button("web-open", "CurseForge 열기", BtnStyle::Secondary)
             .icon(IconName::Globe)
@@ -400,7 +430,13 @@ impl Render for Web {
                     .text(style::HEADING)
                     .child(line("web-how", "CurseForge는 웹 페이지에서 받습니다")),
             )
-            .child(open)
+            .child(
+                div()
+                    .flex()
+                    .gap(size::CONTROL_GAP)
+                    .child(open)
+                    .children(pick),
+            )
             // Closes as the card of a file that came takes its turn.
             .child(
                 reveal("web-waiting-place", waiting.then_some(()), |(), _, _| {
@@ -414,6 +450,13 @@ impl Render for Web {
                 })
                 .gap(size::CONTENT_GAP),
             );
+        let way = way.child(
+            reveal("web-missing-place", missing.then_some(()), |(), _, _| {
+                let text = line("web-missing", "받은 파일을 찾을 수 없습니다");
+                div().text_color(color::FAIL).child(text)
+            })
+            .gap(size::CONTENT_GAP),
+        );
         let paths = files.iter().map(|file| file.path.clone());
         let came = newcomers("web-came", self.address, paths, window, cx);
         let mut cards = Vec::with_capacity(files.len());
