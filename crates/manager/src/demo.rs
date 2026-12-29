@@ -2471,8 +2471,9 @@ impl Backend for DemoBackend {
         self.start_with(id)
     }
 
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>> {
         self.call(Call::Restart(id.to_string()));
+        self.lock().rights.restart_runs.push(run);
         // As the core: asked about before the server is stopped.
         if let Some(refused) = self.refused_for_rights() {
             return ready(Err(StartError::Other(refused)));
@@ -2940,8 +2941,13 @@ impl Backend for DemoBackend {
         self.prompted(folder, what)
     }
 
-    fn check_backup_folder(&self, _: &str) -> Fut<Result<()>> {
-        let checked = self.refused_for_rights().map_or(Ok(()), Err);
+    fn check_backup_folder(&self, id: &str) -> Fut<Result<()>> {
+        let listed = self.lock().servers.iter().any(|one| one.config.id == id);
+        let checked = match listed {
+            true => self.refused_for_rights().map_or(Ok(()), Err),
+            // As the core: there is no folder of a server that is not there.
+            false => Err(Error::UnknownServer(id.to_string())),
+        };
         past(self.check_gate(), checked)
     }
 

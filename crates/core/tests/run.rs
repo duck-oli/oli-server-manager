@@ -1266,6 +1266,50 @@ async fn restart_waits_for_exit() {
 }
 
 #[tokio::test]
+async fn a_restart_stops_only_the_run_it_was_asked_for() {
+    let world = World::new().await;
+    world.add("a", "");
+    let run = || world.supervisor.state("a").borrow().run;
+    let restarting = async |of| world.supervisor.stop_to_restart("a", of, |_| {}).await;
+    let running = |state: &RunState| matches!(state, RunState::Running { .. });
+
+    world.run("a").await;
+    let first = run();
+    world.supervisor.stop("a").await.unwrap();
+    // Somebody stopped it: it stays off.
+    assert_eq!(restarting(first).await, None);
+
+    world.run("a").await;
+    let second = run();
+    // Another run is there by now: it is left alone.
+    assert_eq!(restarting(first).await, None);
+    assert!(running(&world.now("a")));
+    // Its own run is stopped, and was not started in spite of low memory.
+    assert_eq!(restarting(second).await, Some(false));
+    assert!(world.now("a").is_off());
+
+    world.run("a").await;
+    let third = run();
+    world.supervisor.send("a", "exit 3").unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Crashed { .. }))
+        .await;
+    // One that ended by itself is to be started, one before it is not.
+    assert_eq!(restarting(second).await, None);
+    assert_eq!(restarting(third).await, Some(false));
+    // Off when it was asked for, and off still.
+    assert_eq!(restarting(None).await, Some(false));
+    world.run("a").await;
+    assert_eq!(restarting(None).await, None);
+    assert!(running(&world.now("a")));
+
+    let last = run();
+    world.supervisor.kill("a").unwrap();
+    world.until("a", RunState::is_off).await;
+    assert_eq!(restarting(last).await, None);
+}
+
+#[tokio::test]
 async fn kill_ends_a_server_that_is_starting() {
     let world = World::new().await;
     let dir = world.add("a", "--ready-after 60000");

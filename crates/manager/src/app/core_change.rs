@@ -106,7 +106,7 @@ impl AppModel {
         cx.notify();
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            let done = done.await;
+            let (done, _press) = done.await;
             let ended = this.update(cx, |model, cx| {
                 model.cores.ops.remove(&id);
                 // The list says which core the server has now.

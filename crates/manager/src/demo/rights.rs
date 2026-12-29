@@ -45,6 +45,8 @@ pub(super) struct DemoRights {
     check_held: Option<watch::Sender<bool>>,
     /// Why the automatic backup that failed as this job was to be made.
     pub(super) causes: HashMap<u64, Cause>,
+    /// The run each restart was asked for, oldest first.
+    pub(super) restart_runs: Vec<Option<u64>>,
 }
 
 impl DemoBackend {
@@ -57,6 +59,18 @@ impl DemoBackend {
     /// `folder` is never given.
     pub fn never_give(&self, folder: impl Into<PathBuf>, why: Never) {
         self.lock().rights.never = Some((folder.into(), why));
+    }
+
+    /// Every folder can be written to from now on.
+    pub fn give_every_folder(&self) {
+        let mut inner = self.lock();
+        inner.rights.needed = None;
+        inner.rights.never = None;
+    }
+
+    /// The run each restart was asked for, oldest first.
+    pub fn restart_runs(&self) -> Vec<Option<u64>> {
+        self.lock().rights.restart_runs.clone()
     }
 
     pub fn answer_rights(&self, answer: RightsAnswer) {

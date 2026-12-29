@@ -433,7 +433,7 @@ impl AppModel {
         }
         // Whether it may bring up a prompt goes by when it was pressed, not by
         // when its turn comes.
-        let press = self.press();
+        let press = self.press(cx);
         let queue = self
             .schedules
             .plan_writes
@@ -460,11 +460,13 @@ impl AppModel {
                     let (backend, id) = (backend.clone(), of.clone());
                     let work = move || backend.set_backup_plan(&id, plan.clone(), take_along);
                     let wanted = Wanted::BackupPlan(of.clone());
+                    let press = press.clone();
                     model.with_rights_of(press, wanted, |_, _| true, work, cx)
                 }) else {
                     break;
                 };
-                let set = set.await;
+                // The press of this round is held until its write is taken up.
+                let (set, _) = set.await;
                 let stored = backend.plans(&of).await.ok();
                 let more = this.update(cx, |model, cx| {
                     model.backup_plan_written(&of, set, stored, cx)
@@ -492,6 +494,7 @@ impl AppModel {
         let moved = queue
             .pop_front()
             .is_some_and(|(plan, ..)| plan.dir.is_some());
+        let chosen = moved && set.is_ok();
         if let Err(error) = set
             && !matches!(error, Error::Cancelled)
         {
@@ -517,6 +520,9 @@ impl AppModel {
             confirmed.backup = stored.backup;
         }
         self.refresh_displayed_plans(of);
+        if chosen {
+            self.make_owed_backup(of, cx);
+        }
         // The interval of the backups is a schedule, and the plan is read with
         // them.
         self.load_schedules(of, cx);

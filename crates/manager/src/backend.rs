@@ -442,7 +442,10 @@ pub trait Backend: 'static {
     fn recount(&self, id: &str);
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>>;
+    /// Stops the run `run` of a server, `None` for one that is off, and starts
+    /// it. `Error::Cancelled` if another run is there by then, or that one was
+    /// told to stop by someone else: it is left alone.
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>>;
     /// Writes the user's own yes to the EULA into the server's `eula.txt` and
     /// starts it.
     fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
@@ -1785,10 +1788,10 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
+    fn restart(&self, id: &str, run: Option<u64>) -> Fut<Result<(), StartError>> {
         let (joined, id) = (self.joined.clone(), id.to_string());
         let of = id.clone();
-        self.start_of(&of, async move { joined.restart(&id).await })
+        self.start_of(&of, async move { joined.restart(&id, run).await })
     }
 
     fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
@@ -3526,9 +3529,9 @@ impl Joined {
         }
     }
 
-    /// Stops a server, if it runs, and starts it. No backup is made in between,
-    /// and too little memory that was accepted is accepted again.
-    async fn restart(&self, id: &str) -> Result<(), StartError> {
+    /// Stops the run `run` of a server and starts it. No backup is made in
+    /// between, and too little memory that was accepted is accepted again.
+    async fn restart(&self, id: &str, run: Option<u64>) -> Result<(), StartError> {
         self.until_ready().await;
         self.takes_starts()?;
         // Where what is done on the way takes rights, the server runs on.
@@ -3536,10 +3539,17 @@ impl Joined {
             .contents
             .ask_before_start(&self.backups, id)
             .await?;
-        let ignore_low_memory = self.ends_to_start_again(id);
         let _restarting = Restarting(self, id);
-        self.supervisor.stop(id).await?;
-        self.start_when_free(id, ignore_low_memory).await
+        let stopping = |accepted| self.ended_to_start_again(id, run, accepted);
+        let stopped = self.supervisor.stop_to_restart(id, run, stopping);
+        let Some(ignore_low_memory) = stopped.await else {
+            return Err(Error::Cancelled.into());
+        };
+        match self.start_when_free(id, ignore_low_memory).await {
+            // Another run came up meanwhile: it is left alone.
+            Err(StartError::Other(Error::AlreadyRunning(_))) => Err(Error::Cancelled.into()),
+            started => started,
+        }
     }
 
     /// Notes that the run a server has ends to be started again. Gives whether
@@ -4797,7 +4807,7 @@ mod tests {
                 let gate = backend.hold_starts();
                 let starting = match how {
                     "start" => backend.start("a", false),
-                    _ => backend.restart("a"),
+                    _ => backend.restart("a", None),
                 };
                 match asked {
                     "stop" => gpui_kit::block_on(backend.stop("a")).unwrap(),
@@ -5420,7 +5430,7 @@ mod tests {
             );
         };
         refused(gpui_kit::block_on(backend.start("a", false)));
-        refused(gpui_kit::block_on(backend.restart("a")));
+        refused(gpui_kit::block_on(backend.restart("a", None)));
         refused(gpui_kit::block_on(backend.start_agreeing("a", false)));
         assert!(!dir.join("eula.txt").exists());
         // By a schedule, or after a crash.
@@ -5472,7 +5482,7 @@ mod tests {
             wait();
             let started = match way {
                 0 => gpui_kit::block_on(backend.start("a", false)),
-                1 => gpui_kit::block_on(backend.restart("a")),
+                1 => gpui_kit::block_on(backend.restart("a", None)),
                 2 => runtime.block_on(hands.start("a", hands.stops("a"))),
                 _ => runtime.block_on(hands.start_after_crash("a", 1, hands.stops("a"))),
             };
@@ -5567,7 +5577,7 @@ mod tests {
         gpui_kit::block_on(backing_up).unwrap();
 
         given_up(gpui_kit::block_on(backend.start("a", false)));
-        given_up(gpui_kit::block_on(backend.restart("a")));
+        given_up(gpui_kit::block_on(backend.restart("a", None)));
         given_up(runtime.block_on(Hands::start(&*backend.joined, "a", 0)));
         // It stays after all.
         backend.take_starts(true);
@@ -6392,7 +6402,7 @@ mod tests {
 
         // By the user: there is nothing to start it with.
         states.send_replace(snapshot(RunState::Running { since }, 5));
-        let restarting = runtime.spawn(backend.restart("a"));
+        let restarting = runtime.spawn(backend.restart("a", Some(5)));
         gpui_kit::block_on(async {
             // It finds the server still on, and that is the end of it.
             let started = restarting.await.unwrap();

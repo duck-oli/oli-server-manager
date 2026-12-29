@@ -358,7 +358,7 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<()> {
         let (quiet, quieted) = oneshot::channel();
-        let press = self.press();
+        let press = self.press(cx);
         let Some(pack) = self.packs.servers.get_mut(id) else {
             return quieted;
         };
@@ -378,7 +378,7 @@ impl AppModel {
             if let CanUpdate::No(Error::NeedsRights { folder, what }) = &can {
                 let (folder, what) = (folder.clone(), *what);
                 let Ok(allowed) = this.update(cx, |model, cx| {
-                    if !model.may_ask(press) {
+                    if !model.may_ask(press.seen) {
                         return Task::ready(Err(Error::Cancelled));
                     }
                     let (backend, of) = (model.backend.clone(), id.clone());
@@ -392,7 +392,8 @@ impl AppModel {
                             }
                         }
                     };
-                    model.allowed_then(Wanted::Pack(id.clone()), folder, what, work, cx)
+                    let press = press.clone();
+                    model.allowed_then(press, Wanted::Pack(id.clone()), folder, what, work, cx)
                 }) else {
                     return;
                 };
@@ -432,6 +433,7 @@ impl AppModel {
                     cx.notify();
                 }
             });
+            drop(press);
         });
         if let Some(pack) = self.packs.servers.get_mut(id) {
             pack.looking = Some(looking);
@@ -587,6 +589,8 @@ impl AppModel {
             }) else {
                 return;
             };
+            // Until what came of it is in the model.
+            let mut _held = None;
             let done = match change.clone() {
                 PackChange::Update(to) => {
                     let source = Source::Modrinth {
@@ -602,7 +606,9 @@ impl AppModel {
                     }) else {
                         return;
                     };
-                    done.await.map(Some)
+                    let (done, press) = done.await;
+                    _held = Some(press);
+                    done.map(Some)
                 }
                 PackChange::Undo(undo) => {
                     let done = backend.undo_pack(&id, undo, may_stop).await;

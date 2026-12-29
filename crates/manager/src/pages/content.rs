@@ -42,7 +42,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{AppModel, ContentDemo, Page, WAITS, Wanted},
+    app::{AppModel, ContentDemo, Page, Press, WAITS, Wanted},
     backend::{Fut, Settings},
     messages::{Notice, explain, kind_of},
     pages::{files::pointer_is_back, object, toward},
@@ -620,7 +620,7 @@ impl ContentPage {
             move || backend.change_content(&of, edits.clone())
         });
         cx.spawn_in(window, async move |page, cx| {
-            let made = made.await;
+            let (made, _press) = made.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 match made {
@@ -654,7 +654,7 @@ impl ContentPage {
         server: &str,
         cx: &mut Context<Self>,
         work: impl Fn() -> Fut<mcsm_core::Result<T>> + 'static,
-    ) -> Task<mcsm_core::Result<T>> {
+    ) -> Task<(mcsm_core::Result<T>, Press)> {
         let wanted = Wanted::Content(server.to_string());
         self.model
             .update(cx, |model, cx| model.with_rights(wanted, work, cx))
@@ -750,7 +750,7 @@ impl ContentPage {
             move || backend.take_back_content(&of, change.clone())
         });
         cx.spawn_in(window, async move |page, cx| {
-            let taken = taken.await;
+            let (taken, _press) = taken.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 match taken {

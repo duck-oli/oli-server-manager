@@ -392,6 +392,19 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Stops the run `of` of a server for whoever starts it again, and gives
+    /// whether too little memory was accepted for it. `None`, with nothing
+    /// touched, if there is nothing to start again: see `Slot::stop_to_restart`,
+    /// which also says what `stopping` is told.
+    pub async fn stop_to_restart(
+        &self,
+        id: &str,
+        of: Option<u64>,
+        stopping: impl FnOnce(bool),
+    ) -> Option<bool> {
+        self.slot(id).stop_to_restart(of, stopping).await
+    }
+
     /// Stops a server, if it runs, and starts it. Too little memory that was
     /// accepted for the run before is accepted again.
     pub async fn restart(&self, id: &str) -> Result<(), StartError> {

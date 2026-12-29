@@ -33,11 +33,12 @@ pub use people::PeopleDemo;
 pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
 pub use reach::ReachDemo;
 pub(crate) use reach::Told;
-pub(crate) use rights::{WAITS, Wanted, is_of_rights};
+pub(crate) use rights::{Press, WAITS, Wanted, is_of_rights};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     net::Ipv4Addr,
     path::PathBuf,
@@ -485,6 +486,9 @@ pub struct AppModel {
     retried: HashSet<u64>,
     /// Starts and restarts under way, by server.
     starting: HashMap<String, usize>,
+    /// How often [끄기] was pressed of each server: what waits to be started
+    /// goes by it.
+    stops_pressed: HashMap<String, Rc<Cell<u64>>>,
     /// Overdue stops the user chose to wait for, by when they began.
     waiting: HashMap<String, SystemTime>,
     /// What waits for an answer, each with the number it is answered by.
@@ -604,6 +608,7 @@ impl AppModel {
                 seen: HashSet::new(),
                 retried: HashSet::new(),
                 starting: HashMap::new(),
+                stops_pressed: HashMap::new(),
                 waiting: HashMap::new(),
                 questions: VecDeque::new(),
                 numbered: 0,
@@ -1234,13 +1239,16 @@ impl AppModel {
         }
         tracing::info!(server = %id, "restart asked");
         let (backend, of) = (self.backend.clone(), id.to_string());
-        let restart = move || backend.restart(&of);
+        let run = backend.state(id).borrow().run;
+        let restart = move || backend.restart(&of, run);
         let wanted = Wanted::Restart(id.to_string());
         self.follow_start(id, false, wanted, restart(), restart, cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
         tracing::info!(server = %id, "stop asked");
+        let stops = self.stops_pressed.entry(id.to_string()).or_default();
+        stops.set(stops.get() + 1);
         // Of a start that still looks at the ports there is nothing to stop yet.
         self.end_look(id, cx);
         let stopped = self.backend.stop(id);
@@ -1450,10 +1458,10 @@ impl AppModel {
         let keeps = self.backend.schedules_keep_app();
         let downloads = self.active_downloads().count();
         let mut action = on_close(behavior, running, downloads, told, keeps);
-        // A work of the user that is on its way keeps the app as a download
-        // does, unless the app waits for it anyway: what the close does is done
-        // once it is through.
-        if self.rights_under_way() && !self.held_by_backups() && self.held_by_work().is_none() {
+        // A press that is on its way keeps the app as a download does, also one
+        // the app waits for anyway: what the close does is done once its result
+        // is there.
+        if self.presses_on_their_way() {
             let ends = match action {
                 CloseAction::Quit | CloseAction::StopThenQuit => true,
                 CloseAction::AskCancelDownloads => downloads == 0,
@@ -1510,9 +1518,9 @@ impl AppModel {
         cx.notify();
     }
 
-    /// What the close of the window does, once the works that it waited for
-    /// are through.
-    fn close_again(&mut self, cx: &mut Context<Self>) {
+    /// What the close of the window does, once the presses that it waited for
+    /// are through. `closed_at`: the number among the questions then.
+    fn close_again(&mut self, closed_at: u64, cx: &mut Context<Self>) {
         if self.quitting() {
             return;
         }
@@ -1526,7 +1534,25 @@ impl AppModel {
         let running = self.live().len();
         let keeps = self.backend.schedules_keep_app();
         let awaited: Vec<u64> = self.active_downloads().map(|job| job.id).collect();
-        match on_close(behavior, running, awaited.len(), true, keeps) {
+        let action = on_close(behavior, running, awaited.len(), true, keeps);
+        // What came of a press is kept as a notice: the app stays for it to be
+        // seen, and nothing is stopped or ended under it.
+        let came = self.questions.iter().any(|(number, question)| {
+            let told = matches!(
+                question,
+                Question::Failed { .. } | Question::BackupNeedsRights { .. }
+            );
+            told && *number > closed_at
+        });
+        if came && action != CloseAction::AskCancelDownloads {
+            // Servers that were to be stopped go on: that is seen at once.
+            if !self.desktop.has_tray() || action == CloseAction::StopThenQuit {
+                self.show_window(cx);
+            }
+            cx.notify();
+            return;
+        }
+        match action {
             CloseAction::Quit => {
                 self.intent = Intent::Quit;
                 self.quit(cx);
@@ -1760,7 +1786,7 @@ impl AppModel {
         match self.intent {
             Intent::Run => {}
             Intent::QuitAfterDownloads => {
-                let works = self.rights_under_way();
+                let works = self.presses_on_their_way();
                 if works || self.awaits_downloads() || !self.live().is_empty() {
                     return;
                 }
@@ -2346,9 +2372,9 @@ impl AppModel {
     }
 
     /// Follows a start that the user pressed, which `first` asks for. One that
-    /// takes rights for a folder has Windows asked, and is asked for `again`:
-    /// for a restart only while the run that was pressed for goes on, for a
-    /// start only while the server is off.
+    /// takes rights for a folder has Windows asked, and is asked for `again`,
+    /// unless [끄기] was pressed since: a start only while the server is off
+    /// still, a restart whatever became of its run, which the core sees to.
     fn follow_start(
         &mut self,
         id: &str,
@@ -2359,29 +2385,29 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
-        let press = self.press();
+        // Until Windows is asked the start counts as running, which the close
+        // of the window goes by: the press is waited for from then on.
+        let seen = self.seen();
         let restarts = matches!(wanted, Wanted::Restart(_));
-        let run = self.backend.state(&id).borrow().run;
+        let stops = self.stops_pressed.entry(id.clone()).or_default().clone();
+        let stops_then = stops.get();
         self.count_start(&id, cx);
         cx.spawn(async move |this, cx| {
+            let mut held = None;
             let mut result = first.await;
             if let Err(StartError::Other(Error::NeedsRights { folder, what })) = &result {
                 let (folder, what) = (folder.clone(), *what);
                 let asked = this.update(cx, |model, cx| {
-                    if !model.may_ask(press) {
+                    if !model.may_ask(seen) {
                         return Task::ready(Err(Error::Cancelled));
                     }
+                    let press = model.press_since(seen, cx);
+                    held = Some(press.clone());
                     let (backend, of) = (model.backend.clone(), id.clone());
                     // The other ways a start can fail are not for the common way.
                     let again = move || {
-                        let still = {
-                            let now = backend.state(&of);
-                            let now = now.borrow();
-                            match restarts {
-                                true => now.run == run,
-                                false => now.state.is_off(),
-                            }
-                        };
+                        let still = stops.get() == stops_then
+                            && (restarts || backend.state(&of).borrow().state.is_off());
                         let started = still.then(&again);
                         async move {
                             match started {
@@ -2393,7 +2419,7 @@ impl AppModel {
                             }
                         }
                     };
-                    model.allowed_then(wanted, folder, what, again, cx)
+                    model.allowed_then(press, wanted, folder, what, again, cx)
                 });
                 if let Ok(asked) = asked {
                     result = asked
@@ -2404,6 +2430,7 @@ impl AppModel {
             let _ = this.update(cx, |model, cx| {
                 model.started(&id, ignore_low_memory, result, cx);
             });
+            drop(held);
         })
         .detach();
     }

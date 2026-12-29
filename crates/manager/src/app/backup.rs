@@ -50,6 +50,9 @@ pub(super) struct BackupState {
     asked: HashMap<String, u64>,
     /// The servers of which it was said that they may not be saving.
     not_saving: HashSet<String>,
+    /// The automatic backups that wait for another folder, as theirs is never
+    /// given: per server the cause, and the words that say so.
+    owed: HashMap<String, (Cause, Question)>,
     /// What the start of the app found, until the servers are listed with their
     /// names.
     recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
@@ -255,6 +258,11 @@ impl AppModel {
             if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
                 continue;
             }
+            if job.work == Work::Auto && matches!(**error, Error::NoRights(_)) {
+                let cause = cause.unwrap_or(Cause::OnStop);
+                self.owe_backup(&job.server_id, cause, error, cx);
+                continue;
+            }
             // An automatic one that takes rights is told with the way to give
             // them; one by hand is seen to by the press that asked for it.
             if matches!(**error, Error::NeedsRights { .. }) {
@@ -298,9 +306,8 @@ impl AppModel {
         notices: Vec<Notice>,
         cx: &mut Context<Self>,
     ) {
-        self.questions.retain(
-            |(_, asked)| !matches!(asked, Question::BackupNeedsRights { id: of, .. } if of == id),
-        );
+        self.settle_owed(id);
+        self.drop_backup_notice(id);
         let question = Question::BackupNeedsRights {
             id: id.to_string(),
             cause,
@@ -308,6 +315,50 @@ impl AppModel {
             notices,
         };
         self.tell_question(Notification::BackupFailed, question, cx);
+    }
+
+    fn drop_backup_notice(&mut self, id: &str) {
+        self.questions.retain(
+            |(_, asked)| !matches!(asked, Question::BackupNeedsRights { id: of, .. } if of == id),
+        );
+    }
+
+    /// An automatic backup whose folder is never given, so that there is
+    /// nothing to press for: the words say so, and it is made once another
+    /// folder is chosen and works.
+    fn owe_backup(&mut self, id: &str, cause: Cause, error: &Error, cx: &mut Context<Self>) {
+        self.settle_owed(id);
+        self.drop_backup_notice(id);
+        tracing::warn!(server = %id, kind = kind_of(error), "cannot back up");
+        let question = Question::Failed {
+            title: format!("{} 백업하지 못했습니다", self.quoted(id)),
+            notices: vec![explain(error)],
+        };
+        let owed = (cause, question.clone());
+        self.backups.owed.insert(id.to_string(), owed);
+        self.tell_question(Notification::BackupFailed, question, cx);
+    }
+
+    /// Nothing is owed of the server any more, and the words that said so go.
+    /// Gives the cause of what was.
+    fn settle_owed(&mut self, id: &str) -> Option<Cause> {
+        let (cause, said) = self.backups.owed.remove(id)?;
+        self.questions.retain(|(_, asked)| *asked != said);
+        Some(cause)
+    }
+
+    /// Another folder for the backups of a server was chosen, and works: the
+    /// backup that is owed is made.
+    pub(super) fn make_owed_backup(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        let Some(cause) = self.settle_owed(id) else {
+            return;
+        };
+        // It goes on by itself, and how it fails is told with the other backups.
+        drop(self.backend.back_up_auto(id, cause));
+        cx.notify();
     }
 
     /// The notice of a backup that was not taken up is there again, unless a
@@ -511,13 +562,20 @@ impl AppModel {
         if self.quitting() {
             return;
         }
+        // A second press for the same while this one has no result is nothing.
+        let pressed = (Wanted::BackUp(id.to_string()), note.clone());
+        if !self.is_first_press(&pressed) {
+            return;
+        }
         tracing::info!(server = %id, "backup asked");
         let (backend, of) = (self.backend.clone(), id.to_string());
         let work = move || {
             let (backend, of, note) = (backend.clone(), of.clone(), note.clone());
             async move {
-                // What else is wrong the backup tells itself.
+                // What else is wrong the backup tells itself. Nothing is begun
+                // for a server that is gone.
                 match backend.check_backup_folder(&of).await {
+                    Err(error @ Error::UnknownServer(_)) => Err(error),
                     Err(error) if is_of_rights(&error) => Err(error),
                     _ => backend.back_up(&of, note).await,
                 }
@@ -526,7 +584,9 @@ impl AppModel {
         let made = self.with_rights(Wanted::BackUp(id.to_string()), work, cx);
         let of = id.to_string();
         cx.spawn(async move |this, cx| {
-            let made = match made.await {
+            let (made, _press) = made.await;
+            let _ = this.update(cx, |model, _| model.press_answered(&pressed));
+            let made = match made {
                 Ok(made) => made,
                 // How else it fails is told with the other backups.
                 Err(error) => {
@@ -584,6 +644,7 @@ impl AppModel {
                 let (begun, cause) = (begun.clone(), cause.clone());
                 async move {
                     match backend.check_backup_folder(&of).await {
+                        Err(error @ Error::UnknownServer(_)) => Err(error),
                         Err(error) if is_of_rights(&error) => Err(error),
                         _ => {
                             begun.set(true);
@@ -596,7 +657,8 @@ impl AppModel {
         let made = self.with_rights(Wanted::BackupAgain(id.to_string()), work, cx);
         let of = id.to_string();
         cx.spawn(async move |this, cx| {
-            let Err(error) = made.await else {
+            let (made, _press) = made.await;
+            let Err(error) = made else {
                 return;
             };
             let _ = this.update(cx, |model, cx| match error {
@@ -605,7 +667,7 @@ impl AppModel {
                     model.tell_backup_needs_rights_again(&of, cause, said, cx);
                 }
                 // Never given: there is nothing to press for.
-                Error::NoRights(_) => model.tell_refused_backup(&of, &error, cx),
+                Error::NoRights(_) => model.owe_backup(&of, cause, &error, cx),
                 error if is_of_rights(&error) => {
                     let said = vec![explain(&error)];
                     model.tell_backup_needs_rights_again(&of, cause, said, cx);
