@@ -19,8 +19,8 @@ use gpui_kit::{
 };
 use mcsm_ui::{
     BtnStyle, IconName, Rise as _, SideItem, SideRow, Surface, TabItem, arriving, arriving_in,
-    button, context_menu, dialog, glide, menu_entry, newcomers, popover, reveal, segmented, select,
-    side_list, tabs, toast,
+    button, context_menu, dialog, glide, menu_entry, newcomers, popover, reveal, reveal_drawn,
+    segmented, select, side_list, tabs, toast,
     tokens::{color, motion, size as sizes},
 };
 
@@ -898,4 +898,28 @@ fn the_mark_of_the_list_at_the_side_glides_and_can_be_overtaken(cx: &mut TestApp
     stage.wait(cx, motion::MOVE);
     assert_eq!(stage.painted(cx, color::RAISED), second);
     assert!(!stage.moves(cx));
+}
+
+#[gpui_kit::test]
+fn a_part_that_goes_at_once_runs_on_nowhere_and_opens_from_nothing(cx: &mut TestAppContext) {
+    let shown = Rc::new(Cell::new(true));
+    let stage = open(cx, {
+        let shown = shown.clone();
+        move |_, _| {
+            let part = shown.get().then(|| div().h(px(100.)));
+            div()
+                .flex()
+                .flex_col()
+                .child(reveal_drawn("part", part))
+                .child(div().id("below").test_support().h(px(40.)))
+        }
+    });
+    assert_eq!(stage.top(cx, "below"), px(100.));
+    shown.set(false);
+    assert_eq!(stage.top(cx, "below"), px(0.));
+    assert!(!stage.moves(cx), "nothing is left to be drawn");
+    shown.set(true);
+    assert_eq!(stage.top(cx, "below"), px(0.), "from nothing");
+    stage.wait(cx, motion::ENTER);
+    assert_eq!(stage.top(cx, "below"), px(100.));
 }

@@ -8,7 +8,13 @@
 //! With the animations of Windows off each of them is at its end in the same
 //! frame. None asks for a frame while nothing moves.
 
-use std::{cell::Cell, collections::HashMap, hash::Hash, rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    hash::Hash,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, Element, ElementId, Entity,
@@ -393,7 +399,13 @@ impl<T: Clone + 'static> Reveal<T> {
 impl<T: Clone + 'static> RenderOnce for Reveal<T> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let open = self.shown.is_some();
-        let part = coming_or_going(self.id.clone(), open, window, cx);
+        let part = if open || self.closes {
+            coming_or_going(self.id.clone(), open, window, cx)
+        } else {
+            // Nothing of it is seen going, so there is no way out to run.
+            let at_once = Transition::new(Duration::ZERO);
+            transition((self.id.clone(), "coming"), 0., at_once, window, cx)
+        };
         let kept = window.use_keyed_state((self.id.clone(), "kept"), cx, |_, cx| Kept {
             last: None,
             height: Rc::default(),
