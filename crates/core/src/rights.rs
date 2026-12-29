@@ -21,11 +21,19 @@ mod list;
 mod policy;
 
 use std::ffi::{OsString, c_void};
+use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Security::SE_DACL_PROTECTED;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
+    WRITE_DAC,
+};
 
 use self::grant::{Ask, Stop};
 use self::policy::{Pc, Seen};
@@ -592,6 +600,73 @@ pub fn make_private(folder: &Path) -> Result<()> {
         }
     })?;
     private::check_ours(folder)
+}
+
+/// Holds a folder or file of the app's own that is there already to what
+/// [`make_private`] makes of a new one: no link, and nobody but the user, SYSTEM
+/// and administrators gets into it. Where the user owns it and others are let in,
+/// its rights are set anew; what is in a folder keeps its own.
+///
+/// [`Error::UnsafeFolder`] for a link, and for what others get into and is not the
+/// user's. Nothing for what is not there, and on a drive that keeps no rights.
+pub fn keep_closed(path: &Path) -> Result<()> {
+    let failed = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let open = match open_to_look(path, 0) {
+        Ok(open) => open,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(error)),
+    };
+    let user = private::User::current().map_err(failed)?;
+    if closed(path, &open, &user)? {
+        return Ok(());
+    }
+    // Only what is the user's is changed, through the handle it was seen by.
+    if !private::owned_by_user(open.as_raw_handle()).map_err(failed)? {
+        return Err(Error::UnsafeFolder(path.to_path_buf()));
+    }
+    let open = open_to_look(path, WRITE_DAC).map_err(failed)?;
+    if !closed(path, &open, &user)? {
+        if !private::owned_by_user(open.as_raw_handle()).map_err(failed)? {
+            return Err(Error::UnsafeFolder(path.to_path_buf()));
+        }
+        let new = private::private_to(&user)
+            .and_then(|text| private::Descriptor::parse(&text))
+            .map_err(failed)?;
+        let list = new.dacl().map_err(failed)?;
+        list::write(&open, list, SE_DACL_PROTECTED).map_err(failed)?;
+    }
+    if closed(path, &open, &user)? {
+        Ok(())
+    } else {
+        Err(Error::UnsafeFolder(path.to_path_buf()))
+    }
+}
+
+/// Opens what is at `path`, a link itself, to see and `more`.
+fn open_to_look(path: &Path, more: u32) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | more)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// Whether nobody else gets in. A link is refused at once.
+fn closed(path: &Path, open: &File, user: &private::User) -> Result<bool> {
+    let failed = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    if is_link(&open.metadata().map_err(failed)?) {
+        return Err(Error::UnsafeFolder(path.to_path_buf()));
+    }
+    if !private::keeps_access(open).map_err(failed)? {
+        return Ok(true);
+    }
+    let access = private::Descriptor::of(open).map_err(failed)?;
+    Ok(access.lets_others(0, user))
 }
 
 /// Who the user of this process is, as a security descriptor writes it.
@@ -1236,5 +1311,65 @@ mod tests {
         remove_trial(&folder);
         released.join().unwrap();
         assert!(!folder.exists());
+    }
+
+    /// Lets whom `icacls` names by `who` into `path`.
+    fn let_in(path: &Path, who: &str) {
+        let done = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", who, "/Q"])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    /// The accounts that are not the user, and could not do anything anyway.
+    fn others(access: &str) -> bool {
+        [";;;WD)", ";;;BU)"].iter().any(|who| access.contains(who))
+    }
+
+    #[test]
+    fn what_of_the_users_lets_others_in_is_closed_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("own");
+        make_private(&folder).unwrap();
+        let file = folder.join("file");
+        std::fs::write(&file, "kept").unwrap();
+        // Everyone: all of it. The users of the PC: to read it only.
+        let_in(&folder, "*S-1-1-0:(OI)(CI)F");
+        let_in(&file, "*S-1-5-32-545:R");
+        assert!(others(&access_of(&folder)) && others(&access_of(&file)));
+        keep_closed(&folder).unwrap();
+        keep_closed(&file).unwrap();
+        assert!(is_as_new(&folder), "{}", access_of(&folder));
+        let access = access_of(&file);
+        assert!(!others(&access) && access.contains("D:P"), "{access}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+        // And once it is closed, it stays as it is.
+        keep_closed(&folder).unwrap();
+        keep_closed(&file).unwrap();
+        assert_eq!(access_of(&file), access);
+    }
+
+    #[test]
+    fn a_link_and_what_is_another_accounts_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let_in(&target, "*S-1-1-0:(OI)(CI)F");
+        let before = access_of(&target);
+        let link = temp.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(matches!(keep_closed(&link), Err(Error::UnsafeFolder(_))));
+        assert_eq!(access_of(&target), before);
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let theirs = Path::new(&system).join(r"System32\notepad.exe");
+        assert!(matches!(keep_closed(&theirs), Err(Error::UnsafeFolder(_))));
+        keep_closed(&temp.path().join("nothing")).unwrap();
     }
 }
