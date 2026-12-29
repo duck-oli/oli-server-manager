@@ -262,6 +262,7 @@ fn game_in(root: &Path, name: &str, outside: Arc<dyn Outside>) -> Game {
     let mut manager = [7; 32];
     manager[..4].copy_from_slice(&[0xab, 0xcd, 0x12, 0x34]);
     Game {
+        others: Vec::new(),
         folder: root.join("games").join(name),
         name: name.to_string(),
         manager,

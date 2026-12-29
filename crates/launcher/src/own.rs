@@ -268,6 +268,8 @@ pub enum Why {
     There,
     /// Another file has its name by now.
     Changed,
+    /// What needs it does not do with the version that is there.
+    Clash,
     /// It comes with another, and cannot be used.
     Unfit,
     Room,
@@ -287,7 +289,7 @@ pub struct Done {
     pub out: Vec<String>,
     /// What went for what was put in.
     pub over: Vec<String>,
-    /// The mods that are on still though all are to be off.
+    /// The mods of the friend's that the game would load now.
     pub still_on: Vec<String>,
     pub refused: Vec<(String, Why)>,
     pub undo: Option<Undo>,
@@ -332,6 +334,7 @@ impl Done {
             Why::Damaged => format!("{name}: 파일이 손상되었습니다"),
             Why::There => format!("{name}: 이미 있습니다"),
             Why::Changed => format!("{name}: 다른 파일이 있어 그대로 두었습니다"),
+            Why::Clash => format!("{name}: 다른 버전이 있습니다"),
             Why::Unfit => format!("{name}: 이 서버에 맞는 것이 없습니다"),
             Why::Room => format!("{name}: 디스크 공간이 모자랍니다"),
             Why::Bin => format!("{name}: 휴지통으로 보내지 못했습니다"),
@@ -377,8 +380,8 @@ struct Wish {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Out {
     at: At,
-    /// Only if this one is there, which came for it.
-    only_with: Option<At>,
+    /// Only if all of these are there, which came for it.
+    only_with: Vec<At>,
 }
 
 /// A copy in the folder under a name that nothing is loaded by, and what it becomes.
@@ -718,6 +721,12 @@ fn step() {
         left.set(now.wrapping_sub(1));
         assert_ne!(now, 0, "broken off");
     });
+    #[cfg(test)]
+    tests::OTHERS.with_borrow(|others| {
+        if let Some(others) = others {
+            others();
+        }
+    });
 }
 
 /// Gives the copies that are whole their names, and removes the others. What did not get
@@ -755,8 +764,8 @@ fn follow(
     name_parts(game, notes);
     for Out { at, only_with } in std::mem::take(&mut notes.out) {
         let found = look(game, &laid)?;
-        let is_over = only_with.is_some();
-        if only_with.is_some_and(|new| find(&found, &new).is_none()) {
+        let is_over = !only_with.is_empty();
+        if only_with.iter().any(|one| find(&found, one).is_none()) {
             continue;
         }
         match find(&found, &at) {
@@ -953,6 +962,20 @@ fn copied(
     Ok((part, Stamp::of(&meta)))
 }
 
+/// Whether the server's own file of a mod is of the version `facts` tells of.
+fn is_the_servers(game: &Game, laid: &fit::Laid, facts: &Facts) -> Result<bool> {
+    let folder = folder_of(Place::Mod);
+    let dir = game.folder.join(folder);
+    let there = listing(&dir)?;
+    let mut ours = there
+        .values()
+        .filter(|one| one.is_file() && laid.ours.contains(&key(&format!("{folder}/{}", one.name))));
+    Ok(ours.any(|one| {
+        let its = facts_of(&dir.join(&one.name)).unwrap_or_default();
+        its.id == facts.id && its.version == facts.version && its.version.is_some()
+    }))
+}
+
 /// Readies one file to be put in beside all that is there, and notes it. Those that are
 /// readied are in `coming`.
 fn ready_one(
@@ -990,6 +1013,14 @@ fn ready_one(
     if coming.iter().any(|one| is_it(one) || is_same(one)) {
         return Err(Why::There);
     }
+    // What needs it was chosen for this version and for no other.
+    let by_server = facts.id.as_ref().is_some_and(|id| laid.ids.contains(id));
+    if new.along && place == Place::Mod && by_server {
+        return Err(match is_the_servers(game, &laid, &facts) {
+            Ok(true) => Why::There,
+            _ => Why::Clash,
+        });
+    }
     let mut same = Vec::new();
     for one in found.iter().filter(|one| one.place == place) {
         let mut out = notes.out.iter();
@@ -998,6 +1029,9 @@ fn ready_one(
         }
         let mine = judge(one, wish_of(notes, &found, one), notes, &laid, base);
         if is_it(one) {
+            if new.along && mine.bad.is_some() {
+                return Err(Why::Unfit);
+            }
             // Something needs it, so it is on.
             if new.along && !mine.on {
                 undo.turned.push(mine.at.clone());
@@ -1005,14 +1039,27 @@ fn ready_one(
             }
             return Err(Why::There);
         }
-        if is_same(one) && mine.on {
+        if !is_same(one) || !mine.on {
+            continue;
+        }
+        if !new.along {
             same.push((one, mine));
+        } else if mine.bad.is_none() {
+            // It takes the place of nothing.
+            let its = note_of(one).and_then(|note| note.project.as_ref()?.version.as_ref());
+            let is_version = match (its, version) {
+                (Some(its), Some(version)) => *its == version.id,
+                _ => facts.version.is_some() && facts.version == self::facts(one).version,
+            };
+            return Err(match is_version && mine.doubt.is_none() {
+                true => Why::There,
+                false => Why::Clash,
+            });
         }
     }
     let is_used = same.iter().any(|(_, mine)| mine.bad.is_none());
-    // What only comes along takes the place of nothing, and nobody knows whether this one
-    // can while the game of the server is not known.
-    if is_used && (new.along || base.is_none()) {
+    // Nobody knows whether this one can while the game of the server is not known.
+    if is_used && base.is_none() {
         return Err(Why::There);
     }
 
@@ -1062,17 +1109,15 @@ fn ready_one(
         stamp,
     };
     let mine = judge(&one, None, notes, &laid, base);
-    match mine.bad {
-        Some(Bad::Server) if new.along => return Err(Why::There),
-        Some(_) if new.along => return Err(Why::Unfit),
-        _ => {}
+    if new.along && mine.bad.is_some() {
+        return Err(Why::Unfit);
     }
     if mine.bad.is_none() && !matches!(mine.doubt, Some(Doubt::Game(_))) {
         for (old, its) in same {
             let gone = keep(game, notes, old, its).map_err(|_| Why::Other)?;
             notes.out.push(Out {
                 at: gone.at.clone(),
-                only_with: Some(one.at()),
+                only_with: vec![one.at()],
             });
             undo.gone.push(gone);
         }
@@ -1118,7 +1163,7 @@ fn drop_others(game: &Game, undo: &Undo) {
 }
 
 /// Readies what went to come back, under its name if that is free.
-fn ready_back(game: &Game, notes: &mut Notes, gone: &Gone) -> Result<()> {
+fn ready_back(game: &Game, notes: &mut Notes, gone: &Gone) -> Result<At> {
     let Gone { at, on, .. } = gone;
     let there = listing(&game.folder.join(folder_of(at.place)))?;
     let taken = |name: &str| there.contains_key(&key(name));
@@ -1128,39 +1173,46 @@ fn ready_back(game: &Game, notes: &mut Notes, gone: &Gone) -> Result<()> {
     }
     let sha512 = sha512_of(&gone.kept).map_err(failed(&gone.kept))?;
     let (_, stamp) = copied(game, notes, &gone.kept, &sha512, at.place)?;
-    // It comes back off, and is turned on by what is noted.
     let back = At {
-        off: true,
+        off: !on,
         stamp,
         ..at.clone()
     };
     if let Some(part) = notes.parts.last_mut() {
         part.to = Some(back.clone());
     }
-    notes.wish(back, *on);
+    if !on {
+        notes.wish(back.clone(), false);
+    }
     let note = gone.note.clone();
     notes.files.extend(note.map(|note| Note { stamp, ..note }));
-    Ok(())
+    Ok(back)
 }
 
-/// Notes that all of it is taken back, or tells why not.
-fn ready_undo(game: &Game, notes: &mut Notes, back: &Undo) -> Result<(), (String, Why)> {
+/// Notes that all of it is taken back, and tells what is to come back for that, or why
+/// not.
+fn ready_undo(game: &Game, notes: &mut Notes, back: &Undo) -> Result<Vec<At>, (String, Why)> {
     let other = |name: &str| (name.to_string(), Why::Other);
     let look = || look(game, &fit::laid(game)?);
+    let (mut only_with, mut restored) = (Vec::new(), Vec::new());
     for gone in &back.gone {
         // Of what is there still, as a game had it, only the going is taken back.
         let waited = notes.out.len();
         notes.out.retain(|out| out.at != gone.at);
-        if notes.out.len() == waited && ready_back(game, notes, gone).is_err() {
-            return Err(other(&gone.at.name));
+        if notes.out.len() < waited {
+            only_with.push(gone.at.clone());
+            continue;
         }
+        let at = ready_back(game, notes, gone).map_err(|_| other(&gone.at.name))?;
+        only_with.push(at.clone());
+        restored.push(at);
     }
     let found = look().map_err(|_| other(""))?;
     for at in &back.added {
         match find(&found, at) {
             Some(one) => notes.out.push(Out {
                 at: one.at(),
-                only_with: None,
+                only_with: only_with.clone(),
             }),
             None if is_another(&found, at) => return Err((at.name.clone(), Why::Changed)),
             None => {}
@@ -1171,23 +1223,37 @@ fn ready_undo(game: &Game, notes: &mut Notes, back: &Undo) -> Result<(), (String
             notes.wish(one.at(), false);
         }
     }
-    Ok(())
+    Ok(restored)
 }
 
-/// Does what is asked for and has the folder follow, if `can_follow`: by who has the turn
-/// of the folder, while no game runs from it. Waits for the disk.
+/// Who works in the folder of a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// Somebody else.
+    Others,
+    /// Who changes it, but a game runs from it.
+    Runs,
+    /// Who changes it, and nobody else.
+    Ours,
+}
+
+/// Does what is asked for and has the folder follow, if the turn is `Ours`. Waits for the
+/// disk.
 pub fn change(
     game: &Game,
     base: Option<&Base>,
     pack: Option<&Pack>,
     change: Change,
-    can_follow: bool,
+    turn: Turn,
     to_bin: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<Done> {
+    let can_follow = turn == Turn::Ours;
+    let has_turn = turn != Turn::Others;
     let _one = lock(&WRITING);
+    fit::is_its_own(game)?;
     let mut notes = read_notes(game);
     // What broke off is gone on with before anything else is begun.
-    if can_follow && !notes.parts.is_empty() {
+    if has_turn && !notes.parts.is_empty() {
         name_parts(game, &mut notes);
         write_notes(game, &notes)?;
     }
@@ -1196,6 +1262,7 @@ pub fn change(
     let mut undo = Undo::default();
     let mut coming = Vec::new();
     let mut along = Vec::new();
+    let mut restored = Vec::new();
     let mut is_group = false;
     let replaces = matches!(change, Change::Put(..) | Change::TakeOut(_));
     let look = || look(game, &fit::laid(game)?);
@@ -1259,7 +1326,7 @@ pub fn change(
                     notes.out.retain(|out| out.at != gone.at);
                     notes.out.push(Out {
                         at: gone.at.clone(),
-                        only_with: None,
+                        only_with: Vec::new(),
                     });
                     undo.gone.push(gone);
                 }
@@ -1267,8 +1334,9 @@ pub fn change(
                 None => {}
             }
         }
-        Change::Back(back) => {
-            if let Err(refused) = ready_undo(game, &mut notes, &back) {
+        Change::Back(back) => match ready_undo(game, &mut notes, &back) {
+            Ok(all) => restored = all,
+            Err(refused) => {
                 done.refused.push(refused);
                 notes = Notes {
                     parts: notes.parts,
@@ -1278,27 +1346,35 @@ pub fn change(
                     part.to = None;
                 }
             }
-        }
+        },
     }
     // Before anything of it is done, so that it goes on after an end in the middle.
     if notes != before {
         write_notes(game, &notes)?;
     }
     let noted = notes.clone();
-    let unnamed = name_parts(game, &mut notes);
+    // Whoever has the turn may be at one of them.
+    let unnamed = match has_turn {
+        true => name_parts(game, &mut notes),
+        false => Vec::new(),
+    };
     let mut coming: Vec<(Found, bool)> = coming.into_iter().zip(along).collect();
     if !unnamed.is_empty() {
         coming.retain(|(one, _)| !unnamed.contains(&one.name));
+        // Not a part of it either.
+        let mut not = std::mem::take(&mut restored);
+        if !not.is_empty() {
+            // The file of now stays.
+            notes = before.clone();
+        }
         if is_group {
-            // Not a part of it either.
-            for (one, _) in coming.drain(..) {
-                let dir = game.folder.join(folder_of(one.place));
-                let there = look()?;
-                if find(&there, &one.at()).is_some() {
-                    let _ = std::fs::remove_file(dir.join(&one.name));
-                }
-            }
+            not.extend(coming.drain(..).map(|(one, _)| one.at()));
             undo = Undo::default();
+        }
+        for at in not {
+            if let Some(one) = find(&look()?, &at) {
+                let _ = std::fs::remove_file(&one.path);
+            }
         }
         undo.added.retain(|at| !unnamed.contains(&at.name));
         done.refused
@@ -1333,13 +1409,10 @@ pub fn change(
     if !coming.is_empty() {
         done.over = undo.gone.iter().map(|gone| gone.title.clone()).collect();
     }
-    if notes.all_off.contains(&Place::Mod) {
-        let found = look()?;
-        let on = found
-            .iter()
-            .filter(|one| one.place == Place::Mod && one.is_on);
-        done.still_on = on.map(|one| one.name.clone()).collect();
-    }
+    let found = look()?;
+    let on = found.iter();
+    let on = on.filter(|one| one.place == Place::Mod && one.is_on);
+    done.still_on = on.map(|one| one.name.clone()).collect();
     if replaces && undo != Undo::default() {
         drop_others(game, &undo);
         done.undo = Some(undo);
@@ -1350,7 +1423,7 @@ pub fn change(
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         io::Write as _,
         panic::{AssertUnwindSafe, catch_unwind},
     };
@@ -1368,6 +1441,8 @@ mod tests {
     thread_local! {
         /// How many steps are done before it breaks off.
         pub(super) static STEPS: Cell<usize> = const { Cell::new(usize::MAX) };
+        /// What is done by others at each step.
+        pub(super) static OTHERS: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     }
 
     struct Nobody;
@@ -1404,6 +1479,7 @@ mod tests {
     struct World {
         temp: tempfile::TempDir,
         game: Game,
+        turn: Cell<Turn>,
     }
 
     fn world() -> World {
@@ -1412,7 +1488,11 @@ mod tests {
         paths.make().unwrap();
         std::fs::create_dir(temp.path().join("bin")).unwrap();
         let game = Game::of(&paths, &[1; 32], "lab", Arc::new(Nobody)).unwrap();
-        World { temp, game }
+        World {
+            temp,
+            game,
+            turn: Cell::new(Turn::Ours),
+        }
     }
 
     impl World {
@@ -1423,7 +1503,15 @@ mod tests {
                 let to = bin.join(file.file_name().unwrap());
                 Ok(std::fs::rename(file, &to).map_err(failed(&to))?)
             };
-            change(&self.game, Some(&base), None, asked, true, &to_bin).unwrap()
+            change(
+                &self.game,
+                Some(&base),
+                None,
+                asked,
+                self.turn.get(),
+                &to_bin,
+            )
+            .unwrap()
         }
 
         /// Whether it came to its end within so many steps.
@@ -1461,7 +1549,7 @@ mod tests {
     }
 
     /// Runs `check` with a world for each step it can break off at, until it does not.
-    fn at_each_step(check: impl Fn(&World, usize) -> bool) {
+    fn at_each_step(mut check: impl FnMut(&World, usize) -> bool) {
         for steps in 0..100 {
             if check(&world(), steps) {
                 assert!(steps > 2, "it has steps");
@@ -1515,6 +1603,52 @@ mod tests {
             );
             done.is_some()
         });
+    }
+
+    #[test]
+    fn who_has_no_turn_names_and_clears_nothing_that_lies_ready() {
+        let mut parts = 0;
+        at_each_step(|world, steps| {
+            world.change(world.put("old.jar", "map", "1"));
+            let done = world.breaks(world.put("new.jar", "map", "2"), steps);
+            let before = world.names();
+            parts += usize::from(before.iter().any(|name| name.ends_with(".part")));
+            world.turn.set(Turn::Others);
+            for asked in [Change::Look, Change::All(Place::Mod, false)] {
+                world.change(asked);
+                assert_eq!(world.names(), before, "{steps}");
+            }
+            done.is_some()
+        });
+        assert!(parts > 0, "something lay ready");
+    }
+
+    #[test]
+    fn the_file_of_now_stays_if_the_old_one_does_not_get_its_name() {
+        let world = world();
+        world.change(world.put("old.jar", "map", "1"));
+        // Two went for it.
+        let mods = world.game.folder.join("mods");
+        std::fs::copy(mods.join("old.jar"), mods.join("also.jar")).unwrap();
+        let done = world.change(world.put("new.jar", "map", "2"));
+        assert_eq!(world.names(), ["new.jar"]);
+        // As it is about to be named, another file has its name.
+        OTHERS.set(Some(Box::new(move || {
+            let entries = std::fs::read_dir(&mods).unwrap().flatten();
+            let names = entries.map(|one| one.file_name().into_string().unwrap());
+            if names.filter(|name| name.ends_with(".part")).count() == 2 {
+                for name in ["old.jar", "old.jar.disabled"] {
+                    std::fs::write(mods.join(name), "another").unwrap();
+                }
+            }
+        })));
+        let done = world.change(Change::Back(done.undo.unwrap()));
+        OTHERS.set(None);
+        assert_eq!(done.refused.len(), 1, "{:?}", done.refused);
+        assert!(world.names().contains(&"new.jar".to_string()));
+        assert!(!world.temp.path().join("bin/new.jar").exists());
+        let is_also = |name: &String| name.starts_with("also");
+        assert!(!world.names().iter().any(is_also), "all or nothing");
     }
 
     #[test]

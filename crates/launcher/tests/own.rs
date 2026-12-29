@@ -25,7 +25,7 @@ use mcsm_core::{
 use mcsm_launcher::{
     Result,
     fit::{Game, Job, OnBytes, Outside, fit, plan},
-    own::{At, Bad, Change, Done, Doubt, New, Why, change},
+    own::{At, Bad, Change, Done, Doubt, New, Turn, Why, change},
     paths::Paths,
     shown::Base,
 };
@@ -165,15 +165,11 @@ impl World {
                 CoreError::NoRecycleBin { name }.into()
             })
         };
-        let can_follow = !self.busy.load(Ordering::SeqCst);
-        change(
-            &self.game,
-            base,
-            Some(&self.pack),
-            asked,
-            can_follow,
-            &to_bin,
-        )
+        let turn = match self.busy.load(Ordering::SeqCst) {
+            true => Turn::Runs,
+            false => Turn::Ours,
+        };
+        change(&self.game, base, Some(&self.pack), asked, turn, &to_bin)
     }
 
     fn put(&self, name: &str, bytes: &[u8]) -> Done {
@@ -610,7 +606,7 @@ fn the_notes_of_another_game_and_a_link_change_nothing() {
     let mut other = Game::of(&world.paths, &host, "lab", world.game.outside.clone()).unwrap();
     other.folder = world.temp.path().join("other");
     let to_bin = |_: &Path| Ok(());
-    let done = change(&other, None, None, Change::Look, true, &to_bin).unwrap();
+    let done = change(&other, None, None, Change::Look, Turn::Ours, &to_bin).unwrap();
     assert!(done.list.all_off.is_empty());
 
     // What comes is no way out of the folder.
@@ -670,16 +666,147 @@ fn what_does_not_fit_or_only_comes_along_takes_the_place_of_nothing() {
     assert_eq!((done.put[0].on, done.over.len()), (false, 0));
     let there = ["map-3.jar.disabled", "map-s.jar.disabled", "map.jar"];
     assert_eq!(world.names("mods"), there);
-    // Needed by another, which does with the one that is there.
+    // Needed by another, which does not do with the one that is there.
     let (app, map) = (fabric("app", "1"), fabric("map", "4"));
     let files = vec![
         known(&world, "app", &app, false),
         known(&world, "map-4", &map, true),
     ];
     let done = world.change(Change::Put(Place::Mod, files));
-    assert_eq!((done.put.len(), done.along.len()), (1, 0));
+    assert_eq!(done.said().unwrap(), "map-4.jar: 다른 버전이 있습니다");
     assert!(world.names("bin").is_empty());
-    assert!(!world.names("mods").contains(&"map-4.jar".to_string()));
+    assert_eq!(world.names("mods"), there);
+}
+
+#[test]
+fn what_comes_along_replaces_nothing_that_is_held_off() {
+    let world = world();
+    let quilt = r#"{"schema_version":1,"quilt_loader":{"group":"a","id":"lib","version":"1"}}"#;
+    world.put("lib.jar", &zipped(&[("quilt.mod.json", quilt)]));
+    assert_eq!(world.names("mods"), ["lib.jar.disabled"], "it is Quilt's");
+    let (app, lib) = (fabric("app", "1"), fabric("lib", "2"));
+    let files = vec![
+        known(&world, "app", &app, false),
+        known(&world, "lib-2", &lib, true),
+    ];
+    let done = world.change(Change::Put(Place::Mod, files));
+    assert_eq!(done.along.len(), 1, "{:?}", done.refused);
+    assert!(world.names("bin").is_empty());
+    let there = ["app.jar", "lib-2.jar", "lib.jar.disabled"];
+    assert_eq!(world.names("mods"), there);
+}
+
+#[tokio::test]
+async fn another_version_of_what_is_needed_does_not_do() {
+    let app = fabric("app", "1");
+    let need = |world: &World, number: &str| {
+        // Never the very bytes.
+        let says = format!(r#"{{"schemaVersion":1,"id":"lib","version":"{number}"}}"#);
+        let lib = zipped(&[("fabric.mod.json", &says), ("new", "")]);
+        let files = vec![
+            known(world, "app", &app, false),
+            known(world, "lib-n", &lib, true),
+        ];
+        world.change(Change::Put(Place::Mod, files))
+    };
+    // Whether it is the friend's or the server's.
+    for of_server in [false, true] {
+        for (number, does) in [("1", true), ("2", false)] {
+            let mut world = world();
+            let lib = fabric("lib", "1");
+            match of_server {
+                true => world.server_has(&[("lib.jar", lib)]).await,
+                false => _ = world.put("lib.jar", &lib),
+            }
+            let done = need(&world, number);
+            let there: &[&str] = match does {
+                true => &["app.jar", "lib.jar"],
+                false => &["lib.jar"],
+            };
+            assert_eq!(world.names("mods"), there, "{of_server} {number}");
+            assert_eq!(done.refused.is_empty(), does);
+        }
+    }
+}
+
+/// While the files come the folder becomes a link.
+struct Swaps {
+    bytes: Vec<u8>,
+    folder: PathBuf,
+    to: PathBuf,
+}
+
+#[async_trait]
+impl Outside for Swaps {
+    async fn sent_by_manager(
+        &self,
+        _: [u8; 64],
+        _: u64,
+    ) -> mcsm_core::Result<Box<dyn AsyncRead + Send + Unpin>> {
+        fs::remove_dir(&self.folder).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&self.folder, &self.to])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        Ok(Box::new(Cursor::new(self.bytes.clone())))
+    }
+
+    async fn download(
+        &self,
+        _: &Artifact,
+        _: &Path,
+        _: OnBytes<'_>,
+        _: &CancellationToken,
+    ) -> mcsm_core::Result<()> {
+        Err(CoreError::Offline)
+    }
+
+    fn runs(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn free(&self, _: &Path) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_becomes_minecraft_while_files_come_is_not_changed() {
+    let mut world = world();
+    let bytes = fabric("map", "1");
+    let minecraft = world.temp.path().join("minecraft");
+    fs::create_dir_all(minecraft.join("game")).unwrap();
+    // Its folder is right in another, which the link takes the place of.
+    let above = world.temp.path().join("above");
+    fs::create_dir(&above).unwrap();
+    world.game.folder = above.join("game");
+    world.game.minecraft = Some(minecraft.clone());
+    world.game.outside = Arc::new(Swaps {
+        bytes: bytes.clone(),
+        folder: above,
+        to: minecraft.clone(),
+    });
+    world.pack.files = vec![File {
+        place: Place::Mod,
+        name: "map.jar".into(),
+        title: "map".into(),
+        number: None,
+        size: bytes.len() as u64,
+        sha512: sha2::Sha512::digest(&bytes).into(),
+        must: true,
+        from: Source::Host,
+    }];
+    let job = Job {
+        on: Arc::new(|_, _| {}),
+        cancel: CancellationToken::new(),
+    };
+    let to_do = plan(&world.game, &world.pack).await.unwrap();
+    let fitted = fit(&world.game, &world.pack, to_do, &job).await;
+    let there = fs::read_dir(minecraft.join("game")).unwrap().count();
+    assert_eq!(there, 0, "it is only read");
+    assert!(matches!(fitted, Err(mcsm_launcher::Error::FolderTaken)));
 }
 
 #[test]

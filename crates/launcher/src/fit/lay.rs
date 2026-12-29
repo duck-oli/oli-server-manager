@@ -452,6 +452,8 @@ pub(super) fn lay(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let root = &game.folder;
+    // The files can have been long in coming.
+    super::is_its_own(game)?;
     make(root)?;
     let store = &game.store;
     // The mods of a pack that was read go the way of those of the list.
@@ -557,6 +559,7 @@ pub(super) fn lay(
     if !changes && inside.is_empty() && downloads.is_empty() && !settings {
         return record::write(game, next, None);
     }
+    super::is_its_own(game)?;
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled.into());
     }

@@ -12,7 +12,7 @@ use mcsm_launcher::{
     backend::{Backend, Reach, Real as Managers},
     desk::Moved,
     game::Home,
-    hands::{Hands, Real, Site, overlap},
+    hands::{Hands, Real, Site, minecraft_in, overlap},
     loaders::Web,
     paths::Paths,
     play::Play,
@@ -418,5 +418,62 @@ async fn what_is_put_in_waits_for_the_turn_of_the_folder() {
     let waits = timeout(std::time::Duration::from_secs(1), &mut back).await;
     assert!(waits.is_err() && folder.join("mods/odd.jar").exists());
     drop(turn);
+    world.managers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minecraft_is_known_before_it_is_there() {
+    let mut world = world().await;
+    let settings = world.temp.path().join("settings");
+    fs::create_dir(&settings).unwrap();
+    world.hands.minecraft = minecraft_in(Some(settings.clone()));
+    // The official launcher comes after this one has begun.
+    let folder = settings.join(".minecraft").join("empty");
+    fs::create_dir_all(&folder).unwrap();
+    assert_eq!(world.hands.can_hold(&folder).await, Moved::Closed);
+    assert_eq!(minecraft_in(Some("relative".into())), None);
+    world.managers.close().await;
+}
+
+/// Who waits for the turn of a folder looks at it again once it is theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_became_minecraft_while_the_turn_was_waited_for_is_left_alone() {
+    use mcsm_launcher::{Error, fit, own::Change};
+    let mut world = world().await;
+    let minecraft = world.temp.path().join("minecraft");
+    fs::create_dir_all(minecraft.join("game/mods")).unwrap();
+    fs::write(minecraft.join("game/mods/a.jar"), "theirs").unwrap();
+    world.hands.minecraft = Some(minecraft.clone());
+    let above = world.temp.path().join("above");
+    fs::create_dir(&above).unwrap();
+    let site = world.site(Some(above.join("game")));
+    let pack = Pack {
+        list: 1,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: Vec::new(),
+        left_out: 0,
+        left_out_needed: false,
+    };
+    let turn = fit::turn(&above.join("game")).await;
+    let all = async {
+        tokio::join!(
+            world.hands.mine(&site, None, None, Change::Follow),
+            world.hands.plan(&site, &pack),
+            world.hands.to_bin(&site),
+        )
+    };
+    tokio::pin!(all);
+    let waits = timeout(std::time::Duration::from_secs(1), &mut all).await;
+    assert!(waits.is_err());
+    fs::remove_dir(&above).unwrap();
+    junction(&above, &minecraft);
+    drop(turn);
+    let (mine, plan, to_bin) = all.await;
+    assert!(minecraft.join("game/mods/a.jar").exists());
+    assert!(matches!(mine.map(drop), Err(Error::FolderTaken)));
+    assert!(matches!(plan.map(drop), Err(Error::FolderTaken)));
+    assert!(matches!(to_bin, Err(Error::FolderTaken)));
     world.managers.close().await;
 }

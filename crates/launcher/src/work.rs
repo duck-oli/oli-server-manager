@@ -179,6 +179,8 @@ struct Then {
     plays: bool,
     /// What the friend has agreed to, by [받고 플레이].
     agreed: Option<Consent>,
+    /// Only without the mods of the friend's.
+    without: bool,
 }
 
 /// Why work came to its end without a game.
@@ -597,18 +599,22 @@ impl Inner {
         if let Ok(names) = &still_on
             && let Some(name) = names.first()
         {
-            // As it was, with the way to try it again.
-            self.tell(format!("{name}: 끄지 못했습니다"));
-            let _ = self.change_mine(id, Change::All(Place::Mod, true)).await;
-            return;
+            return self.is_on_still(id, name).await;
         }
         if still_on.is_ok() {
             self.begin(Then {
                 id: id.clone(),
                 plays: true,
                 agreed: None,
+                without: true,
             });
         }
+    }
+
+    /// A mod could not be turned off: all is as it was, with the way to try it again.
+    async fn is_on_still(self: &Arc<Self>, id: &Id, name: &str) {
+        self.tell(format!("{name}: 끄지 못했습니다"));
+        let _ = self.change_mine(id, Change::All(Place::Mod, true)).await;
     }
 
     /// What is known of a server from the last time.
@@ -1008,7 +1014,9 @@ impl Inner {
         number: u64,
         cancel: &CancellationToken,
     ) -> Result<Option<Done>, Stop> {
-        let Then { id, plays, agreed } = then;
+        let Then {
+            id, plays, agreed, ..
+        } = then;
         let (link, card, pack) = listed;
         let plan = or_stop(cancel, self.hands.plan(site, pack)).await?;
         let plan = plan.map_err(|error| why(&error, Bytes::default()))?;
@@ -1094,7 +1102,7 @@ impl Inner {
             if *plays && now.state == Runs::On {
                 self.fetched(number, id, fetches)?;
                 let set = (set, dressed);
-                return self.play(id, site, listed, set, number, cancel).await;
+                return self.play(then, site, listed, set, number, cancel).await;
             }
         }
         self.fetched(number, id, fetches)?;
@@ -1104,13 +1112,14 @@ impl Inner {
     /// Starts a game that is ready. The way to the server is chosen only now.
     async fn play(
         self: &Arc<Self>,
-        id: &Id,
+        then: &Then,
         site: &Site,
         listed: &Listed,
         (set, dressed): (hands::Set, ServerCard),
         number: u64,
         cancel: &CancellationToken,
     ) -> Result<Option<Done>, Stop> {
+        let id = &then.id;
         self.step(number, Step::Preparing);
         // From here until the game runs nobody changes what it reads.
         let folder = self.hands.folder(site);
@@ -1139,6 +1148,16 @@ impl Inner {
             Some(last) if last.state != Runs::On => return Ok(Some(Done::Fetched)),
             Some(last) if last.address == now.address => {}
             _ => return Ok(None),
+        }
+        // One can have come, or been turned on, since they were turned off.
+        if then.without {
+            let looked = self.change_mine(id, Change::Look).await;
+            let looked = looked.map_err(|error| why(&error, Bytes::default()))?;
+            if let Some(name) = looked.still_on.first() {
+                drop(turn);
+                self.is_on_still(id, name).await;
+                return Err(Stop::Failed(Failed::Crash));
+            }
         }
         if !self.starts(number, way.door.is_some()) {
             return Err(Stop::Cancelled);
@@ -1801,11 +1820,13 @@ impl Desk for Work {
                 id: id.clone(),
                 plays: !early,
                 agreed: agreed.cloned(),
+                without: false,
             }),
             _ => self.0.begin(Then {
                 id: id.clone(),
                 plays: true,
                 agreed: None,
+                without: false,
             }),
         }
     }
@@ -2170,6 +2191,7 @@ impl Work {
                 id: id.clone(),
                 plays: true,
                 agreed: None,
+                without: false,
             }),
             _ => {
                 inner.change(|shown| {

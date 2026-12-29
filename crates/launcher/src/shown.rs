@@ -360,7 +360,7 @@ impl Shown {
 }
 
 impl Of {
-    /// The projects that the game starts with, for what needs them. Another version takes
+    /// The projects that the game surely starts with, for what needs them. Another version takes
     /// the place of none of them.
     pub fn used(&self, place: Place) -> HashMap<String, There> {
         let there = |version: Option<&String>| There {
@@ -378,7 +378,8 @@ impl Of {
         let mine = self
             .mine
             .of(place)
-            .filter(|one| one.on && one.bad.is_none());
+            .filter(|one| one.on && one.bad.is_none() && one.doubt.is_none())
+            .filter(|_| !self.mine.is_all_off(place));
         let mine = mine.filter_map(|one| {
             let project = one.project.as_ref()?;
             Some((project.id.clone(), there(project.version.as_ref())))

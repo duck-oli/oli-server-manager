@@ -2195,7 +2195,7 @@ async fn a_folder_that_is_anothers_is_told_by_the_line() {
 
 #[tokio::test(start_paused = true)]
 async fn what_is_off_or_cannot_be_used_does_for_nothing_that_needs_it() {
-    use mcsm_launcher::own::{Bad, Project};
+    use mcsm_launcher::own::{Bad, Doubt, Project};
     let of = |name: &str, on, bad| {
         let project = Project {
             id: name.into(),
@@ -2211,10 +2211,44 @@ async fn what_is_off_or_cannot_be_used_does_for_nothing_that_needs_it() {
             of("on", true, None),
             of("off", false, None),
             of("bad", true, Some(Bad::ServerOnly)),
+            {
+                let mut warned = of("warned", true, None);
+                warned.doubt = Some(Doubt::Game("1.20".into()));
+                warned
+            },
         ];
     })
     .await;
     let used = world.now().of[&id("lab")].used(Place::Mod);
     assert_eq!(used.keys().collect::<Vec<_>>(), ["on"]);
     assert_eq!(used["on"].version.as_deref(), Some("1"));
+    world.work.turn_all(&id("lab"), Place::Mod, false);
+    world.rest().await;
+    let used = world.now().of[&id("lab")].used(Place::Mod);
+    assert!(used.is_empty(), "all of it is off");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mod_that_is_on_again_before_the_start_stops_it() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+    })
+    .await;
+    world.plays("lab").await;
+    world.ends(Ended::Failed { report: None }).await;
+    // The last thing before the start.
+    world.fake.hold("way");
+    world.fake.took();
+    world.work.act(&id("lab"), &Act::PlayWithout);
+    world.called("way lab").await;
+    world.fake.told(|told| told.held = Some("a.jar".into()));
+    world.fake.let_on();
+    world.rest().await;
+    assert!(!world.fake.took().contains(&"go oli_friend".to_string()));
+    assert_eq!(world.notices().pop().unwrap(), "a.jar: 끄지 못했습니다");
+    let shown = world.now();
+    assert!(shown.of[&id("lab")].mine.all_off.is_empty(), "as it was");
+    assert_eq!(shown.doing, None);
+    assert_eq!(world.line("lab").acts.first(), Some(&Act::PlayWithout));
 }

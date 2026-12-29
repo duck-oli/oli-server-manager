@@ -280,3 +280,32 @@ async fn what_a_shader_needs_is_not_looked_for_among_shaders() {
     let chosen = world.choose_as(Place::Shader, Vec::new()).await;
     assert_eq!(ids(chosen), ["vmap0001"]);
 }
+
+#[tokio::test]
+async fn what_only_an_older_version_needed_falls_away() {
+    // The old library needs something that is there in the one case, and not in the other.
+    for has_old in [true, false] {
+        let world = world().await;
+        let needs = json!([
+            need_version(Some("lib00000"), "vlib0001"),
+            need("app00000", "required"),
+        ]);
+        let map = version("map00000", "vmap0001", EITHER, needs);
+        world.has("map00000", vec![map]).await;
+        let needs = json!([need_version(Some("lib00000"), "vlib0002")]);
+        let app = version("app00000", "vapp0001", EITHER, needs);
+        world.has("app00000", vec![app]).await;
+        let mut old = library("vlib0001", 1);
+        old["dependencies"] = json!([need("old00000", "required")]);
+        let libraries = vec![library("vlib0002", 2), old];
+        world.has("lib00000", libraries.clone()).await;
+        world.knows(libraries).await;
+        let of_old = version("old00000", "vold0001", EITHER, json!([]));
+        let of_old = if has_old { vec![of_old] } else { vec![] };
+        world.has("old00000", of_old).await;
+        world.answer("/v2/projects", json!([])).await;
+        let mut found = ids(world.choose(&[]).await);
+        found.sort();
+        assert_eq!(found, ["vapp0001", "vlib0002", "vmap0001"], "{has_old}");
+    }
+}

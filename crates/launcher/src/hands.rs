@@ -244,6 +244,13 @@ pub struct Real {
     pub minecraft: Option<PathBuf>,
 }
 
+/// Where the official launcher has its game, in the folder of the settings of all programs.
+pub fn minecraft_in(settings: Option<PathBuf>) -> Option<PathBuf> {
+    // Also while it is not there: the official launcher can come later.
+    let theirs = settings.map(|it| it.join(".minecraft"));
+    theirs.filter(|folder| folder.is_absolute())
+}
+
 /// Work that reads and writes the disk.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(work).await.ok()
@@ -251,7 +258,6 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 impl Real {
     pub fn new(account: Arc<Account>, friends: Friends, paths: &Paths) -> Result<Real> {
-        let theirs = std::env::var_os("APPDATA").map(|it| PathBuf::from(it).join(".minecraft"));
         let http = Arc::new(Http::new(&paths.core())?);
         own::drop_kept(&paths.state);
         Ok(Real {
@@ -262,7 +268,7 @@ impl Real {
             icons: Arc::default(),
             http,
             paths: paths.clone(),
-            minecraft: theirs.filter(|folder| folder.is_absolute() && folder.is_dir()),
+            minecraft: minecraft_in(std::env::var_os("APPDATA").map(PathBuf::from)),
         })
     }
 
@@ -283,19 +289,15 @@ impl Real {
         }
         game.off.clone_from(&site.own.off);
         game.minecraft.clone_from(&self.minecraft);
+        game.others.clone_from(&site.others);
         Ok(game)
     }
 
     /// The game, unless its folder ends in one that is not its own, wherever a link leads.
     async fn own_game(&self, site: &Site) -> Result<Game> {
         let game = self.game(site)?;
-        let not = site.others.iter().chain(&self.minecraft).cloned();
-        let (not, folder) = (not.collect::<Vec<_>>(), game.folder.clone());
-        let is_taken = blocking(move || not.iter().any(|other| is_in(&folder, other)));
-        match is_taken.await {
-            Some(false) => Ok(game),
-            _ => Err(Error::FolderTaken),
-        }
+        let looked = blocking(move || fit::is_its_own(&game).map(|()| game));
+        looked.await.unwrap_or(Err(Error::FolderTaken))
     }
 
     /// Which versions of Modrinth's the files are, by their hashes. Those of which it
@@ -366,7 +368,7 @@ pub fn overlap(one: &Path, other: &Path) -> bool {
 }
 
 /// Whether a folder is the other or in it.
-fn is_in(one: &Path, other: &Path) -> bool {
+pub(crate) fn is_in(one: &Path, other: &Path) -> bool {
     let names = |path: &Path| -> Vec<String> {
         // Of one that is not there yet that counts which it comes into.
         let whole = path.ancestors().find_map(|there| {
@@ -674,9 +676,13 @@ impl Hands for Real {
             _ => fit::turn_now(&game.folder),
         };
         let done = blocking(move || {
-            let can_follow = turn.is_some() && !game.outside.runs(&game.folder);
+            let has = match turn {
+                None => own::Turn::Others,
+                Some(_) if game.outside.runs(&game.folder) => own::Turn::Runs,
+                Some(_) => own::Turn::Ours,
+            };
             let (base, pack) = (base.as_ref(), pack.as_deref());
-            let done = own::change(&game, base, pack, change, can_follow, &to_bin);
+            let done = own::change(&game, base, pack, change, has, &to_bin);
             drop(turn);
             done
         });

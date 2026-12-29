@@ -190,6 +190,8 @@ pub struct Game {
     /// The `.minecraft` of the official launcher, of which only `options.txt`
     /// is read.
     pub minecraft: Option<PathBuf>,
+    /// The folders of the games of all other servers.
+    pub others: Vec<PathBuf>,
 }
 
 impl Game {
@@ -217,6 +219,7 @@ impl Game {
             outside,
             off: Vec::new(),
             minecraft: None,
+            others: Vec::new(),
         })
     }
 }
@@ -279,6 +282,16 @@ pub struct Web {
     pub must: bool,
 }
 
+/// Refused where the folder of the game ends in one that is not its own, wherever a link
+/// leads. Looked at by who has the turn too: a link can come while that is waited for.
+pub(crate) fn is_its_own(game: &Game) -> Result<()> {
+    let mut not = game.others.iter().chain(&game.minecraft);
+    match not.any(|other| crate::hands::is_in(&game.folder, other)) {
+        true => Err(crate::Error::FolderTaken),
+        false => Ok(()),
+    }
+}
+
 /// Looks at what the folder of the game has and tells what is to do. A fit that
 /// was broken off is brought to its end or taken back first, unless a game runs
 /// from the folder. Nothing else is written, and nothing is asked of anyone. It
@@ -291,6 +304,7 @@ pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
     to_its_end(async move {
         let _turn = turn;
         blocking(move || {
+            is_its_own(&game)?;
             // Nothing is moved under a game that runs.
             if !game.outside.runs(&game.folder) {
                 record::settle(&game)?;
@@ -390,6 +404,7 @@ pub async fn take_away(
                 return Err(CoreError::AlreadyRunning(game.name.clone()).into());
             }
             record::read(&game)?;
+            is_its_own(&game)?;
             to_bin(&game.folder)?;
             crate::own::forget(&game);
             record::forget(&game)
@@ -407,6 +422,7 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<Fi
             if game.outside.runs(&game.folder) {
                 return Err(CoreError::AlreadyRunning(game.name.clone()).into());
             }
+            is_its_own(&game)?;
             record::settle(&game)?;
             let looked = look::look(&game, &wanted)?;
             let fetches = looked.fetches(&game.store);
