@@ -21,6 +21,9 @@ pub struct Paths {
     pub state: PathBuf,
     /// The folders of the games, one for each server.
     pub games: PathBuf,
+    /// The files of the game and of its loaders, for all servers, as the official
+    /// launcher has them in `.minecraft`.
+    pub minecraft: PathBuf,
     pub java: PathBuf,
     /// The files that were fetched, kept by their hash.
     pub cache: PathBuf,
@@ -43,6 +46,7 @@ impl Paths {
         Paths {
             state: root.join("state"),
             games: root.join("games"),
+            minecraft: root.join("minecraft"),
             java: root.join("java"),
             cache: root.join("cache"),
             tmp: root.join("tmp"),
@@ -77,6 +81,7 @@ impl Paths {
         let folders = [
             &self.state,
             &self.games,
+            &self.minecraft,
             &self.java,
             &self.cache,
             &self.tmp,
@@ -133,6 +138,7 @@ mod tests {
         for (folder, name) in [
             (&paths.state, "state"),
             (&paths.games, "games"),
+            (&paths.minecraft, "minecraft"),
             (&paths.java, "java"),
             (&paths.cache, "cache"),
             (&paths.tmp, "tmp"),
@@ -169,6 +175,7 @@ mod tests {
         for folder in [
             &paths.state,
             &paths.games,
+            &paths.minecraft,
             &paths.java,
             &paths.cache,
             &paths.tmp,
@@ -221,11 +228,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::under(temp.path());
         paths.make().unwrap();
-        for folder in [&paths.root, &paths.state, &paths.java] {
+        for folder in [&paths.root, &paths.state, &paths.minecraft] {
             open_to_all(folder);
         }
         paths.make().unwrap();
-        for folder in [&paths.root, &paths.state, &paths.java] {
+        for folder in [&paths.root, &paths.state, &paths.minecraft] {
             let (_, access, _) = owner_and_access(folder);
             assert!(!access.contains(";;;WD)"), "{folder:?}: {access}");
         }

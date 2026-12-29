@@ -1,4 +1,4 @@
-//! Laying a loader into the folder of the official launcher: its libraries, and then
+//! Laying a loader into the folder of the game files: its libraries, and then
 //! its version file. Every file is judged before the first is touched, and the run is
 //! noted before the first is laid. Nothing is written over: a file that a hash shows
 //! to be broken is put aside beside itself, and the right one is laid. One that

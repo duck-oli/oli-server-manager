@@ -1226,6 +1226,23 @@ async fn broken_forge_answers_are_errors() {
     assert!(matches!(result, Err(Error::HttpStatus(404))), "{result:?}");
 }
 
+/// As the newest one for 1.12.2.
+#[tokio::test]
+async fn a_forge_build_with_only_a_sha1_is_checked_by_that() {
+    let forge = provider(ServerKind::Forge, None);
+    let installer = forge_installer("26.4.1-68.0.1");
+    let sha1 = "a1".repeat(20);
+    let f = FixtureFetch::new().with(&format!("{installer}.sha1"), &sha1);
+    let plan = forge.plan(&f, "26.4.1", "68.0.1").await.unwrap();
+    assert_eq!(plan.artifact.hash, Some(Hash::Sha1(sha1)));
+    let f = FixtureFetch::new().with(&format!("{installer}.sha1"), "none");
+    assert_bad_answer(forge.plan(&f, "26.4.1", "68.0.1").await);
+    // One that is there and is none is not made up for by the other.
+    let f = f.with(&format!("{installer}.sha256"), "none");
+    let f = f.with(&format!("{installer}.sha1"), &"a1".repeat(20));
+    assert_bad_answer(forge.plan(&f, "26.4.1", "68.0.1").await);
+}
+
 // NeoForge
 
 #[test]

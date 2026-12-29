@@ -914,14 +914,14 @@ async fn the_recommended_settings_are_sieved_before_they_are_sent() {
     let chosen = Defaults {
         loader: None,
         memory_mb: Some(100),
-        jvm: " -XX:+UseZGC  -javaagent:a.jar\n-Xss1M -Xmx9G".to_string(),
+        jvm: " -XX:+UseZGC  -javaagent:a.jar\n-XX:-UseNUMA -Xss1M -Xmx9G".to_string(),
     };
     world.friends.set_defaults(ID, chosen.clone()).unwrap();
 
     assert_eq!(world.friends.defaults(ID).unwrap(), chosen);
     let pack = world.pack().await;
     assert_eq!(pack.memory_mb, 512);
-    assert_eq!(pack.jvm, ["-XX:+UseZGC", "-Xss1M"]);
+    assert_eq!(pack.jvm, ["-XX:+UseZGC", "-XX:-UseNUMA"]);
 }
 
 #[tokio::test]

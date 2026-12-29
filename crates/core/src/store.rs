@@ -1474,23 +1474,6 @@ impl Expected {
     }
 }
 
-/// `write_atomic` that asks `check` before every try, and replaces nothing once it
-/// fails. For a file that another program must be able to write to at any time: it is
-/// not held against that, as `write_atomic_if` does.
-///
-/// The file is replaced a moment after `check` has said yes, not together with it:
-/// what someone else writes in between is lost. While the file is held by another
-/// program, or `check` fails with [`Error::InUse`] or with the error Windows gives for
-/// such a file, all of it is tried again for a while. So `check` can run many times,
-/// and an error of it does not always come back.
-pub fn write_atomic_unheld(
-    path: &Path,
-    bytes: &[u8],
-    check: impl FnMut() -> Result<()>,
-) -> Result<()> {
-    persist_if(stage(path, bytes)?, path, check).map_err(io_error(path))?
-}
-
 /// `write_atomic` that only replaces what `check` still finds as it was, see
 /// `persist_unchanged`.
 pub(crate) fn write_atomic_if(

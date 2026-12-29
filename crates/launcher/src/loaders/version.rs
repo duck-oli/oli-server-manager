@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::{Error, Result};
 
 /// Far more than any version file takes.
-pub(super) const MAX_VERSION: u64 = 16 << 20;
+pub(crate) const MAX_VERSION: u64 = 16 << 20;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +29,7 @@ pub(super) struct VersionFile {
 #[derive(Deserialize)]
 pub(super) struct Library {
     pub name: String,
-    /// Where the official launcher fetches it, for one that has no `downloads`.
+    /// Where it is fetched from, for one that has no `downloads`.
     pub url: Option<String>,
     pub downloads: Option<Downloads>,
     /// Some libraries are only for some systems.
@@ -88,7 +88,7 @@ impl VersionFile {
     }
 
     /// The files its libraries name, but those that are only for some systems. With
-    /// `all` not set, also but those the official launcher can fetch by itself.
+    /// `all` not set, also but those the game's own part fetches.
     pub fn named(&self, all: bool) -> Result<Vec<Listed>> {
         self.libraries
             .iter()
@@ -155,7 +155,7 @@ pub(super) fn has_sha1(file: &Path, sha1: &str) -> bool {
 }
 
 /// The way these names lead, each one a file or a folder of its own.
-pub(super) fn inside<'a>(names: impl Iterator<Item = &'a str>) -> Result<PathBuf> {
+pub(crate) fn inside<'a>(names: impl Iterator<Item = &'a str>) -> Result<PathBuf> {
     let mut path = PathBuf::new();
     for name in names {
         if !is_file_name(name) {
@@ -169,7 +169,7 @@ pub(super) fn inside<'a>(names: impl Iterator<Item = &'a str>) -> Result<PathBuf
 }
 
 /// Where Maven keeps what is named `group:artifact:version[:classifier][@extension]`.
-pub(super) fn maven_path(name: &str) -> Result<PathBuf> {
+pub(crate) fn maven_path(name: &str) -> Result<PathBuf> {
     let (name, extension) = name.split_once('@').unwrap_or((name, "jar"));
     let parts: Vec<&str> = name.split(':').collect();
     let (group, artifact, version, classifier) = match parts[..] {

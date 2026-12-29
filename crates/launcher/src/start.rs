@@ -1,194 +1,342 @@
-//! Starting the game. The rest of the launcher does not know how that is done: now
-//! the official launcher does it, and one day the app itself will.
+//! Starting the game. The rest of the launcher does not know how that is done.
+//!
+//! The token of the account stands in the arguments of the game, as there is no other
+//! way to hand it over. So nothing here writes the command or the environment anywhere,
+//! also not into an error, and it is taken out of what the game prints.
 
-use std::collections::HashSet;
-use std::ffi::OsString;
-use std::fmt;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use mcsm_core::install::java_command;
+use mcsm_core::store::{read_up_to, write_atomic};
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use zeroize::Zeroizing;
 
-use crate::Result;
+use crate::account::Session;
+use crate::game::{Jvm, Ready, fill};
+use crate::loaders::failed;
+use crate::{Error, Result};
 
-mod official;
 mod pc;
-mod profiles;
 
-pub use official::Official;
-pub use pc::{Id, Installed, Pc, Running, ThisPc};
-pub(crate) use pc::{is_gone, started};
+use pc::Process;
+pub(crate) use pc::{Id, is_gone, memory_mb, started};
 
-/// How much of the end of a log is looked through for the end of the game.
-const TAIL: u64 = 64 * 1024;
+/// Where is noted which game runs, among what the launcher keeps.
+const NOTE: &str = "game.json";
+const MAX_NOTE: u64 = 64 * 1024;
+/// The file in the folder of the game that Java reads its arguments from.
+const ARGUMENTS: &str = "oli-launcher.args";
+/// Where in that folder goes what the game prints, and how much of it.
+const OUTPUT: &str = "oli-launcher.log";
+const MAX_OUTPUT: u64 = 64 << 20;
+/// What stands there for the token.
+const HIDDEN: &[u8] = b"***";
+/// How often a game is looked after, and how long the last of its output is waited for:
+/// a program that the game has opened may hold it.
+const POLL: Duration = Duration::from_millis(250);
+const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 
+/// How a game ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Launch {
-    /// The number of the game, or the id of a loader's version, which is among the
-    /// versions of the official launcher already.
-    pub version: String,
-    pub game_dir: PathBuf,
-    /// The server that is joined right away.
-    pub address: SocketAddr,
-    pub memory_mb: u32,
-    /// Options for Java that were looked through already: none runs a program.
-    pub jvm: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ready {
-    Yes,
-    NoLauncher,
-    /// It has its list of installations in memory and writes it when it closes.
-    LauncherOpen,
-    GameOpen,
+pub enum Ended {
+    Fine,
+    Failed {
+        /// The report it has written, if it came to that.
+        report: Option<PathBuf>,
+    },
 }
 
 #[async_trait]
 pub trait Start: Send + Sync {
-    /// Whether [`Start::start`] would go now. Looks at the processes of the PC.
-    fn ready(&self) -> Ready;
-    async fn start(&self, launch: &Launch) -> Result<Started>;
+    /// Starts the game, one at a time: [`Error::GameOpen`] while there is one.
+    async fn start(&self, ready: &Ready, session: &Session) -> Result<Running>;
+    /// The game that runs, also one that was started before the launcher was.
+    fn running(&self) -> Option<Running>;
 }
 
-/// How far the game is, as the files in its folder tell.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Game {
-    /// Nobody has seen it run yet: the user has not pressed play, or it takes its time.
-    Waiting,
-    Running,
-    Ended,
-    /// It ended with an error, and this is its report.
-    Crashed(PathBuf),
+/// The launcher itself starts it.
+pub struct Direct {
+    note: PathBuf,
+    /// The last game, should the note not have been written. Held during a start.
+    last: Mutex<Option<Note>>,
 }
 
-/// A game that is about to begin.
-pub struct Started {
-    /// Options for Java that could not be passed on whole, so not at all.
-    pub left_out: Vec<String>,
+/// What is kept of a game that was started.
+#[derive(Clone, Serialize, Deserialize)]
+struct Note {
+    #[serde(flatten)]
+    id: Id,
     game_dir: PathBuf,
-    /// The crash reports from before.
-    reports: HashSet<OsString>,
-    /// The log from before.
-    log: Option<(SystemTime, u64)>,
-    official: Official,
-    /// Which start of that one it is.
-    number: u64,
-    seen: Mutex<Seen>,
 }
 
-/// What a [`Started`] has seen of its game.
-#[derive(Default)]
-struct Seen {
-    /// Its process, once it was there.
-    process: Option<Id>,
-    /// How it was found to have ended, once the process was gone.
-    end: Option<Game>,
-}
-
-impl fmt::Debug for Started {
-    fn fmt(&self, to: &mut fmt::Formatter) -> fmt::Result {
-        to.debug_struct("Started")
-            .field("left_out", &self.left_out)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Started {
-    /// To be made before the game can begin.
-    fn new(official: &Official, game_dir: &Path, left_out: Vec<String>) -> Started {
-        Started {
-            left_out,
-            game_dir: game_dir.to_path_buf(),
-            reports: reports(game_dir).into_iter().collect(),
-            log: open_log(game_dir).map(|(_, state)| state),
-            number: official.next_start(),
-            official: official.clone(),
-            seen: Mutex::default(),
+impl Direct {
+    /// `state` is the folder of what the launcher keeps.
+    pub fn new(state: &Path) -> Direct {
+        Direct {
+            note: state.join(NOTE),
+            last: Mutex::default(),
         }
     }
 
-    /// Looks into the folder of the game, and whether it runs: one that was ended from
-    /// outside leaves no word there. Once its process was seen, it is that one: a game
-    /// that comes after it is another start's, or nobody's.
-    pub fn game(&self) -> Game {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(end) = &seen.end {
-            return end.clone();
+    fn running_of(&self, last: &Option<Note>) -> Option<Running> {
+        let note = last.clone().or_else(|| {
+            let text = read_up_to(&self.note, MAX_NOTE).ok()?;
+            serde_json::from_slice(&text).ok()
+        })?;
+        Some(Running {
+            process: Process::find(note.id)?,
+            note,
+            output: None,
+        })
+    }
+
+    fn write(&self, note: &Note) -> Result<()> {
+        let text = serde_json::to_vec(note).map_err(|_| Error::NotWritten)?;
+        if let Some(folder) = self.note.parent() {
+            std::fs::create_dir_all(folder).map_err(failed(folder))?;
         }
-        if seen.process.is_none() && self.official.last_start() != self.number {
-            // What is there now can be of the start that followed.
-            return Game::Waiting;
+        Ok(write_atomic(&self.note, &text)?)
+    }
+}
+
+#[async_trait]
+impl Start for Direct {
+    async fn start(&self, ready: &Ready, session: &Session) -> Result<Running> {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.running_of(&last).is_some() {
+            return Err(Error::GameOpen);
         }
-        // Not being able to look says nothing about the game.
-        let running = self.official.running();
-        if let (None, Some(running)) = (seen.process, &running) {
-            let folders = [official::plain(&self.game_dir)];
-            seen.process = self.official.game(running, &folders).map(|it| it.id);
+        let folder = &ready.game_dir;
+        let logs = folder.join("logs");
+        std::fs::create_dir_all(&logs).map_err(failed(&logs))?;
+        let log = logs.join(OUTPUT);
+        let log = File::create(&log).map_err(failed(&log))?;
+        let (from, to) = std::io::pipe().map_err(failed(folder))?;
+
+        let mut command = java_command(&ready.java, folder).into_std();
+        match &ready.jvm {
+            Jvm::Words(words) => {
+                command.args(words);
+            }
+            Jvm::File(text) => {
+                write_atomic(&folder.join(ARGUMENTS), text)?;
+                command.arg(format!("@{ARGUMENTS}"));
+            }
         }
-        let gone = match (&seen.process, &running) {
-            (Some(own), Some(running)) => !running.iter().any(|it| it.id.is(own)),
-            _ => false,
+        let token = session.token.expose();
+        // As the services of the game write it: 32 digits.
+        let id = session.player.id.simple().to_string();
+        let old_token = Zeroizing::new(format!("token:{token}:{id}"));
+        let value = |name: &str| match name {
+            "auth_player_name" => Some(session.player.name.as_str()),
+            "auth_uuid" => Some(id.as_str()),
+            "auth_access_token" => Some(token),
+            "auth_session" => Some(old_token.as_str()),
+            _ => ready.values.get(name).map(String::as_str),
         };
-        // Looked for after the process, which writes them before it goes.
-        let told = self.told();
-        if gone {
-            return seen.end.insert(told.unwrap_or(Game::Ended)).clone();
+        command
+            .arg(&ready.main_class)
+            .args(ready.game.iter().map(|word| fill(word, value)))
+            .stdout(to.try_clone().map_err(failed(folder))?)
+            .stderr(to);
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+        // In no job of the launcher's, so that it stays when that is closed.
+        let child = command
+            .spawn()
+            .map_err(|error| match error.raw_os_error() {
+                Some(code) if code == ERROR_FILENAME_EXCED_RANGE as i32 => Error::TooLong,
+                _ => failed(&ready.java)(error).into(),
+            })?;
+        // It holds the end of the pipe that the game writes to.
+        drop(command);
+
+        let number = child.id();
+        let (process, id) = Process::new(OwnedHandle::from(child), number);
+        let note = Note {
+            id,
+            game_dir: folder.clone(),
+        };
+        *last = Some(note.clone());
+        if self.write(&note).is_err() {
+            tracing::warn!("cannot note that the game runs");
         }
-        told.unwrap_or(match seen.process {
-            Some(_) => Game::Running,
-            None => Game::Waiting,
+        let secret = session.token.clone();
+        // Not one of the runtime's threads, which would be waited for at the end.
+        let output = std::thread::spawn(move || {
+            copy_without(secret.expose().as_bytes(), from, log, MAX_OUTPUT);
+        });
+        Ok(Running {
+            process,
+            note,
+            output: Some(output),
         })
     }
 
-    /// The end of the game, if its folder tells of it.
-    fn told(&self) -> Option<Game> {
-        let mut new = reports(&self.game_dir);
-        new.retain(|name| !self.reports.contains(name));
-        // Their names begin with the time.
-        if let Some(name) = new.into_iter().max() {
-            let report = self.game_dir.join("crash-reports").join(name);
-            return Some(Game::Crashed(report));
-        }
-        let (file, state) = open_log(&self.game_dir)?;
-        (Some(state) != self.log && says_the_end(file, state.1)).then_some(Game::Ended)
+    fn running(&self) -> Option<Running> {
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        self.running_of(&last)
     }
 }
 
-fn reports(game_dir: &Path) -> Vec<OsString> {
-    let Ok(found) = std::fs::read_dir(game_dir.join("crash-reports")) else {
-        return Vec::new();
+/// A game that was started. It goes on when this is let go.
+pub struct Running {
+    process: Process,
+    note: Note,
+    /// What takes down its output, for one that this launcher has started.
+    output: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    /// The number of its process.
+    pub fn number(&self) -> u32 {
+        self.note.id.number
+    }
+
+    /// The code it ended with, `None` while it runs.
+    pub fn code(&self) -> Option<u32> {
+        self.process.ended()
+    }
+
+    /// Waits for its end.
+    pub async fn ended(&mut self) -> Ended {
+        let code = loop {
+            match self.process.ended() {
+                Some(code) => break code,
+                None => tokio::time::sleep(POLL).await,
+            }
+        };
+        let began = Instant::now();
+        while self.output.as_ref().is_some_and(|it| !it.is_finished())
+            && began.elapsed() < DRAIN_LIMIT
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let report = self.report();
+        // Some versions end well after they have written one.
+        match (code, report) {
+            (0, None) => Ended::Fine,
+            (_, report) => Ended::Failed { report },
+        }
+    }
+
+    /// The newest report of a crash that was written since the game was started.
+    fn report(&self) -> Option<PathBuf> {
+        let since = self.note.id.started?;
+        std::fs::read_dir(self.note.game_dir.join("crash-reports"))
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let found = path.metadata().ok()?;
+                let is_one = found.is_file() && path.extension().is_some_and(|it| it == "txt");
+                (is_one && found.last_write_time() >= since)
+                    .then(|| (found.last_write_time(), path))
+            })
+            .max()
+            .map(|(_, path)| path)
+    }
+}
+
+/// Copies what comes with something else in the place of `secret`, also where that comes
+/// in pieces. Reads on once `most` was written, or cannot be: what prints would stop
+/// otherwise.
+fn copy_without(secret: &[u8], mut from: impl Read, mut to: impl Write, most: u64) {
+    let mut left = most;
+    let mut write = |bytes: &[u8]| {
+        let fits = bytes.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        left -= fits as u64;
+        if to.write_all(&bytes[..fits]).is_err() {
+            left = 0;
+        }
     };
-    found
-        .flatten()
-        .map(|entry| entry.file_name())
-        .filter(|name| Path::new(name).extension().is_some_and(|it| it == "txt"))
-        .collect()
+    let mut held: Vec<u8> = Vec::new();
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        held.extend_from_slice(&buffer[..read]);
+        let mut done = 0;
+        while !secret.is_empty()
+            && let Some(at) = held[done..]
+                .windows(secret.len())
+                .position(|it| it == secret)
+        {
+            write(&held[done..done + at]);
+            write(HIDDEN);
+            done += at + secret.len();
+        }
+        // The end of it may be the beginning of the secret.
+        let begun = (1..secret.len())
+            .rev()
+            .find(|length| held[done..].ends_with(&secret[..*length]))
+            .unwrap_or(0);
+        write(&held[done..held.len() - begun]);
+        held.drain(..held.len() - begun);
+    }
+    // What looks like the beginning of it, and nothing came after.
+    if !held.is_empty() {
+        write(HIDDEN);
+    }
 }
 
-/// The log of the game with its time and length. Asked of the open file, as the
-/// folder tells them late while the game writes.
-fn open_log(game_dir: &Path) -> Option<(File, (SystemTime, u64))> {
-    let file = File::open(game_dir.join("logs").join("latest.log")).ok()?;
-    let meta = file.metadata().ok()?;
-    let state = (meta.modified().ok()?, meta.len());
-    Some((file, state))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Whether the game has said in its log that it stops.
-fn says_the_end(mut log: File, length: u64) -> bool {
-    let mut tail = Vec::new();
-    let read = log
-        .seek(SeekFrom::Start(length.saturating_sub(TAIL)))
-        .and_then(|_| log.take(TAIL).read_to_end(&mut tail));
-    // After the first `]: `, as what others chat stands further behind.
-    read.is_ok()
-        && String::from_utf8_lossy(&tail).lines().any(|line| {
-            line.split_once("]: ")
-                .is_some_and(|(_, said)| said.trim_end() == "Stopping!")
-        })
+    /// Gives its pieces one by one.
+    struct Pieces(Vec<&'static [u8]>);
+
+    impl Read for Pieces {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let piece = self.0.remove(0);
+            into[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    fn copied(secret: &str, pieces: &[&'static str], most: u64) -> String {
+        let mut to = Vec::new();
+        let pieces = pieces.iter().map(|it| it.as_bytes()).collect();
+        copy_without(secret.as_bytes(), Pieces(pieces), &mut to, most);
+        String::from_utf8(to).unwrap()
+    }
+
+    #[test]
+    fn the_secret_is_taken_out_wherever_it_is_cut() {
+        for (pieces, expected) in [
+            (&["a abab b"][..], "a *** b"),
+            (&["a a", "b", "ab b"], "a *** b"),
+            (&["ababab", "ab"], "******"),
+            (&["aab", "ab"], "a***"),
+            (&["ab", "c"], "abc"),
+            // What it begins with is not told either.
+            (&["x ab"], "x ***"),
+            (&[], ""),
+        ] {
+            assert_eq!(copied("abab", pieces, 100), expected, "{pieces:?}");
+        }
+        assert_eq!(copied("", &["a", "b"], 100), "ab");
+    }
+
+    #[test]
+    fn no_more_than_the_limit_is_written() {
+        assert_eq!(copied("secret", &["12345", "67890"], 7), "1234567");
+    }
 }

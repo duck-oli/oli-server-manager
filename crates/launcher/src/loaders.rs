@@ -1,13 +1,14 @@
-//! The mod loaders of the client, made ready without a window: what the official
-//! launcher needs of one is laid into its folder, as the loader's own installer
-//! would. That is the loader's version folder and its libraries. Nothing there is
-//! written over: a file that is broken is put aside, and one that is as it should be
-//! stays. The version file goes last, and a run is noted before its first file, so
-//! that a break leaves no half loader that looks whole.
+//! The mod loaders of the client, made ready without a window: what is needed to start
+//! one is laid into the folder of the game files, as the loader's own installer would
+//! lay it into that of the official launcher. That is the loader's version folder and
+//! its libraries. Nothing there is written over: a file that is broken is put aside,
+//! and one that is as it should be stays. The version file goes last, and a run is
+//! noted before its first file, so that a break leaves no half loader that looks
+//! whole.
 //!
-//! Fabric and Quilt hand out that file themselves, and the official launcher fetches
-//! what it names. NeoForge and Forge have an installer, which is run in a folder of
-//! its own, and what it leaves there is looked at before any of it is moved.
+//! Fabric and Quilt hand out that file themselves, and [`crate::game`] fetches what it
+//! names. NeoForge and Forge have an installer, which is run in a folder of its own,
+//! and what it leaves there is looked at before any of it is moved.
 
 use std::cmp::Reverse;
 use std::io;
@@ -25,7 +26,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use self::lay::{Made, lay};
+pub(crate) use self::version::{MAX_VERSION, inside, maven_path};
 use self::whole::is_whole;
+pub(crate) use self::whole::sha1_of;
 use crate::{Error, Result};
 
 mod installer;
@@ -44,7 +47,8 @@ const TRIES: usize = 30;
 
 /// What making a loader ready works with.
 pub struct Job {
-    /// The folder of the official launcher, `.minecraft`.
+    /// The folder of the launcher's own for the files of the game, in the order of the
+    /// official one: `versions`, `libraries`, `assets`.
     pub minecraft: PathBuf,
     /// A folder of the app's own, for what is only needed while a loader is made.
     pub tmp: PathBuf,
@@ -58,10 +62,10 @@ pub struct Job {
     pub cancel: CancellationToken,
 }
 
-/// A loader that is in the folder of the official launcher.
+/// A loader that is in the folder of the game files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderVersion {
-    /// Its name among the versions of the launcher, for [`crate::start::Launch`].
+    /// Its name among the versions there.
     pub id: String,
     /// The version of the loader.
     pub version: String,
@@ -236,7 +240,7 @@ fn too_old(game: &str, version: Option<&str>) -> bool {
     }
 }
 
-fn is_plain(name: &str) -> bool {
+pub(crate) fn is_plain(name: &str) -> bool {
     is_url_segment(name) && is_file_name(name)
 }
 
@@ -248,14 +252,14 @@ fn unknown(game: &str, version: &str) -> Error {
     .into()
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work)
         .await
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
 }
 
 /// What a file that could not be read or written is told as.
-fn failed(path: &Path) -> impl FnOnce(io::Error) -> mcsm_core::Error {
+pub(crate) fn failed(path: &Path) -> impl FnOnce(io::Error) -> mcsm_core::Error {
     let path = path.to_path_buf();
     |source| match source.kind() {
         io::ErrorKind::StorageFull => mcsm_core::Error::DiskFull { need: None },
@@ -264,13 +268,13 @@ fn failed(path: &Path) -> impl FnOnce(io::Error) -> mcsm_core::Error {
 }
 
 impl Job {
-    fn tell(&self, progress: Progress) {
+    pub(crate) fn tell(&self, progress: Progress) {
         // No one may be listening any more.
         let _ = self.tx.send(progress);
     }
 
     /// `work`, dropped when the user stops, which ends the programs it runs.
-    async fn stoppable<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+    pub(crate) async fn stoppable<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
         self.cancel
             .run_until_cancelled(work)
             .await

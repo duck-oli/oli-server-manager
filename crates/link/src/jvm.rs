@@ -2,9 +2,10 @@
 //!
 //! Java has many ways to start a program, to load code and to write a file, and
 //! more with every version. So what passes is listed, not what is refused: flags
-//! that tune the memory and the collector, and a few properties, each with the
-//! values that Java takes. The memory itself has a field of its own, which the
-//! friend may change, so `-Xmx` and `-Xms` do not pass.
+//! that tune the memory and the collector, each with the values that Java takes,
+//! and properties of the loaders. None names a file, an address or a command. The
+//! memory itself has a field of its own, which the friend may change, so `-Xmx`
+//! and `-Xms` do not pass.
 
 /// Only `-XX:+Name`: turned off, it has Java keep a file of what it measures.
 const ON_ONLY: &[&str] = &["PerfDisableSharedMem"];
@@ -118,8 +119,23 @@ const SIZES: &[(&str, u64, u64)] = &[
     ("ReservedCodeCacheSize", 48 * M, G),
     ("SoftMaxHeapSize", 256 * M, 64 * G),
 ];
-/// The young generation and the stack of a thread.
-const SHORT_SIZES: &[(&str, u64, u64)] = &[("-Xmn", M, 16 * G), ("-Xss", 256 * K, 16 * M)];
+/// The properties of the loaders that pass, each looked up in what reads it: how long
+/// they wait, and what they show. Many others load code, answer a question in the
+/// player's place or leave out a backup, so none passes by how its name begins.
+const TIMES: &[(&str, u64, u64)] = &[
+    ("fml.loginTimeout", 1, 72_000),
+    ("fml.readTimeout", 1, 3_600),
+    ("forge.readTimeout", 1, 3_600),
+    ("neoforge.readTimeout", 1, 3_600),
+];
+const PROPERTIES: &[(&str, &[&str])] = &[
+    ("fml.disableScanTimeout", &["true", "false"]),
+    ("fml.earlyprogresswindow", &["true", "false"]),
+    (
+        "forge.logging.console.level",
+        &["trace", "debug", "info", "warn", "error", "fatal"],
+    ),
+];
 /// `-XX:Name=` with a word, and the words there are.
 const WORDS: &[(&str, &[&str])] = &[
     (
@@ -145,14 +161,7 @@ pub fn jvm_allowed(option: &str) -> bool {
             .split_once('=')
             .is_some_and(|(name, value)| is_allowed_property(name, value));
     }
-    let short = SHORT_SIZES.iter().find_map(|&(start, least, most)| {
-        let value = option.strip_prefix(start)?;
-        Some(is_within(size(value), least, most))
-    });
-    short.unwrap_or(matches!(
-        option,
-        "-server" | "--add-modules=jdk.incubator.vector"
-    ))
+    false
 }
 
 fn is_allowed_flag(flag: &str) -> bool {
@@ -178,23 +187,12 @@ fn is_allowed_flag(flag: &str) -> bool {
 }
 
 fn is_allowed_property(name: &str, value: &str) -> bool {
-    let is_truth = matches!(value, "true" | "false");
-    let all = |of: fn(&u8) -> bool| value.bytes().all(|b| of(&b));
-    match name {
-        "file.encoding" => matches!(value, "UTF-8" | "COMPAT" | "MS949"),
-        // As ISO writes them, and the regions by number.
-        "user.language" => matches!(value.len(), 2 | 3) && all(u8::is_ascii_lowercase),
-        "user.country" => {
-            (value.len() == 2 && all(u8::is_ascii_uppercase))
-                || (value.len() == 3 && all(u8::is_ascii_digit))
-        }
-        "java.net.preferIPv4Stack" => is_truth,
-        "fml.readTimeout" => is_within(count(value), 1, 3_600),
-        // Only the value that closes a hole.
-        "log4j2.formatMsgNoLookups" | "aikars.new.flags" => value == "true",
-        "using.aikars.flags" => value == "https://mcflags.emc.gg",
-        _ => false,
-    }
+    TIMES
+        .iter()
+        .any(|&(one, least, most)| one == name && is_within(count(value), least, most))
+        || PROPERTIES
+            .iter()
+            .any(|&(one, words)| one == name && words.contains(&value))
 }
 
 fn is_within(number: Option<u64>, least: u64, most: u64) -> bool {
@@ -334,6 +332,48 @@ mod tests {
             "-Xmx4G",
             "-Xms4G",
             "-XX:MaxHeapSize=4g",
+            // For others than the makers of the loaders, also harmless ones.
+            "-Djava.net.preferIPv4Stack=true",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.language=en",
+            "-Dlog4j2.formatMsgNoLookups=true",
+            "-Daikars.new.flags=true",
+            "-Dfmlx.a=b",
+            "-Dfml=b",
+            "-Dfml.=b",
+            "-Dforge.logging.file=a.log",
+            "-Dfml.earlyWindow=C:a",
+            "-Dfml.earlyWindow=a/b",
+            "-Dfml.earlyWindow=a\\b",
+            "-Dfml.earlyWindow=a b",
+            "-Dfml.earlyWindow=",
+            "-Dfml.earlyWindow",
+            "-Dfml.pluginLayerLibraries=a.jar",
+            "-Dfml.debugClassPatchManager=true",
+            // Answers a question in the player's place, or leaves out the backup of a
+            // world that is changed for good.
+            "-Dfml.queryResult=confirm",
+            "-Dfml.queryResult=cancel",
+            "-Dfml.doNotBackup=true",
+            // Read by one of the loaders too, and none of the manager's business.
+            "-Dfml.modFolders=a",
+            "-Dfml.modStates=a",
+            "-Dfml.skipContainedDeps=a",
+            "-Dfml.enableJsonAnnotations=true",
+            "-Dforge.lib_folder=a",
+            "-Dforge.enable_auto_mod_movement=true",
+            "-Dforge.disableVanillaGameData=false",
+            "-Dforge.enableGameTest=true",
+            "-Dneoforge.disableRenderPearlValidation=true",
+            "-Dneoforge.some_thing=1",
+            // Neither tunes the memory nor is one of the loaders'.
+            "-Xss1M",
+            "-Xmn128M",
+            "-server",
+            "-Xlog:gc",
+            "--add-modules=jdk.incubator.vector",
+            "--add-opens=java.base/java.lang=ALL-UNNAMED",
+            "--add-exports=java.base/java.lang=ALL-UNNAMED",
             // Not known.
             "-XX:+SomethingNew",
             "-XX:+",
@@ -364,15 +404,14 @@ mod tests {
             -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 \
             -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90 \
             -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem \
-            -XX:MaxTenuringThreshold=1 -Dusing.aikars.flags=https://mcflags.emc.gg \
-            -Daikars.new.flags=true";
+            -XX:MaxTenuringThreshold=1";
         // What the official launcher gives, and others that are often used.
         let others = "-XX:+UseZGC -XX:+ZGenerational -XX:-ZUncommit -XX:+UseShenandoahGC \
-            -XX:ShenandoahGCMode=iu -XX:ShenandoahGCHeuristics=compact -Xmn128M -Xss1m \
+            -XX:ShenandoahGCMode=iu -XX:ShenandoahGCHeuristics=compact \
             -XX:ReservedCodeCacheSize=400M -XX:+UseStringDeduplication -XX:ConcGCThreads=2 \
-            --add-modules=jdk.incubator.vector -Dfile.encoding=UTF-8 -Duser.language=en \
-            -Duser.country=US -Djava.net.preferIPv4Stack=true \
-            -Dlog4j2.formatMsgNoLookups=true -Dfml.readTimeout=180";
+            -Dfml.readTimeout=180 -Dfml.loginTimeout=1200 -Dforge.readTimeout=60 \
+            -Dneoforge.readTimeout=60 -Dfml.earlyprogresswindow=false \
+            -Dfml.disableScanTimeout=true -Dforge.logging.console.level=debug";
         for option in aikar.split_whitespace().chain(others.split_whitespace()) {
             assert!(jvm_allowed(option), "{option}");
         }
@@ -380,9 +419,9 @@ mod tests {
             allowed(&[
                 " -XX:+UseG1GC\n".to_string(),
                 "-javaagent:a.jar".to_string(),
-                "-Xss1M".to_string(),
+                "-Dfml.readTimeout=180".to_string(),
             ]),
-            ["-XX:+UseG1GC", "-Xss1M"]
+            ["-XX:+UseG1GC", "-Dfml.readTimeout=180"]
         );
     }
 
@@ -417,11 +456,6 @@ mod tests {
     #[test]
     fn a_value_that_java_would_not_take_does_not_pass() {
         for option in [
-            "-Xss1k",
-            "-Xss2g",
-            "-Xss0",
-            "-Xmn1k",
-            "-Xmn100g",
             "-XX:G1HeapRegionSize=1k",
             "-XX:G1HeapRegionSize=1g",
             "-XX:ParallelGCThreads=0",
@@ -440,19 +474,16 @@ mod tests {
             "-XX:ShenandoahGCMode=fast",
             "-XX:ShenandoahGCHeuristics=abc",
             "-XX:ShenandoahGCMode=compact",
-            "-Dfile.encoding=nonsense",
-            "-Duser.language=english",
-            "-Duser.country=a",
             "-Dfml.readTimeout=0",
             "-Dfml.readTimeout=999999",
+            "-Dfml.earlyprogresswindow=maybe",
+            "-Dforge.logging.console.level=loud",
         ] {
             assert!(!jvm_allowed(option), "{option}");
         }
         for option in [
-            "-Xss256k",
-            "-Xss2m",
-            "-Xss2097152",
-            "-Xmn2g",
+            "-XX:NewSize=2097152",
+            "-XX:MetaspaceSize=262144k",
             "-XX:G1HeapRegionSize=32M",
             "-XX:ReservedCodeCacheSize=1g",
             "-XX:NonNMethodCodeHeapSize=12M",
@@ -461,8 +492,6 @@ mod tests {
             "-XX:MaxTenuringThreshold=15",
             "-XX:ShenandoahGCMode=generational",
             "-XX:ShenandoahGCHeuristics=adaptive",
-            "-Dfile.encoding=COMPAT",
-            "-Duser.country=419",
         ] {
             assert!(jvm_allowed(option), "{option}");
         }
