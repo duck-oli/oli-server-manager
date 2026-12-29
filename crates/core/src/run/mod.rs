@@ -669,6 +669,17 @@ impl Supervisor {
         self.slot(id).meter.forget();
     }
 
+    /// Removes a server from the list by `unlist`, which may also take its folder
+    /// away. Before that the last try of its record is waited for and what waits
+    /// is given up: nothing is to write into a folder that goes.
+    pub fn removing<T>(&self, id: &str, unlist: impl FnOnce() -> Result<T>) -> Result<T> {
+        let record = self.slot(id).meter.record();
+        record.give_up(Instant::now() + LAST_TRY);
+        let done = unlist()?;
+        self.removed(id);
+        Ok(done)
+    }
+
     /// The folder of a server is about to be looked at to be exchanged: the last
     /// try of its record is waited for.
     pub(crate) fn settle_record(&self, id: &str) {

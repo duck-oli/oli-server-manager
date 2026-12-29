@@ -3195,6 +3195,50 @@ async fn a_server_that_runs_has_a_record_in_its_folder() {
     assert_eq!((values[5], values[6]), ("", ""), "{lines:?}");
 }
 
+#[tokio::test]
+async fn what_waits_of_a_record_is_given_up_before_a_server_is_removed() {
+    let world = World::with(quick()).await;
+    let dir = world.add("a", "");
+    // No record can be written.
+    let in_the_way = dir.join("performance");
+    std::fs::write(&in_the_way, "").unwrap();
+    world.run("a").await;
+    world.log("a", "x joined the game");
+    let seen = world.seen("a", |now| now.players.online == 1).await;
+    let before = seen.history.len();
+    world.seen("a", |now| now.history.len() > before).await;
+    world.supervisor.stop("a").await.unwrap();
+
+    let refused: Result<()> = world.supervisor.removing("a", || {
+        // Also if the list cannot be written after all.
+        Err(Error::UnknownServer("a".to_string()))
+    });
+    assert!(refused.is_err());
+    std::fs::remove_file(&in_the_way).unwrap();
+
+    // Nobody comes in this run.
+    world.run("a").await;
+    world.seen("a", |now| !now.history.is_empty()).await;
+    world.supervisor.stop("a").await.unwrap();
+    let lines = || -> Vec<String> {
+        let Ok(files) = std::fs::read_dir(dir.join("performance")) else {
+            return Vec::new();
+        };
+        files
+            .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+            .flat_map(|text| text.lines().skip(1).map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    };
+    let start = Instant::now();
+    while lines().is_empty() {
+        assert!(start.elapsed() < PATIENCE, "nothing is written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = lines();
+    assert!(lines.iter().all(|line| !line.ends_with(",1")), "{lines:?}");
+}
+
 // How often processor, memory and network are read.
 
 /// Half a second is soon, the other paces are not within a test, and neither is

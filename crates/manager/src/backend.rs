@@ -2311,8 +2311,7 @@ impl Backend for CoreBackend {
         let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
-            store.forget(&id)?;
-            supervisor.removed(&id);
+            supervisor.removing(&id, || store.forget(&id))?;
             open_anew(&files, &id);
             // Its folder stays, and may be added again.
             contents.unlist(&id);
@@ -2327,8 +2326,7 @@ impl Backend for CoreBackend {
         let supervisor = self.supervisor.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
-            store.trash(&id)?;
-            supervisor.removed(&id);
+            supervisor.removing(&id, || store.trash(&id))?;
             open_anew(&files, &id);
             contents.forget(&id);
             Ok(())

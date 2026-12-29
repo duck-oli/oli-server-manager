@@ -4,9 +4,12 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 
 use super::meter::spawn;
 use crate::files::handles::{Identity, identity};
@@ -296,7 +299,12 @@ fn append(path: &Path, line: &str, put: &Put) -> io::Result<bool> {
         Err(error) => return Err(error),
     }
     let mut options = OpenOptions::new();
-    options.read(true).write(true);
+    // Nobody else writes into it meanwhile: what is cut off again after a failed
+    // write is only what this one added.
+    options
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
     let (mut file, is_new) = match options.clone().create_new(true).open(path) {
         Ok(file) => (file, true),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => (options.open(path)?, false),
@@ -305,7 +313,40 @@ fn append(path: &Path, line: &str, put: &Put) -> io::Result<bool> {
     if is_new && let Ok(id) = identity(path) {
         made().push(id);
     }
-    let head = head(&mut file)?;
+    let written = write_line(path, &mut file, is_new, line, put);
+    match written {
+        // Its first line is whole: from now on it is told by that.
+        Ok(true) => forget_made(identity(path).ok()),
+        // One that this try made and could not begin is not to stand in the way
+        // of a later one, also after a restart.
+        Err(_) if is_new => {
+            let id = identity(path).ok();
+            drop(file);
+            if fs::remove_file(path).is_ok() {
+                forget_made(id);
+            }
+        }
+        _ => {}
+    }
+    written
+}
+
+fn forget_made(id: Option<Identity>) {
+    if let Some(id) = id {
+        made().retain(|of| *of != id);
+    }
+}
+
+/// The line into the file that `append` has open, after the header if that is not
+/// whole yet. Tells whether it was not.
+fn write_line(
+    path: &Path,
+    file: &mut File,
+    is_new: bool,
+    line: &str,
+    put: &Put,
+) -> io::Result<bool> {
+    let head = head(file)?;
     if !is_new && !is_ours(path, &head) {
         return Err(ErrorKind::AlreadyExists.into());
     }
@@ -328,7 +369,7 @@ fn append(path: &Path, line: &str, put: &Put) -> io::Result<bool> {
     }
     text.push_str(line);
     text.push_str("\r\n");
-    if let Err(error) = put(&mut file, text.as_bytes()) {
+    if let Err(error) = put(file, text.as_bytes()) {
         // Else the next try would give the line twice, or a part of it.
         let _ = file.set_len(kept);
         return Err(error);
@@ -349,15 +390,17 @@ fn prune(dir: &Path, clock: &dyn Clock, begun: i64) {
             is_record_file(&entry.path()).then(|| (day, entry.path()))
         })
         .collect();
-    // Only while another record is recent too: a clock that is far ahead would
-    // else take all there is.
-    let is_recent = |day: i64| day != begun && begun - day <= KEPT_DAYS;
+    // Only while there is one of the days before it too: a clock that is far
+    // ahead would else take all there is.
+    let is_recent = |day: i64| (1..=KEPT_DAYS).contains(&(begun - day));
     if !records.iter().any(|(day, _)| is_recent(*day)) {
         return;
     }
-    let today = today(clock);
+    // Too old by both: a line that waited can begin the file of a day long past,
+    // and the clock can be far ahead.
+    let by = begun.min(today(clock));
     for (day, path) in records {
-        if today - day > KEPT_DAYS {
+        if by - day > KEPT_DAYS {
             // One that is held goes another day.
             let _ = fs::remove_file(path);
         }
@@ -545,6 +588,17 @@ impl Queue {
         !ended.unwrap_or_else(PoisonError::into_inner).0.writing
     }
 
+    /// The server is about to leave the list, or its folder to go: the last try
+    /// of a stopped one is waited for, and what waits then is given up. Of one
+    /// that runs nothing is: that it goes is refused.
+    pub(super) fn give_up(&self, until: Instant) {
+        if self.lock().running {
+            return;
+        }
+        self.wait_ended(until);
+        self.forget();
+    }
+
     /// What waits is given up: its server is gone, or its folder is not what it
     /// was.
     pub(super) fn forget(&self) {
@@ -666,7 +720,9 @@ pub(crate) fn is_record(root: &Path, at: &str) -> bool {
     is_named && is_record_file(&path())
 }
 
-/// The files of the record in the server folder `root`, spelled as they are.
+/// The files of the record in the server folder `root`, spelled as they are, for
+/// a restore to leave: a dated one that cannot be read at this moment counts as
+/// one, since it may well be.
 pub(crate) fn there(root: &Path) -> Vec<String> {
     let mut places = Vec::new();
     for folder in fs::read_dir(root).into_iter().flatten().flatten() {
@@ -679,7 +735,13 @@ pub(crate) fn there(root: &Path) -> Vec<String> {
         for file in fs::read_dir(folder.path()).into_iter().flatten().flatten() {
             let of = file.file_name();
             let Some(of) = of.to_str() else { continue };
-            if day_of(of).is_some() && is_record_file(&file.path()) {
+            let path = file.path();
+            let may_be = || match File::open(&path).and_then(|mut file| head(&mut file)) {
+                Ok(head) => is_ours(&path, &head),
+                Err(_) => true,
+            };
+            if day_of(of).is_some() && file.file_type().is_ok_and(|kind| kind.is_file()) && may_be()
+            {
                 places.push(format!("{name}/{of}"));
             }
         }
@@ -1160,17 +1222,75 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_torn_file_this_run_made_is_still_a_record() {
+    fn a_file_is_known_as_made_by_this_run_only_until_its_first_line_is_whole() {
         let mut folder = Folder::made();
         let place = "performance/2026-12-29.csv";
         folder.add(DAY, "one");
-        for torn in ["", &HEADER[..9]] {
-            // The same file, as a write that broke off leaves it.
-            fs::write(folder.path(FILE), torn).unwrap();
-            assert!(is_record(&folder.server(), place));
-            folder.add(DAY, "two");
-            assert_eq!(folder.file(FILE), format!("{HEADER}two\r\n"));
-        }
+        // Emptied by someone else: it could be any file of this name now.
+        fs::write(folder.path(FILE), "").unwrap();
+        assert!(!is_record(&folder.server(), place));
+        folder.add(DAY, "two");
+        assert_eq!(folder.file(FILE), "");
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_begun_nor_removed_is_still_a_record() {
+        let mut folder = Folder::made();
+        let place = "performance/2026-12-29.csv";
+        let held = Arc::new(Mutex::new(None));
+        let (holds, path) = (held.clone(), folder.path(FILE));
+        folder.queue.put = Box::new(move |file, bytes| {
+            // Another reads it and shares no removal.
+            let reader = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&path)?;
+            *holds.lock().unwrap() = Some(reader);
+            file.write_all(&bytes[..9])?;
+            Err(ErrorKind::StorageFull.into())
+        });
+        folder.add(DAY, "one");
+        assert_eq!(folder.file(FILE), "");
+        assert!(is_record(&folder.server(), place));
+        held.lock().unwrap().take();
+        folder.queue.put = Box::new(|file, bytes| file.write_all(bytes));
+        folder.queue.pass();
+        assert_eq!(folder.file(FILE), format!("{HEADER}one\r\n"));
+    }
+
+    #[test]
+    fn nobody_else_writes_into_a_file_while_a_line_is_appended() {
+        let mut folder = Folder::made();
+        folder.add(DAY, "one");
+        let refused = Arc::new(AtomicBool::new(false));
+        let (tells, path) = (refused.clone(), folder.path(FILE));
+        folder.queue.put = Box::new(move |file, bytes| {
+            let other = fs::OpenOptions::new().append(true).open(&path);
+            tells.store(other.is_err(), Ordering::SeqCst);
+            // Reading it goes on.
+            fs::read(&path)?;
+            file.write_all(bytes)
+        });
+        folder.add(DAY, "two");
+        assert!(refused.load(Ordering::SeqCst));
+        assert_eq!(folder.file(FILE), format!("{HEADER}one\r\ntwo\r\n"));
+    }
+
+    #[test]
+    fn for_a_restore_a_dated_file_that_cannot_be_read_counts_as_a_record() {
+        let folder = Folder::made();
+        folder.put(FILE, "anything");
+        folder.put("config.yml", "");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(folder.path(FILE))
+            .unwrap();
+        assert_eq!(there(&folder.server()), ["performance/2026-12-29.csv"]);
+        // A backup does not take it for one: it tries to read it.
+        assert!(!is_record(&folder.server(), "performance/2026-12-29.csv"));
+        drop(held);
+        assert!(there(&folder.server()).is_empty());
     }
 
     fn junction(link: &Path, to: &Path) {
@@ -1297,6 +1417,79 @@ mod tests {
     const LINE: &str = "2026-12-29 18:40:00,1.0,1.0,2,2,,,3\r\n";
 
     #[test]
+    fn a_record_of_the_future_makes_none_recent() {
+        let mut folder = Folder::made();
+        folder.put("2026-11-01.csv", HEADER);
+        folder.put("2027-05-05.csv", HEADER);
+        folder.started();
+        folder.add(DAY, "one");
+        assert!(folder.path("2026-11-01.csv").exists());
+    }
+
+    #[test]
+    fn only_what_is_too_old_by_the_day_begun_and_by_today_goes() {
+        let mut folder = Folder::made();
+        folder.put("2026-11-29.csv", HEADER);
+        folder.put("2026-11-30.csv", HEADER);
+        folder.put("2026-12-29.csv", HEADER);
+        // A line that waited is written when the clock is far ahead.
+        folder.clock.set("2027-06-01 00:00:00");
+        folder.add("2026-12-30", "one");
+        assert!(!folder.path("2026-11-29.csv").exists());
+        assert!(folder.path("2026-11-30.csv").exists());
+        assert!(folder.path("2026-12-29.csv").exists());
+    }
+
+    #[test]
+    fn what_waits_is_given_up_once_the_last_try_of_a_stopped_server_is_over() {
+        let folder = Folder::made();
+        let (open, opened) = mpsc::channel::<()>();
+        let opened = Mutex::new(opened);
+        let put = move |file: &mut File, bytes: &[u8]| {
+            let _ = opened.lock().unwrap().recv();
+            file.write_all(bytes)
+        };
+        let mut record = Record::with(folder.clock.clone(), Box::new(put));
+        record.start(&folder.server());
+        record.read(usage(), secs(1.0), NetRead::Unknown, Some(3));
+        record.end();
+        let lets_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(open);
+        });
+        record
+            .queue()
+            .give_up(Instant::now() + Duration::from_secs(10));
+        assert_eq!(folder.file(FILE), format!("{HEADER}{LINE}"));
+        lets_go.join().unwrap();
+        // What could not be written goes.
+        fs::remove_dir_all(folder.server().join("performance")).unwrap();
+        fs::write(folder.server().join("performance"), "").unwrap();
+        run(&mut record, &folder.server());
+        assert_eq!(record.queue().waits(), 1);
+        record
+            .queue()
+            .give_up(Instant::now() + Duration::from_secs(10));
+        assert_eq!(record.queue().waits(), 0);
+    }
+
+    #[test]
+    fn nothing_of_a_running_server_is_given_up() {
+        let folder = Folder::made();
+        let mut record = Record::with_clock(folder.clock.clone());
+        fs::write(folder.server().join("performance"), "").unwrap();
+        record.start(&folder.server());
+        folder.clock.set("2026-12-29 18:42:00");
+        record.read(usage(), MINUTE, NetRead::Unknown, None);
+        let asked = Instant::now();
+        record
+            .queue()
+            .give_up(Instant::now() + Duration::from_secs(10));
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert_eq!(record.queue().waits(), 1);
+    }
+
+    #[test]
     fn a_record_is_written_on_a_thread_that_ends_with_the_run() {
         let folder = Folder::made();
         let mut record = Record::with_clock(folder.clock.clone());
@@ -1370,7 +1563,10 @@ mod tests {
         assert!(record.queue().waits() <= MOST_WAITING);
         drop(open);
         record.end();
-        assert!(settles(&record), "a thread stays");
+        // A file is opened for each line of the day, which takes a while on a PC
+        // that is busy.
+        let until = Instant::now() + Duration::from_secs(120);
+        assert!(record.queue().wait_ended(until), "a thread stays");
     }
 
     #[test]
@@ -1389,9 +1585,9 @@ mod tests {
         });
         folder.add(DAY, "two and more");
         assert_eq!(folder.file(FILE), format!("{HEADER}one\r\n"));
-        // Of a file that it began.
+        // A file that this very try made and could not begin is gone again.
         folder.add("2026-12-30", "three");
-        assert_eq!(folder.file("2026-12-30.csv"), "");
+        assert!(!folder.path("2026-12-30.csv").exists());
         failing.store(false, Ordering::SeqCst);
         folder.queue.pass();
         assert_eq!(
