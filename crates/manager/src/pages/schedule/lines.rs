@@ -21,6 +21,12 @@ pub(super) struct Line<T> {
 }
 
 impl<T> Line<T> {
+    /// Whether it went so short ago that it is still seen.
+    pub fn closing(&self, now: Option<Instant>) -> bool {
+        let since = self.left.zip(now);
+        since.is_some_and(|(left, now)| now - left < motion::LEAVE)
+    }
+
     /// Whether it came so short ago that it may not have been drawn yet.
     pub fn born(&self, now: Option<Instant>) -> bool {
         let since = self.born.zip(now);

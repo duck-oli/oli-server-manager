@@ -24,7 +24,7 @@ use crate::{app::schedule::SchedulePatch, shell::line};
 use super::{
     After, EditTarget, OpenPopover, SchedulePage,
     lines::Lines,
-    text::{format_wait, power_label},
+    text::{format_wait, parse_wait, power_label},
 };
 
 const WAIT_PRESETS: [(u32, &str); 8] = [
@@ -83,6 +83,15 @@ impl SchedulePage {
             return;
         }
         self.open_popover = None;
+        // A value that cannot be taken stays in its field, and nothing moves.
+        let refused = self.edit.as_ref().is_some_and(|edit| {
+            matches!(edit.target, EditTarget::CustomWait { .. })
+                && parse_wait(edit.input.read(cx).value().trim()).is_none()
+        });
+        if refused {
+            self.commit_edit(true, window, cx);
+            return;
+        }
         // What is being typed is saved first, on the step it was typed on.
         self.commit_edit(false, window, cx);
         self.edit = None;
@@ -453,14 +462,19 @@ impl SchedulePage {
             self.focus_step = None;
             row_focus.focus(window, cx);
         }
-        // Once, when it comes to the row: the wheel is free after that. gpui
-        // brings its buttons into view by itself, but not such a row.
+        // Once, when it comes to the row: the wheel is free while it stays.
+        // gpui brings its buttons into view by itself, but not such a row.
         let mut reached = false;
+        let row_of = SharedString::from(format!("{sched_id}-{key}"));
         if there && row_focus.is_focused(window) {
-            let at = (SharedString::from(format!("{sched_id}-{key}")), ix);
+            let at = (row_of, ix);
             reached = self.row_with_keyboard.as_ref() != Some(&at);
             reached &= window.last_input_was_keyboard();
             self.row_with_keyboard = Some(at);
+        } else if let Some((had, _)) = &self.row_with_keyboard
+            && *had == row_of
+        {
+            self.row_with_keyboard = None;
         }
         let scroll = self.scroll.clone();
 

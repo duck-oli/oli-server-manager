@@ -97,6 +97,20 @@ impl InlineEdit {
     }
 }
 
+/// What the field of `target` was begun from.
+fn opened_by(target: &EditTarget) -> After {
+    match target {
+        EditTarget::Name { schedule_id, .. } => After::Name(schedule_id.clone()),
+        EditTarget::StepText {
+            schedule_id, index, ..
+        }
+        | EditTarget::CustomWait {
+            schedule_id, index, ..
+        } => After::Value(schedule_id.clone(), *index),
+        EditTarget::NewStepText { schedule_id, .. } => After::Add(schedule_id.clone()),
+    }
+}
+
 /// Where the keyboard goes once what had it is gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum After {
@@ -223,6 +237,7 @@ impl SchedulePage {
             self.steps.clear();
             self.stands = None;
             self.focus_after = None;
+            self.row_with_keyboard = None;
         }
         if id != self.server {
             self.server = id.clone();
@@ -387,16 +402,7 @@ impl SchedulePage {
     }
 
     fn cancel_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.focus_after = self.edit.take().map(|edit| match edit.target {
-            EditTarget::Name { schedule_id, .. } => After::Name(schedule_id),
-            EditTarget::StepText {
-                schedule_id, index, ..
-            }
-            | EditTarget::CustomWait {
-                schedule_id, index, ..
-            } => After::Value(schedule_id, index),
-            EditTarget::NewStepText { schedule_id, .. } => After::Add(schedule_id),
-        });
+        self.focus_after = self.edit.take().map(|edit| opened_by(&edit.target));
         cx.notify();
     }
 
@@ -405,6 +411,9 @@ impl SchedulePage {
             return;
         };
         let raw = edit.input.read(cx).value().trim().to_string();
+        // Entered, the keyboard goes where the field was begun from. Left for
+        // something else, it stays there.
+        let mut back = on_enter.then(|| opened_by(&edit.target));
         match &edit.target {
             EditTarget::CustomWait {
                 schedule_id,
@@ -444,6 +453,14 @@ impl SchedulePage {
                 let (schedule_id, is_command) = (schedule_id.clone(), *is_command);
                 self.edit = None;
                 if !raw.is_empty() {
+                    // The new step, at the end of the list.
+                    if back.take().is_some() {
+                        let server = self.server.clone().unwrap_or_default();
+                        let schedules = self.model.read(cx).schedules_of(&server);
+                        let of =
+                            schedules.and_then(|all| all.iter().find(|one| one.id == schedule_id));
+                        self.focus_step = of.map(|of| (schedule_id.clone(), of.steps.len()));
+                    }
                     let step = if is_command {
                         Step::Command { text: raw }
                     } else {
@@ -485,6 +502,9 @@ impl SchedulePage {
                 }
                 cx.notify();
             }
+        }
+        if self.edit.is_none() {
+            self.focus_after = back;
         }
     }
 
@@ -759,6 +779,8 @@ impl SchedulePage {
             }
         });
 
+        let run_id = SharedString::from(format!("schedule-run-or-stop-{sched_id}"));
+        let run_focus = keyed_focus(&run_id.into(), window, cx);
         let run_or_stop: AnyElement = if running.is_some() {
             button(
                 SharedString::from(format!("schedule-stop-{sched_id}")),
@@ -766,6 +788,7 @@ impl SchedulePage {
                 BtnStyle::Secondary,
             )
             .small()
+            .track_focus(&run_focus)
             .name(format!("{name}, 멈추기"))
             .on_click(cx.listener({
                 let sched_id = sched_id.clone();
@@ -779,6 +802,7 @@ impl SchedulePage {
                 &format!("{name}, 바로 실행"),
             )
             .small()
+            .track_focus(&run_focus)
             .disabled(schedule.steps.is_empty())
             .on_click(cx.listener({
                 let sched_id = sched_id.clone();
@@ -972,7 +996,13 @@ impl Render for SchedulePage {
         };
 
         let now = (!cx.reduce_motion()).then(|| cx.background_executor().now());
-        let none = schedules.is_empty();
+        let ids: Vec<String> = schedules.iter().map(|one| one.id.clone()).collect();
+        // Also with none left, while the last card still closes.
+        if !ids.is_empty() || !self.cards.all().is_empty() {
+            self.cards.follow(&ids, matched_alike, now, false);
+        }
+        let closing = self.cards.all().iter().any(|card| card.closing(now));
+        let none = ids.is_empty() && !closing;
         let arrived = arriving_in("schedule-list", server.clone(), none, window, cx);
         if none {
             self.cards = Lines::default();
@@ -998,8 +1028,6 @@ impl Render for SchedulePage {
                 .into_any_element();
         }
 
-        let ids: Vec<String> = schedules.iter().map(|one| one.id.clone()).collect();
-        self.cards.follow(&ids, matched_alike, now, false);
         let stands = self.stands.take();
         for one in &schedules {
             let steps = self.steps.entry(one.id.clone()).or_default();
@@ -1067,6 +1095,9 @@ impl Render for SchedulePage {
             .children(cards);
 
         div()
+            // What is kept of what is drawn here is this server's own: every
+            // server has an automatic backup.
+            .id(SharedString::from(format!("schedules-of-{server}")))
             .flex_1()
             .min_h_0()
             .flex()

@@ -1818,3 +1818,194 @@ fn a_ring_turns_while_the_list_is_read_for_the_first_time(cx: &mut TestAppContex
     assert!(!run.has(cx, "예약을 읽는 중"));
     assert!(run.has(cx, FIRST));
 }
+
+fn value_of(run: &Run, cx: &mut TestAppContext, name: &str) -> String {
+    run.step(cx, |window, _| {
+        let found = window.find_by_label(name);
+        found.value().unwrap_or_default().to_string()
+    })
+}
+
+#[gpui_kit::test]
+fn a_value_that_cannot_be_taken_keeps_its_step_where_it_is(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, FIRST);
+    run.click(cx, "매일 다시 시작, 2단계 기다리기: 5분");
+    run.click(cx, "직접 입력");
+    let field = "매일 다시 시작, 2단계 기다리기 입력";
+    run.type_in(cx, field, "3시간");
+    let before = steps_of(&run, 0);
+    run.press(cx, "alt-up");
+    assert_eq!(steps_of(&run, 0), before);
+    assert!(run.focused(cx, field));
+    assert_eq!(value_of(&run, cx, field), "3시간");
+    assert!(run.shows(cx, "1초에서 2시간 사이로 정하세요."));
+}
+
+#[gpui_kit::test]
+fn the_last_schedule_that_is_deleted_closes_before_the_empty_page(cx: &mut TestAppContext) {
+    let backend = DemoBackend::mockup();
+    let mut plans = backend.plans_now(OAK);
+    plans.schedules.truncate(1);
+    let line = format!("schedule-line-{}", plans.schedules[0].id);
+    backend.set_plans(OAK, plans);
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+    moving(&run, cx);
+    let height = |cx: &mut TestAppContext| {
+        let line = gpui_kit::SharedString::from(line.clone());
+        run.step(cx, |window, _| {
+            window
+                .try_find(line)
+                .map(|found| found.bounds().size.height)
+        })
+    };
+    let full = height(cx).unwrap();
+    run.click(cx, "매일 다시 시작, 메뉴");
+    wait(&run, cx, 400);
+    run.click(cx, "매일 다시 시작, 지우기");
+    wait(&run, cx, 400);
+    run.click(cx, "지우기");
+    wait(&run, cx, 40);
+    let between = height(cx).expect("the card is still seen");
+    assert!(
+        between > px(0.) && between < full,
+        "{between:?} of {full:?}"
+    );
+    wait(&run, cx, 400);
+    assert!(run.shows(cx, "예약이 없습니다"));
+    assert_eq!(height(cx), None);
+}
+
+/// Every server has an automatic backup: that of one is not that of another.
+#[gpui_kit::test]
+fn what_is_open_on_one_server_does_not_close_on_another(cx: &mut TestAppContext) {
+    let backend = DemoBackend::mockup();
+    let mut plans = backend.plans_now(OAK);
+    plans.schedules.retain(|one| one.id == AUTO_BACKUP);
+    let name = plans.schedules[0].name.clone();
+    backend.set_plans(LAB, plans);
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+    let toggle = format!("{name}, 단계 보기");
+    let step = format!("{name}, 1단계 자동 백업");
+    let select = |cx: &mut TestAppContext, id: &str| {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.select(id, cx)));
+        cx.run_until_parked();
+        run.step(cx, |_, _| ());
+    };
+    // Both lists are read before, so that the other one is there at once.
+    select(cx, LAB);
+    select(cx, OAK);
+    run.click(cx, &toggle);
+    assert!(run.has(cx, &step));
+    moving(&run, cx);
+    select(cx, LAB);
+    assert!(!run.expanded(cx, &toggle));
+    assert!(
+        !run.has(cx, &step),
+        "nothing of the other server closes here"
+    );
+}
+
+#[gpui_kit::test]
+fn a_row_that_gets_the_keyboard_again_is_brought_into_sight_again(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    let window = run.open(cx);
+    let resize = |cx: &mut TestAppContext, height: f32| {
+        VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(height)));
+        cx.run_until_parked();
+    };
+    resize(cx, 2000.);
+    let names: Vec<String> = run.backend.plans_now(OAK).schedules[..]
+        .iter()
+        .map(|one| one.name.clone())
+        .collect();
+    for name in &names {
+        run.click(cx, &format!("{name}, 단계 보기"));
+    }
+    resize(cx, 600.);
+    let row = format!("{}, 1단계 전원", names[names.len() - 1]);
+    let in_sight = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let list = window.find("schedule-list").bounds();
+            let at = window.find_by_label(&row).bounds();
+            at.top() >= list.top() && at.bottom() <= list.bottom()
+        })
+    };
+    run.tab_to(cx, &row);
+    assert!(in_sight(cx));
+    run.press(cx, "tab");
+    let wheel = |cx: &mut TestAppContext| {
+        run.step(cx, |window, cx| {
+            let delta = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(2000.)));
+            window.scroll("schedule-list", delta, cx);
+        });
+    };
+    wheel(cx);
+    assert!(!in_sight(cx), "the wheel took it out of sight");
+    run.press(cx, "shift-tab");
+    assert!(run.focused(cx, &row));
+    assert!(in_sight(cx));
+    // While the keyboard stays, the wheel is free.
+    wheel(cx);
+    assert!(!in_sight(cx));
+}
+
+#[gpui_kit::test]
+fn enter_leaves_the_keyboard_where_the_field_was(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, FIRST);
+
+    run.tab_to(cx, "매일 다시 시작, 이름 바꾸기");
+    run.press(cx, "enter");
+    run.type_focused(cx, " 둘");
+    run.press(cx, "enter");
+    let name = run.backend.plans_now(OAK).schedules[0].name.clone();
+    assert!(run.focused(cx, &format!("{name}, 이름 바꾸기")));
+    assert!(!run.has(cx, &format!("{name}, 이름 입력")));
+
+    let message = format!("{name}, 1단계 메시지: 5분 뒤 서버를 다시 시작합니다");
+    run.tab_to(cx, &message);
+    run.press(cx, "enter");
+    run.press(cx, "enter");
+    assert!(run.focused(cx, &message));
+
+    let wait_ = format!("{name}, 2단계 기다리기: 5분");
+    run.tab_to(cx, &wait_);
+    run.press(cx, "enter");
+    run.click(cx, "직접 입력");
+    run.press(cx, "enter");
+    assert!(run.focused(cx, &wait_));
+
+    let add = format!("{name}, 단계 추가");
+    run.tab_to(cx, &add);
+    run.press(cx, "enter");
+    run.click(cx, "단계 추가, 메시지");
+    run.type_focused(cx, "곧 닫습니다");
+    run.press(cx, "enter");
+    assert!(run.focused(cx, &format!("{name}, 4단계 메시지")));
+
+    // Nothing written: back to where it was begun.
+    run.tab_to(cx, &add);
+    run.press(cx, "enter");
+    run.click(cx, "단계 추가, 메시지");
+    run.press(cx, "enter");
+    assert!(run.focused(cx, &add));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_stays_on_running_and_stopping(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    set_players(&run, cx, 0);
+    let (play, stop) = ("매일 다시 시작, 바로 실행", "매일 다시 시작, 멈추기");
+    run.tab_to(cx, play);
+    run.press(cx, "enter");
+    assert!(run.focused(cx, stop));
+    run.press(cx, "enter");
+    assert!(run.focused(cx, play));
+}
