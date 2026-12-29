@@ -22,8 +22,8 @@ use mcsm_core::{
     schedule::Running,
 };
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, button, card, dialog, focus_mark, icon,
-    icon_button, keyed_focus, popover, status_dot, switch, text_input,
+    BtnStyle, Dot, IconName, InputState, Surface, ToastId, button, card, close_toast, dialog,
+    focus_mark, icon, icon_button, keyed_focus, popover, status_dot, switch, text_input, toast,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_margin_scrollbar,
 };
@@ -92,6 +92,15 @@ impl InlineEdit {
     }
 }
 
+/// The notice of a step that was taken out, as the page keeps it.
+struct Notified {
+    server: String,
+    id: ToastId,
+    /// How many changes of the server had been begun then. After another one
+    /// the place the step came from may be another: there is no way back.
+    begun: u64,
+}
+
 pub struct SchedulePage {
     model: Entity<AppModel>,
     /// The server whose schedules are shown.
@@ -110,6 +119,8 @@ pub struct SchedulePage {
     seen_dropped: u64,
     /// Whether the initial `--demo schedule-*` state has been applied.
     demo_applied: bool,
+    /// The notice of the step that was taken out last.
+    toast: Option<Notified>,
     scroll: ScrollHandle,
     _tick: Task<()>,
 }
@@ -147,6 +158,7 @@ impl SchedulePage {
             seen_added: 0,
             seen_dropped: 0,
             demo_applied: false,
+            toast: None,
             scroll: ScrollHandle::new(),
             _tick: tick,
         };
@@ -174,10 +186,20 @@ impl SchedulePage {
             self.seen_added = seq;
             self.expanded.insert(sched_id.to_string());
         }
+        // The way back goes with a further change, over another server, and
+        // where the step turned out not to be gone at all.
+        let mut is_past = self.toast.as_ref().is_some_and(|toast| {
+            self.server.as_ref() != Some(&toast.server)
+                || model.schedules_begun(&toast.server) != toast.begun
+        });
         if let Some((number, server, dropped)) = model.dropped_schedule()
             && number != self.seen_dropped
         {
             self.seen_dropped = number;
+            is_past |= self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.server == server);
             // What is typed or chosen there was begun on steps that are not
             // shown any more: it is closed without saving, so that it lands
             // on no other step.
@@ -218,7 +240,38 @@ impl SchedulePage {
                 }
             }
         }
+        if is_past && let Some(toast) = self.toast.take() {
+            close_toast(toast.id, window, cx);
+        }
         cx.notify();
+    }
+
+    /// Says that the step was taken out, with the way back: `back` is the change
+    /// that undoes it.
+    fn say_step_gone(
+        &mut self,
+        server: String,
+        schedule_id: String,
+        number: usize,
+        back: SchedulePatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let begun = self.model.read(cx).schedules_begun(&server);
+        let page = cx.entity().downgrade();
+        let of = server.clone();
+        let shown = toast(format!("{number}단계를 지웠습니다"))
+            .action("되돌리기", move |_, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    let still = page.server.as_ref() == Some(&of)
+                        && page.model.read(cx).schedules_begun(&of) == begun;
+                    if still {
+                        page.patch(&schedule_id, back.clone(), cx);
+                    }
+                });
+            })
+            .show_numbered(window, cx);
+        self.toast = shown.map(|id| Notified { server, id, begun });
     }
 
     /// Opens the templates dialog (`#add`).
