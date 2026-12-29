@@ -2,7 +2,7 @@
 //! else, and where the game may be without it with a switch. Then what the friend put in,
 //! which can be turned off all at once.
 
-use std::{cell::Cell, collections::HashSet, rc::Rc};
+use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AnyElement, Context, Div, ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement,
@@ -10,7 +10,7 @@ use gpui_kit::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     Window, base::ElementExt as _, div, point, prelude::FluentBuilder as _,
 };
-use mcsm_link::{File, Place, Source};
+use mcsm_link::{File, Pack, Place, Source};
 use mcsm_ui::{
     IconName, card, context_menu,
     find::modrinth_page,
@@ -20,13 +20,13 @@ use mcsm_ui::{
 };
 
 use crate::{
-    fit::{self, Ask},
+    fit::{self, Ask, Plan},
     line::with,
-    own::Mine,
+    own::{List, Mine},
     pages::{find::section, server::name_of},
     parts::{cut, said, tile},
     shell::Shell,
-    shown::{Files, Id, Shown},
+    shown::{Files, Id, Of, Shown},
 };
 
 pub(crate) struct Contents {
@@ -38,6 +38,7 @@ pub(crate) struct Contents {
     scroll: ScrollHandle,
     /// Below the button of the menu of the line the keyboard stands at.
     below: Below,
+    pub(crate) lines: Lines,
 }
 
 /// How many lines are drawn before it is known how many are seen.
@@ -51,11 +52,13 @@ impl Contents {
             of: None,
             scroll: ScrollHandle::new(),
             below: Rc::default(),
+            lines: Lines::default(),
         }
     }
 }
 
 /// A line of the list.
+#[derive(Clone)]
 struct Row {
     title: String,
     /// The name of its file.
@@ -148,6 +151,84 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
     Some(rows.chain(mine).collect())
 }
 
+/// The lines of a list, and where they are.
+struct Made {
+    rows: Vec<Row>,
+    places: Places,
+}
+
+/// What the lines of a list are made of. While it is the same, so are they.
+#[derive(PartialEq, Eq)]
+struct MadeOf {
+    id: Id,
+    place: Place,
+    pack: Option<Arc<Pack>>,
+    mine: Arc<List>,
+    plan: Option<Arc<Plan>>,
+    off: Vec<(Place, String)>,
+}
+
+/// The lines of the list in front and how many each tab has, made anew only when
+/// something in them changed: not for a word of progress, nor while the list is
+/// scrolled.
+#[derive(Default)]
+pub(crate) struct Lines {
+    made: Option<(MadeOf, Rc<Made>)>,
+    counted: Option<Counted>,
+}
+
+/// The list of the server and the friend's own, and how many of each kind they have.
+type Counted = (Option<Arc<Pack>>, Arc<List>, [usize; 3]);
+
+impl Lines {
+    /// `None` while the list of the server is not known.
+    fn of(&mut self, shown: &Shown, id: &Id, place: Place) -> Option<Rc<Made>> {
+        let of = shown.of.get(id)?;
+        let plan = match &of.files {
+            Files::Known(known) => Some(known.plan.clone()),
+            _ => None,
+        };
+        let now = MadeOf {
+            id: id.clone(),
+            place,
+            pack: of.pack.clone(),
+            mine: of.mine.clone(),
+            plan,
+            off: of.own.off.clone(),
+        };
+        if let Some((was, made)) = &mut self.made
+            && *was == now
+        {
+            // By these they are told apart at once the next time.
+            *was = now;
+            return Some(made.clone());
+        }
+        let rows = rows(shown, id, place)?;
+        let places = Places::of(&rows);
+        let made = Rc::new(Made { rows, places });
+        self.made = Some((now, made.clone()));
+        Some(made)
+    }
+
+    /// How many the server and the friend have of each kind, as [`Place`] counts them.
+    pub(crate) fn counts(&mut self, of: &Of) -> [usize; 3] {
+        if let Some((pack, mine, counts)) = &self.counted
+            && *pack == of.pack
+            && *mine == of.mine
+        {
+            return *counts;
+        }
+        let mut counts = [0; 3];
+        let files = of.pack.iter().flat_map(|pack| &pack.files);
+        let places = files.map(|file| file.place);
+        for place in places.chain(of.mine.files.iter().map(|one| one.place)) {
+            counts[place as usize] += 1;
+        }
+        self.counted = Some((of.pack.clone(), of.mine.clone(), counts));
+        counts
+    }
+}
+
 /// How high all of a list is, and where each of its lines begins. Only those that are
 /// seen are drawn.
 #[derive(Clone, Copy)]
@@ -195,12 +276,24 @@ impl Places {
         }
     }
 
-    /// Those that lie between these two heights.
-    fn between(self, from: Pixels, to: Pixels) -> impl Iterator<Item = usize> {
-        (0..self.servers + self.own).filter(move |at| {
-            let top = self.top(*at);
-            top + size::CONTENT_ROW >= from && top <= to
-        })
+    /// Those that lie between these two heights, found without walking the others.
+    fn between(self, from: Pixels, to: Pixels) -> Range<usize> {
+        let first = self.first(|at| self.top(at) + size::CONTENT_ROW >= from);
+        let end = self.first(|at| self.top(at) > to);
+        first..end.max(first)
+    }
+
+    /// The first line of which this holds, as it then does of all that come after.
+    fn first(self, holds: impl Fn(usize) -> bool) -> usize {
+        let (mut low, mut high) = (0, self.servers + self.own);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match holds(middle) {
+                true => high = middle,
+                false => low = middle + 1,
+            }
+        }
+        low
     }
 }
 
@@ -249,10 +342,11 @@ impl Shell {
             self.server.contents.scroll = ScrollHandle::new();
         }
         let name = name_of(place);
-        let Some(rows) = rows(self.shown(cx), id, place) else {
+        let shown = self.shown(cx);
+        let Some(made) = self.server.contents.lines.of(shown, id, place) else {
             return div().into_any_element();
         };
-        let count = rows.len();
+        let count = made.rows.len();
         if count == 0 {
             return div()
                 .flex()
@@ -266,7 +360,7 @@ impl Shell {
                 .into_any_element();
         }
         self.server.contents.cursor = self.server.contents.cursor.min(count - 1);
-        let places = Places::of(&rows);
+        let places = made.places;
         let scroll = self.server.contents.scroll.clone();
         // Until it was laid out once, what the largest window shows.
         let seen = match scroll.bounds().size.height {
@@ -274,26 +368,25 @@ impl Shell {
             seen => seen,
         };
         let from = -scroll.offset().y;
-        let drawn: HashSet<usize> = places
-            .between(from - size::CONTENT_ROW, from + seen + size::CONTENT_ROW)
-            // What the keyboard stands at is read also while it is not seen.
-            .chain([self.server.contents.cursor])
-            .collect();
+        let near = places.between(from - size::CONTENT_ROW, from + seen + size::CONTENT_ROW);
+        // What the keyboard stands at is read also while it is not seen.
+        let cursor = self.server.contents.cursor;
+        let above = (cursor < near.start).then_some(cursor);
+        let below = (cursor >= near.end).then_some(cursor);
         let of = self.shown(cx).of.get(id);
         let all_off = of.is_some_and(|of| of.mine.is_all_off(place));
         let mut lines = Vec::new();
-        for (at, row) in rows.into_iter().enumerate() {
-            if drawn.contains(&at) {
-                let line = self.contents_row(id, at, count, row, all_off, window, cx);
-                lines.push(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(places.top(at))
-                        .child(line),
-                );
-            }
+        for at in above.into_iter().chain(near).chain(below) {
+            let row = made.rows[at].clone();
+            let line = self.contents_row(id, at, count, row, all_off, window, cx);
+            lines.push(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(places.top(at))
+                    .child(line),
+            );
         }
         let all = div()
             .relative()
@@ -584,12 +677,14 @@ impl Shell {
     }
 
     fn turn_at_cursor(&mut self, cx: &mut Context<Self>) {
-        let list = &self.server.contents;
-        let Some((id, place)) = list.of.clone() else {
+        let Some((id, place)) = self.server.contents.of.clone() else {
             return;
         };
-        let rows = rows(self.shown(cx), &id, place).unwrap_or_default();
-        let row = rows.get(list.cursor);
+        let shown = self.shown(cx);
+        let Some(made) = self.server.contents.lines.of(shown, &id, place) else {
+            return;
+        };
+        let row = made.rows.get(self.server.contents.cursor);
         if let Some((row, on)) = row.and_then(|row| Some((row, row.on?))) {
             cx.stop_propagation();
             let shown = self.shown(cx).of.get(&id);
@@ -606,12 +701,13 @@ impl Shell {
     }
 
     fn menu_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let list = &self.server.contents;
-        let Some((id, place)) = list.of.clone() else {
+        let Some((id, place)) = self.server.contents.of.clone() else {
             return;
         };
-        let rows = rows(self.shown(cx), &id, place).unwrap_or_default();
-        let one = rows.into_iter().nth(list.cursor).and_then(|row| row.mine);
+        let shown = self.shown(cx);
+        let made = self.server.contents.lines.of(shown, &id, place);
+        let list = &self.server.contents;
+        let one = made.and_then(|made| made.rows.get(list.cursor)?.mine.clone());
         if let (Some(one), Some(at)) = (one, list.below.get()) {
             cx.stop_propagation();
             self.show_menu(&id, &one, at, window, cx);
@@ -659,4 +755,116 @@ fn group(high: Pixels) -> Div {
         .pr(size::CONTENT_MENU_PAD + size::CONTENT_ROW_GAP + size::ICON_BUTTON_SMALL)
         .text(text::CAPTION)
         .text_color(color::DIM)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        own::{At, List, Mine},
+        shown::{Doing, Of, Step},
+    };
+
+    fn id() -> Id {
+        Id {
+            host: [1; 32],
+            server: "lab".into(),
+        }
+    }
+
+    fn file(name: &str) -> File {
+        File {
+            place: Place::Mod,
+            name: name.into(),
+            title: name.into(),
+            number: None,
+            size: 1,
+            sha512: [1; 64],
+            must: false,
+            from: Source::Host,
+        }
+    }
+
+    fn mine(number: u64, name: &str) -> List {
+        List {
+            number,
+            files: vec![Mine {
+                at: At::new(Place::Mod, name),
+                place: Place::Mod,
+                name: name.into(),
+                title: name.into(),
+                number: None,
+                project: None,
+                on: true,
+                bad: None,
+                doubt: None,
+            }],
+            all_off: Vec::new(),
+        }
+    }
+
+    fn shown() -> Shown {
+        let pack = Pack {
+            list: 1,
+            memory_mb: 4096,
+            jvm: Vec::new(),
+            modpack: None,
+            files: vec![file("a.jar")],
+            left_out: 0,
+            left_out_needed: false,
+        };
+        let of = Of {
+            pack: Some(pack.into()),
+            mine: mine(1, "b.jar").into(),
+            ..Of::default()
+        };
+        let mut shown = Shown::default();
+        shown.of.insert(id(), of);
+        shown
+    }
+
+    #[test]
+    fn lines_are_made_anew_only_when_something_in_them_changed() {
+        let mut lines = Lines::default();
+        let mut shown = shown();
+        let first = lines.of(&shown, &id(), Place::Mod).unwrap();
+        assert_eq!(first.rows.len(), 2);
+        // A word of progress is none of theirs.
+        shown.doing = Some(Doing {
+            id: id(),
+            step: Step::Preparing,
+            plays: true,
+            by_door: false,
+        });
+        let next = lines.of(&shown.clone(), &id(), Place::Mod).unwrap();
+        assert!(Rc::ptr_eq(&first, &next));
+        // What is turned off, what the friend has and another tab each are.
+        let of = shown.of.get_mut(&id()).unwrap();
+        of.own.off.push((Place::Mod, "a.jar".into()));
+        let turned = lines.of(&shown, &id(), Place::Mod).unwrap();
+        assert!(!Rc::ptr_eq(&first, &turned));
+        assert_eq!(turned.rows[0].on, Some(false));
+        shown.of.get_mut(&id()).unwrap().mine = mine(2, "c.jar").into();
+        let changed = lines.of(&shown, &id(), Place::Mod).unwrap();
+        assert_eq!(changed.rows[1].name, "c.jar");
+        let packs = lines.of(&shown, &id(), Place::ResourcePack).unwrap();
+        assert!(packs.rows.is_empty());
+    }
+
+    #[test]
+    fn the_lines_that_are_seen_are_those_that_every_line_would_tell() {
+        for (servers, own) in [(0, 0), (0, 3), (3, 0), (1, 1), (40, 25)] {
+            let places = Places { servers, own };
+            for step in 0..300 {
+                let from = size::CONTENT_ROW * (step as f32 / 3.) - size::CONTENT_ROW * 2.;
+                let to = from + size::CONTENT_ROW * 7.5;
+                let every = (0..servers + own).filter(|at| {
+                    let top = places.top(*at);
+                    top + size::CONTENT_ROW >= from && top <= to
+                });
+                let seen: Vec<usize> = places.between(from, to).collect();
+                assert_eq!(seen, every.collect::<Vec<_>>(), "{servers} {own} {step}");
+            }
+        }
+    }
 }

@@ -2546,3 +2546,35 @@ async fn what_ends_behind_a_page_that_is_not_seen_is_not_looked_through() {
     world.ends(Ended::Fine).await;
     assert_eq!(asked_for_files(&world), Vec::<String>::new());
 }
+
+/// Where the lists of a server lie, which a copy would have elsewhere.
+fn lists(shown: &Shown) -> (usize, usize) {
+    let of = &shown.of[&id("lab")];
+    let Files::Known(known) = &of.files else {
+        panic!("{:?}", of.files);
+    };
+    let mine = of.mine.files.as_ptr() as usize;
+    (mine, known.plan.from_host.as_ptr() as usize)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_word_of_progress_copies_no_list() {
+    let world = world_with(two(), |told| {
+        told.fitted = vec!["lab".into(), "oak".into()];
+        told.mine.files = vec![my_mod("a.jar")];
+        let ask = Ask::NewFromHost(vec!["눈싸움.jar".into()]);
+        told.plans
+            .insert("lab".into(), plan(ask, 100 * MB, vec![[1; 64]]));
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    world.fake.hold("fit");
+    world.press("lab");
+    world.called("fit lab").await;
+    let before = world.now();
+    sleep(Duration::from_millis(250)).await;
+    let after = world.now();
+    assert_ne!(step(&before), step(&after), "something was told");
+    assert_eq!(lists(&after), lists(&before));
+}

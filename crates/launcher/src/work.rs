@@ -506,7 +506,7 @@ impl Inner {
                 return;
             }
             other_game = of.mine.has_mods_on() != done.list.has_mods_on();
-            of.mine = done.list.clone();
+            of.mine = Arc::new(done.list.clone());
             if other_game {
                 // It may start with another loader now.
                 of.sized = None;
@@ -852,6 +852,7 @@ impl Inner {
                 .as_ref()
                 .filter(|(one, _)| Some(one) == now.as_ref());
             size = sized.map(|(_, bytes)| *bytes);
+            let plan = shared(&of.files, plan);
             of.files = Files::Known(Known {
                 plan,
                 game_bytes: size,
@@ -971,10 +972,13 @@ impl Inner {
         if state.job.as_ref().is_none_or(|job| job.number != number) {
             return false;
         }
-        self.change(|shown| {
-            if let Some(doing) = &mut shown.doing {
+        // Not by `change`, which copies all that is shown to tell whether it changed.
+        self.shown.send_if_modified(|shown| match &mut shown.doing {
+            Some(doing) if doing.step != step => {
                 doing.step = step;
+                true
             }
+            _ => false,
         });
         true
     }
@@ -1106,7 +1110,7 @@ impl Inner {
             if let Some(of) = shown.of.get_mut(id) {
                 of.pack = Some(pack.clone());
                 of.files = Files::Known(Known {
-                    plan: plan.clone(),
+                    plan: shared(&of.files, plan.clone()),
                     game_bytes: None,
                 });
             }
@@ -1138,10 +1142,11 @@ impl Inner {
                 of.fitted = true;
                 of.hand = None;
                 if let Files::Known(known) = &mut of.files {
-                    known.plan.ask = Ask::Nothing;
-                    known.plan.fetch.clear();
-                    known.plan.from_host.clear();
-                    known.plan.bytes = 0;
+                    let plan = Arc::make_mut(&mut known.plan);
+                    plan.ask = Ask::Nothing;
+                    plan.fetch.clear();
+                    plan.from_host.clear();
+                    plan.bytes = 0;
                 }
             }
         })?;
@@ -2325,6 +2330,15 @@ impl Work {
 fn name_of(file: &std::path::Path) -> String {
     let name = file.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
+}
+
+/// The plan of a server, as the one it has already where that says the same: what is
+/// drawn of it is then not made anew.
+fn shared(files: &Files, plan: Plan) -> Arc<Plan> {
+    match files {
+        Files::Known(known) if *known.plan == plan => known.plan.clone(),
+        _ => Arc::new(plan),
+    }
 }
 
 /// Which game each server has, as far as its manager says it now.

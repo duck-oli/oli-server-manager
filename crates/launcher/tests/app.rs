@@ -1832,7 +1832,7 @@ fn a_press_that_began_on_another_offer_is_no_answer(cx: &mut TestAppContext) {
                 let Files::Known(known) = &mut of.files else {
                     unreachable!()
                 };
-                known.plan.from_host = vec![[9; 64]];
+                Arc::make_mut(&mut known.plan).from_host = vec![[9; 64]];
             });
             run.wait(cx, 600);
         }
@@ -2260,7 +2260,8 @@ fn a_card_does_not_come_back_before_its_file_is_taken_out(cx: &mut TestAppContex
 fn two_files_of_one_name_are_two_lines(cx: &mut TestAppContext) {
     let run = launch(cx, "mine-only");
     run.change(cx, |shown| {
-        let files = &mut shown.of.get_mut(&id("lab")).unwrap().mine.files;
+        let mine = &mut shown.of.get_mut(&id("lab")).unwrap().mine;
+        let files = &mut Arc::make_mut(mine).files;
         files.truncate(1);
         let mut twin = files[0].clone();
         (twin.title, twin.on) = ("다른 하나".into(), false);
