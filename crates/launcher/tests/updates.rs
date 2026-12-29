@@ -162,26 +162,29 @@ fn a_while() {
     std::thread::sleep(Duration::from_millis(300));
 }
 
+/// Wherever the friend had it put: the one folder is what its own entry says.
 #[test]
 fn only_the_launcher_its_setup_put_there_updates_itself() {
-    let local = Path::new(r"C:\Users\someone\AppData\Local");
-    let folder = local.join("Programs").join(APP_NAME);
-    let exe = folder.join("oli-launcher.exe");
-    assert_eq!(installed(&exe, local), Some(Places::of(&exe)));
-    let shouted = PathBuf::from(exe.to_string_lossy().to_uppercase());
-    assert!(installed(&shouted, local).is_some());
-    for elsewhere in [
-        Path::new(r"D:\project\target\release\mcsm-launcher.exe").to_path_buf(),
-        Path::new(r"C:\Users\someone\Downloads\oli-launcher.exe").to_path_buf(),
-        folder.join("other.exe"),
-        folder.join("sub").join("oli-launcher.exe"),
-        local
-            .join("Programs")
-            .join("oli launcher trial")
-            .join("oli-launcher.exe"),
-        local.join("oli-launcher.exe"),
+    for one in [
+        Path::new(r"C:\Users\someone\AppData\Local\oli-launcher"),
+        Path::new(r"D:\게임 폴더\oli launcher"),
+        Path::new(r"C:\Program Files\oli launcher"),
     ] {
-        assert_eq!(installed(&elsewhere, local), None, "{elsewhere:?}");
+        let exe = one.join("app").join("oli-launcher.exe");
+        assert_eq!(installed(&exe, Some(one)), Some(Places::of(&exe)));
+        let shouted = PathBuf::from(exe.to_string_lossy().to_uppercase());
+        assert!(installed(&shouted, Some(one)).is_some());
+        // A build, and a trial setup, have no such entry.
+        assert_eq!(installed(&exe, None), None);
+        for elsewhere in [
+            Path::new(r"D:\project\target\release\mcsm-launcher.exe").to_path_buf(),
+            one.join("oli-launcher.exe"),
+            one.join("app").join("other.exe"),
+            one.join("app").join("sub").join("oli-launcher.exe"),
+            one.join("games").join("app").join("oli-launcher.exe"),
+        ] {
+            assert_eq!(installed(&elsewhere, Some(one)), None, "{elsewhere:?}");
+        }
     }
 }
 

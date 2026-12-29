@@ -8,7 +8,7 @@
 //! Only the launcher its setup has put in place does any of this, see [`installed`].
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -26,15 +26,14 @@ use crate::{
     app::{Launcher, Page},
     backend::Reach,
     line::waits_for,
-    paths::{APP_ID, APP_NAME},
+    paths::APP_ID,
+    place::{EXE, PROGRAM},
     shown::{Bytes, Id, Shown, Update},
     work::Updates,
 };
 
 /// How often a new version is looked for while the launcher runs.
 pub const DAILY: Duration = Duration::from_secs(24 * 3600);
-/// The name of the exe, as `tools/launcher.iss` has it.
-const EXE: &str = "oli-launcher.exe";
 const NOTICES: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
 /// What says to the version that follows which page was in front.
 const AT: &str = "--at";
@@ -51,18 +50,19 @@ const WINDOW_LIMIT: Duration = Duration::from_secs(30);
 /// How far the download is is told no more often than this.
 const TOLD: Duration = Duration::from_millis(100);
 
-/// Where the launcher is, if it was put there by its setup: `%LOCALAPPDATA%` is
-/// `local`. One that stands somewhere else, such as a build, says nothing of updates.
-pub fn installed(exe: &Path, local: &Path) -> Option<Places> {
-    let there = local.join("Programs").join(APP_NAME).join(EXE);
+/// Where the launcher is, if it was put there by its setup: in `app` in the one folder
+/// `one` that its own entry of the setup names, wherever that is. One that stands
+/// somewhere else, such as a build, says nothing of updates.
+pub fn installed(exe: &Path, one: Option<&Path>) -> Option<Places> {
+    let there = one?.join(PROGRAM).join(EXE);
     let plain = |path: &Path| path.to_string_lossy().to_lowercase();
     (plain(exe) == plain(&there)).then(|| Places::of(exe))
 }
 
 /// [`installed`] of the exe that runs.
 pub fn own_places() -> Option<Places> {
-    let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())?;
-    installed(&std::env::current_exe().ok()?, &PathBuf::from(local))
+    let exe = std::env::current_exe().ok()?;
+    installed(&exe, mcsm_core::installed::one_folder(&exe).as_deref())
 }
 
 /// Where new versions of the launcher come from.
