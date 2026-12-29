@@ -11,11 +11,10 @@ use mcsm_link::Place;
 use super::{Act, AppModel, Line, Question};
 use crate::{messages::explain, messages::kind_of};
 
-/// Whether the launcher is out. Until the user releases it, the app shows
+/// Whether the launcher is out: it is from 1.2.0 on. Without it the app shows
 /// nothing of it: no "런처" in the menu, and none of those who came to a server
-/// and are not on its whitelist. This is the one switch for all of it; `--demo`
-/// shows it all.
-pub(crate) const RELEASED: bool = false;
+/// and are not on its whitelist. This is the one switch for all of it.
+pub(crate) const RELEASED: bool = true;
 
 /// How often the list of those who came is read, which a friend can get onto at
 /// any time.
