@@ -30,8 +30,8 @@ use crate::{Error, Result};
 
 mod pc;
 
+use pc::Process;
 pub(crate) use pc::{Id, is_gone, memory_mb, started};
-use pc::{Process, Tie};
 
 /// Where is noted which game runs, among what the launcher keeps.
 const NOTE: &str = "game.json";
@@ -174,11 +174,16 @@ impl Inner {
             game_dir: folder.clone(),
         };
         // Should the launcher end before the game runs, it goes along: else it would be
-        // held for good, and noted as the game that is played.
+        // held for good, and noted as the game that is played. One that cannot be tied is
+        // ended here, before anything is noted.
         let tie = process.tie();
-        if let Err(error) = &tie {
-            tracing::warn!(kind = ?error.kind(), "a game is not tied until it runs");
-        }
+        #[cfg(test)]
+        let tie = tests::tied(tie, number);
+        let tie = tie.map_err(|error| {
+            process.end();
+            tracing::warn!(kind = ?error.kind(), "a game cannot be tied until it runs");
+            failed(&ready.java)(error)
+        })?;
         // Noted before it does anything: a game that the next launcher does not find
         // would be started a second time, in the same folder. One that cannot be noted,
         // as on a full disk, is ended before it ran.
@@ -191,7 +196,7 @@ impl Inner {
             }
             // It is let go only once it runs, so that at no moment nothing would end it.
             let let_go = process.resume(number);
-            let let_go = let_go.and_then(|()| tie.map_or(Ok(()), Tie::let_go));
+            let let_go = let_go.and_then(|()| tie.let_go());
             Ok(let_go.map_err(failed(&ready.java))?)
         });
         if let Err(error) = let_go {
@@ -437,10 +442,12 @@ fn copy_without(secret: &[u8], mut from: impl Read, mut to: impl Write, most: u6
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::process::{Command, Stdio};
 
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
+    use super::pc::Tie;
     use super::*;
     use crate::account::Player;
 
@@ -459,6 +466,21 @@ mod tests {
         // SAFETY: the handle is that of this process and needs no closing.
         unsafe { TerminateProcess(GetCurrentProcess(), 7) };
         unreachable!("the process has ended")
+    }
+
+    thread_local! {
+        /// Whether Windows ties no game of this thread, and the number of the last one.
+        static UNTIED: Cell<(bool, u32)> = const { Cell::new((false, 0)) };
+    }
+
+    /// Is told how the game of this number was tied.
+    pub(super) fn tied(tie: std::io::Result<Tie>, number: u32) -> std::io::Result<Tie> {
+        let (fails, _) = UNTIED.get();
+        UNTIED.set((fails, number));
+        match fails {
+            true => Err(std::io::ErrorKind::PermissionDenied.into()),
+            false => tie,
+        }
     }
 
     /// Is called between the note of a game and the moment it is let run.
@@ -498,6 +520,30 @@ mod tests {
         }
     }
 
+    /// This very program in the place of Java.
+    fn this_as_game(at: &Path) -> (Ready, Session) {
+        let words = ["--exact", "--ignored"].map(str::to_owned).to_vec();
+        let ready = Ready {
+            left_out: Vec::new(),
+            java: std::env::current_exe().unwrap(),
+            game_dir: at.join("folder"),
+            jvm: Jvm::Words(words),
+            main_class: "start::tests::game".to_owned(),
+            game: Vec::new(),
+            values: Default::default(),
+            offer: None,
+        };
+        let session = Session {
+            player: Player {
+                name: "Friend".to_owned(),
+                id: "0123456789abcdef0123456789abcdef".parse().unwrap(),
+            },
+            token: serde_json::from_value("eyJhbGciOi.a-token.sig".into()).unwrap(),
+            unsaved: false,
+        };
+        (ready, session)
+    }
+
     /// The launcher that is ended, its game, and what the game starts.
     #[test]
     #[ignore = "is started by the other tests"]
@@ -518,26 +564,8 @@ mod tests {
             }
             end();
         }
-        let words = ["--exact", "--ignored"].map(str::to_owned).to_vec();
-        let ready = Ready {
-            left_out: Vec::new(),
-            java: std::env::current_exe().unwrap(),
-            game_dir: told("folder"),
-            jvm: Jvm::Words(words),
-            main_class: "start::tests::game".to_owned(),
-            game: Vec::new(),
-            values: Default::default(),
-            offer: None,
-        };
-        let session = Session {
-            player: Player {
-                name: "Friend".to_owned(),
-                id: "0123456789abcdef0123456789abcdef".parse().unwrap(),
-            },
-            token: serde_json::from_value("eyJhbGciOi.a-token.sig".into()).unwrap(),
-            unsaved: false,
-        };
         let direct = Direct::new(&told("state"));
+        let (ready, session) = this_as_game(&at);
         let _running = direct.0.start(&ready, &session).unwrap();
         until("the game runs", || told("of the game").exists());
         end();
@@ -571,6 +599,24 @@ mod tests {
         }
         assert!(left.is_none(), "a game that never ran is taken for one");
         assert!(!temp.path().join("game").exists(), "it did not run");
+    }
+
+    /// Should the launcher end then, it would be held for good, and taken for one that
+    /// is played.
+    #[test]
+    fn a_game_that_cannot_be_tied_is_ended_before_it_is_noted() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let (ready, session) = this_as_game(temp.path());
+        UNTIED.set((true, 0));
+
+        let start = Direct::new(&state).0.start(&ready, &session);
+
+        assert!(start.is_err(), "the start is told as failed");
+        assert!(!state.join(NOTE).exists(), "nothing is noted");
+        let (_, number) = UNTIED.get();
+        assert_ne!(number, 0);
+        until("it is ended", || started(number).is_none());
     }
 
     #[test]
