@@ -1668,6 +1668,58 @@ async fn a_java_with_a_file_of_its_list_missing_is_got_anew() {
 }
 
 #[tokio::test]
+async fn a_java_with_a_file_cut_short_is_got_anew() {
+    let world = World::new().await;
+    world.adoptium(25, "jre", &whole_zip()).await;
+    world.to_run().await.unwrap();
+    write(
+        &world.paths.java.join("adoptium-25-jre/lib/modules"),
+        b"mod",
+    );
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.read("lib/modules"), b"modules");
+    assert_eq!(world.requests_for("/zip/").await, 2);
+}
+
+#[tokio::test]
+async fn a_java_that_is_whole_is_not_got_again() {
+    let world = World::new().await;
+    world.adoptium(25, "jre", &whole_zip()).await;
+    world.to_run().await.unwrap();
+    let asked = world.requests().await;
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests().await, asked);
+}
+
+/// The lists the manager wrote before it wrote sizes hold the names alone.
+#[tokio::test]
+async fn a_java_with_a_list_of_names_alone_is_still_good() {
+    let world = World::new().await;
+    world.adoptium(25, "jre", &whole_zip()).await;
+    world.to_run().await.unwrap();
+    let list = world.paths.java.join("adoptium-25-jre/mcsm-files");
+    let written = std::fs::read_to_string(&list).unwrap();
+    let names: String = written
+        .lines()
+        .map(|line| format!("{}\n", line.split('\t').next().unwrap()))
+        .collect();
+    std::fs::write(&list, names).unwrap();
+    write(
+        &world.paths.java.join("adoptium-25-jre/lib/modules"),
+        b"mod",
+    );
+    let asked = world.requests().await;
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.requests().await, asked);
+}
+
+#[tokio::test]
 async fn a_java_that_runs_is_not_asked_for() {
     let world = World::new().await;
     // Got before lists were written: its version is all there is to ask.
