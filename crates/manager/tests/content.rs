@@ -30,7 +30,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend},
     open_main_window,
 };
-use mcsm_ui::tokens::{color, motion, radius};
+use mcsm_ui::tokens::{color, motion, radius, size as sizes};
 
 mod common;
 
@@ -3838,4 +3838,28 @@ fn what_curseforge_has_going_stays_while_modrinth_is_looked_at(cx: &mut TestAppC
     run.click(cx, "콘텐츠");
     run.click(cx, "CurseForge");
     assert!(!run.has(cx, "a.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn another_source_comes_up_below_a_head_that_stays(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let top = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).bounds().top())
+    };
+    let head = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds())
+    };
+    let (filters, switch) = (top(cx, "found-filters"), head(cx));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(top(cx, "found-filters"), filters, "what is there stands");
+    run.click(cx, "CurseForge");
+    let first = top(cx, "web-list");
+    assert_eq!(head(cx), switch);
+    cx.executor().advance_clock(motion::MOVE);
+    assert_eq!(first, top(cx, "web-list") + sizes::ARRIVE);
+    run.click(cx, "Modrinth");
+    assert_eq!(top(cx, "found-filters"), filters + sizes::ARRIVE);
+    assert_eq!(head(cx), switch);
+    cx.executor().advance_clock(motion::MOVE);
+    assert_eq!(top(cx, "found-filters"), filters);
 }
